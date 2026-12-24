@@ -13,11 +13,13 @@ spend tracking stores, so a follow-up previous_response_id still finds the conve
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from itertools import accumulate, chain, islice, product
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 import litellm
@@ -27,6 +29,7 @@ from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_cal
 from litellm.responses.litellm_completion_transformation.streaming_iterator import (
     LiteLLMCompletionStreamingIterator,
 )
+from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     BaseLiteLLMOpenAIResponseObject,
@@ -2959,4 +2962,775 @@ async def test_a_refusal_right_after_thinking_written_after_text_completes_as_it
     assert [[part.type for part in item.content] for item in completed if item.type == "message"] == [
         ["output_text"],
         ["refusal"],
+    ]
+
+
+def _signed_thinking(signature: str, thinking: str = "") -> dict[str, object]:
+    return {"type": "thinking", "thinking": thinking, "signature": signature}
+
+
+def _written_text(text: str) -> dict[str, object]:
+    return {"type": "text", "text": text}
+
+
+def _bash_run(step: str, command: str) -> dict[str, object]:
+    return {
+        "type": "server_tool_use",
+        "id": f"srvtoolu_{step}",
+        "name": "bash_code_execution",
+        "input": {"command": command},
+    }
+
+
+def _bash_run_result(step: str, stdout: str, stderr: str = "", return_code: int = 0) -> dict[str, object]:
+    return {
+        "type": "bash_code_execution_tool_result",
+        "tool_use_id": f"srvtoolu_{step}",
+        "content": {
+            "type": "bash_code_execution_result",
+            "stdout": stdout,
+            "stderr": stderr,
+            "return_code": return_code,
+            "content": [],
+        },
+    }
+
+
+def _script_created(step: str) -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        {
+            "type": "server_tool_use",
+            "id": f"srvtoolu_{step}",
+            "name": "text_editor_code_execution",
+            "input": {"command": "create", "path": "/tmp/calc.py", "file_text": "print(37 * 91 + 12)\n"},
+        },
+        {
+            "type": "text_editor_code_execution_tool_result",
+            "tool_use_id": f"srvtoolu_{step}",
+            "content": {"type": "text_editor_code_execution_create_result", "is_file_update": False},
+        },
+    )
+
+
+_STREAMED_RUN_BEFORE_THE_LOOKUP: Final = (
+    _written_text("Let me compute it. "),
+    _bash_run("calc", "echo $((37 * 91 + 12))"),
+    _bash_run_result("calc", "3379\n"),
+)
+_STREAMED_INVENTORY_LOOKUP: Final = {
+    "type": "tool_use",
+    "id": "toolu_inventory",
+    "name": "get_inventory",
+    "input": {"sku": "SKU-3379"},
+}
+_CODE_EXECUTION_REQUEST: Final = {
+    "tools": [
+        {"type": "code_execution_20250825", "name": "code_execution"},
+        {"type": "function", "name": "get_inventory", "parameters": {"type": "object"}},
+    ],
+    "reasoning": {"effort": "high"},
+}
+_STREAMED_CODE_EXECUTION_TURNS: Final = (
+    pytest.param(
+        (
+            _signed_thinking("sig-plan"),
+            _bash_run("calc", "echo $((37 * 91 + 12))"),
+            _bash_run_result("calc", "3379\n"),
+            _signed_thinking("sig-check"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="thinking-code-thinking-call",
+    ),
+    pytest.param(
+        (
+            _bash_run("calc", "echo $((37 * 91 + 12))"),
+            _bash_run_result("calc", "3379\n"),
+            _signed_thinking("sig-check"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="code-thinking-call",
+    ),
+    pytest.param(
+        (
+            _signed_thinking("sig-opening"),
+            _signed_thinking("sig-plan"),
+            _written_text("Let me compute it. "),
+            _bash_run("calc", "echo $((37 * 91 + 12))"),
+            _bash_run_result("calc", "3379\n"),
+            _signed_thinking("sig-check"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="two-thinking-text-code-thinking-call",
+    ),
+    pytest.param(
+        (
+            _written_text("Let me compute it. "),
+            _bash_run("calc", "echo $((37 * 91 + 12))"),
+            _bash_run_result("calc", "3379\n"),
+            _signed_thinking("sig-check"),
+            _written_text("Now the lookup."),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="text-code-thinking-text-call",
+    ),
+    pytest.param(
+        (
+            *_script_created("write"),
+            _bash_run("run", "python3 /tmp/calc.py"),
+            _bash_run_result("run", "3379\n"),
+            _signed_thinking("sig-check"),
+            _signed_thinking("sig-plan-lookup"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="editor-bash-two-thinking-call",
+    ),
+    pytest.param(
+        (
+            _signed_thinking("sig-plan", "Write a script, then run it."),
+            _written_text("Creating the script. "),
+            *_script_created("write"),
+            _written_text("Running it. "),
+            _bash_run("run", "python3 /tmp/calc.py"),
+            _bash_run_result("run", "3379\n"),
+            _signed_thinking("sig-check", "3379 looks right."),
+            _written_text("Looking up SKU-3379."),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="thinking-text-editor-text-bash-thinking-text-call",
+    ),
+    pytest.param(
+        (
+            _signed_thinking("sig-plan"),
+            _bash_run("calc", "python3 -c 'print(37 * 91 + x)'"),
+            _bash_run_result("calc", "", "NameError: name 'x' is not defined\n", 1),
+            _signed_thinking("sig-retry"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="failing-bash-run",
+    ),
+    pytest.param(
+        (
+            _signed_thinking("sig-plan"),
+            _bash_run("calc", "echo $((37 * 91 + 12))"),
+            {
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": "srvtoolu_calc",
+                "content": {"type": "bash_code_execution_tool_result_error", "error_code": "unavailable"},
+            },
+            _signed_thinking("sig-by-hand"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="code-execution-error",
+    ),
+)
+
+
+_STREAMED_PARALLEL_CODE_CALLS: Final = (
+    pytest.param(
+        (
+            _signed_thinking("sig-plan"),
+            _bash_run("first", "python3 -c 'print(17**5 % 1000)'"),
+            _bash_run("second", "python3 -c 'print(23**4 % 997)'"),
+            _bash_run_result("first", "857\n"),
+            _bash_run_result("second", "717\n"),
+            _signed_thinking("sig-check"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="parallel-bash-calls-then-thinking",
+    ),
+    pytest.param(
+        (
+            _signed_thinking("sig-plan"),
+            _script_created("write")[0],
+            _bash_run("first", "python3 -c 'print(17**5 % 1000)'"),
+            _script_created("write")[1],
+            _bash_run_result("first", "857\n"),
+            _signed_thinking("sig-check"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="parallel-editor-and-bash-calls",
+    ),
+    pytest.param(
+        (
+            _signed_thinking("sig-plan"),
+            _bash_run("first", "python3 -c 'print(17**5 % 1000)'"),
+            _bash_run("second", "python3 -c 'print(23**4 % 997)'"),
+            _bash_run_result("second", "717\n"),
+            _bash_run_result("first", "857\n"),
+            _signed_thinking("sig-check"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="parallel-results-in-the-opposite-order",
+    ),
+    pytest.param(
+        (
+            _written_text("Running both. "),
+            _bash_run("first", "python3 -c 'print(17**5 % 1000)'"),
+            _bash_run("second", "python3 -c 'print(23**4 % 997)'"),
+            _bash_run_result("first", "857\n"),
+            _bash_run_result("second", "717\n"),
+            _written_text("Both are in."),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="parallel-calls-without-thinking",
+    ),
+)
+
+
+def _claude_stream_events(written: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
+    def block_events(index: int, block: dict[str, object]) -> tuple[dict[str, object], ...]:
+        match block:
+            case {"type": "thinking", "thinking": thinking, "signature": signature}:
+                start = {"type": "thinking", "thinking": "", "signature": ""}
+                deltas = (
+                    *(({"type": "thinking_delta", "thinking": thinking},) if thinking else ()),
+                    {"type": "signature_delta", "signature": signature},
+                )
+            case {"type": "text", "text": text}:
+                start = {"type": "text", "text": ""}
+                deltas = ({"type": "text_delta", "text": text},)
+            case {"type": "tool_use" | "server_tool_use", "input": tool_input}:
+                start = {**block, "input": {}}
+                deltas = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
+            case _:
+                start = block
+                deltas = ()
+        return (
+            {"type": "content_block_start", "index": index, "content_block": start},
+            *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas),
+            {"type": "content_block_stop", "index": index},
+        )
+
+    return (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_code_execution",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [],
+                "usage": {"input_tokens": 40, "output_tokens": 1},
+            },
+        },
+        *chain.from_iterable(block_events(index, block) for index, block in enumerate(written)),
+        {
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": "tool_use",
+                "stop_sequence": None,
+                "container": {"id": "container_calc", "expires_at": "2026-12-24T00:00:00Z"},
+            },
+            "usage": {"output_tokens": 30},
+        },
+        {"type": "message_stop"},
+    )
+
+
+def _replayed_claude_turn(output: Iterable[object]) -> list[object]:
+    question: Final = {"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."}
+    chat_request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+        model="anthropic/claude-opus-5-6",
+        input=[
+            question,
+            *(item.model_dump(exclude_none=True) for item in output),
+            {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
+        ],
+        responses_api_request=_CODE_EXECUTION_REQUEST,
+    )
+    return litellm.AnthropicConfig().transform_request(
+        model="claude-opus-5-6",
+        messages=chat_request["messages"],
+        optional_params={"thinking": {"type": "adaptive"}},
+        litellm_params={},
+        headers={},
+    )["messages"]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("written", _STREAMED_CODE_EXECUTION_TURNS)
+@pytest.mark.asyncio
+async def test_a_streamed_claude_turn_with_code_execution_streams_the_items_that_go_back_in_written_order(
+    sync_mode: bool, written: tuple[dict[str, object], ...]
+) -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=sync_mode, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-opus-5-6",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [parser.chunk_parser(event) for event in _claude_stream_events(written)]
+        ),
+        request_input="Compute 37 * 91 + 12 with code, then look up SKU-<result>.",
+        responses_api_request=_CODE_EXECUTION_REQUEST,
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    done_items: Final = sorted(
+        ((event.output_index, event.item) for event in events if event.type == "response.output_item.done"),
+        key=lambda done: done[0],
+    )
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [(item.id, item.type, getattr(item, "encrypted_content", None)) for _, item in done_items] == [
+        (item.id, item.type, getattr(item, "encrypted_content", None))
+        for item in completed
+        if item.type != "code_interpreter_call"
+    ]
+    assert _replayed_claude_turn(completed)[1]["content"] == list(written)
+
+
+def _responses_output_of_parsed_claude_turn(written: tuple[dict[str, object], ...]) -> list[object]:
+    anthropic_response: Final = {
+        "id": "msg_code_execution",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5-6",
+        "content": [dict(block) for block in written],
+        "stop_reason": "tool_use",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 40, "output_tokens": 30},
+    }
+    chat_response: Final = litellm.AnthropicConfig().transform_parsed_response(
+        completion_response=anthropic_response,
+        raw_response=httpx.Response(
+            200, json=anthropic_response, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+        ),
+        model_response=ModelResponse(),
+    )
+    return LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Compute 37 * 91 + 12 with code, then look up SKU-<result>.",
+        responses_api_request=_CODE_EXECUTION_REQUEST,
+        chat_completion_response=chat_response,
+    ).output
+
+
+def _reasoning_and_messages(output: Iterable[object]) -> list[tuple[str, object]]:
+    return [
+        (item.type, item.encrypted_content if item.type == "reasoning" else [part.text for part in item.content])
+        for item in output
+        if item.type in ("reasoning", "message")
+    ]
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        *_STREAMED_CODE_EXECUTION_TURNS,
+        pytest.param(
+            (
+                _bash_run("calc", "echo 3379"),
+                _bash_run_result("calc", "3379\n"),
+                _signed_thinking("sig-check"),
+                _written_text("It is 3379. "),
+                _bash_run("verify", "echo $((3379 - 12))"),
+                _bash_run_result("verify", "3367\n"),
+                _STREAMED_INVENTORY_LOOKUP,
+            ),
+            id="code-step-after-the-last-text",
+        ),
+        pytest.param(
+            (
+                _signed_thinking("sig-plan"),
+                _written_text("Running it. "),
+                _bash_run("calc", "echo 3379"),
+                _bash_run_result("calc", "3379\n"),
+                _written_text("It is 3379."),
+                _STREAMED_INVENTORY_LOOKUP,
+            ),
+            id="code-step-between-texts-with-no-thinking-after",
+        ),
+        pytest.param(
+            (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _STREAMED_INVENTORY_LOOKUP),
+            id="code-step-then-the-call-without-thinking",
+        ),
+        pytest.param(
+            (
+                *_STREAMED_RUN_BEFORE_THE_LOOKUP,
+                _written_text("Checking it. "),
+                _bash_run("verify", "echo $((3379 - 12))"),
+                _bash_run_result("verify", "3367\n"),
+                _written_text("Both runs agree."),
+                _STREAMED_INVENTORY_LOOKUP,
+            ),
+            id="two-code-runs-without-thinking",
+        ),
+        pytest.param(
+            (_bash_run("calc", "echo 3379"), _bash_run_result("calc", "3379\n"), _written_text("It is 3379.")),
+            id="code-step-before-any-text-without-thinking",
+        ),
+        pytest.param(
+            (_bash_run("calc", "echo 3379"), _bash_run_result("calc", "3379\n"), _STREAMED_INVENTORY_LOOKUP),
+            id="code-step-and-the-call-only",
+        ),
+        pytest.param(_STREAMED_RUN_BEFORE_THE_LOOKUP, id="text-then-code-step-at-the-end"),
+        *_STREAMED_PARALLEL_CODE_CALLS,
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_streamed_claude_turn_with_code_execution_has_the_items_of_the_same_turn_not_streamed(
+    written: tuple[dict[str, object], ...],
+) -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=False, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-opus-5-6",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [parser.chunk_parser(event) for event in _claude_stream_events(written)]
+        ),
+        request_input="Compute 37 * 91 + 12 with code, then look up SKU-<result>.",
+        responses_api_request=_CODE_EXECUTION_REQUEST,
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode=False)
+
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert _reasoning_and_messages(completed) == _reasoning_and_messages(
+        _responses_output_of_parsed_claude_turn(written)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cached_claude_turn_replayed_as_one_chunk_completes_with_the_items_it_streamed() -> None:
+    plan: Final = "I will run it first. "
+    run: Final = _bash_run("calc", "echo 3379")
+    run_result: Final = _bash_run_result("calc", "3379\n")
+    replayed_turn: Final = ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="claude-opus-5-6",
+        object="chat.completion.chunk",
+        choices=[
+            StreamingChoices(
+                index=0,
+                finish_reason="stop",
+                delta=Delta(
+                    role="assistant",
+                    content=plan + "It is 3379.",
+                    reasoning_content="Run it.Checked.",
+                    thinking_blocks=[
+                        _signed_thinking("sig-plan", "Run it."),
+                        {**_signed_thinking("sig-check", "Checked."), "text_offset": len(plan)},
+                    ],
+                    provider_specific_fields={
+                        "server_tool_calls": [
+                            {
+                                "id": "srvtoolu_calc",
+                                "type": "function",
+                                "function": {"name": "bash_code_execution", "arguments": json.dumps(run["input"])},
+                                "index": 0,
+                            }
+                        ],
+                        "tool_results": [run_result],
+                        "code_execution_positions": [
+                            {"id": "srvtoolu_calc", "text_offset": len(plan), "thinking_offset": 1}
+                        ],
+                    },
+                ),
+            )
+        ],
+    )
+    iterator: Final = _build_iterator([replayed_turn])
+
+    events: Final = [event async for event in iterator]
+
+    done_items: Final = sorted(
+        ((event.output_index, event.item) for event in events if event.type == "response.output_item.done"),
+        key=lambda done: done[0],
+    )
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    assert [(item.id, item.type, getattr(item, "encrypted_content", None)) for _, item in done_items] == [
+        (item.id, item.type, getattr(item, "encrypted_content", None))
+        for item in completed
+        if item.type != "code_interpreter_call"
+    ]
+    assert [item.type for item in completed if item.type != "code_interpreter_call"] == ["reasoning", "message"]
+
+
+class _ScriptedClaudeStream:
+    def __init__(self, *turns: tuple[dict[str, object], ...]) -> None:
+        self._turns: Final = turns
+        self.request_bodies: tuple[dict[str, object], ...] = ()
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        streamed_before: Final = sum(1 for earlier in self.request_bodies if earlier.get("stream"))
+        self.request_bodies = (*self.request_bodies, body)
+        if body.get("stream"):
+            events: Final = _claude_stream_events(self._turns[min(streamed_before, len(self._turns) - 1)])
+            return httpx.Response(
+                200,
+                content="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode(),
+                headers={"content-type": "text/event-stream"},
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_follow_up",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [_written_text("42 in stock.")],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 60, "output_tokens": 5},
+            },
+            request=request,
+        )
+
+
+async def _streamed_claude_turn(
+    server: _ScriptedClaudeStream,
+    model: str,
+    reasoning: dict[str, object] | None,
+    request_fields: Mapping[str, object] = MappingProxyType({}),
+) -> tuple[list[BaseLiteLLMOpenAIResponseObject], dict[str, object]]:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    request: Final = {
+        "model": model,
+        "api_key": "anthropic-test-key",
+        "tools": _CODE_EXECUTION_REQUEST["tools"],
+        **({} if reasoning is None else {"reasoning": reasoning}),
+        "store": False,
+        "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+        **request_fields,
+    }
+    stream: Final = await litellm.aresponses(
+        input=[{"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."}],
+        stream=True,
+        **request,
+    )
+    return [event async for event in stream], request
+
+
+_SCRIPT_RUN_BETWEEN_TEXTS_BEFORE_THINKING: Final = (
+    _written_text("Creating the script. "),
+    *_script_created("write"),
+    _written_text("Running it. "),
+    _bash_run("run", "python3 /tmp/calc.py"),
+    _bash_run_result("run", "3379\n"),
+    _signed_thinking("sig-check"),
+    _signed_thinking("sig-plan-lookup"),
+    _STREAMED_INVENTORY_LOOKUP,
+)
+
+
+_STREAMED_EVERY_CODE_STEP_CELLS: Final = (
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        {"effort": "high"},
+        MappingProxyType({}),
+        (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _STREAMED_INVENTORY_LOOKUP),
+        id="adaptive-thinking-skipped",
+    ),
+    pytest.param(
+        "anthropic/claude-sonnet-4-6",
+        None,
+        MappingProxyType({}),
+        (
+            *_STREAMED_RUN_BEFORE_THE_LOOKUP,
+            _written_text("Checking it. "),
+            _bash_run("verify", "echo $((3379 - 12))"),
+            _bash_run_result("verify", "3367\n"),
+            _written_text("Both runs agree."),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="two-code-runs-without-thinking",
+    ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        {"effort": "high"},
+        MappingProxyType({}),
+        (
+            _bash_run("calc", "echo $((37 * 91 + 12))"),
+            _bash_run_result("calc", "3379\n"),
+            _signed_thinking("sig-check"),
+            _written_text("It is 3379. "),
+            _bash_run("verify", "echo $((3379 - 12))"),
+            _bash_run_result("verify", "3367\n"),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="two-code-runs-the-second-after-the-last-text",
+    ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        None,
+        MappingProxyType(
+            {
+                "tools": [
+                    {"type": "code_execution_20260521", "name": "code_execution"},
+                    _CODE_EXECUTION_REQUEST["tools"][1],
+                ]
+            }
+        ),
+        (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _STREAMED_INVENTORY_LOOKUP),
+        id="code-execution-20260521-without-effort",
+    ),
+    pytest.param(
+        "bedrock/claude_platform/claude-opus-5-6",
+        None,
+        MappingProxyType(
+            {"api_key": "platform-test-key", "workspace_id": "wrkspc_test", "aws_region_name": "us-west-2"}
+        ),
+        (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _STREAMED_INVENTORY_LOOKUP),
+        id="claude-platform-on-aws",
+    ),
+    pytest.param(
+        "anthropic/claude-sonnet-4-6",
+        None,
+        MappingProxyType({}),
+        (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _written_text("It is 3379."), _STREAMED_INVENTORY_LOOKUP),
+        id="sonnet-with-thinking-off",
+    ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        None,
+        MappingProxyType({}),
+        (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _STREAMED_INVENTORY_LOOKUP),
+        id="opus-without-thinking",
+    ),
+    pytest.param(
+        "anthropic/claude-sonnet-4-6",
+        None,
+        MappingProxyType({}),
+        (
+            _bash_run("calc", "echo $((37 * 91 + 12))"),
+            _bash_run_result("calc", "3379\n"),
+            _written_text("It is 3379."),
+            _STREAMED_INVENTORY_LOOKUP,
+        ),
+        id="code-step-before-any-text",
+    ),
+    pytest.param(
+        "anthropic/claude-opus-5-6",
+        {"effort": "high"},
+        MappingProxyType({}),
+        _SCRIPT_RUN_BETWEEN_TEXTS_BEFORE_THINKING,
+        id="code-steps-between-texts-before-thinking",
+    ),
+    *(
+        pytest.param("anthropic/claude-opus-5-6", {"effort": "high"}, MappingProxyType({}), *case.values, id=case.id)
+        for case in _STREAMED_PARALLEL_CODE_CALLS
+    ),
+)
+
+
+def _streamed_and_completed(
+    events: Sequence[BaseLiteLLMOpenAIResponseObject],
+) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]], list[object]]:
+    done_items: Final = sorted(
+        ((event.output_index, event.item) for event in events if event.type == "response.output_item.done"),
+        key=lambda done: done[0],
+    )
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    return (
+        [(item.id, item.type, getattr(item, "encrypted_content", None)) for _, item in done_items],
+        [
+            (item.id, item.type, getattr(item, "encrypted_content", None))
+            for item in completed
+            if item.type != "code_interpreter_call"
+        ],
+        list(completed),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "reasoning", "request_fields", "written"), _STREAMED_EVERY_CODE_STEP_CELLS)
+async def test_every_streamed_code_step_of_a_claude_turn_goes_back_once_where_claude_wrote_it(
+    model: str,
+    reasoning: dict[str, object] | None,
+    request_fields: Mapping[str, object],
+    written: tuple[dict[str, object], ...],
+) -> None:
+    server: Final = _ScriptedClaudeStream(written)
+
+    events, request = await _streamed_claude_turn(server, model, reasoning, request_fields)
+
+    streamed, completed, output = _streamed_and_completed(events)
+    assert streamed == completed
+    await litellm.aresponses(
+        input=[
+            {"role": "user", "content": "Compute 37 * 91 + 12 with code, then look up SKU-<result>."},
+            *(item.model_dump(exclude_none=True) for item in output),
+            {"type": "function_call_output", "call_id": "toolu_inventory", "output": "42 units"},
+        ],
+        **request,
+    )
+    assert server.request_bodies[1]["messages"][1] == {"role": "assistant", "content": list(written)}
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_code_execution_turn_without_thinking_streams_its_texts_and_the_step_between_them() -> None:
+    server: Final = _ScriptedClaudeStream((*_STREAMED_RUN_BEFORE_THE_LOOKUP, _written_text("It is 3379.")))
+
+    events, _ = await _streamed_claude_turn(server, "anthropic/claude-sonnet-4-6", None)
+
+    streamed, completed, output = _streamed_and_completed(events)
+    assert streamed == completed
+    assert [
+        (
+            item.type,
+            [part.text for part in item.content] if item.type == "message" else [],
+            json.loads(getattr(item, "encrypted_content", None) or "null"),
+        )
+        for item in output
+    ] == [
+        ("message", ["Let me compute it. "], None),
+        ("reasoning", [], [_bash_run("calc", "echo $((37 * 91 + 12))"), _bash_run_result("calc", "3379\n")]),
+        ("message", ["It is 3379."], None),
+        ("code_interpreter_call", [], None),
+    ]
+
+
+_STREAMED_CODE_ONLY_CHAT: Final = (
+    (*_STREAMED_RUN_BEFORE_THE_LOOKUP, _written_text("It is 3379.")),
+    (
+        _written_text("Doubling it. "),
+        _bash_run("double", "echo $((3379 * 2))"),
+        _bash_run_result("double", "6758\n"),
+        _written_text("It is 6758."),
+    ),
+    (_written_text("Glad to help."),),
+)
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_three_turn_chat_with_only_the_code_tool_resends_each_turn_as_claude_wrote_it() -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    server: Final = _ScriptedClaudeStream(*_STREAMED_CODE_ONLY_CHAT)
+    request: Final = {
+        "model": "anthropic/claude-sonnet-4-6",
+        "api_key": "anthropic-test-key",
+        "tools": _CODE_EXECUTION_REQUEST["tools"][:1],
+        "store": False,
+        "client": AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    }
+    questions: Final = (
+        {"role": "user", "content": "Compute 37 * 91 + 12 with code."},
+        {"role": "user", "content": "Now double it with code."},
+        {"role": "user", "content": "Thanks."},
+    )
+
+    async def streamed_turn(turn_input: list[object]) -> list[object]:
+        events: Final = [event async for event in await litellm.aresponses(input=turn_input, stream=True, **request)]
+        streamed, completed, output = _streamed_and_completed(events)
+        assert streamed == completed
+        return [item.model_dump(exclude_none=True) for item in output]
+
+    first: Final = await streamed_turn([questions[0]])
+    second: Final = await streamed_turn([questions[0], *first, questions[1]])
+    await streamed_turn([questions[0], *first, questions[1], *second, questions[2]])
+
+    resent: Final = server.request_bodies[2]["messages"]
+    assert isinstance(resent, list)
+    assert [message["role"] for message in resent] == ["user", "assistant", "user", "assistant", "user"]
+    assert [message["content"] for message in resent if message["role"] == "assistant"] == [
+        list(_STREAMED_CODE_ONLY_CHAT[0]),
+        list(_STREAMED_CODE_ONLY_CHAT[1]),
     ]

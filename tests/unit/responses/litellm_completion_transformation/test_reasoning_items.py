@@ -3,6 +3,7 @@ import json
 import pytest
 
 from litellm.responses.litellm_completion_transformation.reasoning_items import (
+    decode_code_execution_segment,
     decode_thinking_blocks,
     encode_thinking_blocks,
     is_litellm_minted_reasoning_item,
@@ -143,3 +144,47 @@ def test_signed_thinking_survives_the_model_id_wrap_on_its_way_back_to_the_chat_
     assert [message.get("thinking_blocks") for message in messages if message["role"] == "assistant"] == [
         [SIGNED_BLOCK]
     ]
+
+
+BASH_RUN = {"type": "server_tool_use", "id": "srvtoolu_calc", "name": "bash_code_execution", "input": {"command": "ls"}}
+BASH_RUN_RESULT = {
+    "type": "bash_code_execution_tool_result",
+    "tool_use_id": "srvtoolu_calc",
+    "content": {
+        "type": "bash_code_execution_result",
+        "stdout": "calc.py\n",
+        "stderr": "",
+        "return_code": 0,
+        "content": [],
+    },
+}
+CHECKED_BLOCK = {"type": "thinking", "thinking": "One file.", "signature": "sig-checked"}
+
+
+def test_code_execution_steps_keep_their_place_between_the_encoded_thinking_blocks():
+    encoded = encode_thinking_blocks([SIGNED_BLOCK, BASH_RUN, BASH_RUN_RESULT, CHECKED_BLOCK])
+
+    assert encoded is not None
+    assert json.loads(encoded) == [SIGNED_BLOCK, BASH_RUN, BASH_RUN_RESULT, CHECKED_BLOCK]
+    assert decode_thinking_blocks(encoded) == (SIGNED_BLOCK, CHECKED_BLOCK)
+
+
+def test_a_reasoning_item_holding_only_code_execution_steps_is_one_litellm_wrote():
+    item = {
+        "type": "reasoning",
+        "id": "rs_renamed_by_the_client",
+        "summary": [],
+        "encrypted_content": encode_thinking_blocks([BASH_RUN, BASH_RUN_RESULT]),
+    }
+
+    assert is_litellm_minted_reasoning_item(item)
+    assert is_other_provider_reasoning_item(item)
+
+
+def test_a_code_execution_step_without_its_result_is_not_replayed():
+    unfinished = {**BASH_RUN, "id": "srvtoolu_unfinished"}
+
+    assert decode_code_execution_segment(encode_thinking_blocks([SIGNED_BLOCK, unfinished, CHECKED_BLOCK])) is None
+    assert decode_code_execution_segment(
+        encode_thinking_blocks([SIGNED_BLOCK, unfinished, BASH_RUN, BASH_RUN_RESULT, CHECKED_BLOCK])
+    ) == (SIGNED_BLOCK, BASH_RUN, BASH_RUN_RESULT, CHECKED_BLOCK)

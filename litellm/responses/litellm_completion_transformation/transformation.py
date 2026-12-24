@@ -189,6 +189,7 @@ from litellm.types.utils import (
 )
 
 from .client_tool_search import client_tool_search_chat_tool
+from .code_execution_steps import WrittenPiece, code_execution_blocks, turn_in_written_order
 from .compaction_items import (
     carries_only_compaction,
     compaction_output_item,
@@ -214,6 +215,7 @@ from .custom_tools import (
     without_malformed_tool_flags,
 )
 from .reasoning_items import (
+    decode_code_execution_segment,
     decode_late_hosted_tool_results,
     decode_thinking_blocks,
     encode_thinking_blocks,
@@ -279,6 +281,19 @@ class _EchoedResponsesRequestParams(TypedDict, total=False):
 
 
 _ECHOED_PARAMS_ADAPTER: Final = TypeAdapter(_EchoedResponsesRequestParams)
+
+
+def _is_thinking_block(block: Mapping[str, object]) -> bool:
+    return block.get("type") in ("thinking", "redacted_thinking")
+
+
+def _holds_code_steps(written: Sequence[WrittenPiece]) -> bool:
+    blocks: Final = chain.from_iterable(piece.blocks for piece in written)
+    return any(block.get("type") == "server_tool_use" for block in blocks)
+
+
+def _blocks_after_texts(texts: int, piece: WrittenPiece) -> tuple[tuple[int, Mapping[str, object]], ...]:
+    return tuple((texts, block) for block in piece.blocks)
 
 
 def _is_echoable(name: str, value: object) -> bool:
@@ -952,10 +967,31 @@ def _is_unreplayed_tool_step(input_item: Mapping[str, object]) -> bool:
     )
 
 
+def _unwrapped_encrypted_content(input_item: Mapping[str, object]) -> object:
+    encrypted_content: Final = input_item.get("encrypted_content")
+    if not isinstance(encrypted_content, str):
+        return encrypted_content
+    return ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(encrypted_content)[1]
+
+
+def _code_step_ids_replayed_by_reasoning(input_items: Sequence[Mapping[str, object]]) -> frozenset[object]:
+    segments: Final = (
+        decode_code_execution_segment(_unwrapped_encrypted_content(item))
+        for item in input_items
+        if item.get("type") == "reasoning"
+    )
+    blocks: Final = chain.from_iterable(segment or () for segment in segments)
+    return frozenset(block.get("id") for block in blocks if block.get("type") == "server_tool_use")
+
+
 def _turns_with_an_unreplayed_tool_step(
-    turns: Sequence[int], input_items: Sequence[Mapping[str, object]]
+    turns: Sequence[int], input_items: Sequence[Mapping[str, object]], replayed_step_ids: frozenset[object]
 ) -> frozenset[int]:
-    return frozenset(turn for turn, item in zip(turns, input_items, strict=True) if _is_unreplayed_tool_step(item))
+    return frozenset(
+        turn
+        for turn, item in zip(turns, input_items, strict=True)
+        if _is_unreplayed_tool_step(item) and item.get("id") not in replayed_step_ids
+    )
 
 
 def _is_reasoning_only_message(message: object) -> bool:
@@ -1914,6 +1950,9 @@ class LiteLLMCompletionResponsesConfig:
             request_input, context_management
         ) and provider_takes_compaction_blocks(model, custom_llm_provider)
         numbered_input: Final = request_input if caller_input is None else caller_input
+        builds_anthropic_request: Final = chat_config_builds_anthropic_request(
+            _resolved_chat_config(model, custom_llm_provider)
+        )
         input_messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=request_input,
             responses_api_request=responses_api_request,
@@ -1928,9 +1967,8 @@ class LiteLLMCompletionResponsesConfig:
             route_fills_empty_user_turns=partial(
                 target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
             ),
-            keep_tool_references=chat_config_builds_anthropic_request(
-                _resolved_chat_config(model, custom_llm_provider)
-            ),
+            keep_tool_references=builds_anthropic_request,
+            replay_code_execution=builds_anthropic_request,
         )
         converted_messages: Final = (
             input_messages
@@ -2038,6 +2076,7 @@ class LiteLLMCompletionResponsesConfig:
         route_fills_empty_user_turns: Callable[[], bool] | None = None,
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
+        replay_code_execution: bool = False,
         request_has_remote_mcp: bool | None = None,
     ) -> list[
         AllMessageValues
@@ -2086,6 +2125,11 @@ class LiteLLMCompletionResponsesConfig:
         turns it off to convert one output alone when an earlier input item
         already carries that call, so the output reads as it does in the whole
         request.
+
+        ``replay_code_execution`` belongs to callers whose target builds an
+        Anthropic request: a reasoning item holding Claude's code execution steps
+        then goes back as the thinking blocks and steps in the order Claude wrote
+        them. Everyone else gets its thinking blocks alone.
         """
         messages: list[
             AllMessageValues
@@ -2126,6 +2170,7 @@ class LiteLLMCompletionResponsesConfig:
             member_name=member_name,
             keep_tool_references=keep_tool_references,
             use_tool_call_cache=use_tool_call_cache,
+            replay_code_execution=replay_code_execution,
             request_has_remote_mcp=(
                 any(tool.get("type") == "mcp" for tool in request_tools or ())
                 if request_has_remote_mcp is None
@@ -2370,6 +2415,7 @@ class LiteLLMCompletionResponsesConfig:
         member_name: Callable[[str, str], str] = chat_member_name,
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
+        replay_code_execution: bool = False,
         request_has_remote_mcp: bool = False,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
@@ -2406,7 +2452,11 @@ class LiteLLMCompletionResponsesConfig:
                 if not replay_reasoning
                 else frozenset(turns)
                 if request_has_remote_mcp
-                else _turns_with_an_unreplayed_tool_step(turns, input_items)
+                else _turns_with_an_unreplayed_tool_step(
+                    turns,
+                    input_items,
+                    _code_step_ids_replayed_by_reasoning(input_items) if replay_code_execution else frozenset(),
+                )
             )
             for turn, _input in zip(turns, input_items, strict=True):
                 chat_completion_messages = (
@@ -2420,6 +2470,7 @@ class LiteLLMCompletionResponsesConfig:
                         member_name=member_name,
                         keep_tool_references=keep_tool_references,
                         use_tool_call_cache=use_tool_call_cache,
+                        replay_code_execution=replay_code_execution,
                     )
                 )
 
@@ -2624,11 +2675,15 @@ class LiteLLMCompletionResponsesConfig:
                 for tool_call in parts_of(_tool_calls(msg))
             )
 
+        def _replays_code_execution_segment(msg: object) -> bool:
+            parts: Final = as_object_list(_content(msg)) or ()
+            return any(message_field(part, "type") == "server_tool_use" for part in parts)
+
         def _calls_only_client_tools(msg: object) -> bool:
             call_ids: Final = tuple(
                 str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg))
             )
-            content: Final = _content(msg)
+            content: Final = None if _replays_code_execution_segment(msg) else _content(msg)
             texts: Final = (
                 (content,)
                 if isinstance(content, (str, type(None)))
@@ -2720,7 +2775,7 @@ class LiteLLMCompletionResponsesConfig:
             Every thinking block of such a turn is replayed, as the tool calls need.
             """
             return (
-                _thinking_follows_in_turn(index)
+                (_thinking_follows_in_turn(index) or _code_execution_segment_follows(index))
                 and not _tool_calls(messages[index])
                 and runs_end_in_client_tool_calls[index]
             )
@@ -2728,6 +2783,10 @@ class LiteLLMCompletionResponsesConfig:
         def _thinking_follows_in_turn(index: int) -> bool:
             following: Final = messages[index + 1] if index + 1 < len(messages) else None
             return _role(following) == "assistant" and _thinking_blocks(following) is not None
+
+        def _code_execution_segment_follows(index: int) -> bool:
+            following: Final = messages[index + 1] if index + 1 < len(messages) else None
+            return _role(following) == "assistant" and _replays_code_execution_segment(following)
 
         def _is_blank_text_between_thinking(index: int, msg: object) -> bool:
             content: Final = _content(msg)
@@ -3153,6 +3212,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         late_hosted_tool_results: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
+        replay_code_execution: bool = False,
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         Transform a Responses API input item into a Chat Completion message
@@ -3259,20 +3319,7 @@ class LiteLLMCompletionResponsesConfig:
                         ),
                     )
                 ]
-            reasoning_text = LiteLLMCompletionResponsesConfig._extract_reasoning_text_from_input_item(  # rebind-ok: extraction result
-                input_item
-            )
-            thinking_blocks = LiteLLMCompletionResponsesConfig._decode_thinking_blocks_from_input_item(  # rebind-ok: extraction result
-                input_item
-            )
-            if not reasoning_text and not thinking_blocks:
-                return []
-            return [
-                LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
-                    reasoning_text=reasoning_text,
-                    thinking_blocks=thinking_blocks,
-                )
-            ]
+            return list(LiteLLMCompletionResponsesConfig._replayed_reasoning_item(input_item, replay_code_execution))
         else:
             content: Final[object] = input_item.get("content")
             # Handle None content: Responses API allows None content, but GenericChatCompletionMessage requires content
@@ -3280,6 +3327,26 @@ class LiteLLMCompletionResponsesConfig:
             if content is None:
                 return []
             return [LiteLLMCompletionResponsesConfig._transform_responses_api_message_item(input_item, content)]
+
+    @staticmethod
+    def _replayed_reasoning_item(
+        input_item: Mapping[str, object], replay_code_execution: bool
+    ) -> tuple[GenericChatCompletionMessage | ChatCompletionResponseMessage, ...]:
+        code_execution_segment: Final = (
+            decode_code_execution_segment(_unwrapped_encrypted_content(input_item)) if replay_code_execution else None
+        )
+        if code_execution_segment is not None:
+            return (GenericChatCompletionMessage(role="assistant", content=list(code_execution_segment)),)
+        reasoning_text: Final = LiteLLMCompletionResponsesConfig._extract_reasoning_text_from_input_item(input_item)
+        thinking_blocks: Final = LiteLLMCompletionResponsesConfig._decode_thinking_blocks_from_input_item(input_item)
+        if not reasoning_text and not thinking_blocks:
+            return ()
+        return (
+            LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
+                reasoning_text=reasoning_text,
+                thinking_blocks=thinking_blocks,
+            ),
+        )
 
     @staticmethod
     def _transform_compaction_item_to_chat_completion_messages(
@@ -3387,12 +3454,7 @@ class LiteLLMCompletionResponsesConfig:
         Returns None for anything this deployment did not write, so a genuinely
         opaque blob is still skipped rather than forwarded as garbage.
         """
-        encrypted_content: Final = input_item.get("encrypted_content")
-        decoded: Final = decode_thinking_blocks(
-            ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(encrypted_content)[1]
-            if isinstance(encrypted_content, str)
-            else encrypted_content
-        )
+        decoded: Final = decode_thinking_blocks(_unwrapped_encrypted_content(input_item))
         if decoded is None:
             return None
         return tuple(
@@ -4664,6 +4726,32 @@ class LiteLLMCompletionResponsesConfig:
         return []
 
     @staticmethod
+    def _written_pieces(message: Message) -> tuple[WrittenPiece, ...] | None:
+        content: Final = message.content
+        thinking_blocks: Final = tuple(
+            filter(None, map(as_str_mapping, as_object_list(getattr(message, "thinking_blocks", None)) or ()))
+        )
+        with_code_steps: Final = turn_in_written_order(
+            content or "", thinking_blocks, code_execution_blocks(message.provider_specific_fields)
+        )
+        if with_code_steps is not None:
+            return with_code_steps
+        written: Final = text_split_at_thinking_blocks(content, getattr(message, "thinking_blocks", None))
+        if written is None:
+            return None
+        return tuple(WrittenPiece(text=text, blocks=() if block is None else (block,)) for text, block in written)
+
+    @staticmethod
+    def _reasoning_item_for_code_steps(choice: Choices) -> GenericResponseOutputItem:
+        return GenericResponseOutputItem(
+            type="reasoning",
+            id=mint_reasoning_item_id(),
+            status=LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice),
+            role="assistant",
+            content=[],
+        )
+
+    @staticmethod
     def _reasoning_and_text_in_written_order(
         choices: Sequence[Choices],
         reasoning_items: Sequence[GenericResponseOutputItem],
@@ -4671,47 +4759,77 @@ class LiteLLMCompletionResponsesConfig:
     ) -> tuple[GenericResponseOutputItem, ...] | None:
         """
         A model can write thinking, text, thinking, text in one turn, and each
-        thinking block is signed over what came before it. Such a turn becomes
-        one reasoning item per run of thinking blocks and one message item per
-        text, in the order written, so a client that sends the output back
-        returns every block to its place. A block written after text keeps
-        ``text_offset`` as 0, since its text sits in the message items before it,
-        which tells the request builders it does not open the turn. ``None`` when
-        no thinking follows text.
+        thinking block is signed over what came before it, Claude's code execution
+        steps included. Such a turn becomes one reasoning item per run of thinking
+        blocks and code steps and one message item per text, in the order written,
+        so a client that sends the output back returns every block to its place.
+        A turn that ran code without thinking gets reasoning items that hold only
+        its code steps. A thinking block written after text keeps ``text_offset``
+        as 0, since its text sits in the message items before it, which tells the
+        request builders it does not open the turn. ``None`` when no thinking
+        follows text and the turn ran no code step.
         """
+        written: Final = LiteLLMCompletionResponsesConfig._written_pieces(choices[0].message) if choices else None
+        if written is None:
+            return None
         match reasoning_items, message_items:
             case [reasoning], [
                 GenericResponseOutputItem(content=[OutputText() as output_text, *other_parts]) as message
             ]:
-                pass
+                return LiteLLMCompletionResponsesConfig._items_in_written_order(
+                    written, reasoning, message, output_text.annotations or (), other_parts
+                )
+            case [reasoning], [] if not any(piece.text for piece in written):
+                return LiteLLMCompletionResponsesConfig._items_in_written_order(written, reasoning, None, (), ())
+            case [], [GenericResponseOutputItem(content=[OutputText() as output_text, *other_parts]) as message] if (
+                _holds_code_steps(written)
+            ):
+                return LiteLLMCompletionResponsesConfig._items_in_written_order(
+                    written,
+                    LiteLLMCompletionResponsesConfig._reasoning_item_for_code_steps(choices[0]),
+                    message,
+                    output_text.annotations or (),
+                    other_parts,
+                )
+            case [], [] if _holds_code_steps(written) and not any(piece.text for piece in written):
+                return LiteLLMCompletionResponsesConfig._items_in_written_order(
+                    written, LiteLLMCompletionResponsesConfig._reasoning_item_for_code_steps(choices[0]), None, (), ()
+                )
             case _:
                 return None
-        chat_message: Final = choices[0].message
-        written: Final = text_split_at_thinking_blocks(
-            chat_message.content, getattr(chat_message, "thinking_blocks", None)
+
+    @staticmethod
+    def _items_in_written_order(
+        written: Sequence[WrittenPiece],
+        reasoning: GenericResponseOutputItem,
+        message: GenericResponseOutputItem | None,
+        annotations: Sequence[GenericResponseOutputItemContentAnnotation],
+        other_parts: Sequence[OutputText | ResponseOutputRefusal],
+    ) -> tuple[GenericResponseOutputItem, ...]:
+        texts: Final = tuple(piece.text for piece in written if piece.text)
+        counted_blocks: Final = tuple(
+            chain.from_iterable(
+                map(_blocks_after_texts, accumulate(1 if piece.text else 0 for piece in written), written)
+            )
         )
-        if written is None:
-            return None
-        texts: Final = tuple(text for text, _ in written if text)
-        text_counts: Final = tuple(accumulate(1 if text else 0 for text, _ in written))
         blocks_by_text_count: Final = MappingProxyType(
             {
-                texts_before: tuple(block for _, (_, block) in run if block is not None)
-                for texts_before, run in groupby(zip(text_counts, written), key=lambda counted: counted[0])
+                texts_before: tuple(block for _, block in run)
+                for texts_before, run in groupby(counted_blocks, key=lambda counted: counted[0])
             }
         )
         runs: Final = tuple(
             tuple(
                 {
                     **{key: value for key, value in block.items() if key != "text_offset"},
-                    **({"text_offset": 0} if texts_before else {}),
+                    **({"text_offset": 0} if texts_before and _is_thinking_block(block) else {}),
                 }
                 for block in blocks_by_text_count.get(texts_before, ())
             )
             for texts_before in range(len(texts) + 1)
         )
         first_run: Final = next(index for index, run in enumerate(runs) if run)
-        parts_after_last_thinking: Final = bool(other_parts) and not written[-1][0]
+        parts_after_last_thinking: Final = bool(other_parts) and not written[-1].text
         late_results: Final = decode_late_hosted_tool_results(getattr(reasoning, "encrypted_content", None))
         reasoning_by_run: Final = tuple(
             reasoning.model_copy(
@@ -4723,25 +4841,30 @@ class LiteLLMCompletionResponsesConfig:
                         if text
                     ],
                     "encrypted_content": encode_thinking_blocks(run, late_results if index == first_run else ()),
+                    **({} if any(map(_is_thinking_block, run)) else {"summary": []}),
                 }
             )
             for index, run in enumerate(runs)
         )
-        messages: Final = tuple(
-            message.model_copy(
-                update={
-                    "id": message.id if index == 0 else f"msg_{uuid.uuid4()}",
-                    "content": [
-                        OutputText(
-                            type="output_text",
-                            text=text,
-                            annotations=output_text.annotations if index == len(texts) - 1 else [],
-                        ),
-                        *(other_parts if index == len(texts) - 1 and not parts_after_last_thinking else ()),
-                    ],
-                }
+        messages: Final = (
+            ()
+            if message is None
+            else tuple(
+                message.model_copy(
+                    update={
+                        "id": message.id if index == 0 else f"msg_{uuid.uuid4()}",
+                        "content": [
+                            OutputText(
+                                type="output_text",
+                                text=text,
+                                annotations=list(annotations) if index == len(texts) - 1 else [],
+                            ),
+                            *(other_parts if index == len(texts) - 1 and not parts_after_last_thinking else ()),
+                        ],
+                    }
+                )
+                for index, text in enumerate(texts)
             )
-            for index, text in enumerate(texts)
         )
         return (
             *chain.from_iterable(
@@ -4750,7 +4873,7 @@ class LiteLLMCompletionResponsesConfig:
             ),
             *(
                 (message.model_copy(update={"id": f"msg_{uuid.uuid4()}", "content": [*other_parts]}),)
-                if parts_after_last_thinking
+                if message is not None and parts_after_last_thinking
                 else ()
             ),
         )

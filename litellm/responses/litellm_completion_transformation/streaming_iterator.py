@@ -32,6 +32,13 @@ from litellm.llms.anthropic.common_utils import (
 from litellm.llms.anthropic.messages.native.utils import openai_chat_refusal_text
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, close_async_stream, first_output_arrived
 from litellm.main import stream_chunk_builder
+from litellm.responses.litellm_completion_transformation.code_execution_steps import (
+    CodeExecutionBlock,
+    blocks_in_written_order,
+    code_execution_blocks,
+    code_execution_positions,
+    complete_position,
+)
 from litellm.responses.litellm_completion_transformation.compaction_items import compaction_output_item
 from litellm.responses.litellm_completion_transformation.compaction_trigger import CompactionSummaryStream
 from litellm.responses.litellm_completion_transformation.custom_tools import (
@@ -64,6 +71,7 @@ from litellm.responses.streaming_iterator import (
     stamp_responses_usage_cost,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.types.llms.anthropic import CODE_EXECUTION_POSITIONS_FIELD
 from litellm.types.llms.openai import (
     PART_UNION_TYPES,
     BaseLiteLLMOpenAIResponseObject,
@@ -294,6 +302,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._closed_message_ids: list[str] = []  # mutable-ok: grows once per closed message item
         self._closed_reasoning_ids: list[str] = []  # mutable-ok: grows once per closed reasoning item
         self._closed_item_output_indexes: dict[str, int] = {}  # mutable-ok: grows once per closed item
+        self._code_steps_seen: int = 0
+        self._unplaced_code_steps: tuple[str, ...] = ()
+        self._open_reasoning_code_steps: tuple[str, ...] = ()
+        self._streamed_code_step_cuts: Mapping[str, int] = MappingProxyType({})
         self._accumulated_provider_specific_fields: dict[str, object] = {}
         request_tools: Final = self.responses_api_request.get("tools")
         self._custom_tool_names: set[str] = extract_custom_tool_names(request_tools)
@@ -1190,6 +1202,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             )
         ):
             return
+        self._close_open_message()
+
+    def _close_open_message(self) -> None:
         item_id: Final = self._message_item_id()
         output_index: Final = self._message_index()
         text: Final = "".join(self._open_message_text_parts)
@@ -1247,38 +1262,158 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._reasoning_done_emitted = False
         self._accumulated_reasoning_content_parts = []
         self._reasoning_first_chunk = len(self.collected_chat_completion_chunks)
+        self._open_reasoning_code_steps = ()
         self.sent_output_item_added_event = False
+
+    def _place_arrived_code_steps(self) -> None:
+        """
+        Claude signs a thinking block over the code execution steps written
+        before it, and reads a turn without a step it ran as one that never ran
+        it, so every step goes back once at its place. A step joins the reasoning
+        item open where it was written, or closes the open message and waits for
+        what Claude writes next: thinking it joins, or anything else, before which
+        it goes out as a reasoning item of its own.
+        """
+        positions: Final = code_execution_positions(self._accumulated_provider_specific_fields)
+        arrived: Final = positions[self._code_steps_seen :]
+        self._code_steps_seen = len(positions)
+        for position in arrived:
+            self._place_code_step(position["id"])
+
+    def _place_code_step(self, step_id: str) -> None:
+        if self._reasoning_active and not self._reasoning_done_emitted:
+            self._open_reasoning_code_steps = (*self._open_reasoning_code_steps, step_id)
+            self._record_streamed_code_steps((step_id,))
+            return
+        if self.sent_content_part_added_event:
+            self._close_open_message()
+        self._unplaced_code_steps = (*self._unplaced_code_steps, step_id)
+
+    def _record_streamed_code_steps(self, step_ids: Sequence[str]) -> None:
+        self._streamed_code_step_cuts = MappingProxyType(
+            {**self._streamed_code_step_cuts, **dict.fromkeys(step_ids, self._closed_message_text_length)}
+        )
+
+    def _take_unplaced_code_steps(self) -> tuple[str, ...]:
+        steps: Final = self._unplaced_code_steps
+        self._unplaced_code_steps = ()
+        return steps
+
+    def _move_code_steps_into_opening_reasoning(self, chunk: ModelResponseStream) -> None:
+        if (
+            self._reasoning_active
+            or self.sent_message_item_added_event
+            or not _delta_opens_reasoning(_first_delta(chunk))
+        ):
+            return
+        if self._unplaced_code_steps:
+            self.sent_output_item_added_event = False
+        self._open_reasoning_code_steps = self._take_unplaced_code_steps()
+        self._record_streamed_code_steps(self._open_reasoning_code_steps)
+
+    def _queue_code_steps_before_the_next_item(self, chunk: ModelResponseStream) -> None:
+        delta: Final = _first_delta(chunk)
+        opens_an_item: Final = delta is not None and bool(
+            delta.content or delta.tool_calls or openai_chat_refusal_text(delta) is not None
+        )
+        if opens_an_item:
+            self._queue_code_steps_of_their_own()
+
+    def _queue_code_steps_of_their_own(self) -> None:
+        if not self._unplaced_code_steps:
+            return
+        step_ids: Final = self._take_unplaced_code_steps()
+        self._record_streamed_code_steps(step_ids)
+        item_id: Final = mint_reasoning_item_id()
+        output_index: Final = self._allocate_output_index()
+        self._pending_response_events.extend(
+            (
+                OutputItemAddedEvent(
+                    type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
+                    output_index=output_index,
+                    item=BaseLiteLLMOpenAIResponseObject.model_validate(
+                        {"id": item_id, "type": "reasoning", "status": "in_progress", "summary": None}
+                    ),
+                ),
+                OutputItemDoneEvent(
+                    type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+                    output_index=output_index,
+                    item=BaseLiteLLMOpenAIResponseObject.model_validate(
+                        {
+                            "id": item_id,
+                            "type": "reasoning",
+                            "summary": [],
+                            "encrypted_content": encode_thinking_blocks(
+                                blocks_in_written_order((), self._code_blocks_of(step_ids))
+                            ),
+                        }
+                    ),
+                ),
+            )
+        )
+        self._closed_item_output_indexes[item_id] = output_index
+        self._closed_reasoning_ids.append(item_id)
+
+    def _code_blocks_of(self, step_ids: Sequence[str]) -> tuple[CodeExecutionBlock, ...]:
+        return tuple(
+            code
+            for code in code_execution_blocks(self._accumulated_provider_specific_fields)
+            if code.step_id in step_ids
+        )
 
     def _split_where_the_stream_split(self, response: ModelResponse) -> ModelResponse:
         """
-        The terminal output splits a message at each thinking block's ``text_offset``.
-        Moves every offset to where this stream closed a message, and drops it when
-        the stream closed none there, so the terminal items are the items streamed.
+        The terminal output splits a message at each thinking block's ``text_offset``
+        and each code execution step's place. Moves every offset to where this stream
+        closed a message, and drops it when the stream closed none there, and keeps
+        only the code steps the stream put in a reasoning item, at the place it put
+        them, so the terminal items are the items streamed.
         """
         choice: Final = response.choices[0] if response.choices else None
         blocks: Final = tuple(
             filter(None, map(as_str_mapping, attribute_items(getattr(choice, "message", None), "thinking_blocks")))
         )
-        if not isinstance(choice, Choices) or not any("text_offset" in block for block in blocks):
+        if not isinstance(choice, Choices):
             return response
+        thinking_update: Final = (
+            {"thinking_blocks": list(self._thinking_where_the_stream_split(blocks))}
+            if any("text_offset" in block for block in blocks)
+            else {}
+        )
+        code_step_update: Final = self._code_steps_where_the_stream_put_them(choice.message.provider_specific_fields)
+        if not thinking_update and not code_step_update:
+            return response
+        message: Final = choice.message.model_copy(update={**thinking_update, **code_step_update})
+        return response.model_copy(
+            update={"choices": [choice.model_copy(update={"message": message}), *response.choices[1:]]}
+        )
+
+    def _thinking_where_the_stream_split(
+        self, blocks: Sequence[Mapping[str, object]]
+    ) -> tuple[Mapping[str, object], ...]:
         cuts: Final = (0, *self._closed_message_text_lengths)
         streamed: Final = tuple(
             cuts[max(bisect_right(cuts, _int_or_zero(block.get("text_offset"))) - 1, 0)] for block in blocks
         )
-        message: Final = choice.message.model_copy(
-            update={
-                "thinking_blocks": [
-                    {
-                        **{key: value for key, value in block.items() if key != "text_offset"},
-                        **({"text_offset": cut} if cut else {}),
-                    }
-                    for block, cut in zip(blocks, streamed)
-                ]
+        return tuple(
+            {
+                **{key: value for key, value in block.items() if key != "text_offset"},
+                **({"text_offset": cut} if cut else {}),
             }
+            for block, cut in zip(blocks, streamed)
         )
-        return response.model_copy(
-            update={"choices": [choice.model_copy(update={"message": message}), *response.choices[1:]]}
-        )
+
+    def _code_steps_where_the_stream_put_them(self, provider_specific_fields: object) -> Mapping[str, object]:
+        positions: Final = code_execution_positions(provider_specific_fields)
+        fields: Final = as_str_mapping(provider_specific_fields)
+        if not positions or fields is None:
+            return {}
+        streamed: Final = [
+            complete_position(position, order, self._streamed_code_step_cuts[position["id"]])
+            for order, position in enumerate(positions)
+            if position["id"] in self._streamed_code_step_cuts
+        ]
+        return {"provider_specific_fields": {**fields, CODE_EXECUTION_POSITIONS_FIELD: streamed}}
 
     def create_output_text_done_event(self, litellm_complete_object: ModelResponse) -> OutputTextDoneEvent:
         if self._cached_item_id is None:
@@ -1363,16 +1498,35 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             ],
         )
         thinking_blocks: Final = (ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ()) if chunks else ()
+        marked_thinking: Final = [
+            {
+                **{key: value for key, value in block.items() if key != "text_offset"},
+                **({"text_offset": 0} if self._follows_a_closed_message(block) else {}),
+            }
+            for block in thinking_blocks
+        ]
+        code_blocks: Final = self._code_blocks_of(self._open_reasoning_code_steps)
         return encode_thinking_blocks(
-            [
-                {
-                    **{key: value for key, value in block.items() if key != "text_offset"},
-                    **({"text_offset": 0} if self._follows_a_closed_message(block) else {}),
-                }
-                for block in thinking_blocks
-            ],
+            (
+                blocks_in_written_order(
+                    tuple(enumerate(marked_thinking, start=self._thinking_blocks_before_reasoning())), code_blocks
+                )
+                if code_blocks
+                else marked_thinking
+            ),
             self._late_hosted_tool_results(),
         )
+
+    def _thinking_blocks_before_reasoning(self) -> int:
+        chunks: Final = cast(  # cast-ok: the collected chunks are model_dump snapshots of ModelResponseStream
+            "list[_ThinkingChunk]",
+            [
+                chunk
+                for chunk in self.collected_chat_completion_chunks[: self._reasoning_first_chunk]
+                if chunk.get("choices")
+            ],
+        )
+        return len((ChunkProcessor(chunks).get_combined_thinking_content(chunks) or ()) if chunks else ())
 
     def _follows_a_closed_message(self, block: Mapping[str, object]) -> bool:
         return any(0 < cut <= _int_or_zero(block.get("text_offset")) for cut in self._closed_message_text_lengths)
@@ -1523,6 +1677,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if not self.litellm_model_response or isinstance(self.litellm_model_response, TextCompletionResponse):
             self.litellm_model_response = self._with_compaction_summary(self.create_litellm_model_response())
         if self.litellm_model_response:
+            self._queue_code_steps_of_their_own()
             self._queue_compaction_item_added()
             self._queue_compaction_item_done()
             self._queue_held_annotations()
@@ -1698,7 +1853,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                                 self._reserve_web_search_indexes(src)
                                 self._queue_arrived_tool_search_outputs()
                         self._queue_web_search_calls_opening_the_output(chunk)
+                        self._place_arrived_code_steps()
                         self._queue_reasoning_written_after_text(chunk)
+                        self._move_code_steps_into_opening_reasoning(chunk)
+                        self._queue_code_steps_before_the_next_item(chunk)
                         self._ensure_output_item_for_chunk(chunk)
                         # Proceed to transformation
                         self.collected_chat_completion_chunks.append(
@@ -1765,7 +1923,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             self._reserve_web_search_indexes(src)
                             self._queue_arrived_tool_search_outputs()
                     self._queue_web_search_calls_opening_the_output(chunk)
+                    self._place_arrived_code_steps()
                     self._queue_reasoning_written_after_text(chunk)
+                    self._move_code_steps_into_opening_reasoning(chunk)
+                    self._queue_code_steps_before_the_next_item(chunk)
                     self._ensure_output_item_for_chunk(chunk)
                     # Always snapshot before returning any pending events so that
                     # finish_reason (e.g. content_filter) is captured even when

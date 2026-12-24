@@ -98,11 +98,14 @@ from litellm.llms.base_llm.chat.transformation import REQUEST_PARAMS, BaseConfig
 from litellm.types.llms.anthropic import (
     ANTHROPIC_ADVISOR_TOOL_TYPE,
     ANTHROPIC_BETA_HEADER_VALUES,
+    ANTHROPIC_CODE_EXECUTION_RESULT_TYPES,
     ANTHROPIC_HOSTED_TOOLS,
     ANTHROPIC_TOOL_SEARCH_TOOL_TYPES,
+    CODE_EXECUTION_POSITIONS_FIELD,
     FIRST_PARTY_ANTHROPIC_API_PROVIDERS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
+    AnthropicCodeExecutionPosition,
     AnthropicCodeExecutionTool,
     AnthropicComputerTool,
     AnthropicHostedTools,
@@ -258,6 +261,40 @@ def _written_after_text(
             yield {**block, "text_offset": written}
         else:
             yield {**block, "text_offset": written}
+
+
+def _is_thinking_block(block: Mapping[str, object]) -> bool:
+    return block.get("type") in ("thinking", "redacted_thinking")
+
+
+def _is_server_tool_block(block: Mapping[str, object]) -> bool:
+    block_type: Final = block.get("type")
+    return block_type == "server_tool_use" or (isinstance(block_type, str) and block_type.endswith("_tool_result"))
+
+
+def _code_execution_positions(completion_response: Mapping[str, object]) -> tuple[AnthropicCodeExecutionPosition, ...]:
+    content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
+    text_before: Final = tuple(accumulate(content, _text_length_through, initial=0))
+    thinking_before: Final = tuple(accumulate((int(_is_thinking_block(block)) for block in content), initial=0))
+    server_blocks_before: Final = tuple(accumulate((int(_is_server_tool_block(block)) for block in content), initial=0))
+    result_at: Final = {
+        block.get("tool_use_id"): index
+        for index, block in enumerate(content)
+        if block.get("type") in ANTHROPIC_CODE_EXECUTION_RESULT_TYPES
+    }
+    return tuple(
+        AnthropicCodeExecutionPosition(
+            id=str(block["id"]),
+            text_offset=text_before[index],
+            thinking_offset=thinking_before[index],
+            block_offset=server_blocks_before[index],
+            result_text_offset=text_before[result],
+            result_thinking_offset=thinking_before[result],
+            result_block_offset=server_blocks_before[result],
+        )
+        for index, block in enumerate(content)
+        if block.get("type") == "server_tool_use" and (result := result_at.get(block.get("id"))) is not None
+    )
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
@@ -3880,6 +3917,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         if tool_results is not None:
             provider_specific_fields["tool_results"] = tool_results
+
+        code_execution_positions: Final = _code_execution_positions(completion_response)
+        if code_execution_positions:
+            provider_specific_fields[CODE_EXECUTION_POSITIONS_FIELD] = list(code_execution_positions)
 
         container: Final = completion_response.get("container")
         container_fields: Final[Mapping[str, object] | None] = container if isinstance(container, dict) else None

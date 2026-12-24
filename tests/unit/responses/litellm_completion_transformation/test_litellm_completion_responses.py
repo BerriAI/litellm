@@ -6133,7 +6133,11 @@ def test_anthropic_code_execution_is_never_a_client_function_call_on_responses()
         )
     )
 
-    assert [(item.type, getattr(item, "call_id", item.id)) for item in response.output if item.type != "message"] == [
+    assert [
+        (item.type, getattr(item, "call_id", item.id))
+        for item in response.output
+        if item.type not in ("message", "reasoning")
+    ] == [
         ("code_interpreter_call", "srvtoolu_01Bash"),
         ("function_call", "toolu_01Weather"),
     ]

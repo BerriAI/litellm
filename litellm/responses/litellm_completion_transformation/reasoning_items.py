@@ -6,6 +6,7 @@ from typing import Final
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from litellm.responses.litellm_completion_transformation.code_execution_steps import is_code_execution_result
 from litellm.responses.utils import ResponsesAPIRequestUtils
 
 REASONING_ITEM_ID_PREFIX: Final = "rs_"
@@ -32,6 +33,14 @@ def is_hosted_tool_result(block: Mapping[str, object]) -> bool:
     return block.get("type") in _HOSTED_TOOL_RESULT_TYPES and isinstance(block.get("tool_use_id"), str)
 
 
+def _is_server_tool_use(block: Mapping[str, object]) -> bool:
+    return block.get("type") == "server_tool_use" and isinstance(block.get("id"), str)
+
+
+def _is_written_block(block: Mapping[str, object]) -> bool:
+    return is_verifiable_thinking_block(block) or _is_server_tool_use(block) or is_code_execution_result(block)
+
+
 def encode_thinking_blocks(
     thinking_blocks: Sequence[Mapping[str, object]],
     late_hosted_tool_results: Sequence[Mapping[str, object]] = (),
@@ -39,10 +48,12 @@ def encode_thinking_blocks(
     """
     A hosted tool result that arrives a response after its ``server_tool_use`` rides
     along, since a client resends this field untouched and a ``web_search_call``
-    item has no field for the result.
+    item has no field for the result. Claude's code execution steps keep their
+    place among the thinking blocks, since a ``code_interpreter_call`` item cannot
+    hold Claude's exact step.
     """
     preserved: Final = [
-        *(block for block in thinking_blocks if is_verifiable_thinking_block(block)),
+        *filter(_is_written_block, thinking_blocks),
         *filter(is_hosted_tool_result, late_hosted_tool_results),
     ]
     return json.dumps(preserved, separators=(",", ":")) if preserved else None
@@ -78,6 +89,29 @@ def decode_late_hosted_tool_results(encrypted_content: object) -> tuple[Mapping[
         block
         for block in map(_json_object, _json_members(encrypted_content))
         if block is not None and is_hosted_tool_result(block)
+    )
+
+
+def _is_finished_code_step(block: Mapping[str, object], finished_ids: frozenset[object]) -> bool:
+    if _is_server_tool_use(block):
+        return block.get("id") in finished_ids
+    return is_code_execution_result(block) and block.get("tool_use_id") in finished_ids
+
+
+def decode_code_execution_segment(encrypted_content: object) -> tuple[Mapping[str, object], ...] | None:
+    """
+    The thinking blocks and code execution steps of ``encrypted_content`` in the
+    order Claude wrote them, or ``None`` when it holds no finished code step.
+    """
+    blocks: Final = tuple(filter(None, map(_json_object, _json_members(encrypted_content))))
+    result_ids: Final = frozenset(block.get("tool_use_id") for block in blocks if is_code_execution_result(block))
+    finished_ids: Final = frozenset(
+        block.get("id") for block in blocks if _is_server_tool_use(block) and block.get("id") in result_ids
+    )
+    if not finished_ids:
+        return None
+    return tuple(
+        block for block in blocks if is_verifiable_thinking_block(block) or _is_finished_code_step(block, finished_ids)
     )
 
 
@@ -136,6 +170,7 @@ def _is_minted(fields: Mapping[str, object]) -> bool:
         is_minted_reasoning_item_id(fields.get("id"))
         or decode_thinking_blocks(fields.get("encrypted_content")) is not None
         or bool(decode_late_hosted_tool_results(fields.get("encrypted_content")))
+        or decode_code_execution_segment(fields.get("encrypted_content")) is not None
     )
 
 
