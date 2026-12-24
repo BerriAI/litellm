@@ -20,7 +20,7 @@ from e2e_config import CHEAP_OPENAI_MODEL, unique_marker
 from e2e_http import require_successful_call, unwrap
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 from lifecycle import ResourceManager
-from models import ChatResponse, KeyGenerateBody, SpendLogRow
+from models import AnthropicErrorEvent, ChatResponse, KeyGenerateBody, SpendLogRow
 from passthrough_client import (
     AnthropicTool,
     GeminiFunctionDeclaration,
@@ -294,8 +294,9 @@ class TestPassthroughModelAllowlist:
             "a key restricted to gemini-3.8-flash must be denied a claude passthrough call the way Anthropic "
             f"answers an unavailable model, got {result.status_code}: {result.body[:300]}"
         )
-        assert '"type":"not_found_error"' in result.body, result.body[:300]
-        assert '"litellm_error_type":"key_model_access_denied"' in result.body, result.body[:300]
+        error = AnthropicErrorEvent.model_validate_json(result.body).error
+        assert error.type == "not_found_error", result.body[:300]
+        assert error.litellm_error_type == "key_model_access_denied", result.body[:300]
 
 
 class TestOpenAIPassthroughPrefix:
