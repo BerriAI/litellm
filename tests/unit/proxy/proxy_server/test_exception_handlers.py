@@ -1106,7 +1106,7 @@ async def test_a_missing_model_looked_up_by_an_anthropic_client_answers_the_anth
 
 
 @pytest.mark.asyncio
-async def test_a_skill_search_refusal_to_an_anthropic_client_keeps_its_litellm_error_code() -> None:
+async def test_a_skill_search_refusal_to_an_anthropic_client_reads_its_reason_and_keeps_its_error_code() -> None:
     detail: Final = {"error": "skill_search_not_configured", "message": "Skill search needs an embedding model"}
     request: Final = _make_request(path="/v1/skills", headers=_ANTHROPIC_VERSION)
 
@@ -1118,7 +1118,7 @@ async def test_a_skill_search_refusal_to_an_anthropic_client_keeps_its_litellm_e
         "type": "error",
         "error": {
             "type": "invalid_request_error",
-            "message": "skill_search_not_configured",
+            "message": "Skill search needs an embedding model",
             "provider_specific_fields": detail,
         },
     }
