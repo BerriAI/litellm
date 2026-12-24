@@ -3306,7 +3306,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             output_config=_OUTPUT_CONFIG_ADAPTER.validate_python(output_config),
             effort_model=capability_model or model,
             drops_unsupported=drop_params and (litellm.drop_params is True or capability_model is not None),
-            deployment=deployment_model_info(litellm_params) or {},
+            declared=self._declared_effort_flags(capability_model or model, litellm_params),
         )
         if sent is None:
             optional_params.pop("output_config", None)
@@ -3331,34 +3331,44 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             return declared
         return model if AnthropicModelInfo.is_mapped_model(model) else None
 
-    def _declared_effort_flag(self, model: str, key: str, deployment: Mapping[str, object]) -> bool:
+    def _declared_effort_flags(self, model: str, litellm_params: Mapping[str, object]) -> Mapping[str, bool]:
         provider: Final = self._resolved_provider
-        if deployment.get(key) is True:
-            return True
-        provider_row: Final = AnthropicModelInfo._get_model_capability(f"{provider}/{model}", key)
-        if provider_row is not None:
-            return provider_row
-        return AnthropicModelInfo._supports_model_capability(model, key, provider)
+        if AnthropicModelInfo.is_catalog_model(model, provider):
+            return MappingProxyType({})
+        deployment: Final = deployment_model_info(litellm_params) or {}
+        from_rows: Final = {
+            key: row
+            for key in EFFORT_CAPABILITY_KEYS
+            if (row := AnthropicModelInfo._get_model_capability(f"{provider}/{model}", key)) is not None
+        }
+        from_deployment: Final = {key: True for key in EFFORT_CAPABILITY_KEYS if deployment.get(key) is True}
+        return MappingProxyType({**from_rows, **from_deployment})
+
+    def _effort_flag(self, model: str, key: str, declared: Mapping[str, bool]) -> bool:
+        stated: Final = declared.get(key)
+        if stated is not None:
+            return stated
+        return AnthropicModelInfo._supports_model_capability(model, key, self._resolved_provider)
 
     def effort_accepted_after_transform(self, model: str, litellm_params: Mapping[str, object]) -> bool:
         effort_model: Final = self._effort_capability_model(model, litellm_params) or model
-        deployment: Final = deployment_model_info(litellm_params) or {}
-        return any(self._declared_effort_flag(effort_model, key, deployment) for key in EFFORT_CAPABILITY_KEYS)
+        declared: Final = self._declared_effort_flags(effort_model, litellm_params)
+        return any(self._effort_flag(effort_model, key, declared) for key in EFFORT_CAPABILITY_KEYS)
 
     def _drops_unsupported_output_config(
-        self, model: str, output_config: Mapping[str, object], deployment: Mapping[str, object]
+        self, model: str, output_config: Mapping[str, object], declared: Mapping[str, bool]
     ) -> bool:
         return any(key != "format" for key in output_config) and not any(
-            self._declared_effort_flag(model, key, deployment) for key in EFFORT_CAPABILITY_KEYS
+            self._effort_flag(model, key, declared) for key in EFFORT_CAPABILITY_KEYS
         )
 
-    def _declared_effort_gate(self, model: str, effort: str | None, deployment: Mapping[str, object]) -> str | None:
+    def _declared_effort_gate(self, model: str, effort: str | None, declared: Mapping[str, bool]) -> str | None:
         if effort == "max" and not (
-            self._declared_effort_flag(model, "supports_adaptive_thinking", deployment)
-            or self._declared_effort_flag(model, "supports_max_reasoning_effort", deployment)
+            self._effort_flag(model, "supports_adaptive_thinking", declared)
+            or self._effort_flag(model, "supports_max_reasoning_effort", declared)
         ):
             return f"effort='max' is not supported by this model. Got model: {model}"
-        if effort == "xhigh" and not self._declared_effort_flag(model, "supports_xhigh_reasoning_effort", deployment):
+        if effort == "xhigh" and not self._effort_flag(model, "supports_xhigh_reasoning_effort", declared):
             return f"effort='xhigh' is not supported by this model. Got model: {model}"
         return None
 
@@ -3368,9 +3378,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         output_config: Mapping[str, object],
         effort_model: str,
         drops_unsupported: bool,
-        deployment: Mapping[str, object],
+        declared: Mapping[str, bool],
     ) -> Mapping[str, object] | None:
-        if drops_unsupported and self._drops_unsupported_output_config(effort_model, output_config, deployment):
+        if drops_unsupported and self._drops_unsupported_output_config(effort_model, output_config, declared):
             litellm.verbose_logger.warning(DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING, effort_model)
             preserved_format: Final = output_config.get("format")
             return None if preserved_format is None else {"format": preserved_format}
@@ -3382,7 +3392,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 model=model,
                 llm_provider=self._resolved_provider,
             )
-        gate_error: Final = self._declared_effort_gate(effort_model, valid_effort, deployment)
+        gate_error: Final = self._declared_effort_gate(effort_model, valid_effort, declared)
         if gate_error is None:
             return output_config
         if not drops_unsupported:

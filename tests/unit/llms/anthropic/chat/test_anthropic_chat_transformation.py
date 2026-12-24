@@ -2876,6 +2876,45 @@ def test_provider_request_keeps_an_effort_the_deployment_model_info_enables(
     assert result.get("output_config") == {"effort": "low"}
 
 
+def test_anthropic_chat_request_global_drop_params_still_drops_effort_on_a_shipped_name_a_deployment_claims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "low"}},
+        litellm_params={"model_info": {"supports_output_config": True}},
+        headers={},
+    )
+
+    assert result.get("output_config") is None
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(AmazonAnthropicClaudeConfig(), "anthropic.claude-haiku-4-5-20251001-v1:0", id="bedrock_invoke"),
+        pytest.param(VertexAIAnthropicConfig(), "claude-haiku-4-5@20251001", id="vertex_ai"),
+    ],
+)
+def test_provider_request_still_strips_effort_on_a_shipped_name_a_deployment_claims(
+    config: AnthropicConfig, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"max_tokens": 100, "output_config": {"effort": "low"}},
+        litellm_params={"model_info": {"supports_output_config": True}},
+        headers={},
+    )
+
+    assert "output_config" not in result
+
+
 def test_vertex_anthropic_request_strips_an_effort_the_deployment_disables_despite_a_capable_base_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
