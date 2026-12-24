@@ -112,7 +112,17 @@ def _without_unplaceable_thinking(message: Message) -> Message:
         return message
     if text_split_at_thinking_blocks(message.content, thinking_blocks) is not None:
         return message
-    return message.model_copy(update={"thinking_blocks": None})
+    provider_fields: Final = as_str_mapping(attribute_or_none(message, "provider_specific_fields"))
+    return message.model_copy(
+        update={
+            "thinking_blocks": None,
+            **(
+                {"provider_specific_fields": {k: v for k, v in provider_fields.items() if k != "thinking_blocks"}}
+                if provider_fields is not None and "thinking_blocks" in provider_fields
+                else {}
+            ),
+        }
+    )
 
 
 def _normalize_redacted_tool_call_arguments(message: Message, custom_tool_names: frozenset[str] = frozenset()) -> None:
@@ -139,6 +149,32 @@ def _custom_tool_names_declared_in(proxy_server_request: Mapping[str, object] | 
     hoisted: Final = with_additional_tools_hoisted(proxy_server_request, drop_params=False)
     return frozenset(extract_custom_tool_names(as_object_list(hoisted.get("tools")))) | _custom_tool_names_loaded_in(
         proxy_server_request
+    )
+
+
+def _offers_remote_mcp(proxy_server_request: Mapping[str, object] | None) -> bool:
+    if proxy_server_request is None:
+        return False
+    hoisted: Final = with_additional_tools_hoisted(proxy_server_request, drop_params=False)
+    tools: Final = as_object_list(hoisted.get("tools")) or ()
+    return any((as_str_mapping(tool) or {}).get("type") == "mcp" for tool in tools)
+
+
+def _with_only_the_newest_thinking_block(message: Message) -> Message:
+    """Claude rejects thinking blocks resent side by side once the remote MCP step between them is gone."""
+    blocks: Final = as_object_list(getattr(message, "thinking_blocks", None)) or ()
+    if len(blocks) < 2 or not message.tool_calls:
+        return message
+    provider_fields: Final = as_str_mapping(getattr(message, "provider_specific_fields", None))
+    return message.model_copy(
+        update={
+            "thinking_blocks": list(blocks[-1:]),
+            **(
+                {"provider_specific_fields": {**provider_fields, "thinking_blocks": list(blocks[-1:])}}
+                if provider_fields is not None and provider_fields.get("thinking_blocks")
+                else {}
+            ),
+        }
     )
 
 
@@ -972,6 +1008,7 @@ class ResponsesSessionHandler:
             _custom_tool_names_declared_in(proxy_server_request_dict)
             if custom_tool_names is None
             else custom_tool_names,
+            _offers_remote_mcp(proxy_server_request_dict),
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -984,6 +1021,7 @@ class ResponsesSessionHandler:
                 replay_tool_search=True,
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
+                request_has_remote_mcp=_offers_remote_mcp(proxy_server_request_dict),
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(
@@ -1014,6 +1052,7 @@ class ResponsesSessionHandler:
         item_cache_control: bool,
         tool_call_provider_fields: bool,
         custom_tool_names: frozenset[str] = frozenset(),
+        request_has_remote_mcp: bool = False,
     ) -> Sequence[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -1035,6 +1074,7 @@ class ResponsesSessionHandler:
                 only_since_compaction=True,
                 replay_tool_search=True,
                 tool_names=tool_names,
+                request_has_remote_mcp=request_has_remote_mcp,
             )
         if not isinstance(stored_response, dict) or not stored_response:
             return ()
@@ -1047,7 +1087,8 @@ class ResponsesSessionHandler:
         )
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
-        return tuple(map(_without_unplaceable_thinking, chat_completion_messages))
+        stored: Final = tuple(map(_without_unplaceable_thinking, chat_completion_messages))
+        return tuple(map(_with_only_the_newest_thinking_block, stored)) if request_has_remote_mcp else stored
 
     @staticmethod
     async def get_proxy_server_request_from_spend_log(

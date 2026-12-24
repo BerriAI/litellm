@@ -4886,10 +4886,13 @@ class ManagedResponsesWebSocketHandler:
         """
         Main loop: accept ``response.create`` events sequentially and handle
         each one before waiting for the next message.
+
+        Each turn runs in its own task, so the request-scoped context a turn sets, such as how much of the cold
+        storage sign-in wait it used up, stays with that turn the way it stays with one HTTP request.
         """
         try:
             if self.first_message is not None and not await self._reject_buffer_first_frame(self.first_message):
-                await self._process_response_create(self.first_message)
+                await asyncio.create_task(self._process_response_create(self.first_message))
 
             while True:
                 try:
@@ -4898,7 +4901,7 @@ class ManagedResponsesWebSocketHandler:
                     verbose_logger.debug("ManagedResponsesWS: client disconnected: %s", exc)
                     break
 
-                await self._process_response_create(message, self.turn_admission)
+                await asyncio.create_task(self._process_response_create(message, self.turn_admission))
 
         except Exception as exc:
             verbose_logger.exception("ManagedResponsesWS: unexpected error: %s", exc)
