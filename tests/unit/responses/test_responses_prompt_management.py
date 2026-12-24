@@ -1089,9 +1089,9 @@ async def test_a_prompt_manager_editing_the_callers_extra_body_runs_once_and_lea
     )
 
 
-def _sets_transport_settings(in_place: bool) -> _ParamsRender:
+def _sets_transport_settings(in_place: bool, timeout: float | str) -> _ParamsRender:
     def render(params: dict[str, object]) -> dict[str, object]:
-        settings: Final = {"extra_headers": {"x-template": "on"}, "timeout": 7.0}
+        settings: Final = {"extra_headers": {"x-template": "on"}, "timeout": timeout}
         if not in_place:
             return {**params, **settings}
         params.update(settings)
@@ -1103,11 +1103,12 @@ def _sets_transport_settings(in_place: bool) -> _ParamsRender:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
 @pytest.mark.parametrize("in_place", [True, False], ids=["in_place", "returned"])
+@pytest.mark.parametrize("timeout", [7.0, "7"], ids=["number", "numeric_string"])
 async def test_the_headers_and_timeout_a_prompt_manager_sets_reach_the_provider(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, in_place: bool
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, in_place: bool, timeout: float | str
 ) -> None:
     request: Final = await _send_with_template(
-        respx_mock, monkeypatch, _sets_transport_settings(in_place), is_async, bridged=False
+        respx_mock, monkeypatch, _sets_transport_settings(in_place, timeout), is_async, bridged=False
     )
 
     assert (request.headers.get("x-template"), request.extensions["timeout"]["read"]) == ("on", 7.0)

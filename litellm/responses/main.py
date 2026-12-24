@@ -1025,9 +1025,10 @@ def _with_prompt_values(
 def _prompt_timeout(prompt_value: object, callers: float | httpx.Timeout | None) -> float | httpx.Timeout | None:
     if prompt_value is None:
         return callers
-    if isinstance(prompt_value, bool) or not isinstance(prompt_value, int | float | httpx.Timeout):
-        raise TypeError("The prompt manager set a timeout that is not a number")
-    return prompt_value
+    try:
+        return CompletionTimeout.as_limit(prompt_value)
+    except ValueError as error:
+        raise TypeError("The prompt manager set a timeout that is not a number") from error
 
 
 def _chat_bridge_prompt_kwargs(
