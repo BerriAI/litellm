@@ -6909,7 +6909,7 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
     hook_context: Final = view.pre_call_context
 
     assert isinstance(hook_context, dict)
-    assert hook_context["url"] == "http://proxy.test/anthropic/v1/messages?beta=true"
+    assert hook_context["url"] == "http://proxy.test/anthropic/v1/messages?beta=***REDACTED***"
     assert hook_context["method"] == "POST"
     assert hook_context["headers"]["x-moderate-images"] == "yes"
     assert virtual_key not in json.dumps(hook_context)
@@ -6927,13 +6927,13 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
 
 
 @pytest.mark.asyncio
-async def test_pass_through_pre_call_hook_url_hides_a_virtual_key_sent_as_the_key_query_param(
+async def test_pass_through_pre_call_hook_url_hides_every_query_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     virtual_key: Final = f"sk-{uuid.uuid4().hex}"
     request: Final = _client_json_request(
         "/gemini/v1beta/models/gemini-3.8-flash:generateContent",
-        f"alt=sse&key={virtual_key}".encode(),
+        f"alt=sse&key={virtual_key}&api_key={virtual_key}-upstream".encode(),
         [],
         {"contents": []},
     )
@@ -6946,7 +6946,7 @@ async def test_pass_through_pre_call_hook_url_hides_a_virtual_key_sent_as_the_ke
     hook_url: Final = httpx.URL(hook_context["url"])
     assert virtual_key not in hook_context["url"]
     assert hook_url.path == "/gemini/v1beta/models/gemini-3.8-flash:generateContent"
-    assert dict(hook_url.params) == {"alt": "sse", "key": REDACTED_HEADER_VALUE}
+    assert dict(hook_url.params) == {"alt": REDACTED_HEADER_VALUE, "key": REDACTED_HEADER_VALUE, "api_key": REDACTED_HEADER_VALUE}
 
 
 async def _relay_with_trace_headers(
@@ -8844,7 +8844,7 @@ async def test_websocket_pass_through_pre_call_hook_sees_the_real_request(monkey
         )
 
     hook_context: Final = mock_proxy_logging.pre_call_hook.call_args.kwargs["data"]["proxy_server_request"]
-    assert hook_context["url"] == "ws://proxy.test/openai/v1/realtime?model=gpt-realtime"
+    assert hook_context["url"] == "ws://proxy.test/openai/v1/realtime?model=***REDACTED***"
     assert hook_context["method"] == "GET"
     assert hook_context["headers"]["x-moderate-images"] == "yes"
     assert hook_context["headers"]["sec-websocket-protocol"].startswith("realtime, ")

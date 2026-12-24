@@ -20,6 +20,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -3760,10 +3761,12 @@ class GuardrailRequestContext(TypedDict):
     headers: ReadOnly[Mapping[str, str]]
 
 
-def _url_with_redacted_query_key(request: HTTPConnection) -> str:
-    return str(
-        request.url.include_query_params(key=REDACTED_HEADER_VALUE) if "key" in request.query_params else request.url
+def _url_with_redacted_query_values(request: HTTPConnection) -> str:
+    parts: Final = urlsplit(str(request.url))
+    redacted_query: Final = urlencode(
+        [(name, REDACTED_HEADER_VALUE) for name, _ in parse_qsl(parts.query, keep_blank_values=True)], safe="*"
     )
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, redacted_query, parts.fragment))
 
 
 def guardrail_request_context(
@@ -3780,7 +3783,7 @@ def guardrail_request_context(
         iap_authenticated=is_iap_authenticated(request),
     )
     return {
-        "url": _url_with_redacted_query_key(request),
+        "url": _url_with_redacted_query_values(request),
         "method": request.method if isinstance(request, Request) else "GET",
         "headers": _logging_safe_headers_from(headers),
     }
