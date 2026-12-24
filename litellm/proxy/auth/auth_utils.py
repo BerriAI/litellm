@@ -1562,20 +1562,7 @@ def route_in_additonal_public_routes(current_route: str):
         if general_settings is None:
             return False
 
-        routes_defined: Final = RouteChecks.public_routes_reaching_route(
-            current_route, general_settings.get("public_routes", [])
-        )
-
-        # Check exact match first
-        if current_route in routes_defined:
-            return True
-
-        # Check wildcard patterns
-        for route_pattern in routes_defined:
-            if RouteChecks.route_matches_wildcard_pattern(route=current_route, pattern=route_pattern):
-                return True
-
-        return False
+        return RouteChecks.public_routes_grant(current_route, general_settings.get("public_routes", []))
     except Exception as e:
         verbose_proxy_logger.error("route_in_additonal_public_routes: %s", e)
         return False

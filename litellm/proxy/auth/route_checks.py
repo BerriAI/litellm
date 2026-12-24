@@ -27,6 +27,7 @@ from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
     auth_jwt_team_routes_grant,
+    auth_public_route_grant,
     auth_route_matches_denied,
     auth_route_matches_prefix,
     auth_route_matches_wildcard,
@@ -142,10 +143,6 @@ _TOKEN_COUNTING_SEGMENTS: Final[frozenset[str]] = frozenset({"count_tokens", "co
 _TOKEN_COUNTING_ACTION: Final = "countTokens"
 GEMINI_V1_ACTION_ROUTE: Final = re.compile(r"^/v1/models/(.*):(?:countTokens|generateContent|streamGenerateContent)$")
 _V1_ROOT: Final = "/v1/"
-_GEMINI_UNVERSIONED_ACTION_ROUTE: Final = re.compile(
-    r"^/models/.*:(?:countTokens|generateContent|streamGenerateContent)$"
-)
-_ROOT: Final = "/"
 _GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
     template for template in LiteLLMRoutes.google_routes.value if GEMINI_V1_ACTION_ROUTE.match(template)
 )
@@ -795,15 +792,8 @@ class RouteChecks:
         )
 
     @staticmethod
-    def public_routes_reaching_route(route: str, public_routes: Collection[str]) -> Collection[str]:
-        grants: Final = RouteChecks.grants_reaching_route(route=route, allowed_routes=public_routes)
-        if _GEMINI_UNVERSIONED_ACTION_ROUTE.match(route) is None:
-            return grants
-        return tuple(
-            public_route
-            for public_route in grants
-            if public_route == route or public_route.rstrip("*") == _ROOT or not public_route.startswith(_ROOT)
-        )
+    def public_routes_grant(route: str, public_routes: Collection[str]) -> bool:
+        return any(auth_public_route_grant(route, public_route) for public_route in public_routes)
 
     @staticmethod
     def _route_matches_allowed_route(route: str, allowed_route: str) -> bool:

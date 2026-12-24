@@ -5,7 +5,10 @@ use strum::VariantArray;
 
 use super::{
     MissingRouteGroup,
-    table::{FINE_TUNING_JOB_ROUTES, MANAGED_ID_PREFIX, RouteGroup},
+    table::{
+        FINE_TUNING_JOB_ROUTES, MANAGED_ID_PREFIX, OPENAI_MODELS_ROUTE, ROOT, RouteGroup,
+        UNVERSIONED_MODELS_ROUTE, V1_ROOT,
+    },
     template::Template,
 };
 
@@ -32,10 +35,6 @@ impl Entries {
     }
 }
 
-const ROOT: &str = "/";
-const V1_ROOT: &str = "/v1/";
-const OPENAI_MODELS_ROUTE: &str = "/v1/models";
-const UNVERSIONED_MODELS_ROUTE: &str = "/models";
 const GEMINI_ACTIONS: [&str; 3] = [":countTokens", ":generateContent", ":streamGenerateContent"];
 
 /// `GEMINI_V1_ACTION_ROUTE`: google-genai's default `/v1/models/{model}:<action>` inference path.
@@ -236,7 +235,7 @@ pub fn is_raw_provider_fine_tuning_job_route(route: &str) -> bool {
 
 /// `public_routes_reaching_route`: [`grants_route`], and a `public_routes` entry narrower than `/*`
 /// (`/models*`, `/models/*`, `/model*`) never makes unversioned Gemini inference keyless.
-pub(crate) fn grants_public_route(route: &str, public_route: &str) -> bool {
+pub fn grants_public_route(route: &str, public_route: &str) -> bool {
     (!is_gemini_action(route, UNVERSIONED_MODELS_ROUTE)
         || reaches_gemini_action(route, public_route, UNVERSIONED_MODELS_ROUTE, ROOT))
         && grants_route(route, public_route)

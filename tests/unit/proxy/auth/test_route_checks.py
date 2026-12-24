@@ -3250,7 +3250,9 @@ def test_route_in_additional_public_routes_keeps_models_grants_off_gemini_v1(pub
         ("*", "/models/gemini-text:generateContent", True),
     ],
 )
-def test_route_in_additional_public_routes_keeps_models_list_off_unversioned_gemini(public_route, route, expected):
+def test_route_in_additional_public_routes_keeps_models_list_off_unversioned_gemini(
+    public_route: str, route: str, expected: bool
+) -> None:
     from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
 
     with (

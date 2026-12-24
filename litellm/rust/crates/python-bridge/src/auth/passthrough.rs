@@ -1,6 +1,6 @@
 use litellm_config::RouteList;
 use litellm_gateway_auth_core::{
-    matches_wildcard,
+    grants_public_route, matches_wildcard,
     routes::passthrough::{self, AllowedPassthrough, DeniedPassthrough, ForwardedRoutes},
 };
 use litellm_host_python::from_py;
@@ -11,6 +11,11 @@ use super::{convert::parse_method, route_groups::route_groups};
 #[pyfunction]
 pub(crate) fn auth_route_matches_wildcard(route: &str, pattern: &str) -> bool {
     matches_wildcard(route, pattern)
+}
+
+#[pyfunction]
+pub(crate) fn auth_public_route_grant(route: &str, public_route: &str) -> bool {
+    grants_public_route(route, public_route)
 }
 
 #[pyfunction]
