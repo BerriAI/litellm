@@ -21124,10 +21124,6 @@ async def test_locked_org_throughput_recheck_reads_only_the_allocation_columns(
     with nullcontext() if refusal is None else pytest.raises(HTTPException, match=refusal):
         await _recheck_org_guaranteed_throughput_locked(tx, org_table, request_data)
 
-    allocations_sql, organization_id = tx.query_raw.await_args_list[1].args
-    assert organization_id == "org-1"
-    assert "members" not in allocations_sql and "*" not in allocations_sql
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

@@ -495,15 +495,23 @@ async def _until_queued_behind(db, holder_pid: int, waiters: int, or_done: "asyn
     pytest.fail(f"{waiters} team update(s) never queued behind the held team row")
 
 
-async def test_overlapping_updates_cannot_overallocate_org_guaranteed_tpm(db, resources, actors):
+def _plain_tpm(tpm_limit: int) -> Dict[str, Any]:
+    return {"tpm_limit": tpm_limit, "metadata": {"tpm_limit_type": "guaranteed_throughput"}}
+
+
+def _per_model_tpm(tpm_limit: int) -> Dict[str, Any]:
+    return {"metadata": {"tpm_limit_type": "guaranteed_throughput", "model_tpm_limit": {"gpt-4o": tpm_limit}}}
+
+
+@pytest.mark.parametrize("allocation", [_plain_tpm, _per_model_tpm], ids=["plain limit", "per-model limit"])
+async def test_overlapping_updates_cannot_overallocate_org_guaranteed_tpm(db, resources, actors, allocation):
     """Org guarantees 1000 TPM, teams hold 600 and 300. Raising them to 690 and 400 asks for 1090. The first
     update is held at its write while the second one is sent, so both read the totals before either stores."""
     headers = {"Authorization": f"Bearer {actors.keys[Actor.PROXY_ADMIN].cleartext}"}
-    guaranteed = {"tpm_limit_type": "guaranteed_throughput"}
     org_id = await create_scratch_org(db, resources.prefix, tpm_limit=1000, suffix="overlap-org")
     first_team, second_team = resources.tag("overlap-a"), resources.tag("overlap-b")
-    await create_scratch_team(db, first_team, organization_id=org_id, tpm_limit=600, metadata=guaranteed)
-    await create_scratch_team(db, second_team, organization_id=org_id, tpm_limit=300, metadata=guaranteed)
+    await create_scratch_team(db, first_team, organization_id=org_id, **allocation(600))
+    await create_scratch_team(db, second_team, organization_id=org_id, **allocation(300))
 
     def raise_limit(team_id: str, tpm_limit: int) -> "asyncio.Task[Any]":
         return asyncio.create_task(
@@ -511,7 +519,7 @@ async def test_overlapping_updates_cannot_overallocate_org_guaranteed_tpm(db, re
                 db.gateway.request,
                 "POST",
                 "/team/update",
-                {"team_id": team_id, "tpm_limit": tpm_limit, "metadata": guaranteed},
+                {"team_id": team_id, **allocation(tpm_limit)},
                 headers=headers,
             )
         )
@@ -527,7 +535,11 @@ async def test_overlapping_updates_cannot_overallocate_org_guaranteed_tpm(db, re
 
     responses = await asyncio.gather(first, second)
     rows = await db.db.litellm_teamtable.find_many(where={"organization_id": org_id})
-    stored = {row.team_id: row.tpm_limit for row in rows}
+    stored = {row.team_id: _stored_tpm(row) for row in rows}
     assert [response.status_code for response in responses] == [200, 400], [response.text for response in responses]
     assert "greater than organization TPM limit=1000" in responses[1].text
     assert stored == {first_team: 690, second_team: 300}, f"stored {stored} against the org's 1000"
+
+
+def _stored_tpm(row: Any) -> Optional[int]:
+    return row.tpm_limit if row.tpm_limit is not None else (row.metadata or {}).get("model_tpm_limit", {}).get("gpt-4o")
