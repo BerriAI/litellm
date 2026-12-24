@@ -124993,6 +124993,9 @@
         "output_cost_per_second": 0.06,
         "output_cost_per_second_1080p": 0.36,
         "output_cost_per_second_720p": 0.12,
+        "provider_specific_entry": {
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/luma/agent/ray/v3.2/reframe",
         "supported_endpoints": [
             "/v1/videos"
@@ -125677,6 +125680,9 @@
         "output_cost_per_second": 0.03,
         "output_cost_per_second_1080p": 0.24,
         "output_cost_per_second_720p": 0.06,
+        "provider_specific_entry": {
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/luma/agent/ray/v3.2/image-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -125696,6 +125702,9 @@
         "output_cost_per_second": 0.03,
         "output_cost_per_second_1080p": 0.24,
         "output_cost_per_second_720p": 0.06,
+        "provider_specific_entry": {
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/luma/agent/ray/v3.2/text-to-video",
         "supported_endpoints": [
             "/v1/videos"
@@ -125714,6 +125723,9 @@
         "output_cost_per_second": 0.144,
         "output_cost_per_second_1080p": 0.432,
         "output_cost_per_second_720p": 0.216,
+        "provider_specific_entry": {
+            "fal_ai_uses_duration_seconds_suffix": true
+        },
         "source": "https://fal.ai/models/luma/agent/ray/v3.2/video-to-video",
         "supported_endpoints": [
             "/v1/videos"
