@@ -74,6 +74,7 @@ from litellm.proxy.guardrails.guardrail_registry import (
     guardrail_from_db_row,
     mounted_guardrail_class,
     parse_tolerant_litellm_params,
+    team_guardrails_apply_to_all_teams,
 )
 from litellm.proxy.guardrails.response_handlers import (
     GUARDRAIL_RESPONSE_HANDLERS,
@@ -323,6 +324,7 @@ async def _decide_submission(
             # A submission comes in on a team key, whose user need not be whoever held the key.
             in_team=row.team_id in await _get_user_team_ids(caller, fresh=True),
             approving=decision == "active",
+            every_team=team_guardrails_apply_to_all_teams(),
         ),
     )
     changed: Final = HTTPException(

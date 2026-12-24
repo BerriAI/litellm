@@ -44,7 +44,6 @@ from litellm.constants import (
     EXACT_CACHE_PARTITION_METADATA_KEY,
     GOOGLE_DECISIONS_REQUEST_KWARG,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
-    JWT_SESSION_KEY_PREFIX,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
@@ -159,6 +158,7 @@ from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_met
 from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.proxy.auth.customer_hierarchy import customer_budget_scopes_metadata
+from litellm.types.proxy.auth.user_api_key_auth import jwt_session_key
 from litellm.types.semantic_cache import (
     CachePolicyScope,
     SemanticCacheParams,
@@ -2926,8 +2926,8 @@ class LiteLLMProxyRequestSetup:
     @staticmethod
     def get_logged_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
         own_api_key: Final = LiteLLMProxyRequestSetup.get_own_api_key(user_api_key_dict)
-        if own_api_key is None and user_api_key_dict.user_id and _signed_in_without_a_key(user_api_key_dict):
-            return f"{JWT_SESSION_KEY_PREFIX}-{user_api_key_dict.user_id}"
+        if own_api_key is None and _signed_in_without_a_key(user_api_key_dict):
+            return jwt_session_key(user_api_key_dict.user_id)
         return own_api_key
 
     @staticmethod

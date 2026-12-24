@@ -31,6 +31,7 @@ interface MCPPermissionManagementProps {
    * what is mounted.
    */
   mountedAuthType: string | null | undefined;
+  defaultOpen?: boolean;
 }
 
 const ClearableInput: React.FC<{
@@ -115,6 +116,7 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
   availableAccessGroups,
   mcpServer,
   mountedAuthType,
+  defaultOpen,
 }) => {
   const { t } = useTranslation();
   const { setValue } = useFormContext<MountedFormValues>();
@@ -196,7 +198,7 @@ const MCPPermissionManagement: React.FC<MCPPermissionManagementProps> = ({
   }, [canEnableOAuthPassthrough, setValue]);
 
   return (
-    <Collapsible className="bg-muted border border-border rounded-lg">
+    <Collapsible defaultOpen={defaultOpen} className="bg-muted border border-border rounded-lg">
       <CollapsibleTrigger className="group flex w-full items-center justify-between gap-4 p-4 text-left">
         <span className="flex items-center">
           <span className="flex items-center space-x-2">
