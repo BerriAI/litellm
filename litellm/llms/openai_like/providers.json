@@ -472,5 +472,17 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
-  }
+  },
+    "protoface": {
+        "base_url": "https://llm.protoface.com/v1",
+        "api_key_env": "PROTOFACE_API_KEY",
+        "api_base_env": "PROTOFACE_API_BASE",
+        "provider_info": {
+            "supports_function_calling": true,
+            "supports_reasoning": true
+        },
+        "supported_endpoints": [
+            "/v1/chat/completions"
+        ]
+    }
 }
