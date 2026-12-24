@@ -205,6 +205,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             "reasoning_effort",
             "safeguards",
             "thread",
+            "resumption",
+            "server_timeout_minutes",
             # TODO: Add Anthropic `metadata` support
             # "metadata",
         ]
@@ -216,6 +218,20 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         return is_beta_header_supported_by_bundled_config(
             ANTHROPIC_BETA_HEADER_VALUES.MESSAGE_THREADS_2026_08_12.value, self._beta_headers_provider
         )
+
+    def supports_resumption(self) -> bool:
+        """
+        Whether the upstream platform takes ``resumption`` and ``server_timeout_minutes``. Both need
+        the resumption beta, so a platform whose beta map has no cell for it rejects them as extra inputs.
+        """
+        return is_beta_header_supported_by_bundled_config(
+            ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value, self._beta_headers_provider
+        )
+
+    def drop_unserved_resumption(self, params: dict[str, object]) -> None:  # mutable-ok: pops the request's own dict
+        if not self.supports_resumption():
+            params.pop("resumption", None)
+            params.pop("server_timeout_minutes", None)
 
     def supports_safeguards(self) -> bool:
         """
@@ -850,6 +866,8 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         ):
             anthropic_messages_optional_request_params.pop("safeguards")  # pyright: ignore[reportUnknownMemberType]  # the request params arrive as a bare dict
 
+        self.drop_unserved_resumption(anthropic_messages_optional_request_params)  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+
         output_format: Final[object] = anthropic_messages_optional_request_params.get("output_format")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # the request params arrive as a bare dict
         if (
             output_format is not None
@@ -1074,6 +1092,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
         - output_format: adds 'structured-outputs-2025-11-13'
         - speed: adds 'fast-mode-2026-02-01'
         - a message carrying output_config: adds 'per-turn-control-2026-07-01'
+        - resumption or server_timeout_minutes: adds 'resumption-2026-10-08'
 
         Args:
             headers: Request headers dict
@@ -1123,6 +1142,14 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             beta_map_provider or custom_llm_provider,
         ):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value)
+
+        resumable: Final = optional_params.get("resumption") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
+        server_timed: Final = optional_params.get("server_timeout_minutes") is not None  # pyright: ignore[reportUnknownMemberType]  # the optional params arrive as a bare dict
+        if (resumable or server_timed) and is_beta_header_supported_by_bundled_config(
+            ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value,
+            beta_map_provider or custom_llm_provider,
+        ):
+            beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value)
 
         if messages_carry_output_config(scanned_messages):
             beta_values.add(ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value)
