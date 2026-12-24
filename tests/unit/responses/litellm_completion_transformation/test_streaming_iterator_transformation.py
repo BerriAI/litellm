@@ -3007,6 +3007,14 @@ _PLAN: Final = "I will check Linz first. "
         pytest.param(
             (
                 _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(_PLAN)),
+                _tool_call_chunk(finish_reason="length"),
+            ),
+            ["completed"],
+            id="cut_on_a_tool_call_after_the_thinking",
+        ),
+        pytest.param(
+            (
+                _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(_PLAN)),
                 _refusal_chunk("I can't help."),
                 _chunk("", finish_reason="content_filter"),
             ),
