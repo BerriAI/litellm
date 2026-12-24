@@ -5,15 +5,21 @@ from openai.types.chat import ChatCompletionStreamOptionsParam
 from typing_extensions import TypedDict
 
 import litellm
+from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
+from litellm.litellm_core_utils.hidden_params import (
+    fireworks_provider_headers,
+    fireworks_provider_headers_hidden_params,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import CustomPricingLiteLLMParams, ModelResponse
 
-from .transformation import GoogleGenAIAdapter
+from .transformation import GoogleGenAIAdapter, GoogleGenAISSEStream
 
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
+CUSTOM_PRICING_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
 
 
 class _TranslatedCompletionKwargs(TypedDict, total=False, extra_items=object):
@@ -37,6 +43,22 @@ def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsPar
             return {"include_usage": True}
 
 
+def _generate_content_response(
+    completion_response: object, adapter_kwargs: Mapping[str, object], *, logged_by_inner_completion: bool = False
+) -> dict[str, object]:  # mutable-ok: the generateContent body the handlers already return
+    outer_logging_obj: Final = adapter_kwargs.get("litellm_logging_obj")
+    bridged_headers: Final = fireworks_provider_headers(completion_response)
+    if isinstance(outer_logging_obj, LiteLLMLoggingObj):
+        outer_logging_obj.record_bridged_provider_headers(bridged_headers)
+        if logged_by_inner_completion:
+            outer_logging_obj.record_success_logged_by_inner_completion(
+                get_hidden_params_dict(completion_response).get("response_cost")
+            )
+    return GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
+        cast(ModelResponse, completion_response)  # cast-ok: acompletion returned a non-stream response
+    )
+
+
 class GenerateContentToCompletionHandler:
     """Handler for transforming generate_content calls to completion format when provider config is None"""
 
@@ -45,9 +67,10 @@ class GenerateContentToCompletionHandler:
         model: str,
         contents: list[dict[str, object]] | dict[str, object],
         config: dict[str, object] | None = None,
-        stream: bool = False,
+        stream: object = False,
         litellm_params: GenericLiteLLMParams | None = None,
         extra_kwargs: Mapping[str, object] | None = None,
+        custom_logging_obj: LiteLLMLoggingObj | None = None,
     ) -> GenerateContentCompletionKwargs:
         """Prepare kwargs for litellm.completion/acompletion"""
 
@@ -75,6 +98,13 @@ class GenerateContentToCompletionHandler:
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
 
+        if isinstance(custom_logging_obj, LiteLLMLoggingObj):
+            completion_kwargs["litellm_logging_obj"] = custom_logging_obj
+            completion_kwargs["litellm_call_id"] = custom_logging_obj.litellm_call_id
+            completion_kwargs.update(
+                {key: value for key, value in (extra_kwargs or {}).items() if key in CUSTOM_PRICING_PARAMS}
+            )
+
         if stream:
             completion_kwargs["stream"] = stream
             stream_options: Final = _adapter_stream_options((extra_kwargs or {}).get("stream_options"))
@@ -89,7 +119,8 @@ class GenerateContentToCompletionHandler:
         contents: list[dict[str, object]] | dict[str, object],
         litellm_params: GenericLiteLLMParams,
         config: dict[str, object] | None = None,
-        stream: bool = False,
+        stream: object = False,
+        custom_logging_obj: LiteLLMLoggingObj | None = None,
         **kwargs: object,
     ) -> dict[str, object] | AsyncIterator[bytes]:
         """Handle generate_content call asynchronously using completion adapter"""
@@ -101,6 +132,7 @@ class GenerateContentToCompletionHandler:
             stream=stream,
             litellm_params=litellm_params,
             extra_kwargs=kwargs,
+            custom_logging_obj=custom_logging_obj,
         )
 
         try:
@@ -114,24 +146,21 @@ class GenerateContentToCompletionHandler:
             # This can happen in error cases or when stream is not properly supported
             if not hasattr(completion_response, "__aiter__"):
                 # If it's not a stream, treat it as a regular response
-                generate_content_response = GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
-                    cast(ModelResponse, completion_response)
-                )
-                return generate_content_response
+                return _generate_content_response(completion_response, kwargs)
             else:
                 # Transform streaming completion response to generate_content format
                 transformed_stream: Final = GOOGLE_GENAI_ADAPTER.translate_completion_output_params_streaming(
                     completion_response
                 )
                 if transformed_stream is not None:
-                    return transformed_stream
+                    bridged: Final = fireworks_provider_headers_hidden_params(completion_response)
+                    return GoogleGenAISSEStream(transformed_stream, bridged)
                 raise ValueError("Failed to transform streaming response")
         else:
             # Transform completion response back to generate_content format
-            generate_content_response = GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
-                cast(ModelResponse, completion_response)
+            return _generate_content_response(
+                completion_response, kwargs, logged_by_inner_completion=custom_logging_obj is None
             )
-            return generate_content_response
 
     @staticmethod
     def generate_content_handler(
@@ -139,8 +168,9 @@ class GenerateContentToCompletionHandler:
         contents: list[dict[str, object]] | dict[str, object],
         litellm_params: GenericLiteLLMParams,
         config: dict[str, object] | None = None,
-        stream: bool = False,
+        stream: object = False,
         _is_async: bool = False,
+        custom_logging_obj: LiteLLMLoggingObj | None = None,
         **kwargs: object,
     ) -> dict[str, object] | AsyncIterator[bytes] | Coroutine[None, None, dict[str, object] | AsyncIterator[bytes]]:
         """Handle generate_content call using completion adapter"""
@@ -152,6 +182,7 @@ class GenerateContentToCompletionHandler:
                 config=config,
                 stream=stream,
                 litellm_params=litellm_params,
+                custom_logging_obj=custom_logging_obj,
                 **kwargs,
             )
 
@@ -162,6 +193,7 @@ class GenerateContentToCompletionHandler:
             stream=stream,
             litellm_params=litellm_params,
             extra_kwargs=kwargs,
+            custom_logging_obj=custom_logging_obj,
         )
 
         try:
@@ -175,10 +207,7 @@ class GenerateContentToCompletionHandler:
             # This can happen in error cases or when stream is not properly supported
             if not hasattr(completion_response, "__iter__"):
                 # If it's not a stream, treat it as a regular response
-                generate_content_response = GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
-                    cast(ModelResponse, completion_response)
-                )
-                return generate_content_response
+                return _generate_content_response(completion_response, kwargs)
             else:
                 # Transform streaming completion response to generate_content format
                 transformed_stream: Final = GOOGLE_GENAI_ADAPTER.translate_completion_output_params_streaming(
@@ -189,7 +218,6 @@ class GenerateContentToCompletionHandler:
                 raise ValueError("Failed to transform streaming response")
         else:
             # Transform completion response back to generate_content format
-            generate_content_response = GOOGLE_GENAI_ADAPTER.translate_completion_to_generate_content(
-                cast(ModelResponse, completion_response)
+            return _generate_content_response(
+                completion_response, kwargs, logged_by_inner_completion=custom_logging_obj is None
             )
-            return generate_content_response

@@ -29,12 +29,10 @@ from litellm.integrations.custom_logger_v2.patches import LiveFields
 from litellm.integrations.custom_logger_v2.planner import Entry, HookPlan, plan_hook
 from litellm.integrations.custom_logger_v2.selection import RequestSelection, Selection
 
-ResultT: Final = TypeVar("ResultT")
+ResultT = TypeVar("ResultT")
 
 SyncLegacyBinding: TypeAlias = Callable[[object, object], object]
 
-# These hook points are the only ones where v1 custom logger subclasses are
-# checked to see if they run in parallel
 PARALLEL_GUARDRAIL_HOOKS: Final = frozenset({Hook.pre_call, Hook.post_call_success})
 LEGACY_READS: Final = frozenset({Field.deprecated_kwargs, Field.deprecated_response_obj})
 PROXY_REQUEST_KEYS: Final[Mapping[Field, str]] = MappingProxyType(
@@ -70,7 +68,9 @@ def legacy_subscription(hook: Hook, parallel: bool) -> Subscription:
         hook=hook,
         handler="call",
         reads=LEGACY_READS,
-        writes=frozenset({Field.deprecated_kwargs}) if spec.writes and not gathered else frozenset(),
+        writes=frozenset({Field.deprecated_kwargs})
+        if spec.writes and spec.legacy_rewrites and not gathered
+        else frozenset(),
         may_abort=may_abort,
         parallel=gathered,
         legacy=True,
@@ -348,6 +348,7 @@ def _build_subscribers(
 class _CachedSubscribers:
     subscribers: HookSubscribers
     pinned: tuple[object, ...]
+    detach_finalizers: tuple[Callable[[], object], ...]
 
 
 _SUBSCRIBERS: Final[dict[tuple[object, ...], _CachedSubscribers]] = {}  # mutable-ok: bounded subscribers cache
@@ -357,15 +358,34 @@ def _pinned(item: object) -> bool:
     return not isinstance(item, CustomLogger) or isinstance(item, CustomLoggerV2)
 
 
+def _evict_subscribers(key: tuple[object, ...]) -> None:
+    evicted: Final = _SUBSCRIBERS.pop(key, None)
+    if evicted is not None:
+        _detach_finalizers(evicted)
+
+
+def _detach_finalizers(entry: _CachedSubscribers) -> None:
+    for detach in entry.detach_finalizers:
+        _ = detach()
+
+
+def _clear_subscribers() -> None:
+    for key in tuple(_SUBSCRIBERS):
+        _evict_subscribers(key)
+
+
 def _cache_subscribers(key: tuple[object, ...], subscribers: HookSubscribers, callbacks: Sequence[object]) -> None:
     if len(_SUBSCRIBERS) >= SUBSCRIBERS_CACHE_SIZE:
-        _SUBSCRIBERS.clear()
-    _SUBSCRIBERS[key] = _CachedSubscribers(
-        subscribers=subscribers, pinned=tuple(item for item in callbacks if _pinned(item))
+        _clear_subscribers()
+    entry: Final = _CachedSubscribers(
+        subscribers=subscribers,
+        pinned=tuple(item for item in callbacks if _pinned(item)),
+        detach_finalizers=tuple(
+            weakref.finalize(item, _evict_subscribers, key).detach for item in callbacks if not _pinned(item)
+        ),
     )
-    for item in callbacks:
-        if not _pinned(item):
-            _ = weakref.finalize(item, _SUBSCRIBERS.pop, key, None)
+    if _SUBSCRIBERS.setdefault(key, entry) is not entry:
+        _detach_finalizers(entry)
 
 
 def hook_subscribers(
@@ -386,7 +406,7 @@ def hook_subscribers(
 
 
 def clear_subscribers_cache_for_tests() -> None:
-    _SUBSCRIBERS.clear()
+    _clear_subscribers()
 
 
 async def run_subscribers(
@@ -428,6 +448,8 @@ def run_subscribers_sync(
 
 def kwargs_after(result: HookResult) -> object:
     match result.outcome:
+        case Abort(exception=Exception() as error):
+            raise error
         case Abort() | Respond() as terminal:
             raise V2Outcome(terminal, result.patches)
         case _:

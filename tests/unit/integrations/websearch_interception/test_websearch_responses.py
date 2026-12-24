@@ -7,23 +7,35 @@ builds a Responses-format follow-up request.
 """
 
 import datetime
+import json
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
 import litellm
 
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
+from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_responses
 from litellm.types.integrations.custom_logger import (
     RESPONSES_AGENTIC_SURFACE,
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import tool_calls_the_choice_excludes
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.types.utils import CallTypes, LlmProviders
+
+from .conftest import (
+    FINAL_ANSWER,
+    OPENAI_RESPONSES_URL,
+    _openai_responses_reply,
+    offered_tool_names,
+    request_bodies,
+)
 
 
 def _responses_output_with_web_search(call_id: str = "fc_1", query: str = "latest ai news"):
@@ -253,7 +265,7 @@ async def test_build_responses_plan_produces_responses_input():
     }
 
     assert patch_obj.tools == [{"type": "function", "name": "litellm_web_search"}]
-    assert "tool_choice" not in patch_obj.optional_params
+    assert patch_obj.optional_params["tool_choice"] == "auto"
     assert "_agentic_loop_api_surface" not in patch_obj.kwargs
     assert patch_obj.model == "openai/gpt-4o"
 
@@ -373,11 +385,13 @@ async def test_responses_followup_keeps_the_caller_model_across_the_chat_complet
             {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "litellm_web_search"}]},
             {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": "litellm_web_search"}]},
         ),
-        ({"type": "function", "name": "litellm_web_search"}, None),
-        ("required", None),
+        ({"type": "function", "name": "litellm_web_search"}, "auto"),
+        ("required", "auto"),
+        ({"type": "function", "name": "get_weather"}, None),
+        ("auto", None),
     ],
 )
-async def test_responses_followup_keeps_only_an_allowed_tools_choice_without_forcing_another_call(
+async def test_responses_followup_stops_forcing_a_search_once_one_ran(
     tool_choice: object, followup_tool_choice: object
 ) -> None:
     plan: Final = await WebSearchInterceptionLogger().async_build_responses_agentic_loop_plan(
@@ -492,3 +506,254 @@ async def test_deployment_hook_responses_converts_stream_to_non_stream():
     assert result is not None
     assert result["stream"] is False
     assert result["_websearch_interception_converted_stream"] is True
+
+
+WEATHER_RESPONSES_TOOL = {
+    "type": "function",
+    "name": "get_weather",
+    "description": "Get the current weather for a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+}
+
+
+def _output_text(response) -> list[str]:
+    messages = [item for item in response.model_dump()["output"] if item["type"] == "message"]
+    return [part["text"] for message in messages for part in message["content"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("feature_max_loops", "deployment_max_loops", "searches"),
+    [(None, 4, 4), (4, None, 3), (1, None, 3)],
+    ids=["deployment cap above the default", "feature cap above the default", "feature cap below the default"],
+)
+async def test_responses_turn_stops_at_the_deployment_cap_with_the_model_answer(
+    feature_max_loops: int | None,
+    deployment_max_loops: int | None,
+    searches: int,
+    monkeypatch: pytest.MonkeyPatch,
+    openai_responses_model: respx.Route,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [WebSearchInterceptionLogger(enabled_providers=["openai"], max_agentic_loops=feature_max_loops)],
+    )
+
+    response = await litellm.aresponses(
+        model="openai/gpt-5.6",
+        input="What's the latest AI news?",
+        tools=[get_litellm_web_search_tool_responses(), WEATHER_RESPONSES_TOOL],
+        tool_choice="auto",
+        api_key="test-openai-key-capped-responses",
+        max_agentic_loops=deployment_max_loops,
+    )
+
+    bodies = request_bodies(openai_responses_model)
+    assert _output_text(response) == [FINAL_ANSWER]
+    assert [offered_tool_names(body) for body in bodies] == [
+        *[["litellm_web_search", "get_weather"]] * (searches + 1),
+        ["get_weather"],
+    ]
+    assert [body.get("tool_choice") for body in bodies] == ["auto"] * (searches + 2)
+    assert perplexity_search.call_count == searches
+
+
+@pytest.mark.asyncio
+async def test_responses_last_follow_up_blocks_tool_calls_when_search_was_the_only_tool(
+    monkeypatch, openai_responses_model, perplexity_search
+):
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])]
+    )
+
+    response = await litellm.aresponses(
+        max_agentic_loops=1,
+        model="openai/gpt-5.6",
+        input="What's the latest AI news?",
+        tools=[get_litellm_web_search_tool_responses()],
+        tool_choice="required",
+        api_key="test-openai-key-search-only-responses",
+    )
+
+    last_request = request_bodies(openai_responses_model)[-1]
+    assert _output_text(response) == [FINAL_ANSWER]
+    assert "tools" not in last_request
+    assert last_request["tool_choice"] == "none"
+
+
+def _model_obeying_tool_choice(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    tool_choice: Final = body.get("tool_choice", "auto")
+    offered: Final = offered_tool_names(body)
+    if isinstance(tool_choice, dict) and tool_choice.get("name") not in offered:
+        return httpx.Response(400, json={"error": {"message": f"tool_choice {tool_choice} names no offered tool"}})
+    items: Final = [item for item in body["input"] if isinstance(item, dict)]
+    searched: Final = any(item.get("type") == "function_call_output" for item in items)
+    call_number: Final = sum(item.get("type") == "function_call" for item in items) + 1
+    return httpx.Response(
+        200,
+        json=_openai_responses_reply(body, call_number, tool_choice != "auto" or not searched, FINAL_ANSWER),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tools", "tool_choice", "first_tool_choice"),
+    [
+        ([{"type": "web_search"}], "required", "required"),
+        (
+            [{"type": "web_search"}, WEATHER_RESPONSES_TOOL],
+            {"type": "web_search"},
+            {"type": "function", "name": "litellm_web_search"},
+        ),
+        (
+            [{"type": "web_search"}, WEATHER_RESPONSES_TOOL],
+            {"type": "web_search_preview"},
+            {"type": "function", "name": "litellm_web_search"},
+        ),
+        (
+            [{"type": "web_search"}, WEATHER_RESPONSES_TOOL],
+            {"type": "function", "name": "litellm_web_search"},
+            {"type": "function", "name": "litellm_web_search"},
+        ),
+    ],
+    ids=["required with only search", "hosted web_search", "hosted web_search_preview", "the search function"],
+)
+async def test_responses_forced_search_answers_after_one_search(
+    tools: list[dict[str, object]],
+    tool_choice: object,
+    first_tool_choice: object,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    fresh_http_clients: None,
+    perplexity_search: respx.Route,
+) -> None:
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    model: Final = respx_mock.post(OPENAI_RESPONSES_URL).mock(side_effect=_model_obeying_tool_choice)
+
+    response: Final = await litellm.aresponses(
+        model="openai/gpt-5.6",
+        input="What's the latest AI news?",
+        tools=tools,
+        tool_choice=tool_choice,
+        api_key="test-openai-key-forced-search-responses",
+    )
+
+    assert _output_text(response) == [FINAL_ANSWER]
+    assert [body.get("tool_choice") for body in request_bodies(model)] == [first_tool_choice, "auto"]
+    assert perplexity_search.call_count == 1
+
+
+def _model_calling_get_weather_once_it_searched(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    items: Final = [item for item in body["input"] if isinstance(item, dict)]
+    if not any(item.get("type") == "function_call_output" for item in items):
+        return httpx.Response(200, json=_openai_responses_reply(body, 1, True, FINAL_ANSWER))
+    if body.get("tool_choice") != "required":
+        return httpx.Response(200, json=_openai_responses_reply(body, 2, False, FINAL_ANSWER))
+    weather_call: Final = {
+        "type": "function_call",
+        "id": "fc_weather",
+        "call_id": "call_weather",
+        "name": "get_weather",
+        "arguments": json.dumps({"city": "Paris"}),
+        "status": "completed",
+    }
+    return httpx.Response(200, json={**_openai_responses_reply(body, 2, False, FINAL_ANSWER), "output": [weather_call]})
+
+
+@pytest.mark.asyncio
+async def test_responses_required_still_forces_the_clients_own_tool_after_the_search(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    fresh_http_clients: None,
+    perplexity_search: respx.Route,
+) -> None:
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    model: Final = respx_mock.post(OPENAI_RESPONSES_URL).mock(side_effect=_model_calling_get_weather_once_it_searched)
+
+    response: Final = await litellm.aresponses(
+        model="openai/gpt-5.6",
+        input="What's the latest AI news?",
+        tools=[{"type": "web_search"}, WEATHER_RESPONSES_TOOL],
+        tool_choice="required",
+        api_key="test-openai-key-required-second-tool-responses",
+    )
+
+    reported: Final = json.loads(response.model_dump_json())
+    assert [body.get("tool_choice") for body in request_bodies(model)] == ["required", "required"]
+    assert [(item["type"], item.get("name")) for item in reported["output"]] == [("function_call", "get_weather")]
+    assert reported["tool_choice"] == "required"
+    assert perplexity_search.call_count == 1
+
+
+def _responses_function_tool(name: str) -> dict:
+    return {"type": "function", "name": name, "parameters": {"type": "object", "properties": {}}}
+
+
+def _responses_allowed_tools(*names: str) -> dict:
+    return {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "function", "name": name} for name in names]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowed_client_tools", "last_call_tools", "last_call_tool_choice"),
+    [
+        ((), [], "none"),
+        (("get_weather",), ["get_weather", "delete_records"], _responses_allowed_tools("get_weather")),
+    ],
+    ids=["only search allowed", "a client tool allowed"],
+)
+async def test_responses_last_follow_up_keeps_the_allowed_tools_limit(
+    allowed_client_tools, last_call_tools, last_call_tool_choice, monkeypatch, openai_responses_model, perplexity_search
+):
+    monkeypatch.setattr(
+        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])]
+    )
+
+    response = await litellm.aresponses(
+        max_agentic_loops=1,
+        model="openai/gpt-5.6",
+        input="What's the latest AI news?",
+        tools=[
+            get_litellm_web_search_tool_responses(),
+            _responses_function_tool("get_weather"),
+            _responses_function_tool("delete_records"),
+        ],
+        tool_choice=_responses_allowed_tools("litellm_web_search", *allowed_client_tools),
+        api_key="test-openai-key-allowed-tools-responses",
+    )
+
+    last_request = request_bodies(openai_responses_model)[-1]
+    assert _output_text(response) == [FINAL_ANSWER]
+    assert offered_tool_names(last_request) == last_call_tools
+    assert last_request["tool_choice"] == last_call_tool_choice
+
+
+@pytest.mark.asyncio
+async def test_streamed_responses_turn_echoes_the_allowed_tools_choice_the_provider_received(
+    monkeypatch: pytest.MonkeyPatch, openai_responses_model: respx.Route, perplexity_search: respx.Route
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+
+    stream: Final = await litellm.aresponses(
+        max_agentic_loops=1,
+        model="openai/gpt-5.6",
+        input="What's the latest AI news?",
+        tools=[get_litellm_web_search_tool_responses(), _responses_function_tool("get_weather")],
+        tool_choice=_responses_allowed_tools("litellm_web_search", "get_weather"),
+        stream=True,
+        api_key="test-openai-key-streamed-allowed-tools-responses",
+    )
+    completed: Final = [event async for event in stream if event.type == "response.completed"]
+
+    last_request: Final = request_bodies(openai_responses_model)[-1]
+    assert [json.loads(event.model_dump_json())["response"]["tool_choice"] for event in completed] == [
+        last_request["tool_choice"]
+    ]

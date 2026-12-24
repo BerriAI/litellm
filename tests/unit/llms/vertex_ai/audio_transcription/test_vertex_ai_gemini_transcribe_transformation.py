@@ -1,19 +1,23 @@
 import base64
 import json
 import os
+from types import MappingProxyType
+from typing import Final, Literal, cast
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
 import litellm
+from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.llms.vertex_ai.audio_transcription.gemini_transcribe_transformation import (
     VertexGeminiAudioTranscriptionConfig,
 )
 from litellm.llms.vertex_ai.audio_transcription.transformation import (
     VertexAIAudioTranscriptionConfig,
 )
-from litellm.llms.vertex_ai.common_utils import VertexAIError
+from litellm.llms.vertex_ai.common_utils import VertexAIError, vertex_ai_keeps_speaker_labels_with_custom_vocabulary
+from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 from litellm.types.utils import LlmProviders, TranscriptionUsageTokensObject
 from litellm.utils import ProviderConfigManager, get_optional_params_transcription
 
@@ -207,6 +211,58 @@ class TestTransformRequest:
         audio_config = request_data.data["generationConfig"]["audioTranscriptionConfig"]
         assert audio_config["languageCodes"] == expected_language_codes
 
+    @pytest.mark.parametrize(
+        "optional_params,expected_audio_config",
+        [
+            ({"timestamp_granularities": ["word"]}, {"wordTimestamp": True, "diarization": True}),
+            (
+                {"timestamp_granularities": ["word", "segment"], "language": "en"},
+                {"languageCodes": ("en-US",), "wordTimestamp": True, "diarization": True},
+            ),
+            ({"timestamp_granularities": ["segment"]}, {}),
+            ({"timestamp_granularities": None, "language": "en"}, {"languageCodes": ("en-US",)}),
+        ],
+    )
+    def test_word_timestamp_granularity_requests_word_timestamps_and_diarization(
+        self, config, optional_params, expected_audio_config
+    ):
+        request_data = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=AUDIO_BYTES,
+            optional_params=optional_params,
+            litellm_params={},
+        )
+        assert request_data.data["generationConfig"]["audioTranscriptionConfig"] == expected_audio_config
+
+    @pytest.mark.parametrize(
+        ("filename", "expected_mime_type"),
+        [
+            ("speech.webm", "audio/webm"),
+            ("speech.mp4", "audio/mp4"),
+            ("speech.mpeg", "audio/mpeg"),
+            ("speech.mov", "audio/quicktime"),
+            ("speech.flv", "audio/x-flv"),
+            ("speech.wmv", "audio/wmv"),
+            ("speech.m4v", "audio/x-m4v"),
+            ("speech.mpg", "audio/mpg"),
+            ("speech.3gpp", "audio/3gpp"),
+            ("speech.mpegps", "audio/mpegps"),
+            ("speech.wav", "audio/wav"),
+            ("speech.ogg", "audio/ogg"),
+        ],
+    )
+    def test_audio_in_a_video_container_extension_is_sent_as_audio(
+        self, config: VertexGeminiAudioTranscriptionConfig, filename: str, expected_mime_type: str
+    ) -> None:
+        request_data: Final = config.transform_audio_transcription_request(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=(filename, AUDIO_BYTES),
+            optional_params={},
+            litellm_params={},
+        )
+
+        assert request_data.data["contents"][0]["parts"][0]["inlineData"]["mimeType"] == expected_mime_type
+
     def test_body_round_trips_through_json(self, config):
         request_data = config.transform_audio_transcription_request(
             model="gemini-3.5-transcribe-preview",
@@ -217,6 +273,129 @@ class TestTransformRequest:
         round_tripped = json.loads(json.dumps(request_data.data))
         assert round_tripped["generationConfig"] == {"audioTranscriptionConfig": {"languageCodes": ["en-US"]}}
         assert round_tripped["contents"][0]["role"] == "user"
+
+
+@pytest.mark.parametrize(
+    "keywords,drop_params,expected_config",
+    [
+        (["Kubernetes", "LiteLLM"], None, {"customVocabulary": ("Kubernetes", "LiteLLM")}),
+        (["Kubernetes", "LiteLLM"], True, {"customVocabulary": ("Kubernetes", "LiteLLM")}),
+        ("Kubernetes", None, {"customVocabulary": ("Kubernetes",)}),
+        (["Kubernetes", " "], None, {"customVocabulary": ("Kubernetes",)}),
+        ([], None, {}),
+    ],
+)
+def test_keywords_reach_vertex_as_custom_vocabulary(
+    config: VertexGeminiAudioTranscriptionConfig,
+    keywords: str | list[str],
+    drop_params: bool | None,
+    expected_config: dict[str, tuple[str, ...]],
+) -> None:
+    optional_params: Final = get_optional_params_transcription(
+        model="gemini-transcribe-1",
+        custom_llm_provider="vertex_ai",
+        keywords=keywords,
+        drop_params=drop_params,
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model="gemini-transcribe-1",
+        audio_file=AUDIO_BYTES,
+        optional_params=optional_params,
+        litellm_params={},
+    )
+    assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": expected_config}
+
+
+def test_registered_speaker_label_flag_wins_over_the_rows_config_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployment that registers the flat flag off turns the vocabulary off for word timestamps."""
+    row_key: Final = "vertex_ai/gemini-3.5-transcribe"
+    flag: Final = "vertex_ai_supports_speaker_labels_with_custom_vocabulary"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        row_key,
+        AliasedCostEntry(
+            {
+                **litellm.model_cost[row_key],
+                "vertex_ai_provider_config": {"supports_speaker_labels_with_custom_vocabulary": True},
+                flag: False,
+            },
+            (row_key,),
+            frozenset({flag}),
+        ),
+    )
+
+    assert vertex_ai_keeps_speaker_labels_with_custom_vocabulary("gemini-3.5-transcribe") is False
+
+
+@pytest.mark.parametrize(
+    "provider_config,expected_vocabulary",
+    [
+        ({"supports_speaker_labels_with_custom_vocabulary": True}, {"customVocabulary": ("Kubernetes",)}),
+        ({"supports_speaker_labels_with_custom_vocabulary": False}, {}),
+        ({}, {}),
+    ],
+    ids=["row_says_labels_survive", "row_says_labels_are_lost", "row_is_silent"],
+)
+def test_word_timestamps_keep_speaker_labels_when_keywords_are_sent(
+    config: VertexGeminiAudioTranscriptionConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_config: dict[str, bool],
+    expected_vocabulary: dict[str, tuple[str, ...]],
+) -> None:
+    """Vocabulary goes out with word timestamps only for a model whose cost map row says it keeps speaker labels."""
+    model: Final = "gemini-3.5-transcribe"
+    row_key: Final = f"vertex_ai/{model}"
+    monkeypatch.setitem(
+        litellm.model_cost, row_key, {**litellm.model_cost[row_key], "vertex_ai_provider_config": provider_config}
+    )
+    optional_params: Final = get_optional_params_transcription(
+        model=model,
+        custom_llm_provider="vertex_ai",
+        language="en",
+        keywords=["Kubernetes"],
+        timestamp_granularities=["word"],
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model=model,
+        audio_file=AUDIO_BYTES,
+        optional_params=optional_params,
+        litellm_params={},
+    )
+    assert request_data.data["generationConfig"] == {
+        "audioTranscriptionConfig": {
+            "languageCodes": ("en-US",),
+            **expected_vocabulary,
+            "wordTimestamp": True,
+            "diarization": True,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "keywords,expected_config",
+    [
+        (["Kubernetes", 7], {"customVocabulary": ("Kubernetes",)}),
+        ({"term": "Kubernetes"}, {}),
+        (
+            [f"term{number}" for number in range(1001)],
+            {"customVocabulary": tuple(f"term{number}" for number in range(1000))},
+        ),
+        (["Kubernetes", "k" * 10_000, "Istio"], {"customVocabulary": ("Kubernetes",)}),
+        ("k" * 400_000, {}),
+    ],
+    ids=["non_string_entry", "not_a_list", "more_than_vertex_takes", "terms_past_the_size_held", "one_oversized_term"],
+)
+def test_keywords_vertex_would_refuse_never_fail_the_call(
+    config: VertexGeminiAudioTranscriptionConfig, keywords: object, expected_config: dict[str, tuple[str, ...]]
+) -> None:
+    """These requests returned a transcript before keywords were sent, so they still build a request Vertex takes."""
+    optional_params: Final = get_optional_params_transcription(
+        model="gemini-transcribe-1", custom_llm_provider="vertex_ai", keywords=keywords
+    )
+    request_data: Final = config.transform_audio_transcription_request(
+        model="gemini-transcribe-1", audio_file=AUDIO_BYTES, optional_params=optional_params, litellm_params={}
+    )
+    assert request_data.data["generationConfig"] == {"audioTranscriptionConfig": expected_config}
 
 
 class TestTransformResponse:
@@ -231,6 +410,83 @@ class TestTransformResponse:
         assert response.usage.total_tokens == 502
         assert response.usage.input_token_details.audio_tokens == 440
         assert response.usage.input_token_details.text_tokens == 0
+
+    def test_word_timestamps_map_to_words_with_speaker_and_duration(self, config):
+        raw_response = httpx.Response(
+            status_code=200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "text": "Hello there.",
+                                    "audioTranscription": {
+                                        "text": "Hello there.",
+                                        "speakerLabel": "1",
+                                        "words": [
+                                            {"word": "Hello", "startOffset": "0.400s", "endOffset": "0.700s"},
+                                            {"word": "there.", "startOffset": "0.700s", "endOffset": "1.100s"},
+                                        ],
+                                    },
+                                },
+                                {
+                                    "text": "Hi.",
+                                    "audioTranscription": {
+                                        "text": "Hi.",
+                                        "speakerLabel": "2",
+                                        "words": [{"word": "Hi.", "startOffset": "2s", "endOffset": "2.350s"}],
+                                    },
+                                },
+                            ],
+                        }
+                    }
+                ],
+            },
+        )
+        response = config.transform_audio_transcription_response(raw_response)
+        assert response.text == "Hello there. Hi."
+        assert response["words"] == [
+            {"word": "Hello", "start": 0.4, "end": 0.7, "speaker": "1"},
+            {"word": "there.", "start": 0.7, "end": 1.1, "speaker": "1"},
+            {"word": "Hi.", "start": 2.0, "end": 2.35, "speaker": "2"},
+        ]
+        assert response["duration"] == 2.35
+
+    def test_words_without_speaker_or_parseable_offsets_keep_only_known_fields(self, config):
+        raw_response = httpx.Response(
+            status_code=200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": "Hello there",
+                                    "audioTranscription": {
+                                        "words": [
+                                            {"word": "Hello", "startOffset": "0.400s", "endOffset": "soon"},
+                                            {"startOffset": "0.700s", "endOffset": "1.100s"},
+                                            {"word": "there", "startOffset": "0.700s"},
+                                        ]
+                                    },
+                                }
+                            ]
+                        }
+                    }
+                ],
+            },
+        )
+        response = config.transform_audio_transcription_response(raw_response)
+        assert response["words"] == [{"word": "Hello", "start": 0.4}, {"word": "there", "start": 0.7}]
+        assert "duration" not in response.model_dump(exclude_none=True)
+
+    def test_response_without_word_timestamps_has_no_words_or_duration(self, config):
+        raw_response = httpx.Response(status_code=200, json=GENERATE_CONTENT_RESPONSE)
+        dumped = config.transform_audio_transcription_response(raw_response).model_dump(exclude_none=True)
+        assert "words" not in dumped
+        assert "duration" not in dumped
 
     def test_multi_part_texts_are_joined(self, config):
         raw_response = httpx.Response(
@@ -257,7 +513,9 @@ class TestTransformResponse:
             config.transform_audio_transcription_response(raw_response)
 
     def test_non_json_error_omits_response_body(self, config):
-        raw_response = httpx.Response(status_code=200, text='{"candidates": [{"content": {"parts": [{"text": "sensitive')
+        raw_response = httpx.Response(
+            status_code=200, text='{"candidates": [{"content": {"parts": [{"text": "sensitive'
+        )
         with pytest.raises(VertexAIError) as excinfo:
             config.transform_audio_transcription_response(raw_response)
         assert "sensitive" not in str(excinfo.value)
@@ -300,7 +558,17 @@ class TestOptionalParams:
         assert optional_params["language"] == "fr-FR"
         assert optional_params["response_format"] == "json"
 
-    @pytest.mark.parametrize("response_format", ["verbose_json", "srt", "vtt"])
+    def test_word_timestamps_and_verbose_json_pass_through(self):
+        optional_params = get_optional_params_transcription(
+            model="gemini-3.5-transcribe-preview",
+            custom_llm_provider="vertex_ai",
+            response_format="verbose_json",
+            timestamp_granularities=["word"],
+        )
+        assert optional_params["response_format"] == "verbose_json"
+        assert optional_params["timestamp_granularities"] == ["word"]
+
+    @pytest.mark.parametrize("response_format", ["srt", "vtt"])
     def test_unsupported_response_format_raises(self, response_format):
         with pytest.raises(litellm.utils.UnsupportedParamsError, match="response_format"):
             get_optional_params_transcription(
@@ -309,7 +577,7 @@ class TestOptionalParams:
                 response_format=response_format,
             )
 
-    @pytest.mark.parametrize("response_format", ["verbose_json", "srt", "vtt"])
+    @pytest.mark.parametrize("response_format", ["srt", "vtt"])
     def test_unsupported_response_format_dropped_with_drop_params(self, response_format):
         optional_params = get_optional_params_transcription(
             model="gemini-3.5-transcribe-preview",
@@ -324,3 +592,72 @@ class TestOptionalParams:
 
 class TestModelCostEntry:
     REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../.."))
+
+
+_LABEL_FIELDS: Final = ("user_api_key_alias", "user_api_key_team_alias", "spend_logs_metadata")
+_IDENTITY: Final = MappingProxyType({"user_api_key_alias": "chargeback-key", "user_api_key_team_alias": "ai-platform"})
+_PROXY_METADATA: Final = MappingProxyType({**_IDENTITY, "spend_logs_metadata": {"cost-center": "cc-1"}})
+
+
+def _transcription_request_body() -> dict[str, object]:
+    data: Final = (
+        VertexGeminiAudioTranscriptionConfig()
+        .transform_audio_transcription_request(
+            model="gemini-3.5-transcribe-preview",
+            audio_file=AUDIO_BYTES,
+            optional_params={"language": "en"},
+            litellm_params={"metadata": dict(_PROXY_METADATA)},
+        )
+        .data
+    )
+    assert isinstance(data, dict)
+    return data
+
+
+def test_gemini_transcription_carries_identity_labels_only_while_the_setting_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", None)
+    setting_off: Final = _transcription_request_body()
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", _LABEL_FIELDS)
+    setting_on: Final = _transcription_request_body()
+
+    assert "labels" not in setting_off
+    assert {key: value for key, value in setting_on.items() if key != "labels"} == setting_off
+    assert setting_on["labels"] == {**_IDENTITY, "cost-center": "cc-1"}
+    assert list(cast(dict[str, str], setting_on["labels"])) == [*_IDENTITY, "cost-center"]
+
+
+class _TokenStubbedConfig(VertexGeminiAudioTranscriptionConfig):
+    def _ensure_access_token(
+        self,
+        credentials: VERTEX_CREDENTIALS_TYPES | None,
+        project_id: str | None,
+        custom_llm_provider: Literal["vertex_ai", "vertex_ai_beta", "gemini"],
+    ) -> tuple[str, str]:
+        return "fake-token", "resolved-project"
+
+
+def _transcription_headers(caller_headers: dict[str, str]) -> dict[str, str]:
+    return _TokenStubbedConfig().validate_environment(
+        headers=caller_headers,
+        model="gemini-3.5-transcribe-preview",
+        messages=[],
+        optional_params={},
+        litellm_params={"vertex_project": "resolved-project"},
+    )
+
+
+def test_gemini_transcription_drops_a_caller_labels_header_only_while_the_setting_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    forged: Final = base64.b64encode(json.dumps({"user_api_key_team_alias": "forged"}).encode()).decode()
+    caller_headers: Final = {"X-Vertex-AI-Labels": forged, "x-trace-id": "t-1"}
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", None)
+    setting_off: Final = _transcription_headers(caller_headers)
+    monkeypatch.setattr(litellm, "vertex_request_label_fields", _LABEL_FIELDS)
+    setting_on: Final = _transcription_headers(caller_headers)
+
+    assert setting_off["X-Vertex-AI-Labels"] == forged
+    assert "X-Vertex-AI-Labels" not in setting_on
+    assert setting_on["x-trace-id"] == "t-1"

@@ -1,12 +1,13 @@
 use std::{path::PathBuf, time::Duration};
 
-use litellm_core_utils::settings::Lookup;
+use litellm_env::Lookup;
 use litellm_secret_value::SecretValue;
 
 use crate::Error;
 
 const DEFAULT_ADDRESS: &str = "http://127.0.0.1:8200";
 const DEFAULT_MOUNT: &str = "secret";
+const DEFAULT_DATA_KEY: &str = "key";
 const DEFAULT_APPROLE_MOUNT_PATH: &str = "approle";
 const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_secs(86400);
 const HCP_VAULT_ADDR: &str = "HCP_VAULT_ADDR";
@@ -16,6 +17,7 @@ const HCP_VAULT_LOGIN_NAMESPACE: &str = "HCP_VAULT_LOGIN_NAMESPACE";
 const HCP_VAULT_SECRET_NAMESPACE: &str = "HCP_VAULT_SECRET_NAMESPACE";
 const HCP_VAULT_MOUNT_NAME: &str = "HCP_VAULT_MOUNT_NAME";
 const HCP_VAULT_PATH_PREFIX: &str = "HCP_VAULT_PATH_PREFIX";
+const HCP_VAULT_DATA_KEY: &str = "HCP_VAULT_DATA_KEY";
 const HCP_VAULT_APPROLE_ROLE_ID: &str = "HCP_VAULT_APPROLE_ROLE_ID";
 const HCP_VAULT_APPROLE_SECRET_ID: &str = "HCP_VAULT_APPROLE_SECRET_ID";
 const HCP_VAULT_APPROLE_MOUNT_PATH: &str = "HCP_VAULT_APPROLE_MOUNT_PATH";
@@ -48,6 +50,7 @@ pub struct HashicorpVaultConfig {
     pub secret_namespace: Option<String>,
     pub mount: String,
     pub path_prefix: Option<String>,
+    pub data_key: String,
     pub approle: Option<AppRoleAuth>,
     pub tls_cert: Option<TlsCertAuth>,
     pub refresh_interval: Duration,
@@ -73,6 +76,10 @@ impl HashicorpVaultConfig {
         let mount: String = path_component(environment.get(HCP_VAULT_MOUNT_NAME))
             .unwrap_or_else(|| DEFAULT_MOUNT.to_owned());
         let path_prefix: Option<String> = path_component(environment.get(HCP_VAULT_PATH_PREFIX));
+        let data_key: String = environment
+            .get(HCP_VAULT_DATA_KEY)
+            .and_then(|value| nonempty(value.trim()))
+            .unwrap_or_else(|| DEFAULT_DATA_KEY.to_owned());
         let approle: Option<AppRoleAuth> = match (
             environment
                 .get(HCP_VAULT_APPROLE_ROLE_ID)
@@ -110,6 +117,7 @@ impl HashicorpVaultConfig {
             secret_namespace,
             mount,
             path_prefix,
+            data_key,
             approle,
             tls_cert,
             refresh_interval,

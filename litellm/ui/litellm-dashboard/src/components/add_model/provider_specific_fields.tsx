@@ -9,20 +9,20 @@ import React from "react";
 import { useFormContext } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { requiredRule } from "../common_components/formRules";
-import {
-  MountedFormField,
-  type MountedFieldControlProps,
-  type MountedFormValues,
-} from "../common_components/MountedFormField";
+import type { MountedFieldControlProps, MountedFormValues } from "../common_components/MountedFormField";
+import { DeploymentMountedField as MountedFormField } from "./deployment-form/DeploymentMountedField";
 import { authTypesFor, hiddenAuthFieldKeys, inferAuthTypeId } from "./provider_auth_types";
 import { ProviderCredentialFieldMetadata } from "../networking";
 import { Providers } from "../provider_info_helpers";
 import { labelWithHint } from "@/components/shared/form/LabelWithHint";
+import { isAnthropicProvider } from "../model_add/anthropic_federation";
 import type { ProviderFieldValidators } from "../model_add/credential_federation";
 
 interface ProviderSpecificFieldsProps {
+  pluginFields?: ProviderCredentialFieldMetadata[];
   selectedProvider: string | null;
   hiddenFieldKeys?: readonly string[];
+  subscription?: boolean;
   context?: "model" | "credential";
   onCreateCredential?: (authTypeId: string) => void;
   initialAuthTypeId?: string;
@@ -91,7 +91,9 @@ const providerFieldsByDisplayName: Record<string, ProviderCredentialField[]> = {
 
 const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
   selectedProvider,
+  pluginFields,
   hiddenFieldKeys,
+  subscription = false,
   context = "credential",
   onCreateCredential,
   initialAuthTypeId,
@@ -101,7 +103,10 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
   const { t } = useTranslation();
   const selectedProviderEnum = Providers[selectedProvider as keyof typeof Providers] as Providers;
   const form = useFormContext<MountedFormValues>();
-  const authTypes = authTypesFor(selectedProvider);
+  const hasAppKeyReference = Boolean(form.watch("github_copilot_app_private_key_ref"));
+  const authTypes = authTypesFor(
+    context === "credential" && isAnthropicProvider(selectedProvider) ? null : selectedProvider,
+  );
   const availableAuthTypes = React.useMemo(
     () =>
       authTypes.filter(
@@ -124,11 +129,28 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
       onAuthTypeChange?.(selectedAuthType.id);
     }
   }, [onAuthTypeChange, selectedAuthType]);
+  React.useEffect(() => {
+    if (!credentialOnlySelected) {
+      Object.entries(selectedAuthType?.fixedValues ?? {}).forEach(([key, value]) => form.setValue(key, value));
+    }
+  }, [credentialOnlySelected, selectedAuthType, form]);
+
   const pickCredentialsFile =
-    (onLoaded: (contents: string) => void) => (event: React.ChangeEvent<HTMLInputElement>) => {
+    (field: ProviderCredentialField, onLoaded: (contents: string) => void) =>
+    (event: React.ChangeEvent<HTMLInputElement>) => {
       const file = event.target.files?.[0];
       event.target.value = "";
-      if (file?.type === "application/json") {
+      if (!file) return;
+      if (field.key === "github_copilot_app_private_key") {
+        if (!file.name.toLowerCase().endsWith(".pem") || file.size > 16384) {
+          form.setError(field.key, { message: t("addModel.providerAuthTypes.githubApp.invalidFile") });
+          return;
+        }
+        readTextFile(file, (contents) => {
+          form.clearErrors(field.key);
+          onLoaded(contents);
+        });
+      } else if (file.type === "application/json") {
         readTextFile(file, onLoaded);
       }
     };
@@ -172,6 +194,7 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
 
   const providerFields = React.useMemo(() => {
     if (selectedProvider === null) return [];
+    if (pluginFields) return pluginFields.map(mapFieldMetadataToUiField);
     // First try to resolve from the in-memory cache. We support both the
     // enum/display-name form and the raw provider slug (e.g. "petals").
     const cachedFields =
@@ -203,7 +226,7 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
       providerFieldsByDisplayName[providerInfo.litellm_provider] = mapped;
     }
     return mapped;
-  }, [selectedProviderEnum, selectedProvider, providerMetadata]);
+  }, [selectedProviderEnum, selectedProvider, providerMetadata, pluginFields]);
 
   const authTypeHiddenFieldKeys = React.useMemo(
     () => hiddenAuthFieldKeys(authTypes, selectedAuthType?.id ?? ""),
@@ -215,15 +238,33 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
       return [];
     }
 
+    if (subscription) {
+      return providerFields
+        .filter((field) => field.key === "api_key")
+        .map((field) => ({
+          ...field,
+          required: true,
+          label: t("addModel.providerAuthTypes.claudeSubscription.token"),
+          tooltip: t("addModel.providerAuthTypes.claudeSubscription.description"),
+          placeholder: "os.environ/CLAUDE_SUBSCRIPTION_TOKEN",
+        }));
+    }
+
     if (availableAuthTypes.length === 0) {
       return hiddenFieldKeys ? providerFields.filter((field) => !hiddenFieldKeys.includes(field.key)) : providerFields;
     }
 
-    const fieldsToHide = [...(hiddenFieldKeys ?? []), ...authTypeHiddenFieldKeys];
+    const fieldsToHide = [...(hiddenFieldKeys ?? []), ...authTypeHiddenFieldKeys, "github_copilot_app_private_key_ref"];
+    const requiresAppKey = selectedAuthType?.id === "github_app" && !hasAppKeyReference;
 
     return providerFields
       .filter((field) => !fieldsToHide.includes(field.key))
-      .map((field) => (selectedAuthType?.requiredFieldKeys.includes(field.key) ? { ...field, required: true } : field));
+      .map((field) =>
+        selectedAuthType?.requiredFieldKeys.includes(field.key) ||
+        (requiresAppKey && field.key === "github_copilot_app_private_key")
+          ? { ...field, required: true }
+          : field,
+      );
   }, [
     providerFields,
     hiddenFieldKeys,
@@ -231,6 +272,9 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
     authTypeHiddenFieldKeys,
     selectedAuthType,
     credentialOnlySelected,
+    hasAppKeyReference,
+    subscription,
+    t,
   ]);
 
   const hasApiVersionField = React.useMemo(() => allFields.some((field) => field.key === "api_version"), [allFields]);
@@ -280,6 +324,7 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
     }
 
     if (field.type === "upload") {
+      const hasAppKey = Boolean(control.value) || hasAppKeyReference;
       return (
         <>
           <Button type="button" variant="outline" className="w-fit" onClick={() => credentialsFileRef.current?.click()}>
@@ -290,11 +335,15 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
             ref={credentialsFileRef}
             id={control.id}
             type="file"
-            accept=".json"
+            aria-label={field.label}
+            accept={field.key === "github_copilot_app_private_key" ? ".pem" : ".json"}
             className="sr-only"
             onBlur={control.onBlur}
-            onChange={pickCredentialsFile(control.onChange)}
+            onChange={pickCredentialsFile(field, control.onChange)}
           />
+          {field.key === "github_copilot_app_private_key" && hasAppKey && (
+            <p className="text-sm text-muted-foreground">{t("addModel.providerAuthTypes.githubApp.keyProvided")}</p>
+          )}
         </>
       );
     }
@@ -328,6 +377,7 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
     return (
       <Input
         id={control.id}
+        aria-label={field.label}
         value={(control.value as string | undefined) ?? field.defaultValue ?? ""}
         onBlur={control.onBlur}
         placeholder={field.placeholder}
@@ -353,7 +403,7 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
             )}
           </label>
           <Select
-            items={availableAuthTypes.map(({ id, labelKey }) => ({ value: id, label: t(labelKey) }))}
+            items={availableAuthTypes.map(({ id, label }) => ({ value: id, label: label(t) }))}
             value={selectedAuthType.id}
             onValueChange={(value) => setSelectedAuthTypeId(value ?? "")}
           >
@@ -363,7 +413,7 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
             <SelectContent>
               {availableAuthTypes.map((authType) => (
                 <SelectItem key={authType.id} value={authType.id}>
-                  {t(authType.labelKey)}
+                  {authType.label(t)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -396,7 +446,11 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
       {allFields.map((field) => (
         <React.Fragment key={`${selectedProvider}:${field.key}`}>
           <MountedFormField
-            label={field.tooltip ? labelWithHint(field.label, field.tooltip) : field.label}
+            label={
+              field.tooltip
+                ? labelWithHint(field.label, field.tooltip, selectedAuthType?.id === "github_app" ? "info" : "help")
+                : field.label
+            }
             name={field.key}
             required={field.required}
             rules={{
@@ -409,6 +463,10 @@ const ProviderSpecificFieldsContent: React.FC<ProviderSpecificFieldsProps> = ({
           >
             {(control) => renderFieldControl(field, control)}
           </MountedFormField>
+
+          {field.key === "github_copilot_app_private_key" && (
+            <p className="mb-4 text-sm text-muted-foreground">{t("addModel.providerAuthTypes.githubApp.uploadHelp")}</p>
+          )}
 
           {/* Special case for Vertex Credentials help text */}
           {field.key === "vertex_credentials" && (

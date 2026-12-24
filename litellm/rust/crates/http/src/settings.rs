@@ -3,10 +3,8 @@ use std::{
     time::Duration,
 };
 
-use litellm_core_utils::{
-    serde_compat::parse_str_bool,
-    settings::{Layer, Lookup, merge},
-};
+use litellm_env::{Layer, Lookup, merge};
+use litellm_python_compat::flags::str_to_bool;
 
 use crate::proxy::EnvironmentProxies;
 
@@ -19,7 +17,7 @@ pub enum SslVerify {
 
 impl SslVerify {
     pub fn parse(value: &str) -> Self {
-        match parse_str_bool(value) {
+        match str_to_bool(value) {
             Some(true) => Self::Enabled,
             Some(false) => Self::Disabled,
             _ => Self::CaBundle(PathBuf::from(value)),
@@ -41,6 +39,7 @@ pub struct HttpSettingsLayer {
     pub ssl_certificate: Option<PathBuf>,
     pub ssl_security_level: Option<String>,
     pub ssl_ecdh_curve: Option<String>,
+    pub chacha20_excluded: Option<bool>,
     pub force_ipv4: Option<bool>,
     pub http2: Option<bool>,
     pub aiohttp_trust_env: Option<bool>,
@@ -55,7 +54,7 @@ pub struct HttpSettingsLayer {
 impl HttpSettingsLayer {
     pub fn from_environment(env: &impl Lookup) -> Self {
         let seconds = |name: &str, default: u32| {
-            Duration::from_secs(u64::from(env.parsed::<u32>(name).unwrap_or(default)))
+            Duration::from_secs(u64::from(env.get_parsed::<u32>(name).unwrap_or(default)))
         };
         Self {
             ssl_verify: env.get("SSL_VERIFY").map(|value| SslVerify::parse(&value)),
@@ -63,19 +62,22 @@ impl HttpSettingsLayer {
             ssl_certificate: env.get("SSL_CERTIFICATE").map(PathBuf::from),
             ssl_security_level: env.get("SSL_SECURITY_LEVEL"),
             ssl_ecdh_curve: env.get("SSL_ECDH_CURVE"),
+            chacha20_excluded: None,
             force_ipv4: None,
-            http2: env.enabled("LITELLM_HTTP2"),
-            aiohttp_trust_env: env.enabled("AIOHTTP_TRUST_ENV"),
-            disable_aiohttp_trust_env: env.enabled("DISABLE_AIOHTTP_TRUST_ENV"),
-            disable_aiohttp_transport: env.enabled("DISABLE_AIOHTTP_TRANSPORT"),
+            http2: env.is_enabled("LITELLM_HTTP2"),
+            aiohttp_trust_env: env.is_enabled("AIOHTTP_TRUST_ENV"),
+            disable_aiohttp_trust_env: env.is_enabled("DISABLE_AIOHTTP_TRUST_ENV"),
+            disable_aiohttp_transport: env.is_enabled("DISABLE_AIOHTTP_TRANSPORT"),
             user_agent: env.get("LITELLM_USER_AGENT"),
-            tcp_keepalive: env.enabled("AIOHTTP_SO_KEEPALIVE").map(|_| TcpKeepalive {
-                idle: seconds("AIOHTTP_TCP_KEEPIDLE", 60),
-                interval: seconds("AIOHTTP_TCP_KEEPINTVL", 30),
-                retries: env.parsed("AIOHTTP_TCP_KEEPCNT").unwrap_or(5),
-            }),
+            tcp_keepalive: env
+                .is_enabled("AIOHTTP_SO_KEEPALIVE")
+                .map(|_| TcpKeepalive {
+                    idle: seconds("AIOHTTP_TCP_KEEPIDLE", 60),
+                    interval: seconds("AIOHTTP_TCP_KEEPINTVL", 30),
+                    retries: env.get_parsed("AIOHTTP_TCP_KEEPCNT").unwrap_or(5),
+                }),
             pool_idle_timeout: env
-                .parsed::<u32>("AIOHTTP_KEEPALIVE_TIMEOUT")
+                .get_parsed::<u32>("AIOHTTP_KEEPALIVE_TIMEOUT")
                 .map(|timeout| Duration::from_secs(u64::from(timeout))),
             proxies: Some(EnvironmentProxies::from_environment(env))
                 .filter(|proxies| *proxies != EnvironmentProxies::default()),
@@ -91,6 +93,7 @@ impl Layer for HttpSettingsLayer {
             ssl_certificate: self.ssl_certificate.or(lower.ssl_certificate),
             ssl_security_level: self.ssl_security_level.or(lower.ssl_security_level),
             ssl_ecdh_curve: self.ssl_ecdh_curve.or(lower.ssl_ecdh_curve),
+            chacha20_excluded: self.chacha20_excluded.or(lower.chacha20_excluded),
             force_ipv4: self.force_ipv4.or(lower.force_ipv4),
             http2: self.http2.or(lower.http2),
             aiohttp_trust_env: self.aiohttp_trust_env.or(lower.aiohttp_trust_env),
@@ -115,6 +118,7 @@ pub struct HttpSettings {
     pub ssl_certificate: Option<PathBuf>,
     pub ssl_security_level: Option<String>,
     pub ssl_ecdh_curve: Option<String>,
+    pub chacha20_excluded: bool,
     pub force_ipv4: bool,
     pub http2: bool,
     pub user_agent: Option<String>,
@@ -133,6 +137,7 @@ impl Default for HttpSettings {
             ssl_certificate: None,
             ssl_security_level: None,
             ssl_ecdh_curve: None,
+            chacha20_excluded: false,
             force_ipv4: false,
             http2: false,
             user_agent: None,
@@ -158,6 +163,9 @@ impl HttpSettings {
             ssl_certificate: merged.ssl_certificate,
             ssl_security_level: merged.ssl_security_level.filter(|level| !level.is_empty()),
             ssl_ecdh_curve: merged.ssl_ecdh_curve.filter(|curve| !curve.is_empty()),
+            chacha20_excluded: merged
+                .chacha20_excluded
+                .unwrap_or(defaults.chacha20_excluded),
             force_ipv4: merged.force_ipv4.unwrap_or(defaults.force_ipv4),
             http2,
             user_agent: merged.user_agent,

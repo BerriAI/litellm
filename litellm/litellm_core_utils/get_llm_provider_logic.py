@@ -8,6 +8,8 @@ from litellm.constants import (
     NADIR_DEFAULT_API_BASE,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     REPLICATE_MODEL_NAME_WITH_ID_LENGTH,
+    TOGETHER_AI_API_KEY_ENV_VARS,
+    ZOOM_AI_DEFAULT_API_BASE,
 )
 from litellm.litellm_core_utils.fallback_generalizations import (
     match_routing_generalization,
@@ -18,6 +20,10 @@ from litellm.llms.opencode.common_utils import is_opencode_api_base
 from litellm.secret_managers.main import get_secret, get_secret_str
 
 from ..types.router import GenericLiteLLMParams, LiteLLM_Params
+
+
+def _get_together_ai_api_key() -> str | None:
+    return next(filter(None, (get_secret_str(name) for name in TOGETHER_AI_API_KEY_ENV_VARS)), None)
 
 
 def invalid_provider_routing_hints_message(error: ValidationError) -> str:
@@ -61,6 +67,16 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
         return True
     url_path: Final = parsed_url.path.rstrip("/")
     return url_path == endpoint_path or url_path.startswith(endpoint_path + "/")
+
+
+def _is_default_https_origin(api_base: str) -> bool:
+    """True when ``api_base`` is HTTPS on the default port, the only origin a provider is inferred for."""
+    parsed: Final = urlparse(api_base if "://" in api_base else f"https://{api_base}")
+    try:
+        port: Final = parsed.port
+    except ValueError:
+        return False
+    return parsed.scheme.lower() == "https" and port in (None, 443)
 
 
 def is_openai_compatible_endpoint(api_base: str) -> bool:
@@ -164,11 +180,15 @@ def declared_authenticating_provider(model: str | None, custom_llm_provider: str
     return declared if declared in PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO else None
 
 
-def resolve_model_and_provider_for_metadata(model: str, custom_llm_provider: str | None = None) -> tuple[str, str]:
+def resolve_model_and_provider_for_metadata(
+    model: str, custom_llm_provider: str | None = None, api_base: str | None = None
+) -> tuple[str, str]:
     declared: Final = declared_authenticating_provider(model, custom_llm_provider)
     if declared is not None:
         return model.removeprefix(f"{declared}/"), declared
-    resolved_model, resolved_provider, _, _ = get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+    resolved_model, resolved_provider, _, _ = get_llm_provider(
+        model=model, custom_llm_provider=custom_llm_provider, api_base=api_base
+    )
     return resolved_model, resolved_provider
 
 
@@ -190,9 +210,16 @@ def get_llm_provider(
     api_base: str | None = None,
     api_key: str | None = None,
     litellm_params: GenericLiteLLMParams | None = None,
+    *,
+    azure_chat_has_explicit_entra: bool = False,
 ) -> tuple[str, str, str | None, str | None]:
     resolved_model, provider, dynamic_api_key, resolved_api_base = _get_llm_provider(
-        model, custom_llm_provider, api_base, api_key, litellm_params
+        model,
+        custom_llm_provider,
+        api_base,
+        api_key,
+        litellm_params,
+        azure_chat_has_explicit_entra=azure_chat_has_explicit_entra,
     )
     return resolve_model_latest_alias(resolved_model, provider), provider, dynamic_api_key, resolved_api_base
 
@@ -203,6 +230,8 @@ def _get_llm_provider(
     api_base: str | None = None,
     api_key: str | None = None,
     litellm_params: GenericLiteLLMParams | None = None,
+    *,
+    azure_chat_has_explicit_entra: bool = False,
 ) -> tuple[str, str, str | None, str | None]:
     """
     Returns the provider for a given model name - e.g. 'azure/chatgpt-v-2' -> 'azure'
@@ -271,6 +300,7 @@ def _get_llm_provider(
                 api_key=api_key,
                 dynamic_api_key=dynamic_api_key,
                 litellm_params=litellm_params,
+                azure_chat_has_explicit_entra=azure_chat_has_explicit_entra,
             )
 
         # check if llm provider part of model name
@@ -287,6 +317,7 @@ def _get_llm_provider(
                 api_key=api_key,
                 dynamic_api_key=dynamic_api_key,
                 litellm_params=litellm_params,
+                azure_chat_has_explicit_entra=azure_chat_has_explicit_entra,
             )
         elif model.split("/", 1)[0] in litellm.provider_list:
             custom_llm_provider = model.split("/", 1)[0]
@@ -355,12 +386,7 @@ def _get_llm_provider(
                         dynamic_api_key = get_secret_str("DEEPSEEK_API_KEY")
                     elif endpoint == "api.together.ai/v1" or endpoint == "api.together.xyz/v1":
                         custom_llm_provider = "together_ai"
-                        dynamic_api_key = api_key or (
-                            get_secret_str("TOGETHER_API_KEY")
-                            or get_secret_str("TOGETHER_AI_API_KEY")
-                            or get_secret_str("TOGETHERAI_API_KEY")
-                            or get_secret_str("TOGETHER_AI_TOKEN")
-                        )
+                        dynamic_api_key = api_key or _get_together_ai_api_key()
                     elif endpoint == "ollama.com":
                         custom_llm_provider = "ollama"
                         dynamic_api_key = get_secret_str("OLLAMA_API_KEY")
@@ -423,9 +449,12 @@ def _get_llm_provider(
                     elif endpoint == "https://api.inceptionlabs.ai/v1":
                         custom_llm_provider = "inception"
                         dynamic_api_key = get_secret_str("INCEPTION_API_KEY")
-                    elif endpoint == "https://api.hyperbolic.xyz/v1":
+                    elif endpoint in (
+                        "https://api.hyperbolic.ai/inference/v1",
+                        "https://api.hyperbolic.xyz/v1",
+                    ) and _is_default_https_origin(api_base):
                         custom_llm_provider = "hyperbolic"
-                        dynamic_api_key = get_secret_str("HYPERBOLIC_API_KEY")
+                        dynamic_api_key = api_key or get_secret_str("HYPERBOLIC_API_KEY")
                     elif endpoint == "https://ai-gateway.vercel.sh/v1":
                         custom_llm_provider = "vercel_ai_gateway"
                         dynamic_api_key = get_secret_str("VERCEL_AI_GATEWAY_API_KEY")
@@ -446,7 +475,7 @@ def _get_llm_provider(
                         dynamic_api_key = get_secret_str("GIGACHAT_API_KEY")
                     elif (json_provider := JSONProviderRegistry.get_by_base_url(endpoint)) is not None:
                         custom_llm_provider = json_provider.slug
-                        dynamic_api_key = api_key if api_key is not None else get_secret_str(json_provider.api_key_env)
+                        dynamic_api_key = api_key if api_key is not None else json_provider.api_key_from(get_secret_str)
 
                     if api_base is not None and not isinstance(api_base, str):
                         raise Exception(f"api base needs to be a string. api_base={api_base}")
@@ -559,8 +588,6 @@ def _get_llm_provider(
             custom_llm_provider = "compactifai"
         elif model.startswith("ovhcloud/"):
             custom_llm_provider = "ovhcloud"
-        elif model.startswith("lemonade/"):
-            custom_llm_provider = "lemonade"
         elif model.startswith("clarifai/"):
             custom_llm_provider = "clarifai"
         elif model.startswith("amazon_nova"):
@@ -625,6 +652,8 @@ def _get_openai_compatible_provider_info(
     api_key: str | None,
     dynamic_api_key: str | None,
     litellm_params: GenericLiteLLMParams | None = None,
+    *,
+    azure_chat_has_explicit_entra: bool = False,
 ) -> tuple[str, str, str | None, str | None]:
     """
     Returns:
@@ -647,7 +676,7 @@ def _get_openai_compatible_provider_info(
         if provider_config is None:
             raise ValueError(f"Provider {custom_llm_provider} not found")
         config_class: Final = create_config_class(provider_config)
-        api_base, dynamic_api_key = config_class().get_openai_compatible_provider_info(api_base, api_key)
+        api_base, dynamic_api_key = config_class().get_model_provider_info(model, api_base, api_key)
         return model, custom_llm_provider, dynamic_api_key, api_base
 
     if custom_llm_provider == "perplexity":
@@ -705,6 +734,11 @@ def _get_openai_compatible_provider_info(
     elif custom_llm_provider == "soniox":
         api_base = api_base or get_secret_str("SONIOX_API_BASE") or "https://api.soniox.com"
         dynamic_api_key = api_key or get_secret_str("SONIOX_API_KEY")
+    elif custom_llm_provider == "zoom_ai":
+        api_base = (  # rebind-ok: mirrors sibling provider branches
+            api_base or get_secret_str("ZOOM_AI_API_BASE") or ZOOM_AI_DEFAULT_API_BASE
+        )
+        dynamic_api_key = api_key or get_secret_str("ZOOM_AI_API_KEY")  # rebind-ok: mirrors sibling provider branches
     elif custom_llm_provider == "cerebras":
         api_base = api_base or get_secret("CEREBRAS_API_BASE") or "https://api.cerebras.ai/v1"
         dynamic_api_key = api_key or get_secret_str("CEREBRAS_API_KEY")
@@ -786,12 +820,19 @@ def _get_openai_compatible_provider_info(
             dynamic_api_key,
         ) = litellm.FireworksAIConfig().get_openai_compatible_provider_info(api_base=api_base, api_key=api_key)
     elif custom_llm_provider == "azure_ai":
+        from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
+
         (
             api_base,
             dynamic_api_key,
             custom_llm_provider,
         ) = litellm.AzureAIStudioConfig().get_openai_compatible_provider_info(
-            model, api_base, api_key, custom_llm_provider
+            model,
+            api_base,
+            api_key,
+            custom_llm_provider,
+            chat_has_explicit_entra=azure_chat_has_explicit_entra
+            or has_explicit_azure_entra_credentials(litellm_params),
         )
     elif custom_llm_provider == "github":
         api_base = (
@@ -836,12 +877,7 @@ def _get_openai_compatible_provider_info(
         ) = litellm.ZAIChatConfig().get_openai_compatible_provider_info(api_base, api_key)
     elif custom_llm_provider == "together_ai":
         api_base = api_base or get_secret_str("TOGETHER_AI_API_BASE") or "https://api.together.ai/v1"
-        dynamic_api_key = api_key or (
-            get_secret_str("TOGETHER_API_KEY")
-            or get_secret_str("TOGETHER_AI_API_KEY")
-            or get_secret_str("TOGETHERAI_API_KEY")
-            or get_secret_str("TOGETHER_AI_TOKEN")
-        )
+        dynamic_api_key = api_key or _get_together_ai_api_key()
     elif custom_llm_provider == "friendliai":
         api_base = api_base or get_secret("FRIENDLI_API_BASE") or "https://api.friendli.ai/serverless/v1"
         dynamic_api_key = api_key or get_secret_str("FRIENDLIAI_API_KEY") or get_secret_str("FRIENDLI_TOKEN")
@@ -849,6 +885,7 @@ def _get_openai_compatible_provider_info(
         api_base = api_base or get_secret("GALADRIEL_API_BASE") or "https://api.galadriel.com/v1"
         dynamic_api_key = api_key or get_secret_str("GALADRIEL_API_KEY")
     elif custom_llm_provider == "github_copilot":
+        from litellm.llms.github_copilot.app_auth import app_config
         from litellm.llms.github_copilot.common_utils import DEFAULT_GITHUB_COPILOT_API_BASE
         from litellm.llms.github_copilot.per_user_auth import (
             github_copilot_per_user_credential_name,
@@ -858,9 +895,13 @@ def _get_openai_compatible_provider_info(
         user_session: Final = github_copilot_user_session_from(
             cast("dict[str, object]", litellm_params)  # cast-ok: litellm_params arrives as an untyped request dict
         )
+        github_app: Final = app_config(litellm_params) if user_session is None else None
         if user_session is not None:
             api_base = user_session.api_base  # rebind-ok: resolves provider args in place
             dynamic_api_key = user_session.token  # rebind-ok: resolves provider args in place
+        elif github_app is not None:
+            api_base = github_app.api_base  # rebind-ok: resolves provider args in place
+            dynamic_api_key = None  # rebind-ok: token resolution runs in the request wrapper
         elif (
             github_copilot_per_user_credential_name(
                 cast("dict[str, object]", litellm_params)  # cast-ok: untyped params dict

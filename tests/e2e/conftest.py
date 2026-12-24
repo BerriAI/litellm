@@ -25,6 +25,7 @@ import requests
 from e2e_config import (
     CLI_DETERMINISM_OPT_IN_ENV,
     CONTROL_PLANE_BASE_URL,
+    ENCRYPTED_CONTENT_AFFINITY_OPT_IN_ENV,
     FIXTURE_DIR,
     FIXTURE_MODE_RAW,
     MANAGED_FILES_OPT_IN_ENV,
@@ -49,6 +50,7 @@ from fixture_mode import pytest_fixture_setup as pytest_fixture_setup
 from idp import Identity, Keycloak, keycloak_from_env
 from junit_properties import attach_result_properties, attach_step_properties
 from lifecycle import ProxyClientProvider, ResourceManager
+from mcp_native_read import hosted_mcp_enabled
 from memory_readings import RssCapture, read_rss_everywhere
 from models import TeamNewBody, UserNewBody, UserNewResponse
 from provider_cache_routing import LIVE_PROVIDER_REQUIRED
@@ -66,6 +68,7 @@ OPT_IN_MARKERS: Final = MappingProxyType(
         "weekly": WEEKLY_ANOMALY_OPT_IN_ENV,
         "managed_files": MANAGED_FILES_OPT_IN_ENV,
         "prompt_caching_stack": PROMPT_CACHING_OPT_IN_ENV,
+        "encrypted_content_affinity_stack": ENCRYPTED_CONTENT_AFFINITY_OPT_IN_ENV,
         "redis_chaos": PERF_TESTS_OPT_IN_ENV,
         "perf": PERF_TESTS_OPT_IN_ENV,
         "cli_determinism": CLI_DETERMINISM_OPT_IN_ENV,
@@ -76,6 +79,7 @@ OPT_IN_MARKERS: Final = MappingProxyType(
         "sagemaker_nova": SAGEMAKER_NOVA_OPT_IN_ENV,
         "sagemaker_nova2_lite": SAGEMAKER_NOVA2_LITE_OPT_IN_ENV,
         "proxy_wide_config": PROXY_WIDE_CONFIG_OPT_IN_ENV,
+        "mcp_atlassian_pagination": "E2E_MCP_ATLASSIAN_TOOL_PAGES",
     }
 )
 
@@ -108,6 +112,13 @@ def jwt_identity(idp: Keycloak, resources: ResourceManager, proxy: ProxyClient) 
 
 
 def pytest_configure(config: pytest.Config) -> None:
+    hosted: Final = os.environ.get("E2E_MCP_HOSTED")
+    if hosted not in (None, "0", "1"):
+        raise pytest.UsageError("E2E_MCP_HOSTED must be 0 or 1")
+    if hosted_mcp_enabled(os.environ) and FIXTURE_MODE_RAW != "live":
+        raise pytest.UsageError("Hosted MCP requires live mode")
+    config.addinivalue_line("markers", "mcp_hosted: native sandbox read requiring E2E_MCP_HOSTED=1")
+    config.addinivalue_line("markers", "mcp_atlassian_pagination: needs a fresh, paginated Rovo reference catalog")
     config.addinivalue_line(
         "markers", "migration_startup: isolated container startup tests run by the migration CI workflow"
     )
@@ -151,6 +162,11 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "prompt_caching_stack: needs a proxy running with router_settings.optional_pre_call_checks including "
         "prompt_caching; deselected unless E2E_PROMPT_CACHING_STACK is set",
+    )
+    config.addinivalue_line(
+        "markers",
+        "encrypted_content_affinity_stack: needs a proxy running with router_settings.optional_pre_call_checks "
+        "including encrypted_content_affinity; deselected unless E2E_ENCRYPTED_CONTENT_AFFINITY_STACK is set",
     )
     config.addinivalue_line(
         "markers",
@@ -210,6 +226,8 @@ def pytest_report_header(config: pytest.Config) -> list[str]:
 
 
 def _needs_unset_opt_in(item: pytest.Item) -> bool:
+    if item.get_closest_marker("mcp_hosted") and not hosted_mcp_enabled(os.environ):
+        return True
     return any(
         item.get_closest_marker(marker) is not None and not os.environ.get(opt_in_env)
         for marker, opt_in_env in OPT_IN_MARKERS.items()
@@ -246,6 +264,8 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         config.hook.pytest_deselected(items=deselected)
         items[:] = [item for item in items if not _needs_unset_opt_in(item)]
     for item in items:
+        if item.get_closest_marker("mcp_hosted") and config.pluginmanager.hasplugin("rerunfailures"):
+            item.add_marker(pytest.mark.flaky(reruns=0, condition=False), append=False)
         attach_result_properties(item)
     if os.environ.get("LITELLM_MIGRATION_TESTS") != "1":
         deselected = [item for item in items if item.get_closest_marker("migration_startup") is not None]
@@ -313,6 +333,8 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
         return
     reason = _proxy_fail_reason()
     if reason is not None:
+        if item.get_closest_marker("mcp_hosted"):
+            pytest.fail("Hosted MCP setup failed at proxy liveness", pytrace=False)
         pytest.fail(reason)
 
 
@@ -324,7 +346,8 @@ def pytest_runtest_call(item: pytest.Item) -> None:
     so they must not arm the destructive DB truncate."""
     if not _reaches_proxy(item):
         return
-    item.session.stash[_E2E_TEST_RAN] = True
+    if not item.get_closest_marker("mcp_hosted"):
+        item.session.stash[_E2E_TEST_RAN] = True
 
 
 @pytest.hookimpl(wrapper=True)

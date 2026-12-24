@@ -11,9 +11,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+import pytest
+
 from litellm._internal_context import (
     current_request_parent_otel_span,
     current_service_target,
+    nested_failure_spares_request_span,
+    nested_tool_call_failure,
     request_parent_otel_span,
     service_target,
     set_request_parent_otel_span,
@@ -31,6 +35,8 @@ _CACHE_PARAMETER_HELPERS: Final = frozenset(
     {
         "litellm/llms/anthropic/prompt_cache_prediction.py",
         "litellm/proxy/common_utils/cache_coordinator.py",
+        "litellm/proxy/common_utils/hook_cache.py",
+        "litellm/proxy/common_utils/state_cache.py",
         "litellm/proxy/common_utils/user_api_key_cache.py",
         "litellm/router_rust/routing_stores.py",
         "litellm/router_utils/routing_prefetch.py",
@@ -53,8 +59,12 @@ _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
         "litellm/litellm_core_utils/prompt_templates/image_handling.py",
         "litellm/litellm_core_utils/specialty_caches/dynamic_logging_cache.py",
         "litellm/litellm_core_utils/specialty_caches/service_trace_id_cache.py",
+        "litellm/llms/anthropic/chat/handler.py",
         "litellm/llms/azure/common_utils.py",
+        "litellm/llms/base_llm/auth/provider_oauth.py",
+        "litellm/llms/bedrock/application_inference_profile.py",
         "litellm/llms/bedrock/base_aws_llm.py",
+        "litellm/llms/bedrock/model_listing.py",
         "litellm/llms/custom_httpx/http_handler.py",
         "litellm/llms/databricks/common_utils.py",
         "litellm/llms/gigachat/authenticator.py",
@@ -74,7 +84,9 @@ _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
         "litellm/proxy/mcp_server/outbound_credentials/token_endpoint.py",
         "litellm/proxy/agent_endpoints/databricks_oauth.py",
         "litellm/proxy/common_utils/registry_read_through.py",
+        "litellm/proxy/common_utils/ui_theme_asset_store.py",
         "litellm/proxy/container_endpoints/ownership.py",
+        "litellm/proxy/credential_endpoints/nim_model_discovery.py",
         "litellm/proxy/discovery_endpoints/agent_skills_endpoints.py",
         "litellm/proxy/guardrails/guardrail_hooks/straiker/straiker.py",
         "litellm/proxy/hooks/model_budget_shared_windows.py",
@@ -82,9 +94,9 @@ _IN_MEMORY_ONLY_CALLERS: Final = frozenset(
         "litellm/proxy/ui_crud_endpoints/latest_release_endpoints.py",
         "litellm/responses/litellm_completion_transformation/transformation.py",
         "litellm/router_rust/surface/model_info.py",
-        "litellm/router_utils/client_initalization_utils.py",
         "litellm/router_utils/pre_call_checks/prompt_caching_deployment_check.py",
         "litellm/router_utils/router_callbacks/track_deployment_metrics.py",
+        "litellm/secret_managers/cache_write_guard.py",
         "litellm/secret_managers/cyberark_secret_manager.py",
         "litellm/secret_managers/google_secret_manager.py",
         "litellm/secret_managers/hashicorp_secret_manager.py",
@@ -171,6 +183,34 @@ def test_with_service_target_keeps_the_wrapped_signature_and_coroutine_ness() ->
 class _Suspend:
     def __await__(self) -> Generator[None]:
         yield
+
+
+def test_the_request_span_is_spared_only_inside_the_block_and_its_own_task() -> None:
+    async def report(reporting: asyncio.Event) -> bool:
+        try:
+            with nested_tool_call_failure(spares_request_span=True):
+                reporting.set()
+                await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return nested_failure_spares_request_span()
+        raise AssertionError("the report was not cancelled")
+
+    def fail_while_reporting() -> None:
+        with nested_tool_call_failure(spares_request_span=True):
+            raise RuntimeError
+
+    async def two_requests() -> tuple[bool, bool]:
+        reporting: Final = asyncio.Event()
+        report_task: Final = asyncio.create_task(report(reporting))
+        await reporting.wait()
+        in_the_other_request: Final = nested_failure_spares_request_span()
+        report_task.cancel()
+        return in_the_other_request, await report_task
+
+    assert asyncio.run(two_requests()) == (False, False)
+    with pytest.raises(RuntimeError):
+        fail_while_reporting()
+    assert not nested_failure_spares_request_span()
 
 
 def test_an_sdk_callers_span_anchors_the_block_and_the_tasks_it_starts_and_nothing_after() -> None:

@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from litellm._uuid import uuid
@@ -5,8 +6,11 @@ from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+import litellm
 from litellm.integrations.deepeval.api import Endpoints, HttpMethods
-from litellm.integrations.deepeval.deepeval import DeepEvalLogger
+from litellm.integrations.deepeval.deepeval import DeepEvalLogger, _usage_and_completion
 from litellm.integrations.deepeval.types import SpanApiType, TraceSpanApiStatus
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.litellm_core_utils.internal_call_metadata import BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
@@ -153,3 +157,66 @@ class TestDeepEvalLogger(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        ({"choices": [{"message": {"content": "hi"}}], "usage": {"prompt_tokens": 1}}, ({"prompt_tokens": 1}, "hi")),
+        ({"choices": [{"message": {}}]}, ({}, "NO_OUTPUT")),
+        ({"data": [{"embedding": [0.1]}], "usage": {"prompt_tokens": 2}}, ({"prompt_tokens": 2}, "NO_OUTPUT")),
+        ({"id": "file-1"}, ({}, "NO_OUTPUT")),
+        ({"id": "resp_1", "usage": {"prompt_tokens": 4}}, ({"prompt_tokens": 4}, "NO_OUTPUT")),
+        ("redacted-by-litellm", ({}, "NO_OUTPUT")),
+        (None, ({}, "NO_OUTPUT")),
+    ],
+)
+def test_usage_and_completion_come_from_the_logged_response_arm(
+    response: object, expected: tuple[object, object]
+) -> None:
+    assert _usage_and_completion(response) == expected
+
+
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+_CALL_TIME: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+def test_deepeval_span_input_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip_files: bool, logged_content: list[dict[str, object]]
+) -> None:
+    monkeypatch.setenv("CONFIDENT_API_KEY", "test-api-key")
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    kwargs: Final = {
+        "input": [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}],
+        "standard_logging_object": {"id": "span-1", "trace_id": "trace-1", "model": "gpt-4o", "response": {}},
+    }
+
+    body: Final = DeepEvalLogger()._prepare_trace_api(kwargs, None, _CALL_TIME, _CALL_TIME, is_success=True)
+
+    assert body["llmSpans"][0]["input"] == [{"role": "user", "content": logged_content}]
+
+
+@pytest.mark.parametrize("strip_files", [True, False])
+def test_deepeval_span_input_is_the_stripped_messages_when_the_call_input_is_the_provider_body_as_text(
+    monkeypatch: pytest.MonkeyPatch, strip_files: bool
+) -> None:
+    monkeypatch.setenv("CONFIDENT_API_KEY", "test-api-key")
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    messages: Final = [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}]
+    provider_input: Final = [{"role": "user", "content": json.dumps({"messages": messages})}]
+    kwargs: Final = {
+        "input": provider_input,
+        "messages": messages,
+        "standard_logging_object": {"id": "span-1", "trace_id": "trace-1", "model": "claude", "response": {}},
+    }
+
+    body: Final = DeepEvalLogger()._prepare_trace_api(kwargs, None, _CALL_TIME, _CALL_TIME, is_success=True)
+
+    assert body["llmSpans"][0]["input"] == (
+        [{"role": "user", "content": [_TEXT_PART]}] if strip_files else provider_input
+    )

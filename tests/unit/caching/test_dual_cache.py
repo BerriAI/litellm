@@ -1,11 +1,18 @@
 import asyncio
 import logging
+import threading
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import redis
+import redis.asyncio
+from fakeredis import FakeRedis, FakeServer
+from fakeredis.aioredis import FakeConnection
+from redis.asyncio import BlockingConnectionPool
 
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -475,17 +482,35 @@ async def test_dual_cache_late_attach_redis_wires_writes_and_ttl_async():
     assert in_memory.get_cache(key_after) == val_after
 
 
+class _BreakerOpenedLog(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.seen: Final = threading.Event()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if "circuit breaker OPENED" in record.getMessage():
+            self.seen.set()
+
+
 class _OpenBreakerRedis:
     def __init__(self) -> None:
         from litellm._service_logger import ServiceLogging
         from litellm.caching.redis_cache import RedisHealth
         from litellm.redis.store_settings import RedisBreakerSettings
-        from litellm.rust_bridge._native import NativeRedisBreaker
+        from litellm.rust_bridge._rust import RedisBreaker
 
-        breaker: Final = NativeRedisBreaker(
+        breaker: Final = RedisBreaker(
             RedisBreakerSettings(failure_threshold=1, recovery_timeout=60.0, timeout_min_duration=5.0)
         )
-        breaker.failed(False)
+        opened: Final = _BreakerOpenedLog()
+        root_logger: Final = logging.getLogger()
+        # appended after caplog's handler on the root logger, so caplog already holds the record when this fires
+        root_logger.addHandler(opened)
+        try:
+            breaker.record_failure(False)
+            assert opened.seen.wait(timeout=30), "the breaker never logged that it opened"
+        finally:
+            root_logger.removeHandler(opened)
         self._health = RedisHealth(breaker, ServiceLogging())
 
     @_redis_circuit_breaker_guard
@@ -909,3 +934,123 @@ async def test_async_batch_reads_of_missing_keys_hit_redis_once_per_expiry_windo
     dual_cache.last_redis_batch_access_time.update({key: time.time() - 61 for key in keys})
     await dual_cache.async_batch_get_cache(keys)
     assert redis_cache.async_batch_get_cache.await_count == 2
+
+
+class _FormatCountingValue:
+    def __init__(self) -> None:
+        self.format_calls = 0
+
+    def __repr__(self) -> str:
+        self.format_calls += 1
+        return "formatted-cached-value"
+
+    __str__ = __repr__
+
+
+@pytest.mark.asyncio
+async def test_dual_cache_does_not_format_cached_values_when_verbose_is_off(monkeypatch, capsys):
+    from litellm import _logging
+
+    monkeypatch.setattr(_logging, "set_verbose", False)
+    value: Final = _FormatCountingValue()
+    cache: Final = DualCache(in_memory_cache=InMemoryCache())
+
+    await cache.async_set_cache("k", value)
+    assert await cache.async_get_cache("k") is value
+    assert cache.get_cache("k") is value
+
+    assert value.format_calls == 0
+    assert "formatted-cached-value" not in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_dual_cache_debug_output_still_includes_cached_values_when_verbose_is_on(monkeypatch, capsys):
+    from litellm import _logging
+
+    monkeypatch.setattr(_logging, "set_verbose", True)
+    value: Final = _FormatCountingValue()
+    cache: Final = DualCache(in_memory_cache=InMemoryCache())
+
+    await cache.async_set_cache("k", value)
+    await cache.async_set_cache_pipeline([("k2", value)])
+    await cache.async_get_cache("k")
+    cache.get_cache("k")
+
+    out: Final = capsys.readouterr().out
+    assert "async set cache: cache key: k; local_only: False; value: formatted-cached-value" in out
+    assert "async batch set cache: cache keys: [('k2', formatted-cached-value)]; local_only: False" in out
+    assert "async get cache: cache key: k; local_only: False" in out
+    assert "in_memory_result: formatted-cached-value" in out
+    assert out.count("get cache: cache result: formatted-cached-value") == 2
+
+
+class _Clock:
+    now: float = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def _write_sync(cache: DualCache, **kwargs: object) -> None:
+    cache.set_cache("key", "value", **kwargs)
+
+
+async def _write_async(cache: DualCache, **kwargs: object) -> None:
+    await cache.async_set_cache("key", "value", **kwargs)
+
+
+async def _write_pipeline(cache: DualCache, **kwargs: object) -> None:
+    await cache.async_set_cache_pipeline([("key", "value")], **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", [_write_sync, _write_async, _write_pipeline])
+@pytest.mark.parametrize(
+    ("default_redis_ttl", "write_kwargs", "redis_ttl", "in_memory_ttl"),
+    [
+        pytest.param(3600, {}, 3600, 60, id="redis_default_differs_from_in_memory_default"),
+        pytest.param(None, {}, 60, 60, id="no_redis_default_keeps_in_memory_default"),
+        pytest.param(3600, {"ttl": 99}, 99, 99, id="explicit_ttl_reaches_both_tiers"),
+    ],
+)
+async def test_dual_cache_writes_each_tier_with_its_own_default_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+    write: Callable[..., Awaitable[None]],
+    default_redis_ttl: int | None,
+    write_kwargs: dict[str, int],
+    redis_ttl: int,
+    in_memory_ttl: int,
+) -> None:
+    clock: Final = _Clock()
+    server: Final = FakeServer()
+
+    class Pool(BlockingConnectionPool):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(connection_class=FakeConnection, server=server, **kwargs)
+
+    class SyncRedis(FakeRedis):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(server=server)
+
+    monkeypatch.setattr(time, "time", clock)
+    monkeypatch.setattr(redis, "Redis", SyncRedis)
+    monkeypatch.setattr(redis.asyncio, "BlockingConnectionPool", Pool)
+    in_memory: Final = InMemoryCache(clock=clock)
+    redis_cache: Final = RedisCache(host="dual-cache-ttl")
+    cache: Final = DualCache(
+        in_memory_cache=in_memory,
+        redis_cache=redis_cache,
+        default_in_memory_ttl=60,
+        default_redis_ttl=default_redis_ttl,
+    )
+
+    try:
+        await write(cache, **write_kwargs)
+    finally:
+        await redis_cache.disconnect()
+
+    assert FakeRedis(server=server).ttl("key") == redis_ttl
+    clock.now += in_memory_ttl - 1
+    assert in_memory.get_cache("key") == "value"
+    clock.now += 2
+    assert in_memory.get_cache("key") is None

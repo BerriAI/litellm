@@ -1,5 +1,5 @@
-use litellm_core_utils::serde_compat::parse_str_bool;
 use litellm_error::Report;
+use litellm_python_compat::flags::str_to_bool;
 use pyo3::{
     exceptions::{PyAttributeError, PyRuntimeError, PyValueError},
     prelude::*,
@@ -129,7 +129,7 @@ impl<'py> Field<'py> {
         Self::new(self.group, self.name, value)
     }
 
-    pub(crate) fn expected(
+    pub(crate) fn mismatch_detail(
         &self,
         expected: &'static str,
     ) -> Result<ProjectionDetail, ProjectionError> {
@@ -142,7 +142,7 @@ impl<'py> Field<'py> {
     }
 
     pub(crate) fn invalid(&self, expected: &'static str) -> ProjectionError {
-        match self.expected(expected) {
+        match self.mismatch_detail(expected) {
             Ok(detail) => ProjectionError::InvalidConfiguration(detail),
             Err(error) => error,
         }
@@ -163,7 +163,7 @@ impl<'py> Field<'py> {
     pub(crate) fn schema_bool(&self) -> Result<bool, ProjectionError> {
         if !self.value.is_instance_of::<PyBool>() {
             return Err(ProjectionError::InternalSchemaFailure(
-                self.expected("a Boolean")?,
+                self.mismatch_detail("a Boolean")?,
             ));
         }
         Ok(self.exact_true())
@@ -179,7 +179,7 @@ impl<'py> Field<'py> {
     pub(crate) fn schema_string(&self) -> Result<String, ProjectionError> {
         if !self.value.is_instance_of::<PyString>() {
             return Err(ProjectionError::InternalSchemaFailure(
-                self.expected("a string")?,
+                self.mismatch_detail("a string")?,
             ));
         }
         self.strict_string()
@@ -189,7 +189,7 @@ impl<'py> Field<'py> {
         if self.value.is_none() {
             return Ok(None);
         }
-        Ok(parse_str_bool(&self.strict_string()?))
+        Ok(str_to_bool(&self.strict_string()?))
     }
 
     pub(crate) fn optional_strict_string(&self) -> Result<Option<String>, ProjectionError> {

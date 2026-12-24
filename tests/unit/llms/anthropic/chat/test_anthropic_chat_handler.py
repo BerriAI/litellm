@@ -1,9 +1,12 @@
 import json
+import logging
+import re
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,11 +19,12 @@ from openai.types.chat import ChatCompletionChunk
 import litellm
 from litellm._uuid import uuid
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, RESPONSE_FORMAT_TOOL_NAME
+from litellm.litellm_core_utils.get_retry_from_policy import get_num_retries_from_retry_policy
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator, _envelope_verdict, make_call, make_sync_call
-from litellm.llms.anthropic.common_utils import anthropic_server_tool_call_params
+from litellm.llms.anthropic.common_utils import AnthropicError, anthropic_server_tool_call_params
 from litellm.llms.base_llm.base_utils import response_format_schema, unwrap_response_format_envelope
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.openai import (
@@ -28,6 +32,7 @@ from litellm.types.llms.openai import (
     ChatCompletionToolCallFunctionChunk,
 )
 from litellm.types.responses.main import OutputCodeInterpreterCall
+from litellm.types.router import RetryPolicy
 from litellm.types.utils import ChatCompletionDeltaToolCall, ChatCompletionMessageToolCall, Choices, ModelResponseStream
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 
@@ -110,6 +115,52 @@ async def test_streamed_text_keeps_unicode_line_separators(sync_stream: bool) ->
     assert _streamed_text(chunks) == _LINE_SEPARATED_TEXT
 
 
+_RELAYED_MODEL_DENIAL: Final = {
+    "type": "error",
+    "error": {
+        "type": "not_found_error",
+        "message": "The requested model 'claude-haiku-5-5' is not available for this API key.",
+        "litellm_error_type": "team_model_access_denied",
+    },
+}
+_UNKNOWN_MODEL: Final = {"type": "error", "error": {"type": "not_found_error", "message": "model: claude-haiku-5-5"}}
+_NOT_FOUND_RETRY_POLICY: Final = RetryPolicy(NotFoundErrorRetries=3, DefaultRetries=1)
+
+
+async def _completion_answer(sync_call: bool, stream: bool, reply: Mapping[str, object]) -> object:
+    transport: Final = httpx.MockTransport(lambda request: httpx.Response(404, json=reply))
+    call_args: Final = {
+        "model": "anthropic/claude-haiku-5-5",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "api_key": "<API_KEY>",
+        "stream": stream,
+    }
+    if sync_call:
+        sync_answer: Final = litellm.completion(**call_args, client=HTTPHandler(client=httpx.Client(transport=transport)))
+        return list(sync_answer) if stream else sync_answer
+    async_answer: Final = await litellm.acompletion(**call_args, client=AsyncHTTPHandler(transport=transport))
+    return [chunk async for chunk in async_answer] if stream else async_answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("sync_call", [True, False])
+@pytest.mark.parametrize(
+    ("reply", "retries"),
+    [
+        (_RELAYED_MODEL_DENIAL, _NOT_FOUND_RETRY_POLICY.DefaultRetries),
+        (_UNKNOWN_MODEL, _NOT_FOUND_RETRY_POLICY.NotFoundErrorRetries),
+    ],
+)
+async def test_a_relayed_model_denial_keeps_its_retry_budget_on_streamed_calls(
+    sync_call: bool, stream: bool, reply: Mapping[str, object], retries: int
+) -> None:
+    with pytest.raises(litellm.NotFoundError) as caught:
+        await _completion_answer(sync_call, stream, reply)
+
+    assert get_num_retries_from_retry_policy(caught.value, retry_policy=_NOT_FOUND_RETRY_POLICY) == retries
+
+
 def test_anthropic_completion_does_not_send_deployment_default_limits():
     captured_requests: list[httpx.Request] = []
 
@@ -145,6 +196,286 @@ def test_anthropic_completion_does_not_send_deployment_default_limits():
     request_body = json.loads(captured_requests[0].content)
     assert "default_api_key_rpm_limit" not in request_body
     assert "default_api_key_tpm_limit" not in request_body
+
+
+def test_anthropic_completion_sends_extra_body_fields_top_level_and_drops_guarded_keys_under_drop_params() -> None:
+    captured_requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_extra_body",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="anthropic/claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "Hello"}],
+            api_key="test-key",
+            client=client,
+            max_tokens=16,
+            drop_params=True,
+            extra_body={
+                "stop_sequences": ["5"],
+                "model": "claude-opus-5-5",
+                "messages": [{"role": "user", "content": "unchecked"}],
+                "system": "unchecked",
+                "tools": [{"name": "unchecked", "input_schema": {"type": "object"}}],
+                "stream": True,
+            },
+        )
+    finally:
+        client.close()
+
+    request_body: Final = json.loads(captured_requests[0].content)
+    assert request_body == {
+        "model": "claude-sonnet-5-5",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+        "max_tokens": 16,
+        "stop_sequences": ["5"],
+    }, request_body
+
+
+@pytest.mark.parametrize(
+    ("max_tokens", "extra_body_max_tokens", "drop_params", "sent_max_tokens"),
+    [(16, 4096, True, 16), (16, 5, False, 5), (None, 5, False, 5)],
+)
+def test_anthropic_completion_lets_extra_body_lower_max_tokens_and_caps_a_raise_under_drop_params(
+    max_tokens: int | None,
+    extra_body_max_tokens: int,
+    drop_params: bool,
+    sent_max_tokens: int,
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_max_tokens",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+    )
+
+    litellm.completion(
+        model="anthropic/claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        api_key="test-key",
+        max_tokens=max_tokens,
+        drop_params=drop_params,
+        extra_body={"max_tokens": extra_body_max_tokens},
+    )
+
+    assert json.loads(route.calls.last.request.content)["max_tokens"] == sent_max_tokens
+
+
+def test_anthropic_completion_answers_400_when_extra_body_raises_max_tokens_without_drop_params(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(return_value=httpx.Response(500))
+
+    with pytest.raises(
+        litellm.BadRequestError,
+        match=re.escape("extra_body can't raise max_tokens above the request's max_tokens (16)"),
+    ):
+        litellm.completion(
+            model="anthropic/claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "Hello"}],
+            api_key="test-key",
+            max_tokens=16,
+            extra_body={"max_tokens": 4096},
+        )
+
+    assert not route.called
+
+
+def test_anthropic_completion_answers_400_for_guarded_extra_body_keys_without_drop_params(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(return_value=httpx.Response(500))
+
+    with pytest.raises(litellm.BadRequestError, match="extra_body can't set messages, model, stream, system, tools"):
+        litellm.completion(
+            model="anthropic/claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "Hello"}],
+            api_key="test-key",
+            max_tokens=16,
+            extra_body={
+                "model": "claude-opus-5-5",
+                "messages": [{"role": "user", "content": "unchecked"}],
+                "system": "unchecked",
+                "tools": [{"name": "unchecked", "input_schema": {"type": "object"}}],
+                "stream": True,
+                "stop_sequences": ["5"],
+            },
+        )
+
+    assert not route.called
+
+
+def _anthropic_beta_header_sent(
+    respx_mock: respx.MockRouter, request_fields: Mapping[str, object]
+) -> tuple[str, Mapping[str, object]]:
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_beta",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+    )
+    litellm.completion(
+        model="anthropic/claude-sonnet-5-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        api_key="test-key",
+        max_tokens=16,
+        **request_fields,
+    )
+    sent: Final = route.calls.last.request
+    return sent.headers.get("anthropic-beta", ""), json.loads(sent.content)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("context_management", {"edits": [{"type": "clear_tool_uses_20250919"}]}),
+        ("mcp_servers", [{"type": "url", "url": "https://mcp.example.com/sse", "name": "example"}]),
+        ("container", {"skills": [{"type": "anthropic", "skill_id": "pptx", "version": "latest"}]}),
+    ],
+)
+def test_anthropic_completion_adds_the_same_beta_header_for_a_field_in_extra_body(
+    field: str, value: object, respx_mock: respx.MockRouter
+) -> None:
+    plain_beta, _ = _anthropic_beta_header_sent(respx_mock, {})
+    top_level_beta, top_level_body = _anthropic_beta_header_sent(respx_mock, {field: value})
+    extra_body_beta, extra_body_body = _anthropic_beta_header_sent(respx_mock, {"extra_body": {field: value}})
+
+    assert set(top_level_beta.split(",")) - set(plain_beta.split(","))
+    assert extra_body_beta == top_level_beta
+    assert extra_body_body[field] == top_level_body[field]
+
+
+def test_anthropic_completion_sends_the_extra_body_output_config_over_the_mapped_reasoning_effort(
+    respx_mock: respx.MockRouter,
+) -> None:
+    _, sent_body = _anthropic_beta_header_sent(
+        respx_mock, {"reasoning_effort": "low", "extra_body": {"output_config": {"effort": "high"}}}
+    )
+
+    assert sent_body["output_config"] == {"effort": "high"}
+
+
+def test_anthropic_completion_rejects_a_non_object_extra_body_before_calling_anthropic() -> None:
+    captured_requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(500)
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        with pytest.raises(litellm.BadRequestError, match="Invalid type for 'extra_body': expected an object, got str"):
+            litellm.completion(
+                model="anthropic/claude-sonnet-5-5",
+                messages=[{"role": "user", "content": "Hello"}],
+                api_key="test-key",
+                client=client,
+                max_tokens=16,
+                extra_body='{"top_k": 5}',
+            )
+    finally:
+        client.close()
+
+    assert captured_requests == []
+
+
+def _anthropic_request_with_fallbacks(extra_headers: dict[str, str] | None, drop_params: bool) -> httpx.Request:
+    captured_requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg_fallbacks",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": "Hello"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond)))
+    try:
+        litellm.completion(
+            model="anthropic/claude-sonnet-5-5",
+            messages=[{"role": "user", "content": "Hello"}],
+            api_key="test-key",
+            client=client,
+            max_tokens=16,
+            extra_body={"fallbacks": [{"model": "claude-opus-5-5"}]},
+            extra_headers=extra_headers,
+            drop_params=drop_params,
+        )
+    finally:
+        client.close()
+    return captured_requests[0]
+
+
+@pytest.mark.parametrize(
+    ("fallback_beta", "drop_params", "fallbacks_kept"),
+    [
+        ("server-side-fallback-2026-07-01", True, True),
+        ("server-side-fallback-2026-06-01", True, True),
+        (None, False, True),
+        (None, True, False),
+    ],
+)
+def test_anthropic_chat_drops_fallbacks_under_drop_params_only_when_the_request_lacks_a_fallback_beta(
+    fallback_beta: str | None,
+    drop_params: bool,
+    fallbacks_kept: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both betas unlock ``fallbacks`` per https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback
+    (fetched 2026-11-03)"""
+    monkeypatch.setenv("LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS", "true")
+    monkeypatch.setattr(litellm, "drop_params", False)
+    request: Final = _anthropic_request_with_fallbacks(
+        None if fallback_beta is None else {"anthropic-beta": fallback_beta}, drop_params
+    )
+    sent_betas: Final = request.headers.get("anthropic-beta", "").split(",")
+    assert json.loads(request.content).get("fallbacks") == ([{"model": "claude-opus-5-5"}] if fallbacks_kept else None)
+    assert fallback_beta is None or fallback_beta in sent_betas
 
 
 def test_anthropic_tool_history_without_tools_injects_a_dummy_tool(
@@ -633,6 +964,58 @@ def test_streamed_signed_thinking_round_trips_to_the_next_turn_once():
     assert replayed[2]["content"][0]["type"] == "tool_result"
 
 
+@respx.mock
+def test_streaming_relays_a_chunk_for_each_empty_thinking_delta_sent_while_the_model_thinks():
+    heartbeat: Final = {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}}
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-6",
+                "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        heartbeat,
+        heartbeat,
+        heartbeat,
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Summary."}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "42"}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        {"type": "message_stop"},
+    )
+    respx.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events).encode(),
+        )
+    )
+
+    chunks: Final = list(
+        litellm.completion(
+            model="anthropic/claude-opus-5-6",
+            messages=[{"role": "user", "content": "think hard"}],
+            stream=True,
+            api_key="anthropic-test-key",
+        )
+    )
+
+    relayed: Final = [
+        (getattr(chunk.choices[0].delta, "reasoning_content", None), chunk.choices[0].delta.content)
+        for chunk in chunks
+        if chunk.choices[0].finish_reason is None
+    ]
+    assert relayed == [("", ""), ("", ""), ("", ""), ("Summary.", ""), (None, "42")]
+
+
 def test_streaming_unsigned_thinking_deltas_keep_reasoning_content():
     model_response_iterator = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
     chunks = [
@@ -750,7 +1133,7 @@ def test_streamed_thinking_blocks_accumulate_in_the_openai_sdk_and_replay_withou
     assert message["content"] == "Paris"
     assert message["thinking_blocks"] == [
         {"type": "thinking", "thinking": "Step 1. Step 2.", "signature": "sig-a", "index": 0},
-        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b", "index": 1},
+        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b", "index": 1, "text_offset": len("Paris")},
     ]
 
     next_turn: Final = {
@@ -770,8 +1153,8 @@ def test_streamed_thinking_blocks_accumulate_in_the_openai_sdk_and_replay_withou
 
     assert replayed[1]["content"] == [
         {"type": "thinking", "thinking": "Step 1. Step 2.", "signature": "sig-a"},
-        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b"},
         {"type": "text", "text": "Paris"},
+        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b"},
     ]
 
 
@@ -1195,6 +1578,128 @@ async def test_anthropic_stream_options_return_usage_after_the_finish_chunk(
     assert usage_chunk.usage.cache_read_input_tokens == 12
     assert usage_chunk.usage.cache_creation_input_tokens == 4
     assert json.loads(route.calls[0].request.content)["stream"] is True
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    "non_object_frame",
+    [
+        "data: 5\n\n",
+        "event: ping\ndata: null\n\n",
+        "data: [1]\n\n",
+        "data: " + '{"a": ' * 100_000 + "1" + "}" * 100_000 + "\n\n",
+        'event: ping\ndata: {"type": "ping", "n": ' + "9" * 5000 + "}\n\n",
+        "data: " + "9" * 5000 + "\n\n",
+    ],
+    ids=["number", "null", "array", "deep-object", "huge-number-in-object", "huge-number"],
+)
+@pytest.mark.parametrize("split_block_start", [False, True], ids=["whole-frames", "after-a-split-frame"])
+async def test_anthropic_chat_stream_skips_a_data_line_it_cannot_read_as_an_object(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+    non_object_frame: str,
+    split_block_start: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_non_object",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [],
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Blue sky."}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
+        {"type": "message_stop"},
+    )
+    frames: Final = tuple(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+    block_start: Final = (
+        'event: content_block_start\ndata: {"type": "content_block_start", "index": 0,\n'
+        'data: "content_block": {"type": "text", "text": ""}}\n\n'
+        if split_block_start
+        else frames[1]
+    )
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            text="".join((frames[0], block_start, non_object_frame, *frames[2:])),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    chunks: Final = await _collect_anthropic_stream(
+        sync_mode,
+        model="anthropic/claude-sonnet-5-5",
+        api_key="test-key",
+        messages=[{"role": "user", "content": "Describe the weather"}],
+        stream=True,
+    )
+
+    assert _streamed_text(list(chunks)) == "Blue sky."
+    assert chunks[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("text_block_start", [{"type": "text"}, {"type": "text", "text": None}])
+async def test_anthropic_chat_stream_delivers_text_when_the_text_block_start_has_no_text(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    sync_mode: bool,
+    text_block_start: dict[str, str | None],
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_no_block_text",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [],
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": text_block_start},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Blue sky."}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 2},
+        },
+        {"type": "message_stop"},
+    )
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            text="".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+
+    chunks: Final = await _collect_anthropic_stream(
+        sync_mode,
+        model="anthropic/claude-sonnet-4-6",
+        api_key="test-key",
+        messages=[{"role": "user", "content": "Describe the weather"}],
+        stream=True,
+    )
+
+    assert _streamed_text(list(chunks)) == "Blue sky."
+    assert chunks[-1].choices[0].finish_reason == "stop"
 
 
 _SNOOZE_TOOL: Final = {
@@ -4429,3 +4934,1241 @@ def test_anthropic_chat_completion_picks_the_beta_row_by_api_base(
         client.close()
 
     assert frozenset(",".join(upstream.anthropic_beta).split(",")) == forwarded_betas
+
+
+_ANTHROPIC_WIRE_REJECTION: Final = (
+    b'{"type":"error","error":{"type":"invalid_request_error","message":"wire says no"},"request_id":"req_wire"}'
+)
+_ANTHROPIC_WIRE_SECRET: Final = "sk-ant-wire-secret-value"
+
+
+class _UnreadAnthropicBody(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __iter__(self):
+        yield _ANTHROPIC_WIRE_REJECTION
+
+    async def __aiter__(self):
+        yield _ANTHROPIC_WIRE_REJECTION
+
+
+def _anthropic_rejection(stream: bool) -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda _request: (
+            httpx.Response(400, stream=_UnreadAnthropicBody())
+            if stream
+            else httpx.Response(400, content=_ANTHROPIC_WIRE_REJECTION)
+        )
+    )
+
+
+def _assert_exposes_anthropic_rejection(error: litellm.BadRequestError) -> None:
+    assert error.response.status_code == 400
+    assert error.response.text == _ANTHROPIC_WIRE_REJECTION.decode()
+    assert error.response.json() == json.loads(_ANTHROPIC_WIRE_REJECTION)
+    assert "x-api-key" not in error.response.request.headers
+    assert _ANTHROPIC_WIRE_SECRET not in repr(error.response.request.headers.raw)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_completion_error_exposes_the_anthropic_reply(stream: bool):
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(transport=_anthropic_rejection(stream))
+
+    with pytest.raises(litellm.BadRequestError) as caught:
+        litellm.completion(
+            model="anthropic/claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key=_ANTHROPIC_WIRE_SECRET,
+            stream=stream,
+            client=client,
+        )
+
+    _assert_exposes_anthropic_rejection(caught.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_acompletion_error_exposes_the_anthropic_reply(stream: bool):
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(transport=_anthropic_rejection(stream))
+
+    with pytest.raises(litellm.BadRequestError) as caught:
+        await litellm.acompletion(
+            model="anthropic/claude-sonnet-4-5",
+            messages=[{"role": "user", "content": "hi"}],
+            api_key=_ANTHROPIC_WIRE_SECRET,
+            stream=stream,
+            client=client,
+        )
+
+    _assert_exposes_anthropic_rejection(caught.value)
+
+
+def test_make_sync_call_exposes_a_rejection_the_client_returned_without_raising():
+    request: Final = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    client: Final = MagicMock()
+    client.post.return_value = httpx.Response(400, content=_ANTHROPIC_WIRE_REJECTION, request=request)
+
+    with pytest.raises(AnthropicError) as caught:
+        make_sync_call(
+            client=client,
+            api_base="https://api.anthropic.com/v1/messages",
+            headers={},
+            data="{}",
+            model="claude-sonnet-4-5",
+            messages=[],
+            logging_obj=MagicMock(),
+            timeout=None,
+            json_mode=False,
+        )
+
+    assert caught.value.response.json() == json.loads(_ANTHROPIC_WIRE_REJECTION)
+
+
+_TOOL_USE_ID_REJECTION: Final = "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'"
+_BASH_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "Bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}},
+}
+_KIMI_TOOL_ROUND: Final = [
+    {"role": "user", "content": "run ls"},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "functions.Bash:0",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": '{"command": "ls"}'},
+            }
+        ],
+    },
+    {"role": "tool", "tool_call_id": "functions.Bash:0", "content": "README.md"},
+]
+_DONE_MESSAGE: Final = {
+    "id": "msg_done",
+    "type": "message",
+    "role": "assistant",
+    "model": "kimi-k2",
+    "content": [{"type": "text", "text": "done"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+def _done_stream() -> bytes:
+    events: Final = (
+        ("message_start", {"type": "message_start", "message": {**_DONE_MESSAGE, "content": []}}),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "done"}},
+        ),
+        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        (
+            "message_delta",
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    )
+    return "".join(f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events).encode()
+
+
+def _sent_tool_use_ids(request: httpx.Request) -> tuple[str, str]:
+    assistant, results = json.loads(request.content)["messages"][1:3]
+    return (
+        next(block["id"] for block in assistant["content"] if block["type"] == "tool_use"),
+        next(block["tool_use_id"] for block in results["content"] if block["type"] == "tool_result"),
+    )
+
+
+_KIMI_FUNCTION_RESULT_ROUND: Final = [
+    *_KIMI_TOOL_ROUND[:2],
+    {"role": "function", "name": "Bash", "tool_call_id": "functions.Bash:0", "content": "README.md"},
+]
+
+
+@pytest.mark.parametrize(
+    "messages", [_KIMI_TOOL_ROUND, _KIMI_FUNCTION_RESULT_ROUND], ids=["tool-result", "function-result"]
+)
+@pytest.mark.parametrize(
+    ("api_base", "sent_id"),
+    [
+        pytest.param("http://vllm.test", "functions.Bash:0", id="vllm-base"),
+        pytest.param(None, "functions_Bash_0", id="anthropics-own-api"),
+    ],
+)
+def test_anthropic_chat_renames_tool_call_ids_only_for_an_upstream_that_enforces_anthropics_pattern(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    api_base: str | None,
+    sent_id: str,
+    messages: list[dict[str, object]],
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    route: Final = respx_mock.post(url__regex=r"/v1/messages").mock(
+        return_value=httpx.Response(200, json=_DONE_MESSAGE)
+    )
+
+    litellm.completion(
+        model="anthropic/kimi-k2", messages=messages, tools=[_BASH_TOOL], api_base=api_base, api_key="sk-test"
+    )
+
+    assert _sent_tool_use_ids(route.calls.last.request) == (sent_id, sent_id)
+
+
+def test_anthropic_chat_sends_an_empty_tool_call_id_as_the_fallback_id_to_a_backend_that_keeps_ids(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    route: Final = respx_mock.post("http://vllm.test/v1/messages").mock(
+        return_value=httpx.Response(200, json=_DONE_MESSAGE)
+    )
+    assistant, tool_result = _KIMI_TOOL_ROUND[1:3]
+    empty_id_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**assistant, "tool_calls": [{**assistant["tool_calls"][0], "id": ""}]},
+        {**tool_result, "tool_call_id": ""},
+    ]
+
+    litellm.completion(
+        model="anthropic/kimi-k2",
+        messages=empty_id_round,
+        tools=[_BASH_TOOL],
+        api_base="http://vllm.test",
+        api_key="sk-test",
+    )
+
+    assert _sent_tool_use_ids(route.calls.last.request) == ("tool_use_id", "tool_use_id")
+
+
+def test_anthropic_chat_keeps_tool_call_ids_when_the_global_api_base_points_at_another_backend(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_BASE", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(litellm, "api_base", "http://vllm.test")
+    route: Final = respx_mock.post("http://vllm.test/v1/messages").mock(
+        return_value=httpx.Response(200, json=_DONE_MESSAGE)
+    )
+
+    litellm.completion(model="anthropic/kimi-k2", messages=_KIMI_TOOL_ROUND, tools=[_BASH_TOOL], api_key="sk-test")
+
+    assert _sent_tool_use_ids(route.calls.last.request) == ("functions.Bash:0", "functions.Bash:0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    ("rejection", "sent_ids"),
+    [
+        pytest.param(_TOOL_USE_ID_REJECTION, ["functions.Bash:0", "functions_Bash_0"], id="tool-use-id-pattern"),
+        pytest.param("messages: text content blocks must be non-empty", ["functions.Bash:0"], id="other-400"),
+    ],
+)
+async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_upstream_rejects_them(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream: bool, rejection: str, sent_ids: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    success: Final = (
+        httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_done_stream())
+        if stream
+        else httpx.Response(200, json=_DONE_MESSAGE)
+    )
+    with respx.mock as upstream:
+        route: Final = upstream.post("http://gateway.test/v1/messages").mock(
+            side_effect=[
+                httpx.Response(
+                    400, json={"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
+                ),
+                success,
+            ]
+        )
+        request: Final = {
+            "model": "anthropic/sonnet-prod",
+            "messages": _KIMI_TOOL_ROUND,
+            "tools": [_BASH_TOOL],
+            "api_base": "http://gateway.test",
+            "api_key": "sk-test",
+            "stream": stream,
+        }
+        try:
+            response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+            if stream:
+                _ = [chunk async for chunk in response] if is_async else list(response)
+        except litellm.BadRequestError:
+            pass
+
+    assert [_sent_tool_use_ids(call.request)[0] for call in route.calls] == sent_ids
+    assert [_sent_tool_use_ids(call.request)[1] for call in route.calls] == sent_ids
+
+
+_MISSING_SIGNATURE_REJECTION: Final = "messages.1.content.0.thinking.signature: Field required"
+
+
+@pytest.fixture
+def gateway_base() -> str:
+    return f"http://gateway-{uuid.uuid4().hex}.test"
+
+
+def _rejection(message: str) -> httpx.Response:
+    return httpx.Response(400, json={"type": "error", "error": {"type": "invalid_request_error", "message": message}})
+
+
+def _schema_rejection() -> httpx.Response:
+    return httpx.Response(
+        422,
+        json={"detail": [{"loc": ["body", "messages", 1, "content", 0, "signature"], "msg": "Field required"}]},
+    )
+
+
+async def _replies(
+    request: dict[str, object], is_async: bool, stream: bool
+) -> list[litellm.ModelResponse | ModelResponseStream]:
+    response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+    if not stream:
+        return [response]
+    return [chunk async for chunk in response] if is_async else list(response)
+
+
+async def _completion_outcome(request: dict[str, object], is_async: bool, stream: bool) -> str:
+    try:
+        replies: Final = await _replies(request, is_async=is_async, stream=stream)
+    except litellm.BadRequestError:
+        return "rejected"
+    finish_reasons: Final = {choice.finish_reason for choice in chain.from_iterable(reply.choices for reply in replies)}
+    return "answered" if "stop" in finish_reasons else f"unfinished {sorted(map(str, finish_reasons))}"
+
+
+def _sent_assistant_block_types(request: httpx.Request) -> list[str]:
+    return [block["type"] for block in json.loads(request.content)["messages"][1]["content"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    ("assistant_reasoning", "rejection", "rejected_again", "sent_blocks", "outcome"),
+    [
+        pytest.param(
+            {"reasoning_content": "I should list the files."},
+            partial(_rejection, _MISSING_SIGNATURE_REJECTION),
+            False,
+            [["thinking", "tool_use"], ["tool_use"]],
+            "answered",
+            id="unsigned-reasoning-rejected",
+        ),
+        pytest.param(
+            {"reasoning_content": "I should list the files."},
+            partial(_rejection, "Upstream rejected the request"),
+            False,
+            [["thinking", "tool_use"], ["tool_use"]],
+            "answered",
+            id="reworded-400",
+        ),
+        pytest.param(
+            {"reasoning_content": "I should list the files."},
+            _schema_rejection,
+            False,
+            [["thinking", "tool_use"], ["tool_use"]],
+            "answered",
+            id="schema-422",
+        ),
+        pytest.param(
+            {"reasoning_content": "I should list the files."},
+            partial(_rejection, "messages: text content blocks must be non-empty"),
+            True,
+            [["thinking", "tool_use"], ["tool_use"]],
+            "rejected",
+            id="400-not-caused-by-thinking",
+        ),
+        pytest.param(
+            {"thinking_blocks": [{"type": "thinking", "thinking": "I should list the files.", "signature": "bad"}]},
+            partial(_rejection, "messages.1.content.0: Invalid `signature` in `thinking` block"),
+            False,
+            [["thinking", "tool_use"]],
+            "rejected",
+            id="signed-block-rejected",
+        ),
+    ],
+)
+async def test_anthropic_chat_resends_without_unsigned_thinking_when_the_upstream_rejects_the_request(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    stream: bool,
+    assistant_reasoning: dict[str, object],
+    rejection: Callable[[], httpx.Response],
+    rejected_again: bool,
+    sent_blocks: list[list[str]],
+    outcome: str,
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    success: Final = (
+        httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_done_stream())
+        if stream
+        else httpx.Response(200, json=_DONE_MESSAGE)
+    )
+    tool_round: Final = [_KIMI_TOOL_ROUND[0], {**_KIMI_TOOL_ROUND[1], **assistant_reasoning}, _KIMI_TOOL_ROUND[2]]
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[
+                rejection(),
+                rejection() if rejected_again else success,
+            ]
+        )
+        request: Final = {
+            "model": "anthropic/sonnet-prod",
+            "messages": tool_round,
+            "tools": [_BASH_TOOL],
+            "api_base": gateway_base,
+            "api_key": "sk-test",
+            "stream": stream,
+        }
+        observed: Final = await _completion_outcome(request, is_async=is_async, stream=stream)
+
+    assert observed == outcome
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == sent_blocks
+
+
+@pytest.mark.parametrize(
+    "rejections",
+    [
+        pytest.param((_MISSING_SIGNATURE_REJECTION, _TOOL_USE_ID_REJECTION), id="thinking-then-tool-ids"),
+        pytest.param((_TOOL_USE_ID_REJECTION, _MISSING_SIGNATURE_REJECTION), id="tool-ids-then-thinking"),
+    ],
+)
+def test_anthropic_chat_repairs_both_rejections_when_the_upstream_reports_them_one_at_a_time(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, rejections: tuple[str, str], gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(f"{gateway_base}/v1/messages").mock(
+        side_effect=[
+            *map(_rejection, rejections),
+            httpx.Response(200, json=_DONE_MESSAGE),
+        ]
+    )
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+
+    response: Final = litellm.completion(
+        model="anthropic/sonnet-prod",
+        messages=tool_round,
+        tools=[_BASH_TOOL],
+        api_base=gateway_base,
+        api_key="sk-test",
+    )
+
+    assert response.choices[0].finish_reason == "stop"
+    assert _sent_assistant_block_types(route.calls.last.request) == ["tool_use"]
+    assert _sent_tool_use_ids(route.calls.last.request) == ("functions_Bash_0", "functions_Bash_0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+async def test_anthropic_chat_leaves_unsigned_thinking_out_of_later_turns_to_the_model_that_rejected_it(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[
+                _rejection(_MISSING_SIGNATURE_REJECTION),
+                *(httpx.Response(200, json=_DONE_MESSAGE) for _ in range(3)),
+            ]
+        )
+        outcomes: Final = [
+            await _completion_outcome(
+                {
+                    "model": model,
+                    "messages": tool_round,
+                    "tools": [_BASH_TOOL],
+                    "api_base": gateway_base,
+                    "api_key": "sk-test",
+                },
+                is_async=is_async,
+                stream=False,
+            )
+            for model in ("anthropic/sonnet-prod", "anthropic/sonnet-prod", "anthropic/kimi-prod")
+        ]
+
+    assert outcomes == ["answered", "answered", "answered"]
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+    ]
+
+
+_ENABLED_THINKING: Final = {"type": "enabled", "budget_tokens": 1024}
+
+
+def _sent_blocks_and_thinking(request: httpx.Request) -> tuple[list[str], object]:
+    return _sent_assistant_block_types(request), json.loads(request.content).get("thinking")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("modify_params", "thinking_without_unsigned_blocks"),
+    [
+        pytest.param(True, None, id="modify-params"),
+        pytest.param(False, _ENABLED_THINKING, id="no-modify-params"),
+    ],
+)
+async def test_anthropic_chat_drops_thinking_like_the_merge_base_when_no_thinking_block_is_left_for_tool_use(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    modify_params: bool,
+    thinking_without_unsigned_blocks: object,
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    request: Final = {
+        "model": "anthropic/house-model",
+        "messages": tool_round,
+        "tools": [_BASH_TOOL],
+        "thinking": _ENABLED_THINKING,
+        "allowed_openai_params": ["thinking"],
+        "max_tokens": 4096,
+        "api_base": gateway_base,
+        "api_key": "sk-test",
+    }
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[
+                _rejection(_MISSING_SIGNATURE_REJECTION),
+                *(httpx.Response(200, json=_DONE_MESSAGE) for _ in range(2)),
+            ]
+        )
+        outcomes: Final = [await _completion_outcome(request, is_async=is_async, stream=False) for _ in range(2)]
+
+    assert outcomes == ["answered", "answered"]
+    assert [_sent_blocks_and_thinking(call.request) for call in route.calls] == [
+        (["thinking", "tool_use"], _ENABLED_THINKING),
+        (["tool_use"], thinking_without_unsigned_blocks),
+        (["tool_use"], thinking_without_unsigned_blocks),
+    ]
+
+
+_CLEAR_THINKING_CONTEXT_MANAGEMENT: Final = {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]}
+
+
+def _sent_thinking_and_context_management(request: httpx.Request) -> tuple[object, object]:
+    body: Final = json.loads(request.content)
+    return body.get("thinking"), body.get("context_management")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("modify_params", "resent_thinking_and_context_management"),
+    [
+        pytest.param(True, (None, None), id="thinking-dropped"),
+        pytest.param(False, (_ENABLED_THINKING, _CLEAR_THINKING_CONTEXT_MANAGEMENT), id="thinking-kept"),
+    ],
+)
+async def test_anthropic_chat_drops_the_clear_thinking_edit_with_the_thinking_the_unsigned_thinking_resend_drops(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    modify_params: bool,
+    resent_thinking_and_context_management: tuple[object, object],
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    request: Final = {
+        "model": "anthropic/house-model",
+        "messages": tool_round,
+        "tools": [_BASH_TOOL],
+        "thinking": _ENABLED_THINKING,
+        "context_management": _CLEAR_THINKING_CONTEXT_MANAGEMENT,
+        "allowed_openai_params": ["thinking"],
+        "max_tokens": 4096,
+        "api_base": gateway_base,
+        "api_key": "sk-test",
+    }
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[
+                _rejection(_MISSING_SIGNATURE_REJECTION),
+                *(httpx.Response(200, json=_DONE_MESSAGE) for _ in range(2)),
+            ]
+        )
+        outcomes: Final = [await _completion_outcome(request, is_async=is_async, stream=False) for _ in range(2)]
+
+    assert outcomes == ["answered", "answered"]
+    assert [_sent_thinking_and_context_management(call.request) for call in route.calls] == [
+        (_ENABLED_THINKING, _CLEAR_THINKING_CONTEXT_MANAGEMENT),
+        resent_thinking_and_context_management,
+        resent_thinking_and_context_management,
+    ]
+
+
+def test_anthropic_chat_keeps_sending_unsigned_thinking_after_a_rejection_that_does_not_name_it(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(f"{gateway_base}/v1/messages").mock(
+        side_effect=[
+            _rejection("prompt is too long: 200001 tokens > 200000 maximum"),
+            httpx.Response(200, json=_DONE_MESSAGE),
+            httpx.Response(200, json=_DONE_MESSAGE),
+        ]
+    )
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+
+    for _ in range(2):
+        litellm.completion(
+            model="anthropic/kimi-prod", messages=tool_round, tools=[_BASH_TOOL], api_base=gateway_base, api_key="sk-test"
+        )
+
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+    ]
+
+
+def test_anthropic_chat_does_not_cache_rejection_for_must_contain_thinking_or_failed_retry(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    must_contain_route: Final = respx_mock.post(f"{gateway_base}/must-contain/v1/messages").mock(
+        side_effect=[
+            _rejection("messages.1.content.0.thinking: each thinking block must contain thinking"),
+            httpx.Response(200, json=_DONE_MESSAGE),
+            httpx.Response(200, json=_DONE_MESSAGE),
+        ]
+    )
+    for _ in range(2):
+        litellm.completion(
+            model="anthropic/kimi-prod",
+            messages=tool_round,
+            tools=[_BASH_TOOL],
+            api_base=f"{gateway_base}/must-contain",
+            api_key="route-must-contain",
+        )
+    assert [_sent_assistant_block_types(call.request) for call in must_contain_route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+    ]
+
+    failed_retry_route: Final = respx_mock.post(f"{gateway_base}/failed-retry/v1/messages").mock(
+        side_effect=[
+            _rejection(_MISSING_SIGNATURE_REJECTION),
+            _rejection("messages.1.content.0: Invalid `signature` in `thinking` block"),
+            httpx.Response(200, json=_DONE_MESSAGE),
+        ]
+    )
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="anthropic/kimi-prod",
+            messages=tool_round,
+            tools=[_BASH_TOOL],
+            api_base=f"{gateway_base}/failed-retry",
+            api_key="route-failed-retry",
+        )
+    litellm.completion(
+        model="anthropic/kimi-prod",
+        messages=tool_round,
+        tools=[_BASH_TOOL],
+        api_base=f"{gateway_base}/failed-retry",
+        api_key="route-failed-retry",
+    )
+    assert [_sent_assistant_block_types(call.request) for call in failed_retry_route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+    ]
+
+
+def test_anthropic_chat_scopes_unsigned_thinking_rejection_cache_by_credentials(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    route: Final = respx_mock.post(f"{gateway_base}/v1/messages").mock(
+        side_effect=[
+            _rejection(_MISSING_SIGNATURE_REJECTION),
+            httpx.Response(200, json=_DONE_MESSAGE),
+            httpx.Response(200, json=_DONE_MESSAGE),
+            httpx.Response(200, json=_DONE_MESSAGE),
+        ]
+    )
+    litellm.completion(
+        model="anthropic/shared-alias",
+        messages=tool_round,
+        tools=[_BASH_TOOL],
+        api_base=gateway_base,
+        api_key="route-a-cred",
+    )
+    litellm.completion(
+        model="anthropic/shared-alias",
+        messages=tool_round,
+        tools=[_BASH_TOOL],
+        api_base=gateway_base,
+        api_key="route-a-cred",
+    )
+    litellm.completion(
+        model="anthropic/shared-alias",
+        messages=tool_round,
+        tools=[_BASH_TOOL],
+        api_base=gateway_base,
+        api_key="route-b-cred",
+    )
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
+        ["thinking", "tool_use"],
+        ["tool_use"],
+        ["tool_use"],
+        ["thinking", "tool_use"],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+@pytest.mark.parametrize(
+    ("later_rejection", "later_sent_blocks", "later_outcome"),
+    [
+        pytest.param(
+            "Invalid request: unsupported image format: text/plain",
+            [["thinking", "tool_use"]],
+            "rejected",
+            id="unrelated-400",
+        ),
+        pytest.param(
+            _MISSING_SIGNATURE_REJECTION,
+            [["thinking", "tool_use"], ["tool_use"]],
+            "answered",
+            id="named-signature-400",
+        ),
+    ],
+)
+async def test_anthropic_chat_resends_to_a_model_that_answered_unsigned_thinking_only_when_the_error_names_it(
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+    stream: bool,
+    later_rejection: str,
+    later_sent_blocks: list[list[str]],
+    later_outcome: str,
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    def success() -> httpx.Response:
+        if stream:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_done_stream())
+        return httpx.Response(200, json=_DONE_MESSAGE)
+
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    request: Final = {
+        "model": "anthropic/kimi-prod",
+        "messages": tool_round,
+        "tools": [_BASH_TOOL],
+        "api_base": gateway_base,
+        "api_key": "sk-test",
+        "stream": stream,
+    }
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[success(), _rejection(later_rejection), success()]
+        )
+        outcomes: Final = [await _completion_outcome(request, is_async=is_async, stream=stream) for _ in range(2)]
+
+    assert outcomes == ["answered", later_outcome]
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [
+        ["thinking", "tool_use"],
+        *later_sent_blocks,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rejection",
+    [partial(_rejection, "Upstream rejected the request"), _schema_rejection],
+    ids=["reworded-400", "schema-422"],
+)
+async def test_anthropic_chat_tells_the_admin_to_set_base_model_when_it_resends_after_an_unnamed_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    rejection: Callable[[], httpx.Response],
+    gateway_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    tool_round: Final = [
+        _KIMI_TOOL_ROUND[0],
+        {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+        _KIMI_TOOL_ROUND[2],
+    ]
+    request: Final = {
+        "model": "anthropic/house-model",
+        "messages": tool_round,
+        "tools": [_BASH_TOOL],
+        "api_base": gateway_base,
+        "api_key": "sk-test",
+    }
+    with respx.mock as upstream, caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[rejection(), httpx.Response(200, json=_DONE_MESSAGE)]
+        )
+        outcome: Final = await _completion_outcome(request, is_async=False, stream=False)
+
+    base_model_hints: Final = [record.getMessage() for record in caplog.records if "base_model" in record.getMessage()]
+    assert outcome == "answered"
+    assert len(base_model_hints) == 1
+    assert "house-model" in base_model_hints[0]
+    assert gateway_base.removeprefix("http://") in base_model_hints[0]
+
+
+_STRICT_TOOL_REPLY: Final = {
+    "id": "msg_strict",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-opus-5",
+    "content": [{"type": "tool_use", "id": "toolu_save", "name": "save", "input": {"code": "foo"}}],
+    "stop_reason": "tool_use",
+    "usage": {"input_tokens": 5, "output_tokens": 3},
+}
+
+
+def _strict_tool_with_pattern(pattern: str) -> dict[str, object]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "save",
+            "strict": True,
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {"type": "string", "pattern": pattern}},
+                "required": ["code"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def _claude_rejecting_strict_tools(
+    rejection: str, strict_flags_sent: list[tuple[object, ...]]
+) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        flags: Final = tuple(tool.get("strict") for tool in json.loads(request.content)["tools"])
+        strict_flags_sent.append(flags)
+        if True in flags:
+            return httpx.Response(
+                400, json={"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
+            )
+        return httpx.Response(200, json=_STRICT_TOOL_REPLY)
+
+    return reply
+
+
+_CLAUDE_STRICT_TOOL_REJECTIONS: Final = (
+    "tools.0.custom: Unsupported regex feature in pattern field: \\b is not supported.",
+    "Schema is too complex.",
+    "Grammar compilation timed out",
+    "Organization Policy constraint constraints/vertexai.allowedPartnerModelFeatures violated for `projects/1` "
+    "attempting to use a disallowed feature structured_outputs for Partner model claude-opus-5",
+)
+
+
+@pytest.mark.parametrize("rejection", _CLAUDE_STRICT_TOOL_REJECTIONS)
+def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_under_drop_params(rejection: str):
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(_claude_rejecting_strict_tools(rejection, strict_flags_sent))
+    )
+
+    response: Final = litellm.completion(
+        model="anthropic/claude-opus-5",
+        messages=[{"role": "user", "content": "save foo"}],
+        tools=[_strict_tool_with_pattern(r"\bfoo\b")],
+        api_key="anthropic-key",
+        client=client,
+        drop_params=True,
+    )
+
+    assert strict_flags_sent == [(True,), (None,)]
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
+
+
+@pytest.mark.parametrize("callers_value", ["abc", 5, {"a": 1}, [1]])
+@pytest.mark.parametrize("tools", [None, [_strict_tool_with_pattern("^foo$")]])
+def test_a_callers_own_strict_forwarded_tool_names_field_reaches_claude_and_its_rejection_reaches_the_caller(
+    callers_value: object, tools: list[dict[str, object]] | None
+):
+    fields_claude_got: Final[list[object]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        fields_claude_got.append(json.loads(request.content).get("litellm_strict_forwarded_tool_names"))
+        return httpx.Response(
+            400,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "litellm_strict_forwarded_tool_names: Extra inputs are not permitted",
+                },
+            },
+        )
+
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(transport=httpx.MockTransport(reply))
+
+    with pytest.raises(litellm.BadRequestError, match="Extra inputs are not permitted"):
+        litellm.completion(
+            model="anthropic/claude-opus-5",
+            messages=[{"role": "user", "content": "save foo"}],
+            tools=tools,
+            api_key="anthropic-key",
+            client=client,
+            litellm_strict_forwarded_tool_names=callers_value,
+        )
+
+    assert fields_claude_got == [callers_value]
+
+
+@pytest.mark.asyncio
+async def test_a_strict_tool_claude_rejects_is_sent_again_without_strict_on_the_async_path():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = AsyncHTTPHandler()
+    client.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+        )
+    )
+
+    response: Final = await litellm.acompletion(
+        model="anthropic/claude-opus-5",
+        messages=[{"role": "user", "content": "save foo"}],
+        tools=[_strict_tool_with_pattern(r"\bfoo\b")],
+        api_key="anthropic-key",
+        client=client,
+        drop_params=True,
+    )
+
+    assert strict_flags_sent == [(True,), (None,)]
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
+
+
+def test_a_rejection_that_is_not_about_strict_tools_is_raised_without_a_second_request():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools("max_tokens: must be greater than 0", strict_flags_sent)
+        )
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="anthropic/claude-opus-5",
+            messages=[{"role": "user", "content": "save foo"}],
+            tools=[_strict_tool_with_pattern("^foo$")],
+            api_key="anthropic-key",
+            client=client,
+        )
+
+    assert strict_flags_sent == [(True,)]
+
+
+def test_a_rejected_strict_tool_the_caller_wrote_in_anthropic_format_is_raised_with_strict_kept():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+        )
+    )
+    openai_tool: Final = _strict_tool_with_pattern(r"\bfoo\b")["function"]
+
+    with pytest.raises(litellm.BadRequestError):
+        litellm.completion(
+            model="anthropic/claude-opus-5",
+            messages=[{"role": "user", "content": "save foo"}],
+            tools=[{"name": "save", "strict": True, "input_schema": openai_tool["parameters"]}],
+            api_key="anthropic-key",
+            client=client,
+        )
+
+    assert strict_flags_sent == [(True,)]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_a_request_claude_rejects_for_tool_use_ids_and_then_for_strict_tools_recovers_from_both(is_async: bool):
+    requests_sent: Final[list[tuple[str, object]]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        sent: Final = (body["messages"][1]["content"][0]["id"], body["tools"][0].get("strict"))
+        requests_sent.append(sent)
+        rejection: Final = (
+            _TOOL_USE_ID_REJECTION
+            if "." in sent[0]
+            else _CLAUDE_STRICT_TOOL_REJECTIONS[0]
+            if sent[1] is True
+            else None
+        )
+        if rejection is None:
+            return httpx.Response(200, json=_STRICT_TOOL_REPLY)
+        return httpx.Response(
+            400, json={"type": "error", "error": {"type": "invalid_request_error", "message": rejection}}
+        )
+
+    client: Final = AsyncHTTPHandler() if is_async else HTTPHandler()
+    client.client = (
+        httpx.AsyncClient(transport=httpx.MockTransport(reply))
+        if is_async
+        else httpx.Client(transport=httpx.MockTransport(reply))
+    )
+    request: Final = {
+        "model": "anthropic/claude-opus-5",
+        "messages": _KIMI_TOOL_ROUND,
+        "tools": [{**_BASH_TOOL, "function": {**_BASH_TOOL["function"], "strict": True}}],
+        "api_base": "http://gateway.test",
+        "api_key": "anthropic-key",
+        "client": client,
+        "drop_params": True,
+    }
+
+    response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+
+    assert [strict for _, strict in requests_sent] == [True, True, None]
+    assert ["." in tool_use_id for tool_use_id, _ in requests_sent] == [True, False, False]
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_a_request_rejected_for_strict_tools_tool_use_ids_and_unsigned_thinking_recovers_from_all_three(
+    is_async: bool,
+):
+    requests_sent: Final[list[tuple[object, bool, bool]]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        body: Final = json.loads(request.content)
+        blocks: Final = body["messages"][1]["content"]
+        strict: Final = body["tools"][0].get("strict")
+        has_dotted_id: Final = any("." in block.get("id", "") for block in blocks)
+        has_thinking: Final = any(block["type"] == "thinking" for block in blocks)
+        requests_sent.append((strict, has_dotted_id, has_thinking))
+        rejection: Final = (
+            _CLAUDE_STRICT_TOOL_REJECTIONS[0]
+            if strict is True
+            else _TOOL_USE_ID_REJECTION
+            if has_dotted_id
+            else _MISSING_SIGNATURE_REJECTION
+            if has_thinking
+            else None
+        )
+        return httpx.Response(200, json=_STRICT_TOOL_REPLY) if rejection is None else _rejection(rejection)
+
+    client: Final = AsyncHTTPHandler() if is_async else HTTPHandler()
+    client.client = (
+        httpx.AsyncClient(transport=httpx.MockTransport(reply))
+        if is_async
+        else httpx.Client(transport=httpx.MockTransport(reply))
+    )
+    request: Final = {
+        "model": "anthropic/claude-opus-5",
+        "messages": [
+            _KIMI_TOOL_ROUND[0],
+            {**_KIMI_TOOL_ROUND[1], "reasoning_content": "I should list the files."},
+            _KIMI_TOOL_ROUND[2],
+        ],
+        "tools": [{**_BASH_TOOL, "function": {**_BASH_TOOL["function"], "strict": True}}],
+        "api_base": f"https://api.deepseek.com/{uuid.uuid4().hex}/anthropic",
+        "api_key": "anthropic-key",
+        "client": client,
+        "drop_params": True,
+    }
+
+    response: Final = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+
+    assert requests_sent == [(True, True, True), (None, True, True), (None, False, True), (None, False, False)]
+    assert response.choices[0].message.tool_calls[0].function.arguments == '{"code": "foo"}'
+
+
+def test_a_rejected_strict_tool_whose_name_anthropic_does_not_accept_is_sent_again_without_strict():
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    client: Final = HTTPHandler()
+    client.client = httpx.Client(
+        transport=httpx.MockTransport(
+            _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+        )
+    )
+    tool: Final = _strict_tool_with_pattern(r"\bfoo\b")
+
+    litellm.completion(
+        model="anthropic/claude-opus-5",
+        messages=[{"role": "user", "content": "save foo"}],
+        tools=[{**tool, "function": {**tool["function"], "name": "files/save"}}],
+        api_key="anthropic-key",
+        client=client,
+        drop_params=True,
+    )
+
+    assert strict_flags_sent == [(True,), (None,)]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_a_strict_tool_claude_rejects_is_raised_without_a_second_request_when_drop_params_is_off(
+    is_async: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    strict_flags_sent: Final[list[tuple[object, ...]]] = []
+    reply: Final = _claude_rejecting_strict_tools(_CLAUDE_STRICT_TOOL_REJECTIONS[0], strict_flags_sent)
+    client: Final = AsyncHTTPHandler() if is_async else HTTPHandler()
+    client.client = (
+        httpx.AsyncClient(transport=httpx.MockTransport(reply))
+        if is_async
+        else httpx.Client(transport=httpx.MockTransport(reply))
+    )
+    tool: Final = _strict_tool_with_pattern(r"\bfoo\b")
+    request: Final = {
+        "model": "anthropic/claude-opus-5",
+        "messages": [{"role": "user", "content": "save foo"}],
+        "tools": [tool, {**tool, "function": {**tool["function"], "name": "files/save"}}],
+        "api_key": "anthropic-key",
+        "client": client,
+    }
+
+    with pytest.raises(litellm.BadRequestError, match="Unsupported regex feature"):
+        _ = await litellm.acompletion(**request) if is_async else litellm.completion(**request)
+
+    assert strict_flags_sent == [(True, True)]
+
+
+_WRITTEN_WITH_THINKING_AFTER_TEXT: Final = (
+    {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"},
+    {"type": "text", "text": "I will check Linz first. "},
+    {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan"},
+    {"type": "text", "text": "Checking Linz now."},
+    {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
+)
+
+
+def _anthropic_stream_events(written: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
+    def block_events(index: int, block: dict[str, object]) -> tuple[dict[str, object], ...]:
+        match block:
+            case {"type": "thinking", "thinking": thinking, "signature": signature}:
+                start = {"type": "thinking", "thinking": "", "signature": ""}
+                deltas = (
+                    {"type": "thinking_delta", "thinking": thinking},
+                    {"type": "signature_delta", "signature": signature},
+                )
+            case {"type": "text", "text": text}:
+                start = {"type": "text", "text": ""}
+                deltas = ({"type": "text_delta", "text": text},)
+            case {"type": "tool_use", "input": tool_input}:
+                start = {**block, "input": {}}
+                deltas = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
+            case _:
+                raise AssertionError(block)
+        return (
+            {"type": "content_block_start", "index": index, "content_block": start},
+            *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas),
+            {"type": "content_block_stop", "index": index},
+        )
+
+    return (
+        *chain.from_iterable(block_events(index, block) for index, block in enumerate(written)),
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "usage": {"output_tokens": 30},
+        },
+        {"type": "message_stop"},
+    )
+
+
+def test_streamed_thinking_written_after_text_goes_back_where_claude_wrote_it():
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    chunks: Final = [
+        iterator.chunk_parser(event) for event in _anthropic_stream_events(_WRITTEN_WITH_THINKING_AFTER_TEXT)
+    ]
+    user_message: Final = {"role": "user", "content": "Check a warehouse"}
+
+    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[user_message]).choices[0].message
+    history: Final = json.loads(
+        json.dumps(
+            [user_message, assistant.model_dump(), {"role": "tool", "tool_call_id": "toolu_linz", "content": "42"}]
+        )
+    )
+    replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert assistant.thinking_blocks == [
+        {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"},
+        {
+            "type": "thinking",
+            "thinking": "Linz or Graz? Linz.",
+            "signature": "sig-over-the-plan",
+            "text_offset": len("I will check Linz first. "),
+        },
+    ]
+    assert replayed[1]["content"] == list(_WRITTEN_WITH_THINKING_AFTER_TEXT)
+
+
+def test_streamed_thinking_written_before_all_text_carries_no_text_offset():
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    written: Final = (
+        _WRITTEN_WITH_THINKING_AFTER_TEXT[0],
+        _WRITTEN_WITH_THINKING_AFTER_TEXT[2],
+        _WRITTEN_WITH_THINKING_AFTER_TEXT[3],
+    )
+    chunks: Final = [iterator.chunk_parser(event) for event in _anthropic_stream_events(written)]
+
+    streamed_blocks: Final = [
+        block for chunk in chunks for block in (chunk.choices[0].delta.get("thinking_blocks") or [])
+    ]
+    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[]).choices[0].message
+
+    assert [block for block in streamed_blocks if "text_offset" in block] == []
+    assert assistant.thinking_blocks == [written[0], written[1]]

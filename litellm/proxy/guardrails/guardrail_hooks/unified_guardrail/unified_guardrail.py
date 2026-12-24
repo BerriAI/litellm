@@ -9,9 +9,10 @@ Unified Guardrail, leveraging LiteLLM's /applyGuardrail endpoint
 import asyncio
 import contextlib
 import copy
+import functools
 import json
-from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, cast, runtime_checkable
+from collections.abc import AsyncGenerator, AsyncIterable, Awaitable, Callable, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Final, Protocol, TypeAlias, cast, runtime_checkable
 
 import anyio
 from fastapi import HTTPException
@@ -19,14 +20,25 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
-from litellm.cost_calculator import infer_call_type
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.cost.shared.response_usage import infer_call_type
+from litellm.integrations.custom_guardrail import (
+    CustomGuardrail,
+    clear_masked_entity_counts,
+    guardrail_log_entries,
+    guardrail_log_entries_since,
+)
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
-from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucket
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_or_create_metadata_bucket, loads_json_object
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str
+from litellm.litellm_core_utils.streaming_chunk_builder_utils import streamed_prompt_fields
 from litellm.llms import get_guardrail_translation_mapping, load_guardrail_translation_mappings
 from litellm.llms.anthropic.common_utils import anthropic_server_call_fields
+from litellm.llms.base_llm.guardrail_translation.utils import choice_refusal
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.exception_utils import enrich_http_exception_with_guardrail_context
+from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.tool_descriptions import scanned_request_tools
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import (
     MCP_GUARDRAIL_CALL_TYPES,
@@ -103,6 +115,10 @@ def _as_endpoint_translation(translation: _EndpointTranslation) -> _EndpointTran
     return translation
 
 
+def _remainder(counter: int, divisor: object) -> object:
+    return counter % divisor  # pyright: ignore[reportOperatorIssue, reportUnknownVariableType]  # % raises the error
+
+
 def resolve_endpoint_translation(
     user_api_key_dict: UserAPIKeyAuth, first_response_item: object | None
 ) -> "tuple[str, BaseTranslation] | None":
@@ -154,8 +170,50 @@ def _passthrough_delta(delta: object) -> Delta:
     return Delta(content=None, role=role, tool_calls=tool_calls, provider_specific_fields=dict(server_call_fields))
 
 
+def _with_stream_prompt_fields(
+    chunk: ModelResponseStream, responses_so_far: Sequence[object], responses_yielded: Sequence[object]
+) -> ModelResponseStream:
+    prompt_fields: Final = streamed_prompt_fields(responses_so_far)
+    if responses_yielded or not prompt_fields:
+        return chunk
+    return chunk.model_copy(update=dict(prompt_fields))
+
+
 def _held_choices(held_chars_per_choice: Mapping[int, int]) -> frozenset[int]:
     return frozenset(idx for idx, held in held_chars_per_choice.items() if held > 0)
+
+
+def _choice_refusals(items: Sequence[object]) -> Iterator[tuple[int, str]]:
+    for item in items:
+        for choice in _chunk_choices(item):
+            refusal = choice_refusal(choice)
+            if refusal is not None:
+                yield getattr(choice, "index", 0) or 0, refusal
+
+
+def _guardrailed_refusal_chunk(
+    inspected: Sequence[object], emitted_text_per_choice: Mapping[int, str]
+) -> ModelResponseStream | None:
+    refusals: Final = tuple(_choice_refusals(inspected))
+    if not refusals:
+        return None
+    reference: Final = inspected[0]
+    return ModelResponseStream(
+        id=getattr(reference, "id", None),
+        created=getattr(reference, "created", None),
+        model=getattr(reference, "model", None),
+        choices=[
+            StreamingChoices(
+                index=idx,
+                delta=Delta(
+                    content=None,
+                    role=None if emitted_text_per_choice.get(idx) else "assistant",
+                    refusal="".join(text for refusal_idx, text in refusals if refusal_idx == idx),
+                ),
+            )
+            for idx in dict.fromkeys(idx for idx, _ in refusals)
+        ],
+    )
 
 
 def _recorded_guardrail_information(request_data: _RequestData) -> tuple[StandardLoggingGuardrailInformation, ...]:
@@ -174,6 +232,9 @@ def _is_redundant_scan(scan_key: "StreamingScanKey | None", last_scan_key: "Stre
     if scan_key is None:
         return False
     return scan_key == last_scan_key or scan_key.has_nothing_to_scan
+
+
+_UNSET_STREAMING_SETTING: Final = object()
 
 
 def _owes_ended_scan(
@@ -196,7 +257,7 @@ class _StreamTerminated(Exception):
     its terminal chunks (block message or in-stream error) and must stop."""
 
 
-def _get_a2a_request_id(responses_so_far: Sequence[object], request_data: dict) -> str | None:
+def _get_a2a_request_id(responses_so_far: Sequence[object], request_data: Mapping[str, object]) -> str | int | None:
     """Get JSON-RPC request id from first A2A chunk or request body for in-stream error reporting."""
     for item in responses_so_far:
         if isinstance(item, dict) and "id" in item:
@@ -208,31 +269,60 @@ def _get_a2a_request_id(responses_so_far: Sequence[object], request_data: dict) 
                     return obj.get("id")
             except (json.JSONDecodeError, TypeError):
                 continue
-    body: Final = request_data.get("body") or request_data.get("data") or {}
-    if isinstance(body, dict):
-        return body.get("id")
-    return None
+    body: Final = as_str_mapping(request_data.get("body") or request_data.get("data")) or request_data
+    request_id: Final = body.get("id")
+    return request_id if isinstance(request_id, (str, int)) else None
 
 
-def _a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | None) -> Mapping[str, object]:
+def a2a_jsonrpc_error_chunk(exc: HTTPException, request_id: str | int | None) -> Mapping[str, object]:
     """Build the in-stream JSON-RPC error object for a mid-stream A2A failure.
 
     Returned as an object, not a serialized string: the A2A endpoint owns wire
     framing and serializes whatever the stream yields.
     """
-    detail: Final = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+    from litellm.proxy.common_request_processing import serialize_http_exception_detail
+
+    detail: Final = _plain_error_detail(exc.detail)
+    error: Final = None if detail is None else detail.get("error")
+    message: Final = (
+        error
+        if isinstance(error, str)
+        else serialize_http_exception_detail(exc.detail if detail is None else detail)[0]
+    )
     return {
         "jsonrpc": "2.0",
         "id": request_id,
         "error": {
-            "code": -32603,
-            "message": detail.get("error", detail.get("message", str(exc.detail))),
-            "data": {k: v for k, v in detail.items() if k not in ("error", "message")},
+            "code": -32000 if exc.status_code < 500 else -32603,
+            "message": message,
+            "data": _a2a_jsonrpc_error_data(detail, message),
         },
     }
 
 
-def _ensure_litellm_metadata(data: dict, user_api_key_dict: UserAPIKeyAuth) -> None:
+def _plain_error_detail(detail: object) -> Mapping[str, object] | None:
+    mapping: Final = as_str_mapping(detail)
+    return None if mapping is None else loads_json_object(json.dumps(mapping, default=_dict_or_jsonable))
+
+
+def _dict_or_jsonable(value: object) -> object:
+    mapping: Final = as_str_mapping(value)
+    return jsonable_or_str(value) if mapping is None else dict(mapping)
+
+
+def _a2a_jsonrpc_error_data(detail: Mapping[str, object] | None, message: str) -> Mapping[str, object]:
+    if detail is None:
+        return {}
+    top_level: Final = {key: value for key, value in detail.items() if key not in ("error", "message")}
+    error: Final = detail.get("error")
+    nested_error: Final = as_str_mapping(error)
+    if nested_error is None:
+        return top_level if error is None or error == message else {**top_level, "error": error}
+    nested_fields: Final = {key: value for key, value in nested_error.items() if key != "message"}
+    return {**top_level, "error": nested_fields} if nested_fields else top_level
+
+
+def _ensure_litellm_metadata(data: dict[str, object], user_api_key_dict: UserAPIKeyAuth) -> None:
     """Populate data['litellm_metadata'] from user_api_key_dict if absent."""
     if "litellm_metadata" not in data:
         from litellm.llms.base_llm.guardrail_translation.base_translation import (
@@ -265,7 +355,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         cache: DualCache,
         data: dict,
         call_type: CallTypesLiteral,
-    ) -> Exception | str | dict | None:
+    ) -> Exception | str | dict[str, object] | None:
         """
         Runs before the LLM API call
         Runs on only Input
@@ -306,6 +396,10 @@ class UnifiedLLMGuardrails(CustomLogger):
         _ensure_litellm_metadata(data, user_api_key_dict)
 
         await _scan_request_attachments(guardrail_to_apply, data, call_type)  # pyright: ignore[reportUnknownArgumentType]  # hook data is an untyped dict
+
+        if event_type is GuardrailEventHooks.pre_call:
+            scanned: Final = await scanned_request_tools(guardrail_to_apply, data, data.get("litellm_logging_obj"))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # hook data is an untyped dict
+            data |= scanned  # pyright: ignore[reportUnknownVariableType]  # hook data is an untyped dict  # rebind-ok: pre_call hooks rewrite the request dict in place
 
         data = await endpoint_translation.process_input_messages(
             data=data,
@@ -363,7 +457,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         self,
         data: dict,
         user_api_key_dict: UserAPIKeyAuth,
-        response,
+        response: object,
     ) -> object:
         """
         Runs on response from LLM API call
@@ -518,10 +612,11 @@ class UnifiedLLMGuardrails(CustomLogger):
         exc: HTTPException,
         call_type: str | None,
         responses_so_far: Sequence[object],
-        request_data: dict,
+        request_data: Mapping[str, object],
         endpoint_translation: _EndpointTranslation | None = None,
         stream_started: bool = False,
         responses_yielded: Sequence[object] | None = None,
+        guardrail_to_apply: CustomGuardrail | None = None,
     ) -> AsyncGenerator[object, None]:
         """Surface a mid-stream HTTPException (a guardrail block with the default
         exception-on-block config, or a failed scan).
@@ -535,13 +630,18 @@ class UnifiedLLMGuardrails(CustomLogger):
         can report it with a real HTTP status.
         """
         if call_type is not None and CallTypes(call_type) in A2A_CALL_TYPES:
-            yield _a2a_jsonrpc_error_chunk(exc, _get_a2a_request_id(responses_so_far, request_data))
+            if guardrail_to_apply is not None:
+                enrich_http_exception_with_guardrail_context(exc, guardrail_to_apply)
+            yield a2a_jsonrpc_error_chunk(exc, _get_a2a_request_id(responses_so_far, request_data))
             return
         if stream_started and endpoint_translation is not None:
             error_items: Final = endpoint_translation.build_stream_error_items(
                 exc, responses_so_far=tuple(responses_yielded) if responses_yielded is not None else None
             )
             if error_items is not None:
+                logging_obj: Final = request_data.get("litellm_logging_obj")
+                if isinstance(logging_obj, Logging):
+                    logging_obj.refuse_stream_in_band(exc)
                 for error_item in error_items:
                     yield error_item
                 return
@@ -576,31 +676,31 @@ class UnifiedLLMGuardrails(CustomLogger):
         silently leave un-transformed text on the wire; a guardrail that needs to
         rewrite recent output must withhold it first via ``stream_holdback_chars``.
         """
+        # Fix #4 — on the final flush a finish_reason recorded for a choice with no
+        # guardrailed text (a refusal, or a mixed content+tool_calls chunk whose
+        # passthrough suppressed it) still needs to reach the client.
+        finish_only_choices: Final = (
+            tuple(
+                StreamingChoices(
+                    index=choice_idx,
+                    delta=Delta(content="", role=None, tool_calls=None),
+                    finish_reason=finish_reason,
+                )
+                for choice_idx, finish_reason in finish_reason_per_choice.items()
+                if finish_reason is not None and choice_idx not in mutated_text_per_choice
+            )
+            if is_final
+            else ()
+        )
         if not mutated_text_per_choice:
-            # Fix #4 — on the final flush a deferred finish_reason (from a mixed
-            # content+tool_calls chunk whose passthrough suppressed it) still
-            # needs to reach the client, even if the guardrail returned no text
-            # to emit. Build a terminator chunk carrying finish_reason per choice.
-            if is_final and finish_reason_per_choice:
-                terminator_choices: Final[list[StreamingChoices]] = []
-                for choice_idx, finish_reason in finish_reason_per_choice.items():
-                    if finish_reason is None:
-                        continue
-                    terminator_choices.append(
-                        StreamingChoices(
-                            index=choice_idx,
-                            delta=Delta(content="", role=None, tool_calls=None),
-                            finish_reason=finish_reason,
-                        )
-                    )
-                if terminator_choices:
-                    return ModelResponseStream(
-                        id=getattr(reference_chunk, "id", None),
-                        created=getattr(reference_chunk, "created", None),
-                        model=getattr(reference_chunk, "model", None),
-                        choices=terminator_choices,
-                    )
-            return None
+            if not finish_only_choices:
+                return None
+            return ModelResponseStream(
+                id=getattr(reference_chunk, "id", None),
+                created=getattr(reference_chunk, "created", None),
+                model=getattr(reference_chunk, "model", None),
+                choices=list(finish_only_choices),
+            )
 
         deltas: Final[dict[int, str]] = {}
         for choice_idx, text in mutated_text_per_choice.items():
@@ -649,7 +749,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 )
             )
 
-        if not synthetic_choices:
+        if not synthetic_choices and not finish_only_choices:
             return None
 
         for choice_idx in mutated_text_per_choice:
@@ -661,7 +761,7 @@ class UnifiedLLMGuardrails(CustomLogger):
             id=getattr(reference_chunk, "id", None),
             created=getattr(reference_chunk, "created", None),
             model=getattr(reference_chunk, "model", None),
-            choices=synthetic_choices,
+            choices=[*synthetic_choices, *finish_only_choices],
         )
 
     async def _emit_transform_round(
@@ -669,7 +769,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         *,
         endpoint_translation: _EndpointTranslation,
         guardrail_to_apply: CustomGuardrail,
-        request_data: dict,
+        request_data: _RequestData,
         user_api_key_dict: UserAPIKeyAuth,
         call_type: str,
         reference_chunk: object,
@@ -737,8 +837,9 @@ class UnifiedLLMGuardrails(CustomLogger):
             raise _StreamTerminated()
 
         if synthetic is not None:
-            responses_yielded.append(synthetic)
-            yield synthetic
+            emitted: Final = _with_stream_prompt_fields(synthetic, responses_so_far, responses_yielded)
+            responses_yielded.append(emitted)
+            yield emitted
 
     async def _run_incremental_transform_stream(
         self,
@@ -748,9 +849,10 @@ class UnifiedLLMGuardrails(CustomLogger):
         request_data: _RequestData,
         user_api_key_dict: UserAPIKeyAuth,
         call_type: str,
-        sampling_rate: int,
+        sampling_rate: object,
         end_of_stream_only: object,
         mappings: Mapping[CallTypes, type["BaseTranslation"]],
+        hold_tool_calls: bool = False,
     ) -> AsyncGenerator[object, None]:
         """Emit guardrail text transformations as new deltas on the stream.
 
@@ -790,6 +892,8 @@ class UnifiedLLMGuardrails(CustomLogger):
         saw_tool_calls = False
         saw_text_content = False
         tool_calls_released = False  # rebind-ok: set once a raw tool call reaches the client unscanned
+        # With hold_tool_calls, the raw tool-call chunks wait here for the end-of-stream block inspection.
+        held_tool_call_chunks: Final[list[ModelResponseStream]] = []  # mutable-ok: released or dropped at stream end
         end_of_stream_inspection_started = False  # rebind-ok: set once the end-of-stream inspection owns the verdict
 
         try:
@@ -826,9 +930,13 @@ class UnifiedLLMGuardrails(CustomLogger):
                         finish_reason_per_choice=finish_reason_per_choice,
                         held_choices=_held_choices(held_chars_per_choice),
                     )
-                    responses_yielded.append(tool_only)
+                    if hold_tool_calls:
+                        held_tool_call_chunks.append(tool_only)
+                        continue
+                    released = _with_stream_prompt_fields(tool_only, responses_so_far, responses_yielded)
+                    responses_yielded.append(released)
                     tool_calls_released = True
-                    yield tool_only
+                    yield released
                     continue
 
                 if self._is_trailing_metadata_chunk(item):
@@ -847,7 +955,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                 if (
                     not end_of_stream_only
                     and not self._chunk_has_finish_reason(item)
-                    and chunk_counter % sampling_rate == 0
+                    and _remainder(chunk_counter, sampling_rate) == 0
                 ):
                     async for out in _round(item, is_final=False):
                         yield out
@@ -868,16 +976,18 @@ class UnifiedLLMGuardrails(CustomLogger):
             # list copy wouldn't help — the mutation is on the chunk objects
             # themselves — so we deepcopy.
             end_of_stream_inspection_started = True
-            if saw_tool_calls:
-                async for out in self._inspect_full_response_for_block(
-                    endpoint_translation=endpoint_translation,
-                    guardrail_to_apply=guardrail_to_apply,
-                    request_data=request_data,
-                    user_api_key_dict=user_api_key_dict,
-                    responses_so_far=copy.deepcopy(responses_so_far),
-                    responses_yielded=responses_yielded,
-                ):
-                    yield out
+            async for out in self._inspect_then_release_held_output(
+                inspect=saw_tool_calls,
+                held_tool_call_chunks=held_tool_call_chunks,
+                emitted_text_per_choice=emitted_text_per_choice,
+                endpoint_translation=endpoint_translation,
+                guardrail_to_apply=guardrail_to_apply,
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+                responses_so_far=responses_so_far,
+                responses_yielded=responses_yielded,
+            ):
+                yield out
 
             async for out in self._emit_stream_tail(
                 last_chunk=last_chunk,
@@ -937,30 +1047,82 @@ class UnifiedLLMGuardrails(CustomLogger):
             responses_yielded.append(trailing)
             yield trailing
 
+    async def _inspect_then_release_held_output(
+        self,
+        *,
+        inspect: bool,
+        held_tool_call_chunks: Sequence[ModelResponseStream],
+        emitted_text_per_choice: Mapping[int, str],
+        endpoint_translation: _EndpointTranslation,
+        guardrail_to_apply: CustomGuardrail,
+        request_data: _RequestData,
+        user_api_key_dict: UserAPIKeyAuth,
+        responses_so_far: Sequence[object],
+        responses_yielded: list[object],  # mutable-ok: records what the client received, as the caller does
+    ) -> AsyncGenerator[object, None]:
+        """The end-of-stream block inspection of a stream that carried tool calls or a refusal, over a deep copy of
+        its chunks, then the raw tool-call chunks a tool-call hold kept back for that verdict and the refusal as the
+        guardrail rewrote it in that copy. A block ends the stream first, so neither is ever released."""
+        holds_refusal: Final = any(self._chunk_has_refusal(item) for item in responses_so_far)
+        inspected: Final = copy.deepcopy(responses_so_far) if inspect or holds_refusal else ()
+        if inspected:
+            async for out in self._inspect_full_response_for_block(
+                endpoint_translation=endpoint_translation,
+                guardrail_to_apply=guardrail_to_apply,
+                request_data=request_data,
+                user_api_key_dict=user_api_key_dict,
+                # A stream that stopped without its terminal marker is inspected closed, so the verdict covers
+                # the tool calls kept back for it.
+                responses_so_far=(
+                    endpoint_translation.released_stream_as_ended(inspected) if held_tool_call_chunks else inspected
+                ),
+                responses_yielded=responses_yielded,
+                deliver_rewrites=holds_refusal,
+            ):
+                yield out
+        for held_tool_call_chunk in held_tool_call_chunks:
+            released = _with_stream_prompt_fields(held_tool_call_chunk, responses_so_far, responses_yielded)
+            responses_yielded.append(released)
+            yield released
+        refusal_chunk: Final = _guardrailed_refusal_chunk(inspected, emitted_text_per_choice)
+        if refusal_chunk is not None:
+            released_refusal: Final = _with_stream_prompt_fields(refusal_chunk, responses_so_far, responses_yielded)
+            responses_yielded.append(released_refusal)
+            yield released_refusal
+
     async def _inspect_full_response_for_block(
         self,
         *,
         endpoint_translation: _EndpointTranslation,
         guardrail_to_apply: CustomGuardrail,
-        request_data: dict,
+        request_data: _RequestData,
         user_api_key_dict: UserAPIKeyAuth,
         responses_so_far: Sequence[object],
         responses_yielded: Sequence[object],
+        deliver_rewrites: bool,
     ) -> AsyncGenerator[object, None]:
         """Run the block-only guardrail inspection over the full assembled
-        response (text + tool calls) so nothing bypasses the block decision.
+        response (text + tool calls + refusal) so nothing bypasses the block decision.
 
-        The guardrail's returned transforms are discarded here (v1 does not
-        transform tool calls); only its block decision matters. A block is
-        surfaced the same way as elsewhere: ModifyResponseException terminates the
-        stream via the shared block handler; a GenericGuardrailAPI block raises and
-        propagates, matching block_only.
+        With ``deliver_rewrites`` the guardrail's transforms are written back into
+        ``responses_so_far``, which the caller reads the rewritten refusal from.
+        Otherwise they are discarded (v1 does not transform tool calls) and only
+        the block decision matters. A block is surfaced the same way as elsewhere:
+        ModifyResponseException terminates the stream via the shared block handler;
+        a GenericGuardrailAPI block raises and propagates, matching block_only.
         """
         from litellm.integrations.custom_guardrail import ModifyResponseException
 
+        inspect_stream: Final = (
+            functools.partial(
+                endpoint_translation.process_output_streaming_response, deliver_ended_stream_rewrites=True
+            )
+            if deliver_rewrites
+            else endpoint_translation.process_output_streaming_response
+        )
         try:
             with anyio.CancelScope(shield=bool(responses_yielded)):
-                await endpoint_translation.process_output_streaming_response(
+                await inspect_stream(
                     responses_so_far=responses_so_far,
                     guardrail_to_apply=guardrail_to_apply,
                     litellm_logging_obj=request_data.get("litellm_logging_obj"),
@@ -988,6 +1150,10 @@ class UnifiedLLMGuardrails(CustomLogger):
                 return True
         return False
 
+    @staticmethod
+    def _chunk_has_refusal(item: object) -> bool:
+        return any(choice_refusal(choice) is not None for choice in _chunk_choices(item))
+
     @classmethod
     def _is_trailing_metadata_chunk(cls, item: object) -> bool:
         """True for a chunk that carries only stream metadata (no choices, or a
@@ -998,6 +1164,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         return (
             getattr(item, "usage", None) is not None
             and not cls._chunk_carries_text(item)
+            and not cls._chunk_has_refusal(item)
             and not cls._chunk_has_finish_reason(item)
         )
 
@@ -1129,7 +1296,8 @@ class UnifiedLLMGuardrails(CustomLogger):
         request_data: dict,
         guardrail_to_apply: CustomGuardrail | None = None,
         buffer_until_moderated_default: bool = False,
-    ) -> AsyncGenerator[Any, None]:
+        moderate_each_chunk_default: bool = False,
+    ) -> AsyncGenerator[object, None]:
         """
         Passes the entire stream to the guardrail
 
@@ -1146,6 +1314,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         # Local import avoids a module-level cyclic import with
         # litellm.integrations.custom_guardrail.
         from litellm.integrations.custom_guardrail import ModifyResponseException
+        from litellm.llms.base_llm.guardrail_translation.base_translation import StreamTransformSink
 
         if guardrail_to_apply is None:
             guardrail_to_apply = request_data.pop("guardrail_to_apply", None)
@@ -1154,10 +1323,7 @@ class UnifiedLLMGuardrails(CustomLogger):
         def _streaming_setting(name: str, default: object) -> object:
             return self.resolve_streaming_flag(guardrail_to_apply, name, default)
 
-        def _streaming_flag(name: str, default: object) -> Any:
-            return _streaming_setting(name, default)
-
-        sampling_rate: Final[int] = _streaming_flag("streaming_sampling_rate", 5)
+        sampling_rate: Final = _streaming_setting("streaming_sampling_rate", 1 if moderate_each_chunk_default else 5)
         # Only apply the guardrail at end of stream (not per chunk).
         end_of_stream_only: object = _streaming_setting("streaming_end_of_stream_only", False)
         # "block_only" (default) drops guardrail text rewrites on the streaming
@@ -1171,10 +1337,17 @@ class UnifiedLLMGuardrails(CustomLogger):
         # release the original chunks are replayed as-is, so a
         # content-rewriting guardrail (e.g. PII masking) would leak
         # unredacted content. Guarded below via mask_response_content.
-        buffer_until_moderated: object = _streaming_setting(
-            "streaming_buffer_until_moderated", buffer_until_moderated_default
+        configured_hold: Final = _streaming_setting("streaming_buffer_until_moderated", _UNSET_STREAMING_SETTING)
+        holds_by_default: Final = configured_hold is _UNSET_STREAMING_SETTING
+        buffer_until_moderated: object = buffer_until_moderated_default if holds_by_default else configured_hold
+        release_on_scan: Final = _streaming_setting(
+            "streaming_buffer_release_on_scan",
+            moderate_each_chunk_default and buffer_until_moderated_default and holds_by_default,
         )
-        release_on_scan: Final = _streaming_setting("streaming_buffer_release_on_scan", False)
+        # On a stream released before its end-of-stream verdict, hold everything from the first tool call
+        # the client would run, so a blocked tool call never reaches the client. Text before it stays live.
+        # A stream buffered until moderated already waits for a scan.
+        hold_tool_calls: Final = bool(_streaming_setting("streaming_hold_tool_calls", False))
 
         if (
             buffer_until_moderated
@@ -1236,6 +1409,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                         sampling_rate=sampling_rate,
                         end_of_stream_only=end_of_stream_only,
                         mappings=mappings,
+                        hold_tool_calls=hold_tool_calls,
                     )
                 ) as transformed:
                     async for transformed_item in transformed:
@@ -1255,6 +1429,10 @@ class UnifiedLLMGuardrails(CustomLogger):
         responses_yielded: Final[list[object]] = []
         withheld_items: Final[list[object]] = []  # mutable-ok: streaming window must be released incrementally
         pending_end_of_stream_items: Final[list[object]] = []
+        # The stream is read in whole frames: a transport read that stops inside a frame would hide its text, the
+        # start of a tool call, and the end of the stream from a check that reads one item at a time.
+        holds_tool_calls: Final = hold_tool_calls and not buffer_until_moderated
+        frame_tail: object | None = None  # rebind-ok: the unterminated end of the newest transport read
         # Whether any real response chunk has been forwarded to the client.
         # Drives how a block terminates the stream: continue the in-progress
         # message (True) vs emit a standalone block message (False, buffered).
@@ -1262,14 +1440,18 @@ class UnifiedLLMGuardrails(CustomLogger):
         last_scan_key: StreamingScanKey | None = None  # rebind-ok: replaced after every scan round
         tool_calls_in_flight = False  # rebind-ok: tracks the latest scan key's unscanned tool calls
         verdict_settled = False  # rebind-ok: set once the end-of-stream scan or a block owns the verdict
+        reported_dropped_rewrite = False  # rebind-ok: the dropped-rewrite warning is logged once per stream
         pending_scan: asyncio.Task[object] | None = None  # rebind-ok: the one background scan in flight
         # Background scans read copies, because the translation rewrites the chunks it scans in place.
         # Each chunk is copied once, when a scan first covers it.
         scanned_responses: Final[list[object]] = []  # mutable-ok: grows with the scanned stream
 
+        @functools.cache
+        def stream_translation(stream_call_type: str) -> "BaseTranslation":
+            return mappings[CallTypes(stream_call_type)]()
+
         try:
             async for item in response:
-                chunk_counter += 1
                 responses_so_far.append(item)
 
                 # Infer call type from first chunk if not already done
@@ -1295,17 +1477,28 @@ class UnifiedLLMGuardrails(CustomLogger):
                         yield remaining_item
                     return
 
+                # Typed, so the type checker knows what the split returns.
+                framing_translation: BaseTranslation = stream_translation(call_type)
+                whole_frames, frame_tail = framing_translation.split_whole_stream_frames(frame_tail, item)
+                responses_so_far.pop()
+                if whole_frames is None:
+                    continue
+                responses_so_far.append(whole_frames)
+                item = whole_frames  # the rest of this round reads the item in whole frames
+                chunk_counter += 1
+
                 # If end_of_stream_only mode, yield chunks without processing.
                 # When buffering, withhold them instead -- they are released (or
                 # replaced by the block message) only after end-of-stream
                 # moderation runs below.
                 if end_of_stream_only:
                     if not buffer_until_moderated:
-                        endpoint_translation = mappings[CallTypes(call_type)]()
-                        stream_has_ended = hasattr(
-                            endpoint_translation, "_check_streaming_has_ended"
-                        ) and endpoint_translation._check_streaming_has_ended(responses_so_far)
-                        if pending_end_of_stream_items or stream_has_ended:
+                        endpoint_translation = stream_translation(call_type)
+                        if (
+                            pending_end_of_stream_items
+                            or _ends_stream(endpoint_translation, item)
+                            or (holds_tool_calls and endpoint_translation.starts_client_tool_call(item))
+                        ):
                             pending_end_of_stream_items.append(item)
                         else:
                             chunks_yielded = True
@@ -1316,7 +1509,15 @@ class UnifiedLLMGuardrails(CustomLogger):
                     continue
 
                 if scan_in_background and (
-                    pending_end_of_stream_items or _ends_stream(mappings[CallTypes(call_type)](), item)
+                    pending_end_of_stream_items or _ends_stream(stream_translation(call_type), item)
+                ):
+                    pending_end_of_stream_items.append(item)
+                    continue
+
+                if holds_tool_calls and (
+                    pending_end_of_stream_items
+                    or stream_translation(call_type).starts_client_tool_call(item)
+                    or _ends_stream(stream_translation(call_type), item)
                 ):
                     pending_end_of_stream_items.append(item)
                     continue
@@ -1329,8 +1530,8 @@ class UnifiedLLMGuardrails(CustomLogger):
                 # Process chunk based on sampling rate
                 if buffer_until_moderated:
                     withheld_items.append(item)
-                if chunk_counter % sampling_rate == 0 and pending_scan is None:
-                    endpoint_translation = mappings[CallTypes(call_type)]()
+                if _remainder(chunk_counter, sampling_rate) == 0 and pending_scan is None:
+                    endpoint_translation = stream_translation(call_type)
                     scan_key = endpoint_translation.get_streaming_scan_key(responses_so_far)
                     if scan_key is not None:
                         tool_calls_in_flight = scan_key.tool_calls_in_flight
@@ -1364,12 +1565,19 @@ class UnifiedLLMGuardrails(CustomLogger):
 
                     if scan_in_background:
                         scanned_responses.extend(copy.deepcopy(responses_so_far[len(scanned_responses) :]))
-                    scan = endpoint_translation.process_output_streaming_response(
+                    dropped_rewrites = StreamTransformSink() if moderate_each_chunk_default else None
+                    scan_responses_so_far = functools.partial(
+                        endpoint_translation.process_output_streaming_response,
                         responses_so_far=list(scanned_responses) if scan_in_background else responses_so_far,
                         guardrail_to_apply=guardrail_to_apply,
                         litellm_logging_obj=request_data.get("litellm_logging_obj"),
                         user_api_key_dict=user_api_key_dict,
                         request_data=request_data,
+                    )
+                    scan = (
+                        scan_responses_so_far()
+                        if dropped_rewrites is None
+                        else scan_responses_so_far(stream_transform_sink=dropped_rewrites)
                     )
                     if scan_in_background:
                         pending_scan = asyncio.create_task(scan)
@@ -1382,6 +1590,9 @@ class UnifiedLLMGuardrails(CustomLogger):
 
                     original_items = (
                         tuple(copy.deepcopy(withheld_items)) if buffer_until_moderated else (copy.deepcopy(item),)
+                    )
+                    logged_before_scan = (
+                        guardrail_log_entries(typed_request_data) if moderate_each_chunk_default else ()
                     )
 
                     try:
@@ -1414,15 +1625,31 @@ class UnifiedLLMGuardrails(CustomLogger):
                             e,
                             call_type,
                             responses_so_far,
-                            request_data,
+                            typed_request_data,
                             endpoint_translation=endpoint_translation,
                             stream_started=chunks_yielded,
                             responses_yielded=responses_yielded,
+                            guardrail_to_apply=guardrail_to_apply,
                         ):
                             yield error_item
                         return
                     if scan_key is not None:
                         last_scan_key = scan_key
+                    rewrite_dropped = dropped_rewrites is not None and bool(dropped_rewrites.mutated_text_per_choice)
+                    if rewrite_dropped:
+                        clear_masked_entity_counts(
+                            guardrail_log_entries_since(
+                                typed_request_data, logged_before_scan, guardrail_to_apply.guardrail_name
+                            )
+                        )
+                    if rewrite_dropped and not reported_dropped_rewrite:
+                        reported_dropped_rewrite = True
+                        verbose_proxy_logger.warning(
+                            "UnifiedLLMGuardrails: %s changed the text of an A2A stream, but each event is sent "
+                            "as soon as it is scanned, so the client gets the original text. Use a blocking "
+                            "guardrail action on A2A streams.",
+                            guardrail_to_apply.guardrail_name,
+                        )
                     if hold_window:
                         verbose_proxy_logger.debug(
                             "Holding %s buffered chunks for guardrail %s: this round could not scan the whole window",
@@ -1442,6 +1669,11 @@ class UnifiedLLMGuardrails(CustomLogger):
                         responses_yielded.append(item)
                         yield item
 
+            if frame_tail is not None:
+                # The upstream closed inside a frame: what it sent of that frame waits for the verdict.
+                responses_so_far.append(frame_tail)
+                pending_end_of_stream_items.append(frame_tail)
+
             # Stream has ended - do final processing with all collected chunks
             if call_type is not None and CallTypes(call_type) in mappings:
                 verbose_proxy_logger.debug(
@@ -1450,7 +1682,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                     guardrail_to_apply.guardrail_name,
                 )
 
-                endpoint_translation = mappings[CallTypes(call_type)]()
+                endpoint_translation = stream_translation(call_type)
 
                 if pending_scan is not None:
                     await asyncio.wait((pending_scan,))
@@ -1463,10 +1695,26 @@ class UnifiedLLMGuardrails(CustomLogger):
                     if buffer_until_moderated
                     else None
                 )
-                end_scan_key: Final = endpoint_translation.get_streaming_scan_key(responses_so_far)
+                # A held tool call is released only on a verdict that covered it. A stream that stopped without
+                # its terminal marker (an upstream error, a cut connection) is scanned closed the way this endpoint
+                # ends a stream, as it is after a client disconnect.
+                ended_responses: Final = (
+                    list(endpoint_translation.released_stream_as_ended(responses_so_far))
+                    if holds_tool_calls and pending_end_of_stream_items
+                    else responses_so_far
+                )
+                # The end-of-stream round is never skipped as redundant while a tool call is held: a scan key
+                # carries only what the translation fingerprints, so it can equal the last sampled round's key
+                # although a held item arrived since.
+                holds_a_tool_call: Final = holds_tool_calls and any(
+                    endpoint_translation.starts_client_tool_call(pending_item)
+                    for pending_item in pending_end_of_stream_items
+                )
+                end_scan_key: Final = endpoint_translation.get_streaming_scan_key(ended_responses)
                 verdict_settled = True
                 if (
-                    _is_redundant_scan(end_scan_key, last_scan_key)
+                    not holds_a_tool_call
+                    and _is_redundant_scan(end_scan_key, last_scan_key)
                     and not _owes_ended_scan(endpoint_translation, guardrail_to_apply, responses_so_far, last_scan_key)
                     and not background_scan_failed
                 ):
@@ -1486,7 +1734,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                         if pending_scan is not None:
                             pending_scan.result()  # a failed background scan raises into the handlers below
                         await endpoint_translation.process_output_streaming_response(
-                            responses_so_far=responses_so_far,
+                            responses_so_far=ended_responses,
                             guardrail_to_apply=guardrail_to_apply,
                             litellm_logging_obj=request_data.get("litellm_logging_obj"),
                             user_api_key_dict=user_api_key_dict,
@@ -1523,6 +1771,7 @@ class UnifiedLLMGuardrails(CustomLogger):
                         endpoint_translation=endpoint_translation,
                         stream_started=bool(responses_yielded),
                         responses_yielded=responses_yielded,
+                        guardrail_to_apply=guardrail_to_apply,
                     ):
                         yield error_item
         except (GeneratorExit, asyncio.CancelledError):
