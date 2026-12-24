@@ -1454,13 +1454,16 @@ class _UserConfigDeployment:
 
 
 def _reject_user_config_deployments_on_proxy_credentials(request_body: Mapping[str, object], route: str | None) -> None:
+    deployments: Final = _user_config_deployments(request_body)
+    if not deployments:
+        return
     call_types: Final = frozenset(
         call_type.value for call_type in (get_call_types_for_route(route) if route else None) or ()
     )
     refused: Final = next(
         (
             (deployment.name, refusal)
-            for deployment in _user_config_deployments(request_body)
+            for deployment in deployments
             if (refusal := _proxy_credential_refusal(deployment, call_types)) is not None
         ),
         None,
