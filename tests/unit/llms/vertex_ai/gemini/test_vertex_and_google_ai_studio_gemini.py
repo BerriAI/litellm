@@ -1069,6 +1069,63 @@ def test_a_union_root_tool_whose_shared_def_is_long_text_is_sent_with_defs_kept_
     assert mapped["tools"][0]["function_declarations"][0]["parametersJsonSchema"] == padded
 
 
+def _holder_of_codes(code: dict[str, object]) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {f"code{index}": {"$ref": "#/$defs/Code"} for index in range(150)},
+        "$defs": {"Code": code},
+    }
+
+
+_LONG_NUMBER_LISTS: Final = pytest.mark.parametrize(
+    "code",
+    [{"type": "integer", "x-codes": list(range(20_000))}, {"type": "integer", "examples": list(range(20_000))}],
+    ids=["extension", "examples"],
+)
+
+
+@pytest.mark.timeout(30)
+@_LONG_NUMBER_LISTS
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_union_root_tool_whose_shared_def_holds_a_long_number_list_is_sent_with_defs_kept(
+    config: VertexGeminiConfig, code: dict[str, object]
+) -> None:
+    holder: Final = _holder_of_codes(code)
+    union_root: Final = {
+        "anyOf": [{"$ref": "#/$defs/Holder"}, {"type": "null"}],
+        "$defs": {"Holder": {key: value for key, value in holder.items() if key != "$defs"}, "Code": code},
+    }
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={"tools": [_function_tool("codes", deepcopy(union_root))]},
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    assert mapped["tools"][0]["function_declarations"][0]["parametersJsonSchema"] == union_root
+
+
+@pytest.mark.timeout(30)
+@_LONG_NUMBER_LISTS
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_response_schema_whose_shared_def_holds_a_long_number_list_is_sent_with_defs_kept(
+    config: VertexGeminiConfig, code: dict[str, object]
+) -> None:
+    schema: Final = _holder_of_codes(code)
+
+    mapped: Final = config.map_openai_params(
+        non_default_params={
+            "response_format": {"type": "json_schema", "json_schema": {"name": "codes", "schema": deepcopy(schema)}}
+        },
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
+    )
+
+    assert mapped["response_json_schema"] == schema
+
+
 @pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
 def test_a_tool_inlining_past_the_limit_on_its_own_is_named_alone_after_a_small_tool(
     config: VertexGeminiConfig,

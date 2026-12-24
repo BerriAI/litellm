@@ -1137,12 +1137,17 @@ def estimate_sent_json_bytes(obj: object) -> int:
     return _json_bytes(obj, _json_number_bytes, _quoted_string_bytes)
 
 
+def _one_byte(_number: float) -> int:
+    return 1
+
+
 def estimate_json_structure_bytes(obj: object) -> int:
-    return _json_bytes(obj, _json_number_bytes, _quotes_only)
+    return _json_bytes(obj, _one_byte, _quotes_only)
 
 
 _DefsScope: TypeAlias = tuple[Mapping[str, object], ...]
 _DEFS_KEYS: Final = ("$defs", "definitions")
+_NO_LOCAL_DEFS: Final[Mapping[str, object]] = MappingProxyType({})
 _NON_BODY_KEYS: Final = frozenset({"$defs", "definitions", "components"})
 
 _JSON_SCHEMA_ANNOTATION_KEYWORDS: Final = frozenset(
@@ -1158,6 +1163,8 @@ def _mapping_or_empty(value: object) -> Mapping[str, object]:
 
 
 def _local_defs(node: Mapping[str, object]) -> Mapping[str, object]:
+    if "$defs" not in node and "definitions" not in node:
+        return _NO_LOCAL_DEFS
     return dict(chain.from_iterable(_mapping_or_empty(node.get(key)).items() for key in _DEFS_KEYS))
 
 
