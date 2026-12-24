@@ -767,7 +767,9 @@ def _configured_names(
 
 def _described_names(deployments: Sequence[_Deployment]) -> frozenset[str]:
     return frozenset(
-        _public_name(d) for d in deployments if d.model_info is not None and d.model_info.description is not None
+        _public_name(d)
+        for d in deployments
+        if d.model_info is not None and d.model_info.description and d.model_info.blocked is not True
     )
 
 

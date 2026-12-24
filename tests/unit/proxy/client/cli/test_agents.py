@@ -1636,7 +1636,7 @@ class TestCodexModelSync:
         )
 
     def test_a_configured_description_takes_the_one_the_proxy_serves_this_key(self, tmp_path):
-        names = ("mystery", "gpt-5.5", "plain")
+        names = ("mystery", "gpt-5.5", "plain", "empty", "paused")
         self._sync(
             self._listing(*(self._row(name) for name in names)),
             tmp_path,
@@ -1644,6 +1644,9 @@ class TestCodexModelSync:
                 self._deployment("mystery", "anthropic/claude-opus-4-7", description="Configured"),
                 self._deployment("gpt-5.5", "openai/gpt-5.5", description="Configured"),
                 self._deployment("plain"),
+                self._deployment("empty", description=""),
+                self._deployment("paused", description="Configured", blocked=True),
+                self._deployment("paused"),
             ),
             served=_FakeResponse(
                 200,
@@ -1662,6 +1665,8 @@ class TestCodexModelSync:
             "mystery": "Served mystery",
             "gpt-5.5": "Served gpt-5.5",
             "plain": None,
+            "empty": None,
+            "paused": None,
         }
 
     def test_the_written_catalog_keeps_configured_descriptions_past_what_codex_discovery_reads(
