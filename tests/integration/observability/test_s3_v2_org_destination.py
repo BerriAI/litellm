@@ -955,9 +955,23 @@ def test_background_calls_settled_after_a_restart_log_only_to_the_bucket_of_thei
             for (path, bucket), marker in created.items():
                 bill: Final = _bill(rig, marker)  # rebind-ok: one call per loop pass
                 assert object_value(bill.payload["metadata"])["user_api_key_hash"] == _hashed(keys[bucket])
-                status_read: Final = frozenset({"None"} if path == "/v1/responses" else ())  # rebind-ok: same
-                landed: Final = _buckets_by_key(rig, marker, status_read)  # rebind-ok: one call per loop pass
+                landed: Final = _buckets_by_key(rig, marker, frozenset())  # rebind-ok: one call per loop pass
                 assert landed == {key: {bucket} for key in landed}
+            status_reads: Final = eventually(
+                lambda: tuple(
+                    (log.path.split("/", 1)[0], json.dumps(log.payload))
+                    for log in rig.sink.logs_of(provider.url)
+                    if object_value(log.payload["metadata"]).get("user_api_key_hash") is None
+                ),
+                lambda reads: {bucket for bucket, _ in reads} == keys.keys(),
+                seconds=60,
+            )
+            answers: Final = {
+                (bucket, marker)
+                for (bucket, log), marker in itertools.product(status_reads, created.values())
+                if json.dumps(marker) in log
+            }
+            assert answers == {(BUCKET, created["/v1/responses", BUCKET])}
 
 
 def test_a_replayed_log_goes_to_the_bucket_of_the_organization_it_names(rig: Rig) -> None:

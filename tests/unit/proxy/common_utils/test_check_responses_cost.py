@@ -18,6 +18,7 @@ from prisma.errors import UniqueViolationError
 from litellm_enterprise.proxy.common_utils.check_responses_cost import BilledBackgroundResponse, BilledCharge
 
 from litellm.constants import MAX_OBJECTS_PER_POLL_CYCLE
+from litellm.litellm_core_utils.initialize_dynamic_callback_params import initialize_standard_callback_dynamic_params
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_OrganizationTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -1766,12 +1767,28 @@ async def test_the_fetch_that_settles_a_response_is_logged_for_the_organization_
         logged_for: Final = log_destination_auth()
         assert logged_for is not None
         assert (logged_for.org_id, logged_for.organization_metadata) == ("org-owner", owner.metadata)
+        assert initialize_standard_callback_dynamic_params() == {"turn_off_message_logging": True}
         return _terminal_response()
 
     poller: Final = _poller_over(table, _RecordingBilledLogger())
     with logging_for(UserAPIKeyAuth(org_id="org-reader")), patch("litellm.aget_responses", side_effect=fetch):
         await (poller.bill_from_deployment("resp_owned") if settled_by == "read" else poller.check_responses_cost())
     assert table.statuses == {"job-owned": "completed"}
+
+
+@pytest.mark.asyncio
+async def test_the_poll_of_a_response_without_an_organization_is_logged_as_it_was():
+    table: Final = _InMemoryManagedObjectTable(
+        rows=(_StoredResponse(id="job-unowned", unified_object_id="resp_unowned", status="queued"),)
+    )
+
+    async def fetch(**_: object) -> ResponsesAPIResponse:
+        assert (log_destination_auth(), initialize_standard_callback_dynamic_params()) == (None, {})
+        return _terminal_response()
+
+    with patch("litellm.aget_responses", side_effect=fetch):
+        await _poller_over(table, _RecordingBilledLogger()).check_responses_cost()
+    assert table.statuses == {"job-unowned": "completed"}
 
 
 @pytest.mark.asyncio

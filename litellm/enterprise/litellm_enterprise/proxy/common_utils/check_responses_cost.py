@@ -50,6 +50,7 @@ from litellm.constants import (
     STALE_OBJECT_CLEANUP_BATCH_SIZE,
     TERMINAL_RESPONSE_STATUSES,
 )
+from litellm.litellm_core_utils.initialize_dynamic_callback_params import inherit_message_logging_privacy
 from litellm.proxy.hooks.responses_id_security import decrypted_response_id
 from litellm.proxy.request_auth_context import logging_for, organization_log_destination
 from litellm.repositories.table_repositories import ManagedObjectRepository
@@ -331,7 +332,9 @@ class CheckResponsesCost:
         )
 
     async def _fetch_job(self, job: ManagedObjectRow, target: _PollTarget) -> ResponsesAPIResponse:
-        with logging_for(await organization_log_destination(job.org_id)):
+        """The organization's bucket gets the answer from the billed event, which follows the creator's redaction."""
+        owner: Final = await organization_log_destination(job.org_id)
+        with logging_for(owner), inherit_message_logging_privacy(owner is not None):
             return await self._fetch_unbilled(target)
 
     async def _expire_stale_rows(self, cutoff: datetime, batch_size: int) -> int:
