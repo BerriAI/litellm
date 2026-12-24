@@ -14,11 +14,13 @@ import httpx
 import pytest
 import respx
 
-from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+from litellm.constants import CALLER_SESSION_ID_METADATA_KEY, LITELLM_WEB_SEARCH_TOOL_NAME
 from litellm.integrations.websearch_interception.handler import (
     WebSearchInterceptionLogger,
 )
 from litellm.integrations.websearch_interception.tools import get_litellm_web_search_tool_openai
+from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+from litellm.litellm_core_utils.provider_affinity import get_sent_session_id
 from litellm.llms.base_llm.search.transformation import SearchResponse
 from litellm.proxy._types import (
     LiteLLM_ObjectPermissionTable,
@@ -406,6 +408,48 @@ async def test_execute_search_inherits_parent_request_session_and_trace(
         )
         == "session-abc"
     )
+
+
+TRACE_HEADER_METADATA: Final = {
+    "user_api_key_auth": UserAPIKeyAuth(api_key="sk"),
+    "session_id": "trace-abc",
+    "headers": {"x-litellm-trace-id": "trace-abc"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parent_kwargs", "session"),
+    [
+        ({"litellm_session_id": "trace-abc", "litellm_trace_id": "trace-abc", "metadata": TRACE_HEADER_METADATA}, None),
+        (
+            {
+                "litellm_session_id": "trace-abc",
+                "litellm_trace_id": "trace-abc",
+                "metadata": {**TRACE_HEADER_METADATA, CALLER_SESSION_ID_METADATA_KEY: "session-abc"},
+            },
+            "session-abc",
+        ),
+        ({"litellm_params": get_litellm_params(metadata={"trace_id": "trace-abc"})}, None),
+    ],
+    ids=["trace-id-header", "session-beside-a-trace-id-header", "sdk-trace-id"],
+)
+async def test_execute_search_keeps_the_parents_ids_and_passes_on_only_a_session_the_caller_sent(
+    monkeypatch: pytest.MonkeyPatch, parent_kwargs: dict[str, object], session: str | None
+):
+    import litellm
+    from litellm.proxy import proxy_server
+
+    logger = WebSearchInterceptionLogger(enabled_providers=["bedrock"], search_tool_name="perplexity-sonar-pro")
+    mock_asearch = AsyncMock(return_value=SearchResponse(object="search", results=[]))
+    monkeypatch.setattr(proxy_server, "llm_router", _perplexity_router())
+    monkeypatch.setattr(litellm, "asearch", mock_asearch)
+
+    await logger._execute_search("what is litellm", kwargs=parent_kwargs)
+
+    forwarded = mock_asearch.await_args.kwargs
+    assert forwarded["litellm_trace_id"] == forwarded["litellm_session_id"] == "trace-abc"
+    assert get_sent_session_id(get_litellm_params(**forwarded)) == session
 
 
 @pytest.mark.asyncio

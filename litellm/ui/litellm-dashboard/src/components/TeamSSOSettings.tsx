@@ -40,23 +40,6 @@ interface TeamSSOSettingsProps {
   userRole: string;
 }
 
-const PERMISSION_OPTIONS = [
-  "/key/generate",
-  "/key/update",
-  "/key/delete",
-  "/key/regenerate",
-  "/key/service-account/generate",
-  "/key/{key_id}/regenerate",
-  "/key/block",
-  "/key/unblock",
-  "/key/bulk_update",
-  "/key/{key_id}/reset_spend",
-  "/key/info",
-  "/key/list",
-  "/key/aliases",
-  "/team/daily/activity",
-];
-
 interface SettingRowProps {
   label: string;
   description: string;
@@ -105,6 +88,7 @@ const TeamSSOSettings: React.FC<TeamSSOSettingsProps> = ({ accessToken }) => {
   const anchor = useComboboxAnchor();
   const [loading, setLoading] = useState<boolean>(true);
   const [values, setValues] = useState<TeamDefaultSettingsFields>(emptyTeamDefaultSettings);
+  const [permissionOptions, setPermissionOptions] = useState<string[]>([]);
   const [isEditing, setIsEditing] = useState<boolean>(false);
   const form = useZodForm(teamDefaultSettingsSchema, { defaultValues: emptyTeamDefaultSettings });
   const { control } = form;
@@ -134,6 +118,7 @@ const TeamSSOSettings: React.FC<TeamSSOSettingsProps> = ({ accessToken }) => {
         const data = await getDefaultTeamSettings(accessToken);
         const fetched = teamDefaultSettingsToFields(data.values);
         setValues(fetched);
+        setPermissionOptions(data.field_schema?.properties?.team_member_permissions?.items?.enum ?? []);
         form.reset(fetched);
       } catch (error) {
         console.error("Error fetching team SSO settings:", error);
@@ -379,7 +364,7 @@ const TeamSSOSettings: React.FC<TeamSSOSettingsProps> = ({ accessToken }) => {
               editContent={
                 <Combobox
                   multiple
-                  items={PERMISSION_OPTIONS}
+                  items={permissionOptions}
                   value={teamMemberPermissions.value || []}
                   onValueChange={(permissions: string[]) => teamMemberPermissions.onChange(permissions)}
                 >

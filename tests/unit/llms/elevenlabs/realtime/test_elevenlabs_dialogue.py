@@ -95,7 +95,11 @@ def _realtime_config_for_row(model: str, supports_dialogue: bool, monkeypatch: p
     monkeypatch.setitem(
         litellm.model_cost,
         f"elevenlabs/{model}",
-        {"litellm_provider": "elevenlabs", "mode": "audio_speech", "elevenlabs_supports_realtime_dialogue": supports_dialogue},
+        {
+            "litellm_provider": "elevenlabs",
+            "mode": "audio_speech",
+            "elevenlabs_supports_realtime_dialogue": supports_dialogue,
+        },
     )
     monkeypatch.delenv("ELEVENLABS_API_BASE", raising=False)
     config: Final = ProviderConfigManager.get_provider_realtime_config(
@@ -374,6 +378,29 @@ def test_response_cancel_returns_an_explicit_error_without_closing_the_session()
     assert config.transform_realtime_request(_append("Still open"), MODEL)
 
 
+def test_an_empty_text_fragment_sends_nothing_and_later_text_is_still_spoken() -> None:
+    config: Final = ElevenLabsDialogueConfig(ElevenLabsDialogueOptions(voice="speaker"))
+    assert config.transform_realtime_request(_append(""), MODEL) == ()
+    assert config.transform_realtime_request(_append("", ""), MODEL) == ()
+    setup, text = config.transform_realtime_request(_append("Spoken"), MODEL)
+    assert json.loads(setup) == {"voices": ["speaker"]}
+    assert json.loads(text) == {"inputs": [{"voice_id": "speaker", "text": "Spoken"}]}
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"role": "user", "content": []},
+        {"role": "user", "content": [{"type": "input_audio", "audio": ""}]},
+        {"role": "assistant", "content": [{"type": "input_text", "text": ""}]},
+    ],
+)
+def test_an_item_that_is_not_user_text_is_still_refused(item: dict[str, object]) -> None:
+    config: Final = ElevenLabsDialogueConfig()
+    with pytest.raises(ElevenLabsProtocolError, match="Send a user message with input_text content"):
+        config.transform_realtime_request(json.dumps({"type": "conversation.item.create", "item": item}), MODEL)
+
+
 async def test_unflushed_text_is_billed_on_disconnect_once_elevenlabs_speaks_or_starts_generating_it(
     logger: Logging,
 ) -> None:
@@ -422,7 +449,9 @@ async def test_unflushed_text_is_billed_on_disconnect_once_elevenlabs_speaks_or_
     assert first_only["response"]["usage"]["input_characters"] == len("First")
 
 
-@pytest.mark.parametrize("tail", ("And so it is, and so it was. ", "Supercalifragilisticexpialidocious, extraordinarily. "))
+@pytest.mark.parametrize(
+    "tail", ("And so it is, and so it was. ", "Supercalifragilisticexpialidocious, extraordinarily. ")
+)
 @pytest.mark.parametrize("end", ("hang-up", "error", "flush-then-error", "flush-then-hang-up"))
 async def test_a_cut_off_turn_bills_unflushed_text_only_through_where_elevenlabs_started_generating(
     end: str, tail: str, logger: Logging
@@ -482,7 +511,9 @@ async def test_elevenlabs_closing_the_socket_after_audio_bills_only_what_it_was_
         await _send(config, backend, _append(first))
         _events(config, logger, '{"audio":"AQI="}')
         await _send(
-            config, backend, _append("Meanwhile the evening ferry crossed the bay carrying travelers back to the island. ")
+            config,
+            backend,
+            _append("Meanwhile the evening ferry crossed the bay carrying travelers back to the island. "),
         )
         assert "voices" in json.loads(await backend.recv())
         with pytest.raises(ConnectionClosedError):
@@ -506,7 +537,9 @@ _HARBOR: Final = "The harbor bell rang twice as the first boat came back to the 
             "dock.",
             id="tail-under-8-words",
         ),
-        pytest.param((_HARBOR, "The sleepy gulls sat on the pier. "), "pier.", id="trailing-space-reaches-40-characters"),
+        pytest.param(
+            (_HARBOR, "The sleepy gulls sat on the pier. "), "pier.", id="trailing-space-reaches-40-characters"
+        ),
         pytest.param((_HARBOR, "The sleepy gulls sat on the pier."), "dock.", id="tail-without-trailing-space"),
         pytest.param(tuple(re.findall(r"\S+\s*", _HARBOR)), "first", id="one-word-per-message"),
         pytest.param(tuple(re.findall(r"\s*\S+", _HARBOR)), "boat", id="one-word-per-message-leading-spaces"),
