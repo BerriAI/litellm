@@ -221,6 +221,7 @@ _CONTENT_BLOCKS_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 _RESPONSE_BLOCKS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _REQUEST_PARAMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _OUTPUT_CONFIG_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_DECLARED_EFFORT_KEYS: Final = (*EFFORT_CAPABILITY_KEYS, "supports_adaptive_thinking")
 _OUTPUT_CONFIG_EFFORTS: Final = frozenset(("high", "medium", "low", "xhigh", "max"))
 EXTRA_BODY_GUARDED_KEYS: Final = EXTRA_BODY_ROUTING_KEYS | frozenset({"messages", "system", "tools", "stream"})
 _NATIVE_OUTPUT_STRING_FORMATS: Final = frozenset(
@@ -3338,10 +3339,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         deployment: Final = deployment_model_info(litellm_params) or {}
         from_rows: Final = {
             key: row
-            for key in EFFORT_CAPABILITY_KEYS
+            for key in _DECLARED_EFFORT_KEYS
             if (row := AnthropicModelInfo._get_model_capability(f"{provider}/{model}", key)) is not None
         }
-        from_deployment: Final = {key: True for key in EFFORT_CAPABILITY_KEYS if deployment.get(key) is True}
+        from_deployment: Final = {key: True for key in _DECLARED_EFFORT_KEYS if deployment.get(key) is True}
         return MappingProxyType({**from_rows, **from_deployment})
 
     def _effort_flag(self, model: str, key: str, declared: Mapping[str, bool]) -> bool:

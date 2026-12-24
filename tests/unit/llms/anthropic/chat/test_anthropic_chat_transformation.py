@@ -2915,6 +2915,34 @@ def test_provider_request_still_strips_effort_on_a_shipped_name_a_deployment_cla
     assert "output_config" not in result
 
 
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param(
+            {"model_info": {"supports_output_config": True, "supports_adaptive_thinking": True}}, id="no_drop_params"
+        ),
+        pytest.param(
+            {"drop_params": True, "model_info": {"supports_output_config": True, "supports_adaptive_thinking": True}},
+            id="drop_params",
+        ),
+    ],
+)
+def test_anthropic_chat_request_keeps_max_effort_a_custom_deployment_declares_adaptive(
+    litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-house-declared-adaptive",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "max"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "max"}
+
+
 def test_vertex_anthropic_request_strips_an_effort_the_deployment_disables_despite_a_capable_base_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
