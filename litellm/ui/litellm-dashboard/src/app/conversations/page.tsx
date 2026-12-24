@@ -2,7 +2,18 @@
 
 import { useChat, type UseChatOptions } from "@ai-sdk/react";
 import { DefaultChatTransport, type UIMessage } from "ai";
-import { ArrowLeft, ArrowUp, Bot, ChevronDown, Cpu, Menu, MessageSquare, Plus, Sparkles } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowUp,
+  Bot,
+  ChevronDown,
+  Cpu,
+  LayoutGrid,
+  Menu,
+  MessageSquare,
+  Plus,
+  Sparkles,
+} from "lucide-react";
 import { parseAsString, useQueryState } from "nuqs";
 import { useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -41,7 +52,6 @@ import {
 } from "@/components/ui/alert-dialog";
 import {
   DropdownMenu,
-  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuGroup,
   DropdownMenuLabel,
@@ -56,7 +66,8 @@ import { ApiError, createApiClient, type HttpMethod } from "@/lib/http/client";
 import { uiHref } from "@/utils/uiHref";
 import "./chat-glass.css";
 import { segmentParts } from "./toolActivity";
-import { MCPServerIcon, ToolActivity, type MCPServerChoice } from "./ToolCalls";
+import { ToolActivity, type MCPServerChoice } from "./ToolCalls";
+import { ToolsPicker, useConversationMcpOAuth } from "./ToolsPicker";
 
 type Summary = { id: string; title: string; default_model: string | null; a2a_agent_id: string | null };
 type Conversation = Summary & { messages: UIMessage[] };
@@ -159,55 +170,6 @@ function BackendPicker({
   );
 }
 
-function ToolsPicker({
-  servers,
-  selected,
-  onChange,
-  disabled,
-}: {
-  servers: MCPServerChoice[];
-  selected: string[];
-  onChange: (ids: string[]) => void;
-  disabled: boolean;
-}) {
-  const { t } = useTranslation();
-  if (!servers.length) return null;
-  const selectedServers = servers.filter(({ id }) => selected.includes(id));
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger className="chat-picker-trigger" aria-label={t("conversationChat.tools")} disabled={disabled}>
-        {selectedServers.length ? (
-          <span className="flex max-w-24 flex-wrap gap-1">
-            {selectedServers.map((server) => (
-              <MCPServerIcon key={server.id} server={server} />
-            ))}
-          </span>
-        ) : (
-          <MCPServerIcon />
-        )}
-        {t("conversationChat.tools")}
-        {selected.length > 0 && ` (${selected.length})`}
-        <ChevronDown size={14} />
-      </DropdownMenuTrigger>
-      <DropdownMenuContent className="chat-picker-popup" side="top">
-        {servers.map((server) => (
-          <DropdownMenuCheckboxItem
-            key={server.id}
-            checked={selected.includes(server.id)}
-            disabled={!selected.includes(server.id) && selected.length >= 16}
-            onCheckedChange={(checked) =>
-              onChange(checked ? [...selected, server.id] : selected.filter((item) => item !== server.id))
-            }
-          >
-            <MCPServerIcon server={server} />
-            {server.name}
-          </DropdownMenuCheckboxItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
-
 function Thread({
   conversation,
   catalog,
@@ -215,6 +177,10 @@ function Thread({
   takeFirstPrompt,
   refreshTitle,
   initialTools,
+  accessToken,
+  disconnectingIds,
+  onConnected,
+  onDisconnect,
 }: {
   conversation: Conversation;
   catalog: Catalog;
@@ -222,11 +188,23 @@ function Thread({
   takeFirstPrompt: (conversationId: string) => string | undefined;
   refreshTitle: (conversationId: string) => void;
   initialTools: string[];
+  accessToken: string | null;
+  disconnectingIds: ReadonlySet<string>;
+  onConnected: () => void;
+  onDisconnect: (serverId: string) => void;
 }) {
   const { t } = useTranslation();
   const [model, setModel] = useState(conversation.default_model ?? "");
   const [draft, setDraft] = useState("");
   const [tools, setTools] = useState(initialTools);
+  const activeTools = useMemo(() => {
+    const unavailable = new Set(
+      catalog.mcpServers
+        .filter((server) => server.requires_user_oauth && !server.oauth_connected)
+        .map((server) => server.id),
+    );
+    return unavailable.size ? tools.filter((serverId) => !unavailable.has(serverId)) : tools;
+  }, [catalog.mcpServers, tools]);
   const chatOptions: UseChatOptions<UIMessage> = {
     id: conversation.id,
     messages: conversation.messages,
@@ -249,16 +227,29 @@ function Thread({
     if (text) {
       void sendMessage(
         { text },
-        conversation.a2a_agent_id ? undefined : { body: { model, ...(tools.length && { mcp_server_ids: tools }) } },
+        conversation.a2a_agent_id
+          ? undefined
+          : { body: { model, ...(activeTools.length && { mcp_server_ids: activeTools }) } },
       );
     }
-  }, [conversation.id, conversation.a2a_agent_id, hasBackend, model, readOnly, sendMessage, takeFirstPrompt, tools]);
+  }, [
+    conversation.id,
+    conversation.a2a_agent_id,
+    hasBackend,
+    model,
+    readOnly,
+    sendMessage,
+    takeFirstPrompt,
+    activeTools,
+  ]);
 
   function send() {
     if (busy || !canSend) return;
     void sendMessage(
       { text: draft },
-      conversation.a2a_agent_id ? undefined : { body: { model, ...(tools.length && { mcp_server_ids: tools }) } },
+      conversation.a2a_agent_id
+        ? undefined
+        : { body: { model, ...(activeTools.length && { mcp_server_ids: activeTools }) } },
     );
     setDraft("");
     void conversationRef.current?.scrollToBottom();
@@ -346,7 +337,16 @@ function Thread({
                     onChange={setModel}
                     disabled={busy}
                   />
-                  <ToolsPicker servers={catalog.mcpServers} selected={tools} onChange={setTools} disabled={busy} />
+                  <ToolsPicker
+                    servers={catalog.mcpServers}
+                    selected={activeTools}
+                    onChange={setTools}
+                    disabled={busy}
+                    accessToken={accessToken}
+                    disconnectingIds={disconnectingIds}
+                    onConnected={onConnected}
+                    onDisconnect={onDisconnect}
+                  />
                 </>
               )}
             </PromptInputTools>
@@ -372,6 +372,16 @@ function chatView(id: string | null, conversation: Conversation | null, catalog:
   return { kind: "thread", conversation, catalog } as const;
 }
 
+function markMcpServerDisconnected(catalog: Catalog | null, serverId: string): Catalog | null {
+  if (!catalog) return catalog;
+  return {
+    ...catalog,
+    mcpServers: catalog.mcpServers.map((server) =>
+      server.id === serverId ? { ...server, oauth_connected: false } : server,
+    ),
+  };
+}
+
 function Conversations() {
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
@@ -390,6 +400,25 @@ function Conversations() {
   const [saving, setSaving] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const view = chatView(id, conversation, catalog);
+
+  const handleServersUpdated = useCallback((mcpServers: MCPServerChoice[]) => {
+    setCatalog((current) => (current ? { ...current, mcpServers } : current));
+  }, []);
+
+  const handleServerDisconnected = useCallback((serverId: string) => {
+    setTools((current) => current.filter((item) => item !== serverId));
+    setCatalog((current) => markMcpServerDisconnected(current, serverId));
+  }, []);
+
+  const mcpOAuthOptions = {
+    accessToken,
+    request: gateway.request,
+    prefix,
+    onServersUpdated: handleServersUpdated,
+    onServerDisconnected: handleServerDisconnected,
+    onError: setError,
+  };
+  const { disconnectingIds, handleOAuthConnected, disconnectServer } = useConversationMcpOAuth(mcpOAuthOptions);
 
   const takeFirstPrompt = useCallback((conversationId: string) => {
     const pending = firstPrompt.current;
@@ -571,10 +600,16 @@ function Conversations() {
               {t("conversationChat.loadMore")}
             </Button>
           )}
-          <a className="chat-back mt-auto" href={uiHref("")}>
-            <ArrowLeft size={16} />
-            {t("conversationChat.backToDashboard")}
-          </a>
+          <div className="mt-auto flex flex-col gap-1">
+            <a className="chat-back" href={uiHref("chat/integrations")}>
+              <LayoutGrid size={16} />
+              {t("chat.shell.integrations")}
+            </a>
+            <a className="chat-back" href={uiHref("")}>
+              <ArrowLeft size={16} />
+              {t("conversationChat.backToDashboard")}
+            </a>
+          </div>
         </aside>
         <div className="chat-pane flex min-w-0 flex-1 flex-col overflow-hidden">
           <div className="chat-mobile-toolbar">
@@ -666,6 +701,10 @@ function Conversations() {
                 takeFirstPrompt={takeFirstPrompt}
                 refreshTitle={refreshTitle}
                 initialTools={initialTools?.id === view.conversation.id ? initialTools.servers : []}
+                accessToken={accessToken}
+                disconnectingIds={disconnectingIds}
+                onConnected={handleOAuthConnected}
+                onDisconnect={disconnectServer}
               />
             </>
           )}
@@ -702,6 +741,10 @@ function Conversations() {
                           selected={tools}
                           onChange={setTools}
                           disabled={saving}
+                          accessToken={accessToken}
+                          disconnectingIds={disconnectingIds}
+                          onConnected={handleOAuthConnected}
+                          onDisconnect={disconnectServer}
                         />
                       )}
                     </PromptInputTools>

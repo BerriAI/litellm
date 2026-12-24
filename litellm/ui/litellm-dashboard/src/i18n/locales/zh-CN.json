@@ -45,7 +45,10 @@
     "noBackends": "没有可用的模型或智能体",
     "models": "模型",
     "agents": "A2A 智能体",
-    "start": "开始对话"
+    "start": "开始对话",
+    "manageIntegrations": "管理集成",
+    "connectServer": "连接 {{name}}",
+    "disconnectServer": "断开 {{name}}"
   },
   "lensCollection": {
     "messageContent": "包含提示与回复",

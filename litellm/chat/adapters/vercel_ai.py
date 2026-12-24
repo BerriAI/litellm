@@ -9,6 +9,7 @@ from pydantic import Field, ValidationError, field_validator
 
 from ..backend import ChatBackend
 from ..core import Chat
+from ..mcp import MCPAuthorizationRequired
 from ..models import (
     DEFAULT_CHAT_TITLE,
     ChatDraft,
@@ -206,7 +207,7 @@ async def _chat_events(
         try:
             async for event in turn:
                 yield event
-        except (ChatNotFound, TurnConflict) as exc:
+        except (ChatNotFound, TurnConflict, MCPAuthorizationRequired) as exc:
             yield ChatEvent(type="error", delta=str(exc))
         except Exception:  # noqa: BLE001  # Do not disclose internal details after headers are sent.
             yield ChatEvent(type="error", delta="The chat turn failed.")
