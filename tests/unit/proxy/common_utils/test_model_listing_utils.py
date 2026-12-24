@@ -314,3 +314,41 @@ def test_a_paused_deployments_description_is_not_shown_for_its_model_name() -> N
     assert dict(configured_descriptions((("balanced", "balanced"),), router, team_id=None)) == {
         "balanced": "Live text"
     }
+
+
+def test_a_team_keys_descriptions_come_from_its_own_rows_when_a_model_group_alias_is_configured() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"description": "Shared coder"},
+            },
+            {
+                "model_name": "model_name_team-1_copy",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "in-house-coder",
+                    "description": "Team copy of the coder",
+                },
+            },
+            {
+                "model_name": "model_name_team-1_sql",
+                "litellm_params": {"model": "openai/gpt-5.4-nano"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "team-sql-helper",
+                    "description": "Team SQL helper",
+                },
+            },
+        ],
+        model_group_alias={"fast": "in-house-coder"},
+    )
+
+    assert dict(
+        configured_descriptions(
+            (("in-house-coder", "in-house-coder"), ("team-sql-helper", "team-sql-helper")), router, team_id="team-1"
+        )
+    ) == {"in-house-coder": "Team copy of the coder", "team-sql-helper": "Team SQL helper"}
+

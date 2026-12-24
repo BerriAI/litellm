@@ -76,17 +76,10 @@ def configured_descriptions(
     team_positions: Final[Mapping[tuple[str, str], Sequence[int]]] = (
         MappingProxyType({}) if team_id is None else registry.index("team_model")
     )
-    deployments: Final = (
-        tuple(registry.deployments(None) or ())
-        if any((team_id, lookup_id) in team_positions for _, lookup_id in entries)
-        else ()
-    )
     descriptions: Final = (
         (
             response_id,
-            _first_description(
-                _described_deployments(registry, deployments, team_positions, lookup_id, team_id, include_all_teams)
-            ),
+            _first_description(_described_deployments(registry, team_positions, lookup_id, team_id, include_all_teams)),
         )
         for response_id, lookup_id in entries
     )
@@ -103,25 +96,29 @@ def _model_info(deployment: Mapping[str, object]) -> Mapping[object, object]:
 
 
 def _team_rows(
-    deployments: Sequence[DeploymentTypedDict],
+    registry: RouterRegistry,
     team_positions: Mapping[tuple[str, str], Sequence[int]],
     lookup_id: str,
     team_id: str | None,
 ) -> tuple[DeploymentTypedDict, ...]:
-    positions: Final = () if team_id is None else team_positions.get((team_id, lookup_id), ())
-    return tuple(deployments[position] for position in positions if position < len(deployments))
+    if team_id is None or (team_id, lookup_id) not in team_positions:
+        return ()
+    return tuple(
+        deployment
+        for deployment in registry.deployments(lookup_id, source="group", team_id=team_id) or ()
+        if _model_info(deployment).get("team_id") == team_id
+    )
 
 
 def _described_deployments(
     registry: RouterRegistry,
-    deployments: Sequence[DeploymentTypedDict],
     team_positions: Mapping[tuple[str, str], Sequence[int]],
     lookup_id: str,
     team_id: str | None,
     include_all_teams: bool,
 ) -> tuple[DeploymentTypedDict, ...]:
     candidates: Final = (
-        _team_rows(deployments, team_positions, lookup_id, team_id)
+        _team_rows(registry, team_positions, lookup_id, team_id)
         or tuple(registry.deployments(lookup_id, source="named") or ())
         or tuple(registry.deployments(lookup_id, source="alias", team_id=team_id) or ())
     )
