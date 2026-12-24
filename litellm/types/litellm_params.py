@@ -157,6 +157,7 @@ class BedrockBatchConnection:
     # Bedrock rejects these names in request bodies, so register them as LiteLLM-owned
     aws_batch_role_arn: str | None = None
     aws_bedrock_control_plane_endpoint: str | None = None
+    aws_bedrock_control_plane_regional_fallback: bool | None = None
     s3_bucket_name: str | None = None
     s3_region_name: str | None = None
     s3_endpoint_url: str | None = None
@@ -423,7 +424,9 @@ class McpHandlerState:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AgenticLoopState:
-    headroom_context: "HeadroomRequestContext | None" = field(default=None, metadata=wire("_headroom_request_context"))
+    headroom_context: "tuple[HeadroomRequestContext, ...] | None" = field(
+        default=None, metadata=wire("_headroom_request_context")
+    )
     depth: int | None = field(default=None, metadata=wire("_agentic_loop_depth"))
     fingerprints: Sequence[str] | None = field(default=None, metadata=wire("_agentic_loop_fingerprints"))
     api_surface: Literal["chat_completions", "responses"] | None = field(

@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import { ModelData, ModelInfo } from "@/components/model_dashboard/types";
 import { Badge } from "@/components/ui/badge";
-import { billedInputPerSecond, formatInputPerSecondCost, formatPerSecondCost } from "@/utils/dataUtils";
+import { formatInputPerSecondCost, formatPerSecondCost, shownCosts } from "@/utils/dataUtils";
 
 type PricingFields = Pick<
   ModelData,
@@ -27,20 +27,20 @@ function PricingSource({ overrides }: { overrides: string[] | undefined }) {
 
 export function ModelPricingSummary({ model }: { model: PricingFields }) {
   const { t } = useTranslation();
-  const perSecond = model.output_cost_per_second;
-  const inputPerSecond = billedInputPerSecond(model.input_cost_per_second, perSecond, model.model_info?.mode);
-  const hasPerSecond = inputPerSecond != null || perSecond != null;
-  const showInput = model.input_cost != null && (!hasPerSecond || Number(model.input_cost) > 0);
-  const showOutput = model.output_cost != null && (!hasPerSecond || Number(model.output_cost) > 0);
+  const { inputCost, outputCost, inputPerSecond, outputPerSecond: perSecond } = shownCosts(model);
 
-  if (!showInput && !showOutput && !hasPerSecond) {
+  const hasPrice = [inputCost, outputCost, inputPerSecond, perSecond].some((cost) => cost != null);
+
+  if (!hasPrice) {
     return <p className="mt-2 text-sm text-muted-foreground">-</p>;
   }
 
   return (
     <div className="mt-2">
-      {showInput && <p className="text-sm">{t("modelPricingSummary.inputPerMillion", { cost: model.input_cost })}</p>}
-      {showOutput && (
+      {inputCost != null && (
+        <p className="text-sm">{t("modelPricingSummary.inputPerMillion", { cost: model.input_cost })}</p>
+      )}
+      {outputCost != null && (
         <p className="text-sm">{t("modelPricingSummary.outputPerMillion", { cost: model.output_cost })}</p>
       )}
       {inputPerSecond != null && (

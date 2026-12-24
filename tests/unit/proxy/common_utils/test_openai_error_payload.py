@@ -368,6 +368,16 @@ def test_a_carried_type_survives_the_wrapping() -> None:
     assert proxy_exception_for(_Carrier("boom"), default_status_code=500).type == "context_window_exceeded"
 
 
+def test_a_context_window_overflow_keeps_its_overflow_code_when_a_stream_wraps_it() -> None:
+    overflow: Final = litellm.ContextWindowExceededError(
+        message="prompt is too long: 1350057 tokens > 1000000 maximum", model="claude", llm_provider="anthropic"
+    )
+
+    answered: Final = route_failure_proxy_exception(overflow, message=overflow.message, default_status_code=500)
+
+    assert (answered.code, answered.to_dict()["code"]) == ("400", "context_length_exceeded")
+
+
 @pytest.mark.parametrize("exc", [HTTPException(status_code=404, detail="nope"), ValueError("boom")])
 def test_the_wrapped_error_serializes_as_an_openai_error_object(exc: Exception) -> None:
     body: Final = json.loads(json.dumps({"error": proxy_exception_for(exc, default_status_code=400).to_dict()}))

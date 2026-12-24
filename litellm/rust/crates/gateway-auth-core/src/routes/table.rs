@@ -59,6 +59,7 @@ pub(crate) const MANAGED_MODEL_EXTRA_ROUTES: &[&str] = &[
     "/claude_code_gateway/v1/messages",
     "/claude_code_gateway/v1/messages/count_tokens",
     "/cursor/chat/completions",
+    "/v1beta/decisions",
 ];
 pub(crate) static MANAGED_MODEL_PATHS: RouteSet = RouteSet::new(&[
     "/engines/{model:path}/chat/completions",
@@ -72,6 +73,9 @@ pub(crate) static MANAGED_MODEL_PATHS: RouteSet = RouteSet::new(&[
     "/v1beta/models/{model_name:path}:countTokens",
     "/v1beta/models/{model_name:path}:generateContent",
     "/v1beta/models/{model_name:path}:streamGenerateContent",
+    "/v1/models/{model_name:path}:countTokens",
+    "/v1/models/{model_name:path}:generateContent",
+    "/v1/models/{model_name:path}:streamGenerateContent",
     "/models/{model_name:path}:countTokens",
     "/models/{model_name:path}:generateContent",
     "/models/{model_name:path}:streamGenerateContent",

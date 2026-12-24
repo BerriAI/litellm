@@ -359,6 +359,36 @@ describe("AllModelsTable", () => {
     expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.00/s" })).toBeInTheDocument();
   });
 
+  it("renders the row of a model whose input per-second rate has more leading zeros than a number can show", () => {
+    render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: null, output_cost: null, input_cost_per_second: 1e-98 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: `IN$0.${"0".repeat(97)}1/s` })).toBeInTheDocument();
+  });
+
+  it("renders one input price for a model with both a token price and an input per-second rate", () => {
+    render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: "2.50", output_cost: "10.00", input_cost_per_second: 0.0001 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: "IN$2.50OUT$10.00" })).toBeInTheDocument();
+  });
+
+  it("keeps a zero output token price next to an input per-second rate", () => {
+    render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: "0.00", output_cost: "0.00", input_cost_per_second: 0.0001 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: "OUT$0.00IN$0.0001/s" })).toBeInTheDocument();
+  });
+
   it("renders only the output per-second rate of a transcription model, the one it is billed", () => {
     const pricedBothWays = {
       input_cost: "0.00",

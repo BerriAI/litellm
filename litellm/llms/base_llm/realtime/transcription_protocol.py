@@ -261,12 +261,10 @@ def transcription_session_created_event(
     return event
 
 
-def error_event(message: str, error_type: str = "server_error") -> OpenAIRealtimeErrorEvent:
-    event: Final[OpenAIRealtimeErrorEvent] = {
-        "type": "error",
-        "error": {"type": error_type, "message": message},
-    }
-    return event
+def error_event(message: str, error_type: str = "server_error", *, code: str | None = None) -> OpenAIRealtimeErrorEvent:
+    if code is None:
+        return {"type": "error", "error": {"type": error_type, "message": message}}
+    return {"type": "error", "error": {"type": error_type, "message": message, "code": code}}
 
 
 def speech_event(

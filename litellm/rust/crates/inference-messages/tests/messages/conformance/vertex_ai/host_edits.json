@@ -14,7 +14,7 @@
           "Bearer <google-token>"
         ],
         "content-length": [
-          "289"
+          "223"
         ],
         "content-type": [
           "application/json"
@@ -27,10 +27,6 @@
         "anthropic_version": "vertex-2023-10-16",
         "max_tokens": 16,
         "system": [
-          {
-            "type": "text",
-            "text": "x-anthropic-billing-header: cc_version=1"
-          },
           {
             "type": "text",
             "text": "be terse"
