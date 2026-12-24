@@ -4,12 +4,10 @@
 //! same time. A response that
 //! reports tokens bills them with `generic_cost_per_token` unless its row prices seconds and no tokens
 
-use std::time::Duration;
-
 use crate::metered::{self, Billed, Charge};
 use crate::money::Usd;
 use crate::price::{InputUnit, Meter, OutputUnit, TokenKind};
-use crate::priced::Quantity;
+use crate::priced::{Quantity, Seconds};
 use crate::query::{Candidate, Header, Kind, TokenUsage, TokensQuery};
 use crate::receipt::{PriceOutcome, Receipt};
 use crate::row::RowSource;
@@ -24,7 +22,7 @@ pub struct TranscriptionQuery {
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub header: Header,
     /// The audio time the provider billed, else the measured file length, zero when neither is known
-    pub duration: Duration,
+    pub duration: Seconds,
     /// Whether the response usage reports prompt, completion, audio or text tokens
     #[cfg_attr(feature = "serde", serde(default))]
     pub reports_tokens: bool,
@@ -53,9 +51,9 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TranscriptionQuery) -> Pri
             .rate(&OUTPUT_SECOND)
             .is_some_and(|rate| rate.unit_price * Quantity::Count(1) > Usd::ZERO);
         Billed::Charges(vec![if output {
-            Charge::completion(OUTPUT_SECOND, Quantity::Duration(query.duration))
+            Charge::completion(OUTPUT_SECOND, query.duration.billed())
         } else {
-            Charge::prompt(INPUT_SECOND, Quantity::Duration(query.duration))
+            Charge::prompt(INPUT_SECOND, query.duration.billed())
         }])
     });
     let PriceOutcome::Priced(receipt) = priced else {
@@ -76,7 +74,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TranscriptionQuery) -> Pri
                 .rate(&OUTPUT_SECOND)
                 .is_some_and(|rate| rate.unit_price * Quantity::Count(1) > Usd::ZERO);
             let rate = quote.rate(&INPUT_SECOND).filter(|_| !billed_as_output)?;
-            Some(rate.unit_price * Quantity::Duration(query.duration))
+            Some(rate.unit_price * query.duration.billed())
         })
         .fold(Usd::ZERO, |total, amount| total + amount);
     metered::settled(
@@ -90,7 +88,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TranscriptionQuery) -> Pri
     .into()
 }
 
-/// `_transcription_uses_token_pricing`: the first row found prices a token, or prices no second
+/// `transcription_uses_token_pricing`: the first row found prices a token, or prices no second
 fn bills_tokens<S: RowSource>(source: &S, header: &Header) -> bool {
     header
         .candidates
@@ -112,12 +110,11 @@ fn bills_tokens<S: RowSource>(source: &S, header: &Header) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use rstest::rstest;
 
     use super::{INPUT_SECOND, OUTPUT_SECOND, TranscriptionQuery, price};
     use crate::price::Meter;
+    use crate::priced::Seconds;
     use crate::query::Provider;
     use crate::testing::{TestSource, candidate, header, total_of, unit_row};
 
@@ -128,7 +125,7 @@ mod tests {
     fn whisper(seconds: u64, reports_tokens: bool) -> TranscriptionQuery {
         TranscriptionQuery {
             header: header(vec![openai("whisper-1")]),
-            duration: Duration::from_secs(seconds),
+            duration: Seconds(seconds as f64),
             reports_tokens,
             usage: crate::query::TokenUsage::default(),
             addons: Vec::new(),

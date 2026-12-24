@@ -5,12 +5,10 @@
 //! deployment has no row of its own. `output_cost_per_video_clip` is not lowered into `Prices` yet, so a clip
 //! priced row bills its other prices
 
-use std::time::Duration;
-
 use crate::metered::{self, Billed, Charge};
 use crate::money::Usd;
 use crate::price::{InputUnit, Meter, OutputUnit, Resolution};
-use crate::priced::Quantity;
+use crate::priced::{Quantity, Seconds};
 use crate::query::{Header, Kind, PriceSource};
 use crate::receipt::PriceOutcome;
 use crate::row::RowSource;
@@ -28,7 +26,7 @@ pub struct VideoQuery {
     pub header: Header,
     /// `usage.duration_seconds`, `None` when the provider reported none
     #[cfg_attr(feature = "serde", serde(default))]
-    pub duration: Option<Duration>,
+    pub duration: Option<Seconds>,
     /// `usage.video_resolution` as the provider wrote it, such as `1080p`
     #[cfg_attr(feature = "serde", serde(default))]
     pub resolution: Option<Box<str>>,
@@ -76,9 +74,9 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &VideoQuery) -> PriceOutcom
             } else if quote.rate(&VIDEO).is_some() {
                 Some(Charge::completion(VIDEO, Quantity::Count(videos)))
             } else if quote.rate(&VIDEO_SECOND).is_some() {
-                Some(Charge::completion(VIDEO_SECOND, Quantity::Duration(length)).times(videos))
+                Some(Charge::completion(VIDEO_SECOND, length.billed()).times(videos))
             } else if quote.rate(&per_second).is_some() {
-                Some(Charge::completion(per_second, Quantity::Duration(length)).times(videos))
+                Some(Charge::completion(per_second, length.billed()).times(videos))
             } else {
                 None
             };
@@ -106,7 +104,7 @@ fn resolution_meter(resolution: &str) -> Option<Meter> {
 /// The clip price a call's length and resolution name. Python rounds the length to whole seconds, halves to the
 /// even one
 fn clip_meter(query: &VideoQuery) -> Option<Meter> {
-    let seconds = query.duration?.as_secs_f64();
+    let seconds = query.duration?.0;
     let resolution = query.resolution.as_deref()?.trim().to_ascii_lowercase();
     (seconds > 0.0).then_some(())?;
     Some(Meter::Output(OutputUnit::VideoClip {
@@ -117,7 +115,7 @@ fn clip_meter(query: &VideoQuery) -> Option<Meter> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use crate::priced::Seconds;
 
     use rstest::rstest;
 
@@ -140,7 +138,7 @@ mod tests {
     ) -> VideoQuery {
         VideoQuery {
             header: header(vec![candidate(Provider::Other("openai".into()), "sora-2")]),
-            duration: seconds.map(Duration::from_secs),
+            duration: seconds.map(|seconds| Seconds(seconds as f64)),
             resolution: resolution.map(Into::into),
             video_count: count,
             billable_input_images: images,
@@ -172,7 +170,7 @@ mod tests {
     fn the_count_multiplies_one_videos_cost() {
         let source = TestSource::with_row("sora-2", unit_row(&[(SECOND, 0.0825)]));
         let query = VideoQuery {
-            duration: Some(Duration::from_millis(7300)),
+            duration: Some(Seconds(7.3)),
             ..sora(None, None, Some(5), 0)
         };
         assert_eq!(total_of(price(&source, &query)), 0.0825 * 7.3 * 5.0);

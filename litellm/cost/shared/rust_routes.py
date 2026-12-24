@@ -167,11 +167,6 @@ def rust_ocr_batch_cost(
     return _rust_ocr_usage_cost(model, custom_llm_provider, usage_info, model_info, batch=True)
 
 
-def _duration(seconds: float) -> Mapping[str, int]:
-    whole: Final = int(seconds)
-    return {"secs": whole, "nanos": round((seconds - whole) * 1_000_000_000)}
-
-
 def rust_transcription_cost(
     model: str,
     pricing_provider: str | None,
@@ -180,14 +175,21 @@ def rust_transcription_cost(
     billed_duration: float,
     service_tier: str | None,
     data_residency: str | None,
+    addons: Sequence[str] = (),
 ) -> tuple[float, float] | None:
-    if pricing_provider is None or billed_duration < 0:
+    if pricing_provider is None:
         return None
     return _split(
         price_query(
             "transcription",
             _header(model, pricing_provider, service_tier, data_residency),
-            {"duration": _duration(billed_duration), "reports_tokens": reports_tokens, "usage": billed_usage(usage)},
+            {
+                # a length below zero bills nothing
+                "duration": _billable(billed_duration),
+                "reports_tokens": reports_tokens,
+                "usage": billed_usage(usage),
+                "addons": [{"model": addon, "provider": pricing_provider} for addon in addons],
+            },
         )
     )
 
@@ -308,7 +310,7 @@ def rust_video_cost(
         "video",
         _header(model, custom_llm_provider),
         {
-            "duration": _duration(duration_seconds),
+            "duration": float(duration_seconds),
             "resolution": resolution,
             "video_count": video_count,
             "billable_input_images": billable_input_images,

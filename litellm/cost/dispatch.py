@@ -36,6 +36,7 @@ from litellm.cost.shared.duration import (
     per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
 )
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
+from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.cost.shared.rust_routes import (
     rust_ocr_cost,
     rust_rerank_cost,
@@ -46,11 +47,12 @@ from litellm.cost.shared.rust_routes import (
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.speech.calculator import unpriced_speech_cost
 from litellm.cost.transcription.calculator import (
-    calculate_transcription_cost,
     deployment_row_transcription_cost,
     transcription_addon_pricing_models_of,
     transcription_pricing_provider,
     transcription_reports_tokens,
+    transcription_uses_token_pricing,
+    unpriced_transcription_cost,
 )
 from litellm.cost.transcription.providers.groq import transcription_billed_duration
 from litellm.cost.vector_store_search.calculator import vector_store_search_cost
@@ -63,7 +65,7 @@ from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
 from litellm.types.vector_stores import VectorStoreSearchResponse
-from litellm.utils import CostPerToken, cached_model_info_for_call
+from litellm.utils import CostPerToken, cached_get_model_info_helper, cached_model_info_for_call
 
 
 def cost_per_token(
@@ -641,21 +643,40 @@ def _rust_call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
 
 
 def _rust_transcription_cost(call: _PricedCall) -> tuple[float, float] | None:
-    if transcription_addon_pricing_models_of(call.response) or call.custom_llm_provider == "bedrock":
-        # a Bedrock row is named for its region, which the typed query does not carry yet
-        return None
     pricing_provider: Final = transcription_pricing_provider(call.model_without_prefix, call.custom_llm_provider)
+    row_key: Final = _row_key(call.model_without_prefix, pricing_provider)
+    if row_key is None:
+        return None
+    addons: Final = [
+        addon for addon in transcription_addon_pricing_models_of(call.response) if raw_cost_map_entry(addon) is not None
+    ]
+    reports_tokens: Final = transcription_reports_tokens(call.usage)
+    if not transcription_uses_token_pricing(call.model_without_prefix, pricing_provider, call.usage) and not all(
+        _row_key(addon, pricing_provider) for addon in addons
+    ):
+        # an add-on its provider has no row for is an unmapped model, which the fallback raises on
+        return None
     return rust_transcription_cost(
-        call.model_without_prefix,
+        # a Bedrock row is named for its region, so the row is looked up here and named by its key
+        row_key if call.custom_llm_provider == "bedrock" else call.model_without_prefix,
         pricing_provider,
         call.usage,
-        transcription_reports_tokens(call.usage),
+        reports_tokens,
         transcription_billed_duration(
             call.model_without_prefix, call.custom_llm_provider, call.audio_transcription_file_duration
         ),
         call.service_tier,
         call.data_residency,
+        addons,
     )
+
+
+def _row_key(model: str, custom_llm_provider: str | None) -> str | None:
+    """The key of the row a model resolves to, None for an unmapped model."""
+    try:
+        return cached_get_model_info_helper(model=model, custom_llm_provider=custom_llm_provider)["key"]
+    except Exception:  # noqa: BLE001  # any failure to resolve the row means the model is unmapped
+        return None
 
 
 def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
@@ -719,15 +740,10 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
                 vertex_location=call.vertex_location,
             )
         case "transcription" | "atranscription":
-            return calculate_transcription_cost(
-                model=call.model,
+            return unpriced_transcription_cost(
                 model_without_prefix=call.model_without_prefix,
                 custom_llm_provider=call.custom_llm_provider,
-                usage_block=call.usage,
-                service_tier=call.service_tier,
-                data_residency=call.data_residency,
                 response=call.response,
-                audio_transcription_file_duration=call.audio_transcription_file_duration,
             )
         case "search" | "asearch":
             return search_provider_cost_per_query(

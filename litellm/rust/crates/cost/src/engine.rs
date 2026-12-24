@@ -60,8 +60,6 @@ mod parity {
     //! captured once from Python (`LITELLM_LOCAL_MODEL_COST_MAP=True`): each case holds the row it priced, what the
     //! call reported, and the cost Python returned. A case Python raised on must not price here
 
-    use std::time::Duration;
-
     use rstest::rstest;
     use serde_json::Value;
 
@@ -160,7 +158,7 @@ mod parity {
             })),
             "transcription" => PriceQuery::Transcription(Box::new(TranscriptionQuery {
                 header,
-                duration: Duration::from_secs_f64(case["seconds"].as_f64().unwrap()),
+                duration: crate::priced::Seconds(case["seconds"].as_f64().unwrap()),
                 reports_tokens: case.get("usage").is_some(),
                 usage: case.get("usage").map_or_else(Default::default, |usage| {
                     let tokens = |key: &str| usage[key].as_u64().unwrap_or(0);
@@ -186,7 +184,7 @@ mod parity {
                     header: stated(header, &usage["provider_reported_cost_usd"]),
                     duration: usage["duration_seconds"]
                         .as_f64()
-                        .map(Duration::from_secs_f64),
+                        .map(crate::priced::Seconds),
                     resolution: usage["video_resolution"].as_str().map(Into::into),
                     video_count: usage["video_count"].as_u64(),
                     billable_input_images: 0,
