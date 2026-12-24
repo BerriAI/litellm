@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import io
 import json
 from collections.abc import Callable, Mapping
 from datetime import datetime
@@ -489,6 +490,28 @@ def test_drop_params_drops_the_references_past_the_three_image_limit(
         *({"image": reference["image_url"]} for reference in references[:kept_references]),
         {"text": "p"},
     ]
+
+
+def test_a_file_sent_as_images_drops_under_drop_params_and_answers_400_without_it() -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+    client: Final = _sync_client(seen)
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.image_edit(
+            model="dashscope/qwen-image-2.0", image=PNG, images=io.BytesIO(PNG), prompt="p", api_key="k", client=client
+        )
+    litellm.image_edit(
+        model="dashscope/qwen-image-2.0",
+        image=PNG,
+        images=io.BytesIO(PNG),
+        prompt="p",
+        api_key="k",
+        drop_params=True,
+        client=client,
+    )
+
+    (request,) = seen
+    assert json.loads(request.content)["input"]["messages"][0]["content"] == [{"image": PNG_DATA_URI}, {"text": "p"}]
 
 
 class _FailureLogger(CustomLogger):
