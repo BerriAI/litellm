@@ -33,14 +33,14 @@ func (s *providerServer) UpgradeResourceState(ctx context.Context, req *tfprotov
 	}
 	upgraded := *req
 	upgraded.RawState = &tfprotov5.RawState{
-		JSON:    withStoredAccessGroups(client, req.RawState.JSON),
+		JSON:    withStoredAccessGroups(ctx, client, req.RawState.JSON),
 		Flatmap: req.RawState.Flatmap,
 	}
 	return s.GRPCProviderServer.UpgradeResourceState(ctx, &upgraded)
 }
 
 // withStoredAccessGroups returns state unchanged when the groups cannot be read, so Terraform plans them as unknown instead of empty.
-func withStoredAccessGroups(client *Client, state []byte) []byte {
+func withStoredAccessGroups(ctx context.Context, client *Client, state []byte) []byte {
 	var attrs map[string]json.RawMessage
 	if err := json.Unmarshal(state, &attrs); err != nil {
 		return state
@@ -52,7 +52,7 @@ func withStoredAccessGroups(client *Client, state []byte) []byte {
 	if err := json.Unmarshal(attrs["id"], &modelID); err != nil || modelID == "" {
 		return state
 	}
-	groups, err := readModelAccessGroups(client, modelID)
+	groups, err := readModelAccessGroups(ctx, client, modelID)
 	if err != nil {
 		log.Printf("[WARN] could not read access_groups of model %s: %v", modelID, err)
 		return state
@@ -69,8 +69,8 @@ func withStoredAccessGroups(client *Client, state []byte) []byte {
 	return filled
 }
 
-func readModelAccessGroups(client *Client, modelID string) ([]string, error) {
-	resp, err := MakeRequest(client.withTimeout(modelAccessGroupsTimeout), "GET", fmt.Sprintf("%s?litellm_model_id=%s", endpointModelInfo, url.QueryEscape(modelID)), nil)
+func readModelAccessGroups(ctx context.Context, client *Client, modelID string) ([]string, error) {
+	resp, err := makeRequestWithContext(ctx, client.withTimeout(modelAccessGroupsTimeout), "GET", fmt.Sprintf("%s?litellm_model_id=%s", endpointModelInfo, url.QueryEscape(modelID)), nil)
 	if err != nil {
 		return nil, err
 	}

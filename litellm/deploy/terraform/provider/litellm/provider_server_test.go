@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/go-cty/cty/msgpack"
@@ -174,5 +175,34 @@ func TestModelAccessGroupsWithoutRefreshAfterUpgrade(t *testing.T) {
 				t.Errorf("sent access_groups %#v, want %#v", patched, tc.wantPatch)
 			}
 		})
+	}
+}
+
+func TestCancelStopsReadingModelAccessGroups(t *testing.T) {
+	reading, release := make(chan struct{}), make(chan struct{})
+	proxy := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(reading)
+		<-release
+	}))
+	defer proxy.Close()
+	defer close(release)
+	server := configuredProviderServer(t, proxy.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = server.UpgradeResourceState(ctx, &tfprotov5.UpgradeResourceStateRequest{
+			TypeName: "litellm_model",
+			RawState: &tfprotov5.RawState{JSON: []byte(`{"id": "model-123", "model_name": "sonnet"}`)},
+		})
+	}()
+	<-reading
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the read kept running after the cancel")
 	}
 }
