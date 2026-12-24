@@ -3228,15 +3228,6 @@ class _StandardLoggingRecorder(CustomLogger):
         self.logged = (*self.logged, kwargs.get("standard_logging_object"))
 
 
-def _responses_result_echoing_a_lazily_validated_allowed_tools_list() -> litellm.ResponsesAPIResponse:
-    return litellm.ResponsesAPIResponse.model_validate(
-        {
-            **mock_responses_api_response(SECRET).model_dump(),
-            "tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": ["get_weather"]},
-        }
-    )
-
-
 def _responses_result_nested_past_the_recursion_limit() -> litellm.ResponsesAPIResponse:
     nested: Final = reduce(lambda inner, _: {"next": inner}, range(sys.getrecursionlimit()), {})
     return litellm.ResponsesAPIResponse.model_validate(
@@ -3279,7 +3270,7 @@ def _chat_result_holding_a_response_that_points_back_at_itself() -> ModelRespons
 @pytest.mark.parametrize(
     ("call_type", "build_served"),
     [
-        pytest.param("aresponses", _responses_result_echoing_a_lazily_validated_allowed_tools_list, id="iterator"),
+        pytest.param("acompletion", partial(_chat_result_carrying, (item for item in ())), id="iterator"),
         pytest.param("acompletion", _chat_result_carrying_a_mappingproxy, id="mappingproxy"),
         pytest.param("acompletion", _chat_result_holding_a_response_that_points_back_at_itself, id="cycle"),
         pytest.param("aresponses", _responses_result_nested_past_the_recursion_limit, id="too-deep"),

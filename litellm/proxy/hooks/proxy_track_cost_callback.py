@@ -22,6 +22,7 @@ from litellm.constants import (
     BACKGROUND_INTERACTION_COST_POLLING_ENABLED,
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     DEFAULT_IN_MEMORY_TTL,
+    JWT_SESSION_KEY_PREFIX,
     PROXY_STAMPED_AGENT_METADATA_KEYS,
 )
 from litellm.cost.shared.guardrail_cost import guardrail_entries, guardrail_information_cost, proxy_recorded_entries
@@ -181,7 +182,17 @@ _UNATTRIBUTED_TRACKABLE_CALL_TYPES: Final[frozenset[str]] = frozenset(
 )
 
 _PAYLOADLESS_CALL_TYPES: Final[frozenset[str]] = frozenset(
-    ("_arealtime", "aget_interaction", "adelete_interaction", "acancel_interaction")
+    (
+        "_arealtime",
+        "acreate_realtime_client_secret",
+        "acreate_realtime_transcription_session",
+        "arealtime_calls",
+        "acreate_realtime_translation_client_secret",
+        "arealtime_translation_calls",
+        "aget_interaction",
+        "adelete_interaction",
+        "acancel_interaction",
+    )
 )
 
 # Both spellings, because call_type reaches the callback as str(...) of either the
@@ -1507,9 +1518,10 @@ class _ProxyDBLogger(CustomLogger):
         )
 
         key_hash_text: Final = api_key_hash if isinstance(api_key_hash, str) else None
+        is_jwt_session: Final = key_hash_text is not None and key_hash_text.startswith(f"{JWT_SESSION_KEY_PREFIX}-")
 
         # Step 1: If key fields are missing, look up the full key object
-        if resolve_missing_key_identity and metadata.get("user_api_key_alias") is None:
+        if resolve_missing_key_identity and not is_jwt_session and metadata.get("user_api_key_alias") is None:
             try:
                 key_obj: Final = await get_key_object(
                     hashed_token=api_key_hash,

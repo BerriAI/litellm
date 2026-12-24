@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import copy
+import hashlib
 import io
 import json
 import logging
@@ -20,7 +21,7 @@ import jwt
 import pytest
 import respx
 from botocore.credentials import Credentials
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.routing import APIRoute
 from openai import AsyncOpenAI
 from opentelemetry.trace import INVALID_SPAN, NonRecordingSpan, SpanContext
@@ -82,11 +83,14 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_provider_specific_headers_to_request,
     check_if_token_is_service_account,
     clean_headers,
+    drop_client_set_user_api_key_metadata_fields,
     forwarded_anthropic_oauth_token,
     get_dynamic_logging_metadata,
     get_metadata_variable_name,
     move_guardrails_to_metadata,
+    normalized_metadata_slot,
     resolve_tenant_otel_destinations,
+    strip_caller_system_tags,
 )
 from litellm.proxy.pricing_currency import ReferenceRateLookup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting, get_logging_payload
@@ -818,6 +822,152 @@ async def test_add_litellm_data_to_request_removes_every_invalid_metadata_field_
     assert "litellm_metadata" not in data
 
 
+_JSON_STRING_NESTED_3000_LEVELS: Final = '{"a":' * 3000 + "1" + "}" * 3000
+_JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER: Final = '{"n":' + "7" * 5000 + "}"
+_JSON_STRING_WITH_A_SYSTEM_TAG_BESIDE_1100_LEVELS: Final = (
+    '{"tags":["litellm:probe","ok"],"a":' + '{"a":' * 1099 + "1" + "}" * 1099 + "}"
+)
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_metadata_string_nested_too_deep_answers_400_at_the_auth_tag_strip(field):
+    data = {"model": "gpt-4o", "input": "hi", field: _JSON_STRING_WITH_A_SYSTEM_TAG_BESIDE_1100_LEVELS}
+
+    with pytest.raises(ProxyException) as exc_info:
+        strip_caller_system_tags(data)
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+    assert exc_info.value.message == f"Invalid '{field}': nested deeper than 1024 levels"
+
+
+def _stdlib_parser_out_of_stack(_text: str) -> object:
+    raise RecursionError("maximum recursion depth exceeded while decoding a JSON object from a unicode string")
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_metadata_string_within_the_limit_that_the_stdlib_parser_cannot_decode_is_refused_without_naming_the_limit(
+    field, monkeypatch
+):
+    """Before Python 3.12 ``json.loads`` runs out of stack at about 994 levels, under the 1024-level limit. Whether
+    it does depends on the stack depth at the call, so the string is refused wherever that happens: a string the
+    tag strip skipped could still decode later, with its system tags and banned fields intact."""
+    within_limit: Final = '{"a":' * 1000 + "1" + "}" * 1000
+    monkeypatch.setattr(json, "loads", _stdlib_parser_out_of_stack)
+
+    with pytest.raises(ProxyException) as refused:
+        strip_caller_system_tags({"model": "gpt-4o", "input": "hi", field: within_limit})
+
+    assert (refused.value.code, refused.value.message) == (
+        "400",
+        f"Invalid '{field}': nested too deep for this Python version to decode",
+    )
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_client_set_user_api_key_fields_are_dropped_from_a_metadata_json_string(field):
+    data: Final[dict[str, object]] = {field: json.dumps({"user_api_key_team_id": "forged", "kept": 1})}
+
+    drop_client_set_user_api_key_metadata_fields(data)
+
+    assert data[field] == {"kept": 1}
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_metadata_string_nested_too_deep_answers_400_where_client_set_user_api_key_fields_are_dropped(field):
+    with pytest.raises(ProxyException) as exc_info:
+        drop_client_set_user_api_key_metadata_fields({field: _JSON_STRING_WITH_A_SYSTEM_TAG_BESIDE_1100_LEVELS})
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+
+
+def test_spend_logs_metadata_header_nested_too_deep_answers_400():
+    headers = {"x-litellm-spend-logs-metadata": _JSON_STRING_NESTED_3000_LEVELS}
+
+    with pytest.raises(ProxyException) as exc_info:
+        LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+            headers=headers, data={"metadata": {}}, _metadata_variable_name="metadata"
+        )
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == "x-litellm-spend-logs-metadata"
+    assert exc_info.value.message == "Invalid 'x-litellm-spend-logs-metadata': nested deeper than 1024 levels"
+
+
+def test_spend_logs_metadata_header_python_cannot_decode_is_left_out_of_the_request():
+    headers = {"x-litellm-spend-logs-metadata": _JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER}
+
+    data = LiteLLMProxyRequestSetup.add_litellm_metadata_from_request_headers(
+        headers=headers, data={"metadata": {}}, _metadata_variable_name="metadata"
+    )
+
+    assert "spend_logs_metadata" not in data["metadata"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+async def test_metadata_string_nested_too_deep_answers_400_in_request_setup(field):
+    data = {"model": "gpt-4o", "input": "hi", field: _JSON_STRING_NESTED_3000_LEVELS}
+
+    with pytest.raises(ProxyException) as exc_info:
+        await add_litellm_data_to_request(
+            data=data,
+            request=_batches_request_mock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+    assert exc_info.value.message == f"Invalid '{field}': nested deeper than 1024 levels"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+async def test_metadata_string_holding_a_number_python_cannot_convert_answers_the_invalid_type_400(field):
+    data = {"model": "gpt-4o", "input": "hi", field: _JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER}
+    strip_caller_system_tags(data)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await add_litellm_data_to_request(
+            data=data,
+            request=_batches_request_mock(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+            proxy_config=MagicMock(),
+            general_settings={},
+            version="test-version",
+        )
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.param == field
+    assert exc_info.value.message == f"Invalid type for '{field}': expected an object, but got a string instead."
+
+
+_UNUSABLE_METADATA_STRINGS: Final = (
+    pytest.param(_JSON_STRING_NESTED_3000_LEVELS, id="nested-too-deep"),
+    pytest.param(_JSON_STRING_HOLDING_A_5000_DIGIT_NUMBER, id="number-python-cannot-convert"),
+)
+
+
+@pytest.mark.parametrize("value", _UNUSABLE_METADATA_STRINGS)
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_unusable_metadata_string_normalizes_to_an_empty_object(field, value):
+    data: dict[str, object] = {field: value}
+
+    assert normalized_metadata_slot(data, field) == {}
+    assert data[field] == {}
+
+
+@pytest.mark.parametrize("value", _UNUSABLE_METADATA_STRINGS)
+def test_unusable_spend_logs_metadata_header_is_ignored(value):
+    headers = {"x-litellm-spend-logs-metadata": value}
+
+    assert LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(headers) is None
+
+
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_parses_json_object_string_litellm_metadata():
     data = {"input_file_id": "file-abc", "litellm_metadata": json.dumps({"cost_centre": "research"})}
@@ -1325,6 +1475,23 @@ def test_initial_snapshot_refresh_clears_a_previous_guardrail_checkpoint() -> No
 
     assert logging_obj.shadow_eval_request_snapshot is None
     assert proxy_request == {"body": {"messages": [{"role": "user", "content": "new request"}]}}
+
+
+def test_body_snapshot_leaves_out_the_session_a_parent_call_passes_on() -> None:
+    from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    request: Final = {"model": "gpt-5.4-mini", "litellm_session_id": "trace-1"}
+    proxy_request: Final = {"body": None}
+    data: Final = {
+        **request,
+        **sent_session_kwargs({"litellm_session_id": "session-1"}),
+        "proxy_server_request": proxy_request,
+    }
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    assert proxy_request == {"body": request}
 
 
 def test_body_snapshot_excludes_team_callback_credentials() -> None:
@@ -4015,20 +4182,19 @@ def test_get_num_retries_from_request():
     result = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_multiple)
     assert result == 5
 
-    # Test case 7: Header present with invalid value (should raise ValueError when int() is called)
-    headers_with_invalid = {"x-litellm-num-retries": "invalid"}
-    with pytest.raises(ValueError, match="invalid literal for int\\(\\) with base"):
-        LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_with_invalid)
-
-    # Test case 8: Header present with float string (should raise ValueError when int() is called)
-    headers_with_float = {"x-litellm-num-retries": "3.5"}
-    with pytest.raises(ValueError, match="invalid literal for int\\(\\) with base"):
-        LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_with_float)
-
-    # Test case 9: Header present with negative number
+    # Test case 7: Header present with negative number
     headers_with_negative = {"x-litellm-num-retries": "-1"}
     result = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers_with_negative)
     assert result == -1
+
+
+@pytest.mark.parametrize("header_value", ["abc", "3.5", "", "1e3"])
+def test_non_integer_num_retries_header_is_a_400_naming_the_header(header_value: str):
+    with pytest.raises(HTTPException) as rejected:
+        LiteLLMProxyRequestSetup._get_num_retries_from_request({"x-litellm-num-retries": header_value})
+
+    assert rejected.value.status_code == 400
+    assert rejected.value.detail == f"Invalid x-litellm-num-retries header: {header_value!r}. Expected an integer."
 
 
 def test_get_keepalive_seconds_from_request():
@@ -13159,6 +13325,168 @@ def test_add_user_api_key_auth_to_request_metadata_keeps_the_hashed_token_for_vi
 
     assert metadata["user_api_key"] == hashed
     assert metadata["user_api_key_hash"] == hashed
+
+
+_VIRTUAL_KEY_HASH: Final = hashlib.sha256(b"a virtual key").hexdigest()
+
+
+def _by_custom_auth(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return caller.model_copy(update={"authenticated_by_custom_auth": True})
+
+
+def _by_trusted_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return caller.model_copy(update={"via_trusted_header": True})
+
+
+def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
+    return LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]},
+        caller,
+        {"x-attribution": "bob"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("caller", "logged_key"),
+    [
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="alice", team_id="team-1", jwt_claims={"sub": "alice"}),
+            "jwt-session-alice",
+            id="keyless_jwt_with_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, team_id="team-1", jwt_claims={"team_id": "team-1"}),
+            None,
+            id="keyless_jwt_without_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=_VIRTUAL_KEY_HASH, user_id="alice", jwt_claims={"sub": "alice"}),
+            _VIRTUAL_KEY_HASH,
+            id="jwt_mapped_to_a_virtual_key",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(
+                api_key="cli-session-Qm7xJ2kP9sLw4vT1nR8yAa",
+                key_alias="cli-session-alice",
+                user_id="alice",
+                is_session_token=True,
+            ),
+            "cli-session-alice",
+            id="cli_session",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, token=_VIRTUAL_KEY_HASH, key_alias="admin-key", user_id="alice"),
+            None,
+            id="impersonated_user",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(user_id="alice", team_id="team-1")),
+            "jwt-session-alice",
+            id="custom_auth_user_without_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(team_id="team-1")),
+            None,
+            id="custom_auth_without_a_user_or_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(api_key="partner-credential", user_id="alice")),
+            "partner-credential",
+            id="custom_auth_user_with_a_key",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(token=_VIRTUAL_KEY_HASH, user_id="alice")),
+            "jwt-session-alice",
+            id="custom_auth_user_with_only_a_token",
+        ),
+        pytest.param(
+            _by_trusted_header(UserAPIKeyAuth(user_id="alice", team_id="team-1")),
+            "jwt-session-alice",
+            id="trusted_header_user",
+        ),
+        pytest.param(
+            _by_trusted_header(UserAPIKeyAuth(team_id="team-1")),
+            None,
+            id="trusted_header_team_without_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(user_id="alice", team_id="team-1"),
+            None,
+            id="internal_call_for_a_user_who_did_not_sign_in",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(UserAPIKeyAuth(team_id="team-1", jwt_claims={"team_id": "team-1"})),
+            "jwt-session-bob",
+            id="keyless_jwt_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_custom_auth(UserAPIKeyAuth(team_id="team-1"))),
+            "jwt-session-bob",
+            id="custom_auth_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_trusted_header(UserAPIKeyAuth(team_id="team-1"))),
+            "jwt-session-bob",
+            id="trusted_header_team_whose_only_user_is_a_mapped_header",
+        ),
+        pytest.param(
+            _with_a_mapped_user_header(_by_custom_auth(UserAPIKeyAuth(user_id="alice", team_id="team-1"))),
+            "jwt-session-bob",
+            id="signed_in_user_with_a_mapped_header",
+        ),
+        pytest.param(
+            UserAPIKeyAuth.model_validate(
+                {
+                    "user_id": "alice",
+                    "via_trusted_header": True,
+                    "authenticated_by_custom_auth": True,
+                    "metadata": {"via_trusted_header": True},
+                }
+            ),
+            None,
+            id="sign_in_markers_sent_as_input",
+        ),
+    ],
+)
+def test_add_user_api_key_auth_to_request_metadata_logs_a_sign_in_without_a_key_under_its_rows_user(
+    caller: UserAPIKeyAuth, logged_key: str | None
+):
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"model": "gpt-5.4-nano", "messages": [], "litellm_metadata": {}},
+        user_api_key_dict=caller,
+        _metadata_variable_name="litellm_metadata",
+    )["litellm_metadata"]
+
+    assert metadata["user_api_key"] == logged_key
+    assert metadata["user_api_key_hash"] == logged_key
+    assert metadata["user_api_key_alias"] == caller.key_alias
+    assert metadata["user_api_key_user_id"] == caller.user_id
+
+
+@pytest.mark.parametrize(
+    ("jwt_user_id", "headers"),
+    [
+        pytest.param("jane.doe@example.com", {}, id="a_user_id_with_two_dots"),
+        pytest.param("alice", {"x-attribution": "jane.doe@example.com"}, id="a_header_mapped_user_id_with_two_dots"),
+    ],
+)
+def test_an_auth_object_rebuilt_from_a_jwt_users_request_metadata_logs_the_same_jwt_session_key(
+    jwt_user_id: str, headers: Mapping[str, str]
+) -> None:
+    settings: Final = {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]}
+    caller: Final = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        settings, UserAPIKeyAuth(api_key=None, user_id=jwt_user_id, jwt_claims={"sub": jwt_user_id}), headers
+    )
+    metadata: Final = LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"model": "gpt-5.4-nano", "messages": [], "metadata": {}},
+        user_api_key_dict=caller,
+        _metadata_variable_name="metadata",
+    )["metadata"]
+
+    rebuilt: Final = UserAPIKeyAuth(user_id=metadata["user_api_key_user_id"], api_key=metadata["user_api_key"])
+
+    assert metadata["user_api_key"] == "jwt-session-jane.doe@example.com"
+    assert LiteLLMProxyRequestSetup.get_logged_api_key(rebuilt) == "jwt-session-jane.doe@example.com"
 
 
 @pytest.mark.asyncio

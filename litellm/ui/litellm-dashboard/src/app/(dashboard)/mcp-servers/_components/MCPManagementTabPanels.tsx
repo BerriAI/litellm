@@ -2,6 +2,7 @@ import MCPSemanticFilterSettings from "@/components/Settings/AdminSettings/MCPSe
 import MCPToolSearchSettings from "@/components/Settings/AdminSettings/MCPToolSearchSettings/MCPToolSearchSettings";
 import { TabsContent } from "@/components/ui/tabs";
 import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
+import { MCPActivityTab } from "./MCPActivityTab";
 import { MCPGatewaySessionsTab } from "./MCPGatewaySessionsTab";
 import MCPNetworkSettings from "./MCPNetworkSettings";
 import { MCPSubmissionsTab } from "./MCPSubmissionsTab";
@@ -12,9 +13,15 @@ interface MCPManagementTabPanelsProps {
   accessToken: string;
   userRole: string;
   isViewOnly: boolean;
+  canViewActivity: boolean;
 }
 
-export function MCPManagementTabPanels({ accessToken, userRole, isViewOnly }: MCPManagementTabPanelsProps) {
+export function MCPManagementTabPanels({
+  accessToken,
+  userRole,
+  isViewOnly,
+  canViewActivity,
+}: MCPManagementTabPanelsProps) {
   return (
     <>
       <TabsContent value="toolsets" keepMounted>
@@ -42,6 +49,11 @@ export function MCPManagementTabPanels({ accessToken, userRole, isViewOnly }: MC
       {isProxyAdminTierRole(userRole) && (
         <TabsContent value="connections">
           <MCPGatewaySessionsTab accessToken={accessToken} canTerminate={isProxyAdminRole(userRole) && !isViewOnly} />
+        </TabsContent>
+      )}
+      {canViewActivity && (
+        <TabsContent value="activity">
+          <MCPActivityTab />
         </TabsContent>
       )}
     </>

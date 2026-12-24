@@ -27,6 +27,7 @@ from collections.abc import (
 )
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
@@ -163,7 +164,7 @@ from litellm import (
     ModelResponseStream,
     Router,
 )
-from litellm._internal_context import service_target
+from litellm._internal_context import is_tool_error_answered_to_model, service_target
 from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm._uuid import uuid
@@ -435,6 +436,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
     from litellm.models.team import LiteLLM_TeamTableCachedObj
     from litellm.models.verification_token import LiteLLM_VerificationToken
+    from litellm.proxy.auth.model_checks import AvailableModels
     from litellm.proxy.db.autorouter_session_rollup import AutoRouterTurnTransaction, UnwrittenTurns
     from litellm.proxy.db.baseline_accounting import BaselineAccountingRecord
     from litellm.proxy.db.model_usage_rollup import ModelUsageTransaction
@@ -845,14 +847,18 @@ def _drop_built_stream_token_ids(request_data: Mapping[str, object]) -> None:
 
 def _drop_token_ids_ahead_of_chunk_check(
     callback: CustomLogger, chunk: object, request_data: Mapping[str, object]
-) -> None:
-    if _overrides_hook(callback, "async_post_call_streaming_hook"):
-        _drop_stream_chunk_token_ids(chunk)
-        _drop_built_stream_token_ids(request_data)
+) -> object:
+    if not _overrides_hook(callback, "async_post_call_streaming_hook"):
+        return chunk
+    kept: Final = _without_token_id_only_choices(chunk)
+    _drop_stream_chunk_token_ids(chunk)
+    _drop_built_stream_token_ids(request_data)
+    return kept
 
 
 _PLAIN_STREAM_FIELDS: Final = TypeAdapter(dict[str, object])
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
+_GENERAL_SETTINGS: Final = TypeAdapter(Mapping[str, object])
 _EMPTY_STREAM_VALUES: Final[tuple[object, ...]] = (None, "", [], {})
 
 
@@ -875,12 +881,24 @@ def _is_token_id_only_chunk(chunk: object) -> bool:
     return bool(choices) and all(_choice_carries_only_token_ids(choice) for choice in choices)
 
 
+def _survives_token_id_drop(choice: object) -> bool:
+    return stream_item_field(choice, "index") == 0 or not _choice_carries_only_token_ids(choice)
+
+
+def _without_token_id_only_choices(chunk: object) -> object:
+    choices: Final = stream_item_items(chunk, "choices")
+    kept: Final = [choice for choice in choices if _survives_token_id_drop(choice)] or list(choices[:1])
+    if len(kept) == len(choices) or not isinstance(chunk, BaseModel):
+        return chunk
+    return chunk.model_copy(update={"choices": kept})
+
+
 async def _without_token_id_only_chunks(response: AsyncIterable[object]) -> AsyncGenerator[object, None]:
     async for chunk in response:
         if _is_token_id_only_chunk(chunk):
             _drop_stream_chunk_token_ids(chunk)
             continue
-        yield chunk
+        yield _without_token_id_only_choices(chunk)
 
 
 def _is_messages_route(user_api_key_dict: UserAPIKeyAuth) -> bool:
@@ -2268,6 +2286,7 @@ _CALLER_REQUEST_FIELDS_BY_CALL_TYPE: Final[Mapping[str, tuple[str, ...]]] = Mapp
         CallTypes.asystemone.value: ("state", "questions", "images", "assets", "audio", "videos"),
     }
 )
+_GOOGLE_DECISIONS_ROUTE: Final = "/v1beta/decisions"
 _LOG_DB_METRICS_CALL_TYPES: Final = frozenset(("get_data", "insert_data", "update_data", "delete_data"))
 
 
@@ -2312,7 +2331,14 @@ def _metadata_turns_off_message_logging(request_fields: Mapping[str, object]) ->
     return any(flag is True or (isinstance(flag, str) and str_to_bool(flag) is True) for flag in flags)
 
 
-def _log_rejected_caller_input(logging_obj: Logging, request_fields: Mapping[str, object]) -> str | None:
+def _caller_request_fields(call_type: str | None, route: str | None) -> tuple[str, ...]:
+    fields: Final = _CALLER_REQUEST_FIELDS_BY_CALL_TYPE.get(call_type or "", ())
+    return (*fields, "input") if route == _GOOGLE_DECISIONS_ROUTE else fields
+
+
+def _log_rejected_caller_input(
+    logging_obj: Logging, request_fields: Mapping[str, object], route: str | None
+) -> str | None:
     """Logs a rejected decisions or systemone request as the messages an accepted one logs, and returns the text
     input of a rejected responses request for the input callbacks. Does neither when message logging is off."""
     if (
@@ -2323,7 +2349,7 @@ def _log_rejected_caller_input(logging_obj: Logging, request_fields: Mapping[str
         return None
     caller_request: Final = dict(
         (field, request_fields[field])
-        for field in _CALLER_REQUEST_FIELDS_BY_CALL_TYPE.get(logging_obj.call_type, ())
+        for field in _caller_request_fields(logging_obj.call_type, route)
         if field in request_fields
     )
     if caller_request:
@@ -2589,6 +2615,30 @@ def _overrides_hook(callback: object, hook_name: str) -> bool:
     return subclass_overrides_hook(type(callback), hook_name)
 
 
+def _resolves_own_stream_chunk_hook(callback: object) -> bool:
+    hook: Final = getattr(callback, "async_post_call_streaming_hook", None)
+    return getattr(hook, "__func__", None) is not CustomLogger.async_post_call_streaming_hook
+
+
+class LateStreamChunkHookWatch:
+    """Tells a stream that began without a per-chunk hook when a callback gains one, with the text sent so far."""
+
+    def __init__(self, hook_needed_at_start: bool) -> None:
+        self._watching: bool = not hook_needed_at_start and ProxyLogging.callback_capabilities().has_guardrail
+        self._unchecked_chunks: Final[list[object]] = []  # mutable-ok: grows as the stream sends chunks
+
+    def text_sent_before_hook_appeared(self, chunk: object, chunk_text: Callable[[object], str]) -> str | None:
+        if not self._watching:
+            return None
+        if not ProxyLogging.has_streaming_chunk_hook_overrides():
+            self._unchecked_chunks.append(chunk)
+            return None
+        self._watching = False
+        text: Final = "".join(chunk_text(sent) for sent in self._unchecked_chunks)
+        self._unchecked_chunks.clear()
+        return text
+
+
 def routes_through_apply_guardrail(callback: CustomGuardrail) -> bool:
     return subclass_overrides_hook(type(callback), "apply_guardrail", CustomGuardrail) and not getattr(
         callback, "use_native_lifecycle_hooks", False
@@ -2841,6 +2891,9 @@ def _charged_failure_costs(
     from litellm.proxy.hooks.proxy_track_cost_callback import charged_failure_rows
 
     return tuple(row.cost for row in charged_failure_rows(request_data, original_exception, user_api_key_dict))
+
+
+_tool_call_hang_tracked: Final[ContextVar[bool]] = ContextVar("tool_call_hang_tracked", default=False)
 
 
 class ProxyLogging:
@@ -3128,15 +3181,25 @@ class ProxyLogging:
             add_configured_callback_to_specific_event(callback, "failure")
 
     @contextlib.asynccontextmanager
-    async def alert_if_hanging(self, model: str, user_api_key_dict: UserAPIKeyAuth | None) -> AsyncGenerator[None]:
+    async def alert_if_tool_call_hangs(
+        self, model: str, user_api_key_dict: UserAPIKeyAuth | None
+    ) -> AsyncGenerator[None]:
+        """Track an MCP tool call until the block ends. A nested block joins the one already tracking the call."""
+        if _tool_call_hang_tracked.get():
+            yield
+            return
         call_id: Final = str(uuid.uuid4())
+        tracked: Final = _tool_call_hang_tracked.set(True)
         try:
             await self.slack_alerting_instance.response_taking_too_long(
-                request_data={"litellm_call_id": call_id, "model": model}, user_api_key_dict=user_api_key_dict
+                request_data={"litellm_call_id": call_id, "model": model},
+                user_api_key_dict=user_api_key_dict,
+                is_tool_call=True,
             )
             yield
         finally:
-            self.slack_alerting_instance.hanging_request_check.hanging_request_cache.delete_cache(key=call_id)
+            _tool_call_hang_tracked.reset(tracked)
+            self.slack_alerting_instance.hanging_request_check.hanging_tool_call_cache.delete_cache(key=call_id)
 
     async def update_request_status(self, litellm_call_id: object, status: Literal["success", "fail"]):
         # only use this if slack alerting is being used
@@ -4982,7 +5045,9 @@ class ProxyLogging:
         """True iff any callback overrides ``async_post_call_streaming_hook``
         (the per-chunk hook, distinct from the iterator wrapper)."""
         caps: Final = ProxyLogging.callback_capabilities()
-        return caps.has_streaming_chunk_override or caps.has_guardrail
+        return caps.has_streaming_chunk_override or (
+            caps.has_guardrail and any(_resolves_own_stream_chunk_hook(cb) for cb in caps.resolved_callbacks)
+        )
 
     def needs_iterator_wrap(self) -> bool:
         """Whether ``async_data_generator`` needs to wrap the upstream stream
@@ -4996,8 +5061,7 @@ class ProxyLogging:
         ``_apply_streaming_chunk_hooks`` for every emitted chunk. Instance
         method for the same reason as :py:meth:`needs_iterator_wrap`.
         """
-        caps: Final = ProxyLogging.callback_capabilities()
-        return caps.has_streaming_chunk_override or caps.has_guardrail
+        return ProxyLogging.has_streaming_chunk_hook_overrides()
 
     @staticmethod
     def has_during_call_guardrails() -> bool:
@@ -5351,7 +5415,11 @@ class ProxyLogging:
 
         ### ALERTING ###
         await self.update_request_status(litellm_call_id=request_data.get("litellm_call_id", ""), status="fail")
-        if AlertType.llm_exceptions in self.alert_types and not _is_client_error_exception(original_exception):
+        if (
+            AlertType.llm_exceptions in self.alert_types
+            and not _is_client_error_exception(original_exception)
+            and not is_tool_error_answered_to_model(original_exception)
+        ):
             """
             Just alert on LLM API exceptions. Do not alert on user errors
 
@@ -5691,7 +5759,9 @@ class ProxyLogging:
             # under auth). The marker tells them to skip span creation.
             litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
             responses_text: Final = (
-                _log_rejected_caller_input(litellm_logging_obj, request_fields)
+                _log_rejected_caller_input(
+                    litellm_logging_obj, request_fields, route or user_api_key_dict.request_route
+                )
                 if isinstance(litellm_logging_obj, Logging)
                 else None
             )
@@ -6175,12 +6245,11 @@ class ProxyLogging:
         """
         # Per-chunk fast path: skip the response-string materialization and
         # callback scan when no configured callback overrides
-        # ``async_post_call_streaming_hook`` AND no CustomGuardrail is
-        # active. ``get_response_string`` walks every choice/delta on the
+        # ``async_post_call_streaming_hook``. ``get_response_string`` walks every choice/delta on the
         # chunk so paying it per chunk for no-op callbacks dominated stream
         # CPU time even after the iterator-chain fix.
         caps: Final = ProxyLogging.callback_capabilities()
-        if not caps.has_streaming_chunk_override and not caps.has_guardrail:
+        if not ProxyLogging.has_streaming_chunk_hook_overrides():
             return response
 
         from litellm.proxy.proxy_server import llm_router
@@ -6232,7 +6301,9 @@ class ProxyLogging:
                     else:
                         _callback = callback
                     if _callback is not None and isinstance(_callback, CustomLogger):
-                        _drop_token_ids_ahead_of_chunk_check(_callback, response, data)
+                        response = _drop_token_ids_ahead_of_chunk_check(  # rebind-ok: hooks see the filtered chunk
+                            _callback, response, data
+                        )
                         if not response_str:
                             continue
                         callback_response = await self._invoke_streaming_chunk_callback(
@@ -11981,7 +12052,47 @@ async def get_available_models_for_user(
     return_wildcard_routes: bool = False,
     user_api_key_cache: Optional["UserApiKeyCache"] = None,
     resolve_agent_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
+    healthy_only: bool | None = None,
+    include_undiscoverable: bool = False,
+    served_model: Callable[[str], tuple[str, bool]] | None = None,
 ) -> list[str]:
+    listing: Final = await get_available_model_listing_for_user(
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        general_settings=_GENERAL_SETTINGS.validate_python(general_settings),
+        user_model=user_model,
+        prisma_client=prisma_client,
+        proxy_logging_obj=proxy_logging_obj,
+        team_id=team_id,
+        include_model_access_groups=include_model_access_groups,
+        only_model_access_groups=only_model_access_groups,
+        return_wildcard_routes=return_wildcard_routes,
+        user_api_key_cache=user_api_key_cache,
+        resolve_agent_ceiling=resolve_agent_ceiling,
+        healthy_only=healthy_only,
+        include_undiscoverable=include_undiscoverable,
+        served_model=served_model,
+    )
+    return list(listing.names)
+
+
+async def get_available_model_listing_for_user(
+    user_api_key_dict: "UserAPIKeyAuth",
+    llm_router: Optional["Router"],
+    general_settings: Mapping[str, object],
+    user_model: str | None,
+    prisma_client: Optional["PrismaClient"] = None,
+    proxy_logging_obj: Optional["ProxyLogging"] = None,
+    team_id: str | None = None,
+    include_model_access_groups: bool = False,
+    only_model_access_groups: bool = False,
+    return_wildcard_routes: bool = False,
+    user_api_key_cache: Optional["UserApiKeyCache"] = None,
+    resolve_agent_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
+    healthy_only: bool | None = None,
+    include_undiscoverable: bool = False,
+    served_model: Callable[[str], tuple[str, bool]] | None = None,
+) -> "AvailableModels":
     """
     Get the list of models available to a user based on their API key and team permissions.
 
@@ -11996,9 +12107,13 @@ async def get_available_models_for_user(
         include_model_access_groups: Whether to include model access groups
         only_model_access_groups: Whether to only return model access groups
         return_wildcard_routes: Whether to return wildcard routes
+        healthy_only: Whether the request asked to hide unhealthy models
+        include_undiscoverable: Whether to list a team alias whose target is undiscoverable
+        served_model: The model chat sends a name to, and whether chat checks the caller's access to that model,
+            so a team alias drops out when the listing hides that model or the caller cannot call it
 
     Returns:
-        List of model names available to the user
+        The model names available to the user, and the target of each team alias listed in place of it
     """
     from litellm.proxy.auth.auth_checks import (
         personal_key_owner_model_access_applies,
@@ -12007,12 +12122,14 @@ async def get_available_models_for_user(
         personal_key_team_visible_models,
     )
     from litellm.proxy.auth.model_checks import (
-        get_complete_model_list,
+        AvailableModels,
+        get_complete_model_listing,
         get_key_models,
         get_team_models,
         run_model_listing,
         team_visible_model_access_groups,
     )
+    from litellm.proxy.common_utils.discoverable_model_filter import undiscoverable_model_names
 
     effective_team_id: Final = team_id or user_api_key_dict.team_id
 
@@ -12107,22 +12224,24 @@ async def get_available_models_for_user(
     )
 
     # Get complete model list
-    complete_models: Final = await run_model_listing(
+    listing: Final = await run_model_listing(
         partial(
-            get_complete_model_list,
+            get_complete_model_listing,
             key_models=granted_key_models,
             team_models=granted_team_models,
             proxy_model_list=proxy_model_list,
             user_model=user_model,
-            infer_model_from_keys=general_settings.get("infer_model_from_keys", False),
+            infer_model_from_keys=bool(general_settings.get("infer_model_from_keys", False)),
             return_wildcard_routes=return_wildcard_routes,
             llm_router=llm_router,
             model_access_groups=model_access_groups,
             include_model_access_groups=include_model_access_groups,
             only_model_access_groups=only_model_access_groups,
             team_id=effective_team_id,
+            team_model_aliases=user_api_key_dict.team_model_aliases,
         )
     )
+    complete_models: Final = list(listing.names)
     owner_filtered_models: Final = (
         list(
             await personal_key_owner_visible_models(
@@ -12168,10 +12287,79 @@ async def get_available_models_for_user(
         team_id=effective_team_id,
         resolve_agent_ceiling=resolve_agent_ceiling,
     )
-    if agent_visible is None:
-        return all_models
-    capped: Final = [m for m in all_models if m in agent_visible]
-    return capped
+    visible_models: Final = all_models if agent_visible is None else [m for m in all_models if m in agent_visible]
+    team_alias_targets: Final = tuple(model for model in visible_models if model in listing.team_aliases_by_target)
+    if not team_alias_targets:
+        return AvailableModels(tuple(visible_models))
+    alias_targets: Final = listing.with_team_aliases(visible_models).team_alias_targets
+    served_by_alias: Final = MappingProxyType(
+        {
+            alias: (target, False) if served_model is None else served_model(alias)
+            for alias, target in alias_targets.items()
+        }
+    )
+    callable_models: Final = frozenset(model for model in visible_models if model not in team_alias_targets)
+    refused_aliases: Final = frozenset(
+        alias
+        for alias, (served, checks_access) in served_by_alias.items()
+        if checks_access and served not in callable_models
+    )
+    checked_models: Final = tuple(
+        dict.fromkeys((*team_alias_targets, *(served for served, _ in served_by_alias.values())))
+    )
+    hidden_models: Final = await _models_the_listing_hides(
+        checked_models,
+        (
+            frozenset[str]()
+            if include_undiscoverable
+            else undiscoverable_model_names(checked_models, llm_router, user_api_key_dict, effective_team_id)
+        ),
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        general_settings=general_settings,
+        proxy_logging_obj=proxy_logging_obj,
+        healthy_only=healthy_only,
+    )
+    return listing.with_team_aliases(
+        visible_models,
+        frozenset(target for target in team_alias_targets if target in hidden_models),
+        refused_aliases | frozenset(alias for alias, (served, _) in served_by_alias.items() if served in hidden_models),
+    )
+
+
+async def _models_the_listing_hides(
+    models: Sequence[str],
+    undiscoverable: frozenset[str],
+    *,
+    user_api_key_dict: "UserAPIKeyAuth",
+    llm_router: Optional["Router"],
+    general_settings: Mapping[str, object],
+    proxy_logging_obj: Optional["ProxyLogging"],
+    healthy_only: bool | None,
+) -> frozenset[str]:
+    from litellm.proxy.common_utils.healthy_model_filter import get_hidden_unhealthy_model_names
+    from litellm.proxy.common_utils.model_listing_utils import TeamModelNameTranslator
+
+    blocked: Final = (
+        frozenset(llm_router.health().fully_blocked_model_names()) if llm_router is not None else frozenset[str]()
+    )
+    unhealthy: Final = await get_hidden_unhealthy_model_names(healthy_only, general_settings, llm_router)
+    internal_to_public: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, general_settings)
+    hidden_by_callbacks: Final = (
+        await proxy_logging_obj.hidden_by_listing_callbacks(
+            user_api_key_dict, tuple(internal_to_public.get(model, model) for model in models)
+        )
+        if proxy_logging_obj is not None
+        else frozenset[str]()
+    )
+    return frozenset(
+        model
+        for model in models
+        if model in blocked
+        or model in unhealthy
+        or model in undiscoverable
+        or internal_to_public.get(model, model) in hidden_by_callbacks
+    )
 
 
 def _safe_get_model_info(model: str, get_model_info: Callable[[str], ModelInfo]) -> ModelInfo | None:

@@ -225,6 +225,15 @@ def _assert_successful_send(response: httpx.Response, marker: str) -> None:
     assert body["result"]["parts"] == [{"kind": "text", "text": "synthetic pong"}], response.text
 
 
+def _settled_details(candidate: Gateway, agent_id: str, key: str) -> tuple[httpx.Response, ...]:
+    return eventually(
+        lambda: tuple(_agent_detail(candidate, agent_id, key) for _ in range(6)),
+        lambda responses: all(response.status_code == 200 for response in responses),
+        seconds=40,
+        return_last_on_timeout=True,
+    )
+
+
 def _assert_redacted_detail(response: httpx.Response, agent_id: str, secret: str) -> None:
     assert response.status_code == 200, response.text
     assert secret not in response.text, response.text
@@ -430,9 +439,9 @@ def test_agent_access_default_deny_dashboard_detail_admits_who_the_list_shows(
 
         for session in (team_member, directly_granted):
             eventually(partial(_listed_agent_ids, candidate, session), lambda listed: listed == frozenset({agent_id}))
-            detail: Final = _agent_detail(candidate, agent_id, session)
-            assert detail.status_code == 200, detail.text
-            assert detail.json()["agent_id"] == agent_id, detail.text
+            for detail in _settled_details(candidate, agent_id, session):
+                assert detail.status_code == 200, detail.text
+                assert detail.json()["agent_id"] == agent_id, detail.text
             _assert_denial(_agent_detail(candidate, ungranted_agent_id, session), ungranted_agent_id)
 
         assert _listed_agent_ids(candidate, outsider) == frozenset()
@@ -464,13 +473,7 @@ def test_agent_access_default_deny_dashboard_detail_keeps_agent_credentials_admi
         agent_id: Final = _create_agent_with_credentials(candidate, wire, agent_name, secret, scenario.cleanups)
         granted_team: Final = scenario.team(object_permission={"agents": [agent_id]})
         session: Final = _dashboard_ui_session_token(scenario.member(granted_team))
-        eventually(
-            partial(_repeated_listings, candidate, candidate.key),
-            lambda listings: all(agent_id in listed for listed in listings),
-            seconds=40,
-        )
-
-        for detail in tuple(_agent_detail(candidate, agent_id, session) for _ in range(6)):
+        for detail in _settled_details(candidate, agent_id, session):
             _assert_redacted_detail(detail, agent_id, secret)
 
         stored: Final = candidate.rows(

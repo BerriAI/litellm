@@ -1078,6 +1078,8 @@ _REDACTED_RERANK_REQUEST_FIELDS: Final = (
     "instruction",
     "task",
 )
+_SYSTEMONE_CALL_TYPES: Final = frozenset({CallTypes.systemone.value, CallTypes.asystemone.value})
+_REDACTED_SYSTEMONE_REQUEST_FIELDS: Final = ("state", "input", "assets", "audio", "videos", "documents")
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
 _PROVIDER_REQUEST_FIELDS_KEPT_FOR_NO_LOG: Final = ("model", "tools", "toolConfig", "tool_choice")
 _HIDDEN_PARAMS_KEPT_FOR_NO_LOG: Final = frozenset(
@@ -1116,12 +1118,16 @@ def _is_rerank(call_type: object) -> bool:
     return isinstance(call_type, str) and call_type in _RERANK_CALL_TYPES
 
 
+def _call_type_request_fields(call_type: object) -> tuple[str, ...]:
+    if _is_rerank(call_type):
+        return _REDACTED_RERANK_REQUEST_FIELDS
+    if isinstance(call_type, str) and call_type in _SYSTEMONE_CALL_TYPES:
+        return _REDACTED_SYSTEMONE_REQUEST_FIELDS
+    return ()
+
+
 def _request_field_redactions(params: Mapping[str, object], call_type: object = None) -> Mapping[str, object]:
-    fields: Final = (
-        (*_REDACTED_REQUEST_FIELDS, *_REDACTED_RERANK_REQUEST_FIELDS)
-        if _is_rerank(call_type)
-        else _REDACTED_REQUEST_FIELDS
-    )
+    fields: Final = (*_REDACTED_REQUEST_FIELDS, *_call_type_request_fields(call_type))
     return {
         **{field: REDACTED_BY_LITELLM for field in fields if params.get(field) is not None},
         **{
