@@ -740,6 +740,10 @@
       "missing": "No longer listed",
       "refresh": "Refresh",
       "sync": "Sync",
+      "pause": "Pause",
+      "resume": "Resume",
+      "stopScanning": "Stop scanning",
+      "resumeScanning": "Resume scanning",
       "next": "Next",
       "agent": "Agent",
       "registration": "LiteLLM registration",
@@ -795,6 +799,8 @@
         "invalid_input": "Invalid request. Refresh to start over.",
         "scanning_stopped": "Scanning is stopped.",
         "source_inactive": "This source is not active.",
+        "source_changed": "This source changed. Check its status before you continue.",
+        "credential": "The saved credential is missing or can't be used.",
         "unknown_source": "Unknown source. Refresh to see all sources.",
         "inventory_changed": "Inventory changed. Refresh to continue.",
         "unavailable": "Discovery unavailable. Refresh to retry."
@@ -1149,7 +1155,9 @@
         "filteredTitle": "No matching agents",
         "title": "No agents yet",
         "filteredDescription": "Adjust the search to see more agents.",
-        "description": "Add an agent to make it available in your organization."
+        "description": "Add an agent to make it available in your organization.",
+        "memberTitle": "No agents listed here",
+        "memberDescription": "To see the agents your teams can change, select Propose a change."
       },
       "loading": "Loading agents…",
       "searchPlaceholder": "Search agents by name, ID, or description...",
@@ -3648,7 +3656,8 @@
         "skills": "Skills",
         "skillsNote": "Granted on this key. Grants from access groups are not listed here.",
         "serverTools_one": "{{name}}, {{count}} tool",
-        "serverTools_other": "{{name}}, {{count}} tools"
+        "serverTools_other": "{{name}}, {{count}} tools",
+        "serverNoTools": "{{name}}, no tools allowed"
       },
       "guardrails": {
         "title": "Guardrails",
@@ -4257,6 +4266,7 @@
       "group": "Group",
       "tools_one": "tool",
       "tools_other": "tools",
+      "noToolsAllowed": "0 tools (all denied)",
       "toolset": "Toolset",
       "empty": "No MCP servers, access groups, or toolsets configured"
     },
@@ -5292,26 +5302,32 @@
     },
     "cacheLeakage": {
       "sortBy": "Sort by {{label}}",
-      "subjects": {
-        "models": "Models",
-        "keys": "Keys"
-      },
       "columns": {
         "model": "Model",
         "key": "Key",
         "uncachedTokens": {
-          "label": "Uncached input tokens",
-          "info": "Input tokens you sent in this range that weren't served from or written to the cache"
+          "label": "Uncached / total input",
+          "info": "Uncached input tokens out of total input tokens and the uncached percentage (total input minus cache reads and cache writes)."
+        },
+        "cacheReads": {
+          "label": "Cache reads",
+          "info": "Input tokens read from the provider cache in this range."
+        },
+        "cacheWrites": {
+          "label": "Cache writes",
+          "info": "Input tokens written to the provider cache in this range."
         },
         "cacheHitRate": {
           "label": "Cache hit rate",
-          "info": "Share of your input tokens that were served from the cache"
+          "info": "Share of total input tokens read from the provider cache (cache reads ÷ total input tokens). Cache writes are shown separately and do not count as hits."
         },
         "potentialSavings": {
-          "label": "Potential savings",
-          "info": "About how much you'd save if this uncached input used prompt caching. Estimated as uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Blank when caching is not currently saving anything overall."
+          "label": "Est. potential savings",
+          "info": "Estimated savings if this uncached input used prompt caching: uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Shows a dash when caching is not currently saving anything overall."
         }
       },
+      "uncachedOfTotal": "{{uncached}} / {{total}}",
+      "uncachedShare": "({{percent}})",
       "nouns": {
         "model": "model",
         "key": "key",
@@ -5320,7 +5336,10 @@
       "keyLoadFailed": "Could not load key usage for this range.",
       "empty": "No {{noun}} usage in this range.",
       "title": "Cache leakage by {{dimension}}",
-      "description": "{{subject}} sending large volumes of uncached input with a low cache hit rate are likely missing prompt caching. Potential savings is approximate: uncached input priced at what your cached traffic nets per cached token, after cache-write premiums.",
+      "descriptions": {
+        "key": "Up to 10 keys with uncached input from the top 20 candidate keys by non-cache-read input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; keys with all writes and no uncached input are excluded. Potential savings is an estimate.",
+        "model": "Top 10 models with uncached input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; models with all writes and no uncached input are excluded. Potential savings is an estimate."
+      },
       "tabs": {
         "byKey": "By Virtual Key",
         "byModel": "By model"
@@ -14808,7 +14827,8 @@
         "toolSearch": "Tool Search",
         "networkSettings": "Network Settings",
         "submitted": "Submitted MCPs",
-        "liveConnections": "Live Connections"
+        "liveConnections": "Live Connections",
+        "activity": "Activity"
       },
       "searchPlaceholder": "Search by name, alias, URL, or ID",
       "resultCount": "{{shown}} of {{total}} servers",
@@ -15836,6 +15856,37 @@
       "changeToEveryone": "Change to everyone",
       "changeToGroups_one": "Change to {{count}} group",
       "changeToGroups_other": "Change to {{count}} groups"
+    },
+    "activityTab": {
+      "title": "Tool calls",
+      "description": "Every MCP tool call made through the gateway. Arguments and results are not shown.",
+      "refresh": "Refresh",
+      "loading": "Loading tool calls...",
+      "empty": "No tool calls to show.",
+      "loadMore": "Load more",
+      "range": {
+        "label": "Time range",
+        "days_one": "Last {{count}} day",
+        "days_other": "Last {{count}} days"
+      },
+      "status": {
+        "all": "All statuses",
+        "success": "Success",
+        "failure": "Failure"
+      },
+      "filters": {
+        "user": "User ID",
+        "server": "Server name or ID",
+        "tool": "Tool name"
+      },
+      "columns": {
+        "time": "Time",
+        "user": "User",
+        "server": "Server",
+        "tool": "Tool",
+        "status": "Status",
+        "error": "Error"
+      }
     }
   },
   "mcpTools": {
@@ -16824,7 +16875,8 @@
       "failedRequests": "Failed Requests",
       "avgResponseTimeMs": "Avg Response Time Ms",
       "cacheReadInputTokens": "Cache Read Input Tokens",
-      "cacheCreationInputTokens": "Cache Creation Input Tokens"
+      "cacheCreationInputTokens": "Cache Creation Input Tokens",
+      "cacheHitRate": "Cache Hit Rate"
     },
     "topKeys": {
       "title": "Top Virtual Keys by Spend",
@@ -16854,6 +16906,16 @@
       "promptCaching": "Prompt Caching Metrics",
       "cacheRead": "Cache Read: {{tokens}} tokens",
       "cacheCreation": "Cache Creation: {{tokens}} tokens",
+      "cacheHitRate": "Cache Hit Rate: {{rate}}",
+      "cacheHitRateFormula": "Cache read tokens / total input tokens × 100 (excludes output tokens)",
+      "cacheHitRateNoData": "No data",
+      "cacheViewLabel": "Prompt caching view",
+      "cacheViewTokens": "Tokens",
+      "cacheViewHitRate": "Hit Rate %",
+      "cacheReadLabel": "Cache Read",
+      "cacheCreationLabel": "Cache Creation",
+      "totalInputLabel": "Total Input",
+      "tokensCount": "{{tokens}} tokens",
       "totalTokensOverTime": "Total Tokens Over Time",
       "totalRequestsOverTime": "Total Requests Over Time"
     },
@@ -21016,10 +21078,12 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
-      "disconnected": "GitHub Copilot disconnected",
-      "disconnectFailed": "Failed to disconnect GitHub Copilot",
+      "claudeConnected": "Linked to Claude Code",
+      "claudeConnect": "Run lite credentials connect --claude-code with this credential name in your terminal.",
+      "disconnected": "Account disconnected",
+      "disconnectFailed": "Failed to disconnect account",
       "title": "Your connections",
-      "description": "Credentials that use your own account. Connect once, and your requests to models on that credential use your own access.",
+      "description": "Manage connections for your own account. Claude Code keeps its login on your device.",
       "credential": "Credential",
       "provider": "Provider",
       "status": "Status",

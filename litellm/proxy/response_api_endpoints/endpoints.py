@@ -850,6 +850,7 @@ async def cursor_chat_completions(
             general_settings=general_settings,
             proxy_config=proxy_config,
             select_data_generator=cursor_data_generator,
+            read_stream_on_after_disconnect=False,
             model=None,
             user_model=user_model,
             user_temperature=user_temperature,
@@ -1254,11 +1255,13 @@ def _with_requested_background_options(
     response: ResponsesAPIResponse, data: Mapping[str, object]
 ) -> ResponsesAPIResponse:
     """The response as it is stored for billing. The provider does not report the completion window back, and it
-    picks the rate the finished response is billed at."""
+    picks the rate the finished response is billed at. Only the window is kept, so nothing else the client put in
+    `background_options` can stop the row from being stored."""
     background_options: Final = requested_background_options(data)
-    if background_options is None:
+    completion_window: Final = background_options.get("completion_window") if background_options else None
+    if not isinstance(completion_window, str):
         return response
-    return response.model_copy(update={"background_options": dict(background_options)})
+    return response.model_copy(update={"background_options": {"completion_window": completion_window}})
 
 
 def _streamed_background_data_generator(
