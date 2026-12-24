@@ -8406,6 +8406,37 @@ def test_load_credentials_from_list_refuses_a_per_user_auth_type_outside_copilot
         )
 
 
+def test_resolved_api_key_update_reads_the_secret_a_loaded_credential_points_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.utils import resolved_api_key_update
+
+    monkeypatch.setenv("SYNC_CREDENTIAL_KEY", "sk-behind-the-reference")
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="sync-cred",
+                credential_values={"api_key": "oidc/env/SYNC_CREDENTIAL_KEY"},
+                credential_info={},
+            )
+        ],
+    )
+
+    assert resolved_api_key_update({"litellm_credential_name": "sync-cred", "model": "openai/gpt-5.4-mini"}) == {
+        "api_key": "sk-behind-the-reference"
+    }
+
+
+def test_resolved_api_key_update_refuses_an_unloaded_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.utils import resolved_api_key_update
+
+    monkeypatch.setattr(litellm, "credential_list", [])
+    with pytest.raises(litellm.BadRequestError, match="No credential named 'gone-cred' is loaded"):
+        resolved_api_key_update({"litellm_credential_name": "gone-cred", "model": "openai/gpt-5.4-mini"})
+
+
 _PUBLIC_CALLS_FOR_AN_UNLOADED_CREDENTIAL: Final = (
     pytest.param(
         lambda **kwargs: litellm.completion(messages=[{"role": "user", "content": "ping"}], **kwargs), id="completion"

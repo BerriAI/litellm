@@ -231,7 +231,7 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     without_server_derived_pricing,
 )
-from litellm.utils import get_utc_datetime, names_a_per_user_copilot_connection
+from litellm.utils import get_utc_datetime
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -3602,9 +3602,7 @@ async def add_new_model(
             litellm_params=model_params.litellm_params,
             user_api_key_dict=user_api_key_dict,
         )
-        if model_params.litellm_params.litellm_credential_name and not names_a_per_user_copilot_connection(
-            model_params.litellm_params.model_dump(exclude_none=True)
-        ):
+        if model_params.litellm_params.litellm_credential_name:
             await _raise_if_credential_not_found(model_params.litellm_params.litellm_credential_name, prisma_client)
 
         ModelManagementAuthChecks.can_user_set_aws_session_tags(
