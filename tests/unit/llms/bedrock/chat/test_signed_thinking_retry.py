@@ -69,7 +69,8 @@ _STREAMED_ANSWER: Final = b"".join(
         _event_frame("contentBlockStop", {"contentBlockIndex": 0}),
         _event_frame("messageStop", {"stopReason": "end_turn"}),
         _event_frame(
-            "metadata", {"usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}, "metrics": {"latencyMs": 1}}
+            "metadata",
+            {"usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}, "metrics": {"latencyMs": 1}},
         ),
     )
 )
@@ -423,4 +424,3 @@ def test_resend_logs_the_request_the_client_sent_and_records_the_recovered_rejec
     logged: Final = logging_obj.model_call_details["additional_args"]["complete_input_dict"]
     assert _is_signed(json.loads(logged) if isinstance(logged, str) else logged)
     assert _reasoning(logging_obj.model_call_details["retried_request_body"]) == []
-

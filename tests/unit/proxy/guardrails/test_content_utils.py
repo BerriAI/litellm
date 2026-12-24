@@ -178,7 +178,6 @@ def test_iter_message_text_inspects_reasoning_content_and_summary():
     assert list(iter_message_text(data)) == ["content secret", "summary secret"]
 
 
-
 def test_iter_message_text_inspects_compaction_summary():
     data = {
         "input": [
@@ -373,7 +372,6 @@ def test_walk_user_text_redacts_reasoning_content_and_summary():
     assert item["id"] == "rs_1"
 
 
-
 def test_walk_user_text_redacts_compaction_summary_and_keeps_the_block():
     data = {
         "input": [
@@ -435,7 +433,10 @@ def _decisions_json_input(data: JsonValue) -> dict[str, object]:
             {
                 "type": "message",
                 "role": "user",
-                "content": [{"type": "input_text", "text": "Evaluate the ticket."}, {"type": "input_json", "data": data}],
+                "content": [
+                    {"type": "input_text", "text": "Evaluate the ticket."},
+                    {"type": "input_json", "data": data},
+                ],
             }
         ]
     }
@@ -1209,7 +1210,9 @@ def test_inspected_chat_text_includes_the_speech_style_but_not_the_speaker():
     }
 
     assert list(iter_message_text(data)) == ["The quick brown fox.", "Say pineapple loudly."]
-    assert build_inspection_messages(data) == [{"role": "user", "content": "The quick brown fox.\nSay pineapple loudly."}]
+    assert build_inspection_messages(data) == [
+        {"role": "user", "content": "The quick brown fox.\nSay pineapple loudly."}
+    ]
 
 
 def test_walk_user_text_rewrites_the_speech_style_but_not_the_speaker():

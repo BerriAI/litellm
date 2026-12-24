@@ -279,7 +279,9 @@ def test_messages_to_responses_input_passes_a_non_string_call_id_through_for_the
             {
                 "role": "assistant",
                 "content": None,
-                "tool_calls": [{"id": call_id, "type": "custom", "custom": {"name": "code_exec", "input": "print(2+3)"}}],
+                "tool_calls": [
+                    {"id": call_id, "type": "custom", "custom": {"name": "code_exec", "input": "print(2+3)"}}
+                ],
             },
             {"role": "tool", "tool_call_id": call_id, "content": "5"},
         ]
@@ -424,7 +426,15 @@ def test_transform_custom_tool_uses_the_flat_responses_shape(tool: dict[str, obj
         ({"type": "custom", "custom": {"name": "code_exec", "format": False}}, False),
         ({"type": "custom", "custom": {}, "name": "code_exec", "format": ""}, ""),
     ),
-    ids=("chat-shape-int", "chat-shape-list", "flat-int", "flat-list", "chat-shape-str", "chat-shape-false", "flat-empty"),
+    ids=(
+        "chat-shape-int",
+        "chat-shape-list",
+        "flat-int",
+        "flat-list",
+        "chat-shape-str",
+        "chat-shape-false",
+        "flat-empty",
+    ),
 )
 def test_transform_custom_tool_keeps_a_malformed_format_for_openai_to_reject(
     tool: dict[str, object], bad_format: object
@@ -853,7 +863,6 @@ def test_a_saved_conversation_with_a_null_created_by_is_counted_without_it() -> 
     body: Final = native_count_request(request, "gpt-5.6", policy)
 
     assert body["input"] == [compaction, tool_output, sent_created_by]
-
 
 
 def test_a_set_created_by_is_counted_without_it_under_drop_params() -> None:

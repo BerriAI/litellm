@@ -2854,7 +2854,9 @@ def test_bedrock_batch_takes_native_output_when_the_row_sets_it_only_in_its_bedr
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     model: Final = "us.anthropic.claude-native-default-in-config"
-    monkeypatch.setitem(litellm.model_cost, model, _native_output_default_only_in_the_bedrock_config("bedrock_converse"))
+    monkeypatch.setitem(
+        litellm.model_cost, model, _native_output_default_only_in_the_bedrock_config("bedrock_converse")
+    )
     response_format: Final = {
         "type": "json_schema",
         "json_schema": {"name": "out", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
@@ -2999,7 +3001,11 @@ def test_normalize_json_schema_custom_types_to_object_reaches_subschemas_under_d
 @pytest.mark.parametrize(
     ("model", "model_cost", "expected"),
     [
-        ("invoke/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"bedrock_invoke_takes_openai_chat_body": False}}, False),
+        (
+            "invoke/qwen.qwen9-unlisted",
+            {"qwen.qwen9-unlisted": {"bedrock_invoke_takes_openai_chat_body": False}},
+            False,
+        ),
         (
             "invoke/mistral.mistral-7b-instruct-v9:0",
             {"mistral.mistral-7b-instruct-v9:0": {"bedrock_invoke_takes_openai_chat_body": True}},
@@ -3032,7 +3038,11 @@ def test_invoke_chat_body_reads_the_cost_map_flag_before_the_model_name(
             {"mistral.mistral-large-9": {"supports_logit_bias": False}},
             True,
         ),
-        ("eu-west-2/qwen.qwen9-unlisted", {"bedrock/eu-west-2/qwen.qwen9-unlisted": {"supports_logit_bias": False}}, True),
+        (
+            "eu-west-2/qwen.qwen9-unlisted",
+            {"bedrock/eu-west-2/qwen.qwen9-unlisted": {"supports_logit_bias": False}},
+            True,
+        ),
         ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"supports_logit_bias": True}}, False),
         ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"mode": "chat"}}, False),
         ("chat_completions/qwen.qwen3-32b-v1:0", {}, False),

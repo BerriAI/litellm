@@ -80,8 +80,7 @@ class FakeAzureKeyVaultClient:
 
 
 FIXTURE_PATH: Path = (
-    Path(__file__).parents[3]
-    / "litellm/rust/crates/secrets-azure/tests/fixtures/key_vault_parity.json"
+    Path(__file__).parents[3] / "litellm/rust/crates/secrets-azure/tests/fixtures/key_vault_parity.json"
 )
 
 
@@ -95,9 +94,7 @@ def test_azure_key_vault_matches_rust_parity_fixture() -> None:
             value=secret,
         )
         if case.expected.missing or case.expected.error:
-            with pytest.raises(
-                AzureResourceNotFoundError if case.expected.missing else AzureHttpResponseError
-            ):
+            with pytest.raises(AzureResourceNotFoundError if case.expected.missing else AzureHttpResponseError):
                 get_secret_from_manager(
                     secret_name=case.secret_name,
                     key_manager=KeyManagementSystem.AZURE_KEY_VAULT.value,
@@ -133,12 +130,15 @@ async def test_google_secret_manager_reads_can_finish_while_vault_is_busy() -> N
     )
     try:
         assert await asyncio.to_thread(vault_started.wait, 5)
-        assert await asyncio.wait_for(
-            async_get_secret_from_manager(
-                GoogleSecretManagerClient(), KeyManagementSystem.GOOGLE_SECRET_MANAGER.value, "example"
-            ),
-            timeout=5,
-        ) == "google value"
+        assert (
+            await asyncio.wait_for(
+                async_get_secret_from_manager(
+                    GoogleSecretManagerClient(), KeyManagementSystem.GOOGLE_SECRET_MANAGER.value, "example"
+                ),
+                timeout=5,
+            )
+            == "google value"
+        )
     finally:
         release_vault.set()
         assert await pending_vault == "vault value"

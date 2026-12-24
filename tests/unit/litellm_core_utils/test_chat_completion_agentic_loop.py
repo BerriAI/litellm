@@ -1088,9 +1088,14 @@ async def cached_one_more_run(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
         (((_ONE_MORE_RUN, {"mock_response": "42"}),), ((5, 3),)),
         (
             (
-                (_patched_messages(), {"mock_response": _tool_call_turn(
-                        "call_next", Usage(prompt_tokens=11, completion_tokens=4, total_tokens=15)
-                    )}),
+                (
+                    _patched_messages(),
+                    {
+                        "mock_response": _tool_call_turn(
+                            "call_next", Usage(prompt_tokens=11, completion_tokens=4, total_tokens=15)
+                        )
+                    },
+                ),
                 (_ONE_MORE_RUN, {"mock_response": "42"}),
             ),
             ((5, 3), (11, 4)),
@@ -1362,9 +1367,7 @@ async def test_raw_model_name_drops_only_the_routing_prefix_from_a_converted_str
 
 class TestAgenticFollowUpKeepsTheProviderPrefix:
     @staticmethod
-    async def _run_followup(
-        model: str, custom_llm_provider: str, patched_model: str | None = None
-    ) -> ModelResponse:
+    async def _run_followup(model: str, custom_llm_provider: str, patched_model: str | None = None) -> ModelResponse:
         response: Final = await _execute_chat_completion_agentic_plan(
             response=_tool_call_model_response(),
             plan=AgenticLoopPlan(
@@ -1582,7 +1585,6 @@ async def test_acompletion_hands_the_callers_choice_to_the_chat_hooks(tool_choic
     )
 
     assert (hook.runs, mock_client.post.await_count, response.choices[0].message.tool_calls) == (hook_runs, 1, None)
-
 
 
 class _RetrievalHookLogger(_ChatHookLogger):

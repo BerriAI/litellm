@@ -454,7 +454,9 @@ def test_personal_claude_sends_only_an_identity_check_to_proxy(monkeypatch, cli_
     auth: Final = ["--base-url", PROXY, "--api-key", "sk-user"]
     linked: Final = cli_runner.invoke(cli, [*auth, "credentials", "connect", "--claude-code", "team/copilot"])
     assert linked.exit_code == 0, linked.output
-    reply: Final = cli_runner.invoke(cli, [*auth, "claude", "--user-connection", "team/copilot"], input="private question")
+    reply: Final = cli_runner.invoke(
+        cli, [*auth, "claude", "--user-connection", "team/copilot"], input="private question"
+    )
     assert reply.exit_code == 0 and reply.output.strip() == "pong", reply.output
     sent: Final = [json.loads(call.request.body) for call in responses.calls]
     assert [body["action"] for body in sent] == ["connect", "check", "check"]
@@ -499,9 +501,7 @@ def test_personal_claude_preserves_node_and_relative_config(monkeypatch, tmp_pat
     node_dir.mkdir()
     node: Final = node_dir / "node"
     node.write_text(
-        "#!/bin/sh\n"
-        '[ -d "$CLAUDE_CONFIG_DIR" ] || exit 1\n'
-        "[ -z \"$ANTHROPIC_API_KEY\" ] && printf 'node found'\n"
+        '#!/bin/sh\n[ -d "$CLAUDE_CONFIG_DIR" ] || exit 1\n[ -z "$ANTHROPIC_API_KEY" ] && printf \'node found\'\n'
     )
     node.chmod(0o700)
     claude: Final = tmp_path / "claude"

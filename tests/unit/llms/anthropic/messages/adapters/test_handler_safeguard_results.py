@@ -593,7 +593,11 @@ async def _send_parent_request(
         (
             True,
             {},
-            {"session_id": "client-trace", "trace_id": "client-trace", CALLER_SESSION_ID_METADATA_KEY: "claude-code-session"},
+            {
+                "session_id": "client-trace",
+                "trace_id": "client-trace",
+                CALLER_SESSION_ID_METADATA_KEY: "claude-code-session",
+            },
             {"litellm_session_id": "client-trace", "litellm_trace_id": "client-trace"},
             "claude-code-session",
         ),
@@ -601,7 +605,11 @@ async def _send_parent_request(
         (
             False,
             {"missing_session_id": "omit"},
-            {"session_id": "claude-code-session", "trace_id": "claude-code-session", SESSION_ID_OMITTED_METADATA_KEY: True},
+            {
+                "session_id": "claude-code-session",
+                "trace_id": "claude-code-session",
+                SESSION_ID_OMITTED_METADATA_KEY: True,
+            },
             {"litellm_session_id": "claude-code-session", "litellm_trace_id": "claude-code-session"},
             "claude-code-session",
         ),

@@ -2792,7 +2792,9 @@ async def test_post_call_failure_hook_settles_reservation_at_a_billed_image_refu
     ("first_hop_error", "first_hop_usage", "first_hop_tokens"),
     [
         (
-            litellm.InternalServerError(message="upstream outage", llm_provider="gemini", model="gemini-3.1-flash-image"),
+            litellm.InternalServerError(
+                message="upstream outage", llm_provider="gemini", model="gemini-3.1-flash-image"
+            ),
             None,
             0,
         ),
@@ -3374,7 +3376,6 @@ async def test_the_socket_turn_check_ignores_request_limits_and_charges_nothing_
     assert _tokens_counted(handler, "api_key", api_key) == tokens_after_open
 
 
-
 @pytest.mark.asyncio
 async def test_a_socket_on_a_key_with_an_output_estimate_admits_a_turn_while_the_last_is_unsettled_v3() -> None:
     local_cache: Final = DualCache()
@@ -3397,6 +3398,7 @@ async def test_a_socket_on_a_key_with_an_output_estimate_admits_a_turn_while_the
     _ = await admit(hundred_token_turn)
 
     assert _tokens_counted(handler, "api_key", api_key) == 1 + 2 * (100 + 8000)
+
 
 _REALTIME_MODEL: Final = "gpt-realtime"
 
@@ -4597,7 +4599,11 @@ async def test_failed_mcp_tool_calls_keep_their_requests_parallel_slot_and_reser
     for tool_call_id in ("call_1", "call_2"):
         if tools_reached_their_pre_calls:
             await pre_call(
-                {"model": "MCP: add", "messages": [{"role": "user", "content": "Tool: add"}], "mcp_server_name": "math"},
+                {
+                    "model": "MCP: add",
+                    "messages": [{"role": "user", "content": "Tool: add"}],
+                    "mcp_server_name": "math",
+                },
                 CallTypes.call_mcp_tool.value,
             )
         with nested_tool_call_failure():

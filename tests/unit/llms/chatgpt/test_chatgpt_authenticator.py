@@ -161,7 +161,10 @@ class TestChatGPTAuthenticator:
 
         auth_data = json.dumps({"device_code_requested_at": time.time()}) if waiting_on == "cooldown" else None
         with (
-            patch("builtins.open", mock_open(read_data=auth_data) if auth_data else MagicMock(side_effect=FileNotFoundError)),
+            patch(
+                "builtins.open",
+                mock_open(read_data=auth_data) if auth_data else MagicMock(side_effect=FileNotFoundError),
+            ),
             patch.object(authenticator, "_login_device_code", return_value={"access_token": "tok"}),
             patch.object(authenticator, "_wait_for_access_token", return_value="tok"),
         ):

@@ -82,7 +82,9 @@ def test_refused_image_is_a_400_carrying_the_finish_reason_and_message(
             route,
             model,
             {
-                "candidates": [{"finishReason": finish_reason, "finishMessage": _NOT_CHARGED, "content": {"role": "model"}}],
+                "candidates": [
+                    {"finishReason": finish_reason, "finishMessage": _NOT_CHARGED, "content": {"role": "model"}}
+                ],
                 "usageMetadata": {"promptTokenCount": 9, "totalTokenCount": 9},
             },
         )
@@ -210,7 +212,9 @@ def test_recitation_refusal_google_does_not_charge_bills_nothing(
     monkeypatch: pytest.MonkeyPatch, route: str, model: str, provider: str
 ):
     refused: Final = {
-        "candidates": [{"finishReason": "IMAGE_RECITATION", "finishMessage": _NOT_CHARGED, "content": {"role": "model"}}],
+        "candidates": [
+            {"finishReason": "IMAGE_RECITATION", "finishMessage": _NOT_CHARGED, "content": {"role": "model"}}
+        ],
         "usageMetadata": _NINE_IN_SEVEN_OUT,
     }
 
@@ -341,9 +345,9 @@ def test_router_does_not_retry_an_answer_without_an_image(
 
     assert _through_a_retrying_router((without_an_image,), retries) == _RouterOutcome(1, status_code)
     assert _through_a_retrying_router((_GEMINI_UNAVAILABLE,), retries) == _RouterOutcome(3, 503)
-    assert _through_a_retrying_router((_GEMINI_UNAVAILABLE, without_an_image), retries) == _RouterOutcome(2, status_code)
-
-
+    assert _through_a_retrying_router((_GEMINI_UNAVAILABLE, without_an_image), retries) == _RouterOutcome(
+        2, status_code
+    )
 
 
 @pytest.mark.parametrize(
@@ -484,7 +488,6 @@ async def test_fallback_answer_without_an_image_after_a_provider_failure_is_the_
             await router.aimage_generation(model="image-group", prompt="a single small red dot")
 
 
-
 @pytest.mark.asyncio
 async def test_first_fallback_answer_without_an_image_after_a_provider_failure_is_the_error_the_client_gets(
     monkeypatch: pytest.MonkeyPatch,
@@ -523,12 +526,18 @@ async def test_first_fallback_answer_without_an_image_after_a_provider_failure_i
         with pytest.raises(litellm.ContentPolicyViolationError):
             await router.aimage_generation(model="image-group", prompt="a single small red dot")
 
+
 _USAGE: Final = {"promptTokenCount": 9, "candidatesTokenCount": 7, "totalTokenCount": 16}
 _SERVED: Final = {
-    "candidates": [{"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}],
+    "candidates": [
+        {"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}
+    ],
     "usageMetadata": _USAGE,
 }
-_REFUSED: Final = {"candidates": [{"finishReason": "IMAGE_RECITATION", "content": {"role": "model"}}], "usageMetadata": _USAGE}
+_REFUSED: Final = {
+    "candidates": [{"finishReason": "IMAGE_RECITATION", "content": {"role": "model"}}],
+    "usageMetadata": _USAGE,
+}
 _CHARGED_REFUSAL: Final = {
     "candidates": [{"finishReason": "IMAGE_PROHIBITED_CONTENT", "content": {"role": "model"}}],
     "usageMetadata": _USAGE,

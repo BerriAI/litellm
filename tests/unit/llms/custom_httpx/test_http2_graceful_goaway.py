@@ -46,9 +46,7 @@ REQUEST_HEADERS: Final = (
 )
 
 
-def _goaway(
-    last_stream_id: int, error_code: ErrorCodes = ErrorCodes.NO_ERROR, additional_data: bytes = b""
-) -> bytes:
+def _goaway(last_stream_id: int, error_code: ErrorCodes = ErrorCodes.NO_ERROR, additional_data: bytes = b"") -> bytes:
     return GoAwayFrame(
         stream_id=0, last_stream_id=last_stream_id, error_code=error_code, additional_data=additional_data
     ).serialize()

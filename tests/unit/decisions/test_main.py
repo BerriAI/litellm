@@ -2848,9 +2848,7 @@ async def test_a_vercel_ai_gateway_deployment_gets_a_safety_identifier_of_any_le
 ) -> None:
     monkeypatch.delenv("VERCEL_AI_GATEWAY_API_BASE", raising=False)
     monkeypatch.setenv("VERCEL_AI_GATEWAY_API_KEY", "gateway-key")
-    route: Final = respx_mock.post("https://ai-gateway.vercel.sh/v1/decisions").respond(
-        json=_OPENAI_PREDICATE_RESPONSE
-    )
+    route: Final = respx_mock.post("https://ai-gateway.vercel.sh/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
     # Vercel AI Gateway's /v1/decisions answers 200 for a 172-character safety_identifier (checked 2026-12-23)
     safety_identifier: Final = "u" * 172
 

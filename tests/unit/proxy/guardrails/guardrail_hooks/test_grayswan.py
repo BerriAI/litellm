@@ -908,7 +908,9 @@ _FLAGGED_DECISION: Final = {
 }
 
 
-def _flagging_guardrail(on_flagged_action: str, decision: Mapping[str, object] = _FLAGGED_DECISION) -> GraySwanGuardrail:
+def _flagging_guardrail(
+    on_flagged_action: str, decision: Mapping[str, object] = _FLAGGED_DECISION
+) -> GraySwanGuardrail:
     guardrail: Final = GraySwanGuardrail(
         guardrail_name=f"grayswan-{on_flagged_action}",
         api_key="test-key",

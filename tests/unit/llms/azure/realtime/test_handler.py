@@ -109,8 +109,9 @@ async def test_a_connect_error_to_azure_logs_the_call_it_was_joining_if_any(
 
     monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
 
-    with patch("websockets.connect", side_effect=OSError("connection reset")), caplog.at_level(
-        logging.ERROR, logger=verbose_proxy_logger.name
+    with (
+        patch("websockets.connect", side_effect=OSError("connection reset")),
+        caplog.at_level(logging.ERROR, logger=verbose_proxy_logger.name),
     ):
         await AzureOpenAIRealtime().async_realtime(  # pyright: ignore[reportUnknownMemberType]  # same as above
             model="gpt-realtime",

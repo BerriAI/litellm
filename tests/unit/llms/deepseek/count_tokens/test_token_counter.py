@@ -221,9 +221,10 @@ async def test_count_sends_a_history_that_echoes_a_fallback_block_as_the_history
         messages=[*_WEATHER_IN_SF, {"role": "assistant", "content": [hello, fallback, there]}],
     )
 
-    assert json.loads(echoed_route.calls.last.request.content)["messages"] == json.loads(
-        plain_route.calls.last.request.content
-    )["messages"]
+    assert (
+        json.loads(echoed_route.calls.last.request.content)["messages"]
+        == json.loads(plain_route.calls.last.request.content)["messages"]
+    )
 
 
 @pytest.mark.asyncio
@@ -250,9 +251,10 @@ async def test_count_sends_the_text_a_fallback_block_carries_as_a_text_block(
         messages=[*_WEATHER_IN_SF, {"role": "assistant", "content": [hello, carrying]}],
     )
 
-    assert json.loads(carried_route.calls.last.request.content)["messages"] == json.loads(
-        as_text_route.calls.last.request.content
-    )["messages"]
+    assert (
+        json.loads(carried_route.calls.last.request.content)["messages"]
+        == json.loads(as_text_route.calls.last.request.content)["messages"]
+    )
 
 
 @pytest.mark.asyncio

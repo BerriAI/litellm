@@ -195,7 +195,11 @@ CUT_OFF_TOOL_USE: Final = (
     ),
     _frame(
         "content_block_delta",
-        {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"command": "l'}},
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"command": "l'},
+        },
     ),
 )
 
@@ -206,7 +210,9 @@ CUT_OFF_TOOL_USE: Final = (
     ids=["text-cut-off", "tool-input-cut-off"],
 )
 def test_stream_cut_off_by_an_upstream_error_assembles_its_text_only_through_the_error(chunks: tuple[bytes, ...]):
-    assert assemble_anthropic_sse_stream(chunks) is None, "a caller recording what was served must not log a reply the upstream never finished"
+    assert assemble_anthropic_sse_stream(chunks) is None, (
+        "a caller recording what was served must not log a reply the upstream never finished"
+    )
 
     assembled: Final = assemble_anthropic_sse_stream(chunks, through_upstream_error=True)
 
@@ -214,7 +220,9 @@ def test_stream_cut_off_by_an_upstream_error_assembles_its_text_only_through_the
     choice: Final = assembled.choices[0]
     assert isinstance(choice, Choices)
     assert choice.message.content == "Hello there"
-    assert not choice.message.tool_calls, "a tool call whose input the upstream cut off is not a call the client can run"
+    assert not choice.message.tool_calls, (
+        "a tool call whose input the upstream cut off is not a call the client can run"
+    )
 
 
 TOOL_USE_STREAM: Final = (
@@ -229,7 +237,11 @@ TOOL_USE_STREAM: Final = (
     ),
     _frame(
         "content_block_delta",
-        {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"command": "ls"}'}},
+        {
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": {"type": "input_json_delta", "partial_json": '{"command": "ls"}'},
+        },
     ),
     _frame("content_block_stop", {"type": "content_block_stop", "index": 1}),
     _frame(
@@ -276,9 +288,7 @@ def test_assembling_a_tool_use_stream_skips_a_data_line_that_is_not_a_json_objec
 def test_assembling_refuses_a_stream_with_an_object_event_too_deep_or_too_long_to_decode(
     undecodable_object_frame: bytes,
 ):
-    assert (
-        assemble_anthropic_sse_stream((*TOOL_USE_STREAM[:3], undecodable_object_frame, *TOOL_USE_STREAM[3:])) is None
-    )
+    assert assemble_anthropic_sse_stream((*TOOL_USE_STREAM[:3], undecodable_object_frame, *TOOL_USE_STREAM[3:])) is None
 
 
 @pytest.mark.parametrize(
@@ -509,9 +519,7 @@ _DELTAS_WITH_THE_FIELD_THEIR_TYPE_NAMES: Final = (
 
 
 @pytest.mark.parametrize(("block", "delta"), _DELTAS_WITH_THE_FIELD_THEIR_TYPE_NAMES)
-def test_block_delta_carrying_the_field_its_type_names_reads_alike(
-    block: dict[str, object], delta: dict[str, object]
-):
+def test_block_delta_carrying_the_field_its_type_names_reads_alike(block: dict[str, object], delta: dict[str, object]):
     assert anthropic_sse_reads_alike(_one_block_stream(block, delta))
 
 
@@ -809,9 +817,7 @@ def test_a_tool_call_whose_delta_repeats_its_start_input_at_an_index_off_its_lis
 
 
 _BLOCKS_CLIENTS_READ_DIFFERENTLY: Final = {
-    "delta-after-its-block-stopped": _message(
-        _tool_start(0), _tool_start(1), _stop(0), _tool_input(0, "{}"), _stop(1)
-    ),
+    "delta-after-its-block-stopped": _message(_tool_start(0), _tool_start(1), _stop(0), _tool_input(0, "{}"), _stop(1)),
     "delta-before-its-block-starts": _message(_tool_start(0), _tool_input(1, "{}"), _tool_start(1), _stop(0), _stop(1)),
     "delta-of-a-block-that-never-starts": _message(_tool_start(0), _tool_input(1, "{}"), _stop(0)),
     "stop-before-its-block-starts": _message(_tool_start(0), _stop(1), _tool_start(1), _stop(0)),
@@ -841,9 +847,7 @@ _BLOCKS_CLIENTS_READ_DIFFERENTLY: Final = {
 }
 
 
-@pytest.mark.parametrize(
-    "chunks", _BLOCKS_CLIENTS_READ_DIFFERENTLY.values(), ids=_BLOCKS_CLIENTS_READ_DIFFERENTLY
-)
+@pytest.mark.parametrize("chunks", _BLOCKS_CLIENTS_READ_DIFFERENTLY.values(), ids=_BLOCKS_CLIENTS_READ_DIFFERENTLY)
 def test_blocks_out_of_the_order_clients_read_them_in_do_not_read_alike(chunks: tuple[bytes, ...]):
     assert not anthropic_sse_reads_alike(chunks)
 

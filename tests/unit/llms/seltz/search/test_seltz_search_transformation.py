@@ -182,7 +182,9 @@ def test_max_tokens_per_page_that_is_not_a_number_is_rejected(
     respx_mock: respx.MockRouter, max_tokens_per_page: object
 ) -> None:
     route: Final = respx_mock.post(SELTZ_SEARCH_URL).respond(json={"documents": []})
-    with pytest.raises(openai.BadRequestError, match=f"max_tokens_per_page must be an integer, got {max_tokens_per_page!r}"):
+    with pytest.raises(
+        openai.BadRequestError, match=f"max_tokens_per_page must be an integer, got {max_tokens_per_page!r}"
+    ):
         litellm.search(query="q", search_provider="seltz", api_key="key", max_tokens_per_page=max_tokens_per_page)
     assert not route.called
 
@@ -216,7 +218,10 @@ def test_environment_base_and_key_are_used_when_the_caller_omits_them(
 
     assert response.model_dump() == {"object": "search", "results": []}
     assert route.calls.last.request.headers["x-api-key"] == "environment-key"
-    assert json.loads(route.calls.last.request.content) == {"query": "no matches", "fields": {"content": {"max_characters_per_result": 4096}}}
+    assert json.loads(route.calls.last.request.content) == {
+        "query": "no matches",
+        "fields": {"content": {"max_characters_per_result": 4096}},
+    }
 
 
 async def test_asearch_uses_an_explicit_key_at_a_custom_base(respx_mock: respx.MockRouter) -> None:

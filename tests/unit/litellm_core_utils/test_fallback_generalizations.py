@@ -564,6 +564,7 @@ def test_shipped_rules_flag_unmapped_fable_as_always_on_thinking(shipped_cost_ma
     other = litellm.get_model_info("claude-opus-4-9", custom_llm_provider="anthropic")
     assert other.get("thinking_always_on") is None
 
+
 @pytest.mark.parametrize(
     ("model", "provider", "expected"),
     [

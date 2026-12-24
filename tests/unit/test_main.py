@@ -16121,7 +16121,9 @@ def test_pdf_to_ollama_is_rejected_without_drop_params() -> None:
 
 def _model_without_pdf_input() -> str:
     return next(
-        name for name, entry in litellm.model_cost.items() if "/" not in name and entry.get("supports_pdf_input") is False
+        name
+        for name, entry in litellm.model_cost.items()
+        if "/" not in name and entry.get("supports_pdf_input") is False
     )
 
 

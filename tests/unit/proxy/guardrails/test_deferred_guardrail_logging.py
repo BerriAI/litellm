@@ -1046,9 +1046,7 @@ async def test_a_cached_chat_stream_a_guardrail_blocks_in_stream_keeps_its_free_
     )
 
     assert len(respx_mock.calls) == 1
-    assert [(row["status"], row["cache_hit"], row["response_cost"]) for row in cached.rows] == [
-        ("success", True, 0.0)
-    ]
+    assert [(row["status"], row["cache_hit"], row["response_cost"]) for row in cached.rows] == [("success", True, 0.0)]
 
 
 @pytest.mark.asyncio

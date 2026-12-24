@@ -339,4 +339,6 @@ def test_minimax_image_edit_raises_content_policy_error_with_status_400_on_a_saf
     ],
 )
 def test_minimax_image_edit_url_from_each_api_base_shape(api_base: str, url: str):
-    assert MinimaxImageEditConfig().get_complete_url(model="MiniMax-H3-Image", api_base=api_base, litellm_params={}) == url
+    assert (
+        MinimaxImageEditConfig().get_complete_url(model="MiniMax-H3-Image", api_base=api_base, litellm_params={}) == url
+    )

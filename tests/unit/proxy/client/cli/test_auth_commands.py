@@ -1096,7 +1096,11 @@ class TestCLIKeyRegenerationFlow:
         [
             ({"status": "ready", "user_id": "test-user-456"}, "2", "Error: The proxy sent no key for team team-beta."),
             ({"status": "pending"}, "2", "Error: Timed out waiting for the proxy to issue a key for team team-beta."),
-            ({"status": "pending"}, click.Abort(), "Error: No team was picked because the team prompt was cancelled or got no input"),
+            (
+                {"status": "pending"},
+                click.Abort(),
+                "Error: No team was picked because the team prompt was cancelled or got no input",
+            ),
         ],
     )
     def test_login_fails_with_the_team_reason_when_the_team_key_never_comes(
@@ -2399,9 +2403,7 @@ class TestPkceLoginCommand:
             patch("litellm.proxy.client.cli.commands.auth.run_pkce_login", return_value=_pkce_credential()),
             patch("litellm.proxy.client.cli.commands.auth.save_token", return_value=SecretStored()),
             patch.object(inquirer, "select") as picker,
-            patch.object(
-                antigravity_setup.requests, "get", side_effect=[requests.Response(), mock_response]
-            ) as models,
+            patch.object(antigravity_setup.requests, "get", side_effect=[requests.Response(), mock_response]) as models,
             patch.object(antigravity_setup.subprocess, "run") as launch,
         ):
             picker.return_value.execute.side_effect = [

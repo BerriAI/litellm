@@ -215,7 +215,9 @@ def _logged_caller_trace(logger: "litellm.Logging", metadata_field: str) -> Mapp
     return {key: logged.get(key) for key in _CALLER_TRACE}
 
 
-def _request_with_prepared_logger(metadata_field: str) -> dict[str, object]:  # mutable-ok: _handle_logging_proxy_only_error takes and edits this dict
+def _request_with_prepared_logger(
+    metadata_field: str,
+) -> dict[str, object]:  # mutable-ok: _handle_logging_proxy_only_error takes and edits this dict
     body: Final = {metadata_field: {**_CALLER_TRACE, "tags": ["keep"]}}
     request_data: Final[dict[str, object]] = {
         "model": "gpt-4o",
@@ -6350,7 +6352,9 @@ async def test_post_mcp_call_hook_runs_a_native_hook_guardrail_only_when_it_supp
     from mcp.types import CallToolResult, TextContent
 
     guardrail = guardrail_class(event_hook=GuardrailEventHooks.post_mcp_call)
-    litellm.callbacks = [guardrail]  # test-quality-ok: post_mcp_call_hook reads litellm.callbacks, restore_callbacks undoes it
+    litellm.callbacks = [
+        guardrail
+    ]  # test-quality-ok: post_mcp_call_hook reads litellm.callbacks, restore_callbacks undoes it
     proxy_logging_obj = ProxyLogging(user_api_key_cache=DualCache())
     result = CallToolResult(content=[TextContent(type="text", text="jane@example.com")], isError=False)
 
@@ -6411,9 +6415,7 @@ def test_create_model_info_response_keeps_supported_endpoints_off_names_sharing_
     )
 
     listed = {
-        name: create_model_info_response(model_id=name, provider="openai", llm_router=router).get(
-            "supported_endpoints"
-        )
+        name: create_model_info_response(model_id=name, provider="openai", llm_router=router).get("supported_endpoints")
         for name in ("shared-embed", "shared-chat", "catalog-embed", "catalog-chat")
     }
 
@@ -6465,9 +6467,7 @@ def test_create_model_info_response_reads_supported_endpoints_per_model_when_dep
     )
 
     listed = {
-        name: create_model_info_response(model_id=name, provider="openai", llm_router=router).get(
-            "supported_endpoints"
-        )
+        name: create_model_info_response(model_id=name, provider="openai", llm_router=router).get("supported_endpoints")
         for name in ("shared-id-first", "shared-id-second")
     }
 

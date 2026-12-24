@@ -285,7 +285,12 @@ CLAUDE_CODE_TOOL: Final = {
         ),
         (
             "openai",
-            {"type": "function", "name": "Read", "description": "Reads a file", "parameters": CLAUDE_CODE_TOOL["input_schema"]},
+            {
+                "type": "function",
+                "name": "Read",
+                "description": "Reads a file",
+                "parameters": CLAUDE_CODE_TOOL["input_schema"],
+            },
         ),
     ],
     ids=["anthropic", "chat", "responses"],

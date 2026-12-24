@@ -466,9 +466,7 @@ def test_an_okta_agent_already_on_the_org_issuer_can_still_be_edited(incoming: d
         pytest.param(None, {"identity": ORG_IDENTITY, "execution_mode": "both"}, id="create_both"),
         pytest.param(_okta_on(OKTA_ISSUER, "delegated"), {"identity": ORG_IDENTITY}, id="edit_delegated"),
         pytest.param(_okta_on(OKTA_ISSUER, "both"), {"identity": ORG_IDENTITY}, id="edit_both"),
-        pytest.param(
-            _okta_on(OKTA_ORG_ISSUER, "autonomous"), {"execution_mode": "delegated"}, id="leave_by_delegated"
-        ),
+        pytest.param(_okta_on(OKTA_ORG_ISSUER, "autonomous"), {"execution_mode": "delegated"}, id="leave_by_delegated"),
         pytest.param(_okta_on(OKTA_ORG_ISSUER, "autonomous"), {"execution_mode": "both"}, id="leave_by_both"),
         pytest.param(_okta_on(OKTA_ORG_ISSUER, "autonomous"), {"identity": OKTA_IDENTITY}, id="leave_by_issuer"),
     ],
@@ -581,9 +579,7 @@ def _save(existing: AgentResponse | None, save: Mapping[str, object]) -> AgentRe
     }
     twin_existing: Final = (
         existing.model_copy(
-            update={
-                "identity": existing.identity.model_copy(update={"issuer": _on_twin(existing.identity.issuer)})
-            }
+            update={"identity": existing.identity.model_copy(update={"issuer": _on_twin(existing.identity.issuer)})}
         )
         if existing and existing.identity
         else existing

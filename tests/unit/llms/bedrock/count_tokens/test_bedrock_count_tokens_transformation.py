@@ -470,7 +470,11 @@ def test_count_tokens_counts_the_cache_control_and_schema_bedrock_invoke_sends()
     )
     counted: Final = json.loads(base64.b64decode(transformed["input"]["invokeModel"]["body"]))
 
-    assert (counted["tools"], counted["system"], counted["messages"]) == (sent["tools"], sent["system"], sent["messages"])
+    assert (counted["tools"], counted["system"], counted["messages"]) == (
+        sent["tools"],
+        sent["system"],
+        sent["messages"],
+    )
 
 
 @pytest.mark.parametrize("content", ["Hi", [{"type": "text", "text": "Hi"}]])
@@ -592,7 +596,6 @@ def test_count_tokens_counts_the_context_management_bedrock_invoke_sends(edits):
     )
 
 
-
 _WEATHER_TOOL: Final = {
     "name": "get_weather",
     "description": "Get weather",
@@ -646,7 +649,6 @@ def test_count_tokens_keeps_the_caller_anthropic_beta_ahead_of_the_one_inference
 
     assert counted["anthropic_beta"][0] == "context-1m-2025-08-07"
     assert len(counted["anthropic_beta"]) == len(set(counted["anthropic_beta"])) > 1
-
 
 
 @pytest.mark.parametrize(

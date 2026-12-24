@@ -496,11 +496,7 @@ def test_get_model_info_bedrock_cross_region_capability_parity():
 
 
 def test_bedrock_native_output_default_reaches_get_model_info(local_model_cost_map):
-    flagged: Final = tuple(
-        key
-        for key, row in litellm.model_cost.items()
-        if bedrock_native_output_default(row)
-    )
+    flagged: Final = tuple(key for key, row in litellm.model_cost.items() if bedrock_native_output_default(row))
 
     assert flagged
     assert [key for key in flagged if not get_model_info(key)["supports_native_structured_output"]] == []
@@ -747,7 +743,9 @@ def test_get_model_info_returns_every_capability_key_the_cost_map_sets(monkeypat
     monkeypatch.setattr(litellm, "model_cost", local_cost_map)
     publish(local_cost_map)
     first_row_per_capability: Final = dict(
-        ChainMap(*(_capability_cells(model, entry) for model, entry in local_cost_map.items() if model != "sample_spec"))
+        ChainMap(
+            *(_capability_cells(model, entry) for model, entry in local_cost_map.items() if model != "sample_spec")
+        )
     )
     returned_per_capability: Final = {
         field: (

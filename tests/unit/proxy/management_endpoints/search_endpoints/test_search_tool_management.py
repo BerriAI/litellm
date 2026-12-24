@@ -1707,8 +1707,12 @@ async def test_a_proxy_search_tool_created_through_the_api_keeps_its_downstream_
     )
     try:
         with (
-            patch("litellm.proxy.proxy_server.prisma_client", prisma_client),  # test-quality-ok: proxy globals are the only seam
-            patch("litellm.proxy.proxy_server.proxy_config", proxy_config),  # test-quality-ok: proxy globals are the only seam
+            patch(
+                "litellm.proxy.proxy_server.prisma_client", prisma_client
+            ),  # test-quality-ok: proxy globals are the only seam
+            patch(
+                "litellm.proxy.proxy_server.proxy_config", proxy_config
+            ),  # test-quality-ok: proxy globals are the only seam
             patch("litellm.proxy.proxy_server.llm_router", router),  # test-quality-ok: proxy globals are the only seam
         ):
             response: Final = TestClient(app).post(

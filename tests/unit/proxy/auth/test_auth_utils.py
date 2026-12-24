@@ -978,7 +978,11 @@ def test_a_base_override_with_the_callers_own_api_key_is_allowed(oidc_api_key_cr
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    (("api_key", "test-key"), ("api_base", "https://alternate.example/v1"), ("base_url", "https://alternate.example/v1")),
+    (
+        ("api_key", "test-key"),
+        ("api_base", "https://alternate.example/v1"),
+        ("base_url", "https://alternate.example/v1"),
+    ),
 )
 def test_named_provider_oauth_deployment_rejects_client_side_overrides(
     monkeypatch: pytest.MonkeyPatch, field: str, value: str
@@ -7456,7 +7460,13 @@ def _url_model_request(
             "/openai/deployments/forbidden-model/chat/completions",
             ["allowed-model", "forbidden-model"],
         ),
-        ("litellm.proxy.proxy_server:chat_completion", "model", False, "/chat/completions", ["allowed-model", "forbidden-model"]),
+        (
+            "litellm.proxy.proxy_server:chat_completion",
+            "model",
+            False,
+            "/chat/completions",
+            ["allowed-model", "forbidden-model"],
+        ),
         (
             "litellm.proxy.proxy_server:completion",
             "model",
@@ -7622,12 +7632,15 @@ async def test_can_key_call_model_allows_mixed_direct_and_access_group_grants(
 
     monkeypatch.setattr(auth_checks, "get_models_from_access_groups", fake_access_group_models)
     token: Final = UserAPIKeyAuth(models=["body-model"], access_group_ids=["grp-1"])
-    assert await auth_checks.can_key_call_model(
-        model=["body-model", "url-model"],
-        llm_model_list=None,
-        valid_token=token,
-        llm_router=None,
-    ) is True
+    assert (
+        await auth_checks.can_key_call_model(
+            model=["body-model", "url-model"],
+            llm_model_list=None,
+            valid_token=token,
+            llm_router=None,
+        )
+        is True
+    )
 
 
 def test_get_model_from_request_bodyless_azure_route_uses_only_resolved_url_target(

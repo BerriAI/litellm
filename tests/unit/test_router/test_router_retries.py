@@ -1160,7 +1160,9 @@ async def test_a_create_whose_answer_says_it_may_exist_is_sent_once(
 @pytest.mark.parametrize(
     "answer, expected_posts",
     [
-        pytest.param(httpx.Response(408, json={"error": {"message": "the request did not arrive in time"}}), 3, id="408"),
+        pytest.param(
+            httpx.Response(408, json={"error": {"message": "the request did not arrive in time"}}), 3, id="408"
+        ),
         pytest.param(
             httpx.Response(504, headers={"x-should-retry": "true"}, json={"error": {"message": "try again"}}),
             3,
@@ -1203,7 +1205,9 @@ async def test_a_video_or_container_create_the_provider_accepted_with_an_unreada
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     _patch_asyncio_sleep(monkeypatch)
-    api_bases: Final = tuple(f"https://router-{request.node.callspec.id}-unreadable-order-{order}.test" for order in (1, 2))
+    api_bases: Final = tuple(
+        f"https://router-{request.node.callspec.id}-unreadable-order-{order}.test" for order in (1, 2)
+    )
     accepted_route: Final = respx_mock.post(url__startswith=api_bases[0]).mock(
         return_value=httpx.Response(200, content=b"<html>the gateway rewrote the answer</html>")
     )
@@ -1264,7 +1268,9 @@ async def test_a_create_the_provider_rejected_with_should_retry_false_still_fall
     _patch_asyncio_sleep(monkeypatch)
     api_bases: Final = tuple(f"https://router-{create}-rejected-order-{order}.test" for order in (1, 2))
     respx_mock.post(url__startswith=api_bases[0]).mock(
-        return_value=httpx.Response(401, headers={"x-should-retry": "false"}, json={"error": {"message": "invalid x-api-key"}})
+        return_value=httpx.Response(
+            401, headers={"x-should-retry": "false"}, json={"error": {"message": "invalid x-api-key"}}
+        )
     )
     fallback_route: Final = respx_mock.post(url__startswith=api_bases[1]).mock(
         return_value=httpx.Response(200, json=_CREATED_OBJECTS[create])

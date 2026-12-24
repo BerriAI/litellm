@@ -99,33 +99,19 @@ class TestMCPClientIPExtraction:
         general_settings = {"use_x_forwarded_for": True}
 
         with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
-            assert (
-                IPAddressUtils.is_request_from_trusted_proxy(
-                    request, general_settings=general_settings
-                )
-                is False
-            )
+            assert IPAddressUtils.is_request_from_trusted_proxy(request, general_settings=general_settings) is False
 
         warning = next(
-            (
-                record.getMessage()
-                for record in caplog.records
-                if "mcp_trusted_proxy_ranges" in record.getMessage()
-            ),
+            (record.getMessage() for record in caplog.records if "mcp_trusted_proxy_ranges" in record.getMessage()),
             None,
         )
-        assert (
-            warning is not None
-        ), "Expected a warning containing 'mcp_trusted_proxy_ranges' but none was logged"
+        assert warning is not None, "Expected a warning containing 'mcp_trusted_proxy_ranges' but none was logged"
 
         assert "fails closed" in warning
         assert "treated as external" in warning
         assert "client IPs will use the proxy's literal request values" not in warning
 
-        assert (
-            IPAddressUtils.get_mcp_client_ip(request, general_settings=general_settings)
-            == ""
-        )
+        assert IPAddressUtils.get_mcp_client_ip(request, general_settings=general_settings) == ""
 
     def test_private_proxy_peer_does_not_grant_internal_access(self):
         # Regression: behind an internal reverse proxy with use_x_forwarded_for
@@ -202,51 +188,30 @@ def _make_request(client_host, xff):
 class TestExtractClientIpFromXffHops:
     def test_single_hop_picks_rightmost(self):
         assert (
-            IPAddressUtils.extract_client_ip_from_xff_hops(
-                "10.0.0.99, 203.0.113.9", num_trusted_hops=1
-            )
+            IPAddressUtils.extract_client_ip_from_xff_hops("10.0.0.99, 203.0.113.9", num_trusted_hops=1)
             == "203.0.113.9"
         )
 
     def test_two_hops_picks_second_from_right(self):
         assert (
-            IPAddressUtils.extract_client_ip_from_xff_hops(
-                "10.0.0.99, 203.0.113.9, 172.16.0.1", num_trusted_hops=2
-            )
+            IPAddressUtils.extract_client_ip_from_xff_hops("10.0.0.99, 203.0.113.9, 172.16.0.1", num_trusted_hops=2)
             == "203.0.113.9"
         )
 
     def test_whitespace_and_empty_entries_are_ignored(self):
         assert (
-            IPAddressUtils.extract_client_ip_from_xff_hops(
-                " 1.1.1.1 ,  , 203.0.113.9 ", num_trusted_hops=1
-            )
+            IPAddressUtils.extract_client_ip_from_xff_hops(" 1.1.1.1 ,  , 203.0.113.9 ", num_trusted_hops=1)
             == "203.0.113.9"
         )
 
     def test_chain_shorter_than_hops_returns_none(self):
-        assert (
-            IPAddressUtils.extract_client_ip_from_xff_hops(
-                "203.0.113.9", num_trusted_hops=2
-            )
-            is None
-        )
+        assert IPAddressUtils.extract_client_ip_from_xff_hops("203.0.113.9", num_trusted_hops=2) is None
 
     def test_zero_or_negative_hops_returns_none(self):
-        assert (
-            IPAddressUtils.extract_client_ip_from_xff_hops(
-                "203.0.113.9", num_trusted_hops=0
-            )
-            is None
-        )
+        assert IPAddressUtils.extract_client_ip_from_xff_hops("203.0.113.9", num_trusted_hops=0) is None
 
     def test_invalid_selected_entry_returns_none(self):
-        assert (
-            IPAddressUtils.extract_client_ip_from_xff_hops(
-                "not-an-ip, 10.0.0.1", num_trusted_hops=2
-            )
-            is None
-        )
+        assert IPAddressUtils.extract_client_ip_from_xff_hops("not-an-ip, 10.0.0.1", num_trusted_hops=2) is None
 
 
 class TestResolveNumTrustedHops:
@@ -266,24 +231,18 @@ class TestResolveNumTrustedHops:
         assert IPAddressUtils._resolve_num_trusted_hops("abc") == _HopCountInvalid()
 
     def test_below_minimum_warns_so_misconfig_is_visible(self):
-        with patch(
-            "litellm.proxy.auth.ip_address_utils.verbose_proxy_logger"
-        ) as mock_logger:
+        with patch("litellm.proxy.auth.ip_address_utils.verbose_proxy_logger") as mock_logger:
             assert IPAddressUtils._resolve_num_trusted_hops(0) == _HopCountInvalid()
             assert IPAddressUtils._resolve_num_trusted_hops(-3) == _HopCountInvalid()
         assert mock_logger.warning.call_count == 2
 
     def test_unset_does_not_warn(self):
-        with patch(
-            "litellm.proxy.auth.ip_address_utils.verbose_proxy_logger"
-        ) as mock_logger:
+        with patch("litellm.proxy.auth.ip_address_utils.verbose_proxy_logger") as mock_logger:
             assert IPAddressUtils._resolve_num_trusted_hops(None) == _HopCountUnset()
         mock_logger.warning.assert_not_called()
 
     def test_valid_value_does_not_warn(self):
-        with patch(
-            "litellm.proxy.auth.ip_address_utils.verbose_proxy_logger"
-        ) as mock_logger:
+        with patch("litellm.proxy.auth.ip_address_utils.verbose_proxy_logger") as mock_logger:
             assert IPAddressUtils._resolve_num_trusted_hops(2) == _HopCount(2)
         mock_logger.warning.assert_not_called()
 
@@ -297,10 +256,7 @@ class TestConfigGeneralSettingsHopsValidation:
             ConfigGeneralSettings(mcp_xff_num_trusted_hops=bad_value)
 
     def test_valid_value_and_unset_are_accepted(self):
-        assert (
-            ConfigGeneralSettings(mcp_xff_num_trusted_hops=1).mcp_xff_num_trusted_hops
-            == 1
-        )
+        assert ConfigGeneralSettings(mcp_xff_num_trusted_hops=1).mcp_xff_num_trusted_hops == 1
         assert ConfigGeneralSettings().mcp_xff_num_trusted_hops is None
 
 
@@ -426,8 +382,7 @@ class TestXffPresentButDisabledWarning:
         return [
             record
             for record in caplog.records
-            if "X-Forwarded-For header but use_x_forwarded_for is not enabled"
-            in record.getMessage()
+            if "X-Forwarded-For header but use_x_forwarded_for is not enabled" in record.getMessage()
         ]
 
     def test_warns_and_does_not_fail_when_xff_present_but_disabled(self, caplog: pytest.LogCaptureFixture):
@@ -440,9 +395,7 @@ class TestXffPresentButDisabledWarning:
             )
 
         assert result == "10.0.0.7"
-        assert [record.levelno for record in self._advisories(caplog)] == [
-            logging.WARNING
-        ]
+        assert [record.levelno for record in self._advisories(caplog)] == [logging.WARNING]
 
     def test_warning_is_one_shot(self, caplog: pytest.LogCaptureFixture):
         self._reset_warning_flag()
@@ -492,9 +445,7 @@ class TestXffPresentButDisabledWarning:
         request.headers = {}
 
         with caplog.at_level(logging.DEBUG, logger=verbose_proxy_logger.name):
-            IPAddressUtils.get_mcp_client_ip(
-                request, general_settings={"use_x_forwarded_for": False}
-            )
+            IPAddressUtils.get_mcp_client_ip(request, general_settings={"use_x_forwarded_for": False})
 
         assert self._advisories(caplog) == []
 
@@ -533,9 +484,7 @@ class TestMCPServerIPFiltering:
         priv = _make_server("priv", available_on_public_internet=False)
         manager = _make_manager([pub, priv])
 
-        result = manager.filter_server_ids_by_ip(
-            ["pub", "priv"], client_ip="192.168.1.1"
-        )
+        result = manager.filter_server_ids_by_ip(["pub", "priv"], client_ip="192.168.1.1")
         assert result == ["pub", "priv"]
 
     @patch("litellm.public_mcp_servers", [])
@@ -558,9 +507,7 @@ class TestFilterServerIdsByIpWithInfo:
         priv = _make_server("priv", available_on_public_internet=False)
         manager = _make_manager([pub, priv])
 
-        allowed, blocked = manager.filter_server_ids_by_ip_with_info(
-            ["pub", "priv"], client_ip="8.8.8.8"
-        )
+        allowed, blocked = manager.filter_server_ids_by_ip_with_info(["pub", "priv"], client_ip="8.8.8.8")
         assert allowed == ["pub"]
         assert blocked == 1
 
@@ -571,9 +518,7 @@ class TestFilterServerIdsByIpWithInfo:
         priv = _make_server("priv", available_on_public_internet=False)
         manager = _make_manager([pub, priv])
 
-        allowed, blocked = manager.filter_server_ids_by_ip_with_info(
-            ["pub", "priv"], client_ip="192.168.1.1"
-        )
+        allowed, blocked = manager.filter_server_ids_by_ip_with_info(["pub", "priv"], client_ip="192.168.1.1")
         assert allowed == ["pub", "priv"]
         assert blocked == 0
 
@@ -583,9 +528,7 @@ class TestFilterServerIdsByIpWithInfo:
         priv = _make_server("priv", available_on_public_internet=False)
         manager = _make_manager([priv])
 
-        allowed, blocked = manager.filter_server_ids_by_ip_with_info(
-            ["priv"], client_ip=None
-        )
+        allowed, blocked = manager.filter_server_ids_by_ip_with_info(["priv"], client_ip=None)
         assert allowed == ["priv"]
         assert blocked == 0
 
@@ -596,9 +539,7 @@ class TestFilterServerIdsByIpWithInfo:
         priv2 = _make_server("priv2", available_on_public_internet=False)
         manager = _make_manager([priv1, priv2])
 
-        allowed, blocked = manager.filter_server_ids_by_ip_with_info(
-            ["priv1", "priv2"], client_ip="1.2.3.4"
-        )
+        allowed, blocked = manager.filter_server_ids_by_ip_with_info(["priv1", "priv2"], client_ip="1.2.3.4")
         assert allowed == []
         assert blocked == 2
 
@@ -634,18 +575,14 @@ class TestIsRequestHttps:
         request = _make_scheme_request("http")
         assert IPAddressUtils.is_request_https(request, general_settings={}) is False
 
-    def test_spoofed_forwarded_proto_without_trusted_proxy_config_is_ignored(
-        self, monkeypatch
-    ):
+    def test_spoofed_forwarded_proto_without_trusted_proxy_config_is_ignored(self, monkeypatch):
         # Regression: an internal HTTP hop with an attacker-supplied
         # X-Forwarded-Proto: https must NOT flip Secure on, because no
         # trust boundary (use_x_forwarded_for + mcp_trusted_proxy_ranges)
         # is configured. Blindly trusting this header is itself a
         # vulnerability.
         monkeypatch.delenv("PROXY_BASE_URL", raising=False)
-        request = _make_scheme_request(
-            "http", headers={"X-Forwarded-Proto": "https"}
-        )
+        request = _make_scheme_request("http", headers={"X-Forwarded-Proto": "https"})
         assert IPAddressUtils.is_request_https(request, general_settings={}) is False
 
     def test_forwarded_proto_honored_only_from_trusted_proxy(self, monkeypatch):

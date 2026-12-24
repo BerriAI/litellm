@@ -577,7 +577,10 @@ def test_bound_thinking_past_the_trigger_is_dropped_even_when_nothing_is_left_to
 
     result: Final = compress(
         [
-            {"role": "assistant", "content": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}, tool_use]},
+            {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": "Paris.", "signature": "sig"}, tool_use],
+            },
             tool_result,
         ],
         model="gpt-4o",
@@ -764,7 +767,9 @@ class _DeviceFlowStarted(BaseException):
 
 
 @pytest.mark.parametrize("model", ["github_copilot/claude-opus-5.6", "chatgpt/gpt-5.5"])
-def test_binding_check_never_starts_an_interactive_provider_sign_in(monkeypatch: pytest.MonkeyPatch, model: str) -> None:
+def test_binding_check_never_starts_an_interactive_provider_sign_in(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
     def _device_flow_tripwire(model: str, *args: object, **kwargs: object) -> None:
         raise _DeviceFlowStarted(f"get_llm_provider would run the OAuth device flow for {model}")
 

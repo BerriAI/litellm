@@ -1539,7 +1539,10 @@ def test_gemini_manual_vad_activity_markers_are_empty_messages():
     ("session", "expected_keys"),
     [
         ({"turn_detection": None}, [["activityStart", "audio"], ["activityEnd"]]),
-        ({"type": "realtime", "audio": {"input": {"turn_detection": None}}}, [["activityStart", "audio"], ["activityEnd"]]),
+        (
+            {"type": "realtime", "audio": {"input": {"turn_detection": None}}},
+            [["activityStart", "audio"], ["activityEnd"]],
+        ),
         ({"type": "realtime", "audio": {"input": {}}}, [["audio"], ["audioStreamEnd"]]),
     ],
 )
@@ -2354,7 +2357,9 @@ def test_google_ai_studio_forwards_a_documented_voice(drop_params):
 
     speech_config: Final = mapped["generationConfig"]["speechConfig"]
     assert speech_config["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == _DOCUMENTED_VOICE
-    assert config.setup_session_update_rejection("gemini-3.8-live", {"voice": _DOCUMENTED_VOICE}, setup_sent=False) is None
+    assert (
+        config.setup_session_update_rejection("gemini-3.8-live", {"voice": _DOCUMENTED_VOICE}, setup_sent=False) is None
+    )
 
 
 @pytest.mark.parametrize(
@@ -2628,7 +2633,9 @@ def _input_audio_append_message(raw_byte_count: int) -> str:
 )
 def test_input_audio_is_labelled_with_the_declared_input_rate(declared_rate: object, expected_mime_type: str) -> None:
     config: Final = GeminiRealtimeConfig()
-    config.record_accepted_session_update({"audio": {"input": {"format": {"type": "audio/pcm", "rate": declared_rate}}}})
+    config.record_accepted_session_update(
+        {"audio": {"input": {"format": {"type": "audio/pcm", "rate": declared_rate}}}}
+    )
 
     forwarded: Final = config.transform_realtime_request(_input_audio_append_message(4800), "gemini-3.8-live")
 
@@ -3009,7 +3016,9 @@ def test_gemini_video_inline_data_becomes_output_video_delta() -> None:
 
 def test_gemini_video_only_frame_emits_no_audio_delta() -> None:
     config: Final = GeminiRealtimeConfig()
-    frame: Final = {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "video/mp4", "data": "bXA0"}}]}}}
+    frame: Final = {
+        "serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "video/mp4", "data": "bXA0"}}]}}
+    }
     result: Final = config.transform_realtime_response(
         json.dumps(frame),
         "gemini-3.8-live",
@@ -3057,7 +3066,9 @@ def test_gemini_video_only_frame_never_opens_a_response() -> None:
     """Avatar video flows continuously, outside any turn: a video-only frame opens no
     response and leaves the delta state untouched; the transcript opens the spoken turn."""
     config: Final = GeminiRealtimeConfig()
-    frame: Final = {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "video/mp4", "data": "bXA0"}}]}}}
+    frame: Final = {
+        "serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "video/mp4", "data": "bXA0"}}]}}
+    }
     result: Final = config.transform_realtime_response(
         json.dumps(frame), "gemini-3.8-live", MagicMock(), realtime_response_transform_input=_transform_input()
     )
@@ -3112,7 +3123,9 @@ def thinking_live_cost_map_entry() -> None:
     _register_live_model(_THINKING_LIVE_MODEL, {"reasoning_effort_levels": ["minimal", "low", "high"]})
 
 
-def _setup_generation_config(config: GeminiRealtimeConfig, model: str, session: dict[str, object]) -> Mapping[str, object]:
+def _setup_generation_config(
+    config: GeminiRealtimeConfig, model: str, session: dict[str, object]
+) -> Mapping[str, object]:
     messages: Final = config.transform_realtime_request(
         json.dumps({"type": "session.update", "session": session}), model, session_configuration_request=None
     )
@@ -3149,7 +3162,9 @@ def test_gemini_live_levels_on_one_router_deployment_do_not_gate_its_siblings(
     session: Final[dict[str, object]] = {"reasoning": {"effort": "high"}}
 
     assert config.setup_session_update_rejection(_THINKING_LIVE_MODEL, session, setup_sent=False) is None
-    assert _setup_generation_config(config, _THINKING_LIVE_MODEL, session)["thinkingConfig"] == {"thinkingLevel": "HIGH"}
+    assert _setup_generation_config(config, _THINKING_LIVE_MODEL, session)["thinkingConfig"] == {
+        "thinkingLevel": "HIGH"
+    }
 
 
 @pytest.mark.parametrize("effort", ["medium", "xhigh"])
@@ -3296,13 +3311,19 @@ def test_gemini_thinking_turn_left_in_progress_and_its_answer_are_one_response_b
     ("holding_usage", "answer_usage", "billed"),
     [
         (
-            {**_HOLDING_TURN_USAGE, "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 75}, {"modality": "AUDIO"}]},
+            {
+                **_HOLDING_TURN_USAGE,
+                "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 75}, {"modality": "AUDIO"}],
+            },
             _ANSWER_TURN_USAGE,
             (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32),
         ),
         (
             _HOLDING_TURN_USAGE,
-            {**_ANSWER_TURN_USAGE, "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 54}, {"modality": "TEXT"}]},
+            {
+                **_ANSWER_TURN_USAGE,
+                "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 54}, {"modality": "TEXT"}],
+            },
             (143 + 290, 75 + 147, 53, 53 + 54, 391 + 32),
         ),
     ],
@@ -3349,7 +3370,11 @@ def test_gemini_session_closed_while_a_thinking_turn_is_in_progress_bills_that_t
 _TYPED_QUESTION: Final = json.dumps(
     {
         "type": "conversation.item.create",
-        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "What is two plus two?"}]},
+        "item": {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "What is two plus two?"}],
+        },
     }
 )
 _SPEECH_STARTS: Final = {"voiceActivity": {"type": "ACTIVITY_START", "audioOffset": "0.320s"}}
@@ -3710,7 +3735,8 @@ def test_session_update_with_a_malformed_translation_config_is_rejected(translat
 
 
 @pytest.mark.parametrize(
-    "translation_config", [{}, {"echo_target_language": True}, {"targetLanguageCode": "es", "echoTargetLanguage": False}]
+    "translation_config",
+    [{}, {"echo_target_language": True}, {"targetLanguageCode": "es", "echoTargetLanguage": False}],
 )
 def test_session_update_with_a_well_formed_translation_config_is_not_rejected(
     translation_config: dict[str, object],

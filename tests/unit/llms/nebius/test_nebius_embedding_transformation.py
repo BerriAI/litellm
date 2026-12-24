@@ -26,9 +26,7 @@ def test_nebius_embedding_request_and_response(monkeypatch: pytest.MonkeyPatch) 
         )
     )
 
-    response: Final = litellm.embedding(
-        model="nebius/BAAI/bge-en-icl", input=["first", "second"], api_key="test-key"
-    )
+    response: Final = litellm.embedding(model="nebius/BAAI/bge-en-icl", input=["first", "second"], api_key="test-key")
 
     assert json.loads(route.calls.last.request.content) == {
         "model": "BAAI/bge-en-icl",

@@ -171,13 +171,16 @@ def test_image_edit_sends_no_drop_controls_or_dropped_params_to_the_provider() -
 
     fields: Final = _multipart_text_fields(captured["content_type"], captured["body"])
     assert fields["style_preset"] == "noir"
-    assert not {
-        "drop_params",
-        "additional_drop_params",
-        "imageConfig[aspectRatio]",
-        "imageConfig[imageSize]",
-        "seed",
-    } & fields.keys()
+    assert (
+        not {
+            "drop_params",
+            "additional_drop_params",
+            "imageConfig[aspectRatio]",
+            "imageConfig[imageSize]",
+            "seed",
+        }
+        & fields.keys()
+    )
 
 
 def test_image_edit_leaves_out_bracket_fields_whose_root_additional_drop_params_lists() -> None:

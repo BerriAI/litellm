@@ -4,8 +4,8 @@ import httpx
 import pytest
 
 import litellm
-from litellm.cost.image.providers.azure_ai import (
-    cost_calculator as azure_ai_image_cost_calculator,
+from litellm.cost.image.dispatch import (
+    azure_ai_image_cost as azure_ai_image_cost_calculator,
 )
 from litellm.exceptions import UnsupportedParamsError
 from litellm.llms.azure.azure import AzureChatCompletion

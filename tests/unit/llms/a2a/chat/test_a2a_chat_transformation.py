@@ -87,7 +87,11 @@ def test_streaming_completion_posts_only_jsonrpc_members_to_the_agent():
 
     def agent(request: httpx.Request) -> httpx.Response:
         posted_bodies.append(json.loads(request.content))
-        event: Final = {"jsonrpc": "2.0", "id": "1", "result": {"kind": "message", "parts": [{"kind": "text", "text": "pong"}]}}
+        event: Final = {
+            "jsonrpc": "2.0",
+            "id": "1",
+            "result": {"kind": "message", "parts": [{"kind": "text", "text": "pong"}]},
+        }
         return httpx.Response(
             200, headers={"content-type": "text/event-stream"}, content=f"data: {json.dumps(event)}\n\n".encode()
         )
@@ -263,7 +267,10 @@ _SPOKEN_QUESTION: Final = [
             {"type": "text", "text": "What does the audio say?"},
             {
                 "type": "input_audio",
-                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+                "input_audio": {
+                    "data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=",
+                    "format": "wav",
+                },
             },
         ],
     }

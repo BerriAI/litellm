@@ -920,7 +920,10 @@ def test_elevenlabs_health_checks_use_the_websocket_for_models_the_cost_map_list
         {
             "elevenlabs/scribe_v2_realtime": {"mode": "audio_transcription", "supported_endpoints": ["/v1/realtime"]},
             "elevenlabs/scribe_v9_realtime": {"mode": "audio_transcription", "supported_endpoints": ["/v1/realtime"]},
-            "elevenlabs/scribe_v2": {"mode": "audio_transcription", "supported_endpoints": ["/v1/audio/transcriptions"]},
+            "elevenlabs/scribe_v2": {
+                "mode": "audio_transcription",
+                "supported_endpoints": ["/v1/audio/transcriptions"],
+            },
             "elevenlabs/eleven_v3": {"mode": "audio_speech"},
         },
     )
@@ -2055,7 +2058,6 @@ async def test_ahealth_check_probes_extraction_models_through_the_extraction_api
     assert sent["fields"]["reachable"]["type"] == "text"
 
 
-
 @pytest.mark.parametrize(
     ("mode", "model", "upstream_url", "answer"),
     (
@@ -2278,7 +2280,11 @@ async def test_calls_after_a_health_check_still_use_the_global_model_fallbacks(
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "model_fallbacks", ["openai/healthy-fallback"])
     monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
-    deployment: Final = {"model": "anthropic/missing-model", "api_base": "https://deployment.example", "api_key": "sk-test"}
+    deployment: Final = {
+        "model": "anthropic/missing-model",
+        "api_base": "https://deployment.example",
+        "api_key": "sk-test",
+    }
     _ = _mock_failing_deployment_with_a_healthy_openai_fallback(respx_mock, "https://deployment.example/v1/messages")
 
     _ = await ahealth_check(deployment, mode="chat")

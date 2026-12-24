@@ -431,7 +431,11 @@ def test_a_transient_ark_failure_is_retried_unless_retries_are_off(
 @pytest.mark.asyncio
 async def test_async_generation_fans_out_on_the_callers_async_client_and_retries_a_transient_failure() -> None:
     answers: Final = iter(
-        [httpx.Response(503, json=ARK_UNAVAILABLE), httpx.Response(200, json=ONE_IMAGE), httpx.Response(200, json=ONE_IMAGE)]
+        [
+            httpx.Response(503, json=ARK_UNAVAILABLE),
+            httpx.Response(200, json=ONE_IMAGE),
+            httpx.Response(200, json=ONE_IMAGE),
+        ]
     )
     bodies: Final[list[dict[str, object]]] = []
 

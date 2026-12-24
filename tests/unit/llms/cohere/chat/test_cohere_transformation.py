@@ -1360,7 +1360,8 @@ def test_cohere_v2_responses_function_tool_reaches_cohere_without_strict(
         model=f"cohere_chat/{TOOL_CHOICE_MODEL}",
         input="What is the weather in Paris?",
         tools=[
-            {"type": "function", "name": name, "parameters": CITY_PARAMETERS, **flag} for name, flag in zip(names, flags)
+            {"type": "function", "name": name, "parameters": CITY_PARAMETERS, **flag}
+            for name, flag in zip(names, flags)
         ],
         api_key="cohere-test-key",
     )
@@ -1762,7 +1763,9 @@ def test_cohere_v2_callers_non_boolean_strict_tools_is_a_400_without_drop_params
     ("tools", "cohere_fields"),
     [
         pytest.param(
-            _tools_without_strict(CITY_PARAMETERS), {"tools": _tools_without_strict(CITY_PARAMETERS)}, id="no-tool-strict"
+            _tools_without_strict(CITY_PARAMETERS),
+            {"tools": _tools_without_strict(CITY_PARAMETERS)},
+            id="no-tool-strict",
         ),
         pytest.param(
             _strict_tools(CITY_PARAMETERS),

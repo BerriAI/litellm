@@ -130,7 +130,9 @@ async def test_daily_tag_spend_retries_then_succeeds():
             daily_spend_transactions=daily_spend_transactions,
         )
 
-    upsert_attempts = [c for c in prisma_client.db.execute_raw.await_args_list if c.args[0] != rollup_lock_timeout_sql()]
+    upsert_attempts = [
+        c for c in prisma_client.db.execute_raw.await_args_list if c.args[0] != rollup_lock_timeout_sql()
+    ]
     assert len(upsert_attempts) == 4
     assert sleep_mock.await_count == 3
     # The batch is one statement, so the successful attempt is a single call carrying

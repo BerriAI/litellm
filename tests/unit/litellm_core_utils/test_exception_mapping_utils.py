@@ -605,7 +605,9 @@ def test_api_base_line_keeps_an_at_sign_in_the_path(api_base: str) -> None:
     ("provider_error", "mapped_class"),
     [
         (
-            httpx.ReadError("peer closed connection", request=httpx.Request("POST", "https://relay.example/v1/messages")),
+            httpx.ReadError(
+                "peer closed connection", request=httpx.Request("POST", "https://relay.example/v1/messages")
+            ),
             litellm.APIConnectionError,
         ),
         (RuntimeError("stream decoder failed"), litellm.APIConnectionError),
@@ -1970,7 +1972,11 @@ def _openai_like_403(message: str) -> Exception:
 @pytest.mark.parametrize("make_error", [_openai_sdk_403, _openai_like_403], ids=["openai_sdk", "openai_like_httpx"])
 @pytest.mark.parametrize(
     ("provider", "exception_provider"),
-    [("openai", "OpenAIException"), ("deepseek", "DeepseekException"), ("hostinger_router", "Hostinger_routerException")],
+    [
+        ("openai", "OpenAIException"),
+        ("deepseek", "DeepseekException"),
+        ("hostinger_router", "Hostinger_routerException"),
+    ],
 )
 def test_an_openai_style_403_maps_to_permission_denied(
     provider: str, exception_provider: str, make_error: Callable[[str], Exception], quiet_exception_mapping
@@ -2811,7 +2817,10 @@ def test_get_error_message_redacts_a_credential_beside_a_structured_message():
         ({"message": f"upstream rejected key {_SHAPED_KEY}", "code": 400}, "upstream rejected key"),
         ({"message": "Provider returned error", "metadata": {"raw": f"bad key {_SHAPED_KEY}"}}, "bad key"),
         (
-            {"message": "Provider returned error", "metadata": {"raw": {"api_key": _OPAQUE_CREDENTIAL, "why": "denied"}}},
+            {
+                "message": "Provider returned error",
+                "metadata": {"raw": {"api_key": _OPAQUE_CREDENTIAL, "why": "denied"}},
+            },
             "denied",
         ),
     ],
@@ -4124,9 +4133,7 @@ def test_bedrock_server_error_keeps_the_aws_body_without_the_signed_request() ->
         headers={"authorization": "AWS4-HMAC-SHA256 Credential=AKIDSIGNED/20261029/us-east-1/bedrock/aws4_request"},
         content=b'{"messages":[{"role":"user","content":[{"text":"hi"}]}]}',
     )
-    upstream: Final = httpx.Response(
-        500, content=body, headers={"x-amzn-requestid": "req-aws"}, request=signed_request
-    )
+    upstream: Final = httpx.Response(500, content=body, headers={"x-amzn-requestid": "req-aws"}, request=signed_request)
 
     with pytest.raises(litellm.ServiceUnavailableError) as raised:
         exception_type(
@@ -4344,8 +4351,7 @@ def _copilot_model_not_supported_message(request_kwargs: dict[str, object]) -> s
                     },
                 },
             },
-            "GitHub account 'alice-gh', which LiteLLM user 'dev-alice' connected for LiteLLM credential "
-            "'team-copilot'",
+            "GitHub account 'alice-gh', which LiteLLM user 'dev-alice' connected for LiteLLM credential 'team-copilot'",
             id="per-user-connected-login",
         ),
         pytest.param(
@@ -4843,7 +4849,9 @@ def test_openrouter_stream_failure_keeps_the_upstream_reason() -> None:
 
 def test_flat_responses_failure_logs_its_status_and_relays_the_provider_code() -> None:
     with pytest.raises(BaseLLMException) as upstream:
-        OpenAIResponsesAPIConfig().get_error_class(json.dumps({"code": "provider_code", "message": "rejected"}), 400, {})
+        OpenAIResponsesAPIConfig().get_error_class(
+            json.dumps({"code": "provider_code", "message": "rejected"}), 400, {}
+        )
     with pytest.raises(litellm.BadRequestError) as caught:
         exception_type(model="m", original_exception=upstream.value, custom_llm_provider="openai")
 

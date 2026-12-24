@@ -2006,9 +2006,7 @@ _AUTH_VARIANTS: Final[tuple[Mapping[str, object], ...]] = (
 )
 
 
-async def _native_first_pass(
-    side: Side, request: Request, data: dict[str, object]
-) -> "ParallelRequestLimiterState":
+async def _native_first_pass(side: Side, request: Request, data: dict[str, object]) -> "ParallelRequestLimiterState":
     native: Final = side.native
     assert native is not None
     request_state: Final = native.request_state

@@ -106,9 +106,7 @@ def test_mixed_stale_and_fresh(health_cache):
     assert result == {"deploy-2"}
 
 
-def test_malformed_state_entries_are_skipped(
-    health_cache: DeploymentHealthCache, handle: DeploymentHealth
-) -> None:
+def test_malformed_state_entries_are_skipped(health_cache: DeploymentHealthCache, handle: DeploymentHealth) -> None:
     """Records another writer left that are no dict are dropped alone when the store reads them."""
     now = time.time()
     handle.set_sync(

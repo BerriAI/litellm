@@ -171,7 +171,9 @@ def test_speech_rejects_an_audio_config_that_is_not_an_object():
         _speak(audio_config="wav")
 
 
-@pytest.mark.parametrize(("response_format", "named"), [("flac", "'flac'"), ("aac", "'aac'"), ({"type": "mp3"}, "'type'")])
+@pytest.mark.parametrize(
+    ("response_format", "named"), [("flac", "'flac'"), ("aac", "'aac'"), ({"type": "mp3"}, "'type'")]
+)
 def test_speech_rejects_formats_gnani_cannot_encode(response_format: object, named: str):
     with pytest.raises(litellm.UnsupportedParamsError, match=f"{named}.*mp3, wav, pcm, opus"):
         _speak(response_format=response_format)
@@ -253,9 +255,7 @@ def test_speech_rejects_a_success_status_without_audio():
     ],
 )
 @respx.mock
-def test_speech_sends_openai_voice_names_as_a_voice_of_the_chosen_timbre_model(
-    model: str, voice: str, sent_voice: str
-):
+def test_speech_sends_openai_voice_names_as_a_voice_of_the_chosen_timbre_model(model: str, voice: str, sent_voice: str):
     route: Final = respx.post(_URL).mock(
         return_value=httpx.Response(200, content=_AUDIO, headers={"content-type": "audio/mpeg"})
     )

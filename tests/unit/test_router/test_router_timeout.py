@@ -1277,9 +1277,7 @@ async def test_stream_ttft_counts_a_server_web_search_as_first_output(
     fallback_opening, fallback_rest = _ttft_messages_answer("fallback", 50)
 
     async def searches_past_the_deadline(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200, stream=_TTFTByteStream(stream_clock, ((0.0, searching), (0.3, results_then_answer)))
-        )
+        return httpx.Response(200, stream=_TTFTByteStream(stream_clock, ((0.0, searching), (0.3, results_then_answer))))
 
     route: Final = respx_mock.post(host="ttft.invalid").mock(
         side_effect=[searches_past_the_deadline, httpx.Response(200, content=fallback_opening + fallback_rest)]
@@ -1297,7 +1295,9 @@ def _ttft_thinking_block(kind: str) -> bytes:
         )
     return _ttft_anthropic_frame(
         "content_block_start", index=0, content_block={"type": "thinking", "thinking": ""}
-    ) + _ttft_anthropic_frame("content_block_delta", index=0, delta={"type": "signature_delta", "signature": "EqQBCgIYAh"})
+    ) + _ttft_anthropic_frame(
+        "content_block_delta", index=0, delta={"type": "signature_delta", "signature": "EqQBCgIYAh"}
+    )
 
 
 @pytest.mark.asyncio
@@ -1325,9 +1325,7 @@ async def test_stream_ttft_counts_signed_thinking_but_not_redacted_thinking_as_f
     async def thinks_then_answers_late(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
-            stream=_TTFTByteStream(
-                stream_clock, ((0.0, opening + _ttft_thinking_block(thinking)), (0.3, late_answer))
-            ),
+            stream=_TTFTByteStream(stream_clock, ((0.0, opening + _ttft_thinking_block(thinking)), (0.3, late_answer))),
         )
 
     route: Final = respx_mock.post(host="ttft.invalid").mock(

@@ -871,5 +871,3 @@ async def test_rejected_cache_rebuild_restores_classifier_input_and_model_info_a
     assert attempts == ["cachedContents/deleted", "cachedContents/fresh"]
     assert logging_obj.classifier_input == {"messages": [{"role": "user", "content": "classify me"}]}
     assert logging_obj.model_info_api_key == "original-api-key"
-
-

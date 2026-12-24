@@ -7,7 +7,6 @@ deserialization" into thinking a plain Transcription is a
 TranscriptionVerbose/Diarized type.
 """
 
-
 import pytest
 
 import litellm

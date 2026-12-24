@@ -483,7 +483,10 @@ async def test_execute_chat_completion_agentic_loop_keeps_an_allowed_tools_choic
         (
             {
                 "type": "allowed_tools",
-                "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "get_time"}}]},
+                "allowed_tools": {
+                    "mode": "required",
+                    "tools": [{"type": "function", "function": {"name": "get_time"}}],
+                },
             },
             {
                 "type": "allowed_tools",
@@ -626,9 +629,7 @@ async def test_anthropic_chat_last_follow_up_blocks_tool_calls_when_search_was_t
     monkeypatch, anthropic_model, perplexity_search
 ):
     """Claude can call a tool it saw earlier in the history even when the request offers none, so the call is blocked."""
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["anthropic"])]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["anthropic"])])
 
     response = await litellm.acompletion(
         max_agentic_loops=1,
@@ -648,9 +649,7 @@ async def test_openai_chat_turn_at_the_cap_ends_with_the_model_answer(
     monkeypatch, openai_chat_model, perplexity_search
 ):
     """reasoning_effort none keeps the request on /v1/chat/completions, where the loop runs inside the OpenAI handler."""
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
 
     response = await litellm.acompletion(
         max_agentic_loops=2,
@@ -673,9 +672,7 @@ async def test_openai_chat_turn_at_the_cap_ends_with_the_model_answer(
 async def test_openai_chat_bridged_to_responses_at_the_cap_ends_with_the_model_answer(
     monkeypatch, openai_responses_model, perplexity_search
 ):
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
 
     response = await litellm.acompletion(
         max_agentic_loops=2,
@@ -697,9 +694,7 @@ async def test_openai_chat_bridged_to_responses_at_the_cap_ends_with_the_model_a
 async def test_openai_chat_last_follow_up_sends_no_tools_when_search_was_the_only_one(
     monkeypatch, openai_chat_model, perplexity_search
 ):
-    monkeypatch.setattr(
-        litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])]
-    )
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
 
     response = await litellm.acompletion(
         max_agentic_loops=1,

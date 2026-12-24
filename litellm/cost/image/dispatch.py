@@ -18,7 +18,7 @@ from litellm.cost.shared.image_token_cost import (
     prices_tokens,
     resolve_image_model_info,
 )
-from litellm.cost.shared.rate_keys import deployment_pricing
+from litellm.cost.shared.rate_keys import deployment_pricing, get_cost_per_unit
 from litellm.cost.shared.rust_routes import rust_image_cost, rust_image_receipt, rust_returned_image_cost
 from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
 from litellm.cost.shared.uplifts import get_vertex_regional_endpoint_uplift
@@ -541,18 +541,22 @@ def _rust_token_image_cost(
     lines read off the row Python read them off: ``pricing`` over the model's row, or with
     ``reports_on_model_row`` off and no ``pricing``, the row the model name resolves to. ``bills_search_grounding`` adds the provider's fee
     for the search grounding requests the usage reports, and ``per_image_uplift`` multiplies a ``flat`` price."""
-    if image_response.usage is not None and not all(
-        hasattr(image_response.usage, count) for count in ("input_tokens", "output_tokens", "total_tokens")
+    if (
+        not flat
+        and image_response.usage is not None
+        and not all(hasattr(image_response.usage, count) for count in ("input_tokens", "output_tokens", "total_tokens"))
     ):
         # a usage object of another shape is read, or refused, by the Python calculator
         return None
-    usage: Final = normalized_image_usage(image_response, infer_full_cache_split=infer_full_cache_split)
+    usage: Final = (
+        None if flat else normalized_image_usage(image_response, infer_full_cache_split=infer_full_cache_split)
+    )
     receipt: Final = rust_image_receipt(
         model,
         custom_llm_provider,
         {
             "returned_images": len(image_response.data or ()),
-            **({} if usage is None or flat else {"tokens": {"usage": billed_usage(usage), "itemized": True}}),
+            **({} if usage is None else {"tokens": {"usage": billed_usage(usage), "itemized": True}}),
             **({} if images is None else {"images": images}),
         },
         row,
@@ -711,6 +715,17 @@ def vertex_ai_image_cost(
     return _unpriced_image(model, litellm.LlmProviders.VERTEX_AI.value, image_response, pricing)
 
 
+def _tencent_image_token_pricing(model_info: ModelInfo | None) -> ModelInfo | None:
+    """A Tencent deployment's prices with its output token price also read as its image token price."""
+    if model_info is None or model_info.get("output_cost_per_image_token") is not None:
+        return model_info
+    output_cost_per_token: Final = model_info.get("output_cost_per_token")
+    if output_cost_per_token is None:
+        return model_info
+    priced: Final[ModelInfo] = {**model_info, "output_cost_per_image_token": output_cost_per_token}
+    return priced
+
+
 def _tencent_image_cost(
     model: str,
     image_response: ImageResponse,
@@ -718,23 +733,77 @@ def _tencent_image_cost(
     *,
     report_token_cost: ImageTokenCostReporter | None = None,
 ) -> float:
-    """The cost from the Rust cost core, else from the Tencent calculator: a deployment's own prices and a call
-    that stores its cost by token type stay there."""
-    from litellm.cost.image.providers.tencent import deployment_image_token_pricing, deployment_prices_per_image_only
-    from litellm.cost.image.providers.tencent import image_cost_calculator as tencent_image_cost_calculator
-
+    """A Tencent image call, priced by the Rust cost core: the tokens its usage reports, else each returned image,
+    which is all a deployment that lists only a per-image price bills."""
+    pricing: Final = _tencent_image_token_pricing(model_info)
     rust_cost: Final = _rust_token_image_cost(
         model,
         litellm.LlmProviders.TENCENT.value,
         image_response,
-        row=_deployment_row(model, litellm.LlmProviders.TENCENT.value, deployment_image_token_pricing(model_info)),
-        flat=deployment_prices_per_image_only(model_info),
+        row=_deployment_row(model, litellm.LlmProviders.TENCENT.value, pricing),
+        flat=model_info is not None
+        and model_info.get("output_cost_per_image") is not None
+        and model_info.get("output_cost_per_image_token") is None
+        and model_info.get("output_cost_per_token") is None,
         report_token_cost=report_token_cost,
-        pricing=deployment_image_token_pricing(model_info),
+        pricing=pricing,
     )
     if rust_cost is not None:
         return rust_cost
-    return tencent_image_cost_calculator(model, image_response, model_info, report_token_cost=report_token_cost)
+    return _unpriced_image(model, litellm.LlmProviders.TENCENT.value, image_response, pricing)
+
+
+def _azure_ai_input_cost_per_pixel(resolved: ModelInfo) -> float:
+    deployment_price: Final = get_cost_per_unit(resolved, "input_cost_per_pixel", default_value=None)
+    if deployment_price is not None:
+        return deployment_price
+    model_cost_key: Final = resolved.get("key")
+    shared_entry: Final = litellm.model_cost.get(model_cost_key) if model_cost_key is not None else None
+    if shared_entry is None:
+        return 0.0
+    return shared_entry.get("input_cost_per_pixel") or 0.0
+
+
+def azure_ai_image_cost(
+    model: str,
+    image_response: object,
+    size: str | None = None,
+    n: int | None = None,
+    optional_params: Mapping[str, object] | None = None,
+    model_info: ModelInfo | None = None,
+    *,
+    report_token_cost: ImageTokenCostReporter | None = None,
+) -> float:
+    """An Azure AI image generation, priced by the Rust cost core: the tokens its usage reports, else each requested
+    image, else the pixels of each on a row priced per pixel. 0.0 on a row that lists none of those prices."""
+    provider: Final = litellm.LlmProviders.AZURE_AI.value
+    resolved: Final = resolve_image_model_info(model, provider, model_info)
+    if not isinstance(image_response, ImageResponse):
+        raise ValueError(f"image_response must be of type ImageResponse got type={type(image_response)}")
+    images: Final = n if n is not None else len(image_response.data or ())
+    rust_cost: Final = _rust_first_token_image_cost(
+        model, provider, image_response, model_info, report_token_cost, infer_full_cache_split=True, images=images
+    )
+    if rust_cost is not None:
+        return rust_cost
+    if normalized_image_usage(image_response, resolved, infer_full_cache_split=True) is not None:
+        return _unpriced_image(model, provider, image_response, model_info)
+    output_cost_per_image: Final[float] = resolved.get("output_cost_per_image") or 0.0
+    if output_cost_per_image:
+        return output_cost_per_image * images
+    if not _azure_ai_input_cost_per_pixel(resolved):
+        return 0.0
+    width: Final = optional_params.get("width") if optional_params else None
+    height: Final = optional_params.get("height") if optional_params else None
+    return default_image_cost_calculator(
+        model=resolved.get("key", model),
+        custom_llm_provider=provider,
+        size=f"{width}x{height}"
+        if type(width) is int and type(height) is int and width > 0 and height > 0
+        else size or image_response.size,
+        n=images,
+        model_info=model_info,
+    )
 
 
 def _model_priced_image_cost(
@@ -798,10 +867,6 @@ class CostCalculatorUtils:
         deployment prices all apply while provider logic (token-first billing, grounding surcharges,
         image counting) stays in one place. An unparseable price is logged and ignored.
         """
-        from litellm.cost.image.providers.azure_ai import (
-            cost_calculator as azure_ai_image_cost_calculator,
-        )
-
         resolved_size: Final = (
             size or completion_response.size or _requested_image_size(optional_params) or "1024-x-1024"
         )
@@ -838,24 +903,13 @@ class CostCalculatorUtils:
         elif custom_llm_provider == litellm.LlmProviders.GEMINI.value:
             return gemini_image_cost(model, completion_response, pricing, report_token_cost=report_token_cost)
         elif custom_llm_provider == litellm.LlmProviders.AZURE_AI.value:
-            azure_ai_rust_cost: Final = _rust_first_token_image_cost(
+            return azure_ai_image_cost(
                 model,
-                custom_llm_provider,
                 completion_response,
+                resolved_size,
+                resolved_n,
+                optional_params,
                 pricing,
-                report_token_cost,
-                infer_full_cache_split=True,
-                images=resolved_n,
-            )
-            if azure_ai_rust_cost is not None:
-                return azure_ai_rust_cost
-            return azure_ai_image_cost_calculator(
-                model=model,
-                image_response=completion_response,
-                size=resolved_size,
-                n=resolved_n,
-                optional_params=optional_params,
-                model_info=pricing,
                 report_token_cost=report_token_cost,
             )
         elif custom_llm_provider == litellm.LlmProviders.FAL_AI.value:

@@ -29,10 +29,7 @@ def _call_handler_and_capture_optional_params(thinking=None, **extra_kwargs):
     """
     captured = {}
 
-    with patch(
-        "litellm.llms.anthropic.messages.native.handler."
-        "base_llm_http_handler"
-    ) as mock_handler:
+    with patch("litellm.llms.anthropic.messages.native.handler.base_llm_http_handler") as mock_handler:
         mock_handler.anthropic_messages_handler.return_value = MagicMock()
 
         kwargs = dict(extra_kwargs)

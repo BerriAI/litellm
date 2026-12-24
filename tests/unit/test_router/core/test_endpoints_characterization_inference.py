@@ -513,7 +513,9 @@ CHAT_LATEST_DEPLOYMENTS: Final = (
 
 
 @pytest.mark.parametrize("level", REASONING_EFFORT_ADVERTISEMENT_ORDER)
-@pytest.mark.parametrize(("model", "row", "params"), CHAT_LATEST_DEPLOYMENTS, ids=[d[0] for d in CHAT_LATEST_DEPLOYMENTS])
+@pytest.mark.parametrize(
+    ("model", "row", "params"), CHAT_LATEST_DEPLOYMENTS, ids=[d[0] for d in CHAT_LATEST_DEPLOYMENTS]
+)
 async def test_classifier_call_keeps_only_the_efforts_the_chat_latest_row_lists(
     make_core: MakeCore, host: EndpointHost, model: str, row: str, params: dict[str, object], level: str
 ):
@@ -528,11 +530,16 @@ async def test_classifier_call_keeps_an_effort_the_deployment_itself_lists(make_
     core: Final = make_core(
         model_list=[
             deployment(
-                "g", "d1", model="openai/chat-latest", model_info={"reasoning_effort_levels": list(REASONING_EFFORT_ADVERTISEMENT_ORDER)}
+                "g",
+                "d1",
+                model="openai/chat-latest",
+                model_info={"reasoning_effort_levels": list(REASONING_EFFORT_ADVERTISEMENT_ORDER)},
             )
         ]
     )
-    await core.acompletion(model="g", messages=MESSAGES, reasoning_effort={"effort": "low"}, metadata=dict(CLASSIFIER_METADATA))
+    await core.acompletion(
+        model="g", messages=MESSAGES, reasoning_effort={"effort": "low"}, metadata=dict(CLASSIFIER_METADATA)
+    )
     assert _sent(host)["reasoning_effort"] == {"effort": "low"}
 
 
@@ -579,9 +586,7 @@ async def test_classifier_call_drops_a_reasoning_effort_level_the_deployment_ref
 async def test_classifier_call_keeps_a_reasoning_effort_level_the_deployment_sends(
     make_core: MakeCore, host: EndpointHost, listed: bool, deployment_params: dict[str, object]
 ):
-    level: Final = (
-        _catalog_levels(LEVELED_FOUNDRY_MODEL)[-1] if listed else _unlisted_level(LEVELED_FOUNDRY_MODEL)
-    )
+    level: Final = _catalog_levels(LEVELED_FOUNDRY_MODEL)[-1] if listed else _unlisted_level(LEVELED_FOUNDRY_MODEL)
     core: Final = make_core(model_list=[deployment("g", "d1", model=LEVELED_FOUNDRY_MODEL, **deployment_params)])
     await core.acompletion(
         model="g", messages=MESSAGES, reasoning_effort=level, litellm_metadata=dict(CLASSIFIER_METADATA)

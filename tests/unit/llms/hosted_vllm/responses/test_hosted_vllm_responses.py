@@ -228,7 +228,9 @@ def test_hosted_vllm_responses_folds_a_later_developer_item_into_instructions_fo
 
 
 @respx.mock
-def test_hosted_vllm_responses_folds_for_a_deployment_declared_system_first_and_sends_a_closing_developer_as_user() -> None:
+def test_hosted_vllm_responses_folds_for_a_deployment_declared_system_first_and_sends_a_closing_developer_as_user() -> (
+    None
+):
     assistant_turn: Final = {"type": "message", "role": "assistant", "content": "Paris"}
     route: Final = _vllm_responses_route("PONG")
     litellm.responses(
@@ -263,7 +265,9 @@ def test_hosted_vllm_responses_forwards_a_later_developer_item_in_place_for_an_u
 
 
 @respx.mock
-def test_hosted_vllm_responses_forwards_a_developer_item_without_content_on_a_deployment_declared_system_first() -> None:
+def test_hosted_vllm_responses_forwards_a_developer_item_without_content_on_a_deployment_declared_system_first() -> (
+    None
+):
     route: Final = _vllm_responses_route("Paris")
     input_items: Final = (
         {"role": "user", "content": "What is the capital of France?"},
@@ -287,7 +291,11 @@ _FUNCTION_CALL_ITEM: Final = {"type": "function_call", "call_id": "call_1", "nam
 _FUNCTION_CALL_OUTPUT_ITEM: Final = {"type": "function_call_output", "call_id": "call_1", "output": "21C"}
 _CUSTOM_TOOL_CALL_ITEM: Final = {"type": "custom_tool_call", "call_id": "call_2", "name": "apply_patch", "input": "*"}
 _CUSTOM_TOOL_CALL_OUTPUT_ITEM: Final = {"type": "custom_tool_call_output", "call_id": "call_2", "output": "Done"}
-_REFERENCE_IMAGE_PART: Final = {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo=", "detail": "auto"}
+_REFERENCE_IMAGE_PART: Final = {
+    "type": "input_image",
+    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+    "detail": "auto",
+}
 
 
 def _reminder_as_user_item(*parts: Mapping[str, object]) -> Mapping[str, object]:

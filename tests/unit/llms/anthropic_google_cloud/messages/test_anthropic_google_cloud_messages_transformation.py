@@ -65,9 +65,9 @@ async def test_async_auth_mints_the_google_token_off_the_blocking_path() -> None
         api_key=None,
     )
 
-    assert {name.lower(): value for name, value in headers.items() if name.lower() in ("authorization", "x-api-key")} == {
-        "authorization": f"Bearer {MINTED_ASYNC_TOKEN}"
-    }
+    assert {
+        name.lower(): value for name, value in headers.items() if name.lower() in ("authorization", "x-api-key")
+    } == {"authorization": f"Bearer {MINTED_ASYNC_TOKEN}"}
     assert invoke_base == INVOKE_BASE.replace(PROJECT, "project-of-the-credentials")
 
 

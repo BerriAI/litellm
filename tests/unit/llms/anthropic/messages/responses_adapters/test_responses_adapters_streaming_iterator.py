@@ -50,7 +50,9 @@ from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
 
 def _process_all(events: list, web_search_requested: bool = False) -> list:
-    wrapper = AnthropicResponsesStreamWrapper(responses_stream=None, model="m", web_search_requested=web_search_requested)
+    wrapper = AnthropicResponsesStreamWrapper(
+        responses_stream=None, model="m", web_search_requested=web_search_requested
+    )
     for event in events:
         wrapper._process_event(event)
     return list(wrapper._chunk_queue)
@@ -1738,7 +1740,9 @@ def test_a_search_relayed_from_the_chat_completions_bridge_comes_back_as_search_
             responses_stream=provider_stream, model="m", web_search_requested=True
         ).async_anthropic_sse_wrapper()
         frames: Final = b"".join([frame async for frame in sse]).decode()
-        return tuple(json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: "))
+        return tuple(
+            json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: ")
+        )
 
     events: Final = asyncio.run(_relayed_events())
     block_types: Final = [event["content_block"]["type"] for event in events if event["type"] == "content_block_start"]

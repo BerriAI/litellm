@@ -76,18 +76,14 @@ class TestCheckResponsesCost:
         assert checker.llm_router == mock_llm_router
 
     @pytest.mark.asyncio
-    async def test_check_responses_cost_no_jobs(
-        self, mock_proxy_logging_obj, mock_prisma_client, mock_llm_router
-    ):
+    async def test_check_responses_cost_no_jobs(self, mock_proxy_logging_obj, mock_prisma_client, mock_llm_router):
         """Test polling when there are no jobs"""
         from litellm_enterprise.proxy.common_utils.check_responses_cost import (
             CheckResponsesCost,
         )
 
         # Mock find_many to return empty list
-        mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(
-            return_value=[]
-        )
+        mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(return_value=[])
 
         checker = CheckResponsesCost(
             proxy_logging_obj=mock_proxy_logging_obj,
@@ -125,9 +121,7 @@ class TestCheckResponsesCost:
         mock_job.file_object = {"model": "gpt-4o", "id": "resp_test_id"}
 
         # Mock find_many to return the job
-        mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(
-            return_value=[mock_job]
-        )
+        mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(return_value=[mock_job])
 
         mock_prisma_client.db.litellm_managedobjecttable.update_many = AsyncMock(return_value=1)
 
@@ -159,14 +153,8 @@ class TestCheckResponsesCost:
 
             # Verify update_many was called to mark job as completed
             # (stale cleanup also calls update_many, so check the specific completion call)
-            update_many_calls = (
-                mock_prisma_client.db.litellm_managedobjecttable.update_many.call_args_list
-            )
-            completion_calls = [
-                c
-                for c in update_many_calls
-                if c.kwargs.get("where", {}).get("id") is not None
-            ]
+            update_many_calls = mock_prisma_client.db.litellm_managedobjecttable.update_many.call_args_list
+            completion_calls = [c for c in update_many_calls if c.kwargs.get("where", {}).get("id") is not None]
             assert len(completion_calls) == 1
             assert completion_calls[0].kwargs["where"] == {
                 "id": "job-123",
@@ -190,9 +178,7 @@ class TestCheckResponsesCost:
         mock_job.created_by = "test-user"
         mock_job.file_object = {"model": "gpt-4o", "id": "resp_failed"}
 
-        mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(
-            return_value=[mock_job]
-        )
+        mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(return_value=[mock_job])
         mock_prisma_client.db.litellm_managedobjecttable.update_many = AsyncMock()
 
         # Create a failed response
@@ -218,14 +204,8 @@ class TestCheckResponsesCost:
 
             # Verify job was marked as completed even though it failed
             # (stale cleanup also calls update_many, so check the specific completion call)
-            update_many_calls = (
-                mock_prisma_client.db.litellm_managedobjecttable.update_many.call_args_list
-            )
-            completion_calls = [
-                c
-                for c in update_many_calls
-                if c.kwargs.get("where", {}).get("id") is not None
-            ]
+            update_many_calls = mock_prisma_client.db.litellm_managedobjecttable.update_many.call_args_list
+            completion_calls = [c for c in update_many_calls if c.kwargs.get("where", {}).get("id") is not None]
             assert len(completion_calls) == 1
 
     @pytest.mark.asyncio
@@ -243,9 +223,7 @@ class TestCheckResponsesCost:
         mock_job.unified_object_id = "resp_in_progress"
         mock_job.created_by = "test-user"
 
-        mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(
-            return_value=[mock_job]
-        )
+        mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(return_value=[mock_job])
         mock_prisma_client.db.litellm_managedobjecttable.update_many = AsyncMock()
 
         # Create an in-progress response
@@ -271,14 +249,8 @@ class TestCheckResponsesCost:
 
             # Verify no completion update_many was called (job still in progress)
             # (stale cleanup may still call update_many, so filter for completion calls)
-            update_many_calls = (
-                mock_prisma_client.db.litellm_managedobjecttable.update_many.call_args_list
-            )
-            completion_calls = [
-                c
-                for c in update_many_calls
-                if c.kwargs.get("where", {}).get("id") is not None
-            ]
+            update_many_calls = mock_prisma_client.db.litellm_managedobjecttable.update_many.call_args_list
+            completion_calls = [c for c in update_many_calls if c.kwargs.get("where", {}).get("id") is not None]
             assert len(completion_calls) == 0
 
     @pytest.mark.asyncio
@@ -296,9 +268,7 @@ class TestCheckResponsesCost:
         mock_job.unified_object_id = "resp_error"
         mock_job.created_by = "test-user"
 
-        mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(
-            return_value=[mock_job]
-        )
+        mock_prisma_client.db.litellm_managedobjecttable.find_many = AsyncMock(return_value=[mock_job])
         mock_prisma_client.db.litellm_managedobjecttable.update_many = AsyncMock()
 
         checker = CheckResponsesCost(
@@ -318,12 +288,6 @@ class TestCheckResponsesCost:
 
             # Verify no completion update_many was called (error occurred)
             # (stale cleanup may still call update_many, so filter for completion calls)
-            update_many_calls = (
-                mock_prisma_client.db.litellm_managedobjecttable.update_many.call_args_list
-            )
-            completion_calls = [
-                c
-                for c in update_many_calls
-                if c.kwargs.get("where", {}).get("id") is not None
-            ]
+            update_many_calls = mock_prisma_client.db.litellm_managedobjecttable.update_many.call_args_list
+            completion_calls = [c for c in update_many_calls if c.kwargs.get("where", {}).get("id") is not None]
             assert len(completion_calls) == 0

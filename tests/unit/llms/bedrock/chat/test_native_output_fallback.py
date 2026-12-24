@@ -823,8 +823,9 @@ def test_retry_pre_call_refreshes_attempt_target_and_start_time() -> None:
     assert logging_obj.model_call_details["litellm_params"]["api_base"] == converse_url
     assert logging_obj.model_call_details["first_api_call_start_time"] == initial_start
     assert logging_obj.model_call_details["api_call_start_time"] != initial_start
-    assert logging_obj.model_call_details["current_attempt_api_call_start_time"] == (
-        logging_obj.model_call_details["api_call_start_time"]
+    assert (
+        logging_obj.model_call_details["current_attempt_api_call_start_time"]
+        == (logging_obj.model_call_details["api_call_start_time"])
     )
 
 

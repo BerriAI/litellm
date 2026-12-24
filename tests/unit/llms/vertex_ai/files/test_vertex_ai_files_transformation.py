@@ -3734,7 +3734,11 @@ def _claude_function_result_image_entry(url: str) -> dict[str, object]:
 
 def _claude_responses_image_entry() -> dict[str, object]:
     image: Final = {"type": "input_image", "image_url": _CLAUDE_MEDIA_URL}
-    body: Final = {"model": "claude-sonnet-4-6", "max_output_tokens": 5, "input": [{"role": "user", "content": [image]}]}
+    body: Final = {
+        "model": "claude-sonnet-4-6",
+        "max_output_tokens": 5,
+        "input": [{"role": "user", "content": [image]}],
+    }
     return _responses_entry(body, custom_id="r2")
 
 

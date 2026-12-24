@@ -71,7 +71,9 @@ def test_image_generation_goes_to_the_model_id_arn_region_over_the_model_path_re
     monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
     monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
     route = respx_mock.post(
-        re.compile(r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A[^/]+/invoke")
+        re.compile(
+            r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A[^/]+/invoke"
+        )
     ).mock(return_value=httpx.Response(200, json={"images": ["aW1hZ2U="]}))
 
     response = litellm.image_generation(

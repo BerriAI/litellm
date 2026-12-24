@@ -1898,7 +1898,9 @@ async def test_encrypted_content_affinity_pins_anthropic_messages_replayed_throu
 
 
 def _bridge_replayed_anthropic_messages(minted_by: str, turn_settings: str = "") -> list:
-    wrapped = turn_settings + ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id("gAAAAA_turn_one", minted_by)
+    wrapped = turn_settings + ResponsesAPIRequestUtils.wrap_encrypted_content_with_model_id(
+        "gAAAAA_turn_one", minted_by
+    )
     return [
         {"role": "user", "content": "Solve the zebra puzzle"},
         {

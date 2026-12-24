@@ -923,9 +923,7 @@ async def test_headers_read_before_the_last_fallbacks_first_frame_name_the_last_
 async def test_a_bridged_context_window_error_frame_before_content_falls_back_through_the_regular_chain(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    host.answer(
-        "openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a"))
-    )
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a")))
     host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP))
     core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=0)
     frames = await collect_bytes(await open_stream(core))
@@ -944,9 +942,7 @@ async def test_a_bridged_context_window_error_frame_before_content_falls_back_th
 async def test_a_bridged_context_window_error_frame_is_forwarded_when_its_chain_has_no_target_to_run(
     settings: dict[str, object], make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    host.answer(
-        "openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a"))
-    )
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a")))
     host.answer("openai/b", fallback_ok())
     core = make_core(model_list=GROUPS_AB, num_retries=0, **settings)
     frames = await collect_bytes(await open_stream(core))
@@ -971,9 +967,7 @@ async def test_a_raised_error_before_content_keeps_its_message_start_when_only_a
 async def test_a_bridged_context_window_error_frame_is_forwarded_when_only_a_content_policy_chain_is_set(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    host.answer(
-        "openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a"))
-    )
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, CONTEXT_WINDOW_FRAME, stream_failure=context_window("a")))
     host.answer("openai/b", fallback_ok())
     core = make_core(model_list=GROUPS_AB, content_policy_fallbacks=[{"a": ["b"]}], num_retries=0)
     frames = await collect_bytes(await open_stream(core))

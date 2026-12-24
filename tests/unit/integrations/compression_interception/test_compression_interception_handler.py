@@ -118,9 +118,7 @@ async def test_pre_call_hook_compresses_messages_and_injects_tool(monkeypatch):
         ],
     }
 
-    result = await logger.async_pre_call_deployment_hook(
-        kwargs=kwargs, call_type=CallTypes.anthropic_messages
-    )
+    result = await logger.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.anthropic_messages)
 
     assert result is not None
     assert result["messages"] == compressed_result["messages"]
@@ -162,9 +160,7 @@ async def test_pre_call_hook_below_trigger_does_not_inject_empty_tools(monkeypat
         "messages": original_messages,
     }
 
-    result = await logger.async_pre_call_deployment_hook(
-        kwargs=kwargs, call_type=CallTypes.anthropic_messages
-    )
+    result = await logger.async_pre_call_deployment_hook(kwargs=kwargs, call_type=CallTypes.anthropic_messages)
 
     assert result is not None
     # Original request had no ``tools`` — skipped compression must leave it that way.
@@ -223,9 +219,7 @@ async def test_build_agentic_loop_plan_returns_request_patch():
 
     logging_obj = MagicMock()
     logging_obj.litellm_call_id = call_id
-    logging_obj.model_call_details = {
-        "agentic_loop_params": {"model": "bedrock/invoke/claude-3-5-sonnet"}
-    }
+    logging_obj.model_call_details = {"agentic_loop_params": {"model": "bedrock/invoke/claude-3-5-sonnet"}}
 
     plan = await logger.async_build_agentic_loop_plan(
         tools={
@@ -399,8 +393,7 @@ async def test_build_agentic_loop_plan_missing_key_fallback():
 
     assert plan.request_patch is not None
     assert (
-        plan.request_patch.messages[-1]["content"][0]["content"]
-        == "[compressed content key 'not_found.py' not found]"
+        plan.request_patch.messages[-1]["content"][0]["content"] == "[compressed content key 'not_found.py' not found]"
     )
 
 
@@ -618,7 +611,10 @@ async def test_pre_call_hook_counts_tokens_off_the_event_loop():
         (
             {
                 "type": "allowed_tools",
-                "allowed_tools": {"mode": "auto", "tools": [{"type": "function", "function": {"name": "existing_tool"}}]},
+                "allowed_tools": {
+                    "mode": "auto",
+                    "tools": [{"type": "function", "function": {"name": "existing_tool"}}],
+                },
             },
             {"type": "function", "function": {"name": "litellm_content_retrieve"}},
         ),
@@ -751,7 +747,11 @@ def _quote_round(turn: int, words: int, thinking: bool = True) -> tuple[dict[str
         {
             "role": "user",
             "content": [
-                {"type": "tool_result", "tool_use_id": f"toolu_{turn}", "content": f"Lane {turn} pallet quote. " * words}
+                {
+                    "type": "tool_result",
+                    "tool_use_id": f"toolu_{turn}",
+                    "content": f"Lane {turn} pallet quote. " * words,
+                }
             ],
         },
     )
@@ -768,10 +768,13 @@ def _replayed_signatures(messages: list[dict[str, object]]) -> Iterator[tuple[in
 
 
 def _replays_against_another_history(
-    request: tuple[list[dict[str, object]], object], produced_after: Mapping[object, tuple[list[dict[str, object]], object]]
+    request: tuple[list[dict[str, object]], object],
+    produced_after: Mapping[object, tuple[list[dict[str, object]], object]],
 ) -> bool:
     messages, tools = request
-    return any((messages[:index], tools) != produced_after[signature] for index, signature in _replayed_signatures(messages))
+    return any(
+        (messages[:index], tools) != produced_after[signature] for index, signature in _replayed_signatures(messages)
+    )
 
 
 @pytest.mark.asyncio
@@ -793,7 +796,9 @@ async def test_session_whose_thinking_was_dropped_never_replays_it_against_anoth
         )
         for length in (1, 3, 5, 7)
     ]
-    sent: Final = [(_MESSAGES.validate_python(request["messages"]), request["tools"]) for request in requests if request]
+    sent: Final = [
+        (_MESSAGES.validate_python(request["messages"]), request["tools"]) for request in requests if request
+    ]
     produced_after: Final = {f"sig-{turn}": sent[turn - 1] for turn in (1, 2, 3)}
 
     assert len(sent) == 4

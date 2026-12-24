@@ -228,12 +228,18 @@ async def test_sync_alert_failure_preserves_the_native_budget_refusal(store: Spe
     store.set_local(TEAM, 10.0)
     callback: Final = MagicMock(side_effect=RuntimeError("dispatch unavailable"))
     counter: Final = {
-        "counter_key": TEAM, "max_budget": 10.0, "fallback_spend": 0.0, "entity_type": "Team", "entity_id": "team-1",
+        "counter_key": TEAM,
+        "max_budget": 10.0,
+        "fallback_spend": 0.0,
+        "entity_type": "Team",
+        "entity_id": "team-1",
     }
     with pytest.raises(litellm.BudgetExceededError) as denial:
         await native_budgets.reserve_native(
             {"counters": (counter,), "reservation_cost": 2.0, "input_cost": 0.0, "status_code": 400},
-            UserAPIKeyAuth(), {}, on_refusal=callback,
+            UserAPIKeyAuth(),
+            {},
+            on_refusal=callback,
         )
     callback.assert_called_once_with(BudgetRefusal(counter_key=TEAM, observed_spend=10.0, estimate_only=False))
     assert (denial.value.current_cost, denial.value.max_budget) == (12.0, 10.0)

@@ -320,7 +320,9 @@ def test_a_jsonrpc_refusal_answers_its_status_without_the_headers_http_cannot_ca
     app: Final = FastAPI()
     app.include_router(router)
 
-    response: Final = TestClient(app).post("/a2a/busy", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"})
+    response: Final = TestClient(app).post(
+        "/a2a/busy", json={"jsonrpc": "2.0", "id": "req-1", "method": "message/send"}
+    )
 
     assert response.status_code == 429
     assert response.headers["retry-after"] == "3"
@@ -1439,7 +1441,9 @@ async def _frames_after_a_mid_reply_block(
     )
 
 
-async def _resubscribe_frames(guardrail: CustomLogger, event_result: Callable[[str], object]) -> list[Mapping[str, object]]:
+async def _resubscribe_frames(
+    guardrail: CustomLogger, event_result: Callable[[str], object]
+) -> list[Mapping[str, object]]:
     agent_events: Final = tuple(
         {"jsonrpc": "2.0", "id": "req-1", "result": event_result(text)} for text in ("I love kum", "quat", " pizza")
     )

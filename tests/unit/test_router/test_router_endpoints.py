@@ -896,7 +896,10 @@ def _oidc_env_router(monkeypatch: pytest.MonkeyPatch) -> Router:
                 "model_name": "batch-group",
                 "litellm_params": {"model": "openai/gpt-5.5", "api_key": "oidc/env/QA_BATCH_OIDC_KEY"},
             },
-            {"model_name": "batch-wild/*", "litellm_params": {"model": "openai/*", "api_key": "oidc/env/QA_BATCH_OIDC_KEY"}},
+            {
+                "model_name": "batch-wild/*",
+                "litellm_params": {"model": "openai/*", "api_key": "oidc/env/QA_BATCH_OIDC_KEY"},
+            },
         ]
     )
 
@@ -941,6 +944,8 @@ async def test_wildcard_credentials_send_the_secret_an_admin_oidc_reference_poin
         retrieved = upstream.get("https://api.openai.com/v1/batches/batch_abc").mock(
             return_value=httpx.Response(200, json=_BATCH)
         )
-        await litellm.aretrieve_batch(batch_id="batch_abc", custom_llm_provider="openai", api_key=credentials["api_key"])
+        await litellm.aretrieve_batch(
+            batch_id="batch_abc", custom_llm_provider="openai", api_key=credentials["api_key"]
+        )
 
     assert retrieved.calls.last.request.headers["authorization"] == "Bearer resolved-batch-key"

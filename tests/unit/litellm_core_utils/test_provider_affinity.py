@@ -222,11 +222,8 @@ def test_add_provider_affinity_header_does_nothing_without_config_or_session():
 
 
 def test_add_provider_affinity_header_leaves_a_provider_owned_header_to_the_provider():
-    assert (
-        add_provider_affinity_header(
-            headers={"x-trace": "t-1"},
-            litellm_params={"litellm_session_id": "s-1", "provider_affinity_header": "Anthropic-Version"},
-            provider_owned_headers=frozenset({"anthropic-version"}),
-        )
-        == {"x-trace": "t-1"}
-    )
+    assert add_provider_affinity_header(
+        headers={"x-trace": "t-1"},
+        litellm_params={"litellm_session_id": "s-1", "provider_affinity_header": "Anthropic-Version"},
+        provider_owned_headers=frozenset({"anthropic-version"}),
+    ) == {"x-trace": "t-1"}

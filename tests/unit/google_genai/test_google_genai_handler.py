@@ -115,7 +115,6 @@ async def test_bridged_stream_generate_content_sends_no_cost_headers_before_the_
     assert float(response.headers["x-litellm-key-spend"]) == 0.0
 
 
-
 @pytest.mark.asyncio
 async def test_bridged_sdk_stream_supports_async_generator_protocol(_httpx_transport: None):
     from collections.abc import AsyncGenerator
@@ -140,6 +139,7 @@ async def test_bridged_sdk_stream_supports_async_generator_protocol(_httpx_trans
             await stream.athrow(RuntimeError("caller stopped"))
         with pytest.raises(StopAsyncIteration):
             await stream.__anext__()
+
 
 def test_stream_transformation_error_sync():
     """

@@ -32,9 +32,7 @@ class GoogleTokens:
     token: str = MINTED_TOKEN
     credentials_project: str | None = "project-of-the-credentials"
 
-    def get_access_token(
-        self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None
-    ) -> tuple[str, str]:
+    def get_access_token(self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None) -> tuple[str, str]:
         return self.token, resolved_project(project_id, self.credentials_project)
 
     async def get_access_token_async(
@@ -48,9 +46,7 @@ class AsyncOnlyGoogleTokens:
     token: str = MINTED_ASYNC_TOKEN
     credentials_project: str | None = "project-of-the-credentials"
 
-    def get_access_token(
-        self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None
-    ) -> tuple[str, str]:
+    def get_access_token(self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None) -> tuple[str, str]:
         raise AssertionError("a blocking token mint ran on the event loop")
 
     async def get_access_token_async(
@@ -61,9 +57,7 @@ class AsyncOnlyGoogleTokens:
 
 @dataclass(frozen=True, slots=True)
 class NoGoogleTokens:
-    def get_access_token(
-        self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None
-    ) -> tuple[str, str]:
+    def get_access_token(self, credentials: VERTEX_CREDENTIALS_TYPES | None, project_id: str | None) -> tuple[str, str]:
         raise AssertionError("minted a Google token from the proxy's credentials")
 
     async def get_access_token_async(
@@ -98,7 +92,11 @@ TEXT_STREAM: Final = _sse(
         {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
         {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
         {"type": "content_block_stop", "index": 0},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 3}},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": 3},
+        },
         {"type": "message_stop"},
     )
 )
@@ -119,7 +117,11 @@ def tool_call_stream(tool_name: str) -> bytes:
                 "delta": {"type": "input_json_delta", "partial_json": '{"city": "Paris"}'},
             },
             {"type": "content_block_stop", "index": 0},
-            {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 9}},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                "usage": {"output_tokens": 9},
+            },
             {"type": "message_stop"},
         )
     )

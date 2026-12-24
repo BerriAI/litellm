@@ -1500,7 +1500,9 @@ def _last_delta_types_per_thinking_block(events: List[dict]) -> Tuple[str, ...]:
 
 async def _events_for(chunks: Sequence[MagicMock], is_async: bool) -> List[dict]:
     if is_async:
-        return await _drain_async(AnthropicStreamWrapper(completion_stream=_AsyncStream(list(chunks)), model="mistral-x"))
+        return await _drain_async(
+            AnthropicStreamWrapper(completion_stream=_AsyncStream(list(chunks)), model="mistral-x")
+        )
     return _drain_sync(AnthropicStreamWrapper(completion_stream=iter(chunks), model="mistral-x"))
 
 
@@ -1630,7 +1632,11 @@ _OPENROUTER_MULTIPLY_TOOL_CALL_LINES: Final = (
         }
     ),
     _openrouter_sse_line(
-        {"content": None, "role": "assistant", "tool_calls": [{"index": 0, "function": {"arguments": '{"a": 17, "b": 23}'}}]}
+        {
+            "content": None,
+            "role": "assistant",
+            "tool_calls": [{"index": 0, "function": {"arguments": '{"a": 17, "b": 23}'}}],
+        }
     ),
     _openrouter_sse_line({"content": "", "role": "assistant", "reasoning": None}, finish_reason="tool_calls"),
     "data: [DONE]",
@@ -1717,13 +1723,18 @@ async def test_openrouter_reasoning_details_piece_before_tool_call_opens_no_extr
         "thinking",
         "tool_use",
     ]
-    assert _thinking_blocks_as_accumulated(events) == (_AccumulatedThinking(thinking="I need to multiply.", signature=""),)
+    assert _thinking_blocks_as_accumulated(events) == (
+        _AccumulatedThinking(thinking="I need to multiply.", signature=""),
+    )
     assert _signature_deltas(events) == [""]
-    assert "".join(
-        event["delta"]["partial_json"]
-        for event in events
-        if event.get("type") == "content_block_delta" and event["delta"]["type"] == "input_json_delta"
-    ) == '{"a": 17, "b": 23}'
+    assert (
+        "".join(
+            event["delta"]["partial_json"]
+            for event in events
+            if event.get("type") == "content_block_delta" and event["delta"]["type"] == "input_json_delta"
+        )
+        == '{"a": 17, "b": 23}'
+    )
     _assert_deltas_match_their_block_type(events)
 
 
@@ -1738,7 +1749,9 @@ _OPENROUTER_SIGNATURE_BUNDLED_WITH_ANOTHER_PAYLOAD_STREAMS: Final = MappingProxy
     {
         "signature-with-answer-text": (
             _openrouter_reasoning_text_line("anthropic-claude-v1"),
-            _openrouter_sse_line({"content": "The answer is 391.", "reasoning_details": [_OPENROUTER_SIGNATURE_DETAIL]}),
+            _openrouter_sse_line(
+                {"content": "The answer is 391.", "reasoning_details": [_OPENROUTER_SIGNATURE_DETAIL]}
+            ),
             _openrouter_sse_line({"content": ""}, finish_reason="stop"),
             "data: [DONE]",
         ),
@@ -1788,7 +1801,9 @@ async def test_openrouter_signature_bundled_with_another_payload_keeps_that_payl
         "thinking",
         "text",
     ]
-    assert _thinking_blocks_as_accumulated(events) == (_AccumulatedThinking(thinking="I need to multiply.", signature=""),)
+    assert _thinking_blocks_as_accumulated(events) == (
+        _AccumulatedThinking(thinking="I need to multiply.", signature=""),
+    )
     assert "".join(_text_deltas(events)) == "The answer is 391."
     assert [event["delta"]["stop_reason"] for event in events if event.get("type") == "message_delta"] == ["end_turn"]
     _assert_deltas_match_their_block_type(events)

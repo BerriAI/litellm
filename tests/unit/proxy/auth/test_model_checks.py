@@ -197,7 +197,10 @@ def test_get_team_models_drops_group_name_that_is_not_a_deployed_model():
 
 @pytest.mark.parametrize(
     ("proxy_model_list", "resolved"),
-    [(["beta-models", "member-a", "unrelated"], ["beta-models", "member-a"]), (["member-a", "unrelated"], ["member-a"])],
+    [
+        (["beta-models", "member-a", "unrelated"], ["beta-models", "member-a"]),
+        (["member-a", "unrelated"], ["member-a"]),
+    ],
     ids=["group-name-is-also-deployed", "group-name-is-not-deployed"],
 )
 def test_get_team_models_resolves_the_same_names_from_a_prebuilt_deployed_name_set(

@@ -201,9 +201,7 @@ class TestA2AGuardrailHandlerOutputResponse:
         assert processed.hidden_params == {"response_cost": 0.25}
 
     async def test_the_send_reply_the_success_log_holds_carries_the_guardrailed_text(self):
-        reply_held_for_logging: Final = LiteLLMSendMessageResponse(
-            id="req-1", result=json.loads(json.dumps(SSN_REPLY))
-        )
+        reply_held_for_logging: Final = LiteLLMSendMessageResponse(id="req-1", result=json.loads(json.dumps(SSN_REPLY)))
 
         await A2AGuardrailHandler().process_output_response(
             reply_held_for_logging, _MaskingGuardrail(guardrail_name="mask-ssn")
@@ -392,9 +390,7 @@ class TestA2AGuardrailHandlerInputMessages:
     async def test_a_number_sent_in_its_own_text_part_is_blocked_by_a_word_boundary_pattern(
         self, kind: Mapping[str, str]
     ):
-        request: Final = _send_request(
-            {**kind, "text": "Repeat back my SSN which is"}, {**kind, "text": "123-45-6789"}
-        )
+        request: Final = _send_request({**kind, "text": "Repeat back my SSN which is"}, {**kind, "text": "123-45-6789"})
 
         with pytest.raises(HTTPException) as blocked:
             await A2AGuardrailHandler().process_input_messages(request, _ssn_blocker(GuardrailEventHooks.pre_call))

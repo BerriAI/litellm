@@ -287,6 +287,7 @@ async def test_post_call_stream_guardrail_blocks_anthropic_messages_stream(monke
     from fastapi import HTTPException
 
     from litellm.caching.caching import DualCache
+
     guardrail = _content_filter_guardrail("BLOCK")
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
@@ -302,6 +303,7 @@ async def test_post_call_stream_guardrail_blocks_anthropic_messages_stream(monke
             yield chunk
 
     delivered = []
+
     async def _drain():
         async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
             response=fake_stream(),
@@ -916,12 +918,8 @@ async def test_post_call_stream_guardrail_keeps_own_iterator_on_chat_completions
     proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
 
     async def fake_stream():
-        yield ModelResponseStream(
-            choices=[StreamingChoices(index=0, delta=Delta(content="the zebra runs"))]
-        )
-        yield ModelResponseStream(
-            choices=[StreamingChoices(index=0, delta=Delta(content=""), finish_reason="stop")]
-        )
+        yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content="the zebra runs"))])
+        yield ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=""), finish_reason="stop")])
 
     delivered_text = ""
     async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
@@ -1498,6 +1496,7 @@ async def test_post_call_stream_guardrail_reroutes_inherited_apply_guardrail(mon
             yield chunk
 
     delivered = []
+
     async def _drain():
         async for chunk in proxy_logging.async_post_call_streaming_iterator_hook(
             response=fake_stream(),
@@ -1538,9 +1537,7 @@ async def test_post_call_stream_masking_guardrail_keeps_own_iterator_on_anthropi
             async for item in response:
                 yield item
 
-    guardrail = _content_filter_guardrail(
-        "BLOCK", guardrail_cls=_MasksViaOwnRawStreamHook, mask_response_content=True
-    )
+    guardrail = _content_filter_guardrail("BLOCK", guardrail_cls=_MasksViaOwnRawStreamHook, mask_response_content=True)
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
 
     proxy_logging = ProxyLogging(user_api_key_cache=DualCache())

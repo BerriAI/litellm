@@ -417,4 +417,3 @@ async def test_concurrent_aclose_closes_google_genai_response_and_cleanup_once()
     await asyncio.gather(first, second)
 
     assert events == ["response_aclose_start", "response_aclose_end", "cleanup_aclose"]
-

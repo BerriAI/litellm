@@ -68,7 +68,9 @@ UNKNOWN_APP_ID: Final = "0df4bef9-9ef2-4fb3-b2c9-24cea8d3b9e5"
 
 
 def _app_named(check: Mapping[str, object]) -> object:
-    params: Final = TypeAdapter(dict[str, object]).validate_python(check.get("additional_provider_specific_params") or {})
+    params: Final = TypeAdapter(dict[str, object]).validate_python(
+        check.get("additional_provider_specific_params") or {}
+    )
     headers: Final = TypeAdapter(dict[str, str]).validate_python(check.get("request_headers") or {})
     return params.get("realm_app_id") or headers.get("x-realm-appid")
 
@@ -101,7 +103,11 @@ class _RealmLabsService:
         if blocked_reason is not None:
             return httpx.Response(
                 HTTPStatus.OK,
-                json={"action": "BLOCKED", "blocked_reason": blocked_reason, "enforcement_time_per_policy": APP_POLICIES},
+                json={
+                    "action": "BLOCKED",
+                    "blocked_reason": blocked_reason,
+                    "enforcement_time_per_policy": APP_POLICIES,
+                },
             )
         answer: Final = {
             "action": "NONE" if _rewritten(checked) == checked else "GUARDRAIL_INTERVENED",
@@ -348,7 +354,9 @@ async def test_app_the_config_names_with_a_number_refuses_the_request_without_as
         service.respond, CONFIG_WITHOUT_APP_SETTINGS + "  additional_provider_specific_params: {realm_app_id: 8841}\n"
     )
 
-    with pytest.raises(GuardrailRaisedException, match=r"^Guardrail 'realmguard' needs realm_app_id to be a string, not int"):
+    with pytest.raises(
+        GuardrailRaisedException, match=r"^Guardrail 'realmguard' needs realm_app_id to be a string, not int"
+    ):
         await CHAT.pre_call(CHAT.request("Is invoice 8841 paid?"))
 
     assert service.checks == ()
@@ -362,7 +370,9 @@ async def test_app_a_request_names_with_a_list_refuses_the_request_without_askin
     _customer_guardrail(service.respond, CONFIG_WITHOUT_APP_SETTINGS)
     requested: Final = {"realm_app_id": [APP_ID]}
 
-    with pytest.raises(GuardrailRaisedException, match=r"^Guardrail 'realmguard' needs realm_app_id to be a string, not list"):
+    with pytest.raises(
+        GuardrailRaisedException, match=r"^Guardrail 'realmguard' needs realm_app_id to be a string, not list"
+    ):
         await CHAT.pre_call(
             {**CHAT.request("Is invoice 8841 paid?"), "guardrails": [{"realmguard": {"extra_body": requested}}]}
         )
@@ -817,7 +827,9 @@ async def test_streamed_tool_use_the_service_leaves_alone_reaches_the_client_on_
         ]
     )
 
-    events: Final = [json.loads(line.removeprefix("data: ")) for line in streamed.splitlines() if line.startswith("data: ")]
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in streamed.splitlines() if line.startswith("data: ")
+    ]
     tool_input: Final = "".join(
         event["delta"]["partial_json"] for event in events if event["type"] == "content_block_delta"
     )

@@ -418,7 +418,6 @@ def test_additional_drop_params_drop_gnani_fields_and_never_reach_gnani(respx_mo
     }
 
 
-
 @pytest.mark.parametrize(
     ("model", "params", "sent"),
     [
@@ -441,7 +440,6 @@ def test_additional_drop_params_drop_fields_litellm_maps_or_unpacks(
     litellm.transcription(model=model, file=_AUDIO, api_key="test", api_base=_BASE, **params)
     form: Final = _form(route.calls.last.request)
     assert {key: value for key, value in form.items() if key not in ("model", "language_code", "audio_file")} == sent
-
 
 
 def test_prisma_v3_sends_phrase_digit_and_punctuation_keywords_as_keyterms(respx_mock: MockRouter) -> None:
@@ -628,7 +626,6 @@ def test_cost_map_flag_gives_a_new_model_prisma_v25_fields(
     }
 
 
-
 @pytest.mark.asyncio
 async def test_priced_deployment_keeps_prisma_v25_fields_when_the_cost_map_lacks_gnani(
     respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch
@@ -660,6 +657,7 @@ async def test_priced_deployment_keeps_prisma_v25_fields_when_the_cost_map_lacks
         "bias_score": b"1.0",
         "audio_file": _AUDIO[1],
     }
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

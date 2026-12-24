@@ -82,8 +82,7 @@ def test_forwarder_adds_key_only_upstream_and_preserves_google_header_and_sse():
 )
 def test_forwarder_rejects_disallowed_local_requests(path, headers, status):
     raw = (
-        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n"
-        f"Authorization: Bearer {uuid4().hex}\r\n{headers}\r\n"
+        f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nAuthorization: Bearer {uuid4().hex}\r\n{headers}\r\n"
     ).encode()
     upstream = Mock(spec=httpx.Client)
 

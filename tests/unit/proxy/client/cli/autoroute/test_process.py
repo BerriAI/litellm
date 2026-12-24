@@ -231,9 +231,7 @@ class TestLaunchProxy:
 
         proxy_folder = mock_popen.call_args.kwargs["cwd"]
         proxy_environment = mock_popen.call_args.kwargs.get("env", os.environ)
-        assert [
-            os.path.normpath(proxy_folder / entry) for entry in proxy_environment[setting].split(os.pathsep)
-        ] == [
+        assert [os.path.normpath(proxy_folder / entry) for entry in proxy_environment[setting].split(os.pathsep)] == [
             os.path.normpath(start_folder / "certs"),
             os.path.normpath(tmp_path / "shared"),
             os.path.normpath(start_folder / "more" / "certs"),
@@ -374,9 +372,7 @@ class TestLaunchProxy:
     def test_a_home_dotenv_served_through_a_named_pipe_still_reaches_the_proxy(self, monkeypatch, home):
         monkeypatch.delenv("FROM_HOME_DOTENV", raising=False)
         os.mkfifo(home / ".env")
-        threading.Thread(
-            target=(home / ".env").write_text, args=("FROM_HOME_DOTENV=home\n",), daemon=True
-        ).start()
+        threading.Thread(target=(home / ".env").write_text, args=("FROM_HOME_DOTENV=home\n",), daemon=True).start()
         monkeypatch.chdir(home)
 
         with patch.object(process_module.subprocess, "Popen") as mock_popen:

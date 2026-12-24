@@ -4038,9 +4038,7 @@ class TestMCPDelegateAuthToUpstream:
 
     @staticmethod
     def _serve_as_the_gateway_registry(monkeypatch: pytest.MonkeyPatch, manager: MCPServerManager) -> None:
-        monkeypatch.setattr(
-            "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager
-        )
+        monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
 
     @pytest.mark.parametrize(
         "general_settings, expected",

@@ -170,7 +170,10 @@ async def test_second_round_tool_call_is_executed_and_reaches_final_text(monkeyp
 
     # Both rounds' tool calls were actually executed, not just streamed unexecuted.
     assert call_tool.call_count == 2
-    assert all(call.kwargs["guardrail_context"]["metadata"]["guardrails"] == ("block-all",) for call in call_tool.call_args_list)
+    assert all(
+        call.kwargs["guardrail_context"]["metadata"]["guardrails"] == ("block-all",)
+        for call in call_tool.call_args_list
+    )
     assert iterator.tool_call_round == 2
 
     # The stream reached round 3 and produced the final text response instead
@@ -363,7 +366,9 @@ async def test_follow_up_call_failure_emits_terminal_error_event(monkeypatch):
 
 def _logged_stacktraces(capfd: pytest.CaptureFixture[str], message_prefix: str) -> list[str]:
     records: Final = [json.loads(line) for line in capfd.readouterr().err.splitlines() if line.strip()]
-    return [str(record.get("stacktrace", "")) for record in records if str(record["message"]).startswith(message_prefix)]
+    return [
+        str(record.get("stacktrace", "")) for record in records if str(record["message"]).startswith(message_prefix)
+    ]
 
 
 def _starts_a_traceback(stacktrace: str) -> bool:
@@ -672,7 +677,9 @@ async def test_final_output_lists_executed_call_as_completed_mcp_call(monkeypatc
     assert executed_call["arguments"] == "{}"
 
     done_mcp_items = [
-        c.item for c in chunks if c.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and _item_type(c.item) == "mcp_call"
+        c.item
+        for c in chunks
+        if c.type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and _item_type(c.item) == "mcp_call"
     ]
     assert [item.status for item in done_mcp_items] == ["completed"]
 
@@ -732,14 +739,29 @@ _UNCOUNTED_REPLY: Final = "periwinkle"
 
 
 def _only_round_without_an_output_count() -> ResponsesAPIStreamingIterator:
-    response: Final = {"id": "resp_uncounted", "object": "response", "created_at": 1, "model": "gpt-4o-mini", "output": []}
+    response: Final = {
+        "id": "resp_uncounted",
+        "object": "response",
+        "created_at": 1,
+        "model": "gpt-4o-mini",
+        "output": [],
+    }
     usage: Final = {"input_tokens": 12, "output_tokens": None, "total_tokens": None}
     events: Final = (
         {"type": "response.created", "sequence_number": 0, "response": {**response, "status": "in_progress"}},
-        {"type": "response.output_text.delta", "sequence_number": 1, "item_id": "msg_1", "output_index": 0,
-         "content_index": 0, "delta": _UNCOUNTED_REPLY},
-        {"type": "response.completed", "sequence_number": 2,
-         "response": {**response, "status": "completed", "usage": usage}},
+        {
+            "type": "response.output_text.delta",
+            "sequence_number": 1,
+            "item_id": "msg_1",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": _UNCOUNTED_REPLY,
+        },
+        {
+            "type": "response.completed",
+            "sequence_number": 2,
+            "response": {**response, "status": "completed", "usage": usage},
+        },
     )
     return ResponsesAPIStreamingIterator(
         response=httpx.Response(200, content=b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)),
@@ -761,7 +783,9 @@ def _only_round_without_an_output_count() -> ResponsesAPIStreamingIterator:
 
 async def _served_through_messages(stream: MCPEnhancedStreamingIterator) -> tuple[tuple[object, object], ...]:
     bridge: Final = AnthropicResponsesStreamWrapper(responses_stream=stream, model="gpt-4o-mini")
-    usages: Final = [as_str_mapping(chunk.get("usage")) or {} async for chunk in bridge if chunk.get("type") == "message_delta"]
+    usages: Final = [
+        as_str_mapping(chunk.get("usage")) or {} async for chunk in bridge if chunk.get("type") == "message_delta"
+    ]
     return tuple((usage.get("input_tokens"), usage.get("output_tokens")) for usage in usages)
 
 
@@ -790,4 +814,3 @@ async def test_auto_execute_stream_whose_only_round_omits_output_count_reaches_a
 
     assert estimated_output > 0
     assert await served_through(stream) == ((12, estimated_output),)
-

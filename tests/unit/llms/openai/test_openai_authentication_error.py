@@ -118,9 +118,7 @@ async def test_openai_non_ascii_api_key_is_unused_when_authorization_header_is_o
                 "object": "chat.completion",
                 "created": 1,
                 "model": "non-ascii-key-model",
-                "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}
-                ],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             },
         )

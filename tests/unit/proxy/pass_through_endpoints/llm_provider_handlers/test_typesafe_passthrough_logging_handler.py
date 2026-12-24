@@ -564,9 +564,7 @@ async def test_finalize_before_dispatch_keeps_handler_usage_in_the_spend_row() -
         finalized_details.append(dict(logging_obj.model_call_details))
 
     await PassThroughEndpointLogging(log_dispatch=finalize_then_record).pass_through_async_success_handler(
-        httpx_response=httpx.Response(
-            200, request=httpx.Request("POST", "https://eu-jev.com/v1/systemone"), json=body
-        ),
+        httpx_response=httpx.Response(200, request=httpx.Request("POST", "https://eu-jev.com/v1/systemone"), json=body),
         response_body=body,
         logging_obj=logging_obj,
         url_route="https://eu-jev.com/v1/systemone",

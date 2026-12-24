@@ -191,9 +191,7 @@ def test_the_secret_fields_of_every_profile_type_match_auth_profile_secret_field
     assert set(expected_by_type) == set(get_args(get_args(MCPAuthProfile)[0]))
     for profile_type, expected_fields in expected_by_type.items():
         assert set(secret_field_names(profile_type)) == expected_fields
-    assert set(AUTH_PROFILE_SECRET_FIELDS) == {
-        field for fields in expected_by_type.values() for field in fields
-    }
+    assert set(AUTH_PROFILE_SECRET_FIELDS) == {field for fields in expected_by_type.values() for field in fields}
 
 
 def test_a_required_secret_field_is_a_secret_field() -> None:

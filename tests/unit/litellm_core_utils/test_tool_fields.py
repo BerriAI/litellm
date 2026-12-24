@@ -31,7 +31,12 @@ _MALFORMED_TOOLS: Final = (
 def _deployment(name: str, **params: object) -> Mapping[str, object]:
     return {
         "model_name": name,
-        "litellm_params": {"model": "openai/gpt-5.2", "api_key": "sk-test", "mock_response": f"served by {name}", **params},
+        "litellm_params": {
+            "model": "openai/gpt-5.2",
+            "api_key": "sk-test",
+            "mock_response": f"served by {name}",
+            **params,
+        },
     }
 
 
@@ -287,7 +292,10 @@ def test_dropping_a_hosted_mcp_tool_clears_a_tool_choice_that_forces_it(
 @pytest.mark.parametrize(
     ("tool_choice", "cause"),
     [
-        ({"type": "mcp", "server_label": "unsent"}, "This request sends no hosted MCP tool with server_label `unsent`."),
+        (
+            {"type": "mcp", "server_label": "unsent"},
+            "This request sends no hosted MCP tool with server_label `unsent`.",
+        ),
         ({"type": "mcp"}, "This tool_choice names no server_label, so no hosted MCP tool drops with it."),
     ],
     ids=["mcp_choice_for_an_unsent_server", "unlabeled_mcp_choice"],
@@ -378,7 +386,9 @@ _CONFIGURED_ROUTES: Final = tuple(
     if (config := ProviderConfigManager.get_provider_chat_config(model=model, provider=provider)) is not None
 )
 _DROPPING_ROUTES: Final = tuple(
-    (provider, model) for provider, model, config in _CONFIGURED_ROUTES if config.hosted_mcp_tool_handling(model) == "drops"
+    (provider, model)
+    for provider, model, config in _CONFIGURED_ROUTES
+    if config.hosted_mcp_tool_handling(model) == "drops"
 )
 
 

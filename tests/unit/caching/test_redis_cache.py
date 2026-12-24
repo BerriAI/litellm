@@ -2019,4 +2019,3 @@ async def test_async_llen_and_pipeline_return_list_lengths(monkeypatch, redis_no
     client.llen.assert_awaited_once_with("ns:k1")
     assert batched == (0, 5)
     assert pipe.keys == ["ns:k1", "ns:k2"]
-

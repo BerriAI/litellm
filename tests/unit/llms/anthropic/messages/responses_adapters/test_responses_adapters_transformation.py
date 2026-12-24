@@ -3468,7 +3468,10 @@ PYTHON_PAGE_OPEN: Final = {
                 }
             ],
         ),
-        ({**PYTHON_SEARCH_CALL, "status": "failed"}, {"type": "web_search_tool_result_error", "error_code": "unavailable"}),
+        (
+            {**PYTHON_SEARCH_CALL, "status": "failed"},
+            {"type": "web_search_tool_result_error", "error_code": "unavailable"},
+        ),
         (
             {**PYTHON_SEARCH_CALL, "status": "searching"},
             {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"},

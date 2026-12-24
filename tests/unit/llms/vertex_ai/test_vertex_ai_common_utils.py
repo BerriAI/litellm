@@ -4294,9 +4294,7 @@ def test_build_vertex_schema_sends_a_union_written_with_no_branches_as_written()
 def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -> None:
     parameters: Final = {
         "type": "object",
-        "properties": {
-            "source": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}
-        },
+        "properties": {"source": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}},
     }
     tools: Final = [{"type": "function", "function": {"name": "browse", "parameters": parameters}}]
 

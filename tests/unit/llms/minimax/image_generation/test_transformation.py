@@ -130,7 +130,6 @@ def test_minimax_image_generation_reports_each_failed_image_and_the_size_minimax
     assert response.quality is None
 
 
-
 @pytest.mark.parametrize(
     ("status_code", "message", "is_content_policy_error"),
     [
@@ -205,11 +204,14 @@ def test_minimax_image_generation_drops_listed_extra_body_fields():
         "aspect_ratio": "1:1",
     }
 
+
 def test_minimax_image_generation_refuses_stream_before_calling_minimax():
     with respx.mock(assert_all_called=False) as router:
         route: Final = router.post(GENERATIONS_URL).respond(200, json=_generation_response("MiniMax-H3-Image"))
         with pytest.raises(UnsupportedParamsError) as error:
-            litellm.image_generation(model="minimax/MiniMax-H3-Image", prompt="a red cube", api_key="sk-fake", stream=True)
+            litellm.image_generation(
+                model="minimax/MiniMax-H3-Image", prompt="a red cube", api_key="sk-fake", stream=True
+            )
 
     assert error.value.status_code == 400
     assert route.call_count == 0

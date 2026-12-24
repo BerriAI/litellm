@@ -69,9 +69,7 @@ async def test_ocr_guardrail_runs_when_auth_carries_a_live_otel_span(auth_kind: 
 class MockGuardrail(CustomGuardrail):
     """Mock guardrail for testing"""
 
-    async def apply_guardrail(
-        self, inputs: dict, request_data: dict, input_type: str, **kwargs
-    ) -> dict:
+    async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
         texts = inputs.get("texts", [])
         return {"texts": [f"{text} [GUARDRAILED]" for text in texts]}
 
@@ -79,9 +77,7 @@ class MockGuardrail(CustomGuardrail):
 class BlockingGuardrail(CustomGuardrail):
     """Mock guardrail that raises on forbidden content"""
 
-    async def apply_guardrail(
-        self, inputs: dict, request_data: dict, input_type: str, **kwargs
-    ) -> dict:
+    async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
         texts = inputs.get("texts", [])
         for text in texts:
             if "FORBIDDEN" in text:
@@ -306,9 +302,7 @@ class TestPIIMaskingScenario:
         """Test that PII can be masked from OCR extracted text"""
 
         class PIIMaskingGuardrail(CustomGuardrail):
-            async def apply_guardrail(
-                self, inputs: dict, request_data: dict, input_type: str, **kwargs
-            ) -> dict:
+            async def apply_guardrail(self, inputs: dict, request_data: dict, input_type: str, **kwargs) -> dict:
                 texts = inputs.get("texts", [])
                 masked_texts = []
                 for text in texts:

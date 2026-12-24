@@ -449,7 +449,9 @@ def test_get_models_malformed_listing_raises_the_error_of_the_failing_lookup(
     assert raised.type is error
 
 
-@pytest.mark.parametrize("api_base", ["https://models.test", "https://models.test/v1beta", "https://models.test/v1beta/"])
+@pytest.mark.parametrize(
+    "api_base", ["https://models.test", "https://models.test/v1beta", "https://models.test/v1beta/"]
+)
 def test_get_models_lists_from_the_bare_host_or_the_versioned_base_chat_calls(
     api_base: str, respx_mock: respx.MockRouter
 ) -> None:

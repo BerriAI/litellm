@@ -674,6 +674,7 @@ def test_request_rejects_unknown_fields_at_both_levels():
     with pytest.raises(ValidationError, match="extra_forbidden"):
         BulkNewUserRequest(users=[{"user_email": "a@example.com"}], dry_run=True)
 
+
 @pytest.mark.asyncio
 async def test_only_proxy_admin_opts_a_created_key_out_of_default_guardrails() -> None:
     metadata: Final = {"opted_out_global_guardrails": ["pii"]}
@@ -703,5 +704,3 @@ async def test_bulk_create_keeps_accepting_the_disable_flag_from_an_org_admin() 
     response: Final = await _run(_FakePrisma(), [row], caller=ORG_ADMIN, generate_key=generate_key)
 
     assert [r.key for r in response.data] == ["test-u1-token"]
-
-

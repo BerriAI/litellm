@@ -315,6 +315,7 @@ async def test_bridge_fallback_only_carries_relayed_reported_usage_with_counting
         else:
             bridge.collected_chat_completion_chunks.append({"model": "gpt-4o-mini", "choices": [], "usage": usage})
     else:
+
         def fail_builder(*_args: object, **_kwargs: object) -> object:  # kwargs-ok: spies on untyped builder signature
             raise AssertionError("stream_chunk_builder should not run without reported usage")
 

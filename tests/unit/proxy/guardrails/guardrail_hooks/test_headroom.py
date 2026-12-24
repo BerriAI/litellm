@@ -171,9 +171,7 @@ def _issued_context(
 ) -> tuple[HeadroomRequestContext, ...]:
     issuer: Final = owner if owner is not None else _make_guardrail().request_context_owner
     return (
-        HeadroomRequestContext(
-            frozenset(hashes), affinity, expires_at, issuer, FAKE_API_BASE, SecretStr(FAKE_API_KEY)
-        ),
+        HeadroomRequestContext(frozenset(hashes), affinity, expires_at, issuer, FAKE_API_BASE, SecretStr(FAKE_API_KEY)),
     )
 
 
@@ -805,9 +803,7 @@ async def test_retrieve_issued_by_a_deleted_guardrail_is_answered_by_the_headroo
         ),
     )
     survivor_handler: Final = MagicMock(
-        post=AsyncMock(
-            return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=["b" * 24])
-        ),
+        post=AsyncMock(return_value=_make_compress_response(COMPRESSED_MESSAGES_WITH_HASH, ccr_hashes=["b" * 24])),
         get=AsyncMock(side_effect=retrieve),
     )
     survivor: Final = _make_guardrail(
@@ -1064,12 +1060,17 @@ async def test_async_build_agentic_loop_plan_handles_retrieve_404(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("context", [
-    None, {"issued_hashes": ["deadbeef000000000000dead"]},
-    _issued_context("deadbeef000000000000dead", expires_at=0.0),
-])
+@pytest.mark.parametrize(
+    "context",
+    [
+        None,
+        {"issued_hashes": ["deadbeef000000000000dead"]},
+        _issued_context("deadbeef000000000000dead", expires_at=0.0),
+    ],
+)
 async def test_async_build_agentic_loop_plan_rejects_hash_with_no_known_call(
-    guardrail: HeadroomGuardrail, context: object,
+    guardrail: HeadroomGuardrail,
+    context: object,
 ) -> None:
     """A hash-shaped string planted in message text must not be honored when
     this guardrail has no record of ever issuing it, even if it's echoed back
@@ -1473,7 +1474,9 @@ HASH_SHAPED_HISTORY = [
 
 
 async def _apply(
-    guardrail: HeadroomGuardrail, messages: list, ccr_hashes: list | None = None,
+    guardrail: HeadroomGuardrail,
+    messages: list,
+    ccr_hashes: list | None = None,
     request_data: dict[str, object] | None = None,
 ) -> dict:
     data: Final = request_data if request_data is not None else {"model": "claude-sonnet-5"}
@@ -4011,7 +4014,11 @@ def _row_answer() -> httpx.Response:
 
 
 def _compressed_claude_code_rows(rows: list[dict[str, object]]) -> list[dict[str, object]]:
-    return [*rows[:2], {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "12 are P1"}]}, *rows[3:]]
+    return [
+        *rows[:2],
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "12 are P1"}]},
+        *rows[3:],
+    ]
 
 
 @pytest.mark.asyncio
@@ -4343,7 +4350,11 @@ async def test_gateway_turn_sends_headroom_the_configured_compression_mode(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scope",
-    [{"skip_system_message_in_guardrail": True}, {"skip_tool_message_in_guardrail": True}, {"scan_only_tool_results": True}],
+    [
+        {"skip_system_message_in_guardrail": True},
+        {"skip_tool_message_in_guardrail": True},
+        {"scan_only_tool_results": True},
+    ],
     ids=["skip_system", "skip_tool", "scan_only_tool_results"],
 )
 async def test_gateway_turn_never_sends_headroom_rows_the_guardrail_is_scoped_away_from(scope: dict[str, bool]) -> None:
@@ -4399,7 +4410,9 @@ def test_gateway_session_follows_the_conversation_not_its_cache_markers() -> Non
         mode: HeadroomCompressionMode = "lossless",
     ) -> str | None:
         part: Final = {"type": "text", "text": first_text}
-        rows: Final = [{"role": "user", "content": [{**part, "cache_control": {"type": "ephemeral"}}] if cache_control else [part]}]
+        rows: Final = [
+            {"role": "user", "content": [{**part, "cache_control": {"type": "ephemeral"}}] if cache_control else [part]}
+        ]
         return gateway_session_id(request, rows, "claude-sonnet-4-5", mode, ("key", "hashed-key"))
 
     turn: Final = session({"session_id": "conversation-1"})

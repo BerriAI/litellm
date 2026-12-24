@@ -578,7 +578,9 @@ async def _drain_into(collected: List[Any], stream: AsyncGenerator[Any, None]) -
 @pytest.mark.parametrize(
     ("sampling_rate", "after_message_stop"), [(2, False), (1, True)], ids=["mid-stream", "after-message-stop"]
 )
-async def test_windowed_buffer_refuses_an_undecodable_text_event_after_a_clean_scan(sampling_rate: int, after_message_stop: bool):
+async def test_windowed_buffer_refuses_an_undecodable_text_event_after_a_clean_scan(
+    sampling_rate: int, after_message_stop: bool
+):
     guardrail = _CountingPassingGuardrail(guardrail_name="windowed-undecodable", event_hook="post_call")
     guardrail.streaming_buffer_until_moderated = True
     guardrail.streaming_buffer_release_on_scan = True

@@ -705,7 +705,6 @@ def test_failing_run_ends_with_a_fail_verdict(tmp_path: Path) -> None:
     assert "check: PASS" not in proc.stdout
 
 
-
 def test_explicit_base_scopes_offline_without_a_remote(tmp_path: Path) -> None:
     repo, bin_dir = _sandbox(tmp_path)
     _commit_all(repo, "base")
@@ -723,8 +722,12 @@ def test_symlinked_hook_can_resolve_default_branch(tmp_path: Path) -> None:
     hook = repo / ".git" / "hooks" / "pre-commit"
     hook.symlink_to(SCRIPT)
     proc = subprocess.run(
-        [str(hook)], cwd=repo, capture_output=True, text=True,
-        env=_env(repo, bin_dir, {}), timeout=120,
+        [str(hook)],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        env=_env(repo, bin_dir, {}),
+        timeout=120,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "no branch changes vs origin/main" in proc.stdout

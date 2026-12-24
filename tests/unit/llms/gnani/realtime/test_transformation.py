@@ -48,7 +48,9 @@ def test_resampling_filters_out_tones_above_the_wire_nyquist_and_keeps_speech_to
 def _forwarded_tone(rate: int, hz: int) -> bytes:
     config: Final = GnaniRealtimeConfig()
     config.transform_realtime_request(_session_update(rate, {}), "prisma-v3.0")
-    tone: Final = struct.pack(f"<{rate}h", *(round(10_000 * math.sin(2 * math.pi * hz * i / rate)) for i in range(rate)))
+    tone: Final = struct.pack(
+        f"<{rate}h", *(round(10_000 * math.sin(2 * math.pi * hz * i / rate)) for i in range(rate))
+    )
     chunk: Final = rate // 5 * 2
     appends: Final = (
         config.transform_realtime_request(_append(tone[offset : offset + chunk]), "prisma-v3.0")
@@ -166,7 +168,7 @@ def test_noise_reduction_off_and_an_empty_include_are_accepted_without_drop_para
     assert json.loads(wire) == {"type": "update_settings"}
 
 
-@pytest.mark.parametrize("deployment_headers",[{}, {"lang_code": "indic-auto"}, {"lang_code": "hi, en"}])
+@pytest.mark.parametrize("deployment_headers", [{}, {"lang_code": "indic-auto"}, {"lang_code": "hi, en"}])
 def test_prisma_v25_needs_one_explicit_language_before_audio(deployment_headers: Mapping[str, str]) -> None:
     v25: Final = ProviderConfigManager.get_provider_realtime_config("prisma-v2.5", LlmProviders.GNANI)
     v3: Final = ProviderConfigManager.get_provider_realtime_config("prisma-v3.0", LlmProviders.GNANI)

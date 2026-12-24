@@ -659,7 +659,9 @@ def _key_holding_a_team_alias_target(target: str) -> UserAPIKeyAuth:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("target", "gated"), [("paused", "unrelated"), ("hidden", "unrelated"), ("gpt-4.1", "gpt-4.1")])
+@pytest.mark.parametrize(
+    ("target", "gated"), [("paused", "unrelated"), ("hidden", "unrelated"), ("gpt-4.1", "gpt-4.1")]
+)
 @_LISTING_GATES
 async def test_a_key_lists_no_team_alias_to_a_model_its_team_does_not_list_when_the_listing_hides_that_model(
     router: Router,

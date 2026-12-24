@@ -14436,7 +14436,9 @@ async def test_metadata_fetched_before_invalidation_does_not_repopulate_the_cach
     async def slow_get(url: str, headers: dict[str, str], follow_redirects: bool) -> MagicMock:
         started.set()
         await release.wait()
-        return MagicMock(status_code=200, is_redirect=False, json=MagicMock(return_value={"authorization_servers": ["old-idp"]}))
+        return MagicMock(
+            status_code=200, is_redirect=False, json=MagicMock(return_value={"authorization_servers": ["old-idp"]})
+        )
 
     client = MagicMock()
     client.get = slow_get
@@ -17609,7 +17611,9 @@ class _ServerRows:
     async def create(self, **_: object) -> None:
         raise AssertionError("saving a client never creates a server")
 
-    async def update(self, *, where: "Mapping[str, str]", data: "Mapping[str, object]") -> LiteLLM_MCPServerTable | None:
+    async def update(
+        self, *, where: "Mapping[str, str]", data: "Mapping[str, object]"
+    ) -> LiteLLM_MCPServerTable | None:
         row: Final = self.rows.get(where["server_id"])
         if row is None:
             return None
@@ -17661,7 +17665,9 @@ def _server_row(scopes: list[str], edited_at: datetime) -> LiteLLM_MCPServerTabl
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replica_has_the_server", [True, False], ids=["replica_behind_an_edit", "replica_lacks_server"])
+@pytest.mark.parametrize(
+    "replica_has_the_server", [True, False], ids=["replica_behind_an_edit", "replica_lacks_server"]
+)
 async def test_saving_a_client_reads_the_primary_while_the_replica_is_behind(
     monkeypatch: pytest.MonkeyPatch, replica_has_the_server: bool
 ) -> None:

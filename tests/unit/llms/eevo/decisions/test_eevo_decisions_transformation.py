@@ -672,7 +672,10 @@ async def test_a_box_question_eevo_finds_nothing_for_answers_a_null_box_on_both_
 @pytest.mark.asyncio
 async def test_a_box_eevo_finds_without_a_confidence_is_rejected(respx_mock: respx.MockRouter) -> None:
     respx_mock.post(_EEVO_URL).respond(
-        json={"answers": {"label": {"type": "box", "found": 0.9, "box": dict(_LABEL_BOX)}}, "usage": {"input_tokens": 9}}
+        json={
+            "answers": {"label": {"type": "box", "found": 0.9, "box": dict(_LABEL_BOX)}},
+            "usage": {"input_tokens": 9},
+        }
     )
 
     with pytest.raises(litellm.InternalServerError, match="needs a confidence"):

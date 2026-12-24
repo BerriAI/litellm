@@ -220,7 +220,9 @@ class _ResponsesBridgeStream:
 @pytest.mark.asyncio
 async def test_a_restored_stream_the_client_drops_still_bills_what_the_provider_streamed() -> None:
     partial: Final = ResponseIncompleteEvent.model_construct(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE)
-    upstream: Final = _ResponsesBridgeStream(_dispatcher_stream_frames(json.dumps({"name": "Grep", "input": {}})), partial)
+    upstream: Final = _ResponsesBridgeStream(
+        _dispatcher_stream_frames(json.dumps({"name": "Grep", "input": {}})), partial
+    )
     restored: Final = _EMULATION.restored(upstream)
     await restored.__anext__()
 

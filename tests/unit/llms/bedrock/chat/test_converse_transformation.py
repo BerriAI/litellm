@@ -1090,7 +1090,10 @@ _NAMED_PALETTE_SCHEMA: Final = {
 _NAMED_PALETTE_ANSWER: Final = {"name": "warm", "properties": {"color": "red"}}
 _USER_TOOL_NAMED_JSON_TOOL_CALL: Final = {
     "type": "function",
-    "function": {"name": "json_tool_call", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    "function": {
+        "name": "json_tool_call",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+    },
 }
 
 
@@ -1404,7 +1407,10 @@ def test_bedrock_converse_json_schema_unwraps_properties_when_the_schema_require
 
 @pytest.mark.parametrize(
     "envelope",
-    [{"type": "function", "name": "json_tool_call"}, {"type": "function", "name": "json_tool_call", "parameters": "120"}],
+    [
+        {"type": "function", "name": "json_tool_call"},
+        {"type": "function", "name": "json_tool_call", "parameters": "120"},
+    ],
     ids=["no_parameters", "parameters_not_an_object"],
 )
 def test_bedrock_converse_json_schema_keeps_the_model_text_when_json_tool_call_text_holds_no_answer_object(
@@ -1428,7 +1434,11 @@ def test_bedrock_converse_json_schema_keeps_the_model_text_when_json_tool_call_t
         (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", None),
         (_USER_TOOL_NAMED_JSON_TOOL_CALL, "json_tool_call", {"type": "json_object"}),
     ],
-    ids=["beside_a_json_schema", "named_json_tool_call_without_a_json_schema", "named_json_tool_call_beside_json_object"],
+    ids=[
+        "beside_a_json_schema",
+        "named_json_tool_call_without_a_json_schema",
+        "named_json_tool_call_beside_json_object",
+    ],
 )
 def test_bedrock_converse_keeps_a_user_tool_as_a_tool_call(
     stream: bool,

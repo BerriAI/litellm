@@ -12565,4 +12565,3 @@ async def test_a_client_added_to_a_hand_added_zoom_server_is_stored_with_zooms_a
 
     stored: Final = write.call_args.args[1].credentials.get("token_endpoint_auth_method")
     assert stored == ("client_secret_basic" if added else None)
-

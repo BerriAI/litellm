@@ -85,7 +85,6 @@ async def test_vertex_passthrough_load_balancing():
             "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
         ) as mock_create_route,
     ):
-
         # Setup additional mocks to avoid side effects
         mock_pt_router.get_vertex_credentials.return_value = MagicMock()
         mock_prep_headers.return_value = (
@@ -235,9 +234,7 @@ def test_get_available_deployment_for_pass_through_load_balancing():
     random.seed(2025)
     try:
         for _ in range(100):
-            deployment = router.get_available_deployment_for_pass_through(
-                model="gemini-pro"
-            )
+            deployment = router.get_available_deployment_for_pass_through(model="gemini-pro")
             project = deployment["litellm_params"]["vertex_project"]
             selections[project] += 1
     finally:
@@ -268,9 +265,7 @@ async def test_async_get_available_deployment_for_pass_through():
 
     router = Router(model_list=model_list, routing_strategy="simple-shuffle")
 
-    deployment = await router.async_get_available_deployment_for_pass_through(
-        model="gemini-pro", request_kwargs={}
-    )
+    deployment = await router.async_get_available_deployment_for_pass_through(model="gemini-pro", request_kwargs={})
 
     assert deployment is not None
     assert deployment["litellm_params"]["use_in_pass_through"] is True
@@ -328,7 +323,6 @@ async def test_vertex_passthrough_forwards_anthropic_beta_header():
             return_value=("new-access-token", None),
         ) as mock_get_token,
     ):
-
         # Call the function
         (
             headers,
@@ -498,7 +492,6 @@ async def test_vertex_passthrough_does_not_forward_litellm_auth_token():
             return_value=("vertex-access-token", None),
         ),
     ):
-
         (
             headers,
             _headers_passed_through,
@@ -738,7 +731,6 @@ async def test_vertex_passthrough_custom_model_name_replaced_in_url():
             "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route"
         ) as mock_create_route,
     ):
-
         mock_pt_router.get_vertex_credentials.return_value = MagicMock()
         mock_prep_headers.return_value = (
             {},
@@ -749,9 +741,7 @@ async def test_vertex_passthrough_custom_model_name_replaced_in_url():
         mock_endpoint_func = AsyncMock()
         mock_create_route.return_value = mock_endpoint_func
 
-        mock_handler.get_default_base_target_url.return_value = (
-            "https://global-aiplatform.googleapis.com"
-        )
+        mock_handler.get_default_base_target_url.return_value = "https://global-aiplatform.googleapis.com"
 
         await _base_vertex_proxy_route(
             endpoint=test_endpoint,
@@ -763,18 +753,18 @@ async def test_vertex_passthrough_custom_model_name_replaced_in_url():
         )
 
         # Verify the router was called with the custom model name (extracted from URL)
-        mock_router.select.assert_awaited_once_with("gcp/google/gemini-3-pro", {"litellm_call_id": ANY}, kind="pass_through")
+        mock_router.select.assert_awaited_once_with(
+            "gcp/google/gemini-3-pro", {"litellm_call_id": ANY}, kind="pass_through"
+        )
 
         # Verify the target URL passed to create_pass_through_route contains
         # the REAL Vertex AI model name, not the custom one
         create_route_call = mock_create_route.call_args
         target_url = create_route_call.kwargs.get("target", "")
-        assert (
-            "gcp/google/gemini-3-pro" not in target_url
-        ), f"Custom model name should have been replaced in target URL. Got: {target_url}"
-        assert (
-            "gemini-3-pro" in target_url
-        ), f"Actual Vertex AI model name should be in target URL. Got: {target_url}"
+        assert "gcp/google/gemini-3-pro" not in target_url, (
+            f"Custom model name should have been replaced in target URL. Got: {target_url}"
+        )
+        assert "gemini-3-pro" in target_url, f"Actual Vertex AI model name should be in target URL. Got: {target_url}"
 
 
 @pytest.mark.asyncio
@@ -815,15 +805,17 @@ async def _vertex_pass_through_logging_kwargs(
     llm_router: object, url_model: str, call_id: str, body: Mapping[str, object] = _VERTEX_BODY
 ) -> Mapping[str, object]:
     endpoint: Final = f"v1/projects/p/locations/global/publishers/google/models/{url_model}:generateContent"
-    request: Final = Request({
-        "type": "http",
-        "method": "POST",
-        "scheme": "http",
-        "server": ("0.0.0.0", 4000),
-        "path": f"/vertex_ai/{endpoint}",
-        "headers": [],
-        "query_string": b"",
-    })
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "server": ("0.0.0.0", 4000),
+            "path": f"/vertex_ai/{endpoint}",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
     handler: Final = MagicMock()
     handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
 
@@ -949,9 +941,7 @@ async def test_a_vertex_passthrough_call_the_upstream_rejected_leaves_its_deploy
     )
 
     await _log_passthrough_upstream_failure(
-        response=httpx.Response(
-            400, json={"error": {"code": 400}}, request=httpx.Request("POST", upstream_url)
-        ),
+        response=httpx.Response(400, json={"error": {"code": 400}}, request=httpx.Request("POST", upstream_url)),
         user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
         request_payload=_build_passthrough_failure_request_payload(
             parsed_body=dict(_VERTEX_BODY),
@@ -1002,15 +992,17 @@ async def _routed_chat_call(router: Router) -> None:
 
 
 def _vertex_request() -> Request:
-    return Request({
-        "type": "http",
-        "method": "POST",
-        "scheme": "http",
-        "server": ("0.0.0.0", 4000),
-        "path": f"/vertex_ai/{_VERTEX_ENDPOINT}",
-        "headers": [],
-        "query_string": b"",
-    })
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "scheme": "http",
+            "server": ("0.0.0.0", 4000),
+            "path": f"/vertex_ai/{_VERTEX_ENDPOINT}",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
 
 
 def _picked_deployment(request: Request) -> str:
