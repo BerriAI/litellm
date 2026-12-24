@@ -173,3 +173,27 @@ async def test_openai_embedding_with_a_non_ascii_api_key_maps_to_authentication_
     assert "api_key contains a non-ASCII character at position 17 (counting from 0)" in str(error.value)
     assert api_key not in str(error.value)
     assert not route.called
+
+
+@pytest.mark.parametrize(
+    "provider",
+    ["together_ai", "nvidia_nim", "litellm_proxy", "mistral", "fireworks_ai", "nebius", "wandb", "xinference"],
+)
+def test_embedding_on_a_provider_sharing_the_openai_handler_maps_a_non_ascii_api_key_to_authentication_error(
+    provider: str, respx_mock: respx.MockRouter
+) -> None:
+    api_key: Final = "pasted-text-with-ö-in-it"
+
+    with pytest.raises(litellm.AuthenticationError) as error:
+        litellm.embedding(
+            model=f"{provider}/non-ascii-key-embedding-model",
+            input=["hello"],
+            api_key=api_key,
+            api_base="https://non-ascii-key-test.invalid/v1",
+            max_retries=0,
+        )
+
+    assert error.value.status_code == 401
+    assert "api_key contains a non-ASCII character at position 17 (counting from 0)" in str(error.value)
+    assert api_key not in str(error.value)
+    assert not respx_mock.calls
