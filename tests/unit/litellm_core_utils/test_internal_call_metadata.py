@@ -44,6 +44,9 @@ LOG_RECORD_IDS: Final = {
     "dotted_order": "20261223T000000000000Zrun-0.20261223T000000000001Zrun-1",
     "span_id": "span-1",
     "step_id": "step-1",
+    "generation_name": "caller-generation",
+    "prompt": {"name": "caller-prompt", "version": 3},
+    "run_name": "caller-run",
 }
 
 KEPT_LOGGING_CONTEXT: Final = {

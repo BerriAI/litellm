@@ -45,6 +45,12 @@ from litellm.types.utils import (
 
 BUDGET_RESERVATION_METADATA_KEYS: Final = frozenset({"user_api_key_budget_reservation"})
 
+_LOGGING_RECORD_NAME_METADATA_KEYS: Final = frozenset({"generation_name", "prompt", "run_name"})
+"""Keys that name or link the request's own log record (Langfuse generation name and prompt, LangSmith run name), so a
+sub-call that kept them would count as the caller's named generation or prompt."""
+
+_SUB_CALL_DROPPED_LOGGING_KEYS: Final = LOGGING_RECORD_ID_METADATA_KEYS | _LOGGING_RECORD_NAME_METADATA_KEYS
+
 _LANGFUSE_HEADER_PREFIX: Final = "langfuse_"
 
 BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX: Final = "_background_cost"
@@ -224,12 +230,14 @@ def without_budget_reservation(
 def without_logging_record_ids(
     metadata: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: SDK metadata kwarg
-    return {k: v for k, v in metadata.items() if k not in LOGGING_RECORD_ID_METADATA_KEYS}
+    return {k: v for k, v in metadata.items() if k not in _SUB_CALL_DROPPED_LOGGING_KEYS}
 
 
-def _names_a_logging_record_id(header: str) -> bool:
-    return header.startswith(_LANGFUSE_HEADER_PREFIX) and (
-        header.removeprefix(_LANGFUSE_HEADER_PREFIX) in LOGGING_RECORD_ID_METADATA_KEYS
+def names_a_logging_record_id(header: str) -> bool:
+    """Whether a request header is a ``langfuse_<key>`` header that Langfuse reads as the request's record id or name."""
+    lowered: Final = header.lower()
+    return lowered.startswith(_LANGFUSE_HEADER_PREFIX) and (
+        lowered.removeprefix(_LANGFUSE_HEADER_PREFIX) in _SUB_CALL_DROPPED_LOGGING_KEYS
     )
 
 
@@ -237,7 +245,7 @@ def without_logging_record_id_headers(
     headers: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: proxy_server_request headers kwarg
     """Langfuse reads ``langfuse_<key>`` request headers as metadata, so these carry record ids too."""
-    return {k: v for k, v in headers.items() if not _names_a_logging_record_id(k)}
+    return {k: v for k, v in headers.items() if not names_a_logging_record_id(k)}
 
 
 _METADATA_KWARGS: Final = frozenset({"metadata", "litellm_metadata"})
