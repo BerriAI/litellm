@@ -579,6 +579,13 @@ async def _open_responses(core: object) -> object:
         (anthropic_stream(MESSAGE_START, text_delta("x")), _open_messages, collect_bytes, "success"),
         (anthropic_stream(MESSAGE_START, text_delta("x"), error_frame()), _open_messages, collect_bytes, "failure"),
         (
+            anthropic_stream(MESSAGE_START, text_delta("x"), error_frame()[:30], error_frame()[30:]),
+            _open_messages,
+            collect_bytes,
+            "failure",
+        ),
+        (anthropic_stream(error_frame()[:30], error_frame()[30:]), _open_messages, collect_bytes, "failure"),
+        (
             responses_stream(Event(_CREATED), Event(_TEXT_DELTA, delta="x")),
             _open_responses,
             collect_event_types,
