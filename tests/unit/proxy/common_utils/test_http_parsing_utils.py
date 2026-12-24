@@ -2234,7 +2234,7 @@ def _undeclared_encoding_rows(label: str, label_id: str) -> tuple[object, ...]:
     )
 
 
-def _request_with(body: bytes, content_type: str | None) -> Request:
+def _request_with(body: bytes, content_type: str | None, path: str = "/v1/rerank") -> Request:
     headers: Final = [] if content_type is None else [(b"content-type", content_type.encode())]
     chunks: Final = iter((body,))
 
@@ -2244,7 +2244,7 @@ def _request_with(body: bytes, content_type: str | None) -> Request:
     scope: Final = {
         "type": "http",
         "method": "POST",
-        "path": "/v1/rerank",
+        "path": path,
         "headers": headers,
         "query_string": b"",
     }
@@ -2252,6 +2252,7 @@ def _request_with(body: bytes, content_type: str | None) -> Request:
 
 
 _ONE_MEBIBYTE_AND_MORE: Final = "edit-state-" * 100_000
+_PASS_THROUGH_IMAGE_EDIT_PATH: Final = "/openai/v1/images/edits"
 
 
 def _multipart_edit_body(fields: Mapping[str, str | list[str]]) -> tuple[bytes, str]:
@@ -2270,7 +2271,7 @@ async def test_form_body_keeps_an_openai_image_edit_state_over_one_mebibyte() ->
         {"model": "gpt-image-2.6-sunburst", "encrypted_edit_state": _ONE_MEBIBYTE_AND_MORE}
     )
 
-    result: Final = await read_request_body(_request_with(body, content_type))
+    result: Final = await read_request_body(_request_with(body, content_type, _PASS_THROUGH_IMAGE_EDIT_PATH))
 
     assert result["encrypted_edit_state"] == _ONE_MEBIBYTE_AND_MORE
 
@@ -2293,7 +2294,19 @@ async def test_form_body_refuses_a_text_field_past_its_limit(fields: Mapping[str
     body, content_type = _multipart_edit_body({"model": "gpt-image-2.6-sunburst", **fields})
 
     with pytest.raises(ProxyException) as exc_info:
-        await read_request_body(_request_with(body, content_type))
+        await read_request_body(_request_with(body, content_type, _PASS_THROUGH_IMAGE_EDIT_PATH))
+
+    assert exc_info.value.code == "400"
+
+
+@pytest.mark.asyncio
+async def test_form_body_keeps_the_one_mebibyte_limit_on_an_edit_state_sent_to_another_route() -> None:
+    body, content_type = _multipart_edit_body(
+        {"model": "gpt-4o-transcribe", "encrypted_edit_state": _ONE_MEBIBYTE_AND_MORE}
+    )
+
+    with pytest.raises(ProxyException) as exc_info:
+        await read_request_body(_request_with(body, content_type, "/openai/v1/audio/transcriptions"))
 
     assert exc_info.value.code == "400"
 

@@ -771,6 +771,7 @@ def _invalid_form_payload(reason: str) -> ProxyException:
 
 OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH: Final = 33_555_456
 _ENCRYPTED_EDIT_STATE_FIELD: Final = "encrypted_edit_state"
+_IMAGE_EDIT_PATH_SUFFIX: Final = "/images/edits"
 
 
 class _EditStateFormParser(MultiPartParser):
@@ -815,7 +816,11 @@ async def _read_form_data(request: Request, uncapped_fields: bool) -> FormData:
         raise _invalid_form_payload(earlier_failure)
     try:
         form_data: Final = await (
-            request.form(max_part_size=sys.maxsize) if uncapped_fields else read_form_allowing_edit_state(request)
+            request.form(max_part_size=sys.maxsize)
+            if uncapped_fields
+            else read_form_allowing_edit_state(request)
+            if request.url.path.endswith(_IMAGE_EDIT_PATH_SUFFIX)
+            else request.form()
         )
         _record_body_sent(request, len(form_data) > 0)
         _mark_body_received(_declared_content_length(request.headers))
