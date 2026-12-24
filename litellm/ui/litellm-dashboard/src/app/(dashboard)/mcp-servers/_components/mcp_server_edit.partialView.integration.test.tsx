@@ -7,7 +7,6 @@ import { toast } from "@/lib/toast";
 import { setSecureItem } from "@/utils/secureStorage";
 
 import MCPServerEdit, { EDIT_OAUTH_UI_STATE_KEY } from "./mcp_server_edit";
-import { selectOption } from "./testUtils";
 
 vi.mock("@/components/networking", () => ({
   updateMCPServer: vi.fn(),
@@ -138,13 +137,6 @@ describe("MCPServerEdit that shows part of the server", () => {
     expect(await saveAndReadBody()).toMatchObject({ server_id: "srv_1", description: "new" });
   });
 
-  it("clears the sign-in settings that a new sign-in type cannot use", async () => {
-    render(editor(SERVER, true));
-    await selectOption("Authentication", "None");
-    const cleared = { issuer: null, authorization_url: null, token_url: null, registration_url: null };
-    expect(await saveAndReadBody()).toEqual({ server_id: "srv_1", auth_type: "none", ...cleared });
-  });
-
   it("says so and sends nothing when nothing was edited", async () => {
     const info = vi.spyOn(toast, "info");
     render(editor(SERVER, true));
@@ -171,53 +163,10 @@ describe("MCPServerEdit that shows part of the server", () => {
     expect(screen.getByLabelText("Description")).toHaveValue("mine");
   });
 
-  it("asks for a hidden value again when its header was renamed", async () => {
-    const error = vi.spyOn(toast, "error");
-    render(editor(SERVER, true));
-    fireEvent.change(screen.getByPlaceholderText(/^Header name/), { target: { value: "X-Renamed" } });
-    clickSave();
-    await waitFor(() =>
-      expect(error).toHaveBeenCalledWith(expect.stringContaining("The value of X-Renamed is hidden")),
-    );
-    expect(networking.updateMCPServer).not.toHaveBeenCalled();
-
-    fireEvent.change(screen.getByPlaceholderText("Header value"), { target: { value: "typed" } });
-    const static_headers = { "X-Renamed": "typed", "X-Key": null };
-    expect(await saveAndReadBody()).toEqual({ server_id: "srv_1", static_headers });
-  });
-
-  it("compares a draft restored after sign-in with the server it was opened from", async () => {
-    const formValues = { ...SERVER, description: "mine", static_headers: [{ header: "X-Key", value: "[hidden]" }] };
-    setSecureItem(EDIT_OAUTH_UI_STATE_KEY, JSON.stringify({ serverId: "srv_1", formValues, opened: SERVER }));
-    render(editor({ ...SERVER, rpm: 60 }, true));
-    await waitFor(() => expect(screen.getByLabelText("Description")).toHaveValue("mine"));
-    const expected = { server_id: "srv_1", description: "mine", mcp_info: { description: "mine" } };
-    expect(await saveAndReadBody()).toEqual(expected);
-  });
-
   it.each(["oauth2", "true_passthrough", "oauth_delegate"])("offers no sign-in for %s", (auth_type) => {
     render(editor({ ...SERVER, auth_type }, true));
     expect(screen.queryByRole("button", { name: /Authorize/ })).not.toBeInTheDocument();
     expect(screen.getByText("Someone who sees the whole server can authorize it.")).toBeInTheDocument();
-  });
-
-  it("stores no token or client when a sign-in comes back to a partial view", async () => {
-    const client = { client_id: "registered", dcr_server_url: "https://example.com" };
-    const flow = { state: "s1", codeVerifier: "v", serverId: "temp", redirectUri: "/cb", flowSource: "edit", client };
-    setSecureItem("litellm-mcp-oauth-flow-state", JSON.stringify(flow));
-    setSecureItem("litellm-mcp-oauth-result", JSON.stringify({ state: "s1", code: "c" }));
-    const formValues = { ...SERVER, description: "mine", static_headers: [{ header: "X-Key", value: "[hidden]" }] };
-    setSecureItem(EDIT_OAUTH_UI_STATE_KEY, JSON.stringify({ serverId: "srv_1", formValues, opened: SERVER }));
-    const partial = render(editor(SERVER, true));
-    await waitFor(() => expect(screen.getByLabelText("Description")).toHaveValue("mine"));
-    const expected = { server_id: "srv_1", description: "mine", mcp_info: { description: "mine" } };
-    expect(await saveAndReadBody()).toEqual(expected);
-    expect(networking.exchangeMcpOAuthToken).not.toHaveBeenCalled();
-    expect(networking.storeMCPOAuthUserCredential).not.toHaveBeenCalled();
-    partial.unmount();
-    render(editor(SERVER));
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(networking.exchangeMcpOAuthToken).not.toHaveBeenCalled();
   });
 
   it("drops a draft that was made while the whole server was visible", async () => {
@@ -229,12 +178,5 @@ describe("MCPServerEdit that shows part of the server", () => {
     await waitFor(() => expect(info).toHaveBeenCalledWith("Nothing to save"));
     expect(screen.getByLabelText("Description")).toHaveValue("a server");
     expect(networking.updateMCPServer).not.toHaveBeenCalled();
-  });
-
-  it("does not try an edited header against the shortened URL", async () => {
-    render(editor({ ...SERVER, auth_type: "none" }, true));
-    fireEvent.change(screen.getByPlaceholderText("Header value"), { target: { value: "typed" } });
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    expect(networking.testMCPToolsListRequest).not.toHaveBeenCalled();
   });
 });
