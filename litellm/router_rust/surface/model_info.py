@@ -202,10 +202,11 @@ def _as_group_field(field: str, value: object) -> _Readable | None:
     return _Readable(value if as_given else readable)
 
 
-@lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)
+@lru_cache(maxsize=4096)
 def _warn_ignored_model_info(model_group: str, field: str, value_type: str, outcome: str) -> None:
     verbose_router_logger.warning(
-        "A deployment of %s has %s for model_info.%s, which the model group cannot read, so it %s",
+        "A deployment of %s reads %s for model_info.%s from its model_info or its cost map row, which the model "
+        "group cannot read, so it %s",
         model_group,
         value_type,
         field,

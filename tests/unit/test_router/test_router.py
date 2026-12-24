@@ -2382,7 +2382,8 @@ def test_model_group_info_ignores_and_logs_a_value_it_cannot_read_on_a_later_dep
 
     assert getattr(info, field) == readable
     assert _model_info_warnings(caplog) == [
-        f"A deployment of {model_group} has a string for model_info.{field}, which the model group cannot read, "
+        f"A deployment of {model_group} reads a string for model_info.{field}"
+        f" from its model_info or its cost map row, which the model group cannot read, "
         "so it leaves it unset"
     ]
 
@@ -2447,7 +2448,19 @@ def test_model_group_info_reads_a_number_its_validation_accepts_the_same_on_ever
     assert getattr(_built_group(router, model_group), field) == read
 
 
-_VISION_CATALOG_MODEL: Final = "gpt-4.1-nano-2025-04-14"
+def _vision_catalog_models() -> tuple[str, ...]:
+    rows: Final = GetModelCostMap.loaded_model_cost_map()
+    return tuple(
+        name
+        for name, row in rows.items()
+        if row.get("litellm_provider") == "openai"
+        and row.get("mode") == "chat"
+        and row.get("supports_vision") is True
+        and "deprecation_date" not in row
+    )
+
+
+_VISION_CATALOG_MODEL, _OTHER_VISION_CATALOG_MODEL = _vision_catalog_models()[:2]
 
 
 @pytest.mark.parametrize(
@@ -2504,7 +2517,8 @@ def test_model_group_info_reads_a_boolean_field_as_model_group_info_validates_it
         []
         if outcome is None
         else [
-            f"A deployment of {model_group} has a string for model_info.supports_vision, "
+            f"A deployment of {model_group} reads a string for model_info.supports_vision"
+            f" from its model_info or its cost map row, "
             f"which the model group cannot read, so it {outcome}"
         ]
     )
@@ -2518,7 +2532,9 @@ def test_model_group_info_warns_once_per_unreadable_field_naming_what_it_reads_i
     router: Final = Router(
         model_list=[
             _group_deployment(
-                catalog_group, "openai/gpt-4.1-nano", {"supports_vision": "maybe", "description": {"text": "nested"}}
+                catalog_group,
+                f"openai/{_OTHER_VISION_CATALOG_MODEL}",
+                {"supports_vision": "maybe", "description": {"text": "nested"}},
             ),
             _group_deployment(local_group, f"hosted_vllm/{local_group}", {"tpm": 5.5}),
         ]
@@ -2530,11 +2546,14 @@ def test_model_group_info_warns_once_per_unreadable_field_naming_what_it_reads_i
 
     assert sorted(_model_info_warnings(caplog)) == sorted(
         [
-            f"A deployment of {catalog_group} has a string for model_info.supports_vision, "
+            f"A deployment of {catalog_group} reads a string for model_info.supports_vision"
+            f" from its model_info or its cost map row, "
             "which the model group cannot read, so it uses the catalog's value",
-            f"A deployment of {catalog_group} has an object for model_info.description, "
+            f"A deployment of {catalog_group} reads an object for model_info.description"
+            f" from its model_info or its cost map row, "
             "which the model group cannot read, so it leaves it unset",
-            f"A deployment of {local_group} has a decimal for model_info.tpm, "
+            f"A deployment of {local_group} reads a decimal for model_info.tpm"
+            f" from its model_info or its cost map row, "
             "which the model group cannot read, so it leaves it unset",
         ]
     )
