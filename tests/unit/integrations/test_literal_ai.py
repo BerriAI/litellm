@@ -87,7 +87,9 @@ def test_literal_ai_sync_logging_uploads_each_step_once(
 ) -> None:
     monkeypatch.setenv("LITERAL_BATCH_SIZE", "2")
     monkeypatch.delenv("LITERAL_API_URL", raising=False)
-    route: Final = respx_mock.post("https://literal.example/api/graphql").mock(return_value=httpx.Response(200, json={}))
+    route: Final = respx_mock.post("https://literal.example/api/graphql").mock(
+        return_value=httpx.Response(200, json={})
+    )
     logger: Final = LiteralAILogger(literalai_api_key="literal-key", literalai_api_url="https://literal.example")
 
     for step_id in ("a", "b", "c", "d"):
@@ -145,22 +147,66 @@ def _recording_logger(
     return logger
 
 
-def test_literal_ai_sync_logging_uploads_a_failed_batch_again_with_the_next_one(
-    monkeypatch: pytest.MonkeyPatch,
+def test_literal_ai_sync_logging_leaves_a_failed_upload_and_its_backlog_to_the_flush_timer(
+    monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer]
 ) -> None:
-    monkeypatch.setenv("LITERAL_BATCH_SIZE", "2")
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "1")
     uploaded: Final[list[str]] = []
     logger: Final = _recording_logger(uploaded, statuses=[500])
 
     for step_id in ("a", "b", "c", "d"):
-        logger.log_success_event(_logged_call({}, step_id), None, START, START)
+        logger.log_failure_event(_logged_call({}, step_id), None, START, START)
+    assert uploaded == [], "a caller that logs after a failed upload must not upload the backlog itself"
 
-    assert uploaded == ["a", "b", "c"]
-    assert [step["id"] for step in logger.log_queue] == ["d"]
+    for timer in held_timers:
+        timer.fire()
+    logger.log_failure_event(_logged_call({}, "e"), None, START, START)
+
+    assert uploaded == ["a", "b", "c", "d", "e"]
+    assert logger.log_queue == []
+
+
+def test_literal_ai_sync_logging_uploads_one_batch_per_call_when_steps_arrive_during_its_upload(
+    monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer]
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "2")
+    uploads: Final[list[list[str]]] = []
+    logger: Final = LiteralAILogger(literalai_api_key="literal-key", flush_interval=7)
+
+    def record(request: httpx.Request) -> httpx.Response:
+        variables: Final = json.loads(request.content)["variables"]
+        uploads.append([value for name, value in variables.items() if name.startswith("id_")])
+        if len(uploads) == 1:
+            logger.log_success_event(_logged_call({}, "from-another-call"), None, START, START)
+        return httpx.Response(200, json={})
+
+    logger.sync_http_handler.client = httpx.Client(transport=httpx.MockTransport(record))
+
+    logger.log_failure_event(_logged_call({}, "a"), None, START, START)
+    logger.log_failure_event(_logged_call({}, "b"), None, START, START)
+    assert uploads == [["a", "b"]], "the call that filled the batch must not also upload a step logged meanwhile"
+
+    held_timers[0].fire()
+    assert uploads == [["a", "b"], ["from-another-call"]]
+
+
+def test_literal_ai_sync_logging_drops_a_step_that_is_not_json_so_later_steps_still_upload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "1")
+    uploaded: Final[list[str]] = []
+    logger: Final = _recording_logger(uploaded, statuses=[])
+
+    logger.log_success_event(_logged_call({"response_format": object()}, "not-json"), None, START, START)
+    logger.log_success_event(_logged_call({}, "b"), None, START, START)
+    logger.log_success_event(_logged_call({}, "c"), None, START, START)
+
+    assert uploaded == ["b", "c"]
+    assert logger.log_queue == []
 
 
 def test_literal_ai_sync_logging_keeps_only_the_newest_steps_while_uploads_keep_failing(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer]
 ) -> None:
     monkeypatch.setenv("LITERAL_BATCH_SIZE", "2")
     logger: Final = _recording_logger([], statuses=[500] * 5)
@@ -168,20 +214,23 @@ def test_literal_ai_sync_logging_keeps_only_the_newest_steps_while_uploads_keep_
 
     for step_id in ("a", "b", "c", "d", "e"):
         logger.log_success_event(_logged_call({}, step_id), None, START, START)
+    held_timers[0].fire()
 
     assert [step["id"] for step in logger.log_queue] == ["c", "d", "e"]
 
 
-def test_literal_ai_sync_logging_uploads_a_partial_batch_once_the_flush_interval_passed(
-    monkeypatch: pytest.MonkeyPatch,
+def test_literal_ai_sync_logging_after_a_quiet_period_uploads_on_the_flush_timer_not_in_the_call(
+    monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer]
 ) -> None:
     monkeypatch.setenv("LITERAL_BATCH_SIZE", "100")
     uploaded: Final[list[str]] = []
     logger: Final = _recording_logger(uploaded, statuses=[], flush_interval=0.001)
     logger.last_flush_time -= 1
 
-    logger.log_success_event(_logged_call({}, "only"), None, START, START)
+    logger.log_failure_event(_logged_call({}, "only"), None, START, START)
+    assert uploaded == [], "a call after a quiet period must not wait for an upload"
 
+    held_timers[0].fire()
     assert uploaded == ["only"]
     assert logger.log_queue == []
 
@@ -223,7 +272,7 @@ def test_literal_ai_sync_logging_retries_a_failed_full_batch_when_no_further_cal
 
 
 def test_literal_ai_sync_logging_retries_a_rejected_batch_without_growing_it(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer]
 ) -> None:
     monkeypatch.setenv("LITERAL_BATCH_SIZE", "2")
     sizes: Final[list[int]] = []
@@ -238,7 +287,10 @@ def test_literal_ai_sync_logging_retries_a_rejected_batch_without_growing_it(
     for step_id in ("a", "b", "c", "d", "e", "f"):
         logger.log_success_event(_logged_call({}, step_id), None, START, START)
 
-    assert sizes == [2, 2, 2, 2, 2]
+    held_timers[0].fire()
+    held_timers[1].fire()
+
+    assert sizes == [2, 2, 2]
     assert [step["id"] for step in logger.log_queue] == ["a", "b", "c", "d", "e", "f"]
 
 
@@ -272,7 +324,9 @@ def test_literal_ai_uploads_each_step_once_when_threads_log_together(monkeypatch
     step_ids: Final = [f"step-{number}" for number in range(300)]
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        list(pool.map(lambda step_id: logger.log_success_event(_logged_call({}, step_id), None, START, START), step_ids))
+        list(
+            pool.map(lambda step_id: logger.log_success_event(_logged_call({}, step_id), None, START, START), step_ids)
+        )
     logger._send_batch()
 
     assert sorted(uploaded) == sorted(step_ids)
