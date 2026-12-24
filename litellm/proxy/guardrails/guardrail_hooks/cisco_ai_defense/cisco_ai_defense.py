@@ -59,6 +59,7 @@ from litellm.proxy.common_utils.callback_utils import (
     add_guardrail_to_applied_guardrails_header,
 )
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import (
     Choices,
     Delta,
@@ -424,7 +425,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         response_messages: Final = self._extract_response_messages(response)
         custom_tool_calls: Final = tuple(
             item
-            for item in iter_items(getattr(response, "output", None) or ())
+            for item in (self._field_list(response, "output") if isinstance(response, ResponsesAPIResponse) else ())
             if self._field(item, "type") == "custom_tool_call" and self._field(item, "input")
         )
         if not response_messages and not custom_tool_calls:

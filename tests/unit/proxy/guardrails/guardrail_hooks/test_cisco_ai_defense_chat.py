@@ -1038,9 +1038,16 @@ class TestCiscoAIDefenseRedactionEdgeCases:
         assert data["metadata"]["cisco_ai_defense_chat_output_action"] == message_action
 
     @pytest.mark.asyncio
-    async def test_pass_through_reply_is_returned_without_an_inspection(self) -> None:
+    @pytest.mark.parametrize(
+        "reply",
+        (
+            {"output": [{"type": "custom_tool_call", "name": "exec", "input": "ls -la"}]},
+            ModelResponse(choices=[], output=7),
+        ),
+        ids=("pass-through", "chat-with-extra-output"),
+    )
+    async def test_reply_outside_the_responses_api_is_returned_without_a_tool_scan(self, reply: object) -> None:
         g: Final = _make_guardrail(event_hook="post_call")
-        reply: Final = {"output": [{"type": "custom_tool_call", "name": "exec", "input": "ls -la"}]}
         post_mock: Final = AsyncMock(return_value=_safe_response())
         with _patch_inspection_post(g, post_mock):
             await g.async_post_call_success_hook(data={}, user_api_key_dict=UserAPIKeyAuth(), response=reply)
