@@ -1892,6 +1892,8 @@ def test_batch_bills_a_cache_write_price_beside_a_custom_input_price_at_half_tha
 _READ: Final = "cache_read_input_token_cost"
 _WRITE: Final = "cache_creation_input_token_cost"
 _LONG_READ: Final = "cache_read_input_token_cost_above_272k_tokens"
+_LONG_WRITE: Final = "cache_creation_input_token_cost_above_272k_tokens"
+_LONG_WRITE_CATALOG: Final = {_WRITE: 2e-6, f"{_WRITE}_batches": 1e-6, _LONG_WRITE: 4e-6, f"{_LONG_WRITE}_batches": 2e-6}
 
 
 @pytest.mark.parametrize(
@@ -1908,6 +1910,15 @@ _LONG_READ: Final = "cache_read_input_token_cost_above_272k_tokens"
             0,
             2e-7,
             id="long-context-price-only",
+        ),
+        pytest.param(_LONG_WRITE_CATALOG, {_WRITE: 1e-4}, 0, 300_000, 2e-6, id="write-price-keeps-long-context-rate"),
+        pytest.param(
+            _LONG_WRITE_CATALOG,
+            {_WRITE: 1e-4, "input_cost_per_token": 2e-6},
+            0,
+            300_000,
+            2e-6,
+            id="write-and-input-price-keep-long-context-rate",
         ),
     ],
 )
