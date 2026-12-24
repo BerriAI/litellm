@@ -69,6 +69,7 @@ from litellm.constants import (
     MAX_MODEL_NAME_HEADER_LENGTH,
     MAX_PAYLOAD_SIZE_FOR_DEBUG_LOG,
     NON_INFERENCE_CALL_TYPES,
+    PROVIDER_REQUEST_ID_HEADERS,
     RETURN_RAW_MODEL_NAME_METADATA_KEY,
     SEMANTIC_CACHE_SCOPE_HEADER,
     STREAM_SSE_DATA_PREFIX,
@@ -281,6 +282,7 @@ from litellm.responses.mcp.parked_stream_dispatch import ParkedSuccess, in_fligh
 from litellm.responses.streaming_iterator import (
     OutlivesItsConsumer,
     partial_responses_incomplete_event_on_disconnect,
+    provider_request_id_headers_of_responses_stream,
     settle_responses_stream_after_consumer_left,
     spawn_logging_task,
 )
@@ -590,28 +592,44 @@ def should_return_raw_model_name(
 _should_return_raw_model_name: Final = should_return_raw_model_name
 
 
-def _apply_client_disconnect_metadata(target_metadata: object) -> None:
+def _client_disconnected_error_information(
+    provider_request_ids: Mapping[str, str] | None,
+) -> StandardLoggingPayloadErrorInformation:
+    ids: Final = provider_request_ids or {}
+    provider_request_id: Final = next((ids[name] for name in PROVIDER_REQUEST_ID_HEADERS if ids.get(name)), None)
+    if provider_request_id is None:
+        return _CLIENT_DISCONNECTED_ERROR_INFORMATION
+    return {**_CLIENT_DISCONNECTED_ERROR_INFORMATION, "error_provider_request_id": provider_request_id}
+
+
+def _apply_client_disconnect_metadata(
+    target_metadata: object,
+    error_information: StandardLoggingPayloadErrorInformation = _CLIENT_DISCONNECTED_ERROR_INFORMATION,
+) -> None:
     if not is_str_keyed_dict(target_metadata):
         return
     target_metadata["client_disconnected"] = True
-    target_metadata["error_information"] = dict(_CLIENT_DISCONNECTED_ERROR_INFORMATION)
+    target_metadata["error_information"] = dict(error_information)
 
 
-def _apply_client_disconnect_to_logged_metadata(params: dict[str, object]) -> None:
+def _apply_client_disconnect_to_logged_metadata(
+    params: dict[str, object], error_information: StandardLoggingPayloadErrorInformation
+) -> None:
     if params.get("metadata") is None:
         params["metadata"] = {}  # rebind-ok: the spend logger reads the marker from this shared request dict
     metadata: Final = params["metadata"]
     if is_str_keyed_dict(metadata):
-        _apply_client_disconnect_metadata(metadata)
+        _apply_client_disconnect_metadata(metadata, error_information)
     litellm_metadata: Final = params.get("litellm_metadata")
     if is_str_keyed_dict(litellm_metadata) and litellm_metadata:
-        _apply_client_disconnect_metadata(litellm_metadata)
+        _apply_client_disconnect_metadata(litellm_metadata, error_information)
 
 
 async def _record_streaming_client_disconnect_if_needed(
     request: Request | None,
     request_data: dict,
     client_disconnected: bool = False,
+    provider_request_ids: Mapping[str, str] | None = None,
 ) -> bool:
     if not client_disconnected:
         if request is None:
@@ -627,14 +645,17 @@ async def _record_streaming_client_disconnect_if_needed(
     # A guardrail refused the stream before the client left, so its failure row keeps the refusal's error.
     if isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj.stream_success_refused:
         return True
+    error_information: Final = _client_disconnected_error_information(provider_request_ids)
     if logging_obj is not None:
-        _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details.setdefault("litellm_params", {}))
-        _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details)
+        _apply_client_disconnect_to_logged_metadata(
+            logging_obj.model_call_details.setdefault("litellm_params", {}), error_information
+        )
+        _apply_client_disconnect_to_logged_metadata(logging_obj.model_call_details, error_information)
 
-    _apply_client_disconnect_to_logged_metadata(request_data)
+    _apply_client_disconnect_to_logged_metadata(request_data, error_information)
     if request_data.get("litellm_params") is None:
         request_data["litellm_params"] = {}
-    _apply_client_disconnect_to_logged_metadata(request_data["litellm_params"])
+    _apply_client_disconnect_to_logged_metadata(request_data["litellm_params"], error_information)
 
     verbose_proxy_logger.debug(
         "Recorded streaming client disconnect with error_code=499 for litellm_call_id=%s",
@@ -832,6 +853,7 @@ async def _log_disconnect_before_provider_output(
     request_data: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     proxy_logging_obj: ProxyLogging,
+    provider_request_ids: Mapping[str, str] | None,
 ) -> None:
     """The provider bills the prompt of a stream the caller left before its first chunk, so the request gets a
     failure spend row with the estimated prompt tokens instead of no row at all."""
@@ -841,7 +863,9 @@ async def _log_disconnect_before_provider_output(
         await proxy_logging_obj.post_call_failure_hook(  # pyright: ignore[reportUnknownMemberType]  # takes the untyped request dict
             user_api_key_dict=user_api_key_dict,
             original_exception=HTTPException(
-                status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail=LITELLM_CLIENT_DISCONNECT_DETAIL
+                status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED,
+                detail=LITELLM_CLIENT_DISCONNECT_DETAIL,
+                headers=provider_request_ids,
             ),
             request_data={**request_data},
         )
@@ -1923,6 +1947,17 @@ class _UpstreamClosingStreamingResponse(StreamingResponse):
                         verbose_proxy_logger.debug("error closing streaming generator: %s", e)
 
 
+def _mark_first_stream_frame_refused(request: Request | None) -> None:
+    if request is not None:
+        request.state.litellm_first_stream_frame_refused = True  # rebind-ok: per-request proxy state
+
+
+def first_stream_frame_refused(request: Request | None) -> bool:
+    """Whether ``create_response`` closed the stream itself to answer its first frame's error as JSON,
+    which the stream's generator would otherwise read as the caller leaving."""
+    return request is not None and getattr(request.state, "litellm_first_stream_frame_refused", False) is True
+
+
 class _ClientDisconnectedBeforeFirstChunk(Exception):
     """Client went away while the first chunk of a streamed response was being buffered.
 
@@ -2382,6 +2417,7 @@ async def create_response(
                     )
 
                     # Consume and close generator (avoid resource leak)
+                    _mark_first_stream_frame_refused(request)
                     try:
                         await generator.aclose()
                     except Exception:
@@ -6399,12 +6435,14 @@ class ProxyBaseLLMRequestProcessing:
             if stream_completed and proxy_logging_obj is not None and user_api_key_dict is not None:
                 await proxy_logging_obj.arelease_max_parallel_requests(user_api_key_dict)
             should_record_client_disconnect: Final = client_disconnected or (not stream_completed)
+            provider_request_ids: Final = provider_request_id_headers_of_responses_stream(response)
             recorded_client_disconnect = False
             if should_record_client_disconnect:
                 recorded_client_disconnect = await _record_streaming_client_disconnect_if_needed(
                     request,
                     request_data,
                     client_disconnected,
+                    provider_request_ids,
                 )
             request_logging_obj: Final = request_data.get("litellm_logging_obj")
             logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
@@ -6456,7 +6494,7 @@ class ProxyBaseLLMRequestProcessing:
                 ):
                     if left_before_provider_output and logging_obj is not None and not stream_refused:
                         await _log_disconnect_before_provider_output(
-                            logging_obj, request_data, user_api_key_dict, proxy_logging_obj
+                            logging_obj, request_data, user_api_key_dict, proxy_logging_obj, provider_request_ids
                         )
                     await proxy_logging_obj.arelease_max_parallel_requests_on_disconnect(user_api_key_dict)
                 if (

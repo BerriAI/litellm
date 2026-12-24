@@ -456,6 +456,11 @@ async def _let_in_by_role(request: Request) -> bool:
 _LetInByRole: TypeAlias = Annotated[bool, Depends(_let_in_by_role)]
 
 
+async def _asks_usable_only(request: Request) -> bool:
+    """Read from the request, as a declared parameter would change the public API schema."""
+    return request.query_params.get("usable_only") == "true"
+
+
 def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) -> GuardrailInfoResponse:
     seen: Final = guardrail_for_role(_as_str_object_mapping(guardrail))
     return GuardrailInfoResponse(**seen, guardrail_definition_location=location)
@@ -470,6 +475,7 @@ def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) ->
 async def list_guardrails_v2(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     let_in_by_role: _LetInByRole = False,
+    usable_only: Annotated[bool, Depends(_asks_usable_only)] = False,
 ):
     """
     List the guardrails that are available in the database using GuardrailRegistry
@@ -507,7 +513,8 @@ async def list_guardrails_v2(
     from litellm.proxy.proxy_server import prisma_client
 
     is_admin: Final = user_api_key_has_admin_view(user_api_key_dict)
-    reads_all: Final = not is_admin and may(user_api_key_dict, Permission.GUARDRAIL_READ)
+    # A picker asks for "true": what a role adds can be read, but does not run for the caller.
+    reads_all: Final = not is_admin and may(user_api_key_dict, Permission.GUARDRAIL_READ) and not usable_only
 
     try:
         other_teams: Final[list[GuardrailInfoResponse]] = []  # mutable-ok: filled beside main's two lists

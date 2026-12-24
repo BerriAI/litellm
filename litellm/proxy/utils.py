@@ -164,7 +164,7 @@ from litellm import (
     ModelResponseStream,
     Router,
 )
-from litellm._internal_context import service_target
+from litellm._internal_context import is_tool_error_answered_to_model, service_target
 from litellm._logging import redact_string, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm._uuid import uuid
@@ -2276,6 +2276,7 @@ _CALLER_REQUEST_FIELDS_BY_CALL_TYPE: Final[Mapping[str, tuple[str, ...]]] = Mapp
         CallTypes.asystemone.value: ("state", "questions", "images", "assets", "audio", "videos"),
     }
 )
+_GOOGLE_DECISIONS_ROUTE: Final = "/v1beta/decisions"
 _LOG_DB_METRICS_CALL_TYPES: Final = frozenset(("get_data", "insert_data", "update_data", "delete_data"))
 
 
@@ -2320,7 +2321,14 @@ def _metadata_turns_off_message_logging(request_fields: Mapping[str, object]) ->
     return any(flag is True or (isinstance(flag, str) and str_to_bool(flag) is True) for flag in flags)
 
 
-def _log_rejected_caller_input(logging_obj: Logging, request_fields: Mapping[str, object]) -> str | None:
+def _caller_request_fields(call_type: str | None, route: str | None) -> tuple[str, ...]:
+    fields: Final = _CALLER_REQUEST_FIELDS_BY_CALL_TYPE.get(call_type or "", ())
+    return (*fields, "input") if route == _GOOGLE_DECISIONS_ROUTE else fields
+
+
+def _log_rejected_caller_input(
+    logging_obj: Logging, request_fields: Mapping[str, object], route: str | None
+) -> str | None:
     """Logs a rejected decisions or systemone request as the messages an accepted one logs, and returns the text
     input of a rejected responses request for the input callbacks. Does neither when message logging is off."""
     if (
@@ -2331,7 +2339,7 @@ def _log_rejected_caller_input(logging_obj: Logging, request_fields: Mapping[str
         return None
     caller_request: Final = dict(
         (field, request_fields[field])
-        for field in _CALLER_REQUEST_FIELDS_BY_CALL_TYPE.get(logging_obj.call_type, ())
+        for field in _caller_request_fields(logging_obj.call_type, route)
         if field in request_fields
     )
     if caller_request:
@@ -5397,7 +5405,11 @@ class ProxyLogging:
 
         ### ALERTING ###
         await self.update_request_status(litellm_call_id=request_data.get("litellm_call_id", ""), status="fail")
-        if AlertType.llm_exceptions in self.alert_types and not _is_client_error_exception(original_exception):
+        if (
+            AlertType.llm_exceptions in self.alert_types
+            and not _is_client_error_exception(original_exception)
+            and not is_tool_error_answered_to_model(original_exception)
+        ):
             """
             Just alert on LLM API exceptions. Do not alert on user errors
 
@@ -5737,7 +5749,9 @@ class ProxyLogging:
             # under auth). The marker tells them to skip span creation.
             litellm_logging_obj.model_call_details[LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL] = True
             responses_text: Final = (
-                _log_rejected_caller_input(litellm_logging_obj, request_fields)
+                _log_rejected_caller_input(
+                    litellm_logging_obj, request_fields, route or user_api_key_dict.request_route
+                )
                 if isinstance(litellm_logging_obj, Logging)
                 else None
             )

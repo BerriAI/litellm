@@ -1081,6 +1081,7 @@
 {"path": "/v1beta/agents/{name}", "methods": ["DELETE"], "category": "inference"},
 {"path": "/v1beta/agents/{name}", "methods": ["GET"], "category": "inference"},
 {"path": "/v1beta/agents/{name}/versions", "methods": ["GET"], "category": "inference"},
+{"path": "/v1beta/decisions", "methods": ["POST"], "category": "inference"},
 {"path": "/v1beta/interactions", "methods": ["POST"], "category": "inference"},
 {"path": "/v1beta/interactions/{interaction_id}", "methods": ["DELETE"], "category": "inference"},
 {"path": "/v1beta/interactions/{interaction_id}", "methods": ["GET"], "category": "inference"},
