@@ -260,7 +260,13 @@ def patch_needs(
 
 
 def decide_needs(
-    params: Mapping[str, object], submitted_by: object, caller_id: str | None, *, in_team: bool, approving: bool
+    params: Mapping[str, object],
+    submitted_by: object,
+    caller_id: str | None,
+    *,
+    in_team: bool,
+    approving: bool,
+    every_team: bool,
 ) -> Needs:
     """Nobody decides their own submission. An unknown submitter or caller, or anyone in the submitting team, could be
     the same person. ``caller_id`` is the caller's user ID as it is on the key, so None for a key that has no user.
@@ -268,7 +274,8 @@ def decide_needs(
     own: Final = not submitted_by or not caller_id or submitted_by == caller_id or in_team
     # A reviewer approves only what they were shown, so any other setting in force is an admin's to approve.
     needs_an_admin: Final = (
-        not _is_one_of(params.get("guardrail"), _BUILT_IN)
+        every_team
+        or not _is_one_of(params.get("guardrail"), _BUILT_IN)
         or _names_a_gateway_variable(params)
         or bool(_set_unseen(params))
     )
