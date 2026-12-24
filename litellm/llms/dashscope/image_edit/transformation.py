@@ -1,10 +1,10 @@
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Annotated, Final
+from typing import TYPE_CHECKING, Final
 
 import httpx
 from httpx._types import RequestFiles
-from pydantic import StringConstraints, TypeAdapter, ValidationError
-from typing_extensions import ReadOnly, TypedDict, override
+from pydantic import TypeAdapter
+from typing_extensions import override
 
 import litellm
 from litellm.images.utils import image_to_data_url
@@ -21,8 +21,9 @@ from litellm.llms.dashscope.image_generation.transformation import (
     OPENAI_TO_DASHSCOPE_SIZE,
     DashScopeImageGenerationConfig,
 )
+from litellm.llms.gemini.image_edit_references import image_reference_urls
 from litellm.secret_managers.main import get_secret_str
-from litellm.types.images.main import ImageEditOptionalRequestParams
+from litellm.types.images.main import ImageEditOptionalRequestParams, UnsupportedImageParam
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ImageResponse
 
@@ -42,33 +43,17 @@ DASHSCOPE_IMAGE_EDIT_PARAMS: Final = (
 )
 
 
-class _ImageReference(TypedDict):
-    image_url: ReadOnly[Annotated[str, StringConstraints(min_length=1)]]
-
-
 _IMAGES: Final = TypeAdapter(tuple[object, ...])
-_IMAGE_REFERENCE: Final = TypeAdapter(_ImageReference)
 
 
-def _image_reference_or_none(candidate: object) -> _ImageReference | None:
-    try:
-        return _IMAGE_REFERENCE.validate_python(candidate)
-    except ValidationError:
-        return None
-
-
-def _image_references(references: object, model: str, drop_params: bool) -> tuple[_ImageReference, ...]:
-    if references is None:
-        return ()
-    entries: Final = _IMAGES.validate_python(references) if isinstance(references, list | tuple) else None
-    parsed: Final = tuple(_image_reference_or_none(entry) for entry in entries or ())
-    sendable: Final = tuple(reference for reference in parsed if reference is not None)
-    if drop_params or (entries is not None and len(sendable) == len(entries)):
-        return sendable
+def _referenced_image_urls(params: Mapping[str, object], model: str) -> tuple[str, ...]:
+    urls: Final = image_reference_urls(params, drop_params=False)
+    if not isinstance(urls, UnsupportedImageParam):
+        return urls
     raise litellm.UnsupportedParamsError(
         message=(
             "DashScope image edit takes `images` as a list of objects that each carry an `image_url` string, "
-            "either a data URL or an https URL. A `file_id` reference cannot be sent to DashScope. "
+            "either an http(s) URL or a base64 image data URL. A `file_id` reference cannot be sent to DashScope. "
             "To drop the references DashScope cannot load, set `litellm.drop_params = True`."
         ),
         model=model,
@@ -76,11 +61,13 @@ def _image_references(references: object, model: str, drop_params: bool) -> tupl
     )
 
 
-def _requested_images(references: object, model: str, drop_params: bool) -> Mapping[str, object]:
-    if not drop_params:
-        return {} if references is None else {JSON_IMAGES_PARAM: references}
-    sendable: Final = _image_references(references, model, drop_params=True)
-    return {JSON_IMAGES_PARAM: sendable} if sendable else {}
+def _requested_images(references: object, drop_params: bool) -> Mapping[str, object]:
+    requested: Final[Mapping[str, object]] = {} if references is None else {JSON_IMAGES_PARAM: references}
+    if not drop_params or not isinstance(image_reference_urls(requested, drop_params=False), UnsupportedImageParam):
+        return requested
+    kept: Final = image_reference_urls(requested, drop_params=True)
+    sendable: Final = () if isinstance(kept, UnsupportedImageParam) else kept
+    return {JSON_IMAGES_PARAM: tuple({"image_url": url} for url in sendable)} if sendable else {}
 
 
 def _dashscope_size(size: object) -> object:
@@ -119,7 +106,7 @@ class DashScopeImageEditConfig(BaseImageEditConfig):
                 for key, value in image_edit_optional_params.items()
                 if key in DASHSCOPE_IMAGE_EDIT_PARAMS and key != JSON_IMAGES_PARAM
             },
-            **_requested_images(image_edit_optional_params.get(JSON_IMAGES_PARAM), model, drop_params),
+            **_requested_images(image_edit_optional_params.get(JSON_IMAGES_PARAM), drop_params),
         }
 
     @override
@@ -182,12 +169,7 @@ class DashScopeImageEditConfig(BaseImageEditConfig):
         candidates: Final = _IMAGES.validate_python(image) if isinstance(image, list) else (image,)
         images: Final = (
             *(candidate for candidate in candidates if candidate is not None),
-            *(
-                reference["image_url"]
-                for reference in _image_references(
-                    image_edit_optional_request_params.get(JSON_IMAGES_PARAM), model, drop_params=False
-                )
-            ),
+            *_referenced_image_urls(image_edit_optional_request_params, model),
         )
         if len(images) > MAX_INPUT_IMAGES:
             raise litellm.BadRequestError(

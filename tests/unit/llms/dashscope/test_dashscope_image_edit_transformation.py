@@ -317,9 +317,11 @@ UNLOADABLE_IMAGES: Final = (
     [{"file_id": "file-abc"}],
     [{"image_url": ""}],
     [{"image_url": 7}],
+    [{"image_url": "file-abc"}],
+    [{"image_url": base64.b64encode(PNG).decode()}],
     ["https://images.example.com/circle.png"],
     {"image_url": "https://images.example.com/circle.png"},
-    '[{"image_url": "https://images.example.com/circle.png"}]',
+    "not a json list",
 )
 
 
@@ -381,6 +383,29 @@ def test_drop_params_keeps_each_loadable_image_reference_beside_the_ones_it_drop
     assert json.loads(request.content)["input"]["messages"][0]["content"] == [
         {"image": hosted},
         {"image": PNG_DATA_URI},
+        {"text": "p"},
+    ]
+
+
+@pytest.mark.parametrize("drop_params", (False, True))
+def test_images_sent_as_a_json_text_form_field_reach_dashscope_like_a_list(drop_params: bool) -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+    hosted: Final = "https://images.example.com/circle.png"
+
+    litellm.image_edit(
+        model="dashscope/qwen-image-2.0",
+        image=PNG,
+        images=json.dumps([{"image_url": hosted}]),
+        prompt="p",
+        api_key="k",
+        drop_params=drop_params,
+        client=_sync_client(seen),
+    )
+
+    (request,) = seen
+    assert json.loads(request.content)["input"]["messages"][0]["content"] == [
+        {"image": PNG_DATA_URI},
+        {"image": hosted},
         {"text": "p"},
     ]
 
