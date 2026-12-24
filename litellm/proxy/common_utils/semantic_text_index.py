@@ -109,7 +109,9 @@ def _routing_tags_after_hooks(
     constraints: Final = tuple(tag for tag in inherited if _is_constraint(tag, tag_routing_prefix))
     tags: Final = metadata.get("tags")
     kept: Final = frozenset(inherited)
-    added: Final = tuple(tag for tag in _TAGS.validate_python(tags) if tag not in kept) if isinstance(tags, list) else ()
+    added: Final = (
+        tuple(tag for tag in _TAGS.validate_python(tags) if tag not in kept) if isinstance(tags, list) else ()
+    )
     return {**metadata, ROUTING_REQUEST_TAGS_METADATA_KEY: (*constraints, *added), "inherited_tags": constraints}
 
 
