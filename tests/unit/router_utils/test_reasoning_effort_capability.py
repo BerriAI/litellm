@@ -196,6 +196,67 @@ class TestNoneLevelPolarity:
         )
         assert resolved is not None and "none" in resolved
 
+    def test_an_always_thinking_model_advertises_none_only_with_between_tools_thinking(self):
+        always_thinking: Final = {
+            "supports_reasoning": True,
+            "litellm_provider": "anthropic",
+            "key": "claude-opus-5-5",
+            "thinking_always_on": True,
+            "supports_xhigh_reasoning_effort": True,
+            "supports_max_reasoning_effort": True,
+        }
+        refused: Final = resolve_supported_reasoning_efforts(always_thinking, deployment_is_mapped=True)
+        accepted: Final = resolve_supported_reasoning_efforts(
+            {**always_thinking, "supports_between_tools_thinking": True}, deployment_is_mapped=True
+        )
+        assert refused is not None and "none" not in refused
+        assert accepted is not None and "none" in accepted
+
+    def test_claude_on_google_cloud_advertises_the_reasoning_efforts_first_party_claude_does(
+        self, local_model_cost_map: None
+    ):
+        from litellm.litellm_core_utils.model_latest_aliases import get_model_latest_aliases
+        from litellm.utils import get_model_info_helper
+
+        first_party_aliases: Final = get_model_latest_aliases()["anthropic"]
+        route_models: Final = tuple(
+            key.split("/", 1)[1]
+            for key, row in litellm.model_cost.items()
+            if row.get("litellm_provider") == "anthropic_google_cloud"
+        )
+        shared_models: Final = tuple(
+            model
+            for model in route_models
+            if litellm.model_cost.get(model, {}).get("litellm_provider") == "anthropic"
+            and model not in first_party_aliases
+        )
+
+        def efforts(model: str, provider: str) -> list[str] | None:
+            return resolve_supported_reasoning_efforts(
+                dict(get_model_info_helper(model=model, custom_llm_provider=provider)), deployment_is_mapped=True
+            )
+
+        assert shared_models
+        assert {model: efforts(model, "anthropic_google_cloud") for model in shared_models} == {
+            model: efforts(model, "anthropic") for model in shared_models
+        }
+
+    @pytest.mark.parametrize(
+        ("provider", "model_key"),
+        [("kyma", "kyma/claude-fable-5"), ("github_copilot", "github_copilot/claude-fable-5")],
+    )
+    def test_a_provider_that_takes_reasoning_effort_as_is_keeps_none_on_an_always_thinking_model(
+        self, provider, model_key
+    ):
+        gateway_row: Final = {
+            "supports_reasoning": True,
+            "litellm_provider": provider,
+            "key": model_key,
+            "thinking_always_on": True,
+        }
+        resolved: Final = resolve_supported_reasoning_efforts(gateway_row, deployment_is_mapped=True)
+        assert resolved is not None and "none" in resolved
+
     @pytest.mark.parametrize(
         "model_key",
         ["azure/gpt-5", "azure/gpt-5-mini", "azure/gpt-5-nano", "azure/gpt-5.2", "azure/gpt-5.6"],

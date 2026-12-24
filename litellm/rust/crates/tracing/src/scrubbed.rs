@@ -102,7 +102,7 @@ impl Scrub<'_> {
     /// themselves, since a caller may use a secret as a key. What has nothing to hide is kept as it is.
     fn document(&self, name: &str, value: Value) -> Value {
         match value {
-            Value::String(text) => kept(text, |text| self.leaf(name, text)).into(),
+            Value::String(text) => scrub_text(text, |text| self.leaf(name, text)).into(),
             Value::Number(number) => match self.leaf(name, &number.to_string()) {
                 Cow::Borrowed(_) => Value::Number(number),
                 Cow::Owned(scrubbed) => scrubbed.into(),
@@ -115,7 +115,7 @@ impl Scrub<'_> {
                 .into_iter()
                 .map(|(key, entry)| {
                     let scrubbed = self.document(&key, entry);
-                    (kept(key, |key| self.key(key)), scrubbed)
+                    (scrub_text(key, |key| self.key(key)), scrubbed)
                 })
                 .collect::<Map<String, Value>>()
                 .into(),
@@ -124,7 +124,7 @@ impl Scrub<'_> {
     }
 }
 
-fn kept(text: String, scrub: impl for<'t> FnOnce(&'t str) -> Cow<'t, str>) -> String {
+fn scrub_text(text: String, scrub: impl for<'t> FnOnce(&'t str) -> Cow<'t, str>) -> String {
     let scrubbed = match scrub(&text) {
         Cow::Borrowed(_) => None,
         Cow::Owned(scrubbed) => Some(scrubbed),
@@ -158,8 +158,8 @@ fn event_data(line: &str) -> Option<EventData<'_>> {
 }
 
 impl<S: Sink> Sink for Scrubbed<S> {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.sink.enabled(metadata)
+    fn is_enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.sink.is_enabled(metadata)
     }
 
     fn emit(&self, record: &Record) {

@@ -702,7 +702,9 @@ class _ManagedFilesHookStub:
     async def get_unified_file_ids_for_provider_file_ids(
         self, provider_file_ids: Sequence[str], user_api_key_dict: UserAPIKeyAuth
     ) -> Mapping[str, str]:
-        return {file_id: self.unified_file_ids[file_id] for file_id in provider_file_ids if file_id in self.unified_file_ids}
+        return {
+            file_id: self.unified_file_ids[file_id] for file_id in provider_file_ids if file_id in self.unified_file_ids
+        }
 
 
 def _managed_file_id(provider_file_id: str) -> str:
@@ -1446,8 +1448,9 @@ def test_rag_query_search_uses_the_forwarded_provider_key_over_team_provider_cre
 
 
 @pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.parametrize("flag", ("drop_params", "best_effort"))
 def test_rag_query_drop_params_drops_a_forwarded_key_that_cannot_be_an_http_header(
-    client_team_a: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    client_team_a: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, flag: str
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", _ENVIRONMENT_OPENAI_KEY)
     for unset in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
@@ -1463,7 +1466,7 @@ def test_rag_query_drop_params_drops_a_forwarded_key_that_cannot_be_an_http_head
             managed_stores=(),
             router=_team_provider_router(),
             headers={"Authorization": "Bearer sk-litellm-virtual-key", "x-api-key": _HEADER_UNSAFE_PROVIDER_KEY},
-            body={"drop_params": True},
+            body={flag: True},
         )
 
     assert response.status_code == 200, response.json()

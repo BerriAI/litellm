@@ -29,7 +29,7 @@ impl Queueing {
     fn new(name: &str, broken: bool) -> Self {
         Self {
             manifest: Manifest {
-                selection: Selection::named(name),
+                selection: Selection::with_name(name),
                 subscriptions: vec![Subscription {
                     reads: FieldSet::of(&[Field::Model]),
                     awaited: true,

@@ -1,5 +1,5 @@
 # With a database the gateway also reads virtual keys, and a JWT the core verifies is still served
-# natively.
+# in Rust.
 enterprise: true
 
 config:

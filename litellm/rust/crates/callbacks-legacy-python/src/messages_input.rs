@@ -36,7 +36,7 @@ pub(crate) fn is_caller_scalar(value: &Bound<'_, PyAny>) -> bool {
         || value.is_instance_of::<PyFloat>()
 }
 
-pub(crate) fn serialized(
+pub(crate) fn serialize_input(
     order: &[String],
     sent: &Value,
     as_called: &Map<String, Value>,
@@ -53,7 +53,10 @@ pub(crate) fn serialized(
     String::from_utf8(bytes).map_err(|error| Error::LoggedInput(serde_json::Error::custom(error)))
 }
 
-pub(crate) fn logged<'py>(py: Python<'py>, content: &str) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn to_logged_messages<'py>(
+    py: Python<'py>,
+    content: &str,
+) -> PyResult<Bound<'py, PyAny>> {
     let entry = PyDict::new(py);
     entry.set_item("role", "user")?;
     entry.set_item("content", content)?;
@@ -88,7 +91,7 @@ mod tests {
         let sent = json!({"model": "m", "max_tokens": 8, "messages": []});
 
         assert_eq!(
-            serialized(&names(order), &sent, &Map::new()).unwrap(),
+            serialize_input(&names(order), &sent, &Map::new()).unwrap(),
             expected
         );
     }
@@ -104,7 +107,7 @@ mod tests {
         let as_called = Map::from_iter([("temperature".to_owned(), called)]);
 
         assert_eq!(
-            serialized(
+            serialize_input(
                 &names(&["temperature"]),
                 &json!({"temperature": sent}),
                 &as_called
@@ -124,7 +127,7 @@ mod tests {
     fn values_are_written_as_the_wire_writes_them(#[case] leaf: Value, #[case] spelled: &str) {
         let sent = json!({"system": leaf});
 
-        let logged = serialized(&names(&["system"]), &sent, &Map::new()).unwrap();
+        let logged = serialize_input(&names(&["system"]), &sent, &Map::new()).unwrap();
 
         assert_eq!(logged, format!(r#"{{"system":{spelled}}}"#));
         assert_eq!(

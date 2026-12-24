@@ -20,14 +20,14 @@ pub(super) async fn read<H: AuthHost>(
     };
     let loaded = match team_id {
         UI_TEAM_ID => None,
-        team_id => host.key_team(team_id).await?,
+        team_id => host.find_key_team(team_id).await?,
     };
     if let Some(team) = loaded {
         return Ok(Some(Read::Stored(team)));
     }
     let object_permission = match record.team_object_permission_id.as_deref() {
         None => None,
-        Some(id) => host.object_permission(id).await?,
+        Some(id) => host.find_object_permission(id).await?,
     };
     Ok(Some(Read::KeyCopy(TeamCopy {
         team_id: team_id.to_owned(),

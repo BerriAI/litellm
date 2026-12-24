@@ -10,8 +10,7 @@ use serde_json::Value;
 
 use crate::{
     anthropic::{
-        beta_gated_fields::strip_beta_gated_system_messages,
-        common_utils::strip_billing_metadata_from_system,
+        beta_gated_fields::strip_beta_gated_system_messages, common_utils::non_empty_system,
     },
     base_llm::messages::mid_conversation_system::{
         as_system_content_blocks, convert_mid_conversation_system_turns, is_system_turn,
@@ -19,11 +18,10 @@ use crate::{
     },
 };
 
-/// Python's `_normalize_system_role_messages`, run on a request whose billing blocks Python's
-/// transform already stripped: a leading run of `role: "system"` entries is hoisted into the
-/// top-level `system`, which is always sent as blocks, a later one stays in place when the model
-/// accepts it and otherwise loses its beta-gated fields under drop_params and becomes a user
-/// turn where it was, and billing blocks are stripped from the top-level `system` either way.
+/// Python's `_normalize_system_role_messages`: a leading run of `role: "system"` entries is
+/// hoisted into the top-level `system`, which is always sent as blocks, and a later one stays in
+/// place when the model accepts it and otherwise loses its beta-gated fields under drop_params and
+/// becomes a user turn where it was.
 pub fn normalize_system_role_messages(
     request: MessagesRequest,
     supports_mid_conversation_system: bool,
@@ -45,23 +43,20 @@ pub fn normalize_system_role_messages(
             remaining,
             &BetaSet::default(),
             drops_unsupported_params,
+            false,
             &request.model,
             provider,
         ))
     };
-    let system_blocks: Vec<Recognized<ContentBlock>> = as_system_content_blocks(
-        request
-            .params
-            .system
-            .and_then(strip_billing_metadata_from_system),
-    )
-    .into_iter()
-    .chain(hoisted.into_iter().flat_map(message_content_blocks))
-    .collect();
+    let system_blocks: Vec<Recognized<ContentBlock>> =
+        as_system_content_blocks(request.params.system.and_then(non_empty_system))
+            .into_iter()
+            .chain(hoisted.into_iter().flat_map(message_content_blocks))
+            .collect();
     MessagesRequest {
         messages: remaining,
         params: MessagesOptionalParams {
-            system: strip_billing_metadata_from_system(system_prompt(system_blocks)),
+            system: (!system_blocks.is_empty()).then(|| system_prompt(system_blocks)),
             ..request.params
         },
         ..request
@@ -257,7 +252,10 @@ mod tests {
     #[case::string(json!("be terse"), Some(json!([{"type": "text", "text": "be terse"}])))]
     #[case::blank_string(json!(" "), Some(json!([{"type": "text", "text": " "}])))]
     #[case::empty_string(json!(""), None)]
-    #[case::billing_string(json!("x-anthropic-billing-header: cc_version=1"), None)]
+    #[case::billing_string(
+        json!("x-anthropic-billing-header: cc_version=1"),
+        Some(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}]))
+    )]
     #[case::empty_blocks(json!([]), None)]
     #[case::blocks(json!([{"type": "text", "text": "be terse"}]), Some(json!([{"type": "text", "text": "be terse"}])))]
     fn the_top_level_system_is_sent_as_blocks(
@@ -509,7 +507,7 @@ mod tests {
     }
 
     #[rstest]
-    fn a_system_list_that_did_not_parse_loses_its_billing_and_scope() {
+    fn a_system_list_that_did_not_parse_keeps_its_billing_and_loses_its_scope() {
         let system = json!([
             {"type": "text", "text": "x-anthropic-billing-header: cc_version=1"},
             {"type": "text", "text": "Be terse.", "cache_control": {"type": "ephemeral", "scope": "global"}},
@@ -525,6 +523,7 @@ mod tests {
         assert_eq!(
             sent["system"],
             json!([
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=1"},
                 {"type": "text", "text": "Be terse.", "cache_control": {"type": "ephemeral"}},
                 {"type": "text", "text": "x", "id": 5}
             ])

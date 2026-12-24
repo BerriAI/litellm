@@ -88,7 +88,7 @@ class RouterCooldownStore:
 
     @with_service_target(ROUTER_COOLDOWNS_TARGET)
     def minimum(self, model_ids: Sequence[str], default: float) -> float:
-        return self._handle.minimum(model_ids) or default
+        return self._handle.get_min_cooldown(model_ids) or default
 
     def evict_local(self, model_id: str) -> None:
         self._handle.delete_local(model_id)

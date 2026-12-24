@@ -1,0 +1,5 @@
+gateway:
+  extraEnvMap:
+    FOO: shared
+    OVERRIDE: shared
+    UNSET: shared

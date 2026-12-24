@@ -38,7 +38,7 @@ _USAGE: Final = {
     "cache_creation_input_tokens": _CACHE_WRITE_TOKENS,
 }
 _USER_CONTENT: Final = [{"type": "text", "text": _PROMPT, "cache_control": cc.CACHE}]
-_CACHED_SYSTEM_BLOCKS: Final = [block for block in cc.system_blocks() if "cache_control" in block]
+_SYSTEM_BLOCKS: Final = list(cc.system_blocks())
 
 
 def _assert_claude_code_breakpoints_reach_bedrock(request: Request, target: str) -> dict[str, JsonValue]:
@@ -46,7 +46,7 @@ def _assert_claude_code_breakpoints_reach_bedrock(request: Request, target: str)
     assert request.headers["authorization"] == f"Bearer {_TOKEN}"
     body: Final = cc.JSON_OBJECT.validate_json(request.body)
     assert body["anthropic_version"] == "bedrock-2023-05-31", body
-    assert body["system"] == _CACHED_SYSTEM_BLOCKS, f"billing-header block dropped, breakpoints kept: {body}"
+    assert body["system"] == _SYSTEM_BLOCKS, f"billing-header block or breakpoints changed: {body}"
     assert body["messages"] == [{"role": "user", "content": _USER_CONTENT}], body
     return body
 

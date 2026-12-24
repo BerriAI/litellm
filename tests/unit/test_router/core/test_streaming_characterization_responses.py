@@ -18,7 +18,7 @@ from typing import Final, Literal, Protocol, TypeAlias, get_args, runtime_checka
 import pytest
 
 import litellm
-from litellm.exceptions import MidStreamFallbackError
+from litellm.exceptions import GuardrailRaisedException, MidStreamFallbackError, ModifyResponseException
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_core import RouterCore
@@ -163,6 +163,64 @@ async def test_a_mid_stream_error_before_output_falls_back_and_drops_the_primary
     assert host.deployments_called() == ["a", "b"]
     assert host.calls[1].kwargs["input"] == "hi"
     assert host.calls[1].model_group == "b"
+
+
+async def test_a_mid_stream_fallback_does_not_repeat_a_silent_experiment(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), Event(IN_PROGRESS), error=cut()))
+    host.answer("openai/b", fallback_ok())
+    host.answer("openai/s", "shadow-result")
+    core: Final = make_core(
+        model_list=[
+            deployment("a", "a", silent_model="s"),
+            deployment("b", "b", silent_model="s"),
+            deployment("s", "s"),
+        ],
+        fallbacks=[{"a": ["b"]}],
+        num_retries=0,
+    )
+    stream: Final = await open_stream(core)
+    assert (await collect_event_types(stream))[-1] == COMPLETED
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert host.deployments_called().count("a") == 1
+    assert host.deployments_called().count("b") == 1
+    assert host.deployments_called().count("s") == 1
+    shadow: Final = next(call for call in host.calls if call.deployment_id == "s")
+    assert shadow.kwargs["stream"] is False
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"api_key": "test-marker"},
+        {"api_base": "https://primary.example.test"},
+        {"litellm_credential_name": "primary-credential"},
+        {"extra_body": {"azure_ad_token": "test-marker"}},
+        {"extra_body": {"provider_options": [{"API-Key": "test-marker"}]}},
+        {"extra_body": {"tools": [{"type": "mcp"}]}},
+    ],
+)
+async def test_responses_with_upstream_overrides_only_dispatches_to_primary(
+    make_core: MakeCore, host: ScriptedHost, override: Mapping[str, object]
+) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), Event(TEXT_DELTA), Event(COMPLETED)))
+    core: Final = make_core(
+        model_list=[deployment("a", "a", silent_model="s"), deployment("s", "s")],
+        num_retries=0,
+    )
+
+    assert await collect_event_types(await open_stream(core, **override)) == [CREATED, TEXT_DELTA, COMPLETED]
+    pending: Final = tuple(
+        task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent")
+    )
+    await asyncio.gather(*pending)
+
+    assert [call.model_group for call in host.calls] == ["a"]
 
 
 async def test_a_mid_stream_error_before_output_without_fallbacks_flushes_held_events_then_raises(
@@ -551,6 +609,28 @@ async def test_once_the_stream_retries_are_spent_the_fallback_answers(make_core:
     assert all(event._hidden_params["model_id"] == "b-stream" for event in events)
 
 
+@pytest.mark.parametrize(
+    "block",
+    [
+        GuardrailRaisedException(guardrail_name="banned-word", message="banned word"),
+        ModifyResponseException(
+            message="blocked by banned-word guardrail", model="a", request_data={}, guardrail_name="banned-word"
+        ),
+    ],
+    ids=["with_a_status", "without_a_status"],
+)
+async def test_a_guardrail_block_on_a_stream_retry_reaches_the_caller_instead_of_a_fallback(
+    make_core: MakeCore, host: ScriptedHost, block: Exception
+) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), error=cut()), block)
+    host.answer("openai/b", fallback_ok())
+    core = build(make_core, num_retries=2)
+    stream = await open_stream(core)
+    with pytest.raises(type(block), match="banned"):
+        await drain_into(stream, [])
+    assert host.deployments_called() == ["a", "a"]
+
+
 async def test_after_text_the_stream_is_not_retried_in_the_group(make_core: MakeCore, host: ScriptedHost) -> None:
     host.answer("*", responses_stream(Event(CREATED), Event(TEXT_DELTA), error=cut("Hel")), retried_ok())
     core = make_core(model_list=GROUP_A_TWICE, num_retries=1)
@@ -597,6 +677,40 @@ async def test_a_retried_stream_keeps_the_model_group_header(make_core: MakeCore
     served_as: Final = hidden(stream)["additional_headers"]["x-litellm-model-group"]
     assert await collect_event_types(stream) == [CREATED, TEXT_DELTA, COMPLETED]
     assert hidden(stream)["additional_headers"]["x-litellm-model-group"] == served_as
+
+
+async def test_responses_retry_reuses_the_failed_streams_only_slot(make_core: MakeCore, host: ScriptedHost) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), error=cut(original=server_error())), retried_ok())
+    core: Final = make_core(
+        model_list=[deployment("a", "a", max_parallel_requests=1)], num_retries=1, disable_cooldowns=True
+    )
+    stream: Final = await open_stream(core)
+    assert await collect_event_types(stream) == [CREATED, TEXT_DELTA, COMPLETED]
+    assert host.deployments_called() == ["a", "a"]
+
+
+async def test_responses_fallback_releases_the_primary_slot_while_the_backup_streams(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", responses_stream(Event(CREATED), error=cut()), retried_ok())
+    host.answer("openai/b", fallback_ok())
+    core: Final = build(
+        make_core,
+        model_list=[deployment("a", "a", max_parallel_requests=1), deployment("b", "b")],
+        disable_cooldowns=True,
+    )
+    stream: Final = await open_stream(core)
+    assert isinstance(stream, _Stream)
+    try:
+        assert await anext(stream) is not None
+        assert await collect_event_types(await open_stream(core, disable_fallbacks=True)) == [
+            CREATED,
+            TEXT_DELTA,
+            COMPLETED,
+        ]
+        assert host.deployments_called() == ["a", "b", "a"]
+    finally:
+        await stream.aclose()
 
 
 async def test_the_failed_stream_is_closed_before_the_retry_is_opened(make_core: MakeCore, host: ScriptedHost) -> None:
@@ -744,6 +858,26 @@ async def test_a_primary_cut_whose_fallback_fails_to_open_carries_the_outcome(
     with pytest.raises(litellm.RateLimitError) as raised:
         await collect_event_types(await open_stream(core))
     assert raised.value.message == f"litellm.RateLimitError: stream cut{OUTCOME}{FALLBACK_BOOM}"
+
+
+async def test_a_precontent_error_and_failed_order_fallback_open_report_each_provider_error_once(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.set_dynamic(expose_router_debug_in_errors=True)
+    host.answer("openai/a1", responses_stream(Event(CREATED), error=cut(original=rate_limit(message="first failure"))))
+    host.answer("openai/a2", rate_limit(message="terminal failure"))
+    core = make_core(model_list=[deployment("a", "a1", order=1), deployment("a", "a2", order=2)], num_retries=0)
+
+    with pytest.raises(litellm.RateLimitError) as raised:
+        await collect_event_types(await open_stream(core))
+
+    assert raised.value.status_code == 429
+    assert raised.value.message == (
+        "litellm.RateLimitError: first failure\n\n"
+        "LiteLLM: model group 'a' failed with the error above. Deployment at order 2 in model group 'a' also failed: "
+        "litellm.RateLimitError: terminal failure"
+    )
+    assert host.deployments_called() == ["a1", "a2"]
 
 
 async def test_a_primary_cut_whose_fallback_stream_fails_before_output_carries_both_errors(

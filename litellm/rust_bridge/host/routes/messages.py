@@ -56,11 +56,17 @@ from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affin
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import (
-    _resolve_mantle_region_for_cost,  # pyright: ignore[reportPrivateUsage]  # the region Logging prices a Mantle call under
+    priced_router_model_id,
+    resolve_mantle_region_for_cost,
     resolve_vertex_location_for_cost,
+    router_pricing_provider,
+    use_custom_pricing_for_model,
 )
 from litellm.litellm_core_utils.model_latest_aliases import is_model_latest_alias
-from litellm.litellm_core_utils.provider_affinity import add_provider_affinity_header
+from litellm.litellm_core_utils.provider_affinity import (
+    ANTHROPIC_MESSAGES_PROTOCOL_HEADERS,
+    add_provider_affinity_header,
+)
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_configured_request_timeout
 from litellm.litellm_core_utils.url_utils import ensure_api_route, join_api_base
@@ -68,7 +74,9 @@ from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     AnthropicModelInfo,
     anthropic_pass_through_api_base,
+    drop_clear_thinking_edits_for_dropped_thinking,
     strip_provider_specific_fields_from_anthropic_messages,
+    with_resolved_native_advisor_models,
 )
 from litellm.llms.anthropic.messages.convertible_blocks import reject_non_string_system_text
 from litellm.llms.anthropic.messages.deferred_tools import (
@@ -112,12 +120,14 @@ from litellm.llms.anthropic.messages.safeguards import (
     native_route_classifies,
     with_safeguard_results,
 )
-from litellm.llms.anthropic.messages.utils import is_reasoning_auto_summary_enabled
+from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp, is_reasoning_auto_summary_enabled
 from litellm.llms.anthropic.wif import get_anthropic_wif_token
 from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import provider_oauth_token
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import (
+    bedrock_price_region,
+    bedrock_runtime_endpoint,
     ensure_bedrock_anthropic_messages_tool_names,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
     normalize_custom_field_on_tools,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
     normalize_tool_input_schema_types_for_bedrock_invoke,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped request dict
@@ -132,7 +142,7 @@ from litellm.llms.custom_httpx.llm_http_handler import (
     _merge_messages_header_sources as _merged_headers,  # pyright: ignore[reportPrivateUsage]  # the handler's own header merge
 )
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
-from litellm.rust_bridge import _native, detectors, execution, failures
+from litellm.rust_bridge import _rust, detectors, execution, failures
 from litellm.rust_bridge.execution import AsyncStream
 from litellm.rust_bridge.host import cache, callbacks_legacy_python, http_transport
 from litellm.rust_bridge.messages.entrypoints import MessagesStreamHead
@@ -151,7 +161,7 @@ from litellm.utils import clamp_max_tokens, get_base_model_from_metadata
 
 _RaisedT = TypeVar("_RaisedT", bound=Exception)
 _METADATA: Final = TypeAdapter(dict[str, object])
-_BODY_FIELDS: Final = frozenset(_native.messages_optional_params())
+_BODY_FIELDS: Final = frozenset(_rust.messages_optional_params())
 
 WORKLOAD_IDENTITY_FIELDS: Final = anthropic_wif_litellm_params
 ANTHROPIC_AUTH_FIELDS: Final = (*WORKLOAD_IDENTITY_FIELDS, *provider_oauth_litellm_params)
@@ -223,20 +233,46 @@ def _anthropic_metadata(params: Mapping[str, object]) -> Mapping[str, object]:
     return {**params, "metadata": only(metadata, "user_id")}
 
 
+def _without_unthought_edits(
+    params: Mapping[str, object], request: Mapping[str, object], dropped: Sequence[str]
+) -> Mapping[str, object]:
+    if "thinking" not in dropped or request.get("thinking") is None:
+        return params
+    kept: Final = {**params}
+    drop_clear_thinking_edits_for_dropped_thinking(
+        kept, str(request["model"]), optional_str(request.get("custom_llm_provider")) or "anthropic"
+    )
+    return kept
+
+
 def _body_fields(request: Mapping[str, object]) -> Mapping[str, object]:
+    dropped: Final = handler.additional_drop_paths(request)
     params: Final = _anthropic_metadata(
-        known_params(
-            _BODY_FIELDS.difference(
-                handler.additional_drop_paths(request),
-                _dropped_thread(request),
-                () if _diagnostics_provider(request) is None else ("diagnostics",),
+        _without_unthought_edits(
+            known_params(
+                _BODY_FIELDS.difference(
+                    dropped,
+                    _dropped_thread(request),
+                    () if _diagnostics_provider(request) is None else ("diagnostics",),
+                ),
+                request,
             ),
             request,
+            dropped,
         )
     )
+    stamp: Final = current_messages_key_hash_stamp()
+    stamped_params: Final = (
+        {
+            **params,
+            "metadata": {**(as_str_mapping(params.get("metadata")) or {}), "user_id": stamp.key_hash},
+        }
+        if stamp is not None
+        else params
+    )
     if deployment_reasoning_effort_levels(request.get("model_info")) is None:
-        return params
-    return _with_deployment_effort(params, request)
+        return stamped_params
+    return _with_deployment_effort(stamped_params, request)
 
 
 def _messages_config(request: Mapping[str, object]) -> tuple[str, BaseAnthropicMessagesConfig | None]:
@@ -376,7 +412,7 @@ def body_params(
 ) -> Mapping[str, object]:
     """`shapes_invoke_tools` is set by Rust for a Bedrock invoke call, whose Python transform shapes the caller's
     own tool dicts in place."""
-    fields: Final = _body_fields(request)
+    fields: Final = _with_native_advisor_models(_body_fields(request), request)
     if shapes_invoke_tools:
         _shape_bedrock_tools(fields.get("tools"), str(request["model"]).removeprefix("bedrock/"))
     if not detectors.cache_control_injection(NativeCall(args=(), kwargs=request, base={})):
@@ -386,8 +422,18 @@ def body_params(
         **fields,
         "messages": messages,
         **({"system": system} if "system" in fields else {}),
-        **({"tools": tools} if tools is not None and "tools" in fields else {}),
+        **(
+            {"tools": with_resolved_native_advisor_models(tools, request)}
+            if tools is not None and "tools" in fields
+            else {}
+        ),
     }
+
+
+def _with_native_advisor_models(fields: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
+    if "tools" not in fields:
+        return fields
+    return {**fields, "tools": with_resolved_native_advisor_models(fields["tools"], request)}
 
 
 def _with_deployment_effort(params: Mapping[str, object], request: Mapping[str, object]) -> Mapping[str, object]:
@@ -643,7 +689,7 @@ def short_circuit(request: Mapping[str, object], stream: bool, hooked: bool) -> 
     )
 
 
-def answer(owner: MessagesInterceptor, request: Mapping[str, object], stream: bool, hooked: bool) -> Awaitable[object]:
+def respond(owner: MessagesInterceptor, request: Mapping[str, object], stream: bool, hooked: bool) -> Awaitable[object]:
     model: Final = str(request["model"])
     tools: Final = cast(_JsonBlocks | None, request.get("tools"))  # cast-ok: handed on unchecked, as the handler does
     kwargs: Final = {name: value for name, value in request.items() if name not in _ENTRY_PARAMS}
@@ -950,9 +996,6 @@ def _signing_failure(kind: str, profile: str | None) -> Exception | None:
     return None
 
 
-_STS_FAILURE: Final = TypeAdapter(tuple[str, str, str, str])
-
-
 def _sts_failure(failure: object) -> Exception | None:
     """The exception Python's AWS credential code lets through for an STS call that failed, which the
     Bedrock Mantle signer does not wrap: botocore's own class, or `AwsAuthError` for a refused web identity token."""
@@ -960,15 +1003,13 @@ def _sts_failure(failure: object) -> Exception | None:
 
     from litellm.llms.bedrock.base_aws_llm import AwsAuthError
 
-    try:
-        kind, operation, code, message = _STS_FAILURE.validate_python(failure)
-    except ValidationError:
+    if not isinstance(failure, _rust.StsFailure):
         return None
-    if kind == "invalid_web_identity_token":
-        return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {message}")
-    if kind == "rejected":
-        return ClientError({"Error": {"Code": code, "Message": message}}, operation)
-    return EndpointConnectionError(endpoint_url="AWS STS") if kind == "unreachable" else None
+    if failure.kind == "invalid_web_identity_token":
+        return AwsAuthError(status_code=401, message=f"AWS STS rejected the web identity token: {failure.message}")
+    if failure.kind == "rejected":
+        return ClientError({"Error": {"Code": failure.code, "Message": failure.message}}, failure.operation)
+    return EndpointConnectionError(endpoint_url="AWS STS") if failure.kind == "unreachable" else None
 
 
 def _python_signing_failure(request: Mapping[str, object]) -> Exception | None:
@@ -1555,7 +1596,7 @@ def _flag_messages_call(logger: object, asynchronous: bool) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class _Answered:
+class _Completed:
     value: object
 
     def send(self, _value: object) -> execution.Complete:
@@ -1568,7 +1609,7 @@ class _Answered:
         return None
 
 
-def sync_answer(request: Mapping[str, object]) -> _Answered | None:
+def sync_respond(request: Mapping[str, object]) -> _Completed | None:
     _ = cleaned_native_messages(
         optional_sequence(request.get("messages")) or (),
         request.get("drop_params"),
@@ -1585,9 +1626,9 @@ def sync_answer(request: Mapping[str, object]) -> _Answered | None:
     mock: Final = _mock(request, logger, asynchronous=False)
     if mock is not None:
         _flag_messages_call(logger, asynchronous=False)
-        return _Answered(response(mock))
+        return _Completed(response(mock))
     served: Final = gateway(request, asynchronous=False)
-    return None if served is None else _Answered(served)
+    return None if served is None else _Completed(served)
 
 
 def _handler_params(request: Mapping[str, object]) -> GenericLiteLLMParams:
@@ -1648,11 +1689,12 @@ def _affinity_extra_headers(
     api_base: Final = optional_str(request.get("api_base"))
     anthropic_header: Final = get_provider_affinity_header(AnthropicModelInfo.get_api_base(api_base))
     other_header: Final = get_provider_affinity_header(api_base)
-    if anthropic_header is None and other_header is None:
+    configured: Final = request.get("provider_affinity_header") is not None
+    if not configured and anthropic_header is None and other_header is None:
         return None
     provider: Final = explicit_provider or inferred_provider(model, api_base)
     default_header: Final = anthropic_header if provider == "anthropic" else other_header
-    if default_header is None:
+    if not configured and default_header is None:
         return None
     headers: Final = as_str_mapping(request.get("headers"))
     extra_headers: Final = as_str_mapping(request.get("extra_headers"))
@@ -1667,7 +1709,14 @@ def _affinity_extra_headers(
             native_anthropic_messages=True,
         ),
     )
-    added: Final = add_provider_affinity_header(merged, _handler_params(request), default_header)
+    try:
+        added: Final = add_provider_affinity_header(
+            merged, _handler_params(request), default_header, ANTHROPIC_MESSAGES_PROTOCOL_HEADERS
+        )
+    except ValueError as affinity_error:
+        raise litellm.BadRequestError(
+            message=str(affinity_error), model=model, llm_provider=provider or ""
+        ) from affinity_error
     affinity: Final = {name: value for name, value in added.items() if name not in merged}
     if not affinity:
         return None
@@ -1682,6 +1731,8 @@ def _with_call_settings(
     mock: Final = _mock(request, logger, asynchronous=True)
     if mock is not None:
         return replace(configured, model=model, mock_response=mock)
+    if isinstance(logger, LiteLLMLoggingObj):
+        logger.set_price_region(_bedrock_price_region(request))
     return replace(
         configured,
         model=model,
@@ -1692,26 +1743,39 @@ def _with_call_settings(
     )
 
 
+def _bedrock_price_region(request: Mapping[str, object]) -> str | None:
+    if _resolved_provider(request) != "bedrock":
+        return None
+    api_base: Final = optional_str(request.get("api_base"))
+    return bedrock_price_region(
+        "invoke", _requested_model(request), api_base or bedrock_runtime_endpoint(request), request
+    )
+
+
 def _pricing_identity(request: Mapping[str, object], logger: object) -> PricingIdentity | None:
     """What the Rust route prices the call with, or ``None`` for a call ``completion_cost`` prices another way: custom
-    pricing, a pricing provider override or an invoked Bedrock model id."""
+    pricing, a pricing provider override or an invoked Bedrock model id. The deployment facts come from this attempt's
+    routed request, since on the proxy the logger still names the previous attempt's deployment during a retry or a
+    fallback."""
     if not isinstance(logger, LiteLLMLoggingObj) or request.get("model_id") is not None:
         return None
-    if logger.custom_pricing_for(None) or logger.get_router_pricing_provider() is not None:
+    # Let the same logger price stream events and final spend. The native meter only
+    # knows token rates and cannot tell covered usage from paid overage.
+    if request.get("anthropic_auth_type") == "claude_subscription":
+        return None
+    if use_custom_pricing_for_model(litellm_params=request) or router_pricing_provider(request) is not None:
         return None
     provider: Final = _resolved_provider(request)
-    litellm_params: Final = as_str_mapping(logger.model_call_details.get("litellm_params")) or {}
-    data_residency: Final = litellm_params.get("data_residency")
+    data_residency: Final = request.get("data_residency")
     model: Final = _requested_model(request)
     return PricingIdentity(
-        deployment_id=logger.get_router_model_id(),
-        base_model=get_base_model_from_metadata(model_call_details=logger.model_call_details),
-        region=_resolve_mantle_region_for_cost(
-            custom_llm_provider=provider, litellm_params=litellm_params, model=model
-        ),
+        deployment_id=priced_router_model_id(request),
+        base_model=get_base_model_from_metadata(model_call_details={"litellm_params": request}),
+        region=resolve_mantle_region_for_cost(custom_llm_provider=provider, litellm_params=request, model=model)
+        or (logger.price_region if provider == "bedrock" else None),
         vertex_location=resolve_vertex_location_for_cost(
             custom_llm_provider=provider,
-            litellm_params=litellm_params,
+            litellm_params=request,
             optional_params=request,
             model=model,
         ),
@@ -1837,11 +1901,11 @@ def _gateway(
 
 
 def inject_stream_cost(frames: bytes, model: str, request: Mapping[str, object]) -> object:
-    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+    from litellm.litellm_core_utils.stream_cost_injection import process_chunk_with_cost_injection
 
     logger: Final = request.get("litellm_logging_obj")
     logging_obj: Final = logger if isinstance(logger, LiteLLMLoggingObj) else None
-    return ProxyBaseLLMRequestProcessing.process_chunk_with_cost_injection(
+    return process_chunk_with_cost_injection(
         frames,
         model,
         logging_obj,
