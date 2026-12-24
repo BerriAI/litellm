@@ -52,6 +52,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     is_present_non_string,
     is_unhashable_value_behind,
     sanitize_input_schema_for_anthropic,
+    thinking_block_without_text_offset,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
@@ -3755,7 +3756,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             if "refusal" in refusal_fields:
                 json_mode_message.refusal = refusal_fields["refusal"]
             if thinking_blocks:
-                json_mode_message.thinking_blocks = thinking_blocks
+                json_mode_message.thinking_blocks = cast(  # cast-ok: the same blocks minus text_offset
+                    "list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]",
+                    [thinking_block_without_text_offset(block) for block in thinking_blocks],
+                )
                 json_mode_message.reasoning_content = reasoning_content
             _message = json_mode_message
 

@@ -20,8 +20,10 @@ from typing_extensions import ReadOnly
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.litellm_core_utils.prompt_templates.common_utils import with_forwarded_text_offsets, without_text_offsets
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
+    assistant_content_in_written_order,
     convert_to_anthropic_tool_result,
     create_anthropic_image_param,
     select_anthropic_content_block_type_for_file,
@@ -205,21 +207,36 @@ def _convert_tool_result_to_anthropic(
     return {**converted, "cache_control": cache_control}
 
 
-def _signed_thinking_blocks(msg: object) -> list[dict[str, object]]:  # mutable-ok: JSON wire blocks
+def _replayable_thinking_blocks(msg: object) -> tuple[Mapping[str, object], ...]:
     """The assistant turn's thinking blocks that can legally be echoed back.
 
     Only signed blocks round-trip: Cortex rejects a thinking block whose signature is
     missing, which is what an unsigned block from a non-thinking turn would produce.
     """
-    blocks: Final = msg.get("thinking_blocks") if isinstance(msg, dict) else getattr(msg, "thinking_blocks", None)
+    fields: Final = as_str_mapping(msg) or {
+        name: getattr(msg, name, None) for name in ("thinking_blocks", "provider_specific_fields")
+    }
+    blocks: Final = with_forwarded_text_offsets(fields, fields.get("thinking_blocks"))
     if not isinstance(blocks, list):
-        return []
+        return ()
     mappings: Final = tuple(filter(None, map(as_str_mapping, blocks)))
+    return tuple(block for block in mappings if block.get("signature") or block.get("type") == "redacted_thinking")
+
+
+def _signed_thinking_blocks(msg: object) -> list[dict[str, object]]:  # mutable-ok: JSON wire blocks
     return [
-        {key: value for key, value in block.items() if key != "index"}
-        for block in mappings
-        if block.get("signature") or block.get("type") == "redacted_thinking"
+        {key: value for key, value in block.items() if key not in ("index", "text_offset")}
+        for block in _replayable_thinking_blocks(msg)
     ]
+
+
+def _thinking_and_text_in_written_order(
+    msg: object, content: object
+) -> list[dict[str, object]] | None:  # mutable-ok: JSON wire blocks
+    written: Final = assistant_content_in_written_order(
+        {"content": content, "thinking_blocks": _replayable_thinking_blocks(msg)}
+    )
+    return None if written is None else [dict(part) for part in written]
 
 
 def _clean_input_schema(schema: object) -> object:
@@ -369,9 +386,12 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                     msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
                 )
                 thinking_blocks = _signed_thinking_blocks(msg)
+                written_order = _thinking_and_text_in_written_order(msg, content)
                 if tool_calls:
-                    content_blocks: list[dict[str, object]] = list(thinking_blocks)  # mutable-ok: JSON wire blocks
-                    if content:
+                    content_blocks: list[dict[str, object]] = [  # mutable-ok: JSON wire blocks
+                        *(written_order or thinking_blocks)
+                    ]
+                    if content and written_order is None:
                         content_blocks.append({"type": "text", "text": content})
                     for tc in iter_items(tool_calls):
                         func = tc.get("function", {}) if isinstance(tc, dict) else getattr(tc, "function", {})
@@ -393,6 +413,8 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
                             }
                         )
                     conversation.append({"role": "assistant", "content": content_blocks})
+                elif written_order is not None:
+                    conversation.append({"role": "assistant", "content": written_order})
                 elif thinking_blocks:
                     thinking_content = (
                         [
@@ -479,7 +501,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
 
         body: Final[dict[str, object]] = {
             "model": model.removeprefix("snowflake/"),
-            "messages": messages,
+            "messages": [without_text_offsets(message) for message in messages],
             "stream": stream,
             **optional_params,
             **extra_body,
