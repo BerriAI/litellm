@@ -4800,7 +4800,8 @@ async def test_list_team_v1_org_admin_own_query_keeps_memberships_in_other_orgs(
             return [t for t in all_teams if t.team_id in where["team_id"]["in"]]
         return [t for t in all_teams if t.organization_id in where["organization_id"]["in"]]
 
-    async def team_ids_with_member(_sql: str, member_id: str) -> list[dict[str, str]]:
+    async def team_ids_with_member(_sql: str, member_filter: str) -> list[dict[str, str]]:
+        member_id: Final = json.loads(member_filter)[0]["user_id"]
         return [
             {"team_id": t.team_id} for t in all_teams if any(m["user_id"] == member_id for m in t.members_with_roles)
         ]

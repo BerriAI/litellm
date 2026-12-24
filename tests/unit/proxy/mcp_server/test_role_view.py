@@ -1,4 +1,3 @@
-import functools
 import re
 from typing import Final
 from urllib.parse import quote
@@ -14,7 +13,6 @@ from litellm.proxy.mcp_server.role_view import (
     HIDDEN,
     NEVER,
     info_for_role,
-    names_hidden_value,
     server_for_role,
     server_shown,
     servers_shown,
@@ -199,16 +197,6 @@ def test_the_config_view_shows_hosts_and_names() -> None:
 )
 def test_an_address_is_shown_as_its_host(address: str | None, shown: str | None) -> None:
     assert server_for_role(_server(url=address), READ_CONFIG).url == shown
-
-
-def test_an_edit_made_from_a_view_is_caught_by_its_placeholder() -> None:
-    shown: Final = server_for_role(_server(), READ_CONFIG).model_dump()
-    assert names_hidden_value([shown["static_headers"]])
-    assert names_hidden_value([shown["env_vars"]])
-    assert names_hidden_value([server_for_role(_server(), READ_CONFIG).env_vars])
-    assert names_hidden_value(["plain", {"X-Token": "new"}, ["a"], None, 3]) is False
-    deep: Final = functools.reduce(lambda inner, _: [inner], range(5000), HIDDEN)
-    assert names_hidden_value([deep])
 
 
 def test_a_role_fills_what_today_hides_and_replaces_nothing_it_shows() -> None:

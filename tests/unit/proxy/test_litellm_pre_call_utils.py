@@ -1346,6 +1346,14 @@ async def test_caller_credential_fields_name_every_field_that_carries_a_caller_h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_caller_credential_fields_leave_out_a_blank_api_key_or_organization(blank: str | None) -> None:
+    updated: Final = await _request_data_added_by_the_proxy({"api_key": blank, "organization": blank}, {}, {})
+
+    assert updated["proxy_server_request"]["caller_credential_fields"] == ()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_headers,expected",
     [({}, ()), ({"x-caller-trace": "trace-1"}, ("headers",))],
@@ -1360,6 +1368,40 @@ async def test_caller_credential_fields_ignore_the_user_information_the_proxy_ad
 
     assert updated["headers"]["x-litellm-user_api_key_user_id"] == "test-user"
     assert updated["proxy_server_request"]["caller_credential_fields"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_body_fields_leave_out_a_blank_endpoint_the_stored_body_keeps(blank: str | None) -> None:
+    blank_base: Final = await _request_data_added_by_the_proxy({"api_base": blank, "base_url": blank}, {}, {})
+    real_base: Final = await _request_data_added_by_the_proxy({"api_base": "https://caller.example/v1"}, {}, {})
+
+    recorded: Final = blank_base["proxy_server_request"]
+    assert (recorded["body"]["api_base"], recorded["body"]["base_url"]) == (blank, blank)
+    assert {"api_base", "base_url"}.isdisjoint(recorded["body_fields"])
+    assert "body_fields" not in real_base["proxy_server_request"]
+    assert real_base["proxy_server_request"]["body"]["api_base"] == "https://caller.example/v1"
+
+
+@pytest.mark.asyncio
+async def test_refreshed_body_fields_follow_a_blank_endpoint_a_hook_filled() -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    data: Final = await _request_data_added_by_the_proxy({"api_base": None}, {}, {})
+    filled: Final = {**data, "api_base": "https://hook.example/v1"}
+
+    refresh_proxy_server_request_body_snapshot(filled)
+
+    assert "body_fields" not in filled["proxy_server_request"]
+    assert filled["proxy_server_request"]["body"]["api_base"] == "https://hook.example/v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_credential_fields_leave_out_a_blank_api_key(blank: str | None) -> None:
+    updated: Final = await _request_data_added_by_the_proxy({"api_key": blank}, {}, {})
+
+    assert updated["proxy_server_request"]["credential_fields"] == ()
 
 
 @pytest.mark.asyncio
@@ -7265,6 +7307,41 @@ def test_apply_overrides_clientside_credentials_take_precedence(
     _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
     assert data["api_base"] == "https://my-custom-endpoint.openai.azure.com/"
     assert data["api_key"] == "my-custom-key"
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+def test_apply_overrides_treats_a_blank_clientside_credential_as_absent(setup_test_credentials, blank):
+    data = {"model": "gpt-3.5", "api_key": blank, "api_base": blank}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"defaultconfig": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert data["api_base"] == "https://hotel-eastus.openai.azure.com/"
+    assert data["api_key"] == "key-hotel-eastus"
+
+
+@pytest.mark.parametrize("whitespace", [" ", "   ", "\t"])
+def test_apply_overrides_refuses_a_whitespace_api_key_over_a_team_key(setup_test_credentials, whitespace):
+    data = {"model": "gpt-3.5", "api_key": whitespace}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"defaultconfig": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    with pytest.raises(HTTPException) as refused:
+        _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert refused.value.status_code == 400
+    assert data == {"model": "gpt-3.5", "api_key": whitespace}
+
+
+def test_apply_overrides_leave_a_whitespace_api_key_alone_without_a_team_override(setup_test_credentials):
+    data = {"model": "gpt-3.5", "api_key": "   "}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"gpt-4": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert data == {"model": "gpt-3.5", "api_key": "   "}
 
 
 def test_apply_overrides_missing_credential_name(setup_test_credentials):
@@ -13191,6 +13268,26 @@ def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
             UserAPIKeyAuth(api_key=None, team_id="team-1", jwt_claims={"team_id": "team-1"}),
             None,
             id="keyless_jwt_without_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="a" * 512, jwt_claims={"sub": "a"}),
+            f"jwt-session-{'a' * 512}",
+            id="keyless_jwt_with_the_longest_unhashed_user_id",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="a" * 513, jwt_claims={"sub": "a"}),
+            "jwt-session-sha256:02425c0f5b0dabf3d2b9115f3f7723a02ad8bcfb1534a0d231614fd42b8188f6",
+            id="keyless_jwt_with_a_user_id_too_long_for_the_rollup_index",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="sha256:alice", jwt_claims={"sub": "sha256:alice"}),
+            "jwt-session-sha256:20fab5f88774f62dccc48ad9e4e2b42e19d9aa6fb236ffab3f315489d6654829",
+            id="keyless_jwt_with_a_user_id_spelled_like_a_hashed_one",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(user_id="é" * 257, team_id="team-1")),
+            "jwt-session-sha256:db33c4ce9e8a72562c8f24aa67b7abbabdb848426e8ddfff4ee08f6ae04d1b17",
+            id="custom_auth_user_id_measured_in_bytes",
         ),
         pytest.param(
             UserAPIKeyAuth(api_key=_VIRTUAL_KEY_HASH, user_id="alice", jwt_claims={"sub": "alice"}),
