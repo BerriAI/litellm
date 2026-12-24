@@ -900,10 +900,20 @@ async def _run_project_checks(
         )
 
 
+def missing_user_param_error(
+    general_settings: Mapping[str, object], request_body: Mapping[str, object]
+) -> Exception | None:
+    enforce_user_param: Final = general_settings.get("enforce_user_param", False)
+    if not enforce_user_param or "user" in request_body:
+        return None
+    return Exception(f"'user' param not passed in. 'enforce_user_param'={enforce_user_param}")
+
+
 def _enforce_user_param_check(
     general_settings: Mapping[str, object], request: Request, request_body: Mapping[str, object], route: str
 ) -> None:
-    if not general_settings.get("enforce_user_param", False):
+    missing_user: Final = missing_user_param_error(general_settings, request_body)
+    if missing_user is None:
         return
 
     http_method: Final = request.method if hasattr(request, "method") else None
@@ -913,8 +923,8 @@ def _enforce_user_param_check(
         route=route, allowed_routes=LiteLLMRoutes.mcp_routes.value
     )
 
-    if is_post_method and is_openai_route and not is_mcp_route and "user" not in request_body:
-        raise Exception(f"'user' param not passed in. 'enforce_user_param'={general_settings['enforce_user_param']}")
+    if is_post_method and is_openai_route and not is_mcp_route:
+        raise missing_user
 
 
 def _reject_clientside_metadata_tags_check(
