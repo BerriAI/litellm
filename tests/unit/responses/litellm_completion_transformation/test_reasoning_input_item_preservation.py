@@ -420,7 +420,8 @@ class TestEncryptedReasoningRoundTrip:
             else [reasoning, answer]
         )
         kept: Final = [
-            block["thinking"] for message in messages for block in (message.get("thinking_blocks") or [])
+            block["thinking"]
+            for block in chain.from_iterable(message.get("thinking_blocks") or [] for message in messages)
         ]
         assert kept == ["newer"]
 
@@ -901,7 +902,7 @@ async def test_a_follow_up_after_a_multi_block_text_answer_reaches_anthropic_wit
 
     await litellm.aresponses(
         model="anthropic/claude-opus-5-6",
-        api_key="sk-ant-test",
+        api_key="<API_KEY>",
         input=[
             _QUESTION,
             {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
@@ -932,7 +933,7 @@ async def test_a_follow_up_after_a_streamed_answer_that_opened_with_text_reaches
 
     await litellm.aresponses(
         model="anthropic/claude-opus-5-6",
-        api_key="sk-ant-test",
+        api_key="<API_KEY>",
         input=[
             _QUESTION,
             {
@@ -1147,7 +1148,7 @@ async def test_a_follow_up_replays_only_thinking_that_goes_back_where_claude_wro
 
     await litellm.aresponses(
         model="anthropic/claude-opus-5-6",
-        api_key="sk-ant-test",
+        api_key="<API_KEY>",
         input=[_QUESTION, *history, _FOLLOW_UP],
         reasoning={"effort": "high"},
         client=AsyncHTTPHandler(transport=httpx.MockTransport(server)),
