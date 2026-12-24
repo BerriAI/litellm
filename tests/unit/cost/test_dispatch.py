@@ -7985,8 +7985,12 @@ def test_an_image_on_a_cross_provider_base_model_takes_the_deployment_providers_
     assert deployment_cost() == pytest.approx(unadjusted * expected_multiplier)
 
 
+@pytest.mark.parametrize(
+    "margin_provider, expected_margin",
+    [("hosted_vllm", 0.001), ("openai", 0.0)],
+)
 def test_a_fixed_margin_keeps_the_deployment_providers_image_price_when_the_base_models_provider_prices_it_at_zero(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, margin_provider: str, expected_margin: float
 ) -> None:
     monkeypatch.setitem(
         litellm.model_cost,
@@ -8003,7 +8007,7 @@ def test_a_fixed_margin_keeps_the_deployment_providers_image_price_when_the_base
         "low/1024-x-1024/gpt-image-usage-priced-sol",
         {"input_cost_per_image": 0.02, "litellm_provider": "openai", "mode": "image_generation"},
     )
-    monkeypatch.setattr(litellm, "cost_margin_config", {"hosted_vllm": {"fixed_amount": 0.001}})
+    monkeypatch.setattr(litellm, "cost_margin_config", {margin_provider: {"fixed_amount": 0.001}})
 
     cost: Final = completion_cost(
         completion_response=ImageResponse(created=1000, data=[ImageObject(b64_json="aW1hZ2U=")]),
@@ -8016,7 +8020,7 @@ def test_a_fixed_margin_keeps_the_deployment_providers_image_price_when_the_base
     )
 
     assert cost == pytest.approx(
-        litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"] + 0.001
+        litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"] + expected_margin
     )
 
 
