@@ -198,6 +198,7 @@ test.describe("Budget group and default forms", () => {
       .last()
       .fill("125");
     try {
+      const initialGroups = initial.default_budgets ?? [];
       await save<CustomerBudgetGroupsPatch>(
         page,
         row.locator('button[type="submit"]'),
@@ -206,7 +207,7 @@ test.describe("Budget group and default forms", () => {
         {
           expected_revision: initial.budget_groups_revision,
           default_budgets: [
-            ...(initial.default_budgets ?? []).map((group) => ({
+            ...initialGroups.map((group) => ({
               budget_id: group.budget_id,
               name: group.name,
             })),
@@ -217,7 +218,10 @@ test.describe("Budget group and default forms", () => {
               budget_duration: null,
             },
           ],
-          default_budget_template: initial.default_budget_template_id ?? null,
+          default_budget_template:
+            initialGroups.length === 0
+              ? "E2E Tier"
+              : (initial.default_budget_template_id ?? null),
         },
       );
     } finally {
