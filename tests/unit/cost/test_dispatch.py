@@ -17897,3 +17897,49 @@ def test_realtime_add_ons_bill_the_same_from_rust_and_python(
         + 6 * litellm.model_cost[translator].get("output_cost_per_second", 0.0),
         rust_priced,
     )
+
+
+@pytest.mark.parametrize(
+    ("own_rate", "rust_enabled", "rust_priced"),
+    [(None, True, 1), (None, False, 0), (0.25, True, 1), (0.25, False, 0)],
+)
+def test_realtime_clip_on_an_override_row_bills_the_same_from_rust_and_python(
+    monkeypatch: pytest.MonkeyPatch,
+    _local_model_cost_map,
+    own_rate: float | None,
+    rust_enabled: bool,
+    rust_priced: int,
+) -> None:
+    from litellm.cost.realtime import calculator
+
+    asr: Final = "gpt-4o-transcribe"
+    deployment: Final = "deployment-with-its-own-clip-rate"
+    litellm.register_model(
+        {deployment: {"litellm_provider": "openai", "mode": "audio_transcription", "input_cost_per_second": own_rate}}
+    )
+    priced: Final[list[float]] = []
+    rust_cost: Final = calculator.rust_session_meter_cost
+
+    def session_meter_cost(*args: object) -> float | None:
+        cost: Final = rust_cost(*args) if rust_enabled else None  # type: ignore[arg-type]
+        if cost is not None:
+            priced.append(cost)
+        return cost
+
+    monkeypatch.setattr(calculator, "rust_session_meter_cost", session_meter_cost)
+
+    cost: Final = calculator.handle_realtime_transcription_cost_calculation(
+        results=[
+            {"type": "session.updated", "session": {"input_audio_transcription": {"model": asr}}},
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": 2.5},
+            },
+        ],
+        custom_llm_provider="openai",
+        litellm_model_name=asr,
+        custom_pricing_model=asr if own_rate is None else deployment,
+    )
+
+    rate: Final = litellm.model_cost[asr]["input_cost_per_second"] if own_rate is None else own_rate
+    assert (cost, len(priced)) == (2.5 * rate, rust_priced)

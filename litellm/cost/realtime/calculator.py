@@ -878,6 +878,27 @@ def _rust_clip_facts(usage: Mapping[str, object]) -> Mapping[str, object] | None
             return None
 
 
+_CLIP_RATE_KEYS: Final = (
+    "input_cost_per_second",
+    "input_cost_per_audio_token",
+    "input_cost_per_token",
+    "output_cost_per_token",
+)
+
+
+def _prices_as_its_cost_map_row(info: ModelInfo | None, custom_llm_provider: str) -> bool:
+    """Whether ``info`` bills a clip at the rates of the cost map row it names, which is the row Rust reads for
+    the call's provider. A deployment's own rates laid over that row, or a row of another provider, are not."""
+    if info is None:
+        return True
+    declared: Final = litellm.model_cost.get(info.get("key"))
+    return (
+        declared is not None
+        and declared.get("litellm_provider") == custom_llm_provider
+        and all(declared.get(key) is None or info.get(key) == declared.get(key) for key in _CLIP_RATE_KEYS)
+    )
+
+
 def _clip_cost(
     usage: Mapping[str, object],
     model_info: ModelInfo | None,
@@ -889,7 +910,7 @@ def _clip_cost(
     facts: Final = _rust_clip_facts(usage)
     rust_cost: Final = (
         None
-        if facts is None or override_info is not None
+        if facts is None or not _prices_as_its_cost_map_row(override_info, custom_llm_provider)
         else rust_session_meter_cost(
             [info["key"] for info in (override_info, model_info) if info is not None], custom_llm_provider, facts
         )
