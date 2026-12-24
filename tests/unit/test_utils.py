@@ -8560,6 +8560,38 @@ def test_named_credential_oidc_api_key_reaches_its_own_api_base_when_the_call_se
     assert route.calls.last.request.headers["Authorization"] == f"Bearer {token_value}"
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.asyncio
+async def test_a_resolved_named_credential_oidc_key_carries_the_api_base_it_was_checked_against(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blank: str | None
+) -> None:
+    from litellm.utils import aresolved_api_key_update, resolved_api_key_update
+
+    token: Final = _allowed_token_file(tmp_path, monkeypatch, "file-token")
+    gateway: Final = "https://mistral-gateway.example/v1"
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="mistral-sa",
+                credential_values={"api_key": f"oidc/file/{token}", "api_base": gateway},
+                credential_info={},
+            )
+        ],
+    )
+    call: Final = {
+        "model": "mistral/devstral-latest",
+        "litellm_credential_name": "mistral-sa",
+        "api_key": blank,
+        "api_base": blank,
+    }
+
+    updates: Final = (resolved_api_key_update(call), await aresolved_api_key_update(call))
+
+    assert [(update["api_key"], update["api_base"]) for update in updates] == [("file-token", gateway)] * 2
+
+
 @pytest.mark.asyncio
 async def test_deployment_oidc_env_api_key_resolves_per_call_and_the_router_keeps_the_reference(
     monkeypatch: pytest.MonkeyPatch,

@@ -1079,7 +1079,8 @@ def load_credentials_from_list(kwargs: dict[str, object], call_type: str | None 
 
 
 def resolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
-    return _api_key_update(_secret_for_api_key(kwargs, _stored_credential_values(kwargs) or {}, call_type=call_type))
+    credential_values: Final = _stored_credential_values(kwargs) or {}
+    return _api_key_update(_secret_for_api_key(kwargs, credential_values, call_type=call_type), credential_values)
 
 
 async def aresolved_api_key_update(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
@@ -1088,11 +1089,16 @@ async def aresolved_api_key_update(kwargs: Mapping[str, object], call_type: str 
         partial(_secret_for_api_key, kwargs, credential_values, call_type=call_type),
         _api_key_after_credentials(kwargs, credential_values),
     )
-    return _api_key_update(secret)
+    return _api_key_update(secret, credential_values)
 
 
-def _api_key_update(secret: str | None) -> Mapping[str, object]:
-    return MappingProxyType({} if secret is None else {"api_key": secret})
+def _api_key_update(secret: str | None, credential_values: Mapping[str, object]) -> Mapping[str, object]:
+    if secret is None:
+        return MappingProxyType({})
+    checked_upstream: Final = {
+        key: credential_values[key] for key in API_KEY_UPSTREAM_PARAMS if key in credential_values
+    }
+    return MappingProxyType({**checked_upstream, "api_key": secret})
 
 
 async def acredential_updates(kwargs: Mapping[str, object], call_type: str | None = None) -> Mapping[str, object]:
