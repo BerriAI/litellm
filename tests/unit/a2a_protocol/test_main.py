@@ -1419,19 +1419,24 @@ async def test_agent_request_carries_the_proxys_trace_context_when_ignoring_prop
     from opentelemetry.sdk.trace import TracerProvider
 
     from litellm.a2a_protocol import main as a2a_main
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
 
-    monkeypatch.setattr("litellm.integrations.otel.plumbing.named_trace.ignores_context_propagation", lambda: True)
-    monkeypatch.setattr("litellm.integrations.otel.plumbing.context.ignores_context_propagation", lambda: True)
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
     recorder: Final = await _seed_shared_a2a_client()
     server_span: Final = TracerProvider().get_tracer(__name__).start_span("Received Proxy Server Request")
     span_context: Final = server_span.get_span_context()
 
-    await a2a_main.asend_message(
-        request=_send_request("reply"),
-        api_base="http://127.0.0.1:9",
-        agent_extra_headers=forwarded,
-        metadata={"litellm_parent_otel_span": server_span},
-    )
+    try:
+        await a2a_main.asend_message(
+            request=_send_request("reply"),
+            api_base="http://127.0.0.1:9",
+            agent_extra_headers=forwarded,
+            metadata={"litellm_parent_otel_span": server_span},
+        )
+    finally:
+        is_otel_v2_enabled.cache_clear()
     server_span.end()
 
     sent: Final = recorder.rpc_requests[0]

@@ -845,7 +845,11 @@ def test_inject_trace_context_keeps_caller_traceparent_from_another_trace():
 def test_inject_trace_context_replaces_caller_traceparent_from_another_trace_when_ignoring_propagation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(ctx_mod, "ignores_context_propagation", lambda: True)
+    from litellm.integrations.otel.model.config import is_otel_v2_enabled
+
+    monkeypatch.setenv("LITELLM_OTEL_V2", "true")
+    monkeypatch.setenv("OTEL_IGNORE_CONTEXT_PROPAGATION", "true")
+    is_otel_v2_enabled.cache_clear()
 
     def run() -> tuple[dict[str, str], Span, Span]:
         tracer: Final = _test_tracer()
@@ -854,7 +858,10 @@ def test_inject_trace_context_replaces_caller_traceparent_from_another_trace_whe
         injected: Final = ctx_mod.inject_trace_context(headers, parent_span=parent)
         return injected, parent, get_current_span(TraceContextTextMapPropagator().extract(injected))
 
-    result, parent, propagated = ContextVarContext().run(run)
+    try:
+        result, parent, propagated = ContextVarContext().run(run)
+    finally:
+        is_otel_v2_enabled.cache_clear()
     assert propagated.get_span_context().trace_id == parent.get_span_context().trace_id
     assert propagated.get_span_context().span_id == parent.get_span_context().span_id
     assert "tracestate" not in result
