@@ -81,3 +81,21 @@ def test_convert_skill_to_anthropic_tool_caps_the_description_at_1024_characters
     )
 
     assert tool["description"] == expected_description
+
+
+def test_inject_skill_content_appends_a_text_block_to_a_content_block_system_prompt() -> None:
+    header_block: Final = {
+        "type": "text",
+        "text": "x-anthropic-billing-header: cc_version=2.1.299.e4f; cc_entrypoint=cli;",
+    }
+    prompt_block: Final = {"type": "text", "text": "Reply in one word."}
+
+    data: Final = SkillPromptInjectionHandler().inject_skill_content_to_messages(
+        {"system": [header_block, prompt_block]}, ["Always end with ZEBRA."], use_anthropic_format=True
+    )
+
+    assert data["system"] == [
+        header_block,
+        prompt_block,
+        {"type": "text", "text": "---\n\n# Available Skills\n\nAlways end with ZEBRA."},
+    ]

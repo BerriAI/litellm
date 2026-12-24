@@ -10,19 +10,23 @@ from typing import Final
 
 import pytest
 
+from litellm import Router
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
+from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks.parallel_request_limiter import (
     SLOT_RELEASED_BEFORE_LOGGING,
     PROXY_MaxParallelRequestsHandler,
 )
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
 from litellm.types.utils import (
@@ -107,6 +111,104 @@ async def test_pre_call_hook_counts_a_cli_session_under_the_per_user_alias_not_t
         key=f"cli-session-alice::{precise_minute}::request_count", litellm_parent_otel_span=None
     )
     assert counted == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}, counted
+
+
+KEY_RPM_LIMIT: Final = 2
+
+
+def _without_a_key(user_id: str, rpm_limit: int | None, **sign_in: object) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(user_id=user_id, rpm_limit=rpm_limit).model_copy(update=sign_in)
+
+
+def _session_or_key(api_key: str, rpm_limit: int | None, **session: object) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(api_key=api_key, user_id="alice", rpm_limit=rpm_limit, **session)
+
+
+def _callers(rpm_limit: int | None) -> Mapping[str, UserAPIKeyAuth]:
+    return {
+        "jwt": _without_a_key("alice", rpm_limit, jwt_claims={"sub": "alice"}),
+        "custom_auth": _without_a_key("alice", rpm_limit, authenticated_by_custom_auth=True),
+        "trusted_header": _without_a_key("alice", rpm_limit, via_trusted_header=True),
+        "lite_login": _session_or_key(
+            "cli-session-Qm7xJ2kP9sLw4vT1nR8yAa", rpm_limit, key_alias="cli-session-alice", is_session_token=True
+        ),
+        "virtual_key": _session_or_key(hash_token("sk-limited"), rpm_limit),
+    }
+
+
+def _logged_metadata(caller: UserAPIKeyAuth) -> dict[str, object]:
+    return LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"metadata": {}}, user_api_key_dict=caller, _metadata_variable_name="metadata"
+    )["metadata"]
+
+
+async def _is_admitted(handler: PROXY_MaxParallelRequestsHandler, caller: UserAPIKeyAuth, model: str) -> bool:
+    metadata: Final = _logged_metadata(caller)
+    try:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=caller,
+            cache=DualCache(),
+            data={"model": model, "messages": [], "metadata": metadata},
+            call_type="completion",
+        )
+    except ProxyRateLimitError:
+        return False
+    await handler.async_log_success_event(
+        kwargs={"litellm_params": {"metadata": {**metadata, "model_group": model}}},
+        response_obj=Usage(prompt_tokens=20, completion_tokens=30, total_tokens=50),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+    return True
+
+
+@pytest.mark.parametrize("limited_by", ["the_callers_own_limit", "the_models_default_key_limit"])
+@pytest.mark.parametrize(
+    ("sign_in", "admitted"),
+    [
+        ("jwt", [True, True, True]),
+        ("custom_auth", [True, True, True]),
+        ("trusted_header", [True, True, True]),
+        ("lite_login", [True, True, False]),
+        ("virtual_key", [True, True, False]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_session_key_adds_no_per_key_limit_to_a_caller_without_a_key(
+    monkeypatch: pytest.MonkeyPatch, sign_in: str, admitted: list[bool], limited_by: str
+) -> None:
+    model: Final = "a-model-with-a-default-key-limit"
+    default_limit: Final = (
+        {"default_api_key_rpm_limit": KEY_RPM_LIMIT} if limited_by == "the_models_default_key_limit" else {}
+    )
+    router: Final = Router(
+        model_list=[{"model_name": model, "litellm_params": {"model": f"openai/{SOCKET_MODEL}", **default_limit}}]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    caller: Final = _callers(KEY_RPM_LIMIT if limited_by == "the_callers_own_limit" else None)[sign_in]
+
+    assert [await _is_admitted(handler, caller, model) for _ in range(3)] == admitted
+
+    await handler.async_log_failure_event(
+        kwargs={
+            "litellm_params": {"metadata": _logged_metadata(caller)},
+            "exception": Exception("upstream boom"),
+        },
+        response_obj=None,
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+    response: Final = ModelResponse()
+    await handler.async_post_call_success_hook(data={}, user_api_key_dict=caller, response=response)
+    reported: Final = response._hidden_params.get("additional_headers", {}).get("x-ratelimit-limit-requests")
+    assert reported == (KEY_RPM_LIMIT if limited_by == "the_callers_own_limit" and not all(admitted) else None)
+    assert [
+        await handler.internal_usage_cache.async_get_cache(key=_minute_bucket(counted), litellm_parent_otel_span=None)
+        for counted in ("jwt-session-alice", f"jwt-session-alice::{model}")
+    ] == [None, None]
 
 
 @pytest.mark.parametrize(
@@ -437,6 +539,41 @@ async def test_websocket_turn_callbacks_keep_the_sockets_slot_until_the_disconne
     await handler.async_release_max_parallel_requests_on_disconnect(UserAPIKeyAuth(api_key=api_key))
     after_disconnect = await handler.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
     assert after_disconnect["current_requests"] == 0, after_disconnect
+
+
+@pytest.mark.asyncio
+async def test_a_realtime_slot_freed_at_hang_up_stays_free_for_the_reconnect_when_the_session_logs_its_usage():
+    api_key: Final = hash_token("sk-realtime-hang-up")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    auth: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1)
+
+    async def admit() -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth, cache=DualCache(), data={"model": "gpt-realtime"}, call_type="_arealtime"
+        )
+
+    await admit()
+    await handler.release_realtime_session_slot(auth)
+    await admit()
+    await handler.async_log_success_event(
+        kwargs={
+            "call_type": CallTypes.arealtime.value,
+            "litellm_params": {"metadata": {"user_api_key": api_key, "user_api_key_model_max_budget": {}}},
+            REALTIME_SESSION_SLOT_RELEASED_KEY: True,
+        },
+        response_obj=ModelResponse(usage=Usage(prompt_tokens=133, completion_tokens=49, total_tokens=182)),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+    minute: Final = await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    )
+    assert (minute["current_requests"], minute["current_tpm"]) == (1, 182), minute
+    with pytest.raises(ProxyRateLimitError):
+        await admit()
 
 
 @pytest.mark.asyncio

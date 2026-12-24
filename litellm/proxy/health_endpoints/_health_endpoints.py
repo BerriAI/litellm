@@ -98,6 +98,7 @@ from litellm.proxy.middleware.admission_control_middleware import (
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     get_in_flight_requests,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 from litellm.repositories.database import Database
 from litellm.router import Router
@@ -620,6 +621,25 @@ async def health_services_endpoint(
 
         if service == "slack" or service == "slack_budget_alerts":
             if "slack" in general_settings.get("alerting", []):
+                slack_alerting: Final = proxy_logging_obj.slack_alerting_instance
+                tested_alert_types: Final = (
+                    tuple(
+                        alert_type
+                        for alert_type in slack_alerting.alert_to_webhook_url
+                        if alert_type in slack_alerting.alert_types
+                    )
+                    if slack_alerting.alert_to_webhook_url is not None
+                    else (AlertType.budget_alerts,)
+                )
+                without_webhook: Final = tuple(
+                    alert_type for alert_type in tested_alert_types if not slack_alerting.has_slack_webhook(alert_type)
+                )
+                if without_webhook:
+                    missing_slack_webhook_detail: Final[_ServiceTestErrorDetail] = {
+                        "error": "Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment, needed for "
+                        f"{', '.join(without_webhook)}. Unable to test this."
+                    }
+                    raise HTTPException(status_code=422, detail=missing_slack_webhook_detail)
                 # test_message = f"""\n🚨 `ProjectedLimitExceededError` 💸\n\n`Key Alias:` litellm-ui-test-alert \n`Expected Day of Error`: 28th March \n`Current Spend`: $100.00 \n`Projected Spend at end of month`: $1000.00 \n`Soft Limit`: $700"""
                 # check if user has opted into unique_alert_webhooks
                 if proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url is not None:
@@ -1837,7 +1857,12 @@ async def health_check_history_endpoint(
         )
 
 
-@router.get("/health/latest", tags=["health"], dependencies=[Depends(user_api_key_auth)])
+@router.get(
+    "/health/latest",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
+    tags=["health"],
+    dependencies=[Depends(user_api_key_auth)],
+)
 async def latest_health_checks_endpoint(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
@@ -2050,11 +2075,13 @@ async def _database_status(database: Database) -> Literal["connected", "disconne
 
 @router.get(
     "/settings",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
 @router.get(
     "/active/callbacks",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -2185,16 +2212,29 @@ async def _show_no_redis_warning() -> bool:
     return await no_redis_on_multiple_workers()
 
 
-def env_credential_login_enabled() -> bool:
-    from litellm.proxy.auth.login_utils import is_env_credential_login_enabled
+def _proxy_general_settings() -> Mapping[str, object]:
     from litellm.proxy.proxy_server import general_settings
 
-    return is_env_credential_login_enabled(general_settings)
+    return general_settings  # pyright: ignore[reportUnknownVariableType]  # proxy_server.general_settings is untyped dict
+
+
+def env_credential_login_enabled() -> bool:
+    from litellm.proxy.auth.login_utils import is_env_credential_login_enabled
+
+    return is_env_credential_login_enabled(_proxy_general_settings(), allow_secret_manager=False)
+
+
+async def async_env_credential_login_enabled() -> bool:
+    from litellm.proxy.auth.login_utils import async_is_env_credential_login_enabled
+
+    return await async_is_env_credential_login_enabled(_proxy_general_settings())
 
 
 async def _get_health_readiness_details(
     database: Database | None,
     response: Response | None = None,
+    *,
+    allow_secret_manager: bool = True,
 ) -> dict[str, object]:
     """
     Detailed health payload for authenticated diagnostics.
@@ -2234,7 +2274,11 @@ async def _get_health_readiness_details(
         log_level_name: Final = logging.getLevelName(verbose_logger.getEffectiveLevel())
         is_detailed_debug: Final = verbose_logger.isEnabledFor(logging.DEBUG)
         show_no_redis_warning: Final = await _show_no_redis_warning()
-        show_env_credential_login_warning: Final = env_credential_login_enabled()
+        # The public probe keeps its environment-based warning so a remote
+        # Microsoft secret lookup cannot delay its readiness response.
+        show_env_credential_login_warning: Final = (
+            await async_env_credential_login_enabled() if allow_secret_manager else env_credential_login_enabled()
+        )
 
         # check DB
         if database is not None:
@@ -2359,6 +2403,7 @@ async def _resolve_public_readiness_db(database: Database | None, response: Resp
 
 @router.get(
     "/health/readiness",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
 )
 async def health_readiness(response: Response, database: DatabaseDep):
@@ -2374,7 +2419,7 @@ async def health_readiness(response: Response, database: DatabaseDep):
         return {"status": "shutting_down"}
 
     if _allow_public_health_readiness_details():
-        return await _get_health_readiness_details(database, response=response)
+        return await _get_health_readiness_details(database, response=response, allow_secret_manager=False)
 
     db_status: Final = await _resolve_public_readiness_db(database, response=response)
     return {"status": "healthy", "db": db_status}
@@ -2418,6 +2463,7 @@ async def health_backlog():
 
 @router.get(
     "/health/drain",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["health"],
 )
 async def health_drain(request: Request):
@@ -2465,11 +2511,17 @@ async def health_drain(request: Request):
 
 
 @router.get(
-    "/health/liveliness",  # Historical LiteLLM name; doesn't match k8s terminology but kept for backwards compatibility
+    "/health/liveliness",
+    openapi_extra=route_category(
+        RouteCategory.MANAGEMENT
+    ),  # Historical LiteLLM name; doesn't match k8s terminology but kept for backwards compatibility
     tags=["health"],
 )
 @router.get(
-    "/health/liveness",  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
+    "/health/liveness",
+    openapi_extra=route_category(
+        RouteCategory.MANAGEMENT
+    ),  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
     tags=["health"],
 )
 async def health_liveliness(response: Response):
@@ -2487,6 +2539,7 @@ async def health_liveliness(response: Response):
 
 @router.options(
     "/health/readiness",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
 )
 async def health_readiness_options():
@@ -2503,10 +2556,14 @@ async def health_readiness_options():
 
 @router.options(
     "/health/liveliness",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
 )
 @router.options(
-    "/health/liveness",  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
+    "/health/liveness",
+    openapi_extra=route_category(
+        RouteCategory.MANAGEMENT
+    ),  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
     tags=["health"],
 )
 async def health_liveliness_options():
@@ -2523,6 +2580,7 @@ async def health_liveliness_options():
 
 @router.post(
     "/health/test_connection",
+    openapi_extra=route_category(RouteCategory.CONNECTION_TEST),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )

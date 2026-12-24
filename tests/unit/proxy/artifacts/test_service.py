@@ -51,7 +51,7 @@ ORGANIZATIONS_KEPT_APART = Sharing(public_links=False, everyone=False)
 async def _try_publish(
     prisma: SimpleNamespace, viewer: Viewer = OWNER, config: ArtifactSettings | None = None, **fields: object
 ) -> Artifact | Refused:
-    request = PublishRequest.model_validate({"html": "<p>v1</p>", "title": "Report", **fields})
+    request = PublishRequest.model_validate({"format": "html", "content": "<p>v1</p>", "title": "Report", **fields})
     return await service.publish(prisma, config or db_settings(), viewer, request)
 
 
@@ -72,7 +72,7 @@ async def _page(
     prisma: SimpleNamespace, viewer: Viewer | None, artifact_id: str, config: ArtifactSettings | None = None
 ) -> str | None:
     opened = await service.opened(prisma, config or db_settings(), viewer, artifact_id)
-    return None if opened is None else opened.html
+    return None if opened is None else opened.source.content
 
 
 async def _visible(prisma: SimpleNamespace, viewer: Viewer, offset: int = 0) -> service.ArtifactPage:
@@ -94,6 +94,7 @@ def _row(visibility: str, invited: tuple[str, ...] = (), team_id: str | None = "
         user_id="owner",
         team_id=team_id,
         visibility=visibility,
+        team=None,
         shares=[SimpleNamespace(user_id=user_id) for user_id in invited],
     )
 
@@ -122,8 +123,10 @@ async def test_publish_stores_the_page_and_takes_owner_and_team_from_the_caller(
         "visibility": "private",
         "storage_url": None,
         "updated_at": revision,
+        "created_at": UPDATED_AT,
         "shares": [],
-        "pages": [SimpleNamespace(html="<p>v1</p>")],
+        "format": "html",
+        "pages": [SimpleNamespace(content="<p>v1</p>")],
     }
     assert published == Artifact(
         artifact_id=published.artifact_id,
@@ -143,7 +146,7 @@ async def test_republishing_replaces_the_page_under_the_same_id_and_leaves_the_s
     prisma = fake_prisma()
     first = await _publish(prisma, visibility="team", share_with=["guest"])
 
-    second = await _publish(prisma, artifact_id=first.artifact_id, html="<p>v2</p>", title="Report v2")
+    second = await _publish(prisma, artifact_id=first.artifact_id, content="<p>v2</p>", title="Report v2")
 
     assert (second.artifact_id, second.title, second.visibility) == (first.artifact_id, "Report v2", "team")
     assert [invited.user_id for invited in second.shared_with] == ["guest"]
@@ -162,7 +165,7 @@ async def test_only_an_allowed_open_reads_the_page():
     await _visible(prisma, TEAMMATE)
     await service.list_own(prisma, OWNER)
     await service.update_sharing(prisma, db_settings(), OWNER, published.artifact_id, ArtifactSharingUpdate())
-    await _publish(prisma, artifact_id=published.artifact_id, html="<p>v2</p>")
+    await _publish(prisma, artifact_id=published.artifact_id, content="<p>v2</p>")
     refused = (await _page(prisma, OUTSIDER, published.artifact_id), await _page(prisma, None, published.artifact_id))
     before_opening = table.page_reads
     opened = await _page(prisma, TEAMMATE, published.artifact_id)
@@ -225,7 +228,7 @@ async def test_nobody_but_the_owner_or_an_admin_can_replace_share_or_delete_and_
     prisma = fake_prisma()
     published = await _publish(prisma, visibility="team", share_with=["guest"])
 
-    replaced = await _try_publish(prisma, viewer, artifact_id=published.artifact_id, html="<p>theirs</p>")
+    replaced = await _try_publish(prisma, viewer, artifact_id=published.artifact_id, content="<p>theirs</p>")
     shared = await service.update_sharing(
         prisma, db_settings(), viewer, published.artifact_id, ArtifactSharingUpdate(visibility="everyone")
     )
@@ -298,7 +301,9 @@ def test_a_team_artifact_that_lost_its_team_opens_for_nobody_but_its_owner_and_a
 @pytest.mark.parametrize("sharing", [OPEN, PUBLIC_LINKS, ORGANIZATIONS_KEPT_APART])
 @pytest.mark.parametrize("viewer", [OWNER, TEAMMATE, OUTSIDER, GUEST])
 def test_the_listing_holds_exactly_what_the_viewer_can_open_apart_from_link_only_public_pages(viewer, sharing):
-    listed = [matches(row, service._listed_for(viewer, sharing)) for row in EVERY_ROW]
+    policy = service._listed_for(viewer, sharing, "accessible")
+    assert not isinstance(policy, Refused)
+    listed = [matches(row, policy.where) for row in EVERY_ROW]
     opens_without_a_public_link = [
         service.can_view(row, viewer, Sharing(public_links=False, everyone=sharing.everyone)) for row in EVERY_ROW
     ]
@@ -332,7 +337,14 @@ async def test_listing_pages_through_more_artifacts_than_one_page_holds(monkeypa
 
 
 async def _shared_titles(prisma: SimpleNamespace, viewer: Viewer, sharing: Sharing = OPEN, **filters: str) -> list[str]:
-    return sorted(a.title for a in (await service.list_shared(prisma, viewer, sharing, **filters)).artifacts)
+    return sorted(
+        a.title
+        for a in (
+            await service.list_visible(
+                prisma, viewer, sharing, scope="shared", search=filters.get("title", ""), owner=filters.get("owner", "")
+            )
+        ).artifacts
+    )
 
 
 @pytest.mark.asyncio
@@ -340,10 +352,10 @@ async def _shared_titles(prisma: SimpleNamespace, viewer: Viewer, sharing: Shari
     ("viewer", "sharing", "found"),
     [
         (OWNER, OPEN, ["mate to team"]),
-        (TEAMMATE, OPEN, ["owner to everyone", "owner to team"]),
-        (GUEST, OPEN, ["owner invites guest", "owner to everyone"]),
-        (OUTSIDER, OPEN, ["owner to everyone"]),
-        (OUTSIDER, PUBLIC_LINKS, ["owner to everyone"]),
+        (TEAMMATE, OPEN, ["owner to team"]),
+        (GUEST, OPEN, ["owner invites guest"]),
+        (OUTSIDER, OPEN, []),
+        (OUTSIDER, PUBLIC_LINKS, []),
         (TEAMMATE, ORGANIZATIONS_KEPT_APART, ["owner to team"]),
         (GUEST, ORGANIZATIONS_KEPT_APART, ["owner invites guest"]),
         (OUTSIDER, ORGANIZATIONS_KEPT_APART, []),
@@ -370,9 +382,9 @@ async def test_the_shared_search_finds_what_others_let_the_viewer_open_and_never
 async def test_the_shared_search_narrows_by_title_and_by_part_of_the_owners_email_or_id():
     prisma = fake_prisma({**USERS, "u_1": {"user_email": "Mike.Chen@Example.com"}, "ux1": {"user_email": None}})
     mike, no_email = Viewer(user_id="u_1"), Viewer(user_id="ux1")
-    await _publish(prisma, mike, title="Q4 Revenue Dashboard", visibility="everyone")
-    await _publish(prisma, mike, title="Hiring plan", visibility="everyone")
-    await _publish(prisma, no_email, title="Q4 notes", visibility="everyone")
+    await _publish(prisma, mike, title="Q4 Revenue Dashboard", share_with=["out"])
+    await _publish(prisma, mike, title="Hiring plan", share_with=["out"])
+    await _publish(prisma, no_email, title="Q4 notes", share_with=["out"])
     await _publish(prisma, TEAMMATE, title="Q4 revenue draft, not shared")
 
     assert {
@@ -401,7 +413,7 @@ async def test_a_shared_page_names_its_owner_and_never_its_team_or_who_else_it_w
     unnamed = await _publish(prisma, Viewer(user_id="no-email"), title="Unsigned", share_with=["guest"])
     published_minutes_apart(prisma, published.artifact_id, unnamed.artifact_id)
 
-    assert (await service.list_shared(prisma, GUEST, OPEN)).artifacts == (
+    assert (await service.list_visible(prisma, GUEST, OPEN, scope="shared")).artifacts == (
         Artifact(
             artifact_id=unnamed.artifact_id,
             title="Unsigned",
@@ -412,6 +424,7 @@ async def test_a_shared_page_names_its_owner_and_never_its_team_or_who_else_it_w
             shared_with=(),
             updated_at=(UPDATED_AT + timedelta(minutes=1)).isoformat(),
             can_edit=False,
+            shared_via=service.DirectShare(kind="direct"),
         ),
         Artifact(
             artifact_id=published.artifact_id,
@@ -423,6 +436,7 @@ async def test_a_shared_page_names_its_owner_and_never_its_team_or_who_else_it_w
             shared_with=(),
             updated_at=UPDATED_AT.isoformat(),
             can_edit=False,
+            shared_via=service.DirectShare(kind="direct"),
         ),
     )
 
@@ -460,12 +474,15 @@ async def test_the_shared_search_pages_through_results_and_own_pages_do_not_shif
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
     prisma = fake_prisma()
     in_order = (("a", TEAMMATE), ("mine", OWNER), ("b", TEAMMATE), ("c", TEAMMATE))
-    published = [await _publish(prisma, viewer, title=title, visibility="everyone") for title, viewer in in_order]
+    published = [
+        await _publish(prisma, viewer, title=title, share_with=["owner"] if viewer != OWNER else [])
+        for title, viewer in in_order
+    ]
     published_minutes_apart(prisma, *[artifact.artifact_id for artifact in published])
 
-    first = await service.list_shared(prisma, OWNER, OPEN)
-    second = await service.list_shared(prisma, OWNER, OPEN, offset=2)
-    past_the_end = await service.list_shared(prisma, OWNER, OPEN, offset=10)
+    first = await service.list_visible(prisma, OWNER, OPEN, scope="shared")
+    second = await service.list_visible(prisma, OWNER, OPEN, scope="shared", offset=2)
+    past_the_end = await service.list_visible(prisma, OWNER, OPEN, scope="shared", offset=10)
 
     assert [([a.title for a in page.artifacts], page.has_more) for page in (first, second, past_the_end)] == [
         (["c", "b"], True),
@@ -595,7 +612,7 @@ async def test_the_limit_counts_a_users_artifacts_and_an_update_never_counts_aga
     await _publish(prisma, config=limited)
 
     third = await _try_publish(prisma, config=limited)
-    update = await _try_publish(prisma, config=limited, artifact_id=first.artifact_id, html="<p>v2</p>")
+    update = await _try_publish(prisma, config=limited, artifact_id=first.artifact_id, content="<p>v2</p>")
     by_someone_else = await _try_publish(prisma, TEAMMATE, config=limited)
 
     assert "You already have 2 artifacts" in _refusal(third)
@@ -605,10 +622,10 @@ async def test_the_limit_counts_a_users_artifacts_and_an_update_never_counts_aga
 @pytest.mark.parametrize(
     "fields",
     [
-        {"html": "x" * (service.MAX_ARTIFACT_BYTES + 1)},
-        {"html": "é" * (service.MAX_ARTIFACT_BYTES // 2 + 1)},
-        {"html": "<p>a\x00b</p>"},
-        {"html": ""},
+        {"format": "html", "content": "x" * (service.MAX_ARTIFACT_BYTES + 1)},
+        {"format": "html", "content": "é" * (service.MAX_ARTIFACT_BYTES // 2 + 1)},
+        {"format": "html", "content": "<p>a\x00b</p>"},
+        {"format": "html", "content": ""},
         {"title": ""},
         {"title": "t" * 201},
         {"share_with": ["u"] * 101},
@@ -618,7 +635,7 @@ async def test_the_limit_counts_a_users_artifacts_and_an_update_never_counts_aga
 )
 def test_a_publish_request_that_cannot_be_stored_as_asked_does_not_validate(fields):
     with pytest.raises(ValidationError):
-        PublishRequest.model_validate({"html": "<p>v1</p>", "title": "Report", **fields})
+        PublishRequest.model_validate({"format": "html", "content": "<p>v1</p>", "title": "Report", **fields})
 
 
 @pytest.mark.asyncio
@@ -697,6 +714,23 @@ async def test_a_publish_that_lands_between_the_limit_check_and_the_write_still_
 
 
 @pytest.mark.asyncio
+async def test_bucket_markdown_keeps_its_source_and_replaced_objects_are_removed(monkeypatch):
+    prisma = fake_prisma()
+    settings = s3_settings()
+    source = "    indented & <b>literal</b>\n"
+    with fake_s3(monkeypatch) as objects:
+        published = await _publish(prisma, config=settings, format="markdown", content=source)
+        original = await service.opened(prisma, settings, OWNER, published.artifact_id)
+        assert original is not None and original.source == service.ArtifactSource(format="markdown", content=source)
+        assert list(objects.values()) == [source.encode()]
+        await _publish(prisma, config=settings, artifact_id=published.artifact_id, content="<p>Replacement</p>")
+        replacement = await service.opened(prisma, settings, OWNER, published.artifact_id)
+        assert replacement is not None
+        assert replacement.source == service.ArtifactSource(format="html", content="<p>Replacement</p>")
+        assert list(objects.values()) == [b"<p>Replacement</p>"]
+
+
+@pytest.mark.asyncio
 async def test_with_s3_the_page_goes_to_the_bucket_and_the_row_only_names_it(monkeypatch):
     prisma = fake_prisma()
     with fake_s3(monkeypatch) as objects:
@@ -736,7 +770,7 @@ async def test_with_s3_a_replaced_or_deleted_page_is_removed_from_the_bucket(mon
     prisma = fake_prisma()
     with fake_s3(monkeypatch) as objects:
         published = await _publish(prisma, config=s3_settings())
-        await _publish(prisma, config=s3_settings(), artifact_id=published.artifact_id, html="<p>v2</p>")
+        await _publish(prisma, config=s3_settings(), artifact_id=published.artifact_id, content="<p>v2</p>")
         after_replacing = list(objects.values())
         await service.delete(prisma, s3_settings(), OWNER, published.artifact_id)
 
@@ -752,11 +786,11 @@ async def test_two_updates_of_one_artifact_at_the_same_moment_leave_one_page_in_
         published = await _publish(prisma, config=s3_settings())
 
         async def the_other_update_lands() -> None:
-            await _publish(prisma, config=s3_settings(), artifact_id=published.artifact_id, html="<p>theirs</p>")
+            await _publish(prisma, config=s3_settings(), artifact_id=published.artifact_id, content="<p>theirs</p>")
 
         prisma.db.litellm_artifacttable.before_write = the_other_update_lands
         refused = await _try_publish(
-            prisma, config=s3_settings(), artifact_id=published.artifact_id, html="<p>ours</p>"
+            prisma, config=s3_settings(), artifact_id=published.artifact_id, content="<p>ours</p>"
         )
 
         assert refused == service.STALE_ARTIFACT
@@ -797,7 +831,7 @@ async def test_a_publish_refused_at_the_limit_uploads_nothing(monkeypatch):
     with fake_s3(monkeypatch) as objects:
         await _publish(prisma, config=limited)
 
-        refused = await _try_publish(prisma, config=limited, html="<p>" + "x" * 1000 + "</p>")
+        refused = await _try_publish(prisma, config=limited, content="<p>" + "x" * 1000 + "</p>")
 
         assert ("You already have 1 artifacts" in _refusal(refused), objects.uploads) == (True, 1)
 
@@ -842,8 +876,8 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
         with pytest.raises(ValueError, match="no longer configured for"):
             await _page(prisma, OWNER, in_bucket.artifact_id, db_settings())
 
-        await _publish(prisma, config=s3_settings(), artifact_id=in_postgres.artifact_id, html="<p>v2</p>")
-        await _publish(prisma, config=db_settings(), artifact_id=in_bucket.artifact_id, html="<p>v3</p>")
+        await _publish(prisma, config=s3_settings(), artifact_id=in_postgres.artifact_id, content="<p>v2</p>")
+        await _publish(prisma, config=db_settings(), artifact_id=in_bucket.artifact_id, content="<p>v3</p>")
 
         assert stored_pages(prisma) == ["<p>v3</p>"]
         assert await _page(prisma, OWNER, in_postgres.artifact_id, s3_settings()) == "<p>v2</p>"
@@ -854,9 +888,9 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
 @pytest.mark.parametrize(
     ("general_settings", "loaded"),
     [
-        ({}, ArtifactSettings()),
-        ({"artifact_settings": {}}, ArtifactSettings()),
-        ({"artifact_settings": {"allow_public_links": True}}, ArtifactSettings(allow_public_links=True)),
+        ({}, None),
+        ({"artifact_settings": {}}, None),
+        ({"artifact_settings": {"allow_public_links": True}}, None),
         ({"artifacts_enabled": False, "artifact_settings": {"allow_public_links": True}}, None),
         ({"artifacts_enabled": "false", "artifact_settings": {}}, None),
         ({"artifacts_enabled": None}, None),
@@ -872,7 +906,7 @@ async def test_a_page_stays_where_it_was_stored_until_it_is_republished_into_the
         ),
     ],
 )
-def test_artifacts_are_enabled_by_default_and_require_valid_overrides(
+def test_artifacts_require_explicit_enablement_and_valid_overrides(
     general_settings: Mapping[str, object], loaded: ArtifactSettings | None
 ) -> None:
     assert load_artifact_settings(general_settings) == loaded
@@ -1056,7 +1090,7 @@ async def test_a_share_wider_than_the_limit_is_refused_when_asked_for_and_names_
     invited = await _publish(prisma, share_with=["guest"])
     to_everyone = await _reshare(prisma, invited.artifact_id, visibility="everyone")
     republished_wider = await _try_publish(
-        prisma, artifact_id=invited.artifact_id, visibility="public", html="<p>v2</p>"
+        prisma, artifact_id=invited.artifact_id, visibility="public", content="<p>v2</p>"
     )
 
     assert [_refusal(never_published), _refusal(to_everyone), _refusal(republished_wider)] == [
@@ -1121,7 +1155,7 @@ async def test_a_page_shared_wider_than_a_later_limit_can_still_be_saved_as_it_i
     await limits.set_limit(prisma, "gateway", None, "none", "root")
 
     republished = await _publish(
-        prisma, artifact_id=page.artifact_id, visibility="everyone", share_with=["guest"], html="<p>v2</p>"
+        prisma, artifact_id=page.artifact_id, visibility="everyone", share_with=["guest"], content="<p>v2</p>"
     )
     paused = [await _page(prisma, viewer, page.artifact_id) for viewer in (GUEST, OUTSIDER, OWNER)]
     one_more = await _reshare(prisma, page.artifact_id, visibility="everyone", share_with=["guest", "mate"])
@@ -1139,21 +1173,17 @@ async def test_a_page_shared_wider_than_a_later_limit_can_still_be_saved_as_it_i
 
 
 @pytest.mark.asyncio
-async def test_listing_leaves_out_a_page_whose_share_the_limit_stopped_and_hands_back_an_offset_past_it(monkeypatch):
+async def test_listing_fills_the_page_with_visible_artifacts_and_shows_the_limit_to_the_owner(monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
     prisma = fake_prisma()
     first, limited, third = [await _publish(prisma, title=title, visibility="everyone") for title in ("a", "b", "c")]
     published_minutes_apart(prisma, first.artifact_id, limited.artifact_id, third.artifact_id)
     await limits.set_limit(prisma, "artifact", limited.artifact_id, "users", "root")
 
-    page_one = await service.list_visible(prisma, OUTSIDER, OPEN)
-    page_two = await service.list_visible(prisma, OUTSIDER, OPEN, offset=page_one.next_offset)
+    page = await service.list_visible(prisma, OUTSIDER, OPEN)
     for_its_owner = await service.list_visible(prisma, OWNER, OPEN)
 
-    assert [([a.title for a in page.artifacts], page.has_more, page.next_offset) for page in (page_one, page_two)] == [
-        (["c"], True, 2),
-        (["a"], False, None),
-    ]
+    assert ([a.title for a in page.artifacts], page.has_more, page.next_offset) == (["c", "a"], False, None)
     assert [(a.title, a.max_audience) for a in for_its_owner.artifacts] == [("c", None), ("b", "users")]
     assert await _page(prisma, OUTSIDER, limited.artifact_id) is None
 
@@ -1352,6 +1382,7 @@ async def _share(
         config or db_settings(),
         viewer,
         artifact_id,
+        suggest_recipients=True,
         visibility=None if visibility is None else service.ArtifactVisibility(visibility),
         **change,
     )
@@ -1880,20 +1911,117 @@ async def test_an_audience_sent_back_unchanged_does_not_undo_a_narrowing_that_la
 
 
 @pytest.mark.asyncio
-async def test_a_page_whose_share_a_limit_stopped_is_not_found_and_the_next_offset_skips_past_it(monkeypatch):
+@pytest.mark.parametrize("change", ["owner moves", "admin tightens sharing"])
+async def test_explore_rechecks_an_owned_artifact_after_selecting_the_page(monkeypatch, change):
+    prisma = fake_prisma(team_organizations={"team-b": "restricted-org"})
+    page = await _publish(prisma, OWNER_WITHOUT_A_TEAM, visibility="everyone")
+    await limits.set_limit(prisma, "organization", "restricted-org", "users", "root")
+    table = prisma.db.litellm_artifacttable
+    select = table.find_many
+
+    async def select_then_change_scope(**kwargs):
+        selected = await select(**kwargs)
+        if change == "owner moves":
+            prisma.users[OWNER.user_id]["orgs"] = ["restricted-org"]
+        else:
+            await limits.set_limit(prisma, "artifact", page.artifact_id, "users", "root")
+        return selected
+
+    monkeypatch.setattr(table, "find_many", select_then_change_scope)
+    listed = await service.list_visible(prisma, OWNER_WITHOUT_A_TEAM, OPEN, scope="explore")
+
+    assert listed.artifacts == ()
+    assert await _page(prisma, OWNER_WITHOUT_A_TEAM, page.artifact_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("total", "removed"), [(13, 0), (13, 12), (14, 0)])
+async def test_explore_continuation_accounts_for_an_artifact_that_leaves_during_selection(monkeypatch, total, removed):
+    prisma = fake_prisma()
+    for i in range(total):
+        await _publish(prisma, title=f"Owned page {i}", visibility="everyone")
+    original = await service.list_visible(prisma, OWNER, OPEN, scope="explore")
+    original_tail = await service.list_visible(prisma, OWNER, OPEN, scope="explore", offset=original.next_offset)
+    all_ids = [page.artifact_id for page in (*original.artifacts, *original_tail.artifacts)]
+    table = prisma.db.litellm_artifacttable
+    select = table.find_many
+
+    async def select_then_narrow(**kwargs):
+        rows = await select(**kwargs)
+        monkeypatch.setattr(table, "find_many", select)
+        await limits.set_limit(prisma, "artifact", all_ids[removed], "users", "root")
+        return rows
+
+    monkeypatch.setattr(table, "find_many", select_then_narrow)
+    first = await service.list_visible(prisma, OWNER, OPEN, scope="explore")
+    expected = [artifact_id for artifact_id in all_ids if artifact_id != all_ids[removed]]
+    assert [page.artifact_id for page in first.artifacts] == expected[:12]
+    assert (first.has_more, first.next_offset) == ((True, 12) if len(expected) > 12 else (False, None))
+    if first.has_more:
+        tail = await service.list_visible(prisma, OWNER, OPEN, scope="explore", offset=first.next_offset)
+        assert [page.artifact_id for page in tail.artifacts] == expected[12:]
+        assert (tail.has_more, tail.next_offset) == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_hidden_title_matches_leave_every_visible_search_page_unchanged(monkeypatch):
     monkeypatch.setattr(service, "MAX_LISTED_ARTIFACTS", 2)
     prisma = fake_prisma()
-    oldest, limited, newest = [await _publish(prisma, title=title, visibility="everyone") for title in ("a", "b", "c")]
-    published_minutes_apart(prisma, oldest.artifact_id, limited.artifact_id, newest.artifact_id)
-    await limits.set_limit(prisma, "artifact", limited.artifact_id, "users", "root")
+    visible = [await _publish(prisma, title=f"Report {i}", visibility="everyone") for i in range(3)]
+    hidden = [await _publish(prisma, title="Report", visibility="everyone") for _ in range(2)]
+    for page in hidden:
+        await limits.set_limit(prisma, "artifact", page.artifact_id, "none", "root")
+    rows = (hidden[0], visible[0], visible[1], hidden[1], visible[2])
+    published_minutes_apart(prisma, *(page.artifact_id for page in rows))
 
-    first = await service.list_shared(prisma, OUTSIDER, OPEN)
-    second = await service.list_shared(prisma, OUTSIDER, OPEN, offset=first.next_offset)
+    async def results():
+        return [
+            await service.list_visible(prisma, OUTSIDER, OPEN, search="report", offset=offset) for offset in (0, 2, 3)
+        ]
 
-    assert [([a.title for a in page.artifacts], page.has_more, page.next_offset) for page in (first, second)] == [
-        (["c"], True, 2),
-        (["a"], False, None),
+    with_hidden = await results()
+    for page in hidden:
+        await service.delete(prisma, db_settings(), OWNER, page.artifact_id)
+
+    assert await results() == with_hidden
+    assert [([a.artifact_id for a in page.artifacts], page.has_more, page.next_offset) for page in with_hidden] == [
+        ([visible[2].artifact_id, visible[1].artifact_id], True, 2),
+        ([visible[0].artifact_id], False, None),
+        ([], False, None),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team", "memberships", "in_org"),
+    [
+        ("team-a", ["org-2"], True),
+        ("team-b", ["org-1"], True),
+        (None, ["org-1"], True),
+        ("team-b", ["org-1", "org-2"], False),
+        (None, [], False),
+    ],
+)
+async def test_listing_and_opening_follow_the_same_sharing_limit_exceptions(team, memberships, in_org):
+    users = {**USERS, "owner": {**USERS["owner"], "orgs": memberships}}
+    prisma = fake_prisma(users, team_organizations={"team-a": "org-1"})
+    page = await _publish(prisma, replace(OWNER, key_team_id=team), visibility="everyone")
+    rules = [
+        ("gateway", None, "users", False),
+        ("organization", "org-1", "everyone", in_org),
+        ("team", "team-a", "none", in_org and team != "team-a"),
+        ("user", "owner", "everyone", True),
+        ("artifact", page.artifact_id, "users", False),
+    ]
+
+    for level, target, audience, visible in rules:
+        await limits.set_limit(prisma, level, target, audience, "root")
+        listed = await service.list_visible(prisma, OUTSIDER, OPEN, scope="explore")
+        opened = await _page(prisma, OUTSIDER, page.artifact_id)
+        assert ([a.artifact_id for a in listed.artifacts], opened is not None) == (
+            [page.artifact_id] if visible else [],
+            visible,
+        )
 
 
 @pytest.mark.asyncio
@@ -1944,3 +2072,38 @@ async def test_with_sharing_off_a_name_only_ever_means_someone_already_invited()
 
     assert [person.user_id for person in named_again.shared_with] == ["guest"]
     assert _invited_ids(prisma, page.artifact_id) == ["guest"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_discovery_obeys_sharing_limits_even_for_the_owner_an_invitee_and_an_admin():
+    prisma = fake_prisma()
+    page = await _publish(prisma, title="Field guide", visibility="everyone", share_with=["guest"])
+    await limits.set_limit(prisma, "artifact", page.artifact_id, "users", "root")
+
+    for viewer in (OWNER, ADMIN, GUEST, OUTSIDER):
+        assert not (await service.list_visible(prisma, viewer, OPEN, scope="explore")).artifacts
+    invited = (await service.list_visible(prisma, GUEST, OPEN, scope="shared")).artifacts
+    assert [(a.title, a.shared_via, a.in_explore) for a in invited] == [
+        ("Field guide", service.DirectShare(kind="direct"), False)
+    ]
+    assert not (await service.list_visible(prisma, ADMIN, OPEN, scope="library")).artifacts
+
+
+@pytest.mark.asyncio
+async def test_manage_refuses_a_non_admin_even_when_they_own_matching_artifacts():
+    prisma = fake_prisma()
+    await _publish(prisma)
+    result = await service.list_visible(prisma, OWNER, OPEN, scope="manage")
+    assert _refusal(result) == "Only a proxy admin can manage all artifacts"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["library", "shared", "accessible", "others", "manage"])
+async def test_every_scope_that_lists_a_team_share_returns_the_team_id_and_alias(scope):
+    prisma = fake_prisma()
+    await _publish(prisma, visibility="team")
+    viewer = replace(TEAMMATE, is_admin=scope == "manage")
+    page = await service.list_visible(prisma, viewer, OPEN, scope=scope)
+    assert not isinstance(page, Refused)
+    (artifact,) = page.artifacts
+    assert artifact.shared_via == service.TeamShare(kind="team", team_id="team-a", team_alias="team-a")

@@ -35,6 +35,7 @@ from litellm.batches.batch_utils import (
     get_file_content_as_dictionary,
 )
 from litellm.cost.batch.calculator import batch_cost_calculator
+from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
 from litellm.types.llms.openai import BatchInputFormat
 from litellm.types.utils import LiteLLMBatch, ModelInfo, Usage
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
@@ -1592,6 +1593,30 @@ def test_anthropic_batch_line_bills_advisor_iteration_at_the_advisor_model_batch
     )
 
 
+@pytest.mark.parametrize(
+    ("advisor", "billed_advisor"),
+    [("claude-opus-5-5", "claude-opus-5-5"), ("unpriced-advisor", "claude-sonnet-5-5")],
+)
+def test_anthropic_batch_base_model_only_prices_executor_and_unpriced_advisors(
+    advisor: str, billed_advisor: str
+) -> None:
+    base_model: Final = "claude-sonnet-5-5"
+    rates: Final = batch_pricing_model_info(
+        model_id="batch-deployment", deployment_model="anthropic/served-alias", base_model=base_model
+    )
+    executor: Final = {"type": "message", "input_tokens": 100, "output_tokens": 20}
+    tokens: Final = {"input_tokens": 1000, "output_tokens": 500}
+
+    cost: Final = _anthropic_batch_cost(
+        "served-alias", [executor, {"type": "advisor_message", "model": advisor, **tokens}], rates
+    )
+
+    assert cost == pytest.approx(
+        _anthropic_batch_cost(base_model, [executor])
+        + _anthropic_batch_cost(billed_advisor, [{"type": "message", **tokens}])
+    )
+
+
 def test_anthropic_batch_line_bills_advisor_iteration_at_the_rates_a_deployment_sets_for_itself():
     executor: Final = "claude-sonnet-5-5"
     deployment_rates: Final = ModelInfo(
@@ -2431,9 +2456,9 @@ def test_ocr_rows_without_pricing_bill_zero_but_count_as_successful(monkeypatch)
 
 def test_chat_rows_from_mistral_still_use_token_pricing(monkeypatch):
     monkeypatch.setattr(
-        litellm,
-        "get_model_info",
-        lambda model, custom_llm_provider=None: {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
+        litellm.utils,
+        "get_model_info_for_call",
+        lambda *_args: {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002},
     )
     result = bu._aggregate_batch_cost_usage_models(
         entries=[_success_row(model="mistral-small-latest", usage=_usage(10, 5))],

@@ -20,6 +20,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
     routed_model_info,
     supports_openai_prompt_cache_breakpoint,
+    targets_openai_api,
 )
 from litellm.litellm_core_utils.asyncify import (
     run_async_function,  # pyright: ignore[reportUnknownVariableType]  # untyped helper
@@ -31,13 +32,21 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     prompt_cache_breakpoint_with_readable_mode,
     with_prompt_cache_breakpoint,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_effort_level
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    persistent_reasoning_over_effort,
+    reasoning_effort_level,
+    requests_persistent_reasoning,
+    with_persistent_reasoning_requirements,
+    without_dropped_reasoning_fields,
+    without_persistent_reasoning_items,
+)
 from litellm.litellm_core_utils.tool_fields import drop_policy, tools_without_mcp_servers
+from litellm.llms.anthropic.chat.transformation import openai_service_tier
 from litellm.llms.base_llm.base_utils import optional_str
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.instructions_length import with_long_instructions_in_input
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
-from litellm.responses.utils import auto_reasoning_summary
+from litellm.responses.utils import auto_reasoning_summary, ignores_persistent_reasoning
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic import (
     AllAnthropicMessageValues,
@@ -53,7 +62,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ProviderConfigManager, is_known_non_reasoning_model
 
 from ..adapters.handler import (
     context_management_explicitly_dropped,
@@ -73,17 +82,22 @@ from ..utils import (
     REASONING_EFFORT_OFF,
     ClientEffort,
     ThinkingOffSwitch,
+    anthropic_tool_choice_to_send,
+    current_messages_key_hash_stamp,
+    deployment_base_model,
     litellm_logging_obj_from_kwargs,
     local_model_name,
     maps_bare_output_effort,
     model_excludes_effort,
     normalize_reasoning_effort_value,
+    preserving_original_request_for_replay,
     reasoning_off_level,
+    record_recovered_messages_adapter_error,
     thinking_off_switch,
     unset_reasoning_effort,
 )
 from .streaming_iterator import AnthropicResponsesStreamWrapper
-from .transformation import LiteLLMAnthropicToResponsesAPIAdapter
+from .transformation import LiteLLMAnthropicToResponsesAPIAdapter, requests_web_search
 
 AnthropicRequestMessages: TypeAlias = list[AllAnthropicMessageValues] | list[dict[str, object]]
 BlockRewrite: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
@@ -280,13 +294,18 @@ def _forwarded_kwargs(extra_kwargs: Mapping[str, object] | None) -> Mapping[str,
     return extra_kwargs or {}
 
 
-def _provider_returns_encrypted_reasoning(model: str, custom_llm_provider: object) -> bool:
-    provider: Final = (
-        custom_llm_provider if isinstance(custom_llm_provider, str) else litellm.get_llm_provider(model=model)[1]
-    )
+def _responses_provider(model: str, custom_llm_provider: object) -> str:
+    return custom_llm_provider if isinstance(custom_llm_provider, str) else litellm.get_llm_provider(model=model)[1]
+
+
+def _provider_returns_encrypted_reasoning(model: str, provider: str, deployment_model_info: object) -> bool:
     provider_model: Final = local_model_name(model, provider)
     responses_config: Final = ProviderConfigManager.get_provider_responses_api_config(provider, provider_model)
-    return responses_config is not None and "include" in responses_config.get_supported_openai_params(provider_model)
+    return (
+        responses_config is not None
+        and "include" in responses_config.get_supported_openai_params(provider_model)
+        and not is_known_non_reasoning_model(deployment_base_model(deployment_model_info) or provider_model, provider)
+    )
 
 
 def _reads_prompt_cache_breakpoint(model: str, forwarded_kwargs: Mapping[str, object]) -> bool:
@@ -466,6 +485,29 @@ def _reasoning_for_target(
     return reasoning if normalized == effort else {**reasoning_params, "effort": normalized}
 
 
+def _without_dropped_persistent_effort(forwarded_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    if not requests_persistent_reasoning(forwarded_kwargs.get("reasoning_effort")):
+        return forwarded_kwargs
+    return without_dropped_reasoning_fields(
+        forwarded_kwargs, drop_policy(forwarded_kwargs).additional_drop_params, key="reasoning_effort"
+    )
+
+
+def _forwarded_reasoning(forwarded_kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
+    return as_str_mapping(forwarded_kwargs.get("reasoning")) or as_str_mapping(forwarded_kwargs.get("reasoning_effort"))
+
+
+def _reasoning_to_send(
+    target_reasoning: object, forwarded_kwargs: Mapping[str, object], *, ignores_persistent: bool
+) -> object:
+    forwarded: Final = _forwarded_reasoning(forwarded_kwargs)
+    if target_reasoning is ClientEffort.DROPPED:
+        return forwarded if not ignores_persistent and requests_persistent_reasoning(forwarded) else None
+    if target_reasoning is None or ignores_persistent:
+        return target_reasoning
+    return persistent_reasoning_over_effort(target_reasoning, forwarded)
+
+
 def _falls_back_to_budget(requested_reasoning: object, thinking: object) -> bool:
     thinking_params: Final = as_str_mapping(thinking)
     return (
@@ -483,6 +525,7 @@ def _responses_api_refuses_reasoning_effort(model: str, custom_llm_provider: str
 
 @dataclass(frozen=True, slots=True)
 class _RefusedField:
+    trigger: str
     refusal: str
     reason: str
     sent: Callable[[Mapping[str, object]], bool]
@@ -490,6 +533,12 @@ class _RefusedField:
 
     def refused(self, error: Exception) -> bool:
         return isinstance(error, litellm.BadRequestError) and self.refusal in error.message
+
+
+@dataclass(frozen=True, slots=True)
+class _RefusedFieldRetry:
+    trigger: str
+    retry_kwargs: Mapping[str, object]
 
 
 def _sends_summary(responses_kwargs: Mapping[str, object]) -> bool:
@@ -512,6 +561,41 @@ def _unfiltered(tool: object) -> object:
     return tool if search is None else {key: value for key, value in search.items() if key != "filters"}
 
 
+def _is_web_search(tool: object) -> bool:
+    mapping: Final = as_str_mapping(tool)
+    tool_type: Final = mapping.get("type") if mapping is not None else None
+    return isinstance(tool_type, str) and tool_type.startswith("web_search")
+
+
+def _sends_web_search(responses_kwargs: Mapping[str, object]) -> bool:
+    return any(map(_is_web_search, as_object_list(responses_kwargs.get("tools")) or ()))
+
+
+_WEB_SEARCH_EFFORT_FLOOR: Final = "low"
+
+
+def _reasoning_web_search_accepts(reasoning: object, responses_kwargs: Mapping[str, object]) -> object:
+    reasoning_params: Final = as_str_mapping(reasoning)
+    if reasoning_params is None or reasoning_params.get("effort") != "minimal":
+        return reasoning
+    return (
+        {**reasoning_params, "effort": _WEB_SEARCH_EFFORT_FLOOR} if _sends_web_search(responses_kwargs) else reasoning
+    )
+
+
+def _without_effort(reasoning: object) -> Mapping[str, object] | None:
+    rest: Final = {key: value for key, value in (as_str_mapping(reasoning) or {}).items() if key != "effort"}
+    return rest or None
+
+
+def _warn_dropping_deployment_effort(model: str) -> None:
+    verbose_logger.warning(
+        "Dropping reasoning.effort='minimal' for %s, OpenAI refuses minimal with web search, "
+        "because drop_params is set",
+        model,
+    )
+
+
 def _sends_web_search_filters(responses_kwargs: Mapping[str, object]) -> bool:
     return any(_filtered_web_search(tool) is not None for tool in as_object_list(responses_kwargs.get("tools")) or ())
 
@@ -523,12 +607,14 @@ def _without_web_search_filters(responses_kwargs: Mapping[str, object]) -> Mappi
 
 _REFUSED_FIELDS: Final = (
     _RefusedField(
+        trigger="reasoning_summary_drop",
         refusal=_UNVERIFIED_ORGANIZATION_SUMMARY_REFUSAL,
         reason="reasoning.summary, its OpenAI organization cannot get reasoning summaries until it is verified",
         sent=_sends_summary,
         without=_without_summary,
     ),
     _RefusedField(
+        trigger="web_search_filters_drop",
         refusal=_WEB_SEARCH_FILTERS_REFUSAL,
         reason="web search domain filters, OpenAI does not take them on this model",
         sent=_sends_web_search_filters,
@@ -550,13 +636,13 @@ def _resent_without_refused_fields(
 
 def _retry_without_refused_field(
     responses_kwargs: Mapping[str, object], error: litellm.BadRequestError, *, model: str, drop_params: bool
-) -> Mapping[str, object] | None:
+) -> _RefusedFieldRetry | None:
     droppable: Final = _droppable_fields(responses_kwargs, drop_params=drop_params)
     refused: Final = next((field for field in droppable if field.refused(error)), None)
     if refused is None:
         return None
     verbose_logger.warning("Retrying %s without %s, because drop_params is set", model, refused.reason)
-    return refused.without(responses_kwargs)
+    return _RefusedFieldRetry(trigger=refused.trigger, retry_kwargs=refused.without(responses_kwargs))
 
 
 def _maps_reasoning(
@@ -596,9 +682,17 @@ def _build_responses_kwargs(
     """
     Build the kwargs dict to pass directly to litellm.responses() / litellm.aresponses().
     """
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        reject_background_on_messages,
+        without_dropped_background_for_responses,
+    )
     from litellm.responses.bridge_check import drop_refused_forwarded_reasoning
 
-    forwarded_kwargs: Final = drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
+    forwarded_kwargs: Final = without_dropped_background_for_responses(
+        _without_dropped_persistent_effort(
+            drop_refused_forwarded_reasoning(_forwarded_kwargs(extra_kwargs), model=model)
+        )
+    )
     target_provider: Final = forwarded_kwargs.get("custom_llm_provider")
     unsupported_param_error: Final = previous_response_id_error(forwarded_kwargs)
     if unsupported_param_error is not None:
@@ -608,6 +702,7 @@ def _build_responses_kwargs(
             llm_provider=target_provider if isinstance(target_provider, str) else None,
         )
     reject_malformed_text(messages, model, forwarded_kwargs)
+    reject_background_on_messages(model, forwarded_kwargs)
     explicitly_dropped: Final = drop_policy(forwarded_kwargs).additional_drop_params
     explicitly_drops_mcp_servers: Final = "mcp_servers" in explicitly_dropped
     sent_mcp_servers: Final = None if explicitly_drops_mcp_servers else mcp_servers
@@ -657,8 +752,18 @@ def _build_responses_kwargs(
         request_data["temperature"] = temperature
     if thinking:
         request_data["thinking"] = thinking
-    if tool_choice and (request_tools or not tools):
-        request_data["tool_choice"] = tool_choice
+    sent_tool_choice: Final = (
+        anthropic_tool_choice_to_send(
+            tool_choice,
+            dropped="tool_choice" in explicitly_dropped,
+            model=model,
+            llm_provider=target_provider if isinstance(target_provider, str) else None,
+        )
+        if request_tools or not tools
+        else None
+    )
+    if sent_tool_choice:
+        request_data["tool_choice"] = sent_tool_choice
     if request_tools:
         request_data["tools"] = (
             [dict(tool) for tool in _rewritten_blocks(request_tools, block_rewrite)] or list(request_tools)
@@ -686,12 +791,15 @@ def _build_responses_kwargs(
     drop_params: Final = drops_unsupported_params(forwarded_kwargs.get("drop_params"))
     auto_summary_level: Final = auto_reasoning_summary(model, forwarded_kwargs.get("custom_llm_provider"))
     deployment_effort: Final = reasoning_effort_level(forwarded_kwargs.get("reasoning_effort"))
+    responses_provider: Final = _responses_provider(model, forwarded_kwargs.get("custom_llm_provider"))
     responses_kwargs: Final = _ADAPTER.translate_request(
         anthropic_request,
         include_encrypted_reasoning=_provider_returns_encrypted_reasoning(
-            model, forwarded_kwargs.get("custom_llm_provider")
+            model, responses_provider, model_info_with_request_base_model(forwarded_kwargs)
         ),
         auto_summary_level=auto_summary_level,
+        include_web_search_sources=responses_provider == LlmProviders.OPENAI.value
+        and targets_openai_api(forwarded_kwargs.get("api_base") or forwarded_kwargs.get("base_url")),
         drop_params=drop_params,
         preserve_system_instructions=preserves_system_instructions(forwarded_kwargs),
         deferred_tools=usable_deferred_tools_mode(
@@ -743,8 +851,38 @@ def _build_responses_kwargs(
     withholds_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.withholds_deployment_effort(
         anthropic_request, deployment_effort
     )
-    if target_reasoning is not None and not client_effort_dropped:
-        responses_kwargs["reasoning"] = target_reasoning
+    takes_deployment_effort: Final = LiteLLMAnthropicToResponsesAPIAdapter.takes_deployment_effort(
+        anthropic_request, deployment_effort
+    )
+    searchable_reasoning: Final = _reasoning_web_search_accepts(target_reasoning, responses_kwargs)
+    refuses_deployment_reasoning: Final = takes_deployment_effort and searchable_reasoning != target_reasoning
+    refuses_deployment_effort: Final = (
+        target_reasoning is None
+        and deployment_effort == "minimal"
+        and _sends_web_search(responses_kwargs)
+        and not model_excludes_effort(
+            "minimal",
+            model=model,
+            custom_llm_provider=provider,
+            deployment_model_info=model_info_with_request_base_model(forwarded_kwargs),
+        )
+    )
+    drops_deployment_effort: Final = drop_params and (refuses_deployment_reasoning or refuses_deployment_effort)
+    if drops_deployment_effort:
+        _warn_dropping_deployment_effort(model)
+    web_search_reasoning: Final = (
+        _without_effort(target_reasoning)
+        if drops_deployment_effort
+        else target_reasoning
+        if refuses_deployment_reasoning
+        else searchable_reasoning
+    )
+    ignores_persistent: Final = ignores_persistent_reasoning(model, provider)
+    sent_reasoning: Final = _reasoning_to_send(
+        web_search_reasoning, forwarded_kwargs, ignores_persistent=ignores_persistent
+    )
+    if sent_reasoning is not None:
+        responses_kwargs["reasoning"] = sent_reasoning
 
     if stream:
         responses_kwargs["stream"] = True
@@ -752,8 +890,17 @@ def _build_responses_kwargs(
     # Forward litellm-specific kwargs (api_key, api_base, logging obj, etc.)
     excluded: Final = (
         CONVERTED_STREAM_KEYS
-        | {"anthropic_messages", "mcp_servers", "cache_control", "inference_geo"}
-        | (frozenset({"reasoning_effort"}) if client_effort_dropped or withholds_deployment_effort else frozenset())
+        | {
+            "anthropic_messages",
+            "mcp_servers",
+            "cache_control",
+            "inference_geo",
+        }
+        | (
+            frozenset({"reasoning_effort"})
+            if client_effort_dropped or withholds_deployment_effort or drops_deployment_effort
+            else frozenset()
+        )
     )
     for key, value in forwarded_kwargs.items():
         if key == "litellm_logging_obj" and value is not None:
@@ -772,12 +919,20 @@ def _build_responses_kwargs(
             responses_kwargs[key] = value
 
     explicit_prompt_cache_key: Final = forwarded_kwargs.get("prompt_cache_key")
+    stamp: Final = current_messages_key_hash_stamp()
+    cache_key_hint: Final = None if stamp is None else stamp.cache_key_hint
     if explicit_prompt_cache_key is not None:
         responses_kwargs["prompt_cache_key"] = explicit_prompt_cache_key
+    elif "prompt_cache_key" not in responses_kwargs and cache_key_hint is not None:
+        responses_kwargs["prompt_cache_key"] = cache_key_hint
 
     explicit_service_tier: Final = forwarded_kwargs.get("service_tier")
     if explicit_service_tier not in (None, "auto"):
-        responses_kwargs["service_tier"] = explicit_service_tier
+        responses_kwargs["service_tier"] = (
+            openai_service_tier(explicit_service_tier)
+            if isinstance(explicit_service_tier, str)
+            else explicit_service_tier
+        )
 
     deployment_include: Final = forwarded_kwargs.get("include")
     bridge_include: Final = responses_kwargs.get("include")
@@ -787,7 +942,13 @@ def _build_responses_kwargs(
             *(item for item in deployment_include if item not in bridge_include),
         ]
 
-    return dict(with_long_instructions_in_input(responses_kwargs))
+    return dict(
+        with_long_instructions_in_input(
+            without_persistent_reasoning_items(responses_kwargs)
+            if ignores_persistent
+            else with_persistent_reasoning_requirements(responses_kwargs)
+        )
+    )
 
 
 _ResponsesKwargsFor: TypeAlias = Callable[[AnthropicRequestMessages], Mapping[str, object]]
@@ -816,12 +977,20 @@ async def _aresponses_dropping_refused_fields(
         with _resent_without_refused_fields(responses_kwargs, drop_params=drop_params):
             return await litellm.aresponses(**responses_kwargs)
     except litellm.BadRequestError as error:
-        retry_kwargs: Final = _retry_without_refused_field(
-            responses_kwargs, error, model=_kwarg_text(responses_kwargs, "model"), drop_params=drop_params
-        )
-        if retry_kwargs is None:
+        model: Final = _kwarg_text(responses_kwargs, "model")
+        retry: Final = _retry_without_refused_field(responses_kwargs, error, model=model, drop_params=drop_params)
+        if retry is None:
             raise
-        return await _aresponses_dropping_refused_fields(retry_kwargs, drop_params=drop_params)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(responses_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger=retry.trigger,
+            model=model,
+            retried_request_kwargs=retry.retry_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return await _aresponses_dropping_refused_fields(retry.retry_kwargs, drop_params=drop_params)
 
 
 def _responses_dropping_refused_fields(
@@ -831,12 +1000,20 @@ def _responses_dropping_refused_fields(
         with _resent_without_refused_fields(responses_kwargs, drop_params=drop_params):
             return litellm.responses(**responses_kwargs)
     except litellm.BadRequestError as error:
-        retry_kwargs: Final = _retry_without_refused_field(
-            responses_kwargs, error, model=_kwarg_text(responses_kwargs, "model"), drop_params=drop_params
-        )
-        if retry_kwargs is None:
+        model: Final = _kwarg_text(responses_kwargs, "model")
+        retry: Final = _retry_without_refused_field(responses_kwargs, error, model=model, drop_params=drop_params)
+        if retry is None:
             raise
-        return _responses_dropping_refused_fields(retry_kwargs, drop_params=drop_params)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(responses_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger=retry.trigger,
+            model=model,
+            retried_request_kwargs=retry.retry_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return _responses_dropping_refused_fields(retry.retry_kwargs, drop_params=drop_params)
 
 
 def _messages_without_rejected_reasoning(
@@ -871,7 +1048,16 @@ async def _aresponses_without_rejected_reasoning(
         if replayed_messages is None:
             raise
         replay_kwargs: Final = responses_kwargs_for(replayed_messages)
-        return replay_kwargs, await _aresponses_dropping_refused_fields(replay_kwargs, drop_params=drop_params)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(responses_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger="rejected_encrypted_reasoning_strip",
+            model=_kwarg_text(responses_kwargs, "model"),
+            retried_request_kwargs=replay_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return replay_kwargs, await _aresponses_dropping_refused_fields(replay_kwargs, drop_params=drop_params)
 
 
 def _responses_without_rejected_reasoning(
@@ -889,7 +1075,16 @@ def _responses_without_rejected_reasoning(
         if replayed_messages is None:
             raise
         replay_kwargs: Final = responses_kwargs_for(replayed_messages)
-        return replay_kwargs, _responses_dropping_refused_fields(replay_kwargs, drop_params=drop_params)
+        logging_obj: Final = litellm_logging_obj_from_kwargs(responses_kwargs)
+        record_recovered_messages_adapter_error(
+            logging_obj=logging_obj,
+            error=error,
+            trigger="rejected_encrypted_reasoning_strip",
+            model=_kwarg_text(responses_kwargs, "model"),
+            retried_request_kwargs=replay_kwargs,
+        )
+        with preserving_original_request_for_replay(logging_obj):
+            return replay_kwargs, _responses_dropping_refused_fields(replay_kwargs, drop_params=drop_params)
 
 
 class LiteLLMMessagesToResponsesAPIHandler:
@@ -969,6 +1164,7 @@ class LiteLLMMessagesToResponsesAPIHandler:
                 safeguards_evaluator=safeguards_evaluator,
                 applied_edits=polyfill_result.applied_edits_for_response() if polyfill_result else None,
                 tool_search_name=tool_search_name,
+                web_search_requested=requests_web_search(tools),
             )
             return wrapper.async_anthropic_sse_wrapper()
 
@@ -976,7 +1172,9 @@ class LiteLLMMessagesToResponsesAPIHandler:
             raise ValueError(f"Expected ResponsesAPIResponse, got {type(result)}")
 
         served: Final = await with_safeguard_results(
-            _with_applied_edits(_ADAPTER.translate_response(result, tool_search_name), polyfill_result),
+            _with_applied_edits(
+                _ADAPTER.translate_response(result, tool_search_name, requests_web_search(tools)), polyfill_result
+            ),
             safeguards_evaluator,
         )
         _record_bridged_response(responses_kwargs, result)
@@ -1091,10 +1289,13 @@ class LiteLLMMessagesToResponsesAPIHandler:
                 litellm_logging_obj=litellm_logging_obj_from_kwargs(responses_kwargs),
                 applied_edits=polyfill_result.applied_edits_for_response() if polyfill_result else None,
                 tool_search_name=tool_search_name,
+                web_search_requested=requests_web_search(tools),
             )
             return wrapper.anthropic_sse_wrapper()
 
         if not isinstance(result, ResponsesAPIResponse):
             raise ValueError(f"Expected ResponsesAPIResponse, got {type(result)}")
 
-        return _with_applied_edits(_ADAPTER.translate_response(result, tool_search_name), polyfill_result)
+        return _with_applied_edits(
+            _ADAPTER.translate_response(result, tool_search_name, requests_web_search(tools)), polyfill_result
+        )

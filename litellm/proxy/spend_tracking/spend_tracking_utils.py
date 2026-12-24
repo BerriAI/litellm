@@ -73,6 +73,7 @@ from litellm.proxy._types import (
     SpendLogsPayload,
     SpendLogsRouterMetadata,
 )
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.openai_files_endpoints.common_utils import get_batch_id_from_unified_batch_id
 from litellm.proxy.route_llm_request import GENERATE_CONTENT_SPEND_ENDPOINTS, ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust, uses_spend_logs_ledger
@@ -82,6 +83,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     with_compaction_summary,
 )
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.proxy.auth.user_api_key_auth import is_own_jwt_session_key
 from litellm.types.router import DeploymentTypedDict, LiteLLM_Params, SilentExperimentFlag
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -157,22 +159,25 @@ def _is_cli_session_alias(value: str, key_alias: object) -> bool:
     return value.startswith(f"{CLI_SESSION_KEY_PREFIX}-") and value == key_alias
 
 
-def _is_non_secret_key_value(value: str, *, key_alias: object = None) -> bool:
+def _is_non_secret_key_value(value: str, *, key_alias: object = None, user_id: object = None) -> bool:
     return (
         value in _NON_SECRET_KEY_ALIASES
         or is_valid_sha256_hash(value)
         or _HASHED_JWT_RE.fullmatch(value) is not None
         or _is_cli_session_alias(value, key_alias)
+        or is_own_jwt_session_key(value, user_id)
     )
 
 
-def redact_logged_api_key(value: str | None, *, already_redacted: bool = False, key_alias: object = None) -> str | None:
+def redact_logged_api_key(
+    value: str | None, *, already_redacted: bool = False, key_alias: object = None, user_id: object = None
+) -> str | None:
     if not isinstance(value, str) or not value:
         return None
     stripped: Final = re.sub(r"(?i)^bearer ", "", value)
     if not stripped:
         return None
-    if already_redacted and _is_non_secret_key_value(stripped, key_alias=key_alias):
+    if already_redacted and _is_non_secret_key_value(stripped, key_alias=key_alias, user_id=user_id):
         return stripped
     return hash_token(stripped)
 
@@ -386,14 +391,15 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     )
     _raw_key: Final = clean_metadata.get("user_api_key")
     _trusted_hash: Final = metadata.get("user_api_key_hash")
-    _key_alias: Final = metadata.get("user_api_key_alias")
+    _key_alias: Final = clean_metadata["user_api_key_alias"]
+    _user_id: Final = clean_metadata["user_api_key_user_id"]
     _already_redacted: Final = (
         isinstance(_trusted_hash, str)
-        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias)
+        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias, user_id=_user_id)
         and _trusted_hash == _raw_key
     )
     clean_metadata["user_api_key"] = redact_logged_api_key(
-        _raw_key, already_redacted=_already_redacted, key_alias=_key_alias
+        _raw_key, already_redacted=_already_redacted, key_alias=_key_alias, user_id=_user_id
     )
     clean_metadata["applied_guardrails"] = applied_guardrails
     clean_metadata["batch_models"] = batch_models
@@ -723,8 +729,11 @@ def get_logging_payload(
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
 
-    return _without_incoherent_prefix_block_hashes(
+    payload: Final = _without_incoherent_prefix_block_hashes(
         legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
+    )
+    return cast(  # cast-ok: the conformed copy has the payload's keys
+        SpendLogsPayload, conform_spend_log_columns(payload, containers_only=True)
     )
 
 
@@ -806,6 +815,7 @@ async def get_spend_by_team(
     end_date: dt,
     team_id: str | None,
     prisma_client: PrismaClient,
+    customer_id: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
     sql_query: Final = """
     WITH SpendByModelApiKey AS (
@@ -826,6 +836,7 @@ async def get_spend_by_team(
             sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
             AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
             AND ($3::text IS NULL OR sl.team_id = $3)
+            AND ($4::text IS NULL OR sl.end_user = $4)
         GROUP BY
             date_trunc('day', sl."startTime"),
             tt.team_alias,
@@ -862,7 +873,7 @@ async def get_spend_by_team(
             group_by_day;
     """
 
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id)
+    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id, customer_id)
     if db_response is None:
         return []
 
@@ -1363,6 +1374,15 @@ def sanitize_error_information_for_spend_logs(
             value = sanitized.get(field)
             if isinstance(value, str):
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
+        provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
+        if isinstance(provider_fields, Mapping):
+            from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
+
+            sanitized["provider_specific_fields"] = _map_nested_error_strings(
+                _OBJECT_MAPPING.validate_python(provider_fields),
+                _redact_prompt_leaks_in_error_string,
+                redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+            )
 
     sanitized = _sanitize_request_body_for_spend_logs_payload(sanitized)
     return cast(
@@ -1440,10 +1460,67 @@ def _masked_ip_text(text: str) -> str:
     )
 
 
+def _map_nested_error_strings(
+    value: object,
+    transform: Callable[[str], str],
+    *,
+    redacted_keys: frozenset[str] = frozenset(),
+) -> object:
+    if isinstance(value, str):
+        return transform(value)
+    if not isinstance(value, (Mapping, list)):
+        return value
+    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: iterative tree copy avoids recursion limit
+        {} if isinstance(value, Mapping) else []
+    )
+    stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
+        (value, root)
+    ]
+    while stack:
+        current, target = stack.pop()
+        if isinstance(current, Mapping) and isinstance(target, dict):
+            for key, item in _OBJECT_MAPPING.validate_python(current).items():
+                if isinstance(key, str) and key.lower() in redacted_keys:
+                    target[key] = REDACTED_BY_LITELM_STRING
+                elif isinstance(item, str):
+                    target[key] = transform(item)
+                elif isinstance(item, Mapping):
+                    child_dict: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
+                    target[key] = child_dict
+                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict))
+                elif isinstance(item, list):
+                    child_list: list[object] = []  # mutable-ok: populated iteratively from work stack
+                    target[key] = child_list
+                    stack.append((_OBJECT_LIST.validate_python(item), child_list))
+                else:
+                    target[key] = item
+        elif isinstance(current, list) and isinstance(target, list):
+            for item in _OBJECT_LIST.validate_python(current):
+                if isinstance(item, str):
+                    target.append(transform(item))
+                elif isinstance(item, Mapping):
+                    child_dict_item: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
+                    target.append(child_dict_item)
+                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict_item))
+                elif isinstance(item, list):
+                    child_list_item: list[object] = []  # mutable-ok: populated iteratively from work stack
+                    target.append(child_list_item)
+                    stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
+                else:
+                    target.append(item)
+    return root
+
+
 def _error_information_without_ip_addresses(error_information: Mapping[object, object]) -> Mapping[object, object]:
-    """The error information with every IP address in its error message and traceback masked."""
+    """The error information with every IP address in its error message, traceback, and provider fields masked."""
     return {
-        key: _masked_ip_text(value) if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str) else value
+        key: (
+            _masked_ip_text(value)
+            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+            else _map_nested_error_strings(_OBJECT_MAPPING.validate_python(value), _masked_ip_text)
+            if key == "provider_specific_fields" and isinstance(value, Mapping)
+            else value
+        )
         for key, value in error_information.items()
     }
 

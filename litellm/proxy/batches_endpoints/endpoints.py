@@ -54,7 +54,7 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_headers,
     get_custom_llm_provider_from_request_query,
 )
-from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_create_may_exist
+from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_file_or_batch_create_may_exist
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     BATCH_CREATE_HIDDEN_PARAM,
@@ -96,7 +96,7 @@ from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.router import Router
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest
-from litellm.types.utils import LiteLLMBatch, LLMResponseTypes
+from litellm.types.utils import CallTypes, LiteLLMBatch, LLMResponseTypes
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_ManagedObjectTable
@@ -717,11 +717,20 @@ async def create_batch(
         return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.acreate_batch.value,
         )
         litellm_call_id: Final = request_litellm_call_id(data)
         log_llm_api_exception(e, litellm_call_id)
-        raise with_notice_when_the_create_may_exist(handle_exception_on_proxy(e, litellm_call_id), e, "batch")
+        raise with_notice_when_the_file_or_batch_create_may_exist(
+            handle_exception_on_proxy(e, litellm_call_id),
+            e,
+            "batch",
+            proxy_logging_obj.get_proxy_hook("managed_files"),
+            user_api_key_dict,
+        )
 
 
 @router.get(
@@ -1054,7 +1063,10 @@ async def retrieve_batch(
         return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.aretrieve_batch.value,
         )
         litellm_call_id: Final = request_litellm_call_id(data)
         log_llm_api_exception(e, litellm_call_id)
@@ -1240,6 +1252,7 @@ async def list_batches(
             user_api_key_dict=user_api_key_dict,
             original_exception=e,
             request_data={**data, "after": after, "limit": limit},
+            dispatched_call_type="alist_batches",
         )
         litellm_call_id: Final = request_litellm_call_id(data)
         log_llm_api_exception(e, litellm_call_id)
@@ -1496,7 +1509,10 @@ async def cancel_batch(
         return response
     except Exception as e:
         await proxy_logging_obj.post_call_failure_hook(
-            user_api_key_dict=user_api_key_dict, original_exception=e, request_data=data
+            user_api_key_dict=user_api_key_dict,
+            original_exception=e,
+            request_data=data,
+            dispatched_call_type=CallTypes.acancel_batch.value,
         )
         litellm_call_id: Final = request_litellm_call_id(data)
         log_llm_api_exception(e, litellm_call_id)

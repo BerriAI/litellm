@@ -158,6 +158,45 @@ def _entrypoint_argv(dockerfile: Path) -> tuple[str, ...]:
     return tuple(str(part) for part in json.loads(matches[-1]))
 
 
+_NGINX_DUPLICATE_STUB: Final = """#!/bin/sh
+echo "args=$*" >> "$RECORD"
+if [ "$1" = -t ]; then
+  echo 'nginx: [emerg] "server_tokens" directive is duplicate in /etc/nginx/nginx.conf:14' >&2
+  exit 1
+fi
+"""
+
+
+def test_ui_starts_without_the_shipped_server_tokens_when_nginx_reports_a_duplicate(tmp_path: Path) -> None:
+    shipped: Final = (REPO_ROOT / "litellm" / "ui" / "nginx.conf").read_text()
+    operator_conf: Final = tmp_path / "nginx.conf"
+    operator_conf.write_text(shipped.replace("http {\n", "http {\n  server_tokens on;\n", 1))
+    runtime_dir: Final = tmp_path / "runtime"
+    entrypoint, _ = _entrypoint_with_runtime_config(tmp_path)
+    entrypoint.write_text(
+        entrypoint.read_text()
+        .replace("/etc/nginx/nginx.conf", str(operator_conf))
+        .replace("/tmp/litellm-ui", str(runtime_dir))
+    )
+    bin_dir: Final = tmp_path / "bin"
+    bin_dir.mkdir()
+    nginx: Final = bin_dir / "nginx"
+    nginx.write_text(_NGINX_DUPLICATE_STUB)
+    nginx.chmod(0o755)
+    record: Final = tmp_path / "record.txt"
+
+    result: Final = subprocess.run(
+        ["sh", str(entrypoint), "ui"], env=_entrypoint_env(bin_dir, record, {}), capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout} stderr={result.stderr}"
+    assert record.read_text().splitlines() == ["args=-t", f"args=-g daemon off; -c {runtime_dir / 'nginx.conf'}"]
+    started_with: Final = (runtime_dir / "nginx.conf").read_text()
+    assert [line.strip() for line in started_with.splitlines() if "server_tokens" in line and not line.lstrip().startswith("#")] == [
+        "server_tokens on;"
+    ]
+
+
 @pytest.mark.parametrize(
     "argv, expected_exec, expected_args",
     [
@@ -181,7 +220,7 @@ def test_the_first_argument_selects_the_component(
 ) -> None:
     recorded = _run_entrypoint(argv, tmp_path)
 
-    assert recorded[:2] == (expected_exec, expected_args)
+    assert recorded[-4:-2] == (expected_exec, expected_args)
 
 
 @pytest.mark.parametrize(
@@ -227,7 +266,7 @@ def test_litellm_component_env_selects_the_component_when_the_command_has_none(
 ) -> None:
     recorded = _run_entrypoint(argv, tmp_path, LITELLM_COMPONENT=component)
 
-    assert recorded[:2] == (expected_exec, expected_args)
+    assert recorded[-4:-2] == (expected_exec, expected_args)
 
 
 def test_an_explicit_component_argument_beats_the_env_var(tmp_path: Path) -> None:

@@ -4,6 +4,7 @@ from types import MappingProxyType
 from typing import Final
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 import litellm
@@ -13,6 +14,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     partial_responses_incomplete_event_on_disconnect,
+    provider_request_id_headers_of_responses_stream,
 )
 from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper, _extract_partial_responses_usage
 from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
@@ -133,6 +135,23 @@ def test_a_client_cut_after_a_fallback_bills_the_tokens_cache_reads_and_cost_of_
     assert (get_hidden_params(billed.response) or {}).get("response_cost") == pytest.approx(0.0000065)
 
 
+def test_a_client_cut_reports_the_provider_request_id_of_the_deployment_that_was_answering() -> None:
+    def stream_with_id(request_id: str) -> Mock:
+        stream: Final = Mock(spec=BaseResponsesAPIStreamingIterator)
+        stream.provider_request_ids = Mock(return_value=httpx.Headers({"x-request-id": request_id}))
+        return stream
+
+    wrapper: Final = FallbackResponsesStreamWrapper(
+        async_generator=Mock(), attempt=Mock(), source_iterator=stream_with_id("req_primary")
+    )
+    before_fallback: Final = provider_request_id_headers_of_responses_stream(wrapper)
+    wrapper.adopt_fallback_headers(stream_with_id("req_fallback"))
+    after_fallback: Final = provider_request_id_headers_of_responses_stream(wrapper)
+
+    assert before_fallback == {"x-request-id": "req_primary"}
+    assert after_fallback == {"x-request-id": "req_fallback"}
+
+
 def _billed_cost(event: ResponseIncompleteEvent | None) -> object:
     assert event is not None
     return (get_hidden_params(event.response) or {}).get("response_cost")
@@ -184,6 +203,15 @@ def test_a_client_cut_after_a_fallback_with_no_partial_bills_an_unpriced_first_d
     assert billed.response.usage is not None
     assert billed.response.usage.input_tokens == 25
     assert _billed_cost(billed) == 0.0
+
+
+def test_a_fallback_that_answered_without_a_stream_fills_no_missing_usage_counts():
+    wrapper: Final = FallbackResponsesStreamWrapper(
+        async_generator=Mock(), attempt=Mock(), source_iterator=_cut_stream("resp_primary", 25, 0, None)
+    )
+    wrapper.adopt_fallback_headers(_incomplete_event("resp_fallback", 30, 0, None).response)
+
+    assert wrapper.usage_with_missing_counts_filled({"input_tokens": 30, "output_tokens": None}) is None
 
 
 _PRICE_PER_INPUT_TOKEN: Final = MappingProxyType({"primary-deployment": 1e-5, "fallback-deployment": 3e-6})
