@@ -332,10 +332,19 @@ def scrub_access_values(values: tuple[str, ...]) -> tuple[str, ...]:
     )
 
 
+def _decodes_to_a_credential(value: str, scrub: Callable[[str], str]) -> bool:
+    if "%" not in value:
+        return False
+    decoded: Final = unquote(value)
+    return scrub(decoded) != decoded
+
+
 def _scrub_then_bound(value: str, scrub: Callable[[str], str]) -> str:
     if len(value) > _MAX_SCANNED_ACCESS_VALUE:
         return f"... ({len(value)} chars not logged) ..."
     scrubbed: Final = scrub(value)
+    if _decodes_to_a_credential(scrubbed, scrub):
+        return _REDACTION_PLACEHOLDER
     if len(scrubbed) <= _MAX_SCRUBBED_ACCESS_ARG:
         return scrubbed
     cut: Final = len(scrubbed) - _MAX_SCRUBBED_ACCESS_ARG

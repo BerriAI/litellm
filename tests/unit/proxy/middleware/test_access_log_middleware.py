@@ -202,6 +202,22 @@ async def test_a_credential_in_any_caller_supplied_value_never_reaches_the_log()
     assert all(_RAW_KEY not in text for text in lines.texts), lines.texts
 
 
+@pytest.mark.asyncio
+async def test_a_credential_that_only_shows_once_percent_decoded_never_reaches_the_log():
+    encoded: Final = _RAW_KEY.replace("-", "%2D")
+    logger, lines = _access_logger()
+    logger.addFilter(AccessRecordFilter())
+    leaky: Final = _virtual_key_auth().model_copy(
+        update={"key_alias": f"alias {encoded}", "end_user_id": "customer%20one"}
+    )
+    async with _client(_app(logger, authenticate=lambda: leaky)) as client:
+        await client.post("/v1/chat/completions", json={}, headers={"user-agent": f"agent/1.0 {encoded}"})
+
+    (line,) = lines.lines
+    assert (line["key_alias"], line["user_agent"], line["end_user_id"]) == ("REDACTED", "REDACTED", "customer%20one")
+    assert all(encoded not in text for text in lines.texts), lines.texts
+
+
 async def _logged_user_agent(user_agent: str) -> tuple[object, list[str]]:
     logger, lines = _access_logger()
     logger.addFilter(AccessRecordFilter())
@@ -478,6 +494,30 @@ async def test_an_accepted_websocket_whose_send_fails_once_the_client_left_keeps
 
 
 @pytest.mark.asyncio
+async def test_a_websocket_whose_accept_fails_because_the_client_left_is_logged_as_499():
+    logger, lines = _access_logger()
+
+    async def realtime(_: Scope, receive: Receive, send: Send) -> None:
+        await receive()
+        await send({"type": "websocket.accept"})
+
+    async def connects() -> Message:
+        return {"type": "websocket.connect"}
+
+    async def client_gone(_: Message) -> None:
+        raise OSError("connection reset by peer")
+
+    middleware: Final = AccessLogMiddleware(realtime, logger=logger, trusted_proxy_cidrs=lambda: ())
+
+    with pytest.raises(OSError, match="connection reset by peer"):
+        await middleware(
+            {"type": "websocket", "path": "/v1/realtime", "headers": [], "query_string": b""}, connects, client_gone
+        )
+
+    assert [line["status"] for line in lines.lines] == [499]
+
+
+@pytest.mark.asyncio
 async def test_work_after_the_whole_response_was_sent_is_not_counted_in_its_duration():
     logger, lines = _access_logger()
     clock: Final = _Clock()
@@ -507,7 +547,9 @@ async def test_a_response_sent_at_once_goes_out_before_the_event_loop_runs_anyth
             order.append("response sent")
         await record_sent(message)
 
-    await AccessLogMiddleware(answers, logger=logger, trusted_proxy_cidrs=lambda: ())(dict(_STREAM_SCOPE), receive, send)
+    await AccessLogMiddleware(answers, logger=logger, trusted_proxy_cidrs=lambda: ())(
+        dict(_STREAM_SCOPE), receive, send
+    )
     await asyncio.sleep(0)
 
     assert (order, [line["status"] for line in lines.lines]) == (["response sent", "event loop turned"], [200])
@@ -631,6 +673,7 @@ async def test_an_identity_resolved_in_a_task_the_request_spawned_is_logged():
 @pytest.mark.asyncio
 async def test_an_impersonated_request_names_the_admin_behind_it():
     logger, lines = _access_logger()
+
     def impersonated() -> UserAPIKeyAuth:
         return _virtual_key_auth().model_copy(update={"user_id": "user-7", "impersonated_by": "admin-1"})
 
@@ -645,6 +688,7 @@ async def test_an_impersonated_request_names_the_admin_behind_it():
 @pytest.mark.asyncio
 async def test_an_identity_value_cannot_forge_another_pair_in_the_text_line():
     logger, lines = _access_logger()
+
     def forged_alias() -> UserAPIKeyAuth:
         return _virtual_key_auth().model_copy(update={"key_alias": "ci key_hash=forged", "user_id": None})
 

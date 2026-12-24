@@ -160,7 +160,10 @@ class _ObservedResponse:
             self.sent_ns = self.clock()
 
     def observe_send_failed(self, message: Message) -> None:
-        if self.client_left_ns is None and _message_fields(message).get("type", "").startswith("http."):
+        message_type: Final = _message_fields(message).get("type", "")
+        if self.client_left_ns is None and (
+            message_type.startswith("http.") or message_type in _WEBSOCKET_HANDSHAKE_STATUS
+        ):
             self.client_left_ns = self.clock()
 
     def observe_received(self, message: Message) -> None:
