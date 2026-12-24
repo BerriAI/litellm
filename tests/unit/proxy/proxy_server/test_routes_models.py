@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 import litellm
 from litellm import Router
 from litellm.proxy import proxy_server
+from litellm.proxy.auth.model_checks import AvailableModels
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy import utils as proxy_utils
 from litellm.proxy.utils import create_model_info_response
@@ -63,6 +64,7 @@ def patched_models(monkeypatch):
     router.get_configured_service_tiers = MagicMock(return_value=())
     router.get_configured_max_input_tokens = MagicMock(return_value=())
     router.get_routable_deployment_model_info = MagicMock(return_value=())
+    router.get_routable_supported_endpoints = MagicMock(return_value=())
     router.get_model_group_info = MagicMock(return_value=None)
     router.get_search_tool_support = MagicMock(return_value=())
     route_entry_points_to_stubs(router)
@@ -70,13 +72,13 @@ def patched_models(monkeypatch):
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
 
-    async def _fake_get_available_models_for_user(**kwargs):
-        return ["gpt-4", "claude-sonnet"]
+    async def _fake_get_available_model_listing_for_user(**kwargs):
+        return AvailableModels(("gpt-4", "claude-sonnet"))
 
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        _fake_get_available_models_for_user,
+        "get_available_model_listing_for_user",
+        _fake_get_available_model_listing_for_user,
     )
 
     def _fake_create_model_info_response(model_id, provider="openai", **kwargs):
@@ -295,13 +297,13 @@ def test_anthropic_display_name_resolved_via_internal_team_key(client, auth_as, 
         side_effect=lambda model_name: "Team GPT" if model_name == internal_name else None
     )
 
-    async def _fake_get_available_models_for_user(**kwargs):
-        return [internal_name]
+    async def _fake_get_available_model_listing_for_user(**kwargs):
+        return AvailableModels((internal_name,))
 
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        _fake_get_available_models_for_user,
+        "get_available_model_listing_for_user",
+        _fake_get_available_model_listing_for_user,
     )
     monkeypatch.setattr(model_checks, "get_complete_model_list", lambda **kwargs: [internal_name])
 
@@ -452,13 +454,13 @@ def test_anthropic_format_returns_public_team_model_name(client, auth_as, patche
     )
     patched_models.get_model_names = MagicMock(return_value=[internal_name])
 
-    async def _fake_get_available_models_for_user(**kwargs):
-        return [internal_name]
+    async def _fake_get_available_model_listing_for_user(**kwargs):
+        return AvailableModels((internal_name,))
 
     monkeypatch.setattr(
         proxy_utils,
-        "get_available_models_for_user",
-        _fake_get_available_models_for_user,
+        "get_available_model_listing_for_user",
+        _fake_get_available_model_listing_for_user,
     )
     monkeypatch.setattr(model_checks, "get_complete_model_list", lambda **kwargs: [internal_name])
 
@@ -688,10 +690,10 @@ def test_codex_service_tiers_resolved_via_internal_team_key(client, auth_as, pat
         side_effect=lambda model_name, team_id=None: (["ultrafast"],) if model_name == internal_name else ()
     )
 
-    async def _fake_get_available_models_for_user(**kwargs):
-        return [internal_name]
+    async def _fake_get_available_model_listing_for_user(**kwargs):
+        return AvailableModels((internal_name,))
 
-    monkeypatch.setattr(proxy_utils, "get_available_models_for_user", _fake_get_available_models_for_user)
+    monkeypatch.setattr(proxy_utils, "get_available_model_listing_for_user", _fake_get_available_model_listing_for_user)
     monkeypatch.setattr(model_checks, "get_complete_model_list", lambda **kwargs: [internal_name])
 
     with auth_as():

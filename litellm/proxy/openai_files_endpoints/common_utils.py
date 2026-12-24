@@ -1012,17 +1012,19 @@ def _accessible_provider_credentials(
     proxy_model_list: Final = registry.names(team_id=team_id)
 
     # The key's effective allowlist (sentinels and access groups already
-    # expanded by get_key_models) wins when set; otherwise the team's allowlist
-    # applies. The all-proxy-models sentinel isn't expanded by
+    # expanded by get_key_models) wins when set, so the team list is left out
+    # of get_complete_model_list's key and team intersection; otherwise the
+    # team's allowlist applies. The all-proxy-models sentinel isn't expanded by
     # get_complete_model_list, so normalize it to an empty allowlist, which
     # defers to the team-scoped proxy model list. A team or key with a
     # restricted allowlist (e.g. anthropic only) therefore never resolves
     # another provider's key.
     grants_all_models: Final = SpecialModelNames.all_proxy_models.value in team_models
-    effective_team_models: Final = [] if grants_all_models else team_models
+    key_allowlist: Final = list(_key_model_allowlist(llm_router, user_api_key_dict))
+    effective_team_models: Final = [] if grants_all_models or key_allowlist else team_models
 
     granted_models: Final = get_complete_model_list(
-        key_models=list(_key_model_allowlist(llm_router, user_api_key_dict)),
+        key_models=key_allowlist,
         team_models=effective_team_models,
         proxy_model_list=proxy_model_list,
         user_model=None,
@@ -1128,15 +1130,20 @@ def add_deployment_model_info(
     (in-place), the way the router does for routed calls, so the completed batch is
     priced by its deployment id instead of the published model rate.
     """
-    deployment: Final = (
-        llm_router.registry().credentials(model_id, form="deployment") if llm_router is not None else None
-    )
-    if deployment is None:
+    model_info: Final = resolved_deployment_model_info(llm_router, model_id)
+    if model_info is None:
         return
     data["litellm_metadata"] = {
         **(data.get("litellm_metadata") or {}),
-        "model_info": deployment.model_info.model_dump(),
+        "model_info": model_info,
     }
+
+
+def resolved_deployment_model_info(llm_router: Optional["Router"], model_id: str) -> Mapping[str, object] | None:
+    deployment: Final = (
+        llm_router.registry().credentials(model_id, form="deployment") if llm_router is not None else None
+    )
+    return deployment.model_info.model_dump() if deployment is not None else None
 
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])

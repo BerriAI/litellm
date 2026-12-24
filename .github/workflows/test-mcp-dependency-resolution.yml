@@ -73,8 +73,24 @@ jobs:
             (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/.venv-$extra/bin/python" "${checker[@]}")
           done
 
+      - name: Stand in for the Admin UI export the release adds
+        run: |
+          mkdir -p litellm/proxy/_experimental/out/_next
+          echo '<!doctype html>' > litellm/proxy/_experimental/out/index.html
+          echo '/* stand-in */' > litellm/proxy/_experimental/out/_next/app.css
+
       - name: Build the public wheel
         run: uv build --all-packages --wheel --out-dir dist/mcp-check
+
+      - name: Serve the Admin UI from the installed wheel
+        if: matrix.python-version == '3.12'
+        env:
+          UV_PROJECT_ENVIRONMENT: .venv-wheel
+        run: |
+          .github/scripts/uv_sync_with_retries.sh --frozen --no-install-project --python ${{ matrix.python-version }} --extra proxy --group e2e-dev
+          uv pip install --python .venv-wheel --no-deps dist/mcp-check/litellm-[0-9]*.whl
+          INSTALLED_LITELLM="$PWD/.venv-wheel/bin/litellm" .venv-wheel/bin/python -I -m pytest --noconftest --import-mode=importlib \
+            tests/integration/packaging/test_installed_wheel_serves_admin_ui.py
 
       - name: Check lowest direct runtime installations
         run: |

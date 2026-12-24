@@ -3,6 +3,7 @@ import type { TFunction } from "i18next";
 import { z } from "zod";
 import i18n from "@/i18n/i18n";
 import type { CacheControlInjectionPoint } from "@/components/add_model/cache_control_settings";
+import { BASE_PRICING_PARAMS, type BasePricingField, type TouchedPricingField } from "./customPricing";
 import { parseModelExtraParams } from "@/utils/modelEditParams";
 import {
   MAX_COST_PER_PTU_PER_HOUR,
@@ -13,14 +14,8 @@ import {
   ptuWindowIsOrdered,
 } from "@/utils/ptuValidation";
 
-const PRICING_FIELDS = [
-  "input_cost",
-  "output_cost",
-  "cache_read_cost",
-  "cache_write_cost",
-  "cache_write_cost_1h",
-] as const;
-export type TouchedPricingField = (typeof PRICING_FIELDS)[number];
+const PRICING_FIELDS = Object.keys(BASE_PRICING_PARAMS) as BasePricingField[];
+export type { TouchedPricingField };
 
 const scalar = z.union([z.string(), z.number(), z.null()]).optional();
 const textish = z.string().optional();
@@ -50,6 +45,8 @@ const modelEditShape = {
   cache_read_cost: perMillionToPerToken,
   cache_write_cost: perMillionToPerToken,
   cache_write_cost_1h: perMillionToPerToken,
+  custom_pricing: z.boolean().optional(),
+  long_context_costs: z.record(z.string(), perMillionToPerToken).optional(),
   ptu_count: scalar,
   cost_per_ptu_per_hour: scalar,
   ptu_effective_from: z.custom<Dayjs | null>().nullish(),
@@ -110,15 +107,22 @@ export const buildModelEditSchema = (
       reject("ptu_effective_to", message);
     }
 
+    if (!values.custom_pricing || !isFilledPtuValue(values.ptu_count)) {
+      return;
+    }
     for (const field of PRICING_FIELDS) {
       const value = values[field];
-      if (
-        isFieldTouched(field) &&
-        isFilledPtuValue(values.ptu_count) &&
-        isFilledPtuValue(value) &&
-        Number(value) !== 0
-      ) {
+      if (isFieldTouched(field) && isFilledPtuValue(value) && Number(value) !== 0) {
         reject(field, t("modelInfoEditForm.validation.ptuPricing"));
+      }
+    }
+    for (const [param, value] of Object.entries(values.long_context_costs ?? {})) {
+      if (isFieldTouched(param as TouchedPricingField) && isFilledPtuValue(value) && Number(value) !== 0) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["long_context_costs", param],
+          message: t("modelInfoEditForm.validation.ptuPricing"),
+        });
       }
     }
   });

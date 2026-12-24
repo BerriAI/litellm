@@ -199,6 +199,16 @@ impl SpendLogRowBuilder {
                     sanitized.set(field, Value::Str(redacted));
                 }
             }
+            if let Some(provider_fields @ Value::Dict(_)) =
+                sanitized.get("provider_specific_fields")
+            {
+                let redacted = map_nested_error_strings(
+                    provider_fields,
+                    PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+                    &redact_prompt_leaks_in_error_string,
+                );
+                sanitized.set("provider_specific_fields", redacted);
+            }
         }
         let sanitized = self.sanitize_body(&dict_entries(sanitized.into_value()), true, false);
         if self.config.drop_requester_ip_address {
@@ -405,6 +415,53 @@ fn redacted_vector_store_result(result: &Value) -> Value {
     stored.into_value()
 }
 
+pub(crate) const PROMPT_BEARING_PROVIDER_ERROR_KEYS: &[&str] = &[
+    "input",
+    "messages",
+    "prompt",
+    "input_value",
+    "contents",
+    "system",
+    "instructions",
+    "content",
+];
+
+pub(crate) fn map_nested_error_strings(
+    value: &Value,
+    redacted_keys: &[&str],
+    transform: &dyn Fn(&str) -> String,
+) -> Value {
+    match value {
+        Value::Str(content) => Value::Str(transform(content)),
+        Value::Dict(items) => Value::Dict(
+            items
+                .iter()
+                .map(|(key, item)| {
+                    if let Value::Str(name) = key
+                        && redacted_keys
+                            .iter()
+                            .any(|candidate| name.eq_ignore_ascii_case(candidate))
+                    {
+                        (key.clone(), text(REDACTED))
+                    } else {
+                        (
+                            key.clone(),
+                            map_nested_error_strings(item, redacted_keys, transform),
+                        )
+                    }
+                })
+                .collect(),
+        ),
+        Value::List(items) => Value::List(
+            items
+                .iter()
+                .map(|item| map_nested_error_strings(item, redacted_keys, transform))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 pub(crate) fn error_information_without_ip_addresses(information: &Value) -> Value {
     let Some(items) = entries(information) else {
         return information.clone();
@@ -418,6 +475,10 @@ pub(crate) fn error_information_without_ip_addresses(information: &Value) -> Val
                 {
                     (key.clone(), Value::Str(masked_ip_text(content)))
                 }
+                (Value::Str(name), Value::Dict(_)) if name == "provider_specific_fields" => (
+                    key.clone(),
+                    map_nested_error_strings(value, &[], &masked_ip_text),
+                ),
                 _ => (key.clone(), value.clone()),
             })
             .collect(),
@@ -510,5 +571,70 @@ mod tests {
                 case(&record)
             );
         }
+    }
+
+    #[rstest]
+    fn sanitize_error_information_redacts_nested_provider_prompts_and_ips() {
+        use super::REDACTED;
+        use crate::RowInput;
+        use crate::py::{lookup, text};
+
+        let builder = SpendLogRowBuilder::new(
+            RowConfig {
+                drop_requester_ip_address: true,
+                ..RowConfig::default()
+            },
+            token_redactor(),
+        );
+        let input = RowInput::from_json(
+            r#"{
+                "now": 1,
+                "fallback_session_id": "session",
+                "start_time": {"utc": "2026-01-01T00:00:00+00:00", "raw": "2026-01-01T00:00:00+00:00"},
+                "end_time": {"utc": "2026-01-01T00:00:01+00:00", "raw": "2026-01-01T00:00:01+00:00"},
+                "stores_prompts": false,
+                "metadata": {},
+                "kwargs": {},
+                "cache_key": "Cache OFF"
+            }"#,
+        )
+        .expect("row input");
+        let provider_fields = Value::Dict(vec![
+            (
+                text("innererror"),
+                Value::Dict(vec![
+                    (text("code"), text("ContentFiltered")),
+                    (text("source_ip"), text("blocked from 203.0.113.42")),
+                ]),
+            ),
+            (
+                text("input"),
+                Value::List(vec![Value::Dict(vec![(
+                    text("content"),
+                    text("private user prompt"),
+                )])]),
+            ),
+        ]);
+        let error_information = Value::Dict(vec![
+            (text("error_code"), text("400")),
+            (text("error_message"), text("Filtered")),
+            (text("provider_specific_fields"), provider_fields),
+        ]);
+
+        let sanitized = builder.sanitize_error_information(&error_information, None, &input);
+        let stored_fields = entries(&sanitized)
+            .and_then(|items| lookup(items, "provider_specific_fields"))
+            .expect("provider_specific_fields preserved");
+        let stored_entries = entries(stored_fields).expect("provider_specific_fields is dict");
+
+        assert_eq!(lookup(stored_entries, "input"), Some(&text(REDACTED)));
+        let inner = lookup(stored_entries, "innererror")
+            .and_then(entries)
+            .expect("innererror preserved");
+        assert_eq!(lookup(inner, "code"), Some(&text("ContentFiltered")));
+        assert_eq!(
+            lookup(inner, "source_ip"),
+            Some(&text(&format!("blocked from {REDACTED}")))
+        );
     }
 }

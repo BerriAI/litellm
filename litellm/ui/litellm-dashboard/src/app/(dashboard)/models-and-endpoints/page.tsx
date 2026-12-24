@@ -174,7 +174,7 @@ export default function ModelsAndEndpointsPage() {
     : t("modelsAndEndpoints.page.tabs.yourModels");
   const tabLabel = (slug: "" | ModelTabSlug): React.ReactNode => {
     if (!slug) return allModelsLabel;
-    if (slug === "auto-routers" || slug === "access-group-budgets") {
+    if (slug === "access-group-budgets") {
       return (
         <span className="flex items-center gap-2">
           {t(TAB_LABELS[slug])} <BetaBadge />

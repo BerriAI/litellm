@@ -10,6 +10,7 @@ import asyncio
 import gc
 import hmac
 import json
+import socket
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -147,6 +148,32 @@ async def test_fetch_http_error_maps_to_upstream_unavailable_with_status():
     assert isinstance(result, Error)
     assert result.error.tag == "upstream_unavailable"
     assert "403" in result.error.summary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dns_error", [socket.gaierror(socket.EAI_AGAIN, "test DNS timeout"), None])
+async def test_token_exchange_lookup_failure_is_upstream_unavailable(dns_error: socket.gaierror | None) -> None:
+    with patch("socket.getaddrinfo", side_effect=dns_error, return_value=[]):
+        result = await TokenEndpointClient().fetch(
+            _ENDPOINT, _CLIENT_ID, {"grant_type": "g"}, ClientSecretAuth(client_secret=SecretStr("test-token"))
+        )
+
+    assert isinstance(result, Error)
+    assert result.error.tag == "upstream_unavailable"
+    assert isinstance(result.error.upstream_unavailable, str)
+
+
+@pytest.mark.asyncio
+async def test_token_exchange_logs_validation_reason(caplog: pytest.LogCaptureFixture) -> None:
+    result = await TokenEndpointClient().fetch(
+        "http://127.0.0.1:9/token",
+        _CLIENT_ID,
+        {"grant_type": "g"},
+        ClientSecretAuth(client_secret=SecretStr("test-token")),
+    )
+
+    assert isinstance(result, Error)
+    assert "URL targets a blocked address." in caplog.text
 
 
 @pytest.mark.asyncio
@@ -578,3 +605,102 @@ async def test_cache_does_not_store_a_failed_compute():
     assert isinstance(first, Error)
     assert isinstance(second, Ok) and second.ok == "recovered"
     assert calls == 2
+
+
+@pytest.mark.asyncio
+async def test_token_endpoint_client_rejects_unconfigured_local_urls_and_disables_redirects():
+    mock_client = AsyncMock()
+    with patch(_PATCH_TARGET, return_value=mock_client):
+        blocked = await TokenEndpointClient().fetch(
+            "http://127.0.0.1:9/token",
+            _CLIENT_ID,
+            {"grant_type": "client_credentials"},
+            ClientSecretAuth(client_secret=SecretStr("s")),
+        )
+    assert isinstance(blocked, Error)
+    assert blocked.error == CredError.of_oauth_endpoint_refused("token_exchange_endpoint")
+    mock_client.post.assert_not_called()
+
+    ok_resp = MagicMock()
+    ok_resp.raise_for_status = MagicMock()
+    ok_resp.json.return_value = {"access_token": "minted", "expires_in": 60}
+    mock_client.post.return_value = ok_resp
+    with patch(_PATCH_TARGET, return_value=mock_client):
+        allowed = await TokenEndpointClient().fetch(
+            _ENDPOINT,
+            _CLIENT_ID,
+            {"grant_type": "client_credentials"},
+            ClientSecretAuth(client_secret=SecretStr("s")),
+        )
+    assert isinstance(allowed, Ok) and allowed.ok.access_token == "minted"
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_token_endpoint_client_honors_origin_and_config_trust():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.proxy.mcp_server.outbound_credentials.types import OAuthEndpointTrust
+
+    mock_client = AsyncMock()
+    ok_resp = MagicMock()
+    ok_resp.raise_for_status = MagicMock()
+    ok_resp.json.return_value = {"access_token": "priv-idjag", "expires_in": 60}
+    mock_client.post.return_value = ok_resp
+
+    client = TokenEndpointClient()
+    auth = ClientSecretAuth(client_secret=SecretStr("s"))
+
+    # 1. Same-origin private endpoint without explicit configured_urls is blocked
+    with patch(_PATCH_TARGET, return_value=mock_client):
+        res = await client.fetch(
+            "http://127.0.0.1:9100/oauth/token",
+            _CLIENT_ID,
+            {"grant_type": "urn:ietf:params:oauth:grant-type:token-exchange"},
+            auth,
+            endpoint_trust=OAuthEndpointTrust(),
+        )
+    assert isinstance(res, Error) and res.error == CredError.of_oauth_endpoint_refused("token_exchange_endpoint")
+    mock_client.post.assert_not_called()
+
+    # 2. Exact YAML-configured private endpoint allowed
+    mock_client.post.reset_mock()
+    with patch(_PATCH_TARGET, return_value=mock_client):
+        res = await client.fetch(
+            "http://127.0.0.1:9200/oauth/token",
+            _CLIENT_ID,
+            {"grant_type": "urn:ietf:params:oauth:grant-type:token-exchange"},
+            auth,
+            endpoint_trust=OAuthEndpointTrust(
+                configured_urls=("http://127.0.0.1:9200/oauth/token",),
+            ),
+        )
+    assert isinstance(res, Ok) and res.ok.access_token == "priv-idjag"
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+    # 3. Unapproved different-port private endpoint blocked
+    mock_client.post.reset_mock()
+    with patch(_PATCH_TARGET, return_value=mock_client):
+        res = await client.fetch(
+            "http://127.0.0.1:9999/oauth/token",
+            _CLIENT_ID,
+            {"grant_type": "urn:ietf:params:oauth:grant-type:token-exchange"},
+            auth,
+            endpoint_trust=OAuthEndpointTrust(
+                configured_urls=("http://127.0.0.1:9200/oauth/token",),
+            ),
+        )
+    assert isinstance(res, Error) and res.error == CredError.of_oauth_endpoint_refused("token_exchange_endpoint")
+    mock_client.post.assert_not_called()
+
+    # 4. Default empty trust blocks private endpoint
+    mock_client.post.reset_mock()
+    with patch(_PATCH_TARGET, return_value=mock_client):
+        res = await client.fetch(
+            "http://127.0.0.1:9100/oauth/token",
+            _CLIENT_ID,
+            {"grant_type": "urn:ietf:params:oauth:grant-type:token-exchange"},
+            auth,
+        )
+    assert isinstance(res, Error) and res.error == CredError.of_oauth_endpoint_refused("token_exchange_endpoint")
+    mock_client.post.assert_not_called()

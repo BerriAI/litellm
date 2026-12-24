@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 import litellm
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
-from litellm.litellm_core_utils.total_deadline import total_deadline
+from litellm.litellm_core_utils.total_deadline import sync_total_deadline, total_deadline
 from litellm.redis.stores.connection import RedisStores
 from litellm.redis.stores.router_usage import RouterUsageStore, UsageCounter
 from litellm.redis.stores.router_usage.handle import RouterUsageHandle
@@ -349,6 +349,19 @@ async def test_a_wait_after_the_requests_own_context_ended_still_ends_at_its_tot
 
     assert isinstance(refused, DynamicQueueTimeoutError)
     assert timer.at == 3_600
+
+
+async def test_a_wait_made_inside_a_sync_calls_total_timeout_ends_at_its_own_queue_timeout() -> None:
+    timer: Final = ManualTimer()
+    router: Final = _router(timer, DynamicQueueSettings(enabled=True, max_waiting=8, queue_timeout=7_200))
+    await _congest(router, "cap", retry_after_ms=10_000_000)
+
+    with sync_total_deadline(3_600, clock=timer.now):
+        waiting: Final = router.request(priority=0, request_id="r").admit("cap", "m", _no_cooldown)
+        refused: Final = await _waited(timer, waiting, 100.0)
+
+    assert isinstance(refused, DynamicQueueTimeoutError)
+    assert timer.at == 7_200
 
 
 async def test_a_request_whose_queue_redis_is_unreachable_goes_on_without_the_queue() -> None:

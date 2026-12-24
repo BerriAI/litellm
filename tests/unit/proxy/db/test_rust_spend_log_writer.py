@@ -248,7 +248,7 @@ async def test_installing_moves_python_rows_ahead_and_uninstalling_moves_them_ba
     client: Final = FakePrismaClient()
     await enqueue_spend_logs(client, [_row("early"), _charged("earlier")])
 
-    writer: Final = await install_rust_spend_log_writer(client, await _unreachable_database(), {})
+    writer: Final = await install_rust_spend_log_writer(client, await _unreachable_database(), _LEDGER_ON)
     await enqueue_spend_logs(client, [_row("late")])
 
     assert writer is not None

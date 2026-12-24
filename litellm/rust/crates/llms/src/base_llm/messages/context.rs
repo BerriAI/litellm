@@ -35,6 +35,9 @@ pub struct MessagesShapeOptions {
 pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub supports_reasoning: bool,
+    /// Mirrors Python's `is_known_non_reasoning_model`, which an unlisted model never is
+    #[serde(default)]
+    pub known_non_reasoning: bool,
     #[serde(default)]
     pub supports_adaptive_thinking: bool,
     #[serde(default)]
@@ -117,6 +120,7 @@ impl Default for MessagesModelCapabilities {
     fn default() -> Self {
         Self {
             supports_reasoning: false,
+            known_non_reasoning: false,
             supports_adaptive_thinking: false,
             thinking_always_on: false,
             supports_between_tools_thinking: false,
@@ -201,7 +205,10 @@ pub struct MessagesTransformContext {
     pub global_drop_params: bool,
     pub claude_base_model: bool,
     pub keeps_unsigned_thinking: bool,
+    pub caller_final_turn_opens_with_thinking: bool,
     pub caller_final_turn_opens_with_unsigned_thinking: bool,
+    pub final_http_error_retry: bool,
+    pub thinking_stripped_by_an_earlier_retry: bool,
 }
 impl MessagesTransformContext {
     pub fn new(capabilities: MessagesModelCapabilities, drop_params: bool) -> Self {
@@ -227,7 +234,10 @@ impl MessagesTransformContext {
             global_drop_params: false,
             claude_base_model: false,
             keeps_unsigned_thinking: false,
+            caller_final_turn_opens_with_thinking: false,
             caller_final_turn_opens_with_unsigned_thinking: false,
+            final_http_error_retry: false,
+            thinking_stripped_by_an_earlier_retry: false,
         }
     }
 

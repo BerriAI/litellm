@@ -403,6 +403,31 @@ async def test_a_caller_not_limited_to_access_groups_can_reach_every_deployment(
     assert picked == {"in_a", "in_b"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_kwargs", "expected"),
+    [
+        (_auth(models=["grpA"], team_models=["grpA", "grpB"]), {"in_a"}),
+        (_auth(models=["grpA"], team_models=["g"]), {"in_a"}),
+        (_auth(models=["all-team-models"], team_models=["grpA", "grpB"]), {"in_a", "in_b"}),
+        (_auth(models=[], team_models=["grpA", "grpB"]), {"in_a", "in_b"}),
+        (_auth(models=["unrelated"], team_models=["grpB"]), {"in_b"}),
+    ],
+    ids=[
+        "team-has-both-groups",
+        "team-names-the-model",
+        "key-inherits-team",
+        "key-has-no-list",
+        "key-misses-the-model",
+    ],
+)
+async def test_a_keys_own_access_group_is_not_widened_by_its_teams_groups(
+    make_core: MakeCore, request_kwargs: dict[str, object], expected: set[str]
+) -> None:
+    core: Final = make_core(model_list=list(ACCESS_GROUPED))
+    assert await picked_ids(core, "g", times=SPREAD_PICKS, request_kwargs=request_kwargs) == expected
+
+
 # --- team-only models ------------------------------------------------------------------------------------
 
 TEAM_ONLY: Final = [
