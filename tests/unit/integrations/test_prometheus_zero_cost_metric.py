@@ -7,7 +7,7 @@ from prometheus_client.samples import Sample
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.types.utils import StandardLoggingZeroCostDiagnostic
+from litellm.types.utils import StandardLoggingZeroCostDiagnostic, Usage
 
 METRIC: Final = "litellm_zero_cost_requests_total"
 MISSING_KEY_DIAGNOSTIC: Final[StandardLoggingZeroCostDiagnostic] = {
@@ -101,6 +101,30 @@ async def _log_failure(
         "end_time": now,
     }
     await logger.async_log_failure_event(kwargs, None, now, now)
+
+
+@pytest.mark.asyncio
+async def test_billed_stream_refusal_counts_spend_and_tokens_on_the_failure() -> None:
+    _clear_prometheus_registry()
+    try:
+        logger: Final = PrometheusLogger()
+        timestamp: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+        kwargs: Final = {
+            "model": "openai/gpt-5.4-nano",
+            "litellm_params": {"metadata": {}},
+            "standard_logging_object": {**_payload(None), "status": "failure", "response_cost": 0.002},
+            "exception": RuntimeError("stream blocked by policy"),
+            "stream": True,
+            "stream_success_refused": True,
+            "response_cost": 0.002,
+            "combined_usage_object": Usage(prompt_tokens=20, completion_tokens=10, total_tokens=30),
+        }
+        await logger.async_log_failure_event(kwargs, None, timestamp, timestamp)
+
+        assert [sample.value for sample in _samples("litellm_spend_metric_total")] == [0.002]
+        assert [sample.value for sample in _samples("litellm_total_tokens_metric_total")] == [30.0]
+    finally:
+        _clear_prometheus_registry()
 
 
 @pytest.mark.asyncio

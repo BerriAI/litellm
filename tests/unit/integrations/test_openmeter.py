@@ -1,11 +1,19 @@
 import json
 import os
+from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 import litellm
+from litellm.exceptions import GuardrailRaisedException
+from litellm.integrations.lago import LagoLogger
 from litellm.integrations.openmeter import OpenMeterLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.types.utils import Usage
 
 
 class TestOpenMeterIntegration:
@@ -349,7 +357,6 @@ class TestOpenMeterIntegration:
         with pytest.raises(Exception, match="OpenMeter: user is required"):
             logger._common_logic(kwargs, response_obj)
 
-
     def test_common_logic_integer_token_user_id(self):
         """Test that integer token user_id is converted to string"""
         logger = OpenMeterLogger()
@@ -385,9 +392,7 @@ class TestOpenMeterIntegration:
             "model": "gpt-4",
             "response_cost": 0.002,
             "litellm_call_id": "test-call-id",
-            "litellm_params": {
-                "metadata": {"user_api_key_user_id": "real-tenant-id"}
-            },
+            "litellm_params": {"metadata": {"user_api_key_user_id": "real-tenant-id"}},
         }
 
         response_obj = {
@@ -430,9 +435,7 @@ class TestOpenMeterIntegration:
             "model": "gpt-4",
             "response_cost": 0.002,
             "litellm_call_id": "test-call-id",
-            "litellm_params": {
-                "metadata": {"user_api_key_user_id": "key-user"}
-            },
+            "litellm_params": {"metadata": {"user_api_key_user_id": "key-user"}},
         }
 
         response_obj = {
@@ -485,3 +488,81 @@ class TestOpenMeterIntegration:
         assert data["subject"] == "user123-from-token"
         assert isinstance(data["subject"], str)
         assert data["data"]["model"] == "gpt-3.5-turbo"
+
+
+CALL_TIME: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def lago_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LAGO_API_KEY", "lago-key")
+    monkeypatch.setenv("LAGO_API_BASE", "https://lago.example")
+    monkeypatch.setenv("LAGO_API_EVENT_CODE", "llm-usage")
+    monkeypatch.delenv("LAGO_API_CHARGE_BY", raising=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refused", "cost", "expected"),
+    ((True, 0.002, True), (True, 0.0, False), (False, 0.002, False)),
+    ids=("billed-refusal", "unbilled-refusal", "other-failure"),
+)
+async def test_stream_failure_only_meters_usage_billed_on_a_refusal(
+    lago_env: None, monkeypatch: pytest.MonkeyPatch, refused: bool, cost: float, expected: bool
+) -> None:
+    monkeypatch.setenv("OPENMETER_API_KEY", "openmeter-key")
+    monkeypatch.setenv("OPENMETER_API_ENDPOINT", "https://openmeter.example")
+    monkeypatch.setenv("OPENMETER_TRUST_REQUEST_USER", "true")
+    sent: Final[list[httpx.Request]] = []
+
+    def receive(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    lago: Final = LagoLogger()
+    openmeter: Final = OpenMeterLogger()
+    monkeypatch.setattr(litellm, "success_callback", [lago])
+    monkeypatch.setattr(litellm, "_async_success_callback", [lago, openmeter])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [openmeter])
+    request: Final = Logging(
+        model="claude-haiku-5-5",
+        messages=[{"role": "user", "content": "test"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=CALL_TIME,
+        litellm_call_id="call-refused",
+        function_id="test",
+    )
+    request.model_call_details.update(
+        {
+            "model": "claude-haiku-5-5",
+            "litellm_params": {"metadata": {}, "proxy_server_request": {"body": {"user": "end-user-1"}}},
+            "user": "end-user-1",
+            "litellm_call_id": "call-refused",
+        }
+    )
+    if refused:
+        request.refuse_stream_success()
+    request.record_partial_usage_for_failure(Usage(prompt_tokens=12, completion_tokens=5, total_tokens=17), cost)
+    error: Final = GuardrailRaisedException("blocked") if refused else RuntimeError("stream ended")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive)) as client:
+        lago.async_http_handler = AsyncHTTPHandler(client=client)
+        openmeter.async_http_handler = AsyncHTTPHandler(client=client)
+        await request.async_failure_handler(error, "", CALL_TIME, CALL_TIME)
+
+    if not expected:
+        assert sent == []
+        return
+
+    bodies: Final = {http_request.url.host: json.loads(http_request.content) for http_request in sent}
+    assert len(sent) == 2
+    assert set(bodies) == {"lago.example", "openmeter.example"}
+    usage: Final = {"model": "claude-haiku-5-5", "prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17}
+    lago_event: Final = bodies["lago.example"]["event"]
+    assert lago_event["external_subscription_id"] == "end-user-1"
+    assert lago_event["properties"] == {**usage, "response_cost": cost}
+    openmeter_event: Final = bodies["openmeter.example"]
+    assert openmeter_event["id"] == "call-refused"
+    assert openmeter_event["subject"] == "end-user-1"
+    assert openmeter_event["data"] == {**usage, "cost": cost}
