@@ -355,6 +355,69 @@ def test_a_session_context_of_many_short_items_counts_a_token_per_item(context: 
     assert "context" not in start
 
 
+@pytest.mark.parametrize(("length", "sent"), [(7_966, True), (7_967, False)])
+def test_a_prompt_is_sent_up_to_the_longest_one_the_size_estimate_allows(length: int, sent: bool):
+    config: Final = SonioxRealtimeConfig()
+    prompt: Final = "p" * length
+
+    start: Final = _start_request(
+        config.transform_realtime_request(_session_update({"transcription": {"prompt": prompt}}), MODEL)
+    )
+
+    assert start.get("context") == ({"text": prompt} if sent else None)
+
+
+@pytest.mark.parametrize(("length", "sent"), [(7_962, True), (7_963, False)])
+def test_a_general_entry_is_sent_up_to_the_longest_one_the_size_estimate_allows(length: int, sent: bool):
+    config: Final = SonioxRealtimeConfig()
+    context: Final = {"general": [{"key": "k", "value": "v" * length}]}
+
+    start: Final = _start_request(
+        config.transform_realtime_request(_session_update({"transcription": {"context": context}}), MODEL)
+    )
+
+    assert start.get("context") == (context if sent else None)
+
+
+def test_a_session_general_entry_that_repeats_a_deployment_entry_is_sent_once():
+    repeated: Final = {"key": "domain", "value": "diplomacy"}
+    added: Final = {"key": "topic", "value": "water security"}
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"general": [repeated]}))
+    update: Final = _session_update({"transcription": {"context": {"general": [repeated, added]}}})
+
+    start: Final = _start_request(config.transform_realtime_request(update, MODEL))
+
+    assert start["context"] == {"general": [repeated, added]}
+
+
+def test_a_session_section_replaces_a_deployment_section_of_another_shape():
+    config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"terms": "Gaza"}))
+    update: Final = _session_update({"transcription": {"context": {"terms": ["Rafah"]}}})
+
+    start: Final = _start_request(config.transform_realtime_request(update, MODEL))
+
+    assert start["context"] == {"terms": ["Rafah"]}
+
+
+def test_an_empty_prompt_adds_no_context():
+    config: Final = SonioxRealtimeConfig()
+
+    start: Final = _start_request(
+        config.transform_realtime_request(_session_update({"transcription": {"prompt": ""}}), MODEL)
+    )
+
+    assert "context" not in start
+
+
+@pytest.mark.parametrize("flag", ["enable_speaker_diarization", "enable_language_identification"])
+def test_turning_a_label_flag_off_after_the_stream_started_is_rejected(flag: str):
+    config: Final = SonioxRealtimeConfig()
+    config.transform_realtime_request(_session_update({"transcription": {flag: True}}), MODEL)
+
+    with pytest.raises(SonioxProtocolError, match="once the stream has started"):
+        config.transform_realtime_request(_session_update({"transcription": {flag: False}}), MODEL)
+
+
 def test_session_terms_that_repeat_the_deployment_terms_are_merged_before_the_size_check():
     config: Final = SonioxRealtimeConfig(options=SonioxRealtimeOptions(context={"terms": ["Gaza"]}))
     update: Final = _session_update({"transcription": {"context": {"terms": ["Gaza"] * 2_000 + ["Rafah"]}}})
