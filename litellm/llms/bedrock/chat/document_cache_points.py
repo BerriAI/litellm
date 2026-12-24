@@ -39,10 +39,10 @@ def place_document_cache_points(
     It also goes when a later cachePoint in its message stays, which already caches the document, since moving
     past that one could put a one hour cachePoint after a five minute one, which Bedrock refuses.
     """
-    if bedrock_converse_supports_cache_point_after_non_pdf_document(model, model_info):
-        _warn_when_the_model_is_unidentified(messages, model, model_info)
-        return tuple(messages)
     if not any(map(_refuses_a_cache_point, messages)):
+        return tuple(messages)
+    if bedrock_converse_supports_cache_point_after_non_pdf_document(model, model_info):
+        _warn_when_the_model_is_unidentified(model, model_info)
         return tuple(messages)
     verbose_logger.debug(
         "Bedrock refuses a cachePoint right after a non-PDF document on %s, so litellm moved it to a message end "
@@ -58,13 +58,9 @@ def place_document_cache_points(
     )
 
 
-def _warn_when_the_model_is_unidentified(
-    messages: Sequence[MessageBlock], model: str, model_info: Mapping[str, object] | None
-) -> None:
+def _warn_when_the_model_is_unidentified(model: str, model_info: Mapping[str, object] | None) -> None:
     declared: Final = model_info is not None and BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG in model_info
     if declared or not bedrock_converse_target_unidentified(model, None):
-        return
-    if not any(map(_refuses_a_cache_point, messages)):
         return
     _warn_once(model)
 

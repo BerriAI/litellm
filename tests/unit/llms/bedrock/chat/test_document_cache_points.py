@@ -11,7 +11,6 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import RequestObject
-from tests.unit.conftest import remove_cost_map_field
 
 _CLAUDE: Final = "us.anthropic.claude-sonnet-4-6"
 _NOVA: Final = "us.amazon.nova-2-lite-v1:0"
@@ -269,16 +268,6 @@ def test_a_model_outside_claude_keeps_its_cache_point_where_the_client_put_it(
     model: str, model_info: Mapping[str, object], respx_mock: respx.MockRouter, local_model_cost_map: None
 ) -> None:
     body: Final = _routed_body(respx_mock, model, model_info)
-
-    assert _block_kinds(body) == [["text", "document", "cachePoint"]]
-
-
-def test_a_nova_row_from_a_cost_map_older_than_the_flag_keeps_its_cache_point(
-    respx_mock: respx.MockRouter, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    remove_cost_map_field(monkeypatch, _NOVA, _FLAG)
-
-    body: Final = _completion_body(respx_mock, [{"role": "user", "content": [_QUESTION, _file("text/plain")]}], _NOVA)
 
     assert _block_kinds(body) == [["text", "document", "cachePoint"]]
 

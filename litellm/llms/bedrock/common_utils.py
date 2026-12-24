@@ -1559,9 +1559,9 @@ def bedrock_converse_supports_cache_point_after_non_pdf_document(
     """Whether Converse takes a cachePoint right after a non-PDF document with no earlier cachePoint in its message.
 
     ``bedrock_supports_converse_cache_point_after_non_pdf_document`` decides, the deployment's ``model_info`` first
-    and then the price map, which sets it where it was checked live (true for Nova). Where no row states it, only a
-    model whose id names Claude, which answers 400, is taken to refuse it, the way the tool cache point setting falls
-    back on the Nova name, so a cost map older than this flag or a family nobody checked keeps its request as sent.
+    and then the price map. Where neither states it, only a model whose id names Claude, which answers 400, is taken
+    to refuse it, the way the tool cache point setting falls back on the Nova name, so Nova (checked live), any
+    family nobody checked, and an application inference profile ARN with no base_model keep their request as sent.
     """
     entries: Final = (
         *_cache_point_flag_entries(model, model_info),
