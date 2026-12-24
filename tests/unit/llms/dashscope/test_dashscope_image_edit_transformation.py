@@ -410,6 +410,61 @@ def test_images_sent_as_a_json_text_form_field_reach_dashscope_like_a_list(drop_
     ]
 
 
+@pytest.mark.parametrize("drop_params", (False, True))
+@pytest.mark.parametrize(
+    "reference",
+    (
+        f"data:application/octet-stream;base64,{base64.b64encode(PNG).decode()}",
+        "oss://dashscope-instant/uploads/circle.png",
+        "HTTPS://images.example.com/circle.png",
+    ),
+)
+def test_every_reference_form_dashscope_loads_is_sent_as_given(reference: str, drop_params: bool) -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+
+    litellm.image_edit(
+        model="dashscope/qwen-image-2.0",
+        image=None,
+        images=[{"image_url": reference}],
+        prompt="p",
+        api_key="k",
+        drop_params=drop_params,
+        client=_sync_client(seen),
+    )
+
+    (request,) = seen
+    assert json.loads(request.content)["input"]["messages"][0]["content"] == [{"image": reference}, {"text": "p"}]
+
+
+@pytest.mark.parametrize(
+    ("uploads", "kept_references"),
+    ((0, 3), (1, 2), (3, 0)),
+    ids=("four-references", "one-upload-three-references", "three-uploads-one-reference"),
+)
+def test_drop_params_drops_the_references_past_the_three_image_limit(
+    uploads: int, kept_references: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+    references: Final = [{"image_url": f"https://images.example.com/{index}.png"} for index in range(4 - uploads)]
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    litellm.image_edit(
+        model="dashscope/qwen-image-2.0",
+        image=[PNG] * uploads or None,
+        images=references,
+        prompt="p",
+        api_key="k",
+        client=_sync_client(seen),
+    )
+
+    (request,) = seen
+    assert json.loads(request.content)["input"]["messages"][0]["content"] == [
+        *([{"image": PNG_DATA_URI}] * uploads),
+        *({"image": reference["image_url"]} for reference in references[:kept_references]),
+        {"text": "p"},
+    ]
+
+
 class _FailureLogger(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
