@@ -5566,6 +5566,12 @@ def resolve_config_model_plugins(
         )
 
 
+def _bucket_config_location() -> str | None:
+    bucket_name: Final = os.environ.get("LITELLM_CONFIG_BUCKET_NAME")
+    object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
+    return None if bucket_name is None or object_key is None else f"{bucket_name}/{object_key}"
+
+
 def config_model_id(model: Mapping[str, object]) -> str:
     explicit_id: Final = (_str_keyed(model.get("model_info")) or {}).get("id")
     if explicit_id is not None:
@@ -6546,6 +6552,7 @@ class ProxyConfig:
         self._latest_applied_environment_read: int = 0
         self._db_environment_keys: frozenset[str] = frozenset()
         self._db_environment_values_the_bucket_file_overrides: Mapping[str, str] = MappingProxyType({})
+        self._bucket_config_db_environment: Mapping[str, str] = MappingProxyType({})
         self._sso_environment_removals: frozenset[str] = frozenset()
         self._warned_shadowed_keys: frozenset[tuple[Section, str]] = frozenset()
         self._warned_unmanaged_keys: frozenset[str] = frozenset()
@@ -8556,6 +8563,7 @@ class ProxyConfig:
 
         ## CONFIG MODELS ##
         if ProxyStartupEvent.bucket_config_reload_enabled():
+            await self._resolve_bucket_config_against_db_environment()
             return _remove_deployments_outside(
                 llm_router, frozenset(combined_id_list) | frozenset(self._config_models_on_router)
             )
@@ -9597,19 +9605,37 @@ class ProxyConfig:
                 self._accept_bucket_config(content, location=location)
             return
         async with DB_RECONCILE_LOCK:
-            environment_before: Final = MappingProxyType(dict(os.environ))
-            environment_before_db: Final = self._environment_before_db
-            db_environment_keys: Final = self._db_environment_keys
-            license_before: Final = (_license_check.license_str, _license_check.airgapped_license_data)
-            premium_before: Final = premium_user
-            upload: Final = self._prepared_bucket_config(content, location=location)
-            if upload is not None and await self._apply_bucket_config(upload):
-                return
-            _restore_environment(_changed_keys(environment_before, os.environ), environment_before)
-            self._environment_before_db = environment_before_db
-            self._db_environment_keys = db_environment_keys
-            _license_check.license_str, _license_check.airgapped_license_data = license_before
-            _set_premium_user(premium_before)
+            await self._reload_bucket_config_content(content, location=location)
+
+    async def _resolve_bucket_config_against_db_environment(self) -> None:
+        db_environment: Final = self._db_environment_values()
+        location: Final = _bucket_config_location()
+        if location is None or not self._bucket_config_accepted or db_environment == self._bucket_config_db_environment:
+            return
+        self._bucket_config_db_environment = db_environment
+        await self._reload_bucket_config_content(
+            self._bucket_config_accepted, location=location, db_environment_changed=True
+        )
+
+    async def _reload_bucket_config_content(
+        self, content: Mapping[str, object], *, location: str, db_environment_changed: bool = False
+    ) -> None:
+        environment_before: Final = MappingProxyType(dict(os.environ))
+        environment_before_db: Final = self._environment_before_db
+        db_environment_keys: Final = self._db_environment_keys
+        license_before: Final = (_license_check.license_str, _license_check.airgapped_license_data)
+        premium_before: Final = premium_user
+        upload: Final = self._prepared_bucket_config(content, location=location)
+        if upload is not None and await self._apply_bucket_config(
+            upload, db_environment_changed=db_environment_changed
+        ):
+            self._bucket_config_db_environment = self._db_environment_values()
+            return
+        _restore_environment(_changed_keys(environment_before, os.environ), environment_before)
+        self._environment_before_db = environment_before_db
+        self._db_environment_keys = db_environment_keys
+        _license_check.license_str, _license_check.airgapped_license_data = license_before
+        _set_premium_user(premium_before)
 
     def _with_general_settings_in_use(self, content: Mapping[str, object]) -> Mapping[str, object]:
         at_start: Final = self._bucket_config_at_start
@@ -9657,14 +9683,7 @@ class ProxyConfig:
     def _prepared_bucket_config(self, content: Mapping[str, object], *, location: str) -> _BucketConfigUpload | None:
         db_values: Final = self._db_environment_values()
         _restore_environment(self._db_environment_keys, self._environment_before_db or MappingProxyType({}))
-        upload: Final = self._prepared_bucket_config_without_db_environment(content, location=location)
-        if upload is None:
-            return None
-        set_by_the_file: Final = _environment_keys(upload.content)
-        reapplied: Final = {key: value for key, value in db_values.items() if key not in set_by_the_file}
-        os.environ.update(reapplied)
-        self._db_environment_keys = self._db_environment_keys | frozenset(reapplied)
-        return upload
+        return self._prepared_bucket_config_over_db_environment(content, location=location, db_values=db_values)
 
     def _db_environment_values(self) -> Mapping[str, str]:
         applied: Final = self._db_environment_keys - _environment_keys(self._bucket_config_accepted)
@@ -9675,8 +9694,8 @@ class ProxyConfig:
             }
         )
 
-    def _prepared_bucket_config_without_db_environment(
-        self, content: Mapping[str, object], *, location: str
+    def _prepared_bucket_config_over_db_environment(
+        self, content: Mapping[str, object], *, location: str, db_values: Mapping[str, str]
     ) -> _BucketConfigUpload | None:
         if content.get("model_list") is not None and not isinstance(content.get("model_list"), list):
             self._log_refused_bucket_config_once(
@@ -9705,6 +9724,9 @@ class ProxyConfig:
         except Exception as e:  # noqa: BLE001  # unusable environment_variables must keep the last good config
             self._log_refused_bucket_config_once(content, logging.WARNING, _INVALID_BUCKET_SETTINGS, location, e)
             return None
+        reapplied: Final = {key: value for key, value in db_values.items() if key not in _environment_keys(content)}
+        os.environ.update(reapplied)
+        self._db_environment_keys = self._db_environment_keys | frozenset(reapplied)
         in_use: Final = self._with_general_settings_in_use(content)
         raw: Final = MappingProxyType({section: in_use.get(section) for section in _RELOADED_BUCKET_SECTIONS})
         try:
@@ -9853,7 +9875,7 @@ class ProxyConfig:
         self._bucket_config_accepted = MappingProxyType(copy.deepcopy(dict(content)))
         self._bucket_config_refusal_logged = None
 
-    async def _apply_bucket_config(self, upload: _BucketConfigUpload) -> bool:
+    async def _apply_bucket_config(self, upload: _BucketConfigUpload, *, db_environment_changed: bool = False) -> bool:
         global llm_model_list  # noqa: PLW0603  # other modules import this global at call time to see the models
         if llm_router is None:
             return False
@@ -9950,7 +9972,7 @@ class ProxyConfig:
         if upsert_ids:
             ProxyStartupEvent.schedule_model_info_refresh()
         self._remove_credentials_dropped_by(upload, llm_router)
-        await self._reload_bucket_settings(upload, llm_router)
+        await self._reload_bucket_settings(upload, llm_router, db_environment_changed=db_environment_changed)
         self._accept_bucket_config(upload.content, location=upload.location)
         self._bucket_config_unresolved = upload.unresolved
         if upsert_ids or delete_ids or credential_moved_ids:
@@ -10024,14 +10046,18 @@ class ProxyConfig:
                 sorted(still_used),
             )
 
-    async def _reload_bucket_settings(self, upload: _BucketConfigUpload, llm_router: Router) -> None:
+    async def _reload_bucket_settings(
+        self, upload: _BucketConfigUpload, llm_router: Router, *, db_environment_changed: bool = False
+    ) -> None:
         environment_changed: Final = upload.content.get("environment_variables") != self._bucket_config_accepted.get(
             "environment_variables"
         )
         changed: Final = frozenset(
             section
             for section in self._settings_stores
-            if environment_changed or upload.content.get(section) != self._bucket_config_accepted.get(section)
+            if environment_changed
+            or db_environment_changed
+            or upload.content.get(section) != self._bucket_config_accepted.get(section)
         )
         if "litellm_settings" in changed:
             self._reload_litellm_settings(upload)
