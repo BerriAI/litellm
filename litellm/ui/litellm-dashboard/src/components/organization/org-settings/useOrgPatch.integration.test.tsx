@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-quer
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/components/ModelSelect/ModelSelect", () => ({ ModelSelect: () => null }));
 vi.mock("@/components/vector_store_management/VectorStoreSelector", () => ({ __esModule: true, default: () => null }));
@@ -10,7 +10,9 @@ vi.mock("@/components/mcp_server_management/MCPServerSelector", () => ({ __esMod
 
 import { organizationKeys } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import type { Organization } from "@/components/networking";
+import { registerBaseUrlGetter } from "@/lib/http/runtime";
 
+import { jsonResponse } from "../../../../tests/test-utils";
 import { OrgS3LoggingSection } from "./OrgS3LoggingSection";
 import { OrgSettingsForm } from "./OrgSettingsForm";
 import type { PatchOrganization } from "./useOrgPatch";
@@ -34,12 +36,14 @@ const org: Organization = {
 };
 
 describe("useOrgPatch with both organization editors on the page", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   const BothEditors = ({
     loadOrg,
     patchOrganization,
   }: {
     loadOrg: () => Promise<Organization>;
-    patchOrganization: PatchOrganization;
+    patchOrganization?: PatchOrganization;
   }) => {
     const { data } = useQuery({ queryKey: organizationKeys.detail("org-1"), queryFn: loadOrg });
     return data ? (
@@ -56,6 +60,19 @@ describe("useOrgPatch with both organization editors on the page", () => {
     ) : null;
   };
 
+  const renderWithBucketTyped = async (editors: React.ReactElement) => {
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        {editors}
+      </QueryClientProvider>,
+    );
+    await user.click(await screen.findByRole("button", { name: "Edit S3 Logging" }));
+    await user.click(screen.getByRole("button", { name: "Add S3 Bucket" }));
+    fireEvent.change(screen.getByLabelText("Bucket"), { target: { value: "org-logs" } });
+    return { saveButtons: () => screen.getAllByRole("button", { name: "Save Changes" }) };
+  };
+
   const renderBoth = async () => {
     const saved: Organization[] = [org];
     const latest = () => saved[saved.length - 1];
@@ -63,16 +80,10 @@ describe("useOrgPatch with both organization editors on the page", () => {
     const patchOrganization: PatchOrganization = async (_id, body) => {
       saved.push({ ...latest(), ...(body.metadata !== undefined && { metadata: body.metadata ?? {} }) });
     };
-    const user = userEvent.setup();
-    render(
-      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-        <BothEditors loadOrg={loadOrg} patchOrganization={patchOrganization} />
-      </QueryClientProvider>,
+    const { saveButtons } = await renderWithBucketTyped(
+      <BothEditors loadOrg={loadOrg} patchOrganization={patchOrganization} />,
     );
-    await user.click(await screen.findByRole("button", { name: "Edit S3 Logging" }));
-    await user.click(screen.getByRole("button", { name: "Add S3 Bucket" }));
-    fireEvent.change(screen.getByLabelText("Bucket"), { target: { value: "org-logs" } });
-    return { saved, latest, saveButtons: () => screen.getAllByRole("button", { name: "Save Changes" }) };
+    return { saved, latest, saveButtons };
   };
   const savedS3 = {
     callback_name: "s3_v2",
@@ -102,5 +113,32 @@ describe("useOrgPatch with both organization editors on the page", () => {
 
     await waitFor(() => expect(saved).toHaveLength(3));
     expect(latest().metadata).toEqual({ cost_center: "eng", logging: [savedS3] });
+  });
+
+  it("saves to the organization's endpoint and then shows the organization as the proxy has it", async () => {
+    registerBaseUrlGetter(() => "http://localhost");
+    const received = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (input, init) => {
+        const request = new Request(input, init);
+        received(request.method, new URL(request.url).pathname, await request.json());
+        return jsonResponse({});
+      }),
+    );
+    const s3WithRegion = { ...savedS3, callback_vars: { ...savedS3.callback_vars, s3_region_name: "eu-west-1" } };
+    const loadOrg = vi
+      .fn()
+      .mockResolvedValueOnce(org)
+      .mockResolvedValue({ ...org, metadata: { cost_center: "eng", logging: [s3WithRegion] } });
+    const { saveButtons } = await renderWithBucketTyped(<BothEditors loadOrg={loadOrg} />);
+
+    fireEvent.click(saveButtons()[1]);
+
+    expect(await screen.findByText("eu-west-1")).toBeInTheDocument();
+    expect(received).toHaveBeenCalledTimes(1);
+    expect(received).toHaveBeenCalledWith("PATCH", "/v2/organization/org-1", {
+      metadata: { cost_center: "eng", logging: [savedS3] },
+    });
   });
 });

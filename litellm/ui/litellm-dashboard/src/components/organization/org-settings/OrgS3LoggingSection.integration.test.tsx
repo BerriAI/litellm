@@ -84,11 +84,15 @@ describe("OrgS3LoggingSection", () => {
     expect(await screen.findByRole("button", { name: "Edit S3 Logging" })).toBeInTheDocument();
   });
 
-  it("requires a bucket", async () => {
+  it.each([
+    ["no bucket", ""],
+    ["only spaces as the bucket", "   "],
+  ])("refuses an entry with %s", async (_name, bucket) => {
     const { patchOrganization, user } = renderSection();
 
     await user.click(screen.getByRole("button", { name: "Edit S3 Logging" }));
     await user.click(screen.getByRole("button", { name: "Add S3 Bucket" }));
+    type("Bucket", bucket);
     type("Region", "us-east-1");
     await user.click(screen.getByRole("button", { name: "Save Changes" }));
 
