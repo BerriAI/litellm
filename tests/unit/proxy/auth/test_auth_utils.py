@@ -557,6 +557,286 @@ def test_user_config_with_literal_credentials_is_allowed_with_client_side_opt_in
     )
 
 
+_BEDROCK_MODEL: Final = "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"
+_CALLER_AWS_KEYS: Final = {
+    "aws_access_key_id": "caller-key-id",
+    "aws_secret_access_key": "caller-secret",
+    "aws_region_name": "us-east-1",
+}
+_SELF_HOSTED_KEY_ENV_VARS: Final = ("OLLAMA_API_KEY", "HOSTED_VLLM_API_KEY", "VLLM_API_KEY", "INFINITY_API_KEY")
+_PROXY_CREDENTIAL_ENV_VARS: Final = (
+    *_SELF_HOSTED_KEY_ENV_VARS,
+    "AWS_REGION_NAME",
+    "AWS_PROFILE_NAME",
+    "AWS_WEB_IDENTITY_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "BEDROCK_MANTLE_API_KEY",
+    "AZURE_OPENAI_AD_TOKEN",
+    "AZURE_USERNAME",
+    "AZURE_CLIENT_SECRET",
+    "AWS_ROLE_NAME",
+    "WATSONX_TOKEN",
+    "WATSONX_ZENAPIKEY",
+    "GIGACHAT_ACCESS_TOKEN",
+    "DUCKDUCKGO_API_BASE",
+)
+
+
+def _check_user_config(request_body: Mapping[str, object], route: str = "/v1/chat/completions") -> bool:
+    return is_request_body_safe(
+        request_body={"model": "caller-model", **request_body},
+        general_settings={"allow_client_side_credentials": True},
+        llm_router=None,
+        model="caller-model",
+        route=route,
+    )
+
+
+def _one_deployment(litellm_params: Mapping[str, object], **user_config: object) -> Mapping[str, object]:
+    return {"user_config": {**_user_config("model_list", litellm_params), **user_config}}
+
+
+@pytest.fixture
+def proxy_holds_no_self_hosted_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in _PROXY_CREDENTIAL_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_key", None)
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    (
+        pytest.param({"model": "openai/gpt-5.4-mini"}, id="openai_without_key"),
+        pytest.param({"model": "gpt-5.4-mini", "api_key": ""}, id="unprefixed_model_with_blank_key"),
+        pytest.param({"model": "openai/gpt-5.4-mini", "api_base": "https://caller.example.com/v1"}, id="own_endpoint"),
+        pytest.param({"model": "anthropic/claude-haiku-5-5"}, id="anthropic"),
+        pytest.param({"model": "voyage/rerank-2.5"}, id="voyage_rerank"),
+        pytest.param({"model": "azure/gpt-5.4-mini", "api_base": "https://caller.openai.azure.com"}, id="azure"),
+        pytest.param({"model": _BEDROCK_MODEL, "aws_access_key_id": "caller-key-id"}, id="bedrock_half_key_pair"),
+        pytest.param(
+            {"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS, "aws_role_name": "arn:aws:iam::123456789012:role/proxy-role"},
+            id="a_role_the_proxy_already_runs_as_signs_with_its_identity",
+        ),
+        pytest.param({"model": "sap/gpt-5.4-mini", "api_key": "caller-key"}, id="sap_key_that_is_no_service_key"),
+        pytest.param(
+            {"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS, "aws_profile_name": "proxy-host-profile"},
+            id="bedrock_host_profile_outranks_keys",
+        ),
+        pytest.param({"model": "sagemaker/caller-endpoint", "api_key": "caller-key"}, id="sagemaker_signs_with_aws"),
+        pytest.param(
+            {"model": "caller-endpoint", "custom_llm_provider": "sagemaker", "api_key": "caller-key"},
+            id="declared_provider_decides_the_credential",
+        ),
+        pytest.param(
+            {"model": "vertex_ai/gemini-3.8-flash", "api_key": "caller-key", "search_provider": "tavily"},
+            id="search_provider_does_not_change_a_model_deployments_provider",
+        ),
+        pytest.param({"model": "oci/xai.grok-4", "api_key": "caller-key"}, id="oci_signs_with_its_own_keys"),
+        pytest.param({"model": "github_copilot/gpt-5.4-mini", "api_key": "caller-key"}, id="github_copilot_host_token"),
+        pytest.param({"model": None}, id="no_model"),
+        pytest.param({"model": "hosted_vllm/caller-model"}, id="self_hosted_without_its_own_server"),
+        pytest.param(
+            {"model": "hosted_vllm/caller-model", "api_key": "caller-key"},
+            id="a_key_does_not_make_the_proxys_self_hosted_server_the_callers",
+        ),
+        pytest.param({"model": "vertex_ai/gemini-3.8-flash"}, id="vertex_default_credentials"),
+        pytest.param(
+            {"model": "vertex_ai/gemini-3.8-flash", "vertex_credentials": "/var/run/proxy-service-account.json"},
+            id="vertex_credentials_file_on_proxy_host",
+        ),
+        pytest.param(
+            {
+                "model": "vertex_ai/gemini-3.8-flash",
+                "vertex_credentials": {"type": "external_account", "credential_source": {"file": "/var/run/token"}},
+            },
+            id="vertex_external_account_reads_a_proxy_host_identity",
+        ),
+    ),
+)
+@pytest.mark.parametrize("slot", ("model_list", "default_litellm_params"))
+@pytest.mark.usefixtures("proxy_holds_no_self_hosted_keys")
+def test_user_config_deployment_without_its_own_credential_is_refused(
+    litellm_params: Mapping[str, object], slot: str
+) -> None:
+    user_config: Final = (
+        {
+            "model_list": [{"model_name": "caller-model", "litellm_params": {"model": litellm_params["model"]}}],
+            "default_litellm_params": {key: value for key, value in litellm_params.items() if key != "model"},
+        }
+        if slot == "default_litellm_params"
+        else _user_config("model_list", litellm_params)
+    )
+
+    with pytest.raises(ValueError, match="Rejected Request: user_config deployment 'caller-model'"):
+        _check_user_config({"user_config": user_config})
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    (
+        pytest.param(
+            {"user_config": {"search_tools": [{"search_tool_name": "caller-search", "litellm_params": {"search_provider": "tavily"}}]}},
+            id="without_key",
+        ),
+        pytest.param(
+            {
+                "user_config": {
+                    "search_tools": [{"search_tool_name": "caller-search", "litellm_params": {"search_provider": "tavily"}}],
+                    "default_litellm_params": {"api_key": "caller-key"},
+                }
+            },
+            id="search_ignores_default_litellm_params",
+        ),
+    ),
+)
+@pytest.mark.usefixtures("proxy_holds_no_self_hosted_keys")
+def test_user_config_search_tool_without_its_own_api_key_is_refused(request_body: Mapping[str, object]) -> None:
+    with pytest.raises(ValueError, match="'caller-search' carries no tavily credential of its own"):
+        _check_user_config(request_body, route="/v1/search")
+
+
+@pytest.mark.parametrize(
+    ("request_body", "route"),
+    (
+        pytest.param(
+            {"api_key": "sk-own", **_one_deployment({"model": "openai/gpt-5.4-mini"})},
+            "/v1/chat/completions",
+            id="request_api_key_sends_the_call_past_user_config",
+        ),
+        pytest.param(
+            _one_deployment({"model": "openai/omni-moderation-latest", "api_key": ""}, default_litellm_params={"api_key": "sk-own"}),
+            "/v1/moderations",
+            id="blank_deployment_key_outranks_the_default_on_moderation",
+        ),
+        pytest.param(
+            _one_deployment({"model": _BEDROCK_MODEL, "api_key": "caller-bearer"}),
+            "/v1/rerank",
+            id="bedrock_rerank_ignores_a_bearer",
+        ),
+        pytest.param(
+            _one_deployment(
+                {"model": "omni-moderation-latest", "custom_llm_provider": "openai"},
+                default_litellm_params={"custom_llm_provider": "triton", "api_base": "http://caller-host:8000"},
+            ),
+            "/v1/moderations",
+            id="a_default_provider_does_not_hide_the_deployments_own",
+        ),
+    ),
+)
+@pytest.mark.usefixtures("proxy_holds_no_self_hosted_keys")
+def test_a_credential_the_call_would_not_use_does_not_count(request_body: Mapping[str, object], route: str) -> None:
+    with pytest.raises(ValueError, match=r"carries no .* credential of its own"):
+        _check_user_config(request_body, route=route)
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    (
+        pytest.param(
+            _one_deployment({"model": "openai/gpt-5.4-mini"}, default_litellm_params={"api_key": "sk-own"}),
+            id="default_api_key",
+        ),
+        pytest.param(
+            _one_deployment({"model": "openai/gpt-5.4-mini", "api_key": "sk-own"}, default_litellm_params={"api_key": None}),
+            id="null_default_is_skipped",
+        ),
+        pytest.param(_one_deployment({"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS}), id="bedrock_keys"),
+        pytest.param(
+            _one_deployment({"model": _BEDROCK_MODEL, **{k: v for k, v in _CALLER_AWS_KEYS.items() if k != "aws_region_name"}}),
+            id="bedrock_keys_without_region",
+        ),
+        pytest.param(
+            _one_deployment({"model": "azure_ai/gpt-5.4-mini", "azure_ad_token": "caller"}), id="azure_ai_ad_token"
+        ),
+        pytest.param(
+            _one_deployment({"model": "watsonx/ibm/granite-4-h-small", "watsonx_credentials": {"apikey": "caller"}}),
+            id="watsonx_credentials",
+        ),
+        pytest.param(
+            _one_deployment({"model": "sap/gpt-5.4-mini", "api_key": {"clientid": "caller", "clientsecret": "caller"}}),
+            id="sap_service_key",
+        ),
+        pytest.param(
+            _one_deployment(
+                {
+                    "model": _BEDROCK_MODEL,
+                    **{k: v for k, v in _CALLER_AWS_KEYS.items() if k != "aws_region_name"},
+                    "aws_session_token": "caller-session",
+                }
+            ),
+            id="bedrock_session_keys_without_region",
+        ),
+        pytest.param(_one_deployment({"model": _BEDROCK_MODEL, "api_key": "caller-bearer"}), id="bedrock_bearer_on_chat"),
+        pytest.param(
+            _one_deployment({"model": "bedrock_mantle/openai.gpt-oss-120b", **_CALLER_AWS_KEYS}),
+            id="bedrock_mantle_keys",
+        ),
+        pytest.param(_one_deployment({"model": "watsonx/ibm/granite-4-h-small", "token": "caller"}), id="watsonx_token"),
+        pytest.param(
+            _one_deployment({"model": "watsonx/ibm/granite-4-h-small", "zen_api_key": "caller"}), id="watsonx_zen_api_key"
+        ),
+        pytest.param(
+            _one_deployment({"model": "bedrock_mantle/openai.gpt-oss-120b", "api_key": "caller-bearer"}),
+            id="bedrock_mantle_bearer",
+        ),
+        pytest.param(
+            _one_deployment({"model": "vertex_ai/gemini-3.8-flash", "vertex_credentials": {"type": "service_account"}}),
+            id="vertex_service_account_document",
+        ),
+        pytest.param(_one_deployment({"model": "azure/gpt-5.4-mini", "azure_ad_token": "caller"}), id="azure_ad_token"),
+        pytest.param(
+            _one_deployment(
+                {"model": "azure/gpt-5.4-mini", "azure_username": "u", "azure_password": "p", "client_id": "c"}
+            ),
+            id="azure_username_and_password",
+        ),
+        pytest.param(
+            {
+                "user_config": {
+                    "search_tools": [
+                        {
+                            "search_tool_name": "caller-search",
+                            "litellm_params": {"search_provider": "tavily", "api_key": "caller-key"},
+                        }
+                    ]
+                }
+            },
+            id="search_tool_api_key",
+        ),
+    ),
+)
+@pytest.mark.usefixtures("proxy_holds_no_self_hosted_keys")
+def test_user_config_deployment_with_its_own_credential_is_allowed(request_body: Mapping[str, object]) -> None:
+    assert _check_user_config(request_body) is True
+
+
+@pytest.mark.parametrize(
+    "litellm_params",
+    (
+        pytest.param({"model": "ollama/llama3.2", "api_base": "http://caller-host:11434"}, id="ollama"),
+        pytest.param({"model": "hosted_vllm/caller-model", "api_base": "http://caller-host:8000/v1"}, id="hosted_vllm"),
+        pytest.param({"model": "infinity/caller-reranker", "api_base": "http://caller-host:7997"}, id="infinity"),
+    ),
+)
+@pytest.mark.parametrize("proxy_key_source", ("env", "litellm_api_key"))
+def test_a_keyless_self_hosted_deployment_is_allowed_only_while_the_proxy_holds_no_key_for_it(
+    litellm_params: Mapping[str, object],
+    proxy_key_source: str,
+    proxy_holds_no_self_hosted_keys: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _check_user_config(_one_deployment(litellm_params)) is True
+
+    if proxy_key_source == "env":
+        for name in _SELF_HOSTED_KEY_ENV_VARS:
+            monkeypatch.setenv(name, "proxy-owned-key")
+    else:
+        monkeypatch.setattr(litellm, "api_key", "proxy-owned-key")
+    with pytest.raises(ValueError, match=r"carries no .* api_key of its own"):
+        _check_user_config(_one_deployment(litellm_params))
+    assert _check_user_config(_one_deployment({**litellm_params, "api_key": "caller-key"})) is True
+
+
 @pytest.mark.parametrize(
     "param",
     sorted(ANTHROPIC_WIF_KWARGS_KEYS | OPENAI_WIF_KWARGS_KEYS | set(oauth_token_exchange_litellm_params)),
@@ -8014,3 +8294,116 @@ def test_is_request_body_safe_does_not_judge_the_deployment_params_an_admin_stor
         is_request_body_safe(request_body=body, general_settings={}, llm_router=None, model="", route="/model/new")
         is True
     )
+
+
+def test_a_search_tool_that_takes_no_key_is_allowed_without_one(proxy_holds_no_self_hosted_keys: None) -> None:
+    search_tool: Final = {"search_tool_name": "caller-search", "litellm_params": {"search_provider": "duckduckgo"}}
+
+    assert _check_user_config({"user_config": {"search_tools": [search_tool]}}, route="/v1/search") is True
+
+
+@pytest.mark.parametrize(
+    ("request_body", "proxy_env_var", "route"),
+    (
+        pytest.param(
+            _one_deployment({"model": "watsonx/ibm/granite-4-h-small", "api_key": "caller"}),
+            "WATSONX_TOKEN",
+            "/v1/chat/completions",
+            id="watsonx_token_outranks_api_key",
+        ),
+        pytest.param(
+            _one_deployment({"model": "gigachat/GigaChat-2-Max", "api_key": "caller"}),
+            "GIGACHAT_ACCESS_TOKEN",
+            "/v1/chat/completions",
+            id="gigachat_access_token_outranks_api_key",
+        ),
+        pytest.param(
+            _one_deployment({"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS}),
+            "AWS_PROFILE_NAME",
+            "/v1/chat/completions",
+            id="aws_profile_outranks_keys",
+        ),
+        pytest.param(
+            _one_deployment({"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS}),
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "/v1/chat/completions",
+            id="bedrock_env_bearer_outranks_keys",
+        ),
+        pytest.param(
+            _one_deployment({"model": "azure/gpt-5.4-mini", "api_key": "caller"}),
+            "AZURE_OPENAI_AD_TOKEN",
+            "/v1/chat/completions",
+            id="azure_env_ad_token_outranks_api_key",
+        ),
+        pytest.param(
+            _one_deployment({"model": "azure/gpt-5.4-mini", "azure_ad_token": "caller"}),
+            "AZURE_CLIENT_SECRET",
+            "/v1/responses",
+            id="azure_env_entra_client_outranks_a_callers_token",
+        ),
+        pytest.param(
+            _one_deployment({"model": _BEDROCK_MODEL, **_CALLER_AWS_KEYS}),
+            "AWS_ROLE_NAME",
+            "/v1/chat/completions",
+            id="aws_env_role_outranks_keys",
+        ),
+        pytest.param(
+            {"user_config": {"search_tools": [{"search_tool_name": "caller-search", "litellm_params": {"search_provider": "duckduckgo"}}]}},
+            "DUCKDUCKGO_API_BASE",
+            "/v1/search",
+            id="duckduckgo_without_a_server_goes_to_the_proxys",
+        ),
+        pytest.param(
+            {
+                "user_config": {
+                    "search_tools": [
+                        {
+                            "search_tool_name": "caller-search",
+                            "litellm_params": {"search_provider": "duckduckgo", "api_key": "ignored-by-duckduckgo"},
+                        }
+                    ]
+                }
+            },
+            "DUCKDUCKGO_API_BASE",
+            "/v1/search",
+            id="a_key_duckduckgo_ignores_does_not_move_it_off_the_proxys_server",
+        ),
+    ),
+)
+def test_a_caller_credential_the_proxys_own_env_outranks_does_not_count(
+    request_body: Mapping[str, object],
+    proxy_env_var: str,
+    route: str,
+    proxy_holds_no_self_hosted_keys: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _check_user_config(request_body, route=route) is True
+
+    monkeypatch.setenv(proxy_env_var, "proxy-owned-value")
+    with pytest.raises(ValueError, match="Rejected Request: user_config deployment"):
+        _check_user_config(request_body, route=route)
+
+
+def test_a_bedrock_bearer_counts_on_image_generation(proxy_holds_no_self_hosted_keys: None) -> None:
+    request_body: Final = _one_deployment({"model": "bedrock/amazon.nova-canvas-v1:0", "api_key": "caller-bearer"})
+
+    assert _check_user_config(request_body, route="/v1/images/generations") is True
+
+
+@pytest.mark.parametrize(
+    ("api_key", "allowed"),
+    (pytest.param("caller-login:caller-password", True, id="login_and_password"), pytest.param("caller", False, id="bare")),
+)
+def test_a_dataforseo_search_tool_counts_only_a_login_and_password_key(
+    api_key: str, allowed: bool, proxy_holds_no_self_hosted_keys: None
+) -> None:
+    search_tool: Final = {
+        "search_tool_name": "caller-search",
+        "litellm_params": {"search_provider": "dataforseo", "api_key": api_key},
+    }
+    request_body: Final = {"user_config": {"search_tools": [search_tool]}}
+    if allowed:
+        assert _check_user_config(request_body, route="/v1/search") is True
+    else:
+        with pytest.raises(ValueError, match="carries no dataforseo credential of its own"):
+            _check_user_config(request_body, route="/v1/search")
