@@ -326,21 +326,25 @@ def rust_video_cost(
 
 
 def rust_session_meter_cost(
-    models: Sequence[str | None], custom_llm_provider: str, facts: Mapping[str, object]
+    models: Sequence[str | None],
+    custom_llm_provider: str,
+    facts: Mapping[str, object],
+    rates: Mapping[str, float | None] | None = None,
 ) -> float | None:
-    """The Rust cost core's price for one meter of a realtime session, read off the first of ``models`` that lists
-    its rate. None when Rust bills nothing, so the caller reads the rate through the Python lookup."""
+    """The Rust cost core's price for the meters of a realtime session. ``rates`` are prices the caller resolved,
+    which bill instead of any row. Without them each meter reads the first of ``models`` that lists its rate, and
+    None says no row priced the session."""
     named: Final = [model for model in models if model is not None]
-    if not named:
-        return None
     receipt: Final = price_query(
         "session",
         {
-            **_header(named[0], custom_llm_provider),
+            **_header(named[0] if named else "", custom_llm_provider),
             "candidates": [{"model": model, "provider": custom_llm_provider} for model in named],
         },
-        facts,
+        facts if rates is None else {**facts, "resolved": rates},
     )
+    if rates is not None:
+        return 0.0 if receipt is None else receipt.total
     return receipt.total if receipt is not None and receipt.total > 0 else None
 
 

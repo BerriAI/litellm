@@ -228,14 +228,14 @@ def test_session_voice_seconds_bill_at_the_first_named_row_that_lists_a_second_p
     second_price: Final = litellm.model_cost["xai/grok-voice-3.0"]["input_cost_per_second"]
 
     cost: Final = rust_session_meter_cost(
-        (None, "a-voice-model-no-row-names", "xai/grok-voice-3.0"), "xai", {"voice": {"secs": 2, "nanos": 500_000_000}}
+        (None, "a-voice-model-no-row-names", "xai/grok-voice-3.0"), "xai", {"voice": 2.5}
     )
 
     assert cost == pytest.approx(2.5 * second_price)
 
 
 def test_session_on_a_model_no_row_names_is_left_to_python() -> None:
-    assert rust_session_meter_cost(("a-voice-model-no-row-names",), "xai", {"voice": {"secs": 2, "nanos": 0}}) is None
+    assert rust_session_meter_cost(("a-voice-model-no-row-names",), "xai", {"voice": 2.0}) is None
 
 
 def test_image_tool_tokens_bill_each_type_at_its_own_price_on_the_tool_models_row() -> None:

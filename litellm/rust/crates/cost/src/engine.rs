@@ -363,15 +363,8 @@ mod parity {
                 }))
             }
             "session" => PriceQuery::Session(Box::new(crate::session::SessionQuery {
-                header,
-                voice: std::time::Duration::from_secs_f64(
-                    case["voice_seconds"].as_f64().unwrap_or(0.0),
-                ),
-                audio: std::time::Duration::ZERO,
-                text_messages: 0,
-                characters: 0,
-                translated: std::time::Duration::ZERO,
-                transcribed: crate::session::TranscribedTokens::default(),
+                voice: crate::priced::Seconds(case["voice_seconds"].as_f64().unwrap_or(0.0)),
+                ..crate::session::SessionQuery::metering(header.clone())
             })),
             "decisions" => PriceQuery::Decisions(Box::new(crate::query::TokensQuery {
                 header,

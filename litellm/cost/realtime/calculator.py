@@ -26,7 +26,7 @@ from litellm.cost.shared.rust_routes import rust_session_meter_cost, rust_token_
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.transcription.calculator import ADDON_PRICING_MODELS as _ADDON_PRICING_MODELS
 from litellm.cost.transcription.pricing import first_declared_transcription_rate as _first_declared_transcription_rate
-from litellm.cost.transcription.pricing import transcription_usage_cost as _transcription_usage_cost
+from litellm.cost.transcription.pricing import transcription_clip_rates as _transcription_clip_rates
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds, realtime_speech_characters
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.responses.utils import ResponseAPILoggingUtils
@@ -418,26 +418,24 @@ def _session_meter_cost(
     rate_field: Literal["input_cost_per_second", "input_cost_per_text_message", "input_cost_per_character"],
     meter: Literal["voice", "audio", "text_messages", "characters"],
 ) -> float:
-    """``quantity`` of one session meter at the first listed rate, from the Rust cost core where it prices it."""
+    """``quantity`` of one session meter at the first listed rate, priced by the Rust cost core."""
     if not quantity:
         return 0.0
-    whole: Final = int(quantity)
-    nanos: Final = round((quantity - whole) * 1_000_000_000)
-    timed: Final = rate_field == "input_cost_per_second"
-    # a length the typed query cannot hold to the last bit is priced by the Python lookup
-    exact: Final = whole + nanos / 1_000_000_000 == quantity if timed else whole == quantity
-    rust_cost: Final = (
-        rust_session_meter_cost(
-            potential_model_names,
-            custom_llm_provider,
-            {meter: {"secs": whole, "nanos": nanos} if timed else whole},
-        )
-        if quantity > 0 and exact
-        else None
-    )
+    facts: Final = {meter: quantity}
+    rust_cost: Final = rust_session_meter_cost(potential_model_names, custom_llm_provider, facts)
     if rust_cost is not None:
         return rust_cost
-    return quantity * _first_live_model_rate(potential_model_names, custom_llm_provider, rate_field)
+    rate: Final = _first_live_model_rate(potential_model_names, custom_llm_provider, rate_field)
+    return rust_session_meter_cost((), custom_llm_provider, facts, {_METER_RATE[rate_field]: rate}) or 0.0
+
+
+_METER_RATE: Final = MappingProxyType(
+    {
+        "input_cost_per_second": "second",
+        "input_cost_per_text_message": "text_message",
+        "input_cost_per_character": "character",
+    }
+)
 
 
 def _first_live_model_rate(
@@ -832,48 +830,35 @@ def handle_realtime_translation_cost_calculation(
     if input_seconds <= 0 and output_seconds <= 0:
         return 0.0
     models: Final = (*deployment_pricing_models, litellm_model_name, session_model)
-    heard: Final = _exact_seconds(input_seconds)
-    spoken: Final = _exact_seconds(output_seconds)
-    rust_cost: Final = (
-        None
-        if heard is None or spoken is None
-        else rust_session_meter_cost(models, custom_llm_provider, {"audio": heard, "translated": spoken})
-    )
+    facts: Final = {"audio": input_seconds, "translated": output_seconds}
+    rust_cost: Final = rust_session_meter_cost(models, custom_llm_provider, facts)
     if rust_cost is not None:
         return rust_cost
     input_rate, output_rate = _translation_per_second_rates(models, custom_llm_provider)
-    return input_seconds * (input_rate or 0.0) + output_seconds * (output_rate or 0.0)
+    return (
+        rust_session_meter_cost((), custom_llm_provider, facts, {"second": input_rate, "output_second": output_rate})
+        or 0.0
+    )
 
 
-def _exact_seconds(seconds: float) -> Mapping[str, int] | None:
-    """``seconds`` as the typed query holds a length. None where it cannot hold it to the last bit."""
-    if not math.isfinite(seconds) or seconds < 0:
-        return None
-    whole: Final = int(seconds)
-    nanos: Final = round((seconds - whole) * 1_000_000_000)
-    return {"secs": whole, "nanos": nanos} if whole + nanos / 1_000_000_000 == seconds else None
-
-
-def _exact_count(value: object) -> int | None:
-    """A token count the typed query can hold. None for a missing, fractional or negative one."""
-    count: Final = normalized_audio_duration_seconds(value) or 0.0
-    return int(count) if count >= 0 and int(count) == count else None
+def _count(value: object) -> float:
+    return normalized_audio_duration_seconds(value) or 0.0
 
 
 def _rust_clip_facts(usage: Mapping[str, object]) -> Mapping[str, object] | None:
-    """What a transcribed clip bills, as the session query reads it. None leaves the clip to the Python rule."""
+    """What a transcribed clip bills, as the session query reads it. None for a clip that bills nothing."""
     match usage.get("type"):
         case "duration":
-            seconds: Final = _exact_seconds(float(normalized_audio_duration_seconds(usage.get("seconds")) or 0.0))
-            return None if seconds is None else {"audio": seconds}
+            return {"audio": _count(usage.get("seconds"))}
         case "tokens":
             details: Final = as_str_mapping(usage.get("input_token_details")) or {}
-            audio: Final = _exact_count(details.get("audio_tokens"))
-            text: Final = _exact_count(details.get("text_tokens"))
-            output: Final = _exact_count(usage.get("output_tokens"))
-            if audio is None or text is None or output is None:
-                return None
-            return {"transcribed": {"audio": audio, "text": text, "output": output}}
+            return {
+                "transcribed": {
+                    "audio": _count(details.get("audio_tokens")),
+                    "text": _count(details.get("text_tokens")),
+                    "output": _count(usage.get("output_tokens")),
+                }
+            }
         case _:
             return None
 
@@ -908,16 +893,21 @@ def _clip_cost(
     """One transcribed clip at the first of the override and the model row that declares each price, from the
     Rust cost core where it prices the clip."""
     facts: Final = _rust_clip_facts(usage)
+    if facts is None or (model_info is None and override_info is None):
+        return 0.0
     rust_cost: Final = (
-        None
-        if facts is None or not _prices_as_its_cost_map_row(override_info, custom_llm_provider)
-        else rust_session_meter_cost(
+        rust_session_meter_cost(
             [info["key"] for info in (override_info, model_info) if info is not None], custom_llm_provider, facts
         )
+        if _prices_as_its_cost_map_row(override_info, custom_llm_provider)
+        else None
     )
     if rust_cost is not None:
         return rust_cost
-    return _transcription_usage_cost(dict(usage), model_info, override_info)
+    return (
+        rust_session_meter_cost((), custom_llm_provider, facts, _transcription_clip_rates(model_info, override_info))
+        or 0.0
+    )
 
 
 def handle_realtime_transcription_cost_calculation(
