@@ -48,5 +48,6 @@ In addition to all arguments above, the following attributes are exported:
 * `budget_duration` - Budget reset duration.
 * `blocked` - Whether the team is blocked.
 * `team_member_permissions` - Permissions granted to team members.
+* `router_settings_fallbacks` - Team-scoped model fallback rules from `router_settings.fallbacks`, each with `model` and `fallback_models`.
 * `created_at` - Timestamp when the team was created.
 * `updated_at` - Timestamp when the team was last updated.

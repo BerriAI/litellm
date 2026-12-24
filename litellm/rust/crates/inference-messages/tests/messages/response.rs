@@ -338,7 +338,7 @@ async fn a_provider_slower_than_the_timeout_fails_the_call(call: MessagesCall) {
     .await
     .expect_err("the call times out");
 
-    assert!(error.dispatched(), "{error:?}");
+    assert!(error.may_have_reached_provider(), "{error:?}");
     assert!(!error.is_request(), "{error:?}");
     assert_eq!(error.upstream_response(), None);
 }
@@ -492,6 +492,45 @@ fn a_body_that_does_not_parse_is_an_invalid_request(#[case] raw: Value) {
             .contains("invalid Anthropic messages request"),
         "{error:?}"
     );
+}
+
+const UNPARSED_SYSTEMS: [&str; 4] = [
+    r#"[{"type": "text", "text": "be terse"}, 5]"#,
+    r#"{"type": "text"}"#,
+    "5",
+    "true",
+];
+
+#[rstest]
+fn a_system_prompt_that_does_not_parse_is_kept_as_python_keeps_it(
+    #[values(0, 1, 2, 3)] system: usize,
+    #[values(
+        "anthropic/claude-sonnet-4-5",
+        "vertex_ai/claude-sonnet-4-5",
+        "azure_ai/claude-sonnet-4-5"
+    )]
+    model: &str,
+) {
+    let system: Value = serde_json::from_str(UNPARSED_SYSTEMS[system]).unwrap();
+    let body = object(json!({"model": model, "messages": [], "max_tokens": 16, "system": system}));
+    match messages_body(body) {
+        Err(error) => {
+            assert!(system.is_number() || system.is_boolean(), "{error:?}");
+            let text = litellm_error::Report::new(&error).to_string();
+            assert!(
+                text.contains("system must be a string or a list of content blocks"),
+                "{text}"
+            );
+        }
+        Ok(request) => {
+            assert!(
+                request
+                    .params
+                    .system
+                    .is_some_and(|system| system.as_known().is_none())
+            );
+        }
+    }
 }
 
 #[rstest]

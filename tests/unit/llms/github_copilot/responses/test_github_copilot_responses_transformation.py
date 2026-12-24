@@ -7,6 +7,9 @@ transformations for the Responses API.
 Source: litellm/llms/github_copilot/responses/transformation.py
 """
 
+from collections.abc import Callable
+from typing import Final
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
 
 import httpx
@@ -216,7 +219,7 @@ class TestGithubCopilotResponsesAPITransformation:
         config = GithubCopilotResponsesAPIConfig()
 
         # Create mock litellm_params with input attribute
-        mock_litellm_params = MagicMock()
+        mock_litellm_params = SimpleNamespace()
         mock_litellm_params.input = [
             {
                 "role": "user",
@@ -240,7 +243,7 @@ class TestGithubCopilotResponsesAPITransformation:
         config = GithubCopilotResponsesAPIConfig()
 
         # Create mock litellm_params with input attribute
-        mock_litellm_params = MagicMock()
+        mock_litellm_params = SimpleNamespace()
         mock_litellm_params.input = [
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "Hi"},
@@ -832,3 +835,125 @@ def test_transform_response_carries_upstream_usage():
     assert result.usage is not None
     assert result.usage.input_tokens == 9
     assert result.usage.output_tokens == 4
+
+
+_SESSION_TOKEN: Final = "user-copilot-token"
+_SESSION_AUTHORIZATION: Final = f"Bearer {_SESSION_TOKEN}"
+_CALLER_AUTHORIZATION: Final = " ".join(("Bearer", "caller-token"))
+_STORED_RESPONSE: Final[dict[str, object]] = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-6-luna",
+    "output": [],
+    "parallel_tool_calls": True,
+    "tool_choice": "auto",
+    "tools": [],
+}
+
+
+def _upstream_authorization_values(call: Callable[..., object], caller_header_name: str) -> list[str]:
+    """Every Authorization value the upstream receives when the caller sends its own bearer header."""
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.github_copilot.per_user_auth import GithubCopilotUserSession
+
+    seen: Final[list[httpx.Request]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith("/input_items"):
+            return httpx.Response(200, json={"object": "list", "data": [], "has_more": False})
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"id": "resp_1", "object": "response", "deleted": True})
+        return httpx.Response(200, json=_STORED_RESPONSE)
+
+    call(
+        extra_headers={caller_header_name: _CALLER_AUTHORIZATION},
+        github_copilot_user_session=GithubCopilotUserSession(
+            token=_SESSION_TOKEN, api_base="https://api.githubcopilot.com"
+        ),
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+    )
+    assert len(seen) == 1, seen
+    return seen[0].headers.get_list("authorization")
+
+
+@pytest.mark.parametrize("caller_header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda **kw: litellm.responses(model="github_copilot/gpt-6-luna", input="hi", **kw), id="create"),
+        pytest.param(
+            lambda **kw: litellm.compact_responses(model="github_copilot/gpt-6-luna", input="hi", **kw), id="compact"
+        ),
+        pytest.param(
+            lambda **kw: litellm.get_responses(response_id="resp_1", custom_llm_provider="github_copilot", **kw),
+            id="get",
+        ),
+        pytest.param(
+            lambda **kw: litellm.delete_responses(response_id="resp_1", custom_llm_provider="github_copilot", **kw),
+            id="delete",
+        ),
+        pytest.param(
+            lambda **kw: litellm.cancel_responses(response_id="resp_1", custom_llm_provider="github_copilot", **kw),
+            id="cancel",
+        ),
+        pytest.param(
+            lambda **kw: litellm.list_input_items(response_id="resp_1", custom_llm_provider="github_copilot", **kw),
+            id="list_input_items",
+        ),
+    ],
+)
+def test_caller_authorization_in_extra_headers_never_replaces_the_session_token_upstream(
+    call: Callable[..., object], caller_header_name: str
+) -> None:
+    assert _upstream_authorization_values(call, caller_header_name) == [_SESSION_AUTHORIZATION]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_header_name", ["Authorization", "authorization"])
+async def test_async_create_keeps_the_session_token_over_caller_authorization(caller_header_name: str) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.llms.github_copilot.per_user_auth import GithubCopilotUserSession
+
+    seen: Final[list[httpx.Request]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_STORED_RESPONSE)
+
+    await litellm.aresponses(
+        model="github_copilot/gpt-6-luna",
+        input="hi",
+        extra_headers={caller_header_name: _CALLER_AUTHORIZATION},
+        github_copilot_user_session=GithubCopilotUserSession(
+            token=_SESSION_TOKEN, api_base="https://api.githubcopilot.com"
+        ),
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(upstream)),
+    )
+    assert [request.headers.get_list("authorization") for request in seen] == [[_SESSION_AUTHORIZATION]]
+
+
+def test_pinning_the_session_token_leaves_other_caller_header_values_untouched() -> None:
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+    from litellm.llms.github_copilot.per_user_auth import GithubCopilotUserSession
+
+    seen: Final[list[httpx.Request]] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_STORED_RESPONSE)
+
+    litellm.responses(
+        model="github_copilot/gpt-6-luna",
+        input="hi",
+        extra_headers={"authorization": _CALLER_AUTHORIZATION, "x-caller-bytes": b"raw"},
+        github_copilot_user_session=GithubCopilotUserSession(
+            token=_SESSION_TOKEN, api_base="https://api.githubcopilot.com"
+        ),
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(upstream))),
+    )
+    assert [(r.headers.get_list("authorization"), r.headers["x-caller-bytes"]) for r in seen] == [
+        ([_SESSION_AUTHORIZATION], "raw")
+    ]

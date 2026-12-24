@@ -404,7 +404,7 @@ def test_mapped_baggage_tags_reach_spend_and_callbacks_but_not_requester_metadat
             ROUTE_PATHS[route],
             _inference_body(route, mapped.chat_model, f"baggage {tenant}", caller_tag),
             key=key,
-            headers={"baggage": f"service=a, tenant={tenant}"},
+            headers={"baggage": f"service=a, tenant={tenant}", "User-Agent": "python-httpx/1"},
         )
         assert response.status_code == 200, response.text
         assert len(mapped.provider.drain()) == 1
@@ -580,12 +580,12 @@ def _queue_chat(rig: Rig, baggage: str) -> httpx.Response:
 def test_queued_chat_runs_the_baggage_mapper_like_chat_completions(mapped: Rig) -> None:
     value: Final = uuid.uuid4().hex
     mapped.provider.drain()
-    missing_required: Final = _queue_chat(mapped, "entrypoint=a")
+    missing_required: Final = _queue_chat(mapped, "service=a")
     assert missing_required.status_code == 400, missing_required.text
     unbudgeted: Final = _queue_chat(mapped, f"budgeted={value},tenant={value}")
     assert unbudgeted.status_code == 400, unbudgeted.text
     assert mapped.provider.drain() == ()
-    admitted: Final = _queue_chat(mapped, f"entrypoint=a,tenant={value}")
+    admitted: Final = _queue_chat(mapped, f"service=a,tenant={value}")
     assert admitted.status_code == 200, admitted.text
     request_id: Final = string_value(JSON_OBJECT.validate_json(admitted.content)["id"])
     rows: Final = eventually(
@@ -598,8 +598,8 @@ def test_queued_chat_runs_the_baggage_mapper_like_chat_completions(mapped: Rig) 
 
 def test_spent_mapped_tag_budget_rejects_the_next_queued_request_before_the_provider(mapped: Rig) -> None:
     entry: Final = uuid.uuid4().hex
-    tag: Final = mapped.usecase_tag(entry)
-    baggage: Final = f"entrypoint={entry},tenant={entry}"
+    tag: Final = mapped.app_tag(entry)
+    baggage: Final = f"service={entry},tenant={entry}"
     with mapped.proxy.scenario() as scenario:
         mapped.proxy.post("/tag/new", {"name": tag, "max_budget": 0.0001})
         scenario.cleanups.callback(lambda: mapped.proxy.request("POST", "/tag/delete", {"name": tag}))
@@ -926,7 +926,7 @@ def test_mappings_saved_through_the_settings_endpoint_apply_on_every_worker_and_
         assert _worker_statuses(owned, rig, key) == frozenset((pid, 400) for pid in owned.worker_pids())
         tagged_key: Final = scenario.key()
         provider.drain()
-        admitted: Final = _chat(rig, tagged_key, f"tenant={marker}")
+        admitted: Final = _chat(rig, tagged_key, f"tenant={marker}", **{"User-Agent": "python-httpx/1"})
         assert admitted.status_code == 200, admitted.text
         assert len(provider.drain()) == 1
         assert _spend_tags(proxy, tagged_key) == {f"tenant-{marker}:{marker}"}
@@ -1005,7 +1005,7 @@ def test_plus_sign_rule_key_matches_either_wire_spelling_but_not_both(
     baggage: Final = ",".join(("service=a", *(f"{baggage_key}={value}" for baggage_key in baggage_keys)))
     with optional.proxy.scenario() as scenario:
         key: Final = scenario.key()
-        response: Final = _chat(optional, key, baggage)
+        response: Final = _chat(optional, key, baggage, **{"User-Agent": "python-httpx/1"})
         assert response.status_code == 200, response.text
         team_tags: Final = {optional.team_tag(value)} if maps_team else set()
         assert _spend_tags(optional.proxy, key) == {optional.exact_tag} | team_tags

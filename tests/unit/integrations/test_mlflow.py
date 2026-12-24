@@ -1,7 +1,8 @@
 import asyncio
 import json
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 # Adds the grandparent directory to sys.path to allow importing project modules
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import litellm
+from litellm.integrations.mlflow import MlflowLogger
 
 
 @pytest.mark.asyncio
@@ -165,6 +167,37 @@ def _mock_mlflow_modules():
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_mlflow_embedding_call_starts_embedding_span(use_async: bool) -> None:
+    mock_client = MagicMock()
+    trace_started = threading.Event()
+
+    def start_trace(*args: object, **kwargs: object) -> MagicMock:
+        trace_started.set()
+        return MagicMock()
+
+    mock_client.start_trace.side_effect = start_trace
+    modules = _mock_mlflow_modules()
+    modules["mlflow.tracking"].MlflowClient.return_value = mock_client
+    modules["mlflow.entities"].SpanType.LLM = "LLM"
+    modules["mlflow.entities"].SpanType.EMBEDDING = "EMBEDDING"
+    modules["mlflow"].get_current_active_span.return_value = None
+
+    with patch.dict("sys.modules", modules):
+        from litellm.integrations.mlflow import MlflowLogger
+
+        with patch.object(litellm, "callbacks", [MlflowLogger()]):
+            if use_async:
+                await litellm.aembedding(model="text-embedding-3-small", input=["hello"], mock_response=[0.1, 0.2])
+            else:
+                litellm.embedding(model="text-embedding-3-small", input=["hello"], mock_response=[0.1, 0.2])
+
+            assert await asyncio.to_thread(trace_started.wait, 5), "MLflow never started a trace for the embedding call"
+
+    assert mock_client.start_trace.call_args.kwargs["span_type"] == "EMBEDDING"
+
+
 def test_mlflow_stream_handler_uses_async_complete_response():
     modules = _mock_mlflow_modules()
     with patch.dict("sys.modules", modules):
@@ -268,3 +301,51 @@ def test_mlflow_end_span_or_trace_works_with_mlflow_2x_client():
             span=child_span, outputs="out", end_time_ns=1, status="OK"
         )
         assert client.ended_spans == [("req-2", "span-2")]
+
+
+_TEXT_PART: Final = {"type": "text", "text": "What is in this picture?"}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="}}
+_CALL_TIME: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("strip_files", "logged_content"),
+    [(True, [_TEXT_PART]), (False, [_TEXT_PART, _IMAGE_PART])],
+)
+def test_mlflow_trace_inputs_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip_files: bool, logged_content: list[dict[str, object]]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip_files)
+    modules: Final = _mock_mlflow_modules()
+    modules["mlflow"].get_current_active_span.return_value = None
+    with patch.dict("sys.modules", modules):
+        mlflow_logger: Final = MlflowLogger()
+        mlflow_logger.log_success_event(
+            {"messages": [{"role": "user", "content": [_TEXT_PART, _IMAGE_PART]}], "optional_params": {}},
+            None,
+            _CALL_TIME,
+            _CALL_TIME,
+        )
+
+    logged_messages: Final = [{"role": "user", "content": logged_content}]
+    assert mlflow_logger._client.start_trace.call_args.kwargs["inputs"] == {"messages": logged_messages}
+    chat_messages: Final = modules["mlflow.tracing.utils"].set_span_chat_messages.call_args.args[1]
+    assert chat_messages == logged_messages
+
+
+def test_mlflow_reads_optional_params_without_removing_them_for_the_next_logger() -> None:
+    optional_params = {"tools": [{"type": "function"}], "tool_choice": "auto", "user": "u1", "temperature": 0.2}
+    kwargs = {"messages": [{"role": "user", "content": "hi"}], "optional_params": dict(optional_params)}
+
+    with patch.dict("sys.modules", _mock_mlflow_modules()):
+        from litellm.integrations.mlflow import MlflowLogger
+
+        inputs = MlflowLogger()._construct_input(kwargs)
+
+    assert inputs == {
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function"}],
+        "tool_choice": "auto",
+        "user": "u1",
+    }
+    assert kwargs["optional_params"] == optional_params

@@ -6,12 +6,12 @@ import { useFieldArray, useWatch, type UseFormReturn } from "react-hook-form";
 import { ChevronDown, CircleAlert, Minus, Plus } from "lucide-react";
 
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { isProxyAdminRole } from "@/utils/roles";
 import { ALL_TEAM_MODELS, type ProjectFormValues, type ProjectSubmitValues } from "./projectFormSchema";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import { Team } from "@/components/key_team_helpers/key_list";
 import { fetchTeamModels } from "@/components/organisms/create_key_button";
 import { getModelDisplayName } from "@/components/key_team_helpers/fetch_available_models_team_key";
-import { getGuardrailsList } from "@/components/networking";
 import { TagsInput } from "@/app/(dashboard)/guardrails/_components/content_filter/TagsInput";
 import { Alert, AlertTitle } from "@/components/shared/Alert";
 import { SearchSelect } from "@/components/shared/SearchSelect";
@@ -26,6 +26,7 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { teamsUserCanAssign } from "@/utils/roles";
+import { useGuardrailList } from "@/app/(dashboard)/hooks/guardrails/useGuardrailList";
 
 const toOptionalNumber = (raw: string): number | undefined => {
   if (raw.trim() === "") return undefined;
@@ -44,11 +45,12 @@ export type { ProjectFormValues } from "./projectFormSchema";
 export function ProjectBaseForm({ form, advancedOpen, onAdvancedOpenChange }: ProjectBaseFormProps) {
   const { t } = useTranslation();
   const { accessToken, userId, userRole } = useAuthorized();
+  const canEditBatchLimit = isProxyAdminRole(userRole ?? "");
   const { data: teams } = useTeams();
 
   const [selectedTeam, setSelectedTeam] = useState<Team | null>(null);
   const [modelsToPick, setModelsToPick] = useState<string[]>([]);
-  const [guardrailsList, setGuardrailsList] = useState<string[]>([]);
+  const guardrailsList = useGuardrailList(accessToken).names;
 
   const modelLimits = useFieldArray({ control: form.control, name: "modelLimits" });
   const metadata = useFieldArray({ control: form.control, name: "metadata" });
@@ -58,24 +60,11 @@ export function ProjectBaseForm({ form, advancedOpen, onAdvancedOpenChange }: Pr
     rpm: undefined,
     itpm: undefined,
     otpm: undefined,
+    batchEnqueuedTokens: undefined,
   };
 
   const teamIdValue = useWatch({ control: form.control, name: "team_id" });
   const isBlocked = useWatch({ control: form.control, name: "isBlocked" });
-
-  useEffect(() => {
-    const fetchGuardrails = async () => {
-      if (!accessToken) return;
-      try {
-        const response = await getGuardrailsList(accessToken);
-        const names = response.guardrails.map((g: { guardrail_name: string }) => g.guardrail_name);
-        setGuardrailsList(names);
-      } catch (error) {
-        console.error("Failed to fetch guardrails:", error);
-      }
-    };
-    fetchGuardrails();
-  }, [accessToken]);
 
   useEffect(() => {
     if (teamIdValue && teams) {
@@ -292,7 +281,7 @@ export function ProjectBaseForm({ form, advancedOpen, onAdvancedOpenChange }: Pr
           {modelLimits.fields.map((field, index) => (
             <div
               key={field.id}
-              className="mb-2 grid grid-cols-1 items-start gap-2 sm:grid-cols-2 xl:grid-cols-[minmax(0,2fr)_repeat(4,minmax(0,1fr))_auto]"
+              className="mb-2 grid grid-cols-1 items-start gap-2 sm:grid-cols-2 xl:grid-cols-[minmax(0,2fr)_repeat(5,minmax(0,1fr))_auto]"
             >
               <FormField
                 control={form.control}
@@ -371,6 +360,25 @@ export function ProjectBaseForm({ form, advancedOpen, onAdvancedOpenChange }: Pr
                     type="number"
                     min={0}
                     placeholder={t("projects.form.modelLimits.otpm")}
+                    value={value ?? ""}
+                    onChange={(event) => onChange(toOptionalNumber(event.target.value))}
+                  />
+                )}
+              </FormField>
+              <FormField
+                control={form.control}
+                name={`modelLimits.${index}.batchEnqueuedTokens`}
+                label={t("projects.form.modelLimits.batchEnqueuedTokens")}
+              >
+                {({ ref, value, onChange, ...control }) => (
+                  <Input
+                    {...control}
+                    ref={ref}
+                    type="number"
+                    min={1}
+                    step={1}
+                    disabled={!canEditBatchLimit}
+                    placeholder={t("projects.form.modelLimits.batchEnqueuedTokens")}
                     value={value ?? ""}
                     onChange={(event) => onChange(toOptionalNumber(event.target.value))}
                   />

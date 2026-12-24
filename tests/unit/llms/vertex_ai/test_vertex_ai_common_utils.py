@@ -2,7 +2,8 @@ import copy
 import json
 import threading
 import time
-from collections.abc import Iterator, Mapping
+import tracemalloc
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from enum import Enum
 from functools import reduce
@@ -25,20 +26,28 @@ from litellm.llms.vertex_ai.common_utils import (
     _JSON_SCHEMA_SEARCH_BUDGET,
     _MAX_JSON_SCHEMA_HOISTS_PER_PATH,
     _GEMINI_MAX_JSON_SCHEMA_DEPTH,
+    MAX_ANYOF_MERGE_GROWTH_BYTES,
+    GeminiRowFlag,
+    VertexAITokenCounter,
     _fix_enum_types,
     build_json_schema,
     build_vertex_schema,
     convert_anyof_null_to_nullable,
     convert_vertex_datetime_to_openai_datetime,
+    gemini_row_flag,
     get_vertex_location_from_url,
     get_vertex_project_id_from_url,
+    enums_fit,
     get_vertex_url,
+    has_const,
+    needs_parameters_json_schema,
+    parameters_json_schema_for,
     pop_vertex_request_labels,
     set_schema_property_ordering,
     supports_response_json_schema,
     validate_vertex_location,
     vertex_request_labels_from_litellm_params,
-    VertexAITokenCounter,
+    with_forced_bare_root_unions_on_parameters,
 )
 from litellm.llms.vertex_ai.count_tokens import handler as vertex_count_tokens_handler
 from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
@@ -76,6 +85,7 @@ async def test_vertex_gemini_rejects_non_text_system_blocks_before_request(
         "codestral-2501",
         "openai/gpt-oss-120b-maas",
         "google/gemma-4-26b-a4b-it-maas",
+        "meta/muse-spark-1.3",
     ),
 )
 async def test_vertex_partner_model_without_an_inference_matching_count_answers_400_naming_the_model(
@@ -222,6 +232,25 @@ async def test_vertex_gemini_count_rejects_a_non_string_tool_result_text_without
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("text", (None, 5))
+async def test_vertex_gemini_count_rejects_a_non_string_user_text_without_request(text: JsonValue) -> None:
+    with _vertex_count_tokens_peer(200) as peer:
+        result: Final = await VertexAITokenCounter().count_tokens(
+            model_to_use="gemini-2.5-flash",
+            messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "text", "text": text}]}],
+            contents=None,
+            deployment=_VERTEX_DEPLOYMENT,
+            request_model="vertex_ai/gemini-2.5-flash",
+            messages_format="anthropic",
+        )
+
+    assert result is not None
+    assert (result.error, result.status_code) == (True, 400)
+    assert result.error_message == "messages.0.content.1.text: Input should be a valid string"
+    assert peer.requests == ()
+
+
+@pytest.mark.asyncio
 async def test_vertex_gemini_count_leaves_out_a_numeric_tool_result_text_when_the_deployment_drops_params() -> None:
     with _vertex_count_tokens_peer(200) as peer:
         result: Final = await VertexAITokenCounter().count_tokens(
@@ -304,6 +333,37 @@ async def test_vertex_gemini_count_applies_the_context_edits_inference_applies()
     assert result.total_tokens == 37
     assert len(peer.requests) == 1
     assert peer.requests[0].content.decode().count(_TOOL_OUTPUT) == 1
+
+
+@pytest.mark.asyncio
+async def test_vertex_gemini_count_sends_a_union_root_tool_as_parameters_since_vertex_counts_only_that_field() -> None:
+    with _vertex_count_tokens_peer(200) as peer:
+        result: Final = await VertexAITokenCounter().count_tokens(
+            model_to_use="gemini-2.5-flash",
+            messages=[{"role": "user", "content": "Look up Atlas."}],
+            contents=None,
+            deployment=_VERTEX_DEPLOYMENT,
+            request_model="vertex_ai/gemini-2.5-flash",
+            tools=[
+                {
+                    "name": "lookup",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                        "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+                    },
+                }
+            ],
+            messages_format="anthropic",
+        )
+
+    assert result is not None
+    assert result.total_tokens == 37
+    sent_tools: Final = _JSON_BODY.validate_json(peer.requests[0].content)["tools"]
+    assert isinstance(sent_tools, list) and isinstance(sent_tools[0], dict)
+    declarations: Final = sent_tools[0]["functionDeclarations"]
+    assert isinstance(declarations, list) and isinstance(declarations[0], dict)
+    assert ("parameters" in declarations[0], "parametersJsonSchema" in declarations[0]) == (True, False)
 
 
 @pytest.mark.parametrize("location", ["us", "eu", "us-central1", "europe-west1", "global"])
@@ -595,12 +655,120 @@ async def test_get_supports_system_message():
         ("gemini-3-flash-preview", True),
         ("gemini-123-pro", True),
         ("vertex_ai/gemini-3.1-pro-preview", True),
+        ("gemini-1.0-pro-vision", False),
+        ("gemini-pro", False),
+        ("gemini-pro-vision", False),
+        ("gemini-flash-latest", False),
+        ("gemini-unnumbered-name", True),
+        ("gemini/gemini-unnumbered-name", True),
+        ("gemini/1234567890", False),
     ],
 )
 def test_supports_response_json_schema(model: str, expected: bool):
-    """Test supports_response_json_schema correctly detects Gemini 2.0+ model names"""
+    """Every Gemini name newer than 1.x takes responseJsonSchema, whether or not it carries a generation number"""
 
     assert supports_response_json_schema(model) == expected
+
+
+_GEMINI_ROW_FLAGS: Final = (
+    "gemini_supports_function_call_id",
+    "gemini_supports_penalty_parameters",
+    "gemini_uses_thinking_level",
+    "gemini_supports_integer_enums",
+    "gemini_requires_thought_signature",
+    "gemini_uses_v1alpha_api",
+    "gemini_supports_response_json_schema",
+)
+
+
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("model", ["gemini-flash-custom", "gemini-3-custom"])
+@pytest.mark.parametrize("row_value", [True, False])
+def test_gemini_row_flag_wins_over_what_the_model_name_implies(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, model: str, row_value: bool
+) -> None:
+    from_name: Final = gemini_row_flag(model, key)
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {key: row_value})
+
+    assert (gemini_row_flag(model, key), gemini_row_flag(f"{model}-unlisted", key)) == (row_value, from_name)
+
+
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("row_value", [True, False])
+def test_gemini_row_flag_keeps_the_name_answer_for_an_alias_of_a_flagged_row(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, row_value: bool
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+
+    target, alias = "gemini/gemini-3-custom", "gemini/custom-latest"
+    from_name: Final = gemini_row_flag(alias, key)
+    row: Final = AliasedCostEntry({key: row_value}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert (gemini_row_flag(target, key), gemini_row_flag(alias, key)) == (row_value, from_name)
+
+
+@pytest.mark.parametrize("key", _GEMINI_ROW_FLAGS)
+@pytest.mark.parametrize("row_value", [True, False])
+def test_a_custom_row_seeded_from_a_flagged_row_takes_its_gemini_row_flags(
+    monkeypatch: pytest.MonkeyPatch, key: GeminiRowFlag, row_value: bool
+) -> None:
+    base, custom = "gemini-2.5-flash", "vertex_ai/gemini-2.5-flash-001"
+    monkeypatch.setitem(litellm.model_cost, base, {**litellm.model_cost[base], key: row_value})
+    monkeypatch.setitem(litellm.model_cost, custom, {})
+    del litellm.model_cost[custom]
+
+    litellm.register_model({custom: {"input_cost_per_token": 1e-6}})
+
+    assert (
+        litellm.model_cost[custom].get(key),
+        gemini_row_flag(custom, key, custom_llm_provider="vertex_ai"),
+    ) == (row_value, row_value)
+
+
+@pytest.mark.parametrize("row_value", [True, False])
+def test_a_route_that_wraps_ai_studio_reads_the_ai_studio_row_flag(
+    monkeypatch: pytest.MonkeyPatch, row_value: bool
+) -> None:
+    model, key = "gemini-custom-flash", "gemini_uses_thinking_level"
+    monkeypatch.setitem(litellm.model_cost, f"gemini/{model}", {key: row_value})
+    monkeypatch.setitem(litellm.model_cost, f"vertex_ai/{model}", {key: not row_value})
+
+    assert (
+        gemini_row_flag(model, key, custom_llm_provider="opencode_go"),
+        gemini_row_flag(model, key, custom_llm_provider="gemini"),
+        gemini_row_flag(model, key, custom_llm_provider="vertex_ai_beta"),
+    ) == (row_value, row_value, not row_value)
+
+
+@pytest.mark.parametrize("route", ["vertex_ai", "gemini"])
+@pytest.mark.parametrize(
+    "uses_thinking_level, expected",
+    [
+        (True, {"thinkingLevel": "low", "includeThoughts": True}),
+        (False, {"thinkingBudget": 1024, "includeThoughts": True}),
+    ],
+)
+def test_reasoning_effort_is_sent_in_the_thinking_shape_the_called_provider_row_declares(
+    monkeypatch: pytest.MonkeyPatch, route: str, uses_thinking_level: bool, expected: Mapping[str, object]
+) -> None:
+    from litellm.llms.gemini.chat.transformation import GoogleAIStudioGeminiConfig
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    model: Final = "gemini-flash-custom" if uses_thinking_level else "gemini-3-custom"
+    other_route: Final = "gemini" if route == "vertex_ai" else "vertex_ai"
+    monkeypatch.setitem(litellm.model_cost, f"{route}/{model}", {"gemini_uses_thinking_level": uses_thinking_level})
+    monkeypatch.setitem(
+        litellm.model_cost, f"{other_route}/{model}", {"gemini_uses_thinking_level": not uses_thinking_level}
+    )
+    config: Final = VertexGeminiConfig() if route == "vertex_ai" else GoogleAIStudioGeminiConfig()
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "low"}, optional_params={}, model=model, drop_params=False
+    )
+
+    assert optional_params["thinkingConfig"] == expected
 
 
 def test_set_schema_property_ordering_with_excessive_nesting():
@@ -1216,28 +1384,9 @@ def test_convert_schema_types_type_array_conversion():
         "$schema": "http://json-schema.org/draft-07/schema#",
     }
 
-    # Apply the transformation
-    _convert_schema_types(input_schema)
+    converted, _ = _convert_schema_types(input_schema)
 
-    # Verify the transformation
-    assert input_schema == expected_output
-
-    # Verify specific transformations:
-    # 1. Root level type converted to uppercase
-    assert input_schema["type"] == "object"
-
-    # 2. Type array converted to anyOf format
-    assert "anyOf" in input_schema["properties"]["studio"]
-    assert "type" not in input_schema["properties"]["studio"]
-
-    # 3. Individual types in anyOf are uppercase
-    anyof_types = input_schema["properties"]["studio"]["anyOf"]
-    assert anyof_types[0]["type"] == "string"
-    assert anyof_types[1]["type"] == "number"
-
-    # 4. Other properties preserved
-    assert input_schema["properties"]["studio"]["description"] == "The studio ID or name"
-    assert input_schema["required"] == ["studio"]
+    assert converted == expected_output
 
 
 def test_fix_enum_empty_strings():
@@ -1555,6 +1704,62 @@ def test_fix_enum_types():
     assert input_schema["properties"]["enabled"]["type"] == "boolean"
 
 
+@pytest.mark.parametrize(
+    ("owner", "expected_owner"),
+    [
+        ({"enum": ["alice", "bob"]}, {"enum": ["alice", "bob"], "type": "string"}),
+        (
+            {"description": "Who owns it", "enum": ["alice", "bob"]},
+            {"description": "Who owns it", "enum": ["alice", "bob"], "type": "string"},
+        ),
+        (
+            {"type": "array", "items": {"enum": ["alice", "bob"]}},
+            {"type": "array", "items": {"enum": ["alice", "bob"], "type": "string"}},
+        ),
+        (
+            {"anyOf": [{"enum": ["alice", "bob"]}, {"type": "number"}]},
+            {"anyOf": [{"enum": ["alice", "bob"], "type": "string"}, {"type": "number"}]},
+        ),
+        ({"enum": ["alice", ""]}, {"enum": ["alice", None], "type": "string"}),
+        ({"enum": ["alice"], "properties": {}}, {"type": "object"}),
+        (
+            {"enum": ["alice"], "properties": {"name": {"type": "string"}}},
+            {"type": "object", "properties": {"name": {"type": "string"}}},
+        ),
+        ({"enum": [1, 2]}, {"type": "object"}),
+        ({"enum": ["alice", 1]}, {"type": "object"}),
+        ({"enum": ["alice", None]}, {"enum": ["alice", None], "type": "string"}),
+        ({"enum": [None]}, {"type": "object"}),
+        ({"enum": []}, {"type": "object"}),
+    ],
+    ids=[
+        "string-enum",
+        "string-enum-with-description",
+        "string-enum-in-array-items",
+        "string-enum-on-an-any-of-branch",
+        "string-enum-with-an-empty-string",
+        "string-enum-beside-empty-properties-stays-an-object",
+        "string-enum-beside-properties-stays-an-object",
+        "integer-enum-stays-untyped",
+        "mixed-enum-stays-untyped",
+        "string-enum-with-null",
+        "null-only-enum-stays-untyped",
+        "empty-enum-stays-untyped",
+    ],
+)
+def test_build_vertex_schema_keeps_a_string_enum_that_declares_no_type(
+    owner: dict[str, JsonValue], expected_owner: dict[str, JsonValue]
+) -> None:
+    sent: Final = build_vertex_schema({"type": "object", "properties": {"owner": owner}})
+
+    assert sent == {"type": "object", "properties": {"owner": expected_owner}}, sent
+
+
+def test_build_vertex_schema_keeps_tool_parameters_an_object_when_the_root_is_an_untyped_string_enum() -> None:
+    sent: Final = build_vertex_schema({"enum": ["alice", "bob"]})
+
+    assert sent == {"type": "object"}, sent
+
 
 def test_build_vertex_schema_sends_integer_enum_as_string_values():
     """An integer enum tool parameter reaches Gemini as INTEGER with string values and no enum format."""
@@ -1636,6 +1841,373 @@ def test_map_function_keeps_integer_enum_when_tools_are_reused():
     assert sent[0] == sent[1]
 
 
+@pytest.mark.parametrize(
+    ("parameters", "expected"),
+    [
+        (
+            {"type": "object", "properties": {"kinds": {"type": "array", "items": {"const": "card"}}}},
+            {
+                "type": "object",
+                "properties": {"kinds": {"type": "array", "items": {"type": "string", "enum": ["card"]}}},
+            },
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"kind": {"anyOf": [{"const": "card", "type": "string"}, {"type": "null"}]}},
+            },
+            {
+                "type": "object",
+                "properties": {"kind": {"anyOf": [{"type": "string", "enum": ["card"], "nullable": True}]}},
+            },
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"payment": {"$ref": "#/$defs/Card"}},
+                "$defs": {"Card": {"type": "object", "properties": {"kind": {"const": "card"}}, "required": ["kind"]}},
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "payment": {
+                        "type": "object",
+                        "properties": {"kind": {"type": "string", "enum": ["card"]}},
+                        "required": ["kind"],
+                    }
+                },
+            },
+        ),
+        (
+            {"type": "object", "properties": {"code": {"type": "string", "const": 7}}},
+            {"type": "object", "properties": {"code": {"type": "string"}}},
+        ),
+        (
+            {"type": "object", "properties": {"kind": {"type": ["string", "null"], "const": "card"}}},
+            {"type": "object", "properties": {"kind": {"type": "string", "enum": ["card"]}}},
+        ),
+        (
+            {"type": "object", "properties": {"note": {"type": "string", "const": ""}}},
+            {"type": "object", "properties": {"note": {"type": "string"}}},
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"kind": {"anyOf": [{"type": "string"}, {"type": "null"}], "const": "card"}},
+            },
+            {"type": "object", "properties": {"kind": {"anyOf": [{"type": "string", "enum": ["card"]}]}}},
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"kind": {"anyOf": [{"type": "string"}, {"type": "integer"}], "const": "card"}},
+            },
+            {"type": "object", "properties": {"kind": {"anyOf": [{"type": "string", "enum": ["card"]}]}}},
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"kind": {"anyOf": [{"const": "card"}, {"const": "bank"}], "const": "bank"}},
+            },
+            {"type": "object", "properties": {"kind": {"anyOf": [{"type": "string", "enum": ["bank"]}]}}},
+        ),
+        (
+            {"type": "object", "properties": {"note": {"const": ""}}},
+            {"type": "object", "properties": {"note": {"type": "string"}}},
+        ),
+    ],
+    ids=[
+        "items",
+        "any-of-branch",
+        "ref-to-defs",
+        "const-the-type-cannot-hold",
+        "nullable-type-list",
+        "empty-string",
+        "const-beside-any-of",
+        "const-beside-mixed-type-any-of",
+        "const-beside-branches-with-other-consts",
+        "typeless-empty-string",
+    ],
+)
+def test_build_vertex_schema_pins_a_nested_const_as_a_one_value_enum(
+    parameters: dict[str, JsonValue], expected: dict[str, JsonValue]
+) -> None:
+    assert build_vertex_schema(parameters) == expected
+
+
+_PINNED_CARD: Final = {"type": "string", "enum": ["card"]}
+
+
+_SUBSCHEMA_PLACES: Final[tuple[Callable[[JsonValue], dict[str, JsonValue]], ...]] = (
+    lambda schema: {"type": "object", "properties": {"kind": schema}},
+    lambda schema: {"type": "object", "patternProperties": {"^kind$": schema}},
+    lambda schema: {"type": "object", "additionalProperties": schema},
+    lambda schema: {"$ref": "#/$defs/Kind", "$defs": {"Kind": schema}},
+    lambda schema: {"$ref": "#/definitions/Kind", "definitions": {"Kind": schema}},
+    lambda schema: {"type": "array", "items": schema},
+    lambda schema: {"type": "array", "items": [schema]},
+    lambda schema: {"type": "array", "prefixItems": [schema]},
+    lambda schema: {"type": "array", "contains": schema},
+    lambda schema: {"not": schema},
+    lambda schema: {"anyOf": [schema]},
+    lambda schema: {"oneOf": [schema]},
+    lambda schema: {"allOf": [schema]},
+)
+
+
+@pytest.mark.parametrize(
+    "place",
+    _SUBSCHEMA_PLACES,
+    ids=[
+        "properties",
+        "pattern-properties",
+        "additional-properties",
+        "defs",
+        "definitions",
+        "items",
+        "items-list",
+        "prefix-items",
+        "contains",
+        "not",
+        "any-of",
+        "one-of",
+        "all-of",
+    ],
+)
+def test_build_json_schema_pins_a_const_in_every_subschema_keyword(
+    place: Callable[[JsonValue], dict[str, JsonValue]],
+) -> None:
+    assert build_json_schema(place({"const": "card"})) == place(_PINNED_CARD)
+
+
+def _payment_union(other: JsonValue) -> dict[str, JsonValue]:
+    return {"anyOf": [{"type": "object", "properties": {"kind": {"const": "card"}, "other": other}}]}
+
+
+@pytest.mark.parametrize(
+    "build",
+    [build_json_schema, parameters_json_schema_for],
+    ids=["response-json-schema", "parameters-json-schema"],
+)
+@pytest.mark.parametrize(
+    ("other", "expected_other"),
+    [
+        ({"type": "object", "default": {"const": "bank"}}, {"type": "object", "default": {"const": "bank"}}),
+        ({"type": "object", "examples": [{"const": "bank"}]}, {"type": "object", "examples": [{"const": "bank"}]}),
+        ({"type": "object", "properties": {"const": True}}, {"type": "object", "properties": {"const": True}}),
+        ({"const": None}, {"const": None}),
+        ({"const": {"kind": "bank"}}, {"const": {"kind": "bank"}}),
+        ({"const": ["bank"]}, {"const": ["bank"]}),
+        ({"const": "bank", "type": ["string", "null"]}, {"type": "string", "enum": ["bank"]}),
+        ({"const": 7.0, "type": "integer"}, {"type": "integer", "enum": [7]}),
+        ({"const": 7.0, "type": "number"}, {"type": "number", "enum": [7.0]}),
+        ({"const": ""}, {"type": "string", "enum": [""]}),
+        ({"const": 2**53}, {"const": 2**53}),
+        ({"const": 1e16, "type": "integer"}, {"const": 1e16, "type": "integer"}),
+        (
+            {"anyOf": [{"type": "string"}, {"type": "null"}], "const": "bank"},
+            {"anyOf": [{"type": "string", "enum": ["bank"]}]},
+        ),
+        (
+            {"anyOf": [{"type": "string"}, {"type": "integer"}], "const": "bank"},
+            {"anyOf": [{"type": "string", "enum": ["bank"]}]},
+        ),
+        (
+            {"anyOf": [{"type": "integer"}, {"type": "null"}], "const": "bank"},
+            {"anyOf": [{"type": "integer"}, {"type": "null"}], "const": "bank"},
+        ),
+        ({"oneOf": [{"type": "string"}], "const": "bank"}, {"oneOf": [{"type": "string", "enum": ["bank"]}]}),
+        ({"const": 7, "type": "number"}, {"type": "number", "enum": [7]}),
+        ({"const": "bank", "type": "STRING"}, {"type": "STRING", "enum": ["bank"]}),
+        ({"const": 7, "type": "string"}, {"const": 7, "type": "string"}),
+        ({"const": "7", "type": ["integer", "null"]}, {"const": "7", "type": ["integer", "null"]}),
+    ],
+    ids=[
+        "default",
+        "examples",
+        "property-named-const",
+        "null-const",
+        "object-const",
+        "array-const",
+        "typed-const",
+        "whole-float-const-under-integer",
+        "whole-float-const-under-number",
+        "empty-string-const",
+        "integer-const-past-exact-range",
+        "whole-float-const-past-exact-range",
+        "const-beside-any-of",
+        "const-beside-mixed-type-any-of",
+        "const-no-branch-holds",
+        "const-beside-one-of",
+        "integer-const-under-number",
+        "upper-case-type",
+        "const-the-type-cannot-hold",
+        "const-no-listed-type-holds",
+    ],
+)
+def test_json_schema_builders_pin_only_scalar_consts_their_declared_type_can_hold(
+    build: Callable[[dict[str, JsonValue]], Mapping[str, JsonValue] | None],
+    other: JsonValue,
+    expected_other: JsonValue,
+) -> None:
+    assert build(_payment_union(other)) == {
+        "anyOf": [{"type": "object", "properties": {"kind": _PINNED_CARD, "other": expected_other}}]
+    }
+
+
+@pytest.mark.parametrize("build", [build_vertex_schema, build_json_schema], ids=["parameters", "response-json-schema"])
+def test_schema_builders_keep_a_const_out_of_a_branch_another_property_shares(
+    build: Callable[[dict[str, JsonValue]], dict[str, object]],
+) -> None:
+    shared: Final[dict[str, JsonValue]] = {"type": "string"}
+    sent: Final[dict[str, JsonValue]] = {
+        "type": "object",
+        "properties": {"kind": {"anyOf": [shared, {"type": "null"}], "const": "card"}, "memo": shared},
+    }
+
+    assert build(sent)["properties"] == {"kind": {"anyOf": [_PINNED_CARD]}, "memo": {"type": "string"}}
+
+
+def _kind_beside_a_leaf_at_depth(kind: JsonValue, depth: int, leaf: JsonValue) -> dict[str, JsonValue]:
+    nested: Final = reduce(lambda inner, _: {"type": "object", "properties": {"next": inner}}, range(depth - 1), leaf)
+    return {"type": "object", "properties": {"kind": kind, "next": nested}}
+
+
+@pytest.mark.parametrize(
+    ("depth", "expected_leaf"),
+    [(DEFAULT_MAX_RECURSE_DEPTH, _PINNED_CARD), (DEFAULT_MAX_RECURSE_DEPTH + 1, {"const": "card"})],
+    ids=["at-the-cap", "past-the-cap"],
+)
+def test_build_json_schema_pins_consts_down_to_the_recursion_cap_and_sends_deeper_ones_as_given(
+    depth: int, expected_leaf: JsonValue
+) -> None:
+    sent: Final = _kind_beside_a_leaf_at_depth({"const": "card"}, depth, {"const": "card"})
+
+    assert build_json_schema(sent) == _kind_beside_a_leaf_at_depth(_PINNED_CARD, depth, expected_leaf)
+
+
+_OBJECT_BRANCH: Final = {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}
+_DEEP_ROOT_REF_CHAIN_LENGTH: Final = 3000
+
+
+def _deep_root_ref_chain(end: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    links: Final = {f"d{i}": {"$ref": f"#/$defs/d{i + 1}"} for i in range(_DEEP_ROOT_REF_CHAIN_LENGTH)}
+    return {"$ref": "#/$defs/d0", "$defs": {**links, f"d{_DEEP_ROOT_REF_CHAIN_LENGTH}": end}}
+
+
+@pytest.mark.parametrize(
+    ("parameters", "expected"),
+    [
+        ({"type": "object", "properties": {"a": {"type": "string"}}}, False),
+        ({"type": "OBJECT", "properties": {"a": {"type": "string"}}}, False),
+        ({"properties": {"a": {"type": "string"}}}, False),
+        ({"type": "object", "properties": {"a": {"anyOf": [{"type": "string"}, {"type": "null"}]}}}, False),
+        ({"$ref": "#/$defs/Lookup", "$defs": {"Lookup": _OBJECT_BRANCH}}, False),
+        ({"$ref": "#/$defs/Missing", "$defs": {"Lookup": {"anyOf": [_OBJECT_BRANCH]}}}, False),
+        ({"$ref": "#/definitions/Lookup", "definitions": {"Lookup": {"anyOf": [_OBJECT_BRANCH]}}}, False),
+        ({"type": "object", "anyOf": [{"required": ["a"]}]}, True),
+        ({"anyOf": [_OBJECT_BRANCH]}, True),
+        ({"oneOf": [_OBJECT_BRANCH]}, True),
+        ({"allOf": [_OBJECT_BRANCH]}, True),
+        ({"type": ["object", "null"], "properties": {"a": {"type": "string"}}}, True),
+        ({"type": "string"}, True),
+        ({"$ref": "#/$defs/Lookup", "$defs": {"Lookup": {"anyOf": [_OBJECT_BRANCH]}}}, True),
+        ({"$ref": "#/$defs/Lookup", "$defs": {"Lookup": {"type": ["object", "null"]}}}, True),
+        ({"type": ["object"], "properties": {"a": {"type": "string"}}}, False),
+        ({"$ref": "#/$defs/Lookup", "$defs": {"Lookup": {"type": ["OBJECT"]}}}, False),
+        ({"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"anyOf": [_OBJECT_BRANCH]}}}, True),
+        ({"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#/$defs/B"}, "B": _OBJECT_BRANCH}}, False),
+        ({"$ref": "#/$defs/Lookup", "anyOf": [{"required": ["a"]}], "$defs": {"Lookup": _OBJECT_BRANCH}}, True),
+        (
+            {
+                "$ref": "#/$defs/A",
+                "$defs": {"A": {"$ref": "#/$defs/B", "oneOf": [_OBJECT_BRANCH]}, "B": _OBJECT_BRANCH},
+            },
+            True,
+        ),
+        ({"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}}}, False),
+        (
+            {
+                "$ref": "#/$defs/A",
+                "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A", "anyOf": [_OBJECT_BRANCH]}},
+            },
+            False,
+        ),
+        (
+            {
+                "$ref": "#/$defs/A",
+                "anyOf": [{"required": ["a"]}],
+                "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}},
+            },
+            False,
+        ),
+        (_deep_root_ref_chain({"anyOf": [_OBJECT_BRANCH]}), True),
+        (_deep_root_ref_chain(_OBJECT_BRANCH), False),
+    ],
+    ids=[
+        "object",
+        "uppercase-object",
+        "untyped-properties",
+        "union-inside-a-property",
+        "root-ref-to-object",
+        "root-ref-to-missing-def",
+        "root-ref-into-definitions",
+        "object-with-any-of",
+        "root-any-of",
+        "root-one-of",
+        "root-all-of",
+        "type-list",
+        "non-object-type",
+        "root-ref-to-union",
+        "root-ref-to-type-list",
+        "single-object-type-list",
+        "root-ref-to-single-object-type-list",
+        "chained-root-ref-to-union",
+        "chained-root-ref-to-object",
+        "root-ref-to-object-beside-a-union",
+        "chained-root-ref-through-a-union-to-object",
+        "cyclic-root-ref",
+        "cyclic-root-ref-through-a-union",
+        "cyclic-root-ref-beside-a-union",
+        "deep-root-ref-chain-to-union",
+        "deep-root-ref-chain-to-object",
+    ],
+)
+def test_needs_parameters_json_schema(parameters: Mapping[str, JsonValue], expected: bool) -> None:
+    assert needs_parameters_json_schema(parameters) is expected
+
+
+def _missing_root_ref(size: int) -> Mapping[str, JsonValue]:
+    return {"$ref": "#/$defs/" + "m" * size, "$defs": {f"d{i}": {} for i in range(size // 16)}}
+
+
+def _long_named_root_ref_cycle(size: int) -> Mapping[str, JsonValue]:
+    first, second = "a" * size, "b" * size
+    fillers: Final = {f"d{i}": {"type": "string"} for i in range(size // 16)}
+    cycle: Final = {first: {"$ref": f"#/$defs/{second}"}, second: {"$ref": f"#/$defs/{first}"}}
+    return {"$ref": f"#/$defs/{first}", "$defs": {**cycle, **fillers}}
+
+
+def _root_ref_cost(parameters: Mapping[str, JsonValue]) -> float:
+    def once() -> float:
+        started: Final = time.perf_counter()
+        needs_parameters_json_schema(parameters)
+        return time.perf_counter() - started
+
+    return min(once() for _ in range(3))
+
+
+@pytest.mark.parametrize("build", [_missing_root_ref, _long_named_root_ref_cycle], ids=["missing-ref", "ref-cycle"])
+def test_needs_parameters_json_schema_stays_linear_on_long_refs_and_many_defs(
+    build: Callable[[int], Mapping[str, JsonValue]],
+) -> None:
+    """Tool parameters are caller-controlled, so 4x longer refs with 4x more $defs must not cost 16x.
+    Comparing two sizes keeps this honest on a slow box, and the quadratic walk this replaced grew 13x to 16x."""
+    growth: Final = _root_ref_cost(build(256 * 1024)) / _root_ref_cost(build(64 * 1024))
+
+    assert growth < 10.0, f"cost grew {growth:.1f}x for 4x the input"
+
+
 class _Priority(int, Enum):
     LOW = 1
     HIGH = 3
@@ -1669,6 +2241,7 @@ def test_fix_enum_types_sends_only_integer_enums_gemini_accepts(
 
     assert schema.get("enum") == expected_enum
     assert "format" not in schema
+
 
 def test_get_token_url():
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
@@ -1865,7 +2438,9 @@ async def test_vertex_claude_count_forwards_the_context_edits_and_beta_vertex_in
     fake_http_client: Final = FakeHttpClient()
     spec: Final[dict[str, JsonValue]] = {"edits": [{"type": edit_type}]}
     application_default_credentials: Final = MagicMock(token="fake-token", valid=True, expiry=None)
-    monkeypatch.setattr("google.auth.default", lambda *args, **kwargs: (application_default_credentials, "test-project"))
+    monkeypatch.setattr(
+        "google.auth.default", lambda *args, **kwargs: (application_default_credentials, "test-project")
+    )
     with patch.object(handler, "get_async_httpx_client", return_value=fake_http_client):
         result: Final = await VertexAITokenCounter().count_tokens(
             model_to_use="claude-opus-4-8",
@@ -1910,7 +2485,9 @@ async def test_vertex_claude_count_sends_the_thinking_vertex_inference_sends(
 
     fake_http_client: Final = FakeHttpClient()
     application_default_credentials: Final = MagicMock(token="fake-token", valid=True, expiry=None)
-    monkeypatch.setattr("google.auth.default", lambda *args, **kwargs: (application_default_credentials, "test-project"))
+    monkeypatch.setattr(
+        "google.auth.default", lambda *args, **kwargs: (application_default_credentials, "test-project")
+    )
     with patch.object(handler, "get_async_httpx_client", return_value=fake_http_client):
         result: Final = await VertexAITokenCounter().count_tokens(
             model_to_use="claude-opus-4-8",
@@ -1958,7 +2535,9 @@ async def test_vertex_claude_count_with_an_edit_fetches_the_remote_beta_config_o
     monkeypatch.setattr(anthropic_beta_headers_manager, "_BETA_HEADERS_CONFIG", None)
     fetch_threads: Final = FetchThreads()
     application_default_credentials: Final = MagicMock(token="fake-token", valid=True, expiry=None)
-    monkeypatch.setattr("google.auth.default", lambda *args, **kwargs: (application_default_credentials, "test-project"))
+    monkeypatch.setattr(
+        "google.auth.default", lambda *args, **kwargs: (application_default_credentials, "test-project")
+    )
     with patch.object(handler, "get_async_httpx_client", return_value=FakeHttpClient()), respx.mock:
         respx.get(litellm.anthropic_beta_headers_url).mock(side_effect=fetch_threads)
         result: Final = await VertexAITokenCounter().count_tokens(
@@ -2811,6 +3390,946 @@ async def test_vertex_ai_token_counter_routes_like_generate_content(
     assert (None if result is None else result.total_tokens) == vertex_counted_tokens
 
 
+def _named_branch(value: str) -> dict[str, JsonValue]:
+    return {"properties": {"name": {"const": value}}}
+
+
+def _object_with_properties(required: str) -> dict[str, JsonValue]:
+    return {
+        "type": "object",
+        "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+        "required": [required],
+    }
+
+
+def test_map_function_keeps_type_list_anyof_branches_and_leaves_caller_tools_alone():
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {
+                "name": "retrieve",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "capabilities": {
+                            "type": "array",
+                            "items": {
+                                "type": ["object", "null"],
+                                "anyOf": [_named_branch("People"), _named_branch("Email")],
+                                "required": ["name"],
+                            },
+                        }
+                    },
+                },
+            },
+        }
+    ]
+    caller_tools: Final = copy.deepcopy(tools)
+
+    mapped: Final = VertexGeminiConfig()._map_function(tools, {})
+
+    assert mapped[0]["function_declarations"][0]["parameters"]["properties"]["capabilities"]["items"] == {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"name": {"type": "string", "enum": [value]}},
+                "required": ["name"],
+                "nullable": True,
+            }
+            for value in ("People", "Email")
+        ]
+    }
+    assert tools == caller_tools
+
+
+def _tool(name: str, properties: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": properties}}}
+
+
+def test_map_function_keeps_a_const_pinned_next_to_a_tool_whose_type_list_enum_has_anyof_branches():
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    choice: Final[JsonValue] = {
+        "type": ["string", "null"],
+        "enum": [f"value_{i:02d}" for i in range(40)],
+        "anyOf": [{"minLength": i} for i in range(1, 9)],
+    }
+
+    mapped: Final = VertexGeminiConfig()._map_function(
+        [_tool("set_mode", {"mode": {"const": "fast"}}), _tool("pick", {"choice": choice})], {}
+    )
+
+    assert mapped[0]["function_declarations"][0]["parameters"]["properties"]["mode"] == {
+        "type": "string",
+        "enum": ["fast"],
+    }
+
+
+def _catalog_entry(statuses: int) -> dict[str, JsonValue]:
+    return {
+        "type": ["object", "null"],
+        "properties": {
+            "status": {"type": "string", "enum": [f"status_value_{i:02d}" for i in range(statuses)]},
+            "kind": {"type": "string"},
+        },
+        "anyOf": [{"properties": {"kind": {"const": f"kind_{i}"}}} for i in range(6)],
+    }
+
+
+@pytest.mark.parametrize(("statuses", "branches"), [(3, 6), (50, 1)])
+def test_map_function_merges_anyof_branches_only_while_their_enum_copies_leave_consts_pinned(
+    statuses: int, branches: int
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    mapped: Final = VertexGeminiConfig()._map_function(
+        [_tool("set_mode", {"mode": {"const": "v2-strict"}}), _tool("catalog", {"entry": _catalog_entry(statuses)})],
+        {},
+    )
+
+    declarations: Final = mapped[0]["function_declarations"]
+    assert declarations[0]["parameters"]["properties"]["mode"] == {"type": "string", "enum": ["v2-strict"]}
+    assert len(declarations[1]["parameters"]["properties"]["entry"]["anyOf"]) == branches
+
+
+_OPTIONS_A_TYPE_LIST_DROPS: Final[dict[str, JsonValue]] = {
+    "type": "array",
+    "items": {
+        "type": ["object", "null"],
+        "anyOf": [{"properties": {"name": {"const": f"capability_{i:02d}"}}} for i in range(16)],
+    },
+}
+_PARENT_FIELDS_A_SINGLE_TYPE_DROPS: Final[dict[str, JsonValue]] = {
+    "type": "object",
+    "properties": {
+        "status": {"type": "string", "enum": ["status_value_a", "status_value_b", "status_value_c"]},
+        "kind": {"type": "string"},
+    },
+    "anyOf": [{"properties": {"kind": {"const": "kind_0"}}}],
+}
+
+
+@pytest.mark.parametrize(
+    "field",
+    [_OPTIONS_A_TYPE_LIST_DROPS, _PARENT_FIELDS_A_SINGLE_TYPE_DROPS],
+    ids=["type_list_options", "single_type_parent_fields"],
+)
+def test_map_function_keeps_consts_pinned_when_an_anyof_merge_would_send_enums_todays_output_drops(
+    field: dict[str, JsonValue],
+) -> None:
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    region: Final[JsonValue] = {"type": "string", "enum": [f"region_{i:02d}".ljust(32, "x") for i in range(61)]}
+
+    mapped: Final = VertexGeminiConfig()._map_function(
+        [
+            _tool("lookup", {"field": field}),
+            _tool("pick_region", {"region": region}),
+            _tool("set_mode", {"mode": {"const": "v2-strict"}}),
+        ],
+        {},
+    )
+
+    assert enums_fit(TypeAdapter(JsonValue).validate_python(mapped))
+    assert mapped[0]["function_declarations"][2]["parameters"]["properties"]["mode"] == {
+        "type": "string",
+        "enum": ["v2-strict"],
+    }
+
+
+_ENTRY_PROPERTIES: Final[dict[str, JsonValue]] = {
+    "kind": {"type": "string"},
+    **{f"field_{i}": {"type": "string", "description": "x" * 40} for i in range(10)},
+}
+
+
+def _entry_whose_merge_adds_about_6_kb() -> dict[str, JsonValue]:
+    return {
+        "type": ["object", "null"],
+        "properties": copy.deepcopy(_ENTRY_PROPERTIES),
+        "anyOf": [{"description": f"kind {i}", "properties": {"kind": {"const": f"kind_{i}"}}} for i in range(8)],
+    }
+
+
+def test_map_function_shares_one_anyof_merge_budget_across_the_request_tools():
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    mapped: Final = VertexGeminiConfig()._map_function(
+        [_tool(f"tool_{n}", {"entry": _entry_whose_merge_adds_about_6_kb()}) for n in range(4)], {}
+    )
+
+    entries: Final = [
+        declaration["parameters"]["properties"]["entry"] for declaration in mapped[0]["function_declarations"]
+    ]
+    assert [len(merged["anyOf"]) for merged in entries] == [8, 1, 1, 1]
+    assert entries[1] == {"anyOf": [{"type": "object", "properties": _ENTRY_PROPERTIES, "nullable": True}]}
+
+
+def test_forced_bare_root_unions_share_one_anyof_merge_budget_across_the_declarations():
+    declarations: Final = [
+        {
+            "name": f"tool_{n}",
+            "parametersJsonSchema": {
+                "anyOf": [
+                    {"type": "object", "properties": {"entry": _entry_whose_merge_adds_about_6_kb()}},
+                    {"type": "object", "properties": {"other": {"type": "string"}}},
+                ]
+            },
+        }
+        for n in range(4)
+    ]
+
+    converted: Final = with_forced_bare_root_unions_on_parameters(
+        [{"function_declarations": declarations}], {"functionCallingConfig": {"mode": "ANY"}}, False
+    )
+
+    entries: Final = [
+        declaration["parameters"]["anyOf"][0]["properties"]["entry"]
+        for declaration in converted[0]["function_declarations"]
+    ]
+    assert [len(merged["anyOf"]) for merged in entries] == [8, 1, 1, 1]
+
+
+def test_forced_bare_root_unions_skip_anyof_merges_whose_enum_copies_pass_the_request_limit():
+    region: Final[JsonValue] = {"type": "string", "enum": [f"region_{i:02d}".ljust(32, "x") for i in range(61)]}
+    pinned_tool: Final[JsonValue] = {
+        "function_declarations": [
+            {
+                "name": "pick_region",
+                "parameters": {"type": "object", "properties": {"region": region, "mode": {"enum": ["v2-strict"]}}},
+            }
+        ]
+    }
+    forced_tool: Final[JsonValue] = {
+        "function_declarations": [
+            {
+                "name": "lookup",
+                "parametersJsonSchema": {
+                    "anyOf": [
+                        {"type": "object", "properties": {"field": _PARENT_FIELDS_A_SINGLE_TYPE_DROPS}},
+                        {"type": "object", "properties": {"other": {"type": "string"}}},
+                    ]
+                },
+            }
+        ]
+    }
+
+    converted: Final = with_forced_bare_root_unions_on_parameters(
+        [pinned_tool, forced_tool], {"functionCallingConfig": {"mode": "ANY"}}, False
+    )
+
+    assert enums_fit(converted)
+    assert converted[0] == pinned_tool
+    assert "parameters" in converted[1]["function_declarations"][0]
+
+
+def test_map_function_types_each_const_it_sends_unpinned_by_its_value():
+    from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    region: Final[JsonValue] = {"type": "string", "enum": [f"region_{i:02d}".ljust(32, "x") for i in range(61)]}
+    mapped: Final = VertexGeminiConfig()._map_function(
+        [
+            _tool("lookup", {"field": _OPTIONS_A_TYPE_LIST_DROPS}),
+            _tool("pick_region", {"region": region}),
+            _tool(
+                "set_mode",
+                {
+                    "mode": {"const": "v2-strict".ljust(60, "x")},
+                    "version": {"const": "a", "enum": ["a", 1]},
+                    "retries": {"const": 3},
+                },
+            ),
+        ],
+        {},
+    )
+
+    declarations: Final = mapped[0]["function_declarations"]
+    branches: Final = declarations[0]["parameters"]["properties"]["field"]["items"]["anyOf"]
+    assert branches == [{"type": "object", "properties": {"name": {"type": "string"}}, "nullable": True}]
+    assert declarations[2]["parameters"]["properties"] == {
+        "mode": {"type": "string"},
+        "version": {"type": "string"},
+        "retries": {"type": "integer"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "expected_branches"),
+    [
+        (
+            {"type": ["string", "integer"], "anyOf": [{"const": "a"}, {"const": 1}]},
+            [{"type": "string"}, {"type": "integer"}],
+        ),
+        (
+            {"type": ["number", "boolean"], "anyOf": [{"const": True}, {"const": 2.5}]},
+            [{"type": "boolean"}, {"type": "number"}],
+        ),
+        (
+            {"type": ["object", "string"], "anyOf": [{"const": "a"}, {"properties": {"x": {"type": "string"}}}]},
+            [{"type": "string"}, {"type": "object", "properties": {"x": {"type": "string"}}}],
+        ),
+        (
+            {"type": ["string", "integer"], "anyOf": [{"const": "a"}, {"const": "b"}, {"const": 7}]},
+            [{"type": "string"}, {"type": "integer"}],
+        ),
+        (
+            {"type": ["string", "null"], "anyOf": [{"const": "a"}, {"const": "b"}]},
+            [{"type": "string"}],
+        ),
+    ],
+    ids=["string_integer", "number_boolean", "object_string", "same_type_consts", "string_null"],
+)
+def test_build_vertex_schema_sends_each_listed_type_once_for_unpinned_const_options(
+    field: JsonValue, expected_branches: list[JsonValue]
+):
+    built: Final = build_vertex_schema({"type": "object", "properties": {"field": field}}, pin_consts=False)
+
+    assert built["properties"]["field"] == {"anyOf": expected_branches}
+
+
+@pytest.mark.parametrize("object_type", ["object", ["object"], ["object", "null"]], ids=str)
+def test_build_vertex_schema_moves_fields_next_to_anyof_into_each_branch(object_type: str | list[str]):
+    nullable: Final = {"nullable": True} if "null" in object_type else {}
+
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": object_type,
+                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                    "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [{**_object_with_properties("a"), **nullable}, {**_object_with_properties("b"), **nullable}]
+    }
+
+
+def test_build_vertex_schema_moves_scalar_fields_next_to_anyof_into_each_branch():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": "string",
+                    "description": "A short code",
+                    "pattern": "^a",
+                    "nullable": True,
+                    "anyOf": [{"maxLength": 3}, {"maxLength": 5}],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [
+            {"type": "string", "description": "A short code", "pattern": "^a", "nullable": True, "maxLength": 3},
+            {"type": "string", "description": "A short code", "pattern": "^a", "nullable": True, "maxLength": 5},
+        ],
+    }
+
+
+def test_build_vertex_schema_keeps_object_fields_off_a_scalar_anyof_branch():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {"field": {"type": "string", "maxItems": 3, "anyOf": [{"maxLength": 3}]}},
+        }
+    )
+
+    assert built["properties"]["field"] == {"anyOf": [{"type": "string", "maxLength": 3}]}
+
+
+def test_build_vertex_schema_keeps_the_integer_enum_without_null_on_an_anyof_branch():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {"field": {"type": ["integer", "null"], "enum": [1, 2, None], "anyOf": [{"minimum": 0}]}},
+        },
+        send_integer_enums=True,
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [{"type": "integer", "enum": ["1", "2"], "minimum": 0, "nullable": True}]
+    }
+
+
+def test_build_vertex_schema_unions_required_and_lets_a_branch_override_a_property():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": "object",
+                    "required": ["a", "b"],
+                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                    "anyOf": [
+                        {"required": ["b", "c"], "properties": {"b": {"type": "integer"}, "c": {"type": "string"}}}
+                    ],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"a": {"type": "string"}, "b": {"type": "integer"}, "c": {"type": "string"}},
+                "required": ["a", "b", "c"],
+            }
+        ]
+    }
+
+
+def test_build_vertex_schema_narrows_a_property_and_its_items_a_branch_restates():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": ["object", "null"],
+                    "properties": {"size": {"type": "integer"}, "tags": {"type": "array", "items": {"type": "string"}}},
+                    "anyOf": [{"properties": {"size": {"minimum": 1}, "tags": {"items": {"maxLength": 5}}}}],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "size": {"type": "integer", "minimum": 1},
+                    "tags": {"type": "array", "items": {"type": "string", "maxLength": 5}},
+                },
+                "nullable": True,
+            }
+        ]
+    }
+
+
+def test_build_vertex_schema_sends_fields_next_to_anyof_once_when_a_branch_allows_anything():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "anyOf": [{"description": "any value"}, {"maxLength": 1}],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {"anyOf": [{"type": "string", "minLength": 1, "nullable": True}]}
+
+
+def test_build_vertex_schema_drops_required_names_a_branch_does_not_define():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": ["object", "null"],
+                    "required": ["name"],
+                    "anyOf": [
+                        _named_branch("People"),
+                        {"properties": {"other": {"type": "string"}}},
+                        {"maxProperties": 2},
+                    ],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"name": {"type": "string", "enum": ["People"]}},
+                "required": ["name"],
+                "nullable": True,
+            },
+            {"type": "object", "properties": {"other": {"type": "string"}}, "nullable": True},
+            {"type": "object", "maxProperties": 2, "nullable": True},
+        ]
+    }
+
+
+def test_build_vertex_schema_copies_an_untyped_branch_once_per_listed_type():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": ["object", "string"],
+                    "anyOf": [{"properties": {"a": {"type": "string"}}, "maxLength": 3}],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [
+            {"type": "object", "properties": {"a": {"type": "string"}}, "maxLength": 3},
+            {"type": "string", "maxLength": 3},
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("type_list", "branches", "expected"),
+    [
+        (
+            ["string", "integer"],
+            [{"type": "string", "enum": ["x"]}, {"type": "integer", "minimum": 1}],
+            [{"type": "string", "enum": ["x"]}, {"type": "integer", "minimum": 1}],
+        ),
+        (
+            ["object", "null"],
+            [{"type": "object", "properties": {"a": {"type": "string"}}}, {"type": "null"}],
+            [{"type": "object", "properties": {"a": {"type": "string"}}, "nullable": True}],
+        ),
+        (
+            ["object", "null"],
+            [{"type": ["object", "null"], "properties": {"a": {"type": "string"}}}],
+            [{"type": "object", "properties": {"a": {"type": "string"}}, "nullable": True}],
+        ),
+        (["number", "null"], [{"type": "integer", "minimum": 1}], [{"type": "integer", "minimum": 1}]),
+        (["integer", "null"], [{"type": "number", "minimum": 1}], [{"type": "integer", "minimum": 1}]),
+        (
+            ["object", "null"],
+            [{"type": "string"}, {"properties": {"a": {"type": "string"}}}],
+            [{"type": "object", "properties": {"a": {"type": "string"}}, "nullable": True}],
+        ),
+    ],
+    ids=[
+        "two_primitives",
+        "null_branch",
+        "branch_type_list",
+        "narrower_branch_type",
+        "wider_branch_type",
+        "type_outside_the_list",
+    ],
+)
+def test_build_vertex_schema_keeps_a_typed_branch_on_its_own_type(
+    type_list: list[str], branches: list[JsonValue], expected: list[JsonValue]
+):
+    built: Final = build_vertex_schema(
+        {"type": "object", "properties": {"field": {"type": type_list, "anyOf": branches}}}
+    )
+
+    assert built["properties"]["field"] == {"anyOf": expected}
+
+
+def test_build_vertex_schema_lets_a_branch_override_a_field_next_to_anyof():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {"type": "array", "items": {"type": "string"}, "minItems": 1, "anyOf": [{"minItems": 2}]}
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {"anyOf": [{"type": "array", "items": {"type": "string"}, "minItems": 2}]}
+
+
+def test_build_vertex_schema_cleans_every_branch_a_shared_property_moved_into():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": "object",
+                    "properties": {"shared": {"type": "string", "x-internal": True}},
+                    "anyOf": [{"required": ["shared"]}, {"properties": {"other": {"type": "string"}}}],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [
+            {"type": "object", "properties": {"shared": {"type": "string"}}, "required": ["shared"]},
+            {"type": "object", "properties": {"shared": {"type": "string"}, "other": {"type": "string"}}},
+        ]
+    }
+
+
+def test_build_vertex_schema_unwraps_a_one_item_type_list():
+    built: Final = build_vertex_schema({"type": "object", "properties": {"field": {"type": ["string"]}}})
+
+    assert built["properties"]["field"] == {"type": "string"}
+
+
+def test_build_vertex_schema_clears_empty_strings_from_an_enum_on_a_merged_anyof_branch():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {"field": {"type": "string", "anyOf": [{"enum": ["", "a"]}, {"maxLength": 3}]}},
+        }
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [{"type": "string", "enum": [None, "a"]}, {"type": "string", "maxLength": 3}]
+    }
+
+
+@pytest.mark.parametrize(
+    "type_list, branches, expected",
+    [
+        (
+            ["string", "null"],
+            [{"enum": ["a", 1, True]}, {"enum": [1, 2]}, {"maxLength": 2}],
+            [{"type": "string", "enum": ["a"], "nullable": True}, {"type": "string", "maxLength": 2, "nullable": True}],
+        ),
+        (
+            ["integer", "null"],
+            [{"enum": [1.0]}, {"enum": [2.5]}, {"maximum": 0}],
+            [{"type": "integer", "nullable": True}, {"type": "integer", "maximum": 0, "nullable": True}],
+        ),
+    ],
+    ids=["string", "integer_valued_float"],
+)
+def test_build_vertex_schema_keeps_only_the_enum_values_a_merged_branch_type_can_hold(
+    type_list: list[str], branches: list[JsonValue], expected: list[JsonValue]
+):
+    built: Final = build_vertex_schema(
+        {"type": "object", "properties": {"field": {"type": type_list, "anyOf": branches}}}
+    )
+
+    assert built["properties"]["field"] == {"anyOf": expected}
+
+
+def test_build_vertex_schema_keeps_a_nested_required_list_to_the_properties_it_names():
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                "field": {
+                    "type": ["object", "null"],
+                    "properties": {
+                        "inner": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}
+                    },
+                    "anyOf": [{"properties": {"inner": {"required": ["y"]}}}],
+                }
+            },
+        }
+    )
+
+    assert built["properties"]["field"] == {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"inner": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]}},
+                "nullable": True,
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "sent"),
+    [
+        ({"type": "string", "anyOf": [True, {"maxLength": 3}]}, {"anyOf": [{"type": "string"}]}),
+        (
+            {"type": ["string", "null"], "anyOf": [True, {"maxLength": 3}]},
+            {"anyOf": [{"type": "string", "nullable": True}]},
+        ),
+        (
+            {"type": ["string", "null"], "anyOf": [False, {"maxLength": 3}]},
+            {"anyOf": [{"type": "string", "maxLength": 3, "nullable": True}]},
+        ),
+    ],
+    ids=["true_next_to_a_type", "true_next_to_a_type_list", "false_next_to_a_type_list"],
+)
+def test_build_vertex_schema_sends_no_boolean_anyof_branch(
+    field: dict[str, JsonValue], sent: dict[str, JsonValue]
+) -> None:
+    built: Final = build_vertex_schema({"type": "object", "properties": {"field": field}})
+
+    assert built["properties"]["field"] == sent
+
+
+def test_build_vertex_schema_counts_anyof_merge_growth_past_the_branches_a_single_type_sends() -> None:
+    entry: Final[JsonValue] = {
+        "type": "object",
+        "properties": {f"field_{i}": {"type": "string"} for i in range(1_000)},
+        "anyOf": [{"required": ["field_1"]}],
+    }
+
+    built: Final = build_vertex_schema({"type": "object", "properties": {"entry": entry}})
+
+    assert len(json.dumps(built)) < MAX_ANYOF_MERGE_GROWTH_BYTES
+
+
+def test_build_vertex_schema_skips_anyof_merges_that_copy_enums_past_the_gemini_limit() -> None:
+    built: Final = build_vertex_schema(
+        {"type": "object", "properties": {"mode": {"const": "v2-strict"}, "entry": _catalog_entry(50)}}
+    )
+
+    assert enums_fit(TypeAdapter(JsonValue).validate_python(built))
+    assert built["properties"]["mode"] == {"type": "string", "enum": ["v2-strict"]}
+
+
+@pytest.mark.timeout(10)
+def test_build_vertex_schema_stops_merging_nested_anyof_branches_once_they_pass_the_growth_budget():
+    leaf: Final[dict[str, JsonValue]] = {"type": "string"}
+    nested: Final = reduce(
+        lambda inner, _: {
+            "type": "object",
+            "properties": {"a": inner, "b": {"type": "string"}},
+            "anyOf": [{"minProperties": 1}, {"minProperties": 2}, {"minProperties": 3}],
+        },
+        range(20),
+        leaf,
+    )
+
+    built: Final = build_vertex_schema({"type": "object", "properties": {"field": nested}})
+
+    assert built["properties"]["field"]["anyOf"][0]["properties"]["b"] == {"type": "string"}
+    assert len(repr(built)) < 1_000_000
+
+
+def test_build_vertex_schema_still_merges_a_small_anyof_after_a_large_one_is_left_unmerged():
+    large_branches: Final[JsonValue] = {
+        "type": ["object", "null"],
+        "anyOf": [
+            {"properties": {f"p{side}_{i}": {"type": "string", "description": "x" * 40} for i in range(50)}}
+            for side in ("a", "b")
+        ],
+    }
+    ticket_items: Final[JsonValue] = {
+        "type": ["object", "null"],
+        "anyOf": [_named_branch("People"), _named_branch("Email")],
+        "required": ["name"],
+    }
+
+    built: Final = build_vertex_schema(
+        {
+            "type": "object",
+            "properties": {
+                **{f"large_{k}": copy.deepcopy(large_branches) for k in range(30)},
+                "capabilities": ticket_items,
+            },
+        }
+    )
+
+    assert built["properties"]["large_29"] == {"anyOf": [{"type": "object", "nullable": True}]}
+    assert built["properties"]["capabilities"] == {
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": {"name": {"type": "string", "enum": [value]}},
+                "required": ["name"],
+                "nullable": True,
+            }
+            for value in ("People", "Email")
+        ]
+    }
+
+
+def test_build_vertex_schema_keeps_todays_output_when_a_merge_would_copy_many_properties_into_each_branch():
+    properties: Final[dict[str, JsonValue]] = {
+        "kind": {"type": "string"},
+        **{f"field_{i}": {"type": "string", "description": "x" * 60} for i in range(39)},
+    }
+    entry: Final[JsonValue] = {
+        "type": ["object", "null"],
+        "properties": properties,
+        "anyOf": [{"properties": {"kind": {"const": f"kind_{i}"}}} for i in range(12)],
+    }
+
+    built: Final = build_vertex_schema({"type": "object", "properties": {"entry": entry}})
+
+    assert built["properties"]["entry"] == {"anyOf": [{"type": "object", "properties": properties, "nullable": True}]}
+
+
+def test_build_vertex_schema_gives_up_on_a_wide_anyof_merge_without_building_every_branch():
+    wide: Final[JsonValue] = {
+        "type": ["string", "null"],
+        "enum": [f"v{i:04d}" for i in range(2_000)],
+        "anyOf": [{"minLength": i} for i in range(1_000)],
+    }
+    tracemalloc.start()
+    try:
+        built: Final = build_vertex_schema({"type": "object", "properties": {"field": wide}})
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert built["properties"]["field"] == {"anyOf": [{"type": "string", "nullable": True}]}
+    assert peak < 4 * 1024 * 1024
+
+
+@pytest.mark.timeout(10)
+def test_const_and_enum_walks_end_on_a_schema_that_contains_itself() -> None:
+    node: Final[dict[str, JsonValue]] = {"type": "object"}
+    node["properties"] = {  # rebind-ok: a schema that contains itself needs a store after it exists
+        "left": node,
+        "right": node,
+        "kind": {"type": "string", "enum": ["x" * 2001]},
+    }
+
+    assert has_const(node) is False
+    assert enums_fit(node) is False
+
+
+def test_const_and_enum_walks_keep_memory_flat_on_a_deep_schema_with_many_branches() -> None:
+    wide: Final[JsonValue] = {"anyOf": [{"not": {}} for _ in range(20_000)]}
+    schema: Final = reduce(lambda inner, _: {"not": inner}, range(64), wide)
+    tracemalloc.start()
+    try:
+        answers: Final = (has_const(schema), enums_fit(schema))
+        peak: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert answers == (False, True)
+    assert peak < 8 * 1024 * 1024
+
+
+@pytest.mark.timeout(10)
+def test_enum_budget_answers_fast_when_one_huge_enum_value_repeats_across_branches() -> None:
+    huge: Final = "x" * (8 * 1024 * 1024)
+
+    assert enums_fit({"anyOf": [{"type": "string", "enum": [huge]} for _ in range(20_000)]}) is False
+
+
+def test_an_alias_still_inherits_the_flags_that_predate_the_gemini_row_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+    from litellm.llms.vertex_ai.common_utils import _gemini_catalog_flag
+
+    target, alias = "gemini/gemini-3-custom", "gemini/custom-latest"
+    row: Final = AliasedCostEntry({"supports_explicit_context_caching": False}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert _gemini_catalog_flag(alias, "supports_explicit_context_caching", "gemini") is False
+
+
+@pytest.mark.parametrize("key", ["gemini_supports_media_resolution", "gemini_supports_global_media_resolution"])
+@pytest.mark.parametrize("row_value", [True, False])
+def test_an_alias_inherits_the_media_resolution_flags_of_the_row_it_serves(
+    monkeypatch: pytest.MonkeyPatch, key: str, row_value: bool
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+    from litellm.llms.vertex_ai.common_utils import _gemini_catalog_flag
+
+    target, alias = "gemini/gemini-nano-banana-custom", "gemini/nano-banana-custom-latest"
+    row: Final = AliasedCostEntry({"mode": "image_generation", key: row_value}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert _gemini_catalog_flag(alias, key, "gemini") is row_value
+
+
+@pytest.mark.parametrize(
+    "with_boolean_subschemas, equivalent",
+    [
+        pytest.param(
+            {"type": "object", "properties": {"anything": True, "name": {"type": "string"}}, "required": ["anything"]},
+            {"type": "object", "properties": {"anything": {}, "name": {"type": "string"}}, "required": ["anything"]},
+            id="a true property accepts any value like an empty schema",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"blocked": False, "name": {"type": "string"}},
+                "required": ["blocked", "name"],
+            },
+            {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+            id="a false property is dropped along with its required entry",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {"blocked": False, "name": {"type": "string"}, "age": {"type": "integer"}},
+                "propertyOrdering": ["blocked", "name", "age"],
+            },
+            {
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+                "propertyOrdering": ["name", "age"],
+            },
+            id="a false property is dropped from an explicit property ordering",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"tags": {"type": "array", "items": True}}},
+            {"type": "object", "properties": {"tags": {"type": "array", "items": {}}}},
+            id="true items accept any value like an empty schema",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"source": {"anyOf": [{"type": "string"}, True, False]}}},
+            {"type": "object", "properties": {"source": {"anyOf": [{"type": "string"}, {}]}}},
+            id="a true branch stays as an empty schema and a false branch is dropped",
+        ),
+        pytest.param(
+            {"type": "object", "properties": {"source": {"description": "where", "anyOf": [False]}}},
+            {"type": "object", "properties": {"source": {"description": "where"}}},
+            id="a union left with no branches is dropped",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {
+                    "source": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}
+                },
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "source": {"oneOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": {}}}]}
+                },
+            },
+            id="a true property nested in a oneOf branch",
+        ),
+    ],
+)
+def test_build_vertex_schema_treats_boolean_subschemas_as_their_object_form(
+    with_boolean_subschemas: dict[str, object], equivalent: dict[str, object]
+) -> None:
+    assert build_vertex_schema(with_boolean_subschemas) == build_vertex_schema(equivalent)
+
+
+def test_build_vertex_schema_sends_a_union_written_with_no_branches_as_written() -> None:
+    source: Final = {"description": "where", "anyOf": []}
+
+    built: Final = build_vertex_schema({"type": "object", "properties": {"source": source}})
+
+    assert built["properties"]["source"] == source
+
+
+def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -> None:
+    parameters: Final = {
+        "type": "object",
+        "properties": {
+            "source": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}
+        },
+    }
+    tools: Final = [{"type": "function", "function": {"name": "browse", "parameters": parameters}}]
+
+    mapped: Final = litellm.GoogleAIStudioGeminiConfig().map_openai_params(
+        non_default_params={"tools": tools}, optional_params={}, model="gemini-2.5-flash", drop_params=False
+    )
+
+    declared: Final = mapped["tools"][0]["function_declarations"][0]["parameters"]
+    object_branch: Final = declared["properties"]["source"]["anyOf"][1]
+    assert "evidence" in object_branch["properties"]
+
+
 _NAME_BRANCHES: Final = ({"properties": {"name": {"const": "People"}}}, {"properties": {"name": {"const": "Email"}}})
 _NAME_AS_ENUMS: Final = {"anyOf": [{"enum": ["People"]}, {"enum": ["Email"]}]}
 _UNION: Final = {"type": ["object", "null"], "anyOf": list(_NAME_BRANCHES), "required": ["name"]}
@@ -2820,7 +4339,7 @@ _UNION: Final = {"type": ["object", "null"], "anyOf": list(_NAME_BRANCHES), "req
 def test_build_json_schema_declares_a_required_name_from_every_alternatives_keyword(keyword: str) -> None:
     schema: Final = {"type": "object", keyword: list(_NAME_BRANCHES), "required": ["name"]}
 
-    assert build_json_schema(schema) == {**schema, "properties": {"name": _NAME_AS_ENUMS}}
+    assert build_json_schema(schema, pin_consts=False) == {**schema, "properties": {"name": _NAME_AS_ENUMS}}
 
 
 @pytest.mark.parametrize(
@@ -2842,13 +4361,16 @@ def test_build_json_schema_declares_a_required_name_from_every_alternatives_keyw
         ({"anyOf": [_UNION]}, ("anyOf", 0)),
         ({"oneOf": [_UNION]}, ("oneOf", 0)),
         ({"allOf": [_UNION]}, ("allOf", 0)),
-        ({"properties": {"a": {"items": {"properties": {"b": _UNION}}}}}, ("properties", "a", "items", "properties", "b")),
+        (
+            {"properties": {"a": {"items": {"properties": {"b": _UNION}}}}},
+            ("properties", "a", "items", "properties", "b"),
+        ),
     ],
 )
 def test_build_json_schema_reaches_every_schema_position(
     schema: dict[str, JsonValue], path: tuple[str | int, ...]
 ) -> None:
-    assert reduce(getitem, path, build_json_schema(schema))["properties"] == {"name": _NAME_AS_ENUMS}
+    assert reduce(getitem, path, build_json_schema(schema, pin_consts=False))["properties"] == {"name": _NAME_AS_ENUMS}
 
 
 def test_build_json_schema_keeps_declared_properties_and_their_definitions() -> None:
@@ -2858,7 +4380,7 @@ def test_build_json_schema_keeps_declared_properties_and_their_definitions() -> 
         "required": ["name", "other"],
     }
 
-    assert build_json_schema(schema) == schema
+    assert build_json_schema(schema, pin_consts=False) == schema
 
 
 def test_build_json_schema_merges_hoisted_names_into_declared_properties() -> None:
@@ -2868,7 +4390,10 @@ def test_build_json_schema_merges_hoisted_names_into_declared_properties() -> No
         "required": ["name", "other"],
     }
 
-    assert build_json_schema(schema)["properties"] == {"other": {"type": "integer"}, "name": {"enum": ["People"]}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {
+        "other": {"type": "integer"},
+        "name": {"enum": ["People"]},
+    }
 
 
 def test_build_json_schema_finds_names_through_nested_branches() -> None:
@@ -2877,7 +4402,7 @@ def test_build_json_schema_finds_names_through_nested_branches() -> None:
         "required": ["name"],
     }
 
-    assert build_json_schema(schema)["properties"] == {"name": {"type": "string"}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"type": "string"}}
 
 
 def test_build_json_schema_declares_names_an_all_of_spreads_across_its_branches() -> None:
@@ -2887,7 +4412,10 @@ def test_build_json_schema_declares_names_an_all_of_spreads_across_its_branches(
         "required": ["id", "x"],
     }
 
-    assert build_json_schema(schema)["properties"] == {"id": {"type": "string"}, "x": {"type": "integer"}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {
+        "id": {"type": "string"},
+        "x": {"type": "integer"},
+    }
 
 
 def test_build_json_schema_declares_alternatives_inside_a_single_all_of_wrapper() -> None:
@@ -2897,7 +4425,7 @@ def test_build_json_schema_declares_alternatives_inside_a_single_all_of_wrapper(
         "required": ["name"],
     }
 
-    assert build_json_schema(schema)["properties"] == {"name": _NAME_AS_ENUMS}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": _NAME_AS_ENUMS}
 
 
 def test_build_json_schema_declares_alternatives_beside_an_all_of_branch_that_defines_other_names() -> None:
@@ -2906,13 +4434,16 @@ def test_build_json_schema_declares_alternatives_beside_an_all_of_branch_that_de
         "required": ["name", "id"],
     }
 
-    assert build_json_schema(schema)["properties"] == {"name": _NAME_AS_ENUMS, "id": {"type": "string"}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {
+        "name": _NAME_AS_ENUMS,
+        "id": {"type": "string"},
+    }
 
 
 def test_build_json_schema_leaves_a_branch_as_sent_once_its_parent_declares_the_name() -> None:
     branch: Final = {"anyOf": list(_NAME_BRANCHES), "required": ["name"]}
 
-    built: Final = build_json_schema({"anyOf": [branch], "required": ["name"]})
+    built: Final = build_json_schema({"anyOf": [branch], "required": ["name"]}, pin_consts=False)
 
     assert built["properties"] == {"name": _NAME_AS_ENUMS}
     assert built["anyOf"] == [branch]
@@ -2926,7 +4457,7 @@ def test_build_json_schema_follows_local_refs_into_branches(defs_keyword: str) -
         "required": ["name"],
     }
 
-    assert build_json_schema(schema)["properties"] == {"name": _NAME_AS_ENUMS}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": _NAME_AS_ENUMS}
 
 
 @pytest.mark.parametrize(
@@ -2939,7 +4470,7 @@ def test_build_json_schema_follows_refs_to_definition_names_with_escaped_charact
 ) -> None:
     schema: Final = {"$defs": {definition_name: _NAME_BRANCHES[0]}, "anyOf": [{"$ref": ref}], "required": ["name"]}
 
-    assert build_json_schema(schema)["properties"] == {"name": {"enum": ["People"]}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"]}}
 
 
 def test_build_json_schema_stops_at_a_ref_cycle() -> None:
@@ -2952,7 +4483,7 @@ def test_build_json_schema_stops_at_a_ref_cycle() -> None:
         "required": ["name"],
     }
 
-    assert build_json_schema(schema)["properties"] == {"name": {"type": "string"}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"type": "string"}}
 
 
 def test_build_json_schema_merges_a_ref_two_branches_share_into_one_definition() -> None:
@@ -2962,7 +4493,7 @@ def test_build_json_schema_merges_a_ref_two_branches_share_into_one_definition()
         "required": ["name"],
     }
 
-    assert build_json_schema(schema)["properties"] == {"name": {"type": "string"}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"type": "string"}}
 
 
 def test_build_json_schema_copies_number_values_gemini_enforces() -> None:
@@ -2971,7 +4502,9 @@ def test_build_json_schema_copies_number_values_gemini_enforces() -> None:
         "required": ["name"],
     }
 
-    assert build_json_schema(schema)["properties"] == {"name": {"anyOf": [{"enum": [1]}, {"enum": [1.5, "People"]}]}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {
+        "name": {"anyOf": [{"enum": [1]}, {"enum": [1.5, "People"]}]}
+    }
 
 
 def test_build_json_schema_declares_hoisted_names_in_required_order() -> None:
@@ -2981,7 +4514,7 @@ def test_build_json_schema_declares_hoisted_names_in_required_order() -> None:
         "required": ["c", "z", "a", "c", "b"],
     }
 
-    assert list(build_json_schema(schema)["properties"]) == ["z", "c", "a", "b"]
+    assert list(build_json_schema(schema, pin_consts=False)["properties"]) == ["z", "c", "a", "b"]
 
 
 def test_build_json_schema_treats_definitions_with_reordered_keys_as_one() -> None:
@@ -2993,7 +4526,9 @@ def test_build_json_schema_treats_definitions_with_reordered_keys_as_one() -> No
         "required": ["name"],
     }
 
-    assert build_json_schema(schema)["properties"] == {"name": {"type": "string", "description": "the kind"}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {
+        "name": {"type": "string", "description": "the kind"}
+    }
 
 
 def test_build_json_schema_keeps_every_definition_of_every_name_across_branches() -> None:
@@ -3005,7 +4540,7 @@ def test_build_json_schema_keeps_every_definition_of_every_name_across_branches(
         "required": ["a", "b"],
     }
 
-    assert build_json_schema(schema)["properties"] == {
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {
         "a": {"anyOf": [{"enum": [2]}, {"enum": [3]}]},
         "b": {"anyOf": [{"enum": [1]}, {"enum": [4]}]},
     }
@@ -3019,14 +4554,14 @@ def test_build_json_schema_keeps_every_definition_of_every_name_across_branches(
 def test_build_json_schema_declares_a_name_beside_alternatives_that_cannot_be_objects(other: JsonValue) -> None:
     schema: Final = {"type": ["object", "null"], "anyOf": [_NAME_BRANCHES[0], other], "required": ["name"]}
 
-    assert build_json_schema(schema)["properties"] == {"name": {"enum": ["People"]}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"]}}
 
 
 @pytest.mark.parametrize("node_type", ["OBJECT", ["OBJECT", "NULL"]], ids=["uppercase", "uppercase-type-list"])
 def test_build_json_schema_declares_names_on_nodes_typed_in_uppercase(node_type: JsonValue) -> None:
     schema: Final = {"type": node_type, "anyOf": list(_NAME_BRANCHES), "required": ["name"]}
 
-    assert build_json_schema(schema)["properties"] == {"name": _NAME_AS_ENUMS}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": _NAME_AS_ENUMS}
 
 
 @pytest.mark.parametrize(
@@ -3040,14 +4575,14 @@ def test_build_json_schema_declares_names_on_nodes_typed_in_uppercase(node_type:
 def test_build_json_schema_copies_no_definition_from_alternatives_that_cannot_be_objects(other: JsonValue) -> None:
     schema: Final = {"anyOf": [_NAME_BRANCHES[0], other], "required": ["name"]}
 
-    assert build_json_schema(schema)["properties"] == {"name": {"enum": ["People"]}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"]}}
 
 
 def test_build_json_schema_keeps_a_const_definitions_other_keywords() -> None:
     definition: Final = {"type": "string", "description": "the kind", "const": "People"}
     schema: Final = {"anyOf": [{"properties": {"name": definition}}], "required": ["name"]}
 
-    assert build_json_schema(schema)["properties"]["name"] == {
+    assert build_json_schema(schema, pin_consts=False)["properties"]["name"] == {
         "type": "string",
         "description": "the kind",
         "enum": ["People"],
@@ -3057,7 +4592,7 @@ def test_build_json_schema_keeps_a_const_definitions_other_keywords() -> None:
 def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
     schema: Final = {"anyOf": [{"properties": {"item": _UNION}}], "required": ["item"]}
 
-    built: Final = build_json_schema(schema)
+    built: Final = build_json_schema(schema, pin_consts=False)
 
     assert built["properties"]["item"]["properties"] == {"name": _NAME_AS_ENUMS}
     assert built["anyOf"][0]["properties"]["item"]["properties"] == {"name": _NAME_AS_ENUMS}
@@ -3095,7 +4630,10 @@ def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
         pytest.param({"anyOf": [{"properties": {"name": True}}], "required": ["name"]}, id="boolean-definition"),
         pytest.param({"allOf": list(_NAME_BRANCHES), "required": ["name"]}, id="all-of-unlike-definitions"),
         pytest.param(
-            {"anyOf": [{"properties": {"name": {"type": "string"}}, "anyOf": [_NAME_BRANCHES[0]]}], "required": ["name"]},
+            {
+                "anyOf": [{"properties": {"name": {"type": "string"}}, "anyOf": [_NAME_BRANCHES[0]]}],
+                "required": ["name"],
+            },
             id="unlike-definitions-on-one-path",
         ),
         pytest.param(
@@ -3237,13 +4775,14 @@ def test_build_json_schema_declares_names_inside_the_hoisted_copy() -> None:
     ],
 )
 def test_build_json_schema_leaves_schemas_with_nothing_to_hoist_as_sent(schema: dict[str, JsonValue]) -> None:
-    assert build_json_schema(schema) == schema
+    assert build_json_schema(schema, pin_consts=False) == schema
 
 
 @pytest.mark.parametrize("additional_properties", [True, {}], ids=["true", "empty-schema"])
 def test_build_json_schema_declares_names_beside_open_additional_properties(additional_properties: JsonValue) -> None:
     built: Final = build_json_schema(
-        {"additionalProperties": additional_properties, "anyOf": list(_NAME_BRANCHES), "required": ["name"]}
+        {"additionalProperties": additional_properties, "anyOf": list(_NAME_BRANCHES), "required": ["name"]},
+        pin_consts=False,
     )
 
     assert built["properties"] == {"name": _NAME_AS_ENUMS}
@@ -3254,7 +4793,7 @@ def test_build_json_schema_does_not_change_its_input() -> None:
     schema: Final = {"properties": {"item": copy.deepcopy(_UNION)}}
     sent: Final = copy.deepcopy(schema)
 
-    build_json_schema(schema)
+    build_json_schema(schema, pin_consts=False)
 
     assert schema == sent
 
@@ -3266,7 +4805,7 @@ _REWRITE_DEPTH: Final = min(DEFAULT_MAX_RECURSE_DEPTH, _GEMINI_MAX_JSON_SCHEMA_D
 def test_build_json_schema_stops_descending_at_the_gemini_depth_limit(levels: int, declared: bool) -> None:
     nested: Final = reduce(lambda inner, _: {"properties": {"item": inner}}, range(levels), _UNION)
 
-    built: Final = build_json_schema(nested)
+    built: Final = build_json_schema(nested, pin_consts=False)
 
     assert ("properties" in reduce(getitem, ("properties", "item") * levels, built)) is declared
 
@@ -3282,7 +4821,7 @@ def _nested_hoists(levels: int) -> dict[str, JsonValue]:
     ("levels", "declared"), [(_MAX_JSON_SCHEMA_HOISTS_PER_PATH, True), (_MAX_JSON_SCHEMA_HOISTS_PER_PATH + 1, False)]
 )
 def test_build_json_schema_hoists_up_to_the_limit_on_one_path(levels: int, declared: bool) -> None:
-    built: Final = build_json_schema(_nested_hoists(levels))
+    built: Final = build_json_schema(_nested_hoists(levels), pin_consts=False)
 
     assert ("properties" in reduce(getitem, ("properties", "x") * (levels - 1), built)) is declared
 
@@ -3299,7 +4838,10 @@ def _recursive_fan_out(names: int) -> dict[str, JsonValue]:
 def test_build_json_schema_output_stays_within_the_budget_on_a_recursive_fan_out() -> None:
     schema: Final = _recursive_fan_out(6)
 
-    assert len(json.dumps(build_json_schema(schema))) < len(json.dumps(schema)) + 2 * _JSON_SCHEMA_HOIST_BUDGET
+    assert (
+        len(json.dumps(build_json_schema(schema, pin_consts=False)))
+        < len(json.dumps(schema)) + 2 * _JSON_SCHEMA_HOIST_BUDGET
+    )
 
 
 def _union_with_description(size: int) -> dict[str, JsonValue]:
@@ -3313,7 +4855,7 @@ def test_build_json_schema_shares_one_copy_budget_across_the_schema() -> None:
         "properties": {"first": node, "second": node, "third": node},
     }
 
-    built: Final = build_json_schema(schema)
+    built: Final = build_json_schema(schema, pin_consts=False)
 
     assert tuple("properties" in built["properties"][name] for name in ("first", "second", "third")) == (
         True,
@@ -3327,7 +4869,8 @@ def test_build_json_schema_declares_names_after_a_copy_larger_than_the_fixed_bud
         {
             "$defs": {"Notes": _union_with_description(_JSON_SCHEMA_HOIST_BUDGET)},
             "properties": {"notes": {"$ref": "#/$defs/Notes"}, "item": _UNION},
-        }
+        },
+        pin_consts=False,
     )
 
     assert "properties" in built["$defs"]["Notes"]
@@ -3340,7 +4883,7 @@ def test_build_json_schema_declares_names_after_a_copy_larger_than_the_fixed_bud
 def test_build_json_schema_stops_searching_branches_past_the_budget(branches: int, declared: bool) -> None:
     schema: Final = {"anyOf": [_NAME_BRANCHES[0]] * branches, "required": ["name"]}
 
-    assert ("properties" in build_json_schema(schema)) is declared
+    assert ("properties" in build_json_schema(schema, pin_consts=False)) is declared
 
 
 def _ref_diamond(levels: int) -> dict[str, JsonValue]:
@@ -3354,7 +4897,7 @@ def _ref_diamond(levels: int) -> dict[str, JsonValue]:
 
 @pytest.mark.parametrize(("levels", "declared"), [(2, True), (12, False)])
 def test_build_json_schema_stops_searching_a_ref_diamond_past_the_budget(levels: int, declared: bool) -> None:
-    assert ("properties" in build_json_schema(_ref_diamond(levels))) is declared
+    assert ("properties" in build_json_schema(_ref_diamond(levels), pin_consts=False)) is declared
 
 
 @pytest.mark.parametrize(
@@ -3363,7 +4906,7 @@ def test_build_json_schema_stops_searching_a_ref_diamond_past_the_budget(levels:
 def test_build_json_schema_counts_entries_that_are_not_schemas_against_the_budget(entries: int, declared: bool) -> None:
     schema: Final = {"allOf": [*(0 for _ in range(entries)), _NAME_BRANCHES[0]], "required": ["name"]}
 
-    assert ("properties" in build_json_schema(schema)) is declared
+    assert ("properties" in build_json_schema(schema, pin_consts=False)) is declared
 
 
 @pytest.mark.parametrize(
@@ -3372,4 +4915,4 @@ def test_build_json_schema_counts_entries_that_are_not_schemas_against_the_budge
 def test_build_json_schema_searches_branches_down_to_the_recursion_limit(levels: int, declared: bool) -> None:
     nested: Final = reduce(lambda inner, _: {"anyOf": [inner]}, range(levels - 1), _NAME_BRANCHES[0])
 
-    assert ("properties" in build_json_schema({"anyOf": [nested], "required": ["name"]})) is declared
+    assert ("properties" in build_json_schema({"anyOf": [nested], "required": ["name"]}, pin_consts=False)) is declared

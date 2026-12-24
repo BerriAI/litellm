@@ -14,7 +14,7 @@ from litellm.types.decisions import (
     OpenAIDecisionInputTokensDetails,
 )
 
-_Model: Final = TypeVar("_Model", bound=BaseModel)
+_Model = TypeVar("_Model", bound=BaseModel)
 
 
 class _ProviderAttempt(BaseModel):
@@ -117,7 +117,11 @@ def _gateway_usage(usage: DecisionsIRUsage, metadata: Mapping[str, object]) -> D
 class VercelAIGatewayDecisionsConfig(OpenAIDecisionsConfig):
     """get_llm_provider already resolves the gateway's base and key, so never fall back to OpenAI credentials."""
 
+    safety_identifier_max_length = None
     inlines_remote_images = True
+    supports_prompt_cache = False
+    supports_developer_and_system_messages = False
+    supports_json_input = False
 
     def resolve_api_key(self, api_key: str | None) -> str | None:
         return api_key

@@ -6,17 +6,20 @@ Covers ``failed_tracking_alert``, ``budget_alerts``, ``alerting_handler``,
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import Any, Dict, Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from fastapi import HTTPException
 from prisma.errors import PrismaError
 
 from litellm._service_logger import ServiceTypes
 from litellm.litellm_core_utils import litellm_logging
-from litellm.proxy._types import AlertType, CallInfo
+from litellm.proxy._types import AlertType, CallInfo, Litellm_EntityType
+from litellm.proxy.utils import ProxyLogging
 
 
 # ---------------------------------------------------------------------------
@@ -137,12 +140,12 @@ async def test_budget_alerts_webhook_only_forwards_to_slack_alerting_instance(pr
 
 
 @pytest.mark.asyncio
-async def test_budget_alerts_email_only_skips_slack_alerting_instance(proxy_logging):
+async def test_budget_alerts_email_only_reaches_hard_budget_sender(proxy_logging):
     proxy_logging.alerting = ["email"]
     proxy_logging.slack_alerting_instance = MagicMock(budget_alerts=AsyncMock())
     proxy_logging.email_logging_instance = MagicMock(budget_alerts=AsyncMock())
     await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
-    proxy_logging.slack_alerting_instance.budget_alerts.assert_not_called()
+    proxy_logging.slack_alerting_instance.budget_alerts.assert_called_once()
     proxy_logging.email_logging_instance.budget_alerts.assert_called_once()
 
 
@@ -158,14 +161,14 @@ async def test_budget_alerts_soft_budget_with_alert_emails_bypasses_global(proxy
 
 
 @pytest.mark.asyncio
-async def test_budget_alerts_slack_failure_raises(proxy_logging):
+async def test_budget_alerts_slack_failure_is_reported_without_escaping_dispatch(proxy_logging, caplog):
     proxy_logging.alerting = ["slack"]
     proxy_logging.slack_alerting_instance = MagicMock(
         budget_alerts=AsyncMock(side_effect=ConnectionError("slack"))
     )
     proxy_logging.email_logging_instance = None
-    with pytest.raises(ConnectionError):
-        await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
+    await proxy_logging.budget_alerts(type="user_budget", user_info=_user_info())
+    assert "Budget alert dispatch failed (ConnectionError)" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +310,51 @@ async def test_failure_handler_alerts_but_leaves_prisma_error_event_to_log_db_me
     assert snapshot == {"alerting_handler_scheduled": True, "service_failure_called": False}
 
 
+async def _db_failure_sentry_message(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch, error: Exception, traceback_str: str
+) -> str:
+    sentry: Final = MagicMock()
+    monkeypatch.setattr(litellm_logging, "sentry_sdk_instance", sentry)
+    monkeypatch.setattr(litellm_logging, "capture_exception", None)
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    proxy_logging.alerting = ["sentry"]
+    proxy_logging.alert_types = [AlertType.db_exceptions]
+    await proxy_logging.failure_handler(
+        original_exception=error, duration=1.0, call_type="get_data", traceback_str=traceback_str
+    )
+    for _ in range(20):
+        if sentry.capture_message.called:
+            break
+        await asyncio.sleep(0)
+    return sentry.capture_message.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_failure_handler_alert_names_the_exception_and_keeps_the_traceback_tail(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head: Final = "Args passed in: {'table_name': 'combined_view'}\n" * 40
+    tail: Final = 'File "httpx/_transports/default.py", line 101\nhttpx.ReadError: connection reset\n'
+    alert: Final = await _db_failure_sentry_message(
+        proxy_logging, monkeypatch, httpx.ReadError("connection reset"), head + tail
+    )
+    lead: Final = "Message: DB read/write call failed: ReadError: connection reset"
+    assert lead in alert, alert
+    assert alert.endswith(tail), alert
+    assert len(alert.split(lead, 1)[1]) == 1000, alert
+
+
+@pytest.mark.asyncio
+async def test_failure_handler_alert_redacts_a_secret_cut_by_the_traceback_window(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_tail: Final = "9f8e7d6c5b4a39281706f5e4d3c2b1a0"
+    traceback_str: Final = "x" * 2000 + f"'token': 'sk-0123456789{secret_tail}'\n" + "y" * 960
+    alert: Final = await _db_failure_sentry_message(proxy_logging, monkeypatch, httpx.ReadError(""), traceback_str)
+    assert "y" * 960 in alert, alert
+    assert secret_tail[-20:] not in alert, alert
+
+
 @pytest.mark.asyncio
 async def test_failure_handler_still_emits_db_event_for_wrapped_insert_error(proxy_logging, monkeypatch):
     proxy_logging.alert_types = [AlertType.db_exceptions]
@@ -359,3 +407,20 @@ async def test_failure_handler_propagates_service_logging_error_raises(proxy_log
         await proxy_logging.failure_handler(
             original_exception=Exception("x"), duration=0.0, call_type="db_read"
         )
+
+
+@pytest.mark.asyncio
+async def test_team_percentage_event_does_not_duplicate_legacy_hard_budget_dispatch(proxy_logging: ProxyLogging) -> None:
+    proxy_logging.alerting = ["webhook", "email"]
+    webhook: Final = AsyncMock()
+    email: Final = AsyncMock()
+    proxy_logging.slack_alerting_instance = MagicMock(budget_alerts=webhook)
+    proxy_logging.email_logging_instance = MagicMock(budget_alerts=email)
+    team: Final = CallInfo(team_id="shared-team", spend=110.0, max_budget=100.0, event_group=Litellm_EntityType.TEAM)
+
+    await proxy_logging.budget_alerts(type="max_budget_alert", user_info=team)
+    await proxy_logging.budget_alerts(type="team_budget", user_info=team)
+
+    dispatched: Final = [(call.kwargs["type"], call.kwargs["user_info"].team_id) for call in webhook.await_args_list]
+    assert dispatched == [("team_budget", "shared-team")]
+    assert [call.kwargs["type"] for call in email.await_args_list] == ["max_budget_alert", "team_budget"]

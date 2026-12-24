@@ -31,15 +31,17 @@ def _admin_model(request: Mapping[str, object]) -> object:
 
 
 def caller_fields(request: Mapping[str, object]) -> Mapping[str, object]:
-    """``proxy_admin``, ``allowed_models`` and ``admin_model`` for the Rust request document."""
+    """``proxy_admin``, ``allowed_models``, ``key_models`` and ``admin_model`` for the Rust request document."""
     auth: Final[object] = request_user_api_key_auth(request)
     if auth is None:
         return {}
-    allowed: Final = sorted({*_names(getattr(auth, "models", None)), *_names(getattr(auth, "team_models", None))})
+    key: Final = sorted({*_names(getattr(auth, "models", None))})
+    allowed: Final = sorted({*key, *_names(getattr(auth, "team_models", None))})
     admin: Final = is_proxy_admin_request(request)
     model: Final = _admin_model(request) if admin else None
     return {
         **({"allowed_models": allowed} if allowed else {}),
+        **({"key_models": key} if key else {}),
         **({"proxy_admin": True} if admin else {}),
         **({"admin_model": model} if isinstance(model, str) else {}),
     }
@@ -87,6 +89,15 @@ def selection_refusal(step: Mapping[str, object], model: str, request: Mapping[s
             message=(
                 f"Model name '{named}' matches deployments from multiple teams. "
                 "Specify the deployment ID directly to disambiguate."
+            ),
+            model=named,
+            llm_provider="",
+        )
+    if kind == "multiple_model_groups":
+        return litellm_exceptions.BadRequestError(
+            message=(
+                f"Model '{named}' matches deployments from multiple model groups. "
+                "Request a configured model_name instead of the raw provider model string."
             ),
             model=named,
             llm_provider="",

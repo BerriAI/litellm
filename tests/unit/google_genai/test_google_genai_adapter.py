@@ -5,6 +5,7 @@ Test to verify the Google GenAI generate_content adapter functionality
 
 import json
 import unittest
+from collections.abc import Mapping
 from typing import Final
 
 import pytest
@@ -13,6 +14,8 @@ import litellm
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
 from litellm.google_genai.main import agenerate_content
 from litellm.llms.vertex_ai.gemini.transformation import gemini_convert_messages_with_history
+from litellm.types.router import GenericLiteLLMParams
+from tests.unit.llms.anthropic_google_cloud.gateway import GOOGLE_TOKEN, MESSAGES_URL, PROJECT, WORKSPACE, Gateway
 
 
 @pytest.mark.parametrize(("data_key", "mime_key"), [("inline_data", "mime_type"), ("inlineData", "mimeType")])
@@ -265,7 +268,15 @@ def test_list_contents_transformation():
     assert completion_request["messages"][2]["content"] == "What's the weather like?"
 
 
-def test_config_parameter_mapping():
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"temperature": 0.8, "maxOutputTokens": 150, "topP": 0.9, "stopSequences": ["END", "STOP"]},
+        {"temperature": 0.8, "max_output_tokens": 150, "top_p": 0.9, "stop_sequences": ["END", "STOP"]},
+    ],
+    ids=["camelCase", "snake_case"],
+)
+def test_config_parameter_mapping(config: Mapping[str, object]):
     """Test that config parameters are correctly mapped"""
     from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
 
@@ -273,12 +284,6 @@ def test_config_parameter_mapping():
 
     model = "gpt-3.5-turbo"
     contents = {"role": "user", "parts": [{"text": "Test"}]}
-    config = {
-        "temperature": 0.8,
-        "maxOutputTokens": 150,
-        "topP": 0.9,
-        "stopSequences": ["END", "STOP"],
-    }
 
     completion_request = adapter.translate_generate_content_to_completion(
         model=model, contents=contents, config=config
@@ -1120,6 +1125,25 @@ def test_api_base_and_api_key_passthrough(function_name, is_async, is_stream):
             assert (
                 call_kwargs.get("stream") is not True
             ), f"Expected stream not True for {function_name}"
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_request_reaches_the_workspace_its_claude_on_google_cloud_deployment_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID", raising=False)
+    monkeypatch.delenv("ANTHROPIC_GOOGLE_CLOUD_BASE_URL", raising=False)
+    gateway: Final = Gateway()
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="anthropic_google_cloud/claude-opus-5-5",
+        contents=[{"role": "user", "parts": [{"text": "hi"}]}],
+        litellm_params=GenericLiteLLMParams(api_key=GOOGLE_TOKEN, vertex_project=PROJECT, workspace_id=WORKSPACE),
+    )
+
+    await litellm.acompletion(**completion_request, client=gateway.async_client())
+
+    (sent,) = gateway.sent
+    assert sent.url == MESSAGES_URL
 
 
 def test_shared_schema_normalization_utilities():

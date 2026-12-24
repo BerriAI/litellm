@@ -46,11 +46,19 @@
     "streamed",
     "sent"
   ],
+  "record_route_cost": [
+    "logger",
+    "receipt",
+    "service_tier",
+    "data_residency",
+    "vertex_location"
+  ],
   "retried_request": [
     "logger",
     "logged_body",
     "body",
-    "reasons"
+    "reasons",
+    "recovered_error"
   ],
   "record_api_window": [
     "logger",
@@ -159,6 +167,8 @@
     "endpoint_type",
     "request_body",
     "chunks",
-    "error"
+    "error",
+    "head",
+    "detached"
   ]
 }
