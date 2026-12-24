@@ -5892,10 +5892,13 @@ def _config_entries(config: Mapping[str, object], section: str) -> tuple[Mapping
     return tuple(entry for entry in entries if entry is not None)
 
 
-def _environment_variables_unset_in_process(config: Mapping[str, object]) -> Mapping[object, object]:
-    section: Final = _ENVIRONMENT_SECTION.validate_python(config.get("environment_variables") or {})
+def _environment_variables_unset_in_process(section: Mapping[object, object]) -> Mapping[object, object]:
     return MappingProxyType(
-        {key: value for key, value in section.items() if isinstance(key, str) and key not in os.environ}
+        {
+            key: value
+            for key, value in section.items()
+            if isinstance(key, str) and key not in os.environ and value is not None
+        }
     )
 
 
@@ -7372,14 +7375,15 @@ class ProxyConfig:
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
         if environment_first and ProxyStartupEvent.bucket_config_reload_enabled():
             self._reload_bucket_environment(self._bucket_config_read)
-        elif environment_first:
-            self._load_environment_variables(
-                config={"environment_variables": _environment_variables_unset_in_process(config)}
-            )
+        environment_set: Final = (
+            self._with_unset_environment_variables_set(config)
+            if environment_first and not ProxyStartupEvent.bucket_config_reload_enabled()
+            else config
+        )
 
         config = dict(
             keeping_refreshed_redis_passwords(
-                resolved=self._check_for_os_environ_vars(config=config), raw=_str_keyed(config) or {}
+                resolved=self._check_for_os_environ_vars(config=environment_set), raw=_str_keyed(config) or {}
             )
         )
         self._apply_resolved_runtime_settings(config)
@@ -7528,6 +7532,22 @@ class ProxyConfig:
             if "LITELLM_LICENSE" in environment_variables:
                 _license_check.license_str = os.getenv("LITELLM_LICENSE", None)
                 _set_premium_user(_license_check.is_premium())
+
+    def _with_unset_environment_variables_set(self, config: Mapping[str, object]) -> dict[str, object]:
+        if not config.get("environment_variables"):
+            return dict(config)
+        resolved: Final = _ENVIRONMENT_SECTION.validate_python(
+            self._resolved_config_value(
+                key="environment_variables",
+                value=dict(_ENVIRONMENT_SECTION.validate_python(config.get("environment_variables") or {})),
+                depth=0,
+                max_depth=DEFAULT_MAX_RECURSE_DEPTH,
+            )
+        )
+        self._load_environment_variables(
+            config={"environment_variables": _environment_variables_unset_in_process(resolved)}
+        )
+        return {**config, "environment_variables": resolved}
 
     def _set_config_environment_variable(self, key: str, value: str) -> None:
         if key in os.environ and os.environ[key] != value:

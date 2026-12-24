@@ -3334,6 +3334,41 @@ async def test_bucket_config_reload_reads_no_secret_while_the_file_is_unchanged(
     assert _model_names(router) == {"luna-fast"}
 
 
+class _RecordingSecretManager(_CountingSecretManager):
+    def __init__(self) -> None:
+        super().__init__()
+        self.names: tuple[str, ...] = ()
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: object = None, timeout: object = None, **kwargs: object
+    ) -> str:
+        self.names = (*self.names, secret_name)
+        return super().sync_read_secret(secret_name)
+
+
+@pytest.mark.asyncio
+async def test_boot_from_a_local_file_reads_a_secret_its_environment_variables_name_once(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, tmp_path: Path
+) -> None:
+    secret_manager: Final = _RecordingSecretManager()
+    monkeypatch.setattr(litellm, "secret_manager_client", secret_manager)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings())
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        yaml.safe_dump(
+            {**dict(_file_key_upload()), "environment_variables": {"LUNA_FILE_KEY": "os.environ/LUNA_VAULT_KEY"}}
+        )
+    )
+    _, router = await _boot_from_the_file_key_upload(monkeypatch, config_file)
+
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == (
+        "Bearer luna-vault-key",
+        "Bearer luna-vault-key",
+    )
+    assert secret_manager.names.count("LUNA_VAULT_KEY") == 1
+
+
 def _vault_upload(api_base: str, api_key: str, *extra_models: Mapping[str, object]) -> Mapping[str, object]:
     credential: Final = {**_LUNA_CREDENTIAL, "credential_values": {"api_key": api_key, "api_base": api_base}}
     vault_model: Final = {
