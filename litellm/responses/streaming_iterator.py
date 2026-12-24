@@ -491,6 +491,9 @@ class UsageEstimator(Protocol):
     ) -> ResponseAPIUsage | None: ...
 
 
+_RESPONSES_CALL_TYPES: Final = frozenset((CallTypes.responses.value, CallTypes.aresponses.value))
+
+
 class BaseResponsesAPIStreamingIterator:
     """
     Base class for streaming iterators that process responses from the Responses API.
@@ -1251,6 +1254,9 @@ class BaseResponsesAPIStreamingIterator:
             self.logging_obj.response_cost_calculator(result=assembled) or 0.0,
         )
 
+    def provider_request_ids(self) -> httpx.Headers | None:
+        return provider_request_id_headers(getattr(self, "_raw_response_headers", None))
+
     def _handle_failure(self, exception: Exception):
         """
         Trigger failure handlers before bubbling the exception.
@@ -1261,6 +1267,12 @@ class BaseResponsesAPIStreamingIterator:
         if self._failure_handled or self._reading_on_after_consumer_left:
             return
         self._failure_handled = True
+        if (
+            getattr(self.logging_obj, "call_type", None) in _RESPONSES_CALL_TYPES
+            and getattr(exception, "litellm_response_headers", None) is None
+        ):
+            request_ids: Final = self.provider_request_ids()
+            setattr(exception, "litellm_response_headers", request_ids)  # noqa: B010  # not declared on httpx errors
         self._record_partial_usage_for_failure()
 
         traceback_exception: Final = traceback.format_exc()
@@ -2171,6 +2183,10 @@ def partial_responses_incomplete_event_on_disconnect(stream: object) -> Response
         verbose_logger.debug("Failed to build partial Responses API response for disconnect billing: %s", e)
         return None
     return partial if isinstance(partial, ResponseIncompleteEvent) else None
+
+
+def provider_request_id_headers_of_responses_stream(stream: object) -> httpx.Headers | None:
+    return stream.provider_request_ids() if isinstance(stream, BaseResponsesAPIStreamingIterator) else None
 
 
 @runtime_checkable
@@ -4870,10 +4886,13 @@ class ManagedResponsesWebSocketHandler:
         """
         Main loop: accept ``response.create`` events sequentially and handle
         each one before waiting for the next message.
+
+        Each turn runs in its own task, so the request-scoped context a turn sets, such as how much of the cold
+        storage sign-in wait it used up, stays with that turn the way it stays with one HTTP request.
         """
         try:
             if self.first_message is not None and not await self._reject_buffer_first_frame(self.first_message):
-                await self._process_response_create(self.first_message)
+                await asyncio.create_task(self._process_response_create(self.first_message))
 
             while True:
                 try:
@@ -4882,7 +4901,7 @@ class ManagedResponsesWebSocketHandler:
                     verbose_logger.debug("ManagedResponsesWS: client disconnected: %s", exc)
                     break
 
-                await self._process_response_create(message, self.turn_admission)
+                await asyncio.create_task(self._process_response_create(message, self.turn_admission))
 
         except Exception as exc:
             verbose_logger.exception("ManagedResponsesWS: unexpected error: %s", exc)

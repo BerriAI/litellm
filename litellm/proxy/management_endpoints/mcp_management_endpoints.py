@@ -33,6 +33,7 @@ from typing import (
     Literal,
     NoReturn,
     Protocol,
+    TypeAlias,
     cast,  # noqa: TID251  # validated JSON values need explicit narrowing
 )
 from urllib.parse import urlparse
@@ -82,8 +83,13 @@ from litellm.proxy.management_helpers.audit_logs import (
     is_audit_logging_enabled,
 )
 from litellm.proxy.mcp_server.role_toolsets import check_role_toolset
-from litellm.proxy.mcp_server.role_view import server_shown, servers_shown
-from litellm.proxy.mcp_server.role_writes import prepare_role_edit
+from litellm.proxy.mcp_server.role_view import server_shown, servers_shown, submission_shown
+from litellm.proxy.mcp_server.role_writes import (
+    check_role_decides,
+    check_role_deletes,
+    prepare_role_edit,
+    submission_changed,
+)
 from litellm.proxy.mcp_server.utils import (
     LITELLM_MCP_SERVER_DESCRIPTION,
     LITELLM_MCP_SERVER_NAME,
@@ -236,6 +242,7 @@ if MCP_AVAILABLE:
         create_draft_mcp_server,
         create_mcp_server_if_identifier_free,
         credential_satisfies_binding,
+        decide_pending_mcp_server,
         delete_mcp_server,
         delete_user_credential,
         delete_user_env_vars,
@@ -1804,16 +1811,18 @@ if MCP_AVAILABLE:
         response_model=MCPSubmissionsSummary,
     )
     @management_endpoint_wrapper
+    @role_route(Permission.MCP_SUBMISSION_READ)
     async def get_mcp_server_submissions(
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     ):
         """
         Admin-only endpoint to view all user-submitted MCP servers pending review.
         """
-        if user_api_key_dict.user_role not in (
+        admin_view: Final = user_api_key_dict.user_role in (
             LitellmUserRoles.PROXY_ADMIN,
             LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-        ):
+        )
+        if not admin_view and Permission.MCP_SUBMISSION_READ not in held(user_api_key_dict):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Admin access required to view MCP server submissions."},
@@ -1824,7 +1833,14 @@ if MCP_AVAILABLE:
         submissions: Final = await get_mcp_submissions(prisma_client)
         submissions.items = _redact_mcp_credentials_list(submissions.items)
         if not _user_is_full_admin(user_api_key_dict):
-            submissions.items = _sanitize_mcp_server_list_for_non_admin(submissions.items)
+            submissions.items = [
+                submission_shown(
+                    item,
+                    held(user_api_key_dict),
+                    today=_sanitize_mcp_server_for_non_admin(item) if admin_view else None,
+                )
+                for item in submissions.items
+            ]
         return submissions
 
     @router.post(
@@ -1912,6 +1928,46 @@ if MCP_AVAILABLE:
         await global_mcp_server_manager.update_server(record)
         await global_mcp_server_manager.reload_servers_from_database()
 
+    # Reviewers who are not proxy admins send the updated_at of the submission they saw. Undocumented until release.
+    SeenUpdatedAt: TypeAlias = Annotated[str | None, Query(include_in_schema=False)]
+
+    async def _decide_as_reviewer(
+        server_id: str,
+        decision: Literal[MCPApprovalStatus.active, MCPApprovalStatus.rejected],
+        caller: UserAPIKeyAuth,
+        seen_updated_at: str | None,
+        review_notes: str | None = None,
+    ) -> LiteLLM_MCPServerTable:
+        """Decides only the submission the reviewer saw, so a second decision or a change in between answers 409."""
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        submitted: Final = await get_mcp_server(prisma_client, server_id, use_writer=True)
+        if submitted is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"error": f"MCP server '{server_id}' not found."},
+            )
+        await check_role_decides(
+            prisma_client,
+            submitted,
+            caller,
+            approving=decision == MCPApprovalStatus.active,
+            seen_updated_at=seen_updated_at,
+        )
+        decided: Final = await decide_pending_mcp_server(
+            prisma_client,
+            submitted,
+            decision,
+            touched_by=caller.user_id or "",
+            review_notes=review_notes,
+            audit=audit_mcp_server("updated", caller),
+        )
+        if decided is None:
+            raise submission_changed()
+        if decision == MCPApprovalStatus.active:
+            await global_mcp_server_manager.invalidate_byom_submitted_servers_cache(decided.submitted_by)
+            await global_mcp_server_manager.reload_servers_from_database()
+        return submission_shown(decided, held(caller))
+
     @router.put(
         "/server/{server_id}/approve",
         description="Approve a pending MCP server submission (admin only). Mirrors PUT /guardrails/{id}/approve.",
@@ -1919,17 +1975,23 @@ if MCP_AVAILABLE:
         response_model=LiteLLM_MCPServerTable,
     )
     @management_endpoint_wrapper
+    @role_route(Permission.MCP_SUBMISSION_DECIDE)
     async def approve_mcp_server_submission(
         server_id: str,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        expected_updated_at: SeenUpdatedAt = None,
     ):
         """
         Admin approves a pending or previously-rejected MCP server — sets approval_status=active and loads it into the runtime registry.
         """
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        if not may(user_api_key_dict, Permission.MCP_SUBMISSION_DECIDE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Admin access required to approve MCP server submissions."},
+            )
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+            return await _decide_as_reviewer(
+                server_id, MCPApprovalStatus.active, user_api_key_dict, expected_updated_at
             )
 
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
@@ -1964,18 +2026,24 @@ if MCP_AVAILABLE:
         response_model=LiteLLM_MCPServerTable,
     )
     @management_endpoint_wrapper
+    @role_route(Permission.MCP_SUBMISSION_DECIDE)
     async def reject_mcp_server_submission(
         server_id: str,
         payload: RejectMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        expected_updated_at: SeenUpdatedAt = None,
     ):
         """
         Admin rejects a pending MCP server — sets approval_status=rejected with optional review_notes.
         """
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        if not may(user_api_key_dict, Permission.MCP_SUBMISSION_DECIDE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error": "Admin access required to reject MCP server submissions."},
+            )
+        if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+            return await _decide_as_reviewer(
+                server_id, MCPApprovalStatus.rejected, user_api_key_dict, expected_updated_at, payload.review_notes
             )
 
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
@@ -2909,6 +2977,7 @@ if MCP_AVAILABLE:
         status_code=status.HTTP_202_ACCEPTED,
     )
     @management_endpoint_wrapper
+    @role_route(Permission.MCP_SERVER_DELETE)
     async def remove_mcp_server(
         server_id: str,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -2932,7 +3001,7 @@ if MCP_AVAILABLE:
         )
 
         # Authz - restrict only admins to delete mcp servers
-        if LitellmUserRoles.PROXY_ADMIN != user_api_key_dict.user_role:
+        if not may(user_api_key_dict, Permission.MCP_SERVER_DELETE):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={
@@ -2956,6 +3025,7 @@ if MCP_AVAILABLE:
 
         async def drop_access_group_grants(tx: RawExecutor, deleted: LiteLLM_MCPServerTable) -> None:
             nonlocal touched_access_group_ids
+            check_role_deletes(deleted, user_api_key_dict)  # pyright: ignore[reportArgumentType]  # the Prisma row
             touched_access_group_ids = await drop_mcp_server_from_access_groups(  # rebind-ok: see declaration
                 tx, _identifiers_only_this_server_answers_to(deleted)
             )
@@ -2965,6 +3035,7 @@ if MCP_AVAILABLE:
             server_id,
             drop_grants=drop_access_group_grants,  # pyright: ignore[reportArgumentType]  # untyped Prisma client behind the pin
             audit=audit_mcp_server("deleted", user_api_key_dict, litellm_changed_by),
+            lock_first=user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN,
         )
         await invalidate_access_group_caches(touched_access_group_ids)
 
@@ -3585,7 +3656,11 @@ if MCP_AVAILABLE:
         status_code=status.HTTP_202_ACCEPTED,
     )
     @management_endpoint_wrapper
-    @role_route(Permission.MCP_SERVER_LIMITS_UPDATE, Permission.MCP_SERVER_METADATA_UPDATE)
+    @role_route(
+        Permission.MCP_SERVER_LIMITS_UPDATE,
+        Permission.MCP_SERVER_METADATA_UPDATE,
+        Permission.MCP_SERVER_CONNECTION_UPDATE,
+    )
     async def edit_mcp_server(
         payload: UpdateMCPServerRequest,
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -3610,6 +3685,7 @@ if MCP_AVAILABLE:
             "Database not connected. Connect a database to your proxy - https://docs.litellm.ai/docs/simple_proxy#managing-auth---virtual-keys"
         )
 
+        sent_fields: Final = frozenset(payload.fields_set())  # a role is judged on these, as sent
         _drop_echoed_issuer(payload)
         payload_fields_set: Final = set(payload.fields_set())
 
@@ -3620,7 +3696,7 @@ if MCP_AVAILABLE:
         by_role: Final = await prepare_role_edit(
             prisma_client,
             payload,
-            frozenset(payload_fields_set),
+            sent_fields,
             user_api_key_dict,
             lambda server: _info_read(server, user_api_key_dict),
         )

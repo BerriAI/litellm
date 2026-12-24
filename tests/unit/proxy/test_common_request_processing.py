@@ -8387,6 +8387,72 @@ class TestStreamingClientDisconnectLogging:
         mock_response.aclose.assert_awaited_once()
         assert request_data["metadata"]["error_information"]["error_code"] == "499"
 
+    @pytest.mark.parametrize(
+        ("headers", "expected"),
+        [
+            pytest.param({"x-request-id": "req_left"}, "req_left", id="openai"),
+            pytest.param({"x-request-id": "", "apim-request-id": "azure-left"}, "azure-left", id="azure"),
+            pytest.param({}, None, id="no-id-sent"),
+        ],
+    )
+    @pytest.mark.parametrize("through_mcp_tools", [False, True])
+    @pytest.mark.asyncio
+    async def test_a_responses_stream_the_client_left_records_the_provider_request_id(
+        self, headers: dict[str, str], expected: str | None, through_mcp_tools: bool
+    ) -> None:
+        from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+        from litellm.responses.mcp.mcp_streaming_iterator import MCPEnhancedStreamingIterator
+        from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+        logging_obj: Final = Logging(
+            model="gpt-5.6",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.datetime(2026, 1, 1),
+            litellm_call_id="left-responses-stream",
+            function_id="left-responses-stream",
+        )
+        provider_stream: Final = ResponsesAPIStreamingIterator(
+            response=httpx.Response(200, headers=headers),
+            model="gpt-5.6",
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            custom_llm_provider="openai",
+        )
+        stream: Final = (
+            MCPEnhancedStreamingIterator(base_iterator=provider_stream, mcp_events=[], tool_server_map={})
+            if through_mcp_tools
+            else provider_stream
+        )
+        request_data: Final = {"metadata": {}, "litellm_params": {"metadata": {}}}
+
+        await ProxyBaseLLMRequestProcessing.finalize_streaming_generator_cleanup(
+            request=None, request_data=request_data, response=stream, client_disconnected=True
+        )
+
+        error_information: Final = request_data["metadata"]["error_information"]
+        assert error_information["error_code"] == "499"
+        assert error_information.get("error_provider_request_id") == expected
+
+    @pytest.mark.asyncio
+    async def test_a_disconnect_before_provider_output_reports_the_provider_request_id_to_the_failure_log(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+        from litellm.proxy.common_request_processing import _log_disconnect_before_provider_output
+
+        proxy_logging_obj: Final = MagicMock(post_call_failure_hook=AsyncMock())
+        logging_obj: Final = MagicMock()
+        logging_obj.claim_stream_failure_report.return_value = True
+
+        await _log_disconnect_before_provider_output(
+            logging_obj, {}, ProxyUserAPIKeyAuth(), proxy_logging_obj, httpx.Headers({"x-request-id": "req_left"})
+        )
+
+        logged: Final = proxy_logging_obj.post_call_failure_hook.await_args.kwargs["original_exception"]
+        error_information: Final = StandardLoggingPayloadSetup.get_error_information(logged)
+        assert error_information["error_code"] == "499"
+        assert error_information["error_provider_request_id"] == "req_left"
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("left_before_provider_output", "stream_refused", "expected_success_logs"),
