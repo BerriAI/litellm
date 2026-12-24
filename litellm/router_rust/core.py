@@ -4972,6 +4972,9 @@ class _Driver:
         )
         self._first_base_attempt_error: BaseException | None = stream_failure[1] if stream_failure else None
         self._stream_failure: Final = stream_failure[1] if stream_failure else None
+        self._throttled_id: str | None = (
+            self._cut_deployment if getattr(self._stream_failure, "status_code", None) == 429 else None
+        )
         self._ending_error: BaseException | None = None
         self._answer_without_an_image: BaseException | None = None
         self._attempt_errors: Final[dict[tuple[int, str], BaseException]] = {}  # mutable-ok: filled as the call runs
@@ -5029,6 +5032,7 @@ class _Driver:
         self._first_base_attempt_error = None
         self._hop_first.clear()
         self._attempt_errors.clear()
+        self._throttled_id = None
         self._raises_stream_origin = False
         self._level_picks.clear()
         self._order_hops.clear()
@@ -5656,6 +5660,7 @@ class _Driver:
             level=number("fallback_level"),
             deployment_id=deployment_id if isinstance(deployment_id, str) else None,
             attempted_retries=number("retry"),
+            throttled_id=self._throttled_id if isinstance(order, int) else None,
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
@@ -5728,6 +5733,14 @@ class _Driver:
         ran_as: Final = (as_str_mapping(as_str_mapping(served).get("model_info") if served else None) or {}).get("id")  # pyright: ignore[reportUnknownArgumentType]  # see above
         request_scoped: Final = self._core.ran_as_request_deployment(ran_as, model_info.get("id"))
         outside_deployment: Final = request_scoped or _raised_before_provider(error)
+        if (
+            not outside_deployment
+            and level == self._base_level
+            and getattr(error, "status_code", None) == 429
+            and isinstance(attempted_on, str)
+            and self._throttled_id is None
+        ):
+            self._throttled_id = attempted_on
         if isinstance(fallback_level, int) and fallback_level in self._order_hops:
             self._order_attempt_failed = True
         return {

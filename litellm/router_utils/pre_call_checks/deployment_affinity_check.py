@@ -14,7 +14,7 @@ where routing to a consistent deployment is still beneficial.
 
 import hashlib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Final, TypeVar, cast
+from typing import Final, NamedTuple, TypeVar, cast
 
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -32,7 +32,8 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.integrations.custom_logger import CustomLogger, Span
-from litellm.litellm_core_utils.routing_common_utils import deployment_ids_failed_in_request
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.routing_common_utils import deployment_ids_failed_in_request, get_request_team_id
 from litellm.redis.stores.router_session_pins import (
     DeploymentPin,
     DeploymentSessionPin,
@@ -42,8 +43,37 @@ from litellm.redis.stores.router_session_pins import (
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import CallTypes
+from litellm.utils import get_deployment_order
 
 _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
+
+
+class _TeamSessionGroup(NamedTuple):
+    public: str
+    key: str
+
+
+def _team_session_group(team: str | None, model_info: object) -> _TeamSessionGroup | None:
+    if not team:
+        return None
+    info: Final = as_str_mapping(model_info) or {}
+    name: Final = info.get("team_public_model_name")
+    if team != info.get("team_id") or not isinstance(name, str) or not name:
+        return None
+    return _TeamSessionGroup(name, f"team:{len(team)}:{team}:{name}")
+
+
+def _session_model_key(team: str | None, members: Sequence[Mapping[str, object]], stable_key: str | None) -> str | None:
+    if not team or not members:
+        return stable_key
+    group: Final = _team_session_group(team, members[0].get("model_info"))
+    if group is None or not all(
+        (stable_key is not None or get_deployment_order(member) is not None)
+        and _team_session_group(team, member.get("model_info")) == group
+        for member in members
+    ):
+        return stable_key
+    return group.key
 
 
 class DeploymentAffinityCacheValue(TypedDict, closed=True):
@@ -444,12 +474,16 @@ class DeploymentAffinityCheck(CustomLogger):
         stable_model_map_key: Final = self._get_stable_model_map_key_from_deployments(
             healthy_deployments=typed_healthy_deployments
         )
-        if stable_model_map_key is None:
-            return typed_healthy_deployments
-
         session_affinity_active: Final = (
             enable_session_id or self._get_marker_session_affinity_ttl(request_kwargs=request_kwargs) is not None
         )
+        session_group: Final = (
+            _session_model_key(get_request_team_id(request_kwargs), typed_healthy_deployments, stable_model_map_key)
+            if session_affinity_active
+            else None
+        )
+        if session_group is None and stable_model_map_key is None:
+            return typed_healthy_deployments
         failed_deployment_ids: Final = deployment_ids_failed_in_request(
             cast(Mapping[str, object], request_kwargs)  # cast-ok: request kwargs keys are param names
         )
@@ -463,7 +497,7 @@ class DeploymentAffinityCheck(CustomLogger):
         session_deployment, declined_session_id = (
             await self._session_pin(
                 model,
-                stable_model_map_key,
+                session_group,
                 typed_healthy_deployments,
                 messages,
                 request_kwargs,
@@ -471,14 +505,14 @@ class DeploymentAffinityCheck(CustomLogger):
                 failed_deployment_ids,
                 parent_otel_span,
             )
-            if session_affinity_active
+            if session_group is not None
             else (None, None)
         )
         if session_deployment is not None:
             return [session_deployment]
 
         # 3) User key -> deployment affinity
-        if not enable_user_key:
+        if not enable_user_key or stable_model_map_key is None:
             return typed_healthy_deployments
 
         if user_key is None:
@@ -604,13 +638,18 @@ class DeploymentAffinityCheck(CustomLogger):
         return shared
 
     def get_repin_model_group(self, request_kwargs: Mapping[str, object]) -> str | None:
-        model_group: Final = next(
-            (
-                value
-                for metadata in self._iter_metadata_dicts(request_kwargs)
-                if isinstance(value := metadata.get("deployment_model_name"), str) and value
-            ),
-            None,
+        group: Final = _team_session_group(get_request_team_id(request_kwargs), request_kwargs.get("model_info"))
+        model_group: Final = (
+            group.public
+            if group
+            else next(
+                (
+                    value
+                    for metadata in self._iter_metadata_dicts(request_kwargs)
+                    if isinstance(value := metadata.get("deployment_model_name"), str) and value
+                ),
+                None,
+            )
         )
         if model_group is None or self._get_session_id_from_request_kwargs(request_kwargs) is None:
             return None
@@ -637,8 +676,9 @@ class DeploymentAffinityCheck(CustomLogger):
         model_id: Final = model_info.get("id")
         if model_id is None or str(model_id) not in eligible_deployment_ids:
             return
+        group: Final = _team_session_group(get_request_team_id(request_kwargs), model_info)
         cache_key: Final = self.get_session_affinity_cache_key(
-            model_group, session_id, self.get_user_key_from_request_kwargs(request_kwargs)
+            group.key if group else model_group, session_id, self.get_user_key_from_request_kwargs(request_kwargs)
         )
         await claim_affinity_pin(
             self.pins,
@@ -683,8 +723,15 @@ class DeploymentAffinityCheck(CustomLogger):
             enable_session_id,
         ) = self._get_effective_flags(deployment_model_name)
 
+        model_info: Final = as_str_mapping(kwargs.get("model_info")) or next(
+            (info for metadata in metadata_dicts if (info := as_str_mapping(metadata.get("model_info")))), None
+        )
+        if model_info is None:
+            return None
+        group: Final = _team_session_group(get_request_team_id(kwargs), model_info)
+        session_enabled: Final = self._get_effective_flags(group.public)[2] if group else enable_session_id
         marker_session_ttl: Final = self._get_marker_session_affinity_ttl(request_kwargs=kwargs)
-        session_affinity_active: Final = enable_session_id or marker_session_ttl is not None
+        session_affinity_active: Final = session_enabled or marker_session_ttl is not None
 
         if not enable_user_key and not session_affinity_active:
             return None
@@ -699,22 +746,6 @@ class DeploymentAffinityCheck(CustomLogger):
         )
 
         if not ((enable_user_key and user_key is not None) or session_id is not None):
-            return None
-
-        model_info = kwargs.get("model_info")
-        if not isinstance(model_info, dict):
-            model_info = None
-
-        if model_info is None:
-            for metadata in metadata_dicts:
-                maybe_model_info = metadata.get("model_info")
-                if isinstance(maybe_model_info, dict):
-                    model_info = maybe_model_info
-                    break
-
-        if model_info is None:
-            # Router sets `model_info` after selecting a deployment. If it's missing, this is
-            # likely a non-router call or a call path that doesn't support affinity.
             return None
 
         model_id: Final = model_info.get("id")
@@ -760,7 +791,7 @@ class DeploymentAffinityCheck(CustomLogger):
             try:
                 session_affinity_ttl: Final = marker_session_ttl if marker_session_ttl is not None else self.ttl_seconds
                 session_cache_key: Final = self.get_session_affinity_cache_key(
-                    model_group=deployment_model_name, session_id=session_id, user_key=user_key
+                    model_group=group.key if group else deployment_model_name, session_id=session_id, user_key=user_key
                 )
                 claimed_session_pin: Final = await self._claim_pin(
                     cache_key=session_cache_key,

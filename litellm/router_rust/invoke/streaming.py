@@ -210,6 +210,7 @@ class StreamAttempt:
     failure_recording: "asyncio.Task[None] | None" = None
     pod_lease: "PodAttemptLease | None" = None
     _release_slot: Callable[[], None] | None = None
+    throttled_id: str | None = None
 
     def hold_stream_slot(self, owner: object) -> None:
         if self.slot is not None:
@@ -306,14 +307,24 @@ class StreamAttempt:
 
     def logged(self) -> dict[str, object]:  # mutable-ok: litellm's logging kwargs
         """The logging kwargs litellm's stream logging hands the outcome callbacks, for this attempt."""
-        from litellm.constants import ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY
+        from litellm.constants import (
+            ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
+            SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY,
+        )
 
         kwargs: Final = self.kwargs
         metadata: Final = as_str_mapping(kwargs.get("litellm_metadata")) or as_str_mapping(kwargs.get("metadata")) or {}
+        info: Final = as_str_mapping(kwargs.get("model_info")) or {}
+        team: Final = metadata.get("user_api_key_team_id")
+        declined: Final = (
+            {SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY: self.throttled_id}
+            if self.throttled_id and team and team == info.get("team_id") and info.get("team_public_model_name")
+            else {}
+        )
         return {
             "call_type": self.op,
             "litellm_params": {
-                "metadata": {**metadata, ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: self.counted_tokens},
+                "metadata": {**metadata, **declined, ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY: self.counted_tokens},
                 "model_info": kwargs.get("model_info") or {},
                 "api_base": kwargs.get("api_base"),
                 "client_side_timeout": kwargs.get("client_side_timeout"),
