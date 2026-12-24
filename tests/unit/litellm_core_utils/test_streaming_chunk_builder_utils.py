@@ -3680,3 +3680,27 @@ def test_rebuilt_chat_stream_without_token_logprobs_has_no_logprobs(logprobs: ob
 
     assert rebuilt.choices[0].message.content == "Yes sure"
     assert getattr(rebuilt.choices[0], "logprobs", None) is None
+
+
+def test_rebuilt_chat_stream_a_guardrail_may_rewrite_has_no_logprobs() -> None:
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "q"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=None,
+        litellm_call_id="call",
+        function_id="fn",
+    )
+    logging_obj.drops_stream_token_ids = True
+
+    rebuilt: Final = stream_chunk_builder(
+        [
+            _logprobs_chunk(0, "Yes", {"content": [_logprob_entry("Yes", -0.1)]}),
+            _logprobs_chunk(0, " sure", {"content": [_logprob_entry(" sure", -0.7)]}),
+        ],
+        logging_obj=logging_obj,
+    )
+
+    assert rebuilt.choices[0].message.content == "Yes sure"
+    assert getattr(rebuilt.choices[0], "logprobs", None) is None
