@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use litellm_python_compat::lenient::{IsTrue, LaxBoolOr, Truthy};
+use litellm_python_compat::lenient::{IsTrue, Truthy, ValidatedBoolOr};
 use litellm_secret_value::SecretValue;
 use litellm_starlette::RouteTemplate;
 use serde::Deserialize;
@@ -30,7 +30,7 @@ pub struct PassThroughEndpoint {
     pub timeout: Option<Spelled<f64>>,
     /// `pass_through_auth_enforced(endpoint)`: pydantic's lax `bool`, where a missing or unreadable
     /// value keeps auth on.
-    #[serde_as(as = "LaxBoolOr<true>")]
+    #[serde_as(as = "ValidatedBoolOr<true>")]
     #[serde(default = "auth_default")]
     pub auth: bool,
     pub methods: Option<Box<[String]>>,

@@ -22,7 +22,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation, refused_redis_client
 
 
@@ -52,7 +52,7 @@ async def test_direct_increment_runs_when_reservation_reconcile_hits_redis_failu
     assert spend.get_local(counter_key) == pytest.approx(reserved_cost)
     spend.attach_redis(RedisStores(refused_redis_client()))
 
-    with pytest.raises(NativeRedisStoreError, match="transport"):
+    with pytest.raises(RedisStoreError, match="transport"):
         await proxy_server.increment_spend_counters(
             token=hashed_token,
             team_id=None,

@@ -2,16 +2,25 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 
 import pytest
 from cli_harness.rate_limiter import get_default_limiter
+from cli_harness.reruns import rerun_failed_assertions_once
+from codex.compat_results import pytest_runtest_makereport as pytest_runtest_makereport
 from codex.harness import CodexHarness, codex_harness
 from codex.setups import Deployment, ModelSetup
 from e2e_config import PROXY_BASE_URL, unique_marker
 from lifecycle import ResourceManager
 from models import KeyGenerateBody, ModelInfoBody, ModelNewBody, TeamNewBody
 from proxy_client import ProxyClient
+
+CODEX_DIR: Final = Path(__file__).resolve().parent
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    rerun_failed_assertions_once(config, items, CODEX_DIR)
 
 
 @dataclass(frozen=True, slots=True)

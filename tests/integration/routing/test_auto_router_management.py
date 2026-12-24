@@ -1,7 +1,9 @@
 import hashlib
 import json
+import threading
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
 
@@ -669,3 +671,189 @@ def test_benchmarks_preserve_literal_key_identity(gateway: Gateway, api_key: str
         assert object_value(object_value(response.json())["totals"])["saved_spend"] == expected
     finally:
         write_rows('DELETE FROM "LiteLLM_DailyUserSpend" WHERE user_id = %s', (user_id,))
+
+
+def _named_peer(name: str) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        if request.method == "GET":
+            return Reply(body=b'{"object":"list","data":[]}')
+        return Reply(
+            body=json.dumps(
+                {
+                    "id": "chatcmpl-" + uuid.uuid4().hex[:8],
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": name,
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": name}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12},
+                }
+            ).encode()
+        )
+
+    return respond
+
+
+def _complexity_router(name: str, tier: str, tags: list[str] | None = None) -> dict[str, JsonValue]:
+    return {
+        "model_name": name,
+        "litellm_params": {
+            "model": "auto_router/complexity_router",
+            "complexity_router_config": {
+                "classifier_type": "heuristic",
+                "tiers": {"SIMPLE": tier, "MEDIUM": tier, "COMPLEX": tier, "REASONING": tier},
+            },
+            **({"tags": list(tags)} if tags is not None else {}),
+        },
+    }
+
+
+def _stored_rows(database_url: str, name: str) -> list[dict[str, JsonValue]]:
+    return read_rows(
+        'SELECT model_id, model_name FROM "LiteLLM_ProxyModelTable" WHERE model_name = %s ORDER BY model_id',
+        (name,),
+        database_url=database_url,
+    )
+
+
+@pytest.mark.timeout(600)
+def test_duplicate_strategy_router_writes_are_refused_before_they_are_saved(
+    gateway: Gateway,
+    tmp_path: Path,
+) -> None:
+    with (
+        scratch_database() as database_url,
+        wire_server(_named_peer("dup-first")) as first_peer,
+        wire_server(_named_peer("dup-second")) as second_peer,
+    ):
+        config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config["model_list"] = [
+            _deployment("dup-first", "dup-first", first_peer, 0.000001, 0.000002),
+            _deployment("dup-second", "dup-second", second_peer, 0.000001, 0.000002),
+        ]
+        config["router_settings"] = {**config["router_settings"], "num_retries": 0, "disable_cooldowns": True}
+        config_path: Final = tmp_path / "duplicate_strategy_router.yaml"
+        config_path.write_text(yaml.safe_dump(config))
+
+        with owned_proxy(gateway, tmp_path, {"DATABASE_URL": database_url}, config=config_path, workers=2) as proxy:
+
+            def create(body: dict[str, JsonValue]) -> httpx.Response:
+                return proxy.request("POST", "/model/new", body)
+
+            def answer(model: str, tags: list[str] | None = None) -> str:
+                response: Final = proxy.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {
+                        "model": model,
+                        "messages": [{"role": "user", "content": "hello"}],
+                        **({"metadata": {"tags": list(tags)}} if tags is not None else {}),
+                    },
+                )
+                assert response.status_code == 200, response.text
+                return _assistant_content(response)
+
+            def assert_conflict(response: httpx.Response) -> None:
+                assert response.status_code == 409, response.text
+                assert "already exists" in response.text, response.text
+
+            original: Final = create(_complexity_router("ar-dup", "dup-first"))
+            assert original.status_code == 200, original.text
+            original_id: Final = string_value(JSON_OBJECT.validate_json(original.content)["model_id"])
+            assert_conflict(create(_complexity_router("ar-dup", "dup-second")))
+            assert_conflict(create(_complexity_router("ar-dup", "dup-second", [])))
+            assert [row["model_id"] for row in _stored_rows(database_url, "ar-dup")] == [original_id]
+            until_asserted(lambda: _assert_equal(answer("ar-dup"), "dup-first"), seconds=30)
+
+            tagged_first: Final = create(_complexity_router("ar-tagged", "dup-first", ["prod", "eu"]))
+            assert tagged_first.status_code == 200, tagged_first.text
+            tagged_reordered: Final = create(_complexity_router("ar-tagged", "dup-second", ["eu", "prod"]))
+            assert tagged_reordered.status_code == 200, tagged_reordered.text
+            assert_conflict(create(_complexity_router("ar-tagged", "dup-second", ["prod", "eu"])))
+            canary: Final = create(_complexity_router("ar-tagged", "dup-second", ["canary"]))
+            assert canary.status_code == 200, canary.text
+            assert len(_stored_rows(database_url, "ar-tagged")) == 3
+
+            adaptive: Final[dict[str, JsonValue]] = {
+                "model_name": "ar-adaptive",
+                "litellm_params": {
+                    "model": "auto_router/adaptive_router",
+                    "adaptive_router_config": {"available_models": ["dup-first", "dup-second"]},
+                },
+            }
+            adaptive_first: Final = create(adaptive)
+            assert adaptive_first.status_code == 200, adaptive_first.text
+            assert_conflict(create(adaptive))
+            assert len(_stored_rows(database_url, "ar-adaptive")) == 1
+            until_asserted(lambda: _assert_equal(answer("ar-tagged", ["canary"]), "dup-second"), seconds=30)
+
+            plain_first: Final = create(
+                {**_deployment("plain-lb", "dup-first", first_peer, 0.000001, 0.000002), "model_info": {}}
+            )
+            plain_second: Final = create(
+                {**_deployment("plain-lb", "dup-second", second_peer, 0.000001, 0.000002), "model_info": {}}
+            )
+            assert plain_first.status_code == 200, plain_first.text
+            assert plain_second.status_code == 200, plain_second.text
+            assert len(_stored_rows(database_url, "plain-lb")) == 2
+
+            self_update: Final = proxy.request(
+                "PATCH",
+                f"/model/{original_id}/update",
+                {"litellm_params": _complexity_router("ar-dup", "dup-first")["litellm_params"]},
+            )
+            assert self_update.status_code == 200, self_update.text
+
+            renamed: Final = create(_complexity_router("ar-rename", "dup-second"))
+            assert renamed.status_code == 200, renamed.text
+            renamed_id: Final = string_value(JSON_OBJECT.validate_json(renamed.content)["model_id"])
+            assert_conflict(proxy.request("PATCH", f"/model/{renamed_id}/update", {"model_name": "ar-dup"}))
+            assert [row["model_id"] for row in _stored_rows(database_url, "ar-rename")] == [renamed_id]
+
+            canary_id: Final = string_value(JSON_OBJECT.validate_json(canary.content)["model_id"])
+            assert_conflict(
+                proxy.request(
+                    "POST",
+                    "/model/update",
+                    {"model_info": {"id": canary_id}, "litellm_params": {"tags": ["prod", "eu"]}},
+                )
+            )
+            canary_tags: Final = read_rows(
+                "SELECT litellm_params -> 'tags' AS tags FROM \"LiteLLM_ProxyModelTable\" WHERE model_id = %s",
+                (canary_id,),
+                database_url=database_url,
+            )
+            assert canary_tags == [{"tags": ["canary"]}]
+
+            barrier: Final = threading.Barrier(6)
+
+            def racing_create(_: int) -> int:
+                barrier.wait(timeout=60)
+                return create(_complexity_router("ar-race", "dup-first")).status_code
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                statuses: Final = sorted(pool.map(racing_create, range(6)))
+            assert statuses == [200, 409, 409, 409, 409, 409]
+            assert len(_stored_rows(database_url, "ar-race")) == 1
+
+            deleted: Final = proxy.request("POST", "/model/delete", {"id": original_id})
+            assert deleted.status_code == 200, deleted.text
+            assert _stored_rows(database_url, "ar-dup") == []
+
+            def alias_unavailable() -> None:
+                responses: Final = tuple(
+                    proxy.request(
+                        "POST",
+                        "/v1/chat/completions",
+                        {"model": "ar-dup", "messages": [{"role": "user", "content": "hello"}]},
+                    )
+                    for _ in range(6)
+                )
+                assert all(response.status_code != 200 for response in responses), [r.text for r in responses]
+
+            until_asserted(alias_unavailable, seconds=30)
+
+
+def _assert_equal(observed: str, expected: str) -> None:
+    assert observed == expected

@@ -5,10 +5,11 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Annotated, Final, Literal, NamedTuple, Optional, cast
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import override
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -35,7 +36,7 @@ from litellm.types.utils import GenericGuardrailAPIInputs
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.proxy.guardrails.guardrail_hooks.crowdstrike_aidr import CrowdStrikeAIDRGuardrailConfigModel
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -130,6 +131,18 @@ def _normalize_content(raw: object) -> str | list[_ContentPart] | None:
         # Any other types are not recognized by the CrowdStrike AIDR API.
 
     return parts
+
+
+def _without_nul(value: JsonValue, depth: int = 0) -> JsonValue:
+    if isinstance(value, str):
+        return value.replace("\x00", " ")
+    if depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return value
+    if isinstance(value, list):
+        return [_without_nul(item, depth + 1) for item in value]
+    if isinstance(value, dict):
+        return {key: _without_nul(item, depth + 1) for key, item in value.items()}
+    return value
 
 
 def _extract_text_from_content(content: object) -> str:
@@ -498,7 +511,7 @@ class CrowdStrikeAIDRHandler(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> GenericGuardrailAPIInputs:
@@ -528,7 +541,7 @@ class CrowdStrikeAIDRHandler(CustomGuardrail):
             hook_name = "apply_guardrail (response)"
 
         ai_guard_payload: Final[dict[str, object]] = {
-            "guard_input": guard_input.model_dump(mode="json"),
+            "guard_input": _without_nul(guard_input.model_dump(mode="json")),
             "event_type": event_type,
         }
 
@@ -580,7 +593,7 @@ class CrowdStrikeAIDRHandler(CustomGuardrail):
 
     @override
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> type["CrowdStrikeAIDRGuardrailConfigModel"] | None:
         from litellm.types.proxy.guardrails.guardrail_hooks.crowdstrike_aidr import (
             CrowdStrikeAIDRGuardrailConfigModel,
         )

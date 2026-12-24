@@ -273,6 +273,7 @@ async def test_member_authorization_and_persistence_resolve_the_same_classifier(
     from litellm.router_strategy.complexity_router.request_models import RequestComplexityRouterConfig
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "member-router-test-salt")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "synthetic-environment-jev-key")
     stored_config: Final = {
         "classifier_type": "jev", "tiers": {"SIMPLE": "allowed"},
         "jev_classifier_config": {

@@ -114,6 +114,26 @@ async def test_google_ai_studio_count_tokens_sends_a_union_root_tool_as_paramete
 
 
 @pytest.mark.asyncio
+async def test_google_ai_studio_count_tokens_sends_an_entry_without_parts_as_the_caller_wrote_it() -> None:
+    peer: Final = _GeminiCountTokensPeer()
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(peer))
+    contents: Final = [{"role": "user"}, {"role": "user", "parts": [{"text": "hello"}]}]
+
+    with patch.object(gemini_count_tokens_handler, "get_async_httpx_client", return_value=client):
+        result: Final = await GoogleAIStudioTokenCounter().count_tokens(
+            model_to_use="gemini-2.5-flash",
+            messages=None,
+            contents=contents,
+            deployment={"litellm_params": {"api_key": "test-key", "api_base": "https://count-tokens.test"}},
+            request_model="gemini/gemini-2.5-flash",
+        )
+
+    assert result is not None
+    assert result.total_tokens == 11
+    assert peer.request_body == {"contents": contents}
+
+
+@pytest.mark.asyncio
 async def test_google_ai_studio_count_tokens_rejects_image_system_without_request() -> None:
     peer: Final = _GeminiCountTokensPeer()
     client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(peer))
@@ -235,6 +255,28 @@ async def test_google_ai_studio_count_tokens_rejects_a_non_string_tool_result_te
     assert result.error is True
     assert result.status_code == 400
     assert result.error_message == "tool_result toolu_01 content.0.text: Input should be a valid string"
+    assert not count_route.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", (None, 5))
+async def test_google_ai_studio_count_tokens_rejects_a_non_string_user_text_without_request(
+    text: JsonValue, respx_mock: respx.MockRouter
+) -> None:
+    count_route: Final = respx_mock.post(_COUNT_TOKENS_URL).respond(200, json={"totalTokens": 11})
+
+    result: Final = await GoogleAIStudioTokenCounter().count_tokens(
+        model_to_use="gemini-2.5-flash",
+        messages=[{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "text", "text": text}]}],
+        contents=None,
+        deployment={"litellm_params": {"api_key": "test-key", "api_base": "https://count-tokens.test"}},
+        request_model="gemini/gemini-2.5-flash",
+        messages_format="anthropic",
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code) == (True, 400)
+    assert result.error_message == "messages.0.content.1.text: Input should be a valid string"
     assert not count_route.called
 
 
@@ -407,6 +449,18 @@ def test_get_models_malformed_listing_raises_the_error_of_the_failing_lookup(
     assert raised.type is error
 
 
+@pytest.mark.parametrize("api_base", ["https://models.test", "https://models.test/v1beta", "https://models.test/v1beta/"])
+def test_get_models_lists_from_the_bare_host_or_the_versioned_base_chat_calls(
+    api_base: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.get("https://models.test/v1beta/models").respond(
+        200, json={"models": [{"name": "models/gemini-next"}]}
+    )
+
+    assert GeminiModelInfo().get_models(api_key="test-key", api_base=api_base) == ["gemini/gemini-next"]
+    assert route.call_count == 1
+
+
 class TestGoogleAIStudioTokenCounter:
     """Test suite for GoogleAIStudioTokenCounter class"""
 
@@ -566,6 +620,10 @@ def test_map_openai_image_params_to_gemini_forwards_a_json_object_image_config()
         ("gemini-3-pro-image-preview", "512x512", {"aspectRatio": "1:1", "imageSize": "1K"}),
         ("gemini-3-pro-image", "2048x2048", {"aspectRatio": "1:1", "imageSize": "2K"}),
         ("gemini-3-pro-image", "4096x4096", {"aspectRatio": "1:1", "imageSize": "4K"}),
+        ("gemini-3-pro-image", "8192x8192", {"aspectRatio": "1:1", "imageSize": "4K"}),
+        ("gemini-nano-banana-3", "4096x4096", {"aspectRatio": "1:1", "imageSize": "4K"}),
+        ("gemini-nano-banana-3", "8192x8192", {"aspectRatio": "1:1", "imageSize": "8K"}),
+        ("gemini-nano-banana-3", "16384x16384", {"aspectRatio": "1:1", "imageSize": "8K"}),
         ("gemini-3.1-flash-image", "512x512", {"aspectRatio": "1:1", "imageSize": "512"}),
         ("gemini-3.1-flash-image-preview", "512x512", {"aspectRatio": "1:1", "imageSize": "512"}),
         ("gemini-3.1-flash-image", "2048x2048", {"aspectRatio": "1:1", "imageSize": "2K"}),
@@ -582,12 +640,34 @@ def test_map_openai_image_params_to_gemini_forwards_a_json_object_image_config()
         ("gemini-3.1-flash-image", "1024x256", {"aspectRatio": "4:1", "imageSize": "512"}),
     ),
 )
-def test_size_mapping_respects_model_image_limits(
-    prefix: str, model: str, size: str, expected: dict[str, str]
-) -> None:
+def test_size_mapping_respects_model_image_limits(prefix: str, model: str, size: str, expected: dict[str, str]) -> None:
     """Limits as of 2026-10-26, https://ai.google.dev/gemini-api/docs/image-generation#aspect_ratios_and_image_size."""
-    assert map_openai_image_params_to_gemini({"size": size}, prefix + model, ["size"]) == {
-        "imageConfig": expected
+    assert map_openai_image_params_to_gemini({"size": size}, prefix + model, ["size"]) == {"imageConfig": expected}
+
+
+@pytest.mark.parametrize(
+    "row",
+    ({"gemini_max_image_size": "8K"}, {"gemini_chat_model_config": {"max_image_size": "8K"}}),
+    ids=("flat", "nested"),
+)
+def test_size_mapping_reads_the_largest_tier_from_a_flat_or_nested_row(
+    monkeypatch: pytest.MonkeyPatch, row: dict[str, object]
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "gemini/an-8k-image-model", row)
+
+    assert map_openai_image_params_to_gemini({"size": "11648x6528"}, "gemini/an-8k-image-model", ["size"]) == {
+        "imageConfig": {"aspectRatio": "16:9", "imageSize": "8K"}
+    }
+
+
+def test_size_mapping_keeps_a_registered_tier_over_the_nested_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, "gemini/an-8k-image-model", {"gemini_chat_model_config": {"max_image_size": "8K"}}
+    )
+    litellm.register_model({"gemini/an-8k-image-model": {"gemini_max_image_size": "4K"}})
+
+    assert map_openai_image_params_to_gemini({"size": "11648x6528"}, "gemini/an-8k-image-model", ["size"]) == {
+        "imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}
     }
 
 

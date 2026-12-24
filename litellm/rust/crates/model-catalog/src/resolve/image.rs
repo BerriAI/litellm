@@ -1,9 +1,9 @@
-/// What an image call asks for. `resolve_image` builds main's eight key spellings from it
+/// What an image call asks for. `resolve_image` builds Python's eight key spellings from it
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageCandidates {
     pub model: String,
     pub provider: Option<String>,
-    /// Width and height, `1024 x 1024` when the request names none, as on main
+    /// Width and height, `1024 x 1024` when the request names none, as in Python
     pub size: Option<(u32, u32)>,
     pub quality: Option<String>,
 }

@@ -3,9 +3,15 @@ use axum::{
     http::{HeaderName, HeaderValue, StatusCode},
     response::{AppendHeaders, IntoResponse, Response},
 };
+use litellm_gateway_auth::Authenticated;
 use serde_json::{Value, json};
 
-use crate::hooks::Refusal;
+use crate::{
+    Gateway, Host,
+    hooks::{self, Ending, Refusal},
+    record::{self, CallRecord},
+    route_call_type,
+};
 
 const MESSAGES: &str = "/v1/messages";
 /// The `type` and the `code` of Python's `ProxyRateLimitError`.
@@ -13,7 +19,7 @@ const THROTTLING: &str = "throttling_error";
 const CODE: &str = "429";
 
 /// Python's `ProxyRateLimitError`: a limit on the caller refused the call before it ran.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RateLimited {
     pub message: String,
     /// In the order Python sends them.
@@ -47,6 +53,24 @@ impl RateLimited {
     }
 }
 
+/// Ends the call a limit refused before its body was read, which no route runs for: it gets a
+/// record of its own, and the host's hooks hear it failed, as Python's authentication tells
+/// `post_call_failure_hook` of the refusal it raises.
+pub async fn refused_before_body<H: Host>(
+    gateway: &Gateway<H>,
+    identity: &Authenticated<H::Rows>,
+    path: &str,
+    refusal: Refusal,
+) {
+    let hooks = gateway.host.hooks(identity);
+    let call_type = route_call_type::call_type(path);
+    record::scope(CallRecord::new(), async {
+        record::write(|entries| entries.call_type = call_type);
+        hooks::end(&hooks, Ending::RefusedBeforeBody(refusal)).await;
+    })
+    .await;
+}
+
 impl From<RateLimited> for Refusal {
     fn from(limited: RateLimited) -> Self {
         Self {
@@ -55,6 +79,7 @@ impl From<RateLimited> for Refusal {
             kind: Some(THROTTLING.to_owned()),
             code: Some(CODE.to_owned()),
             headers: limited.headers,
+            at_authentication: false,
         }
     }
 }

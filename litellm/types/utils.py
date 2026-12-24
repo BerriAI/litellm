@@ -14,6 +14,7 @@ from typing import (
     Literal,
     TypeAlias,
     get_args,
+    overload,
 )
 from urllib.parse import urlsplit
 
@@ -47,11 +48,13 @@ from pydantic import (
     GetCoreSchemaHandler,
     JsonValue,
     PrivateAttr,
+    SerializerFunctionWrapHandler,
     SkipValidation,
     TypeAdapter,
     ValidationError,
     field_serializer,
     field_validator,
+    model_serializer,
 )
 from pydantic.main import IncEx
 from pydantic_core import core_schema
@@ -74,7 +77,7 @@ from litellm.types.workload_identity import (
     WIF_SECRET_BEARING_KEYS,
 )
 
-from ..litellm_core_utils.core_helpers import map_finish_reason, process_response_headers
+from ..litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason, process_response_headers
 from ..litellm_core_utils.hidden_params import set_extra_attribute
 from . import litellm_params as _litellm_params
 from .agents import LiteLLMSendMessageResponse
@@ -176,7 +179,20 @@ class LiteLLMCommonStrings(Enum):
 
 
 def is_decisions_model_mode(mode: str | None) -> bool:
-    return mode in ("decisions", "evaluation")
+    return mode == "decisions"
+
+
+@overload
+def normalize_legacy_decisions_mode(mode: str) -> str: ...
+@overload
+def normalize_legacy_decisions_mode(mode: None) -> None: ...
+def normalize_legacy_decisions_mode(mode: str | None) -> str | None:
+    """Map the legacy "evaluation" spelling to "decisions".
+
+    Only health checks and the decisions media capability gate use this, so a proxy on a pinned
+    older cost map or an old deployment config keeps working. Everything else is decisions only.
+    """
+    return "decisions" if mode == "evaluation" else mode
 
 
 SupportedCacheControls: Final = ["ttl", "s-maxage", "no-cache", "no-store"]
@@ -215,22 +231,32 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_video_input: ReadOnly[bool | None]
     supports_box_questions: ReadOnly[bool | None]
     supports_embedding_image_input: bool | None
+    supports_embedding_dimensions: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
+    supports_part_media_resolution: ReadOnly[bool | None]
+    supports_media_in_tool_response: ReadOnly[bool | None]
+    supports_speech_metadata: ReadOnly[bool | None]
     supports_native_streaming: bool | None
     supports_native_structured_output: bool | None
     supports_bedrock_native_structured_output: ReadOnly[bool | None]
     supports_bedrock_native_structured_output_by_default: ReadOnly[bool | None]
     supports_parallel_function_calling: bool | None
     supports_web_search: bool | None
+    supports_service_tier: ReadOnly[bool | None]
     supports_reasoning: bool | None
     supports_sampling_params: ReadOnly[bool | None]
     supports_adaptive_thinking: bool | None
     supports_legacy_thinking: ReadOnly[bool | None]
     thinking_always_on: ReadOnly[bool | None]
+    supports_between_tools_thinking: ReadOnly[bool | None]
+    supports_thinking_block_binding: ReadOnly[bool | None]
     thinking_on_by_default: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
+    supports_per_turn_effort: ReadOnly[bool | None]
+    supports_logprobs: ReadOnly[bool | None]
+    supports_server_side_fallback: ReadOnly[bool | None]
     supports_mid_conversation_system: bool | None
     supports_url_context: bool | None
     supports_continuation: ReadOnly[bool | None]
@@ -239,6 +265,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_low_reasoning_effort: bool | None
     supports_xhigh_reasoning_effort: bool | None
     supports_max_reasoning_effort: bool | None
+    supports_persistent_reasoning: ReadOnly[bool | None]
     reasoning_effort_levels: ReadOnly[Sequence[str] | None]
     reasoning_modes: ReadOnly[Sequence[str] | None]
     reasoning_contexts: ReadOnly[Sequence[str] | None]
@@ -443,6 +470,12 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     fedramp_uplift_multiplier: ReadOnly[
         float | None
     ]  # OpenAI FedRAMP endpoint (gov.api.openai.com) uplift multiplier applied to all token costs (e.g. 1.10 = +10%)
+    background_completion_window_discount_multiplier_2h: ReadOnly[
+        float | None
+    ]  # OpenAI background 2-hour completion window multiplier applied to all token costs (e.g. 0.70 = -30%)
+    background_completion_window_discount_multiplier_8h: ReadOnly[
+        float | None
+    ]  # OpenAI background 8-hour completion window multiplier applied to all token costs (e.g. 0.60 = -40%)
     regional_endpoint_uplift_multiplier: ReadOnly[
         float | None
     ]  # Vertex AI non-global (regional) endpoint uplift multiplier applied to all token costs (e.g. 1.10 = +10%)
@@ -463,6 +496,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     output_cost_per_image_token: float | None
     output_cost_per_image_token_batches: ReadOnly[float | None]
     output_cost_per_image_token_priority: ReadOnly[float | None]
+    output_cost_per_image_token_flex: ReadOnly[float | None]
     output_cost_per_video_token: float | None  # for gemini omni models with video output
     output_vector_size: int | None
     output_cost_per_reasoning_token: float | None
@@ -512,7 +546,6 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
             "audio_speech",
             "responses",
             "decisions",
-            "evaluation",
             "extraction",
             "ocr",
             "realtime",
@@ -526,12 +559,45 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     uses_embed_content: bool | None
 
 
-class ModelInfo(ModelInfoBase, total=False):
+class CostMapCapabilityInfo(TypedDict, total=False):
+    supported_modalities: ReadOnly[Sequence[str] | None]
+    supported_output_modalities: ReadOnly[Sequence[str] | None]
+    supported_regions: ReadOnly[Sequence[str] | None]
+    supports_all_json_schema_keywords: ReadOnly[bool | None]
+    supports_bedrock_chat_completions_minimal_reasoning_effort: ReadOnly[bool | None]
+    supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
+    supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
+    bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
+    supports_bedrock_invoke_messages: ReadOnly[bool | None]
+    supports_bedrock_invoke_prompt: ReadOnly[bool | None]
+    supports_bedrock_runtime_chat_completions_inline_reasoning: ReadOnly[bool | None]
+    supports_bedrock_runtime_chat_completions_response_format: ReadOnly[bool | None]
+    supports_bedrock_runtime_chat_completions_tools_with_reasoning: ReadOnly[bool | None]
+    supports_bedrock_tool_cache_point: ReadOnly[bool | None]
+    supports_continuous_language_detection: ReadOnly[bool | None]
+    supports_embedding_dimensions: ReadOnly[bool | None]
+    supports_fast_mode: ReadOnly[bool | None]
+    supports_forced_tool_use: ReadOnly[bool | None]
+    supports_image_input: ReadOnly[bool | None]
+    supports_logit_bias: ReadOnly[bool | None]
+    supports_logprobs: ReadOnly[bool | None]
+    supports_max_completion_tokens: ReadOnly[bool | None]
+    supports_multimodal: ReadOnly[bool | None]
+    supports_parallel_tool_use_config: ReadOnly[bool | None]
+    supports_search_tools_with_functions: ReadOnly[bool | None]
+    supports_stream_options: ReadOnly[bool | None]
+    supports_speed: ReadOnly[bool | None]
+    supports_stop_sequences: ReadOnly[bool | None]
+    supports_tool_schema_defs: ReadOnly[bool | None]
+
+
+class ModelInfo(ModelInfoBase, CostMapCapabilityInfo, total=False):
     """
     Model info for a given model, this is information found in litellm.model_prices_and_context_window.json
     """
 
     supported_openai_params: Required[list[str] | None]
+    batch_pricing_from_base_model: ReadOnly[bool]
 
 
 class GenericStreamingChunk(TypedDict, total=False):
@@ -589,27 +655,10 @@ class CallTypes(str, Enum):
     retrieve_batch = "retrieve_batch"
     acancel_batch = "acancel_batch"
     cancel_batch = "cancel_batch"
+    alist_batches = "alist_batches"
     pass_through = "pass_through_endpoint"
     anthropic_messages = "anthropic_messages"
     aanthropic_messages = "aanthropic_messages"
-    get_assistants = "get_assistants"
-    aget_assistants = "aget_assistants"
-    create_assistants = "create_assistants"
-    acreate_assistants = "acreate_assistants"
-    delete_assistant = "delete_assistant"
-    adelete_assistant = "adelete_assistant"
-    acreate_thread = "acreate_thread"
-    create_thread = "create_thread"
-    aget_thread = "aget_thread"
-    get_thread = "get_thread"
-    a_add_message = "a_add_message"
-    add_message = "add_message"
-    aget_messages = "aget_messages"
-    get_messages = "get_messages"
-    arun_thread = "arun_thread"
-    run_thread = "run_thread"
-    arun_thread_stream = "arun_thread_stream"
-    run_thread_stream = "run_thread_stream"
     afile_retrieve = "afile_retrieve"
     file_retrieve = "file_retrieve"
     afile_delete = "afile_delete"
@@ -793,6 +842,7 @@ CallTypesLiteral = Literal[
     "aanthropic_messages",
     "aretrieve_batch",
     "retrieve_batch",
+    "alist_batches",
     "generate_content",
     "agenerate_content",
     "generate_content_stream",
@@ -902,6 +952,7 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     "/v1/decisions": [CallTypes.adecisions, CallTypes.decisions],
     "/systemone": [CallTypes.asystemone, CallTypes.systemone],
     "/v1/systemone": [CallTypes.asystemone, CallTypes.systemone],
+    "/v1beta/decisions": [CallTypes.asystemone, CallTypes.systemone],
     "/extraction": [CallTypes.aextraction, CallTypes.extraction],
     "/v1/extraction": [CallTypes.aextraction, CallTypes.extraction],
     # Batches
@@ -936,58 +987,6 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
     ],
     "/files/{file_id}/content": [CallTypes.afile_content, CallTypes.file_content],
     "/v1/files/{file_id}/content": [CallTypes.afile_content, CallTypes.file_content],
-    # Assistants
-    "/assistants": [
-        CallTypes.aget_assistants,
-        CallTypes.get_assistants,
-        CallTypes.acreate_assistants,
-        CallTypes.create_assistants,
-    ],
-    "/v1/assistants": [
-        CallTypes.aget_assistants,
-        CallTypes.get_assistants,
-        CallTypes.acreate_assistants,
-        CallTypes.create_assistants,
-    ],
-    "/assistants/{assistant_id}": [
-        CallTypes.adelete_assistant,
-        CallTypes.delete_assistant,
-    ],
-    "/v1/assistants/{assistant_id}": [
-        CallTypes.adelete_assistant,
-        CallTypes.delete_assistant,
-    ],
-    # Threads
-    "/threads": [CallTypes.acreate_thread, CallTypes.create_thread],
-    "/v1/threads": [CallTypes.acreate_thread, CallTypes.create_thread],
-    "/threads/{thread_id}": [CallTypes.aget_thread, CallTypes.get_thread],
-    "/v1/threads/{thread_id}": [CallTypes.aget_thread, CallTypes.get_thread],
-    # Thread Messages
-    "/threads/{thread_id}/messages": [
-        CallTypes.a_add_message,
-        CallTypes.add_message,
-        CallTypes.aget_messages,
-        CallTypes.get_messages,
-    ],
-    "/v1/threads/{thread_id}/messages": [
-        CallTypes.a_add_message,
-        CallTypes.add_message,
-        CallTypes.aget_messages,
-        CallTypes.get_messages,
-    ],
-    # Thread Runs
-    "/threads/{thread_id}/runs": [
-        CallTypes.arun_thread,
-        CallTypes.run_thread,
-        CallTypes.arun_thread_stream,
-        CallTypes.run_thread_stream,
-    ],
-    "/v1/threads/{thread_id}/runs": [
-        CallTypes.arun_thread,
-        CallTypes.run_thread,
-        CallTypes.arun_thread_stream,
-        CallTypes.run_thread_stream,
-    ],
     # Fine-tuning Jobs
     "/fine_tuning/jobs": [
         CallTypes.acreate_fine_tuning_job,
@@ -1191,12 +1190,21 @@ API_ROUTE_TO_CALL_TYPES: Final[Mapping[str, Sequence[CallTypes]]] = {
         CallTypes.agenerate_content_stream,
         CallTypes.generate_content_stream,
     ),
+    "/v1/models/{model}:generateContent": (
+        CallTypes.agenerate_content,
+        CallTypes.generate_content,
+    ),
+    "/v1/models/{model}:streamGenerateContent": (
+        CallTypes.agenerate_content_stream,
+        CallTypes.generate_content_stream,
+    ),
     # MCP (Model Context Protocol)
     "/mcp/call_tool": [CallTypes.call_mcp_tool],
     # A2A (Agent-to-Agent)
     "/a2a/{agent_id}": [CallTypes.asend_message, CallTypes.send_message],
     "/a2a/{agent_id}/message/send": [CallTypes.asend_message, CallTypes.send_message],
     "/a2a/{agent_id}/message/stream": [CallTypes.asend_message, CallTypes.send_message],
+    "/v1/a2a/{agent_id}/message/send": [CallTypes.asend_message, CallTypes.send_message],
     "/v1/a2a/{agent_id}/message/stream": [CallTypes.asend_message, CallTypes.send_message],
     # Passthrough endpoints
     "/llm_passthrough": [
@@ -1282,15 +1290,15 @@ class ChatCompletionTokenLogprob(OpenAIObject):
             return []
         return v
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
@@ -1303,15 +1311,15 @@ class ChoiceLogprobs(OpenAIObject):
 
     refusal: Sequence[ChatCompletionTokenLogprob] | None = None
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
@@ -1344,7 +1352,7 @@ class Function(OpenAIObject):
         self,
         arguments: dict | str | None = None,
         name: str | None = None,
-        **params,
+        **params: object,
     ) -> None:
         if arguments is None:
             if params.get("parameters", None) is not None and isinstance(params["parameters"], dict):
@@ -1364,19 +1372,19 @@ class Function(OpenAIObject):
 
         super().__init__(**data)
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -1387,34 +1395,34 @@ class ChatCompletionDeltaToolCall(OpenAIObject):
     type: str | None = None
     index: int
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
 
 class _CustomToolCallAccess(OpenAIObject):
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         setattr(self, key, value)
 
 
@@ -1465,25 +1473,29 @@ class ChatCompletionMessageToolCall(OpenAIObject):
         else:
             self.type = "function"
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
 
 def is_custom_tool_call_dict(tool_call: Mapping[str, Any]) -> bool:
     return tool_call.get("type") == "custom" or tool_call.get("custom") is not None
+
+
+def is_custom_tool_fields(tool_type: object, function: object, custom: object) -> bool:
+    return tool_type != "function" and not function and is_custom_tool_call_dict({"type": tool_type, "custom": custom})
 
 
 def chat_completion_tool_call_from_dict(
@@ -1514,19 +1526,19 @@ class ChatCompletionAudioResponse(ChatCompletionAudio):
             id = f"{uuid.uuid4()}"
         super().__init__(data=data, expires_at=expires_at, transcript=transcript, id=id, **params)
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -1644,19 +1656,19 @@ class Message(SafeAttributeModel, OpenAIObject):
 
         add_provider_specific_fields(self, provider_specific_fields)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: object):
         try:
             return self.model_dump()
         except Exception:
@@ -1784,19 +1796,19 @@ class Delta(SafeAttributeModel, OpenAIObject):
             if hasattr(self, "reasoning_items"):
                 del self.reasoning_items
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -1817,7 +1829,7 @@ class Choices(SafeAttributeModel, OpenAIObject):
         logprobs: ChoiceLogprobs | dict | Any | None = None,
         enhancements=None,
         provider_specific_fields: dict[str, Any] | None = None,
-        **params,
+        **params: object,
     ) -> None:
         if finish_reason is not None:
             mapped: Final = map_finish_reason(finish_reason)
@@ -1861,19 +1873,19 @@ class Choices(SafeAttributeModel, OpenAIObject):
         if self.provider_specific_fields is None:
             del self.provider_specific_fields
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -1985,7 +1997,7 @@ class PromptTokensDetailsWrapper(
         elif name == "cache_creation_tokens":
             super().__setattr__("cache_write_tokens", value)
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args: object, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         extra_fields: Final = self.model_extra
         nested_cache_creation_input_tokens: Final = (
@@ -2086,7 +2098,7 @@ class Usage(SafeAttributeModel, CompletionUsage):
         completion_tokens_details: CompletionTokensDetailsWrapper | dict | None = None,
         server_tool_use: ServerToolUse | dict | None = None,
         cost: float | None = None,
-        **params,
+        **params: object,
     ) -> None:
         # handle reasoning_tokens
         _completion_tokens_details: CompletionTokensDetailsWrapper | None = None
@@ -2200,19 +2212,19 @@ class Usage(SafeAttributeModel, CompletionUsage):
     def dropped_non_finite_cost(usage: "Usage") -> bool:
         return usage._dropped_non_finite_cost
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -2236,7 +2248,7 @@ class StreamingChoices(OpenAIObject):
         delta: Delta | None = None,
         logprobs=None,
         enhancements=None,
-        **params,
+        **params: object,
     ) -> None:
         # Fix Perplexity return both delta and message cause OpenWebUI repect text
         # https://github.com/BerriAI/litellm/issues/8455
@@ -2259,19 +2271,19 @@ class StreamingChoices(OpenAIObject):
         else:
             set_extra_attribute(self, "logprobs", logprobs)
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -2326,7 +2338,7 @@ class ModelResponseBase(OpenAIObject):
         """Surface a provider's raw response headers to the caller as `llm_provider-*` headers."""
         self._hidden_params["additional_headers"] = process_response_headers(headers)
 
-    def model_dump(self, **kwargs):
+    def model_dump(self, **kwargs: object):
         """Default to exclude_unset to avoid Pydantic serializer warnings for OpenAIObject-derived types."""
         if "exclude_unset" not in kwargs and "exclude_none" not in kwargs:
             kwargs["exclude_unset"] = True
@@ -2391,19 +2403,19 @@ class ModelResponseStream(ModelResponseBase):
         if usage_to_set is not None:
             self.usage = usage_to_set
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: object):
         try:
             return self.model_dump()
         except Exception:
@@ -2500,19 +2512,19 @@ class ModelResponse(ModelResponseBase):
             **params,
         )
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: object):
         try:
             return self.model_dump()
         except Exception:
@@ -2525,15 +2537,15 @@ class Embedding(OpenAIObject):
     index: int
     object: Literal["embedding"]
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -2615,23 +2627,23 @@ class EmbeddingResponse(OpenAIObject):
         except ValidationError:
             return ()
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: object):
         try:
             return self.model_dump()
         except Exception:
@@ -2666,23 +2678,23 @@ class TextChoices(OpenAIObject):
             else:
                 self.logprobs = logprobs
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: object):
         try:
             return self.model_dump()
         except Exception:
@@ -2788,19 +2800,19 @@ class TextCompletionResponse(OpenAIObject):
             self._response_ms = None
         self._hidden_params = HiddenParams()
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
@@ -2838,23 +2850,23 @@ class ImageObject(OpenAIImage):
         if provider_specific_fields:
             self.provider_specific_fields = provider_specific_fields
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: object):
         try:
             return self.model_dump()
         except Exception:
@@ -2883,18 +2895,18 @@ def _parse_image_svg_usage(value: object) -> ImageSVGUsage | None:
 
 
 class ImageUsageInputTokensDetails(BaseLiteLLMOpenAIResponseObject):
-    image_tokens: int
+    image_tokens: int = 0
     """The number of image tokens in the input prompt."""
 
-    text_tokens: int
+    text_tokens: int = 0
     """The number of text tokens in the input prompt."""
 
     cached_tokens: int = 0
     cached_tokens_details: CachedTokensDetails | None = None
 
-    @field_validator("cached_tokens", mode="before")
+    @field_validator("image_tokens", "text_tokens", "cached_tokens", mode="before")
     @classmethod
-    def normalize_null_cached_tokens(cls, value: object) -> object:
+    def normalize_null_token_counts(cls, value: object) -> object:
         return 0 if value is None else value
 
 
@@ -2913,6 +2925,8 @@ class ImageUsage(BaseLiteLLMOpenAIResponseObject):
 
 
 from openai.types.images_response import ImagesResponse as OpenAIImageResponse
+
+_IMAGE_RENDER_SETTINGS: Final = frozenset(("output_format", "size", "quality", "background"))
 
 
 class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
@@ -2934,6 +2948,18 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
     """
 
     model_config = ConfigDict(extra="allow", protected_namespaces=())
+
+    @model_serializer(mode="wrap")
+    def _serialize_render_settings(  # noqa: ANN202  # annotating it replaces the model's serialization schema
+        self, handler: SerializerFunctionWrapHandler
+    ):
+        raw: Final[object] = handler(self)
+        serialized: Final = as_str_mapping(raw)
+        if serialized is None:
+            return raw
+        return {
+            key: value for key, value in serialized.items() if value is not None or key not in _IMAGE_RENDER_SETTINGS
+        }
 
     @field_serializer("data")
     def _serialize_image_data(
@@ -2973,7 +2999,7 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
         response_ms=None,
         usage: ImageUsage | None = None,
         hidden_params: dict | None = None,
-        **kwargs,
+        **kwargs: object,
     ) -> None:
         if response_ms:
             _response_ms = response_ms
@@ -3014,23 +3040,23 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
         self.size = kwargs.get("size", None)
         self._hidden_params = hidden_params or {}
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: object):
         try:
             return self.model_dump()
         except Exception:
@@ -3110,23 +3136,23 @@ class TranscriptionResponse(OpenAIObject):
         if self.usage is None and isinstance(duration, (int, float)) and duration > 0:
             self.usage = TranscriptionUsageDurationObject(type="duration", seconds=duration)
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def __setitem__(self, key, value) -> None:
+    def __setitem__(self, key: str, value: object) -> None:
         # Allow dictionary-style assignment of attributes
         setattr(self, key, value)
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: object):
         try:
             return self.model_dump()
         except Exception:
@@ -3251,6 +3277,12 @@ class StandardLoggingMCPToolCall(TypedDict, total=False):
     mcp_server_name: str | None
     """
     Name of the MCP server that the tool call was made to
+    """
+
+    mcp_server_id: ReadOnly[str | None]
+    """
+    Id of the MCP server that the tool call was made to. Unlike the name, it survives a rename, except
+    for a config.yaml server with no pinned server_id, whose id is derived from its name and url
     """
 
     mcp_server_logo_url: str | None
@@ -3649,6 +3681,7 @@ class StandardLoggingHiddenParams(TypedDict):
     batch_successful_requests: ReadOnly[int | None]
     batch_failed_requests: ReadOnly[int | None]
     upstream_provider: ReadOnly[NotRequired[str | None]]
+    provider_response_id: ReadOnly[NotRequired[str | None]]
     litellm_model_name: str | None  # the model name sent to the provider by litellm
     usage_object: dict | None
 
@@ -3675,13 +3708,21 @@ class StandardLoggingModelCostFailureDebugInformation(TypedDict, total=False):
     custom_pricing: bool | None
 
 
-ZeroCostReason = Literal["missing_pricing_key", "pricing_not_applied", "cost_calculation_error"]
+ZeroCostReason = Literal["missing_pricing_key", "pricing_not_applied", "cost_calculation_error", "unpriced_bedrock_arn"]
 
 
 class StandardLoggingZeroCostDiagnostic(TypedDict):
     reason: ReadOnly[ZeroCostReason]
     pricing_model: ReadOnly[str]
     missing_pricing_keys: ReadOnly[tuple[str, ...]]
+
+
+class StandardLoggingRecoveredProviderError(TypedDict):
+    attempt: ReadOnly[int]
+    status_code: ReadOnly[int]
+    trigger: ReadOnly[str]
+    error_type: ReadOnly[str | None]
+    error_message: ReadOnly[str]
 
 
 class CooldownDeploymentInfo(TypedDict):
@@ -3719,6 +3760,7 @@ class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_budget_spend: float | None
     error_cooldown_deployments: ReadOnly[tuple[CooldownDeploymentInfo, ...] | None]
     normalized_error: ReadOnly[str | None]
+    provider_specific_fields: ReadOnly[Mapping[str, object] | None]
 
 
 class GuardrailMode(TypedDict, total=False):
@@ -3946,9 +3988,9 @@ class CostBreakdown(TypedDict, total=False):
     service_tier: str | None
     data_residency: str | None
     vertex_location: ReadOnly[str | None]
-    input_cost: float  # Cost of raw (non-cached) input tokens only
-    cache_read_cost: float  # Cost of cache-read tokens (discounted rate)
-    cache_creation_cost: float  # Cost of cache-write tokens (premium rate)
+    input_cost: float  # Cost of all input tokens (includes cache_read_cost and cache_creation_cost)
+    cache_read_cost: float  # Cost of cache-read tokens (subset of input_cost)
+    cache_creation_cost: float  # Cost of cache-write tokens (subset of input_cost)
     output_cost: float  # Cost of output/completion tokens (includes reasoning if applicable)
     reasoning_cost: float  # Cost of reasoning tokens (subset of output_cost)
     total_cost: ReadOnly[float]  # Total cost (input + output + tool usage + guardrail)
@@ -4073,16 +4115,17 @@ class StandardLoggingPayload(ClassifierAudit):
     cache_hit: bool | None
     cache_key: str | None
     saved_cache_cost: float
-    request_tags: list
+    request_tags: ReadOnly[list[str]]
     request_model_access_groups: NotRequired[ReadOnly[Sequence[str]]]
     end_user: str | None
     requester_ip_address: str | None
     user_agent: str | None
-    messages: str | list | dict | None
-    response: str | list | dict | None
+    messages: str | list[object] | dict[str, object] | None  # writable-ok: redaction replaces it in place
+    response: str | list[object] | dict[str, object] | None  # writable-ok: redaction replaces it in place
     error_str: str | None
     error_information: StandardLoggingPayloadErrorInformation | None
-    model_parameters: dict
+    recovered_provider_errors: NotRequired[ReadOnly[Sequence[StandardLoggingRecoveredProviderError] | None]]
+    model_parameters: dict[str, object]  # writable-ok: redaction replaces it in place
     hidden_params: StandardLoggingHiddenParams
     guardrail_information: list[StandardLoggingGuardrailInformation] | None
     standard_built_in_tools_params: StandardBuiltInToolsParams | None
@@ -4187,6 +4230,7 @@ class StandardCallbackDynamicParams(TypedDict, total=False):
     arize_success_sampling_rate: ReadOnly[float | None]
     arize_error_sampling_rate: ReadOnly[float | None]
     arize_otlp_protocol: ReadOnly[ArizeOtlpProtocol | None]
+    arize_project_name: ReadOnly[str | None]
 
     # PostHog dynamic params
     posthog_api_key: str | None
@@ -4209,6 +4253,9 @@ class StandardCallbackDynamicParams(TypedDict, total=False):
 
     signoz_ingestion_endpoint: str | None  # writable-ok: initialize_standard_callback_dynamic_params assigns it
     signoz_ingestion_key: str | None  # writable-ok: initialize_standard_callback_dynamic_params assigns it
+
+    mixpanel_project_token: str | None  # writable-ok: initialize_standard_callback_dynamic_params assigns it
+    mixpanel_region: str | None  # writable-ok: initialize_standard_callback_dynamic_params assigns it
 
     # Logging settings
     turn_off_message_logging: bool | None  # when true will not log messages
@@ -4362,6 +4409,7 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     output_cost_per_image_token: float | None = None
     output_cost_per_image_token_batches: float | None = None
     output_cost_per_image_token_priority: float | None = None
+    output_cost_per_image_token_flex: float | None = None
     output_cost_per_video_token: float | None = None
     output_cost_per_reasoning_token: float | None = None
     output_cost_per_reasoning_token_flex: float | None = None
@@ -4391,6 +4439,8 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     regional_processing_uplift_multiplier_eu: float | None = None
     regional_processing_uplift_multiplier_us: float | None = None
     fedramp_uplift_multiplier: float | None = None
+    background_completion_window_discount_multiplier_2h: float | None = None
+    background_completion_window_discount_multiplier_8h: float | None = None
     regional_endpoint_uplift_multiplier: float | None = None
 
     @classmethod
@@ -4426,10 +4476,14 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_bedrock_native_structured_output",
         "supports_bedrock_native_structured_output_by_default",
         "supports_per_turn_control",
+        "supports_per_turn_effort",
+        "supports_logprobs",
+        "supports_server_side_fallback",
         "supports_pdf_input",
         "supports_continuation",
         "reasoning_modes",
         "reasoning_contexts",
+        "supports_persistent_reasoning",
     }
 )
 
@@ -4455,7 +4509,9 @@ SHARED_BACKEND_MODEL_INFO_FIELDS: Final[frozenset[str]] = (
     - DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS
 )
 
-SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset({"supports_box_questions"})
+SHARED_ONLY_WHEN_TRUE_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
+    {"supports_box_questions", "supports_thinking_block_binding"}
+)
 
 
 def _belongs_on_shared_backend_key(field: str, value: object) -> bool:
@@ -4575,6 +4631,13 @@ oauth_token_exchange_litellm_params: Final = (
     "token_exchange_profile",
     "token_exchange_scope",
 )
+provider_oauth_litellm_params: Final = (
+    "oauth_client_credentials",
+    "oauth_token_url",
+    "oauth_client_id",
+    "oauth_client_secret",
+    "oauth_scope",
+)
 github_copilot_oauth_litellm_params: Final = (
     "github_copilot_auth_type",
     "github_copilot_host",
@@ -4691,10 +4754,14 @@ server_owned_wif_litellm_params: Final = (
     + openai_wif_litellm_params
     + oauth_token_exchange_litellm_params
     + github_copilot_oauth_litellm_params
-    + ("chatgpt_auth_file",)
+    + provider_oauth_litellm_params
+    + ("anthropic_auth_type", "chatgpt_auth_file")
 )
 secret_bearing_wif_litellm_params: Final = tuple(
-    sorted(WIF_SECRET_BEARING_KEYS | {"github_copilot_app_private_key_ref", "github_copilot_app_private_key"})
+    sorted(
+        WIF_SECRET_BEARING_KEYS
+        | {"github_copilot_app_private_key_ref", "github_copilot_app_private_key", "oauth_client_secret"}
+    )
 )
 
 all_litellm_params = [  # rebind-ok: two star imports in litellm/__init__.py re-bind it
@@ -4706,7 +4773,11 @@ all_litellm_params = [  # rebind-ok: two star imports in litellm/__init__.py re-
 
 
 def is_litellm_owned_kwarg(name: str) -> bool:
-    return name in all_litellm_params or name.startswith(INTERNAL_KWARG_PREFIX)
+    return (
+        name in all_litellm_params
+        or name.startswith(INTERNAL_KWARG_PREFIX)
+        or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(name) is not None
+    )
 
 
 class KeyGenerationConfig(TypedDict, total=False):
@@ -4748,6 +4819,7 @@ GenericBudgetConfigType = dict[str, BudgetConfig]
 
 
 class LlmProviders(str, Enum):
+    OATHBREAKER = "oathbreaker"
     REFUSELESS = "refuseless"
     OPENAI = "openai"
     CHATGPT = "chatgpt"
@@ -4763,6 +4835,7 @@ class LlmProviders(str, Enum):
     CLARIFAI = "clarifai"
     ANTHROPIC = "anthropic"
     ANTHROPIC_TEXT = "anthropic_text"
+    ANTHROPIC_GOOGLE_CLOUD = "anthropic_google_cloud"
     BYTEZ = "bytez"
     REPLICATE = "replicate"
     REDUCTO = "reducto"
@@ -4797,12 +4870,15 @@ class LlmProviders(str, Enum):
     DEEPINFRA = "deepinfra"
     CLF_AI_GATEWAY = "clf_ai_gateway"
     PERPLEXITY = "perplexity"
+    PERPLEXITY_ORCHESTRATOR = "perplexity_orchestrator"
     TYPESAFE = "typesafe"
     PARALLEL_AI = "parallel_ai"
     NACE = "nace"
     STRANDS_DECIDER = "strands_decider"
     LAYA = "laya"
     BESPOKE = "bespoke"
+    EEVO = "eevo"
+    BIVIA = "bivia"
     EMPIRIOLABS = "empiriolabs"
     EU_JEV = "eu_jev"
     MISTRAL = "mistral"
@@ -4814,6 +4890,7 @@ class LlmProviders(str, Enum):
     NVIDIA_RIVA = "nvidia_riva"
     GNANI = "gnani"
     SONIOX = "soniox"
+    ZOOM_AI = "zoom_ai"
     CEREBRAS = "cerebras"
     NADIR = "nadir"
     AI21_CHAT = "ai21_chat"
@@ -4937,6 +5014,9 @@ class LlmProviders(str, Enum):
     REKA = "reka"
     STREAMLAKE = "streamlake"
     WALLY = "wally"
+    HUAWEI_MAAS = "huawei_maas"
+    LYCEUM = "lyceum"
+    COREWEAVE = "coreweave"
     SARVAM = "sarvam"
     LITELLM_AGENT = "litellm_agent"
     CURSOR = "cursor"
@@ -4965,6 +5045,16 @@ ListBatchesSupportedProvider = Literal["openai", "azure", "hosted_vllm", "litell
 
 LIST_BATCHES_SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(get_args(ListBatchesSupportedProvider))
 
+CANCEL_BATCH_SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(
+    {
+        *OPENAI_COMPATIBLE_BATCH_AND_FILES_PROVIDERS,
+        LlmProviders.AZURE.value,
+        LlmProviders.VERTEX_AI.value,
+        LlmProviders.BEDROCK.value,
+        LlmProviders.XAI.value,
+    }
+)
+
 
 class SearchProviders(str, Enum):
     """
@@ -4986,6 +5076,7 @@ class SearchProviders(str, Enum):
     DUCKDUCKGO = "duckduckgo"
     SEARCHAPI = "searchapi"
     SERPER = "serper"
+    SELTZ = "seltz"
     YOU_COM = "you_com"
     APISERPENT = "apiserpent"
     TINYFISH = "tinyfish"
@@ -4995,6 +5086,7 @@ class SearchProviders(str, Enum):
     WEBIQ = "webiq"
     DEEPSEEK = "deepseek"
     XAI = "xai"
+    LITELLM_PROXY = "litellm_proxy"
 
 
 # Create a set of all search provider values for quick lookup
@@ -5026,6 +5118,11 @@ class LiteLLMLoggingBaseClass:
 
 
 TokenCountMessagesFormat: TypeAlias = Literal["openai", "anthropic"]
+
+
+@dataclass(frozen=True, slots=True)
+class FailureLoggedCost:
+    cost: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -5282,19 +5379,19 @@ class LiteLLMBatch(Batch):
             ),
         }
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: object):
         try:
             return self.model_dump()
         except Exception:
@@ -5334,19 +5431,19 @@ class LiteLLMRealtimeStreamLoggingObject(LiteLLMPydanticObjectBase):
     def _serialize_results(self, results: OpenAIRealtimeStreamList) -> list[dict[str, Any]]:
         return [dict(event) for event in results]
 
-    def __contains__(self, key) -> bool:
+    def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
         return hasattr(self, key)
 
-    def get(self, key, default=None):
+    def get(self, key: str, default: object = None):
         # Custom .get() method to access attributes with a default value if the attribute doesn't exist
         return getattr(self, key, default)
 
-    def __getitem__(self, key):
+    def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
 
-    def json(self, **kwargs):
+    def json(self, **kwargs: object):
         try:
             return self.model_dump()
         except Exception:

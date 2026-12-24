@@ -84,7 +84,7 @@ pub async fn served(
     ))
     .unwrap();
     let state = AppState {
-        keys: Some(Arc::new(AuthStore::new(
+        auth_store: Some(Arc::new(AuthStore::new(
             keys::memory_cache(),
             database.database(),
         ))),
@@ -103,7 +103,7 @@ pub async fn served(
 }
 
 /// A body asking `model` for at most `max_tokens`, whose prompt is estimated at one token.
-pub fn asking(model: &str, max_tokens: Option<u64>) -> Value {
+pub fn messages_body(model: &str, max_tokens: Option<u64>) -> Value {
     let body = json!({"model": model, "messages": [{"role": "user", "content": "hi"}]});
     match (body, max_tokens) {
         (Value::Object(mut body), Some(max_tokens)) => {

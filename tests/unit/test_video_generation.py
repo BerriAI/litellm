@@ -8,9 +8,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-
 import litellm
-from litellm.cost_calculator import default_video_cost_calculator
+from litellm.cost.video.calculator import default_video_cost_calculator
+from litellm.cost.video.pricing import video_generation_cost
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -19,9 +19,8 @@ from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.gemini.videos.transformation import GeminiVideoConfig
 from litellm.llms.openai.videos.transformation import OpenAIVideoConfig
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.types.videos.main import VideoObject, VideoResponse
 from litellm.types.utils import ModelInfo
-from litellm.llms.openai.cost_calculation import video_generation_cost
+from litellm.types.videos.main import VideoObject, VideoResponse
 from litellm.videos import main as videos_main
 from litellm.videos.main import (
     avideo_generation,
@@ -417,7 +416,7 @@ class TestVideoGeneration:
 
     def test_video_generation_cost_1080p_tier_via_default_calculator(self):
         """default_video_cost_calculator uses output_cost_per_second_1080p when requested."""
-        from litellm.cost_calculator import default_video_cost_calculator
+        from litellm.cost.video.calculator import default_video_cost_calculator
 
         model_info = {
             "output_cost_per_second": 0.05,
@@ -440,7 +439,7 @@ class TestVideoGeneration:
 
         Related: https://github.com/BerriAI/litellm/issues/21907
         """
-        from litellm.cost_calculator import completion_cost
+        from litellm.cost.entry import completion_cost
 
         # Create mock response with usage containing duration_seconds
         mock_response = MagicMock()
@@ -470,7 +469,7 @@ class TestVideoGeneration:
 
     def test_completion_cost_video_generation_1080p_tier(self):
         """create_video cost uses output_cost_per_second_1080p when usage.video_resolution is 1080p."""
-        from litellm.cost_calculator import completion_cost
+        from litellm.cost.entry import completion_cost
 
         mock_response = MagicMock()
         mock_response.usage = MagicMock()
@@ -500,7 +499,7 @@ class TestVideoGeneration:
 
     def test_completion_cost_video_edit_uses_video_calculator(self):
         """video_edit is charged via the same video cost path as create_video."""
-        from litellm.cost_calculator import completion_cost
+        from litellm.cost.entry import completion_cost
 
         mock_response = MagicMock()
         mock_response.usage = MagicMock()
@@ -532,7 +531,7 @@ class TestVideoGeneration:
         Regression for https://github.com/BerriAI/litellm/issues/36483: custom video
         pricing was silently ignored because completion_cost only read metadata.
         """
-        from litellm.cost_calculator import completion_cost
+        from litellm.cost.entry import completion_cost
 
         mock_response = MagicMock()
         mock_response.usage = {"duration_seconds": 10.0}
@@ -559,7 +558,7 @@ class TestVideoGeneration:
 
     def test_completion_cost_video_uses_provider_reported_cost_without_custom_pricing(self):
         """With no custom pricing, the provider's own reported cost wins over a duration estimate."""
-        from litellm.cost_calculator import completion_cost
+        from litellm.cost.entry import completion_cost
 
         mock_response = MagicMock()
         mock_response.usage = {
@@ -579,7 +578,7 @@ class TestVideoGeneration:
 
     def test_completion_cost_video_custom_pricing_beats_provider_reported_cost(self):
         """Deployment-level custom pricing overrides the provider's reported cost."""
-        from litellm.cost_calculator import completion_cost
+        from litellm.cost.entry import completion_cost
 
         mock_response = MagicMock()
         mock_response.usage = {

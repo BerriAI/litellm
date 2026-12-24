@@ -1,6 +1,10 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use futures_util::future::join_all;
+use litellm_python_compat::{
+    BigInt,
+    number::{self, PyNumber},
+};
 use litellm_redis_client::{CallTag, current_tag, tagged};
 use litellm_redis_store::{
     Number, Pending, RequestRedis, Send as RedisSend, UpdateLock,
@@ -11,7 +15,7 @@ use litellm_redis_store::{
 };
 
 use crate::{
-    descriptor::{Declared, Descriptor, Limits, PROJECT_ITPM, PROJECT_OTPM},
+    descriptor::{Declared, Descriptor, ITPM_KEYS, Limits, OTPM_KEYS},
     failure::{Failure, python_counter},
     status::{Backend, Code, LimitKind, Response, Status, WindowIdentity, identities},
 };
@@ -98,6 +102,20 @@ struct GaugeSpec {
     descriptor_key: String,
 }
 
+struct Collected {
+    counters: Vec<Counter>,
+    metas: Vec<WindowMeta>,
+    gauges: Vec<GaugeSpec>,
+}
+
+/// What reserving input and output tokens did: the combined response, and the input and output
+/// tokens it left reserved (0 for a side it reserved nothing on or refunded).
+pub struct ReservedIo {
+    pub response: Response,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+}
+
 #[derive(Clone, Debug)]
 struct AtomicMeta {
     descriptor_key: String,
@@ -132,25 +150,27 @@ fn seconds(ttl: i64) -> Option<Duration> {
     Some(Duration::from_secs(u64::try_from(ttl).unwrap_or(0)))
 }
 
-fn python_int(text: &str) -> Option<i64> {
-    text.trim()
-        .parse::<i64>()
-        .ok()
-        .or_else(|| text.trim().parse::<f64>().ok().map(|f| f.trunc() as i64))
+fn redis_int(text: &str) -> Option<i64> {
+    let value = number::int(text).or_else(|| number::int_of_float_text(text))?;
+    Some(i64::try_from(&value).unwrap_or(if value < BigInt::from(0) {
+        i64::MIN
+    } else {
+        i64::MAX
+    }))
 }
 
 fn python_str(number: Number) -> String {
     match number {
-        Number::Int(value) => value.to_string(),
-        Number::Float(value) if value.fract() == 0.0 && value.abs() < 1e16 => format!("{value:.1}"),
-        Number::Float(value) => value.to_string(),
+        Number::Int(value) => PyNumber::Int(value),
+        Number::Float(value) => PyNumber::Float(value),
     }
+    .text()
 }
 
 fn scalar_int(local: &Local) -> Option<i64> {
     match local {
         Local::Number(number) => Some(number.truncate()),
-        Local::Text(text) => python_int(text),
+        Local::Text(text) => redis_int(text),
         Local::Slots(_) => None,
     }
 }
@@ -214,7 +234,11 @@ impl Engine {
         self
     }
 
-    async fn labelled<F: Future>(&self, call_type: &'static str, operation: F) -> F::Output {
+    async fn run_with_call_tag<F: Future>(
+        &self,
+        call_type: &'static str,
+        operation: F,
+    ) -> F::Output {
         match (self.relabel.as_ref(), current_tag()) {
             (Some(relabel), Some(tag)) => tagged(relabel(&tag, call_type), operation).await,
             _ => operation.await,
@@ -226,7 +250,7 @@ impl Engine {
         if local.is_some() || !self.store.has_redis() {
             return Ok(local);
         }
-        self.labelled("async_get_cache", self.store.get(ctx.request, &entry, None))
+        self.run_with_call_tag("async_get_cache", self.store.get(ctx.request, &entry, None))
             .await
             .map_err(|_| Unverifiable)
     }
@@ -245,6 +269,10 @@ impl Engine {
 
     pub fn now(&self) -> f64 {
         (self.now)()
+    }
+
+    pub fn clock(&self) -> Now {
+        Arc::clone(&self.now)
     }
 
     pub fn has_redis(&self) -> bool {
@@ -268,6 +296,12 @@ impl Engine {
 
     fn set_local(&self, entry: Entry, value: Local, ttl: Option<Duration>) {
         if let Err(error) = self.store.set_local(&entry, value, ttl) {
+            tracing::warn!(%error, "rate limit memory write failed");
+        }
+    }
+
+    fn refresh_local(&self, entry: Entry, value: Local, ttl: Duration) {
+        if let Err(error) = self.store.refresh_local(&entry, value, ttl) {
             tracing::warn!(%error, "rate limit memory write failed");
         }
     }
@@ -307,11 +341,7 @@ impl Engine {
             .collect()
     }
 
-    fn collect(
-        &self,
-        descriptors: &[Descriptor],
-        skip_tpm_check: bool,
-    ) -> (Vec<Counter>, Vec<WindowMeta>, Vec<GaugeSpec>) {
+    fn collect(&self, descriptors: &[Descriptor], skip_tpm_check: bool) -> Collected {
         let mut counters = Vec::new();
         let mut metas: Vec<WindowMeta> = Vec::new();
         let mut gauges = Vec::new();
@@ -352,7 +382,11 @@ impl Engine {
                 None => metas.push(meta),
             }
         }
-        (counters, metas, gauges)
+        Collected {
+            counters,
+            metas,
+            gauges,
+        }
     }
 
     fn over_limit_list(
@@ -408,7 +442,11 @@ impl Engine {
     ) -> Result<Response, Unverifiable> {
         let now = self.now();
         let now_int = now.trunc() as i64;
-        let (counters, metas, gauges) = self.collect(descriptors, skip_tpm_check);
+        let Collected {
+            counters,
+            metas,
+            gauges,
+        } = self.collect(descriptors, skip_tpm_check);
         let mut windowed = Response::ok(Vec::new());
         if !counters.is_empty() {
             let local =
@@ -540,7 +578,7 @@ impl Engine {
                 group.iter().map(|&index| counters[index].clone()).collect();
             let reply = match self.store.read_counters(RedisSend::Now, &members) {
                 Some(pending) => self
-                    .labelled("batch_counter_read_script", pending)
+                    .run_with_call_tag("batch_counter_read_script", pending)
                     .await
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
@@ -555,7 +593,7 @@ impl Engine {
                                 .cloned()
                                 .flatten()
                                 .as_deref()
-                                .and_then(python_int),
+                                .and_then(redis_int),
                         };
                     }
                 }
@@ -605,7 +643,7 @@ impl Engine {
             let declared = pending.next().flatten();
             let reply = match declared {
                 Some(declared) => self
-                    .labelled("batch_rate_limiter_script", declared)
+                    .run_with_call_tag("batch_rate_limiter_script", declared)
                     .await
                     .map_err(Failure::from),
                 None => match self
@@ -613,7 +651,7 @@ impl Engine {
                     .sliding_window(RedisSend::Now, group, now_int, window_size)
                 {
                     Some(now) => self
-                        .labelled("batch_rate_limiter_script", now)
+                        .run_with_call_tag("batch_rate_limiter_script", now)
                         .await
                         .map_err(Failure::from),
                     None => Err(Failure::no_redis()),
@@ -638,8 +676,9 @@ impl Engine {
                         self.refund(Self::batch_refunds(&applied, &values)).await;
                         for (later, declared) in groups[index + 1..].iter().zip(pending.by_ref()) {
                             let Some(declared) = declared else { continue };
-                            let Ok(counts) =
-                                self.labelled("batch_rate_limiter_script", declared).await
+                            let Ok(counts) = self
+                                .run_with_call_tag("batch_rate_limiter_script", declared)
+                                .await
                             else {
                                 continue;
                             };
@@ -676,7 +715,7 @@ impl Engine {
             .iter()
             .zip(states)
             .filter_map(|(counter, state)| {
-                let start = state.window.as_deref().and_then(python_int)?;
+                let start = state.window.as_deref().and_then(redis_int)?;
                 Some(Refund {
                     counter: counter.clone(),
                     window_start: start.to_string(),
@@ -699,7 +738,7 @@ impl Engine {
             };
             let outcome = match self.store.guarded_increment(RedisSend::Now, &increment) {
                 Some(pending) => self
-                    .labelled("window_guarded_token_increment_script", pending)
+                    .run_with_call_tag("window_guarded_token_increment_script", pending)
                     .await
                     .map(|_| ())
                     .map_err(Failure::from),
@@ -745,7 +784,7 @@ impl Engine {
             let counts = if self.store.has_redis() {
                 let reply = match self.store.parallel_count(RedisSend::Now, &scopes, slot_ttl) {
                     Some(pending) => self
-                        .labelled("parallel_count_script", pending)
+                        .run_with_call_tag("parallel_count_script", pending)
                         .await
                         .map_err(Failure::from),
                     None => Err(Failure::no_redis()),
@@ -805,7 +844,7 @@ impl Engine {
                 .parallel_acquire(RedisSend::Now, &specs, slot_ttl, slot_id)
             {
                 Some(pending) => self
-                    .labelled("parallel_acquire_script", pending)
+                    .run_with_call_tag("parallel_acquire_script", pending)
                     .await
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
@@ -901,7 +940,7 @@ impl Engine {
                 &acquisition.slot_id,
             ) {
                 Some(pending) => self
-                    .labelled("parallel_release_script", pending)
+                    .run_with_call_tag("parallel_release_script", pending)
                     .await
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
@@ -1125,7 +1164,7 @@ impl Engine {
         for (index, (counters, meta)) in groups.iter().enumerate() {
             let reply = match self.store.check_and_increment(RedisSend::Now, counters) {
                 Some(pending) => self
-                    .labelled("check_and_increment_by_n_script", pending)
+                    .run_with_call_tag("check_and_increment_by_n_script", pending)
                     .await
                     .map_err(Failure::from),
                 None => Err(Failure::no_redis()),
@@ -1184,7 +1223,7 @@ impl Engine {
             join_all(declared.into_iter().map(|declared| async move {
                 match declared {
                     Some(pending) => self
-                        .labelled("check_and_increment_by_n_script", pending)
+                        .run_with_call_tag("check_and_increment_by_n_script", pending)
                         .await
                         .map_err(Failure::from),
                     None => Err(Failure::no_redis()),
@@ -1354,7 +1393,7 @@ impl Engine {
         descriptors
             .iter()
             .filter(|descriptor| {
-                !descriptor.is_project_io() && descriptor.limits().tokens_per_unit.is_some()
+                !descriptor.is_io() && descriptor.limits().tokens_per_unit.is_some()
             })
             .map(|descriptor| Descriptor {
                 key: descriptor.key.clone(),
@@ -1404,19 +1443,23 @@ impl Engine {
         input_tokens: i64,
         output_tokens: i64,
         ctx: Ctx<'_>,
-    ) -> Result<(Response, i64, i64), Unverifiable> {
+    ) -> Result<ReservedIo, Unverifiable> {
         let itpm: Vec<Descriptor> = descriptors
             .iter()
-            .filter(|descriptor| descriptor.key == PROJECT_ITPM)
+            .filter(|descriptor| descriptor.is_itpm())
             .cloned()
             .collect();
         let otpm: Vec<Descriptor> = descriptors
             .iter()
-            .filter(|descriptor| descriptor.key == PROJECT_OTPM)
+            .filter(|descriptor| descriptor.is_otpm())
             .cloned()
             .collect();
         if itpm.is_empty() && otpm.is_empty() {
-            return Ok((Response::ok(Vec::new()), 0, 0));
+            return Ok(ReservedIo {
+                response: Response::ok(Vec::new()),
+                input_tokens: 0,
+                output_tokens: 0,
+            });
         }
         let itpm_response = if itpm.is_empty() {
             None
@@ -1430,7 +1473,11 @@ impl Engine {
         if let Some(response) = &itpm_response
             && response.is_over()
         {
-            return Ok((response.clone(), 0, 0));
+            return Ok(ReservedIo {
+                response: response.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+            });
         }
         let itpm_reserved = if itpm_response.is_some() {
             input_tokens
@@ -1439,7 +1486,11 @@ impl Engine {
         };
         if otpm.is_empty() {
             let response = itpm_response.unwrap_or_else(|| Response::ok(Vec::new()));
-            return Ok((response, itpm_reserved, 0));
+            return Ok(ReservedIo {
+                response,
+                input_tokens: itpm_reserved,
+                output_tokens: 0,
+            });
         }
         let increments: Vec<(i64, i64)> = otpm.iter().map(|_| (0, output_tokens)).collect();
         let otpm_response = self
@@ -1458,7 +1509,11 @@ impl Engine {
                 self.refund_reserved(&scopes, itpm_reserved, &windows, ctx)
                     .await;
             }
-            return Ok((otpm_response, 0, 0));
+            return Ok(ReservedIo {
+                response: otpm_response,
+                input_tokens: 0,
+                output_tokens: 0,
+            });
         }
         let mut statuses = Vec::new();
         let mut windows = Vec::new();
@@ -1468,15 +1523,37 @@ impl Engine {
         }
         windows.extend(otpm_response.windows().iter().cloned());
         statuses.extend(otpm_response.statuses);
-        Ok((
-            Response {
+        Ok(ReservedIo {
+            response: Response {
                 overall: Code::Ok,
                 statuses,
                 windows: Some(identities(windows)),
             },
-            itpm_reserved,
+            input_tokens: itpm_reserved,
             output_tokens,
-        ))
+        })
+    }
+
+    pub async fn settle_io_tokens(
+        &self,
+        descriptors: &[Descriptor],
+        input_tokens: i64,
+        output_tokens: i64,
+        ctx: Ctx<'_>,
+    ) {
+        let unreserved = BTreeSet::new();
+        let operations: Vec<Increment> = [(ITPM_KEYS, input_tokens), (OTPM_KEYS, output_tokens)]
+            .into_iter()
+            .flat_map(|(keys, amount)| {
+                let targets: Vec<(String, String)> = descriptors
+                    .iter()
+                    .filter(|descriptor| keys.contains(&descriptor.key.as_str()))
+                    .map(|descriptor| (descriptor.key.clone(), descriptor.value.clone()))
+                    .collect();
+                self.reservation_ops(&targets, &unreserved, amount, 0)
+            })
+            .collect();
+        self.increment_with_ttl_preservation(&operations, ctx).await;
     }
 
     pub async fn refund_reserved(
@@ -1496,7 +1573,7 @@ impl Engine {
             return;
         }
         let operations = self.project_ops(scopes, &reserved, 0, amount, windows);
-        self.reservation_aware(&operations).await;
+        self.apply_usage(&operations, ctx).await;
     }
 
     pub fn reservation_ops(
@@ -1555,15 +1632,12 @@ impl Engine {
             .collect()
     }
 
-    pub async fn settle(&self, settlement: Settlement, ctx: Ctx<'_>, post_call: bool) {
+    pub async fn settle(&self, settlement: Settlement, ctx: Ctx<'_>) {
         match settlement {
-            Settlement::Plain(operations) if operations.is_empty() => {}
-            Settlement::Plain(operations) if post_call => {
-                self.increment_many_post_call(&operations, ctx).await;
+            Settlement::Plain(operations) => {
+                self.increment_with_ttl_preservation(&operations, ctx).await;
             }
-            Settlement::Plain(operations) => self.increment_many(&operations).await,
-            Settlement::Project(operations) if operations.is_empty() => {}
-            Settlement::Project(operations) => self.reservation_aware(&operations).await,
+            Settlement::Project(operations) => self.apply_usage(&operations, ctx).await,
         }
     }
 
@@ -1580,11 +1654,7 @@ impl Engine {
             return;
         }
         if !self.store.has_redis() {
-            self.labelled(
-                "async_increment_pipeline",
-                self.store.increment_many(operations),
-            )
-            .await;
+            self.increment_in_memory_opening_windows(operations);
             return;
         }
         let scopes: Vec<Scope> = operations
@@ -1605,7 +1675,7 @@ impl Engine {
             }
             let outcome = match self.store.token_increment(RedisSend::Now, &members) {
                 Some(pending) => self
-                    .labelled("token_increment_script", pending)
+                    .run_with_call_tag("token_increment_script", pending)
                     .await
                     .map(|_| ())
                     .map_err(Failure::from),
@@ -1615,34 +1685,48 @@ impl Engine {
                 tracing::warn!(
                     "TTL preservation failed, falling back to regular pipeline: {error}"
                 );
-                self.labelled(
+                self.run_with_call_tag(
                     "async_increment_pipeline",
-                    self.store.increment_many(operations),
+                    self.store.increment_many(&members),
                 )
                 .await;
-                return;
             }
         }
     }
 
-    pub async fn increment_many(&self, operations: &[Increment]) {
-        self.labelled(
-            "async_increment_pipeline",
-            self.store.increment_many(operations),
-        )
-        .await;
-    }
-
-    pub async fn increment_many_post_call(&self, operations: &[Increment], ctx: Ctx<'_>) {
-        match self.batch(ctx) {
-            Some(request) => self.store.increment_many_post_call(request, operations),
-            None => {
-                self.labelled(
-                    "async_increment_pipeline",
-                    self.store.increment_many(operations),
-                )
-                .await
+    fn increment_in_memory_opening_windows(&self, operations: &[Increment]) {
+        let window_start = Local::Text((self.now().trunc() as i64).to_string());
+        let _guard = self.store.memory_guard();
+        for operation in operations {
+            let scope = &operation.counter.scope;
+            let opening_ttl = operation
+                .ttl
+                .filter(|ttl| !ttl.is_zero())
+                .filter(|_| self.local(Entry::Window(scope.clone())).is_none());
+            if opening_ttl.is_some() && operation.amount.as_f64() <= 0.0 {
+                continue;
             }
+            if let Some(ttl) = opening_ttl {
+                for kind in [Kind::Requests, Kind::Tokens] {
+                    self.refresh_local(
+                        Entry::Counter(counter_of(scope, kind)),
+                        Local::Number(Number::Int(0)),
+                        ttl,
+                    );
+                }
+                self.refresh_local(Entry::Window(scope.clone()), window_start.clone(), ttl);
+            }
+            let counter = Entry::Counter(operation.counter.clone());
+            let current = match self.local(counter.clone()) {
+                None => Number::Int(0),
+                Some(Local::Number(number)) => number,
+                Some(_) => continue,
+            };
+            self.set_local(
+                counter,
+                Local::Number(current + operation.amount),
+                operation.ttl,
+            );
         }
     }
 
@@ -1654,14 +1738,16 @@ impl Engine {
                 Op::Guarded(_) => None,
             })
             .collect();
-        let guarded: Vec<Op> = operations
+        let guarded: Vec<&GuardedOp> = operations
             .iter()
-            .filter(|operation| matches!(operation, Op::Guarded(_)))
-            .cloned()
+            .filter_map(|operation| match operation {
+                Op::Guarded(guarded) => Some(guarded),
+                Op::Plain(_) => None,
+            })
             .collect();
         self.increment_with_ttl_preservation(&plain, ctx).await;
         if !guarded.is_empty() {
-            self.reservation_aware(&guarded).await;
+            self.settle_guarded(&guarded).await;
         }
     }
 
@@ -1669,7 +1755,7 @@ impl Engine {
         for operation in operations {
             if let Op::Plain(increment) = operation {
                 let _ = self
-                    .labelled("async_increment", self.store.increment(increment))
+                    .run_with_call_tag("async_increment", self.store.increment(increment))
                     .await;
             }
         }
@@ -1680,6 +1766,10 @@ impl Engine {
                 Op::Plain(_) => None,
             })
             .collect();
+        self.settle_guarded(&guarded).await;
+    }
+
+    async fn settle_guarded(&self, guarded: &[&GuardedOp]) {
         let local: Vec<&GuardedOp> = guarded
             .iter()
             .copied()
@@ -1708,7 +1798,9 @@ impl Engine {
                 };
                 self.set_local(
                     Entry::Counter(counter.clone()),
-                    Local::Number(Number::Float(current + operation.increment.amount.as_f64())),
+                    Local::Number(Number::Float(
+                        (current + operation.increment.amount.as_f64()).max(0.0),
+                    )),
                     operation.increment.ttl,
                 );
             }
@@ -1724,7 +1816,7 @@ impl Engine {
                 };
                 let outcome = match self.store.guarded_increment(RedisSend::Now, &guarded) {
                     Some(pending) => self
-                        .labelled("window_guarded_token_increment_script", pending)
+                        .run_with_call_tag("window_guarded_token_increment_script", pending)
                         .await
                         .map(|_| ())
                         .map_err(Failure::from),
@@ -1740,7 +1832,7 @@ impl Engine {
             }
             if increment.amount.as_f64() > 0.0 {
                 let _ = self
-                    .labelled("async_increment", self.store.increment(increment))
+                    .run_with_call_tag("async_increment", self.store.increment(increment))
                     .await;
             }
         }

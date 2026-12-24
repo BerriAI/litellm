@@ -59,4 +59,4 @@
 - `<route>/conftest.py` owns the `server` fixture and the autouse `native` fixture
 - `support/` holds only route-neutral helpers
 - Never parametrize one test across routes, except in `test_public_entries.py`, whose subject is that every route serves its public call forms the same way
-- Call `_native` directly only for a case the public API cannot reach
+- Call `_rust` directly only for a case the public API cannot reach

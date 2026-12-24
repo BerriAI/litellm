@@ -1,29 +1,60 @@
 import json
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypeVar, cast
 
 from pydantic import JsonValue, TypeAdapter
 
 import litellm
+from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     attribute_items,
     normalize_drop_params,
     require_attributes,
 )
-from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params, get_hidden_params
 from litellm.litellm_core_utils.tool_fields import truncate_tool_name
-from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig, openai_service_tier
+from litellm.llms.anthropic.common_utils import (
+    claude_code_billing_header_text,
+    system_without_claude_code_billing_header,
+)
 from litellm.llms.anthropic.messages.convertible_blocks import tool_result_text_part
+from litellm.llms.anthropic.messages.deferred_tools import is_deferred, routed_deferred_tools_mode
 from litellm.llms.anthropic.messages.utils import (
+    KNOWN_REASONING_EFFORTS,
+    REASONING_EFFORT_OFF,
+    RESPONSES_API_PROVIDERS,
+    ClientEffort,
+    deployment_base_model,
+    is_between_tool_calls,
     is_reasoning_auto_summary_enabled,
     json_copy_or_original,
+    local_model_name,
+    maps_bare_output_effort,
+    model_excludes_effort,
+    normalize_reasoning_effort_value,
     object_mapping,
     openai_strict_json_schema,
     prompt_cache_key_from_user_id,
+    reasoning_off_level,
+    reject_malformed_anthropic_tool_choice,
+    thinking_off_switch,
+    unset_reasoning_effort,
 )
+from litellm.llms.bedrock.common_utils import (
+    bedrock_capability_model,
+    get_bedrock_base_model,
+    is_bedrock_application_inference_profile_arn,
+    strip_bedrock_routing_prefix,
+)
+from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary
 from litellm.responses.utils import auto_reasoning_summary
 
 PROVIDERS_PROXYING_AN_UNKNOWN_BACKEND: Final = frozenset({"litellm_proxy"})
@@ -49,6 +80,10 @@ def _thought_signature(provider_specific_fields: object) -> str | None:
     return signature if isinstance(signature, str) else None
 
 
+def _tool_use_id(tool_call_id: str | None) -> str:
+    return (tool_call_id or "").split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0] or str(uuid.uuid4())
+
+
 def _object_sequence(value: object) -> Sequence[object] | None:
     return value if isinstance(value, (list, tuple)) else None
 
@@ -70,14 +105,14 @@ def _server_tool_blocks(message: object) -> tuple[Mapping[str, object], ...]:
 
 def _compaction_blocks(provider_specific_fields: object) -> tuple[Mapping[str, object], ...]:
     fields: Final = _as_string_mapping(provider_specific_fields)
-    raw_blocks: Final = fields.get("compaction_blocks") if fields is not None else None
+    raw_blocks: Final = _object_sequence(fields.get("compaction_blocks") if fields is not None else None)
     return (
         tuple(
             block
             for raw_block in raw_blocks
             if (block := _as_string_mapping(raw_block)) is not None and block.get("type") == "compaction"
         )
-        if isinstance(raw_blocks, (list, tuple))
+        if raw_blocks is not None
         else ()
     )
 
@@ -136,6 +171,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 from litellm.litellm_core_utils.prompt_templates.factory import (
     THOUGHT_SIGNATURE_SEPARATOR,
     convert_to_anthropic_tool_invoke,
+    text_split_at_thinking_blocks,
 )
 from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
     with_prompt_cache_breakpoint,
@@ -151,14 +187,16 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
     anthropic_image_source_to_openai_url,
 )
 from litellm.litellm_core_utils.reasoning_effort_utils import (
+    ANTHROPIC_DEFAULT_EFFORT,
     reasoning_effort_from_thinking,
     reasoning_effort_from_thinking_silently,
+    requested_reasoning_effort_or,
+    warn_dropped_reasoning,
 )
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     eager_input_streaming_flag,
     is_empty_unsigned_thinking_block,
-    normalize_anthropic_tool_use_id,
     strip_encrypted_reasoning_blocks_from_anthropic_messages,
 )
 from litellm.llms.anthropic.messages.context_management import (
@@ -229,7 +267,7 @@ from litellm.types.llms.openai import (
     ChatCompletionUserMessage,
     ToolMessageContentPart,
 )
-from litellm.types.utils import Choices, LlmProviders, ModelResponse, StreamingChoices, Usage
+from litellm.types.utils import Choices, LlmProviders, Message, ModelResponse, StreamingChoices, Usage
 from litellm.utils import supports_mid_conversation_system
 
 from .streaming_iterator import AnthropicSSEStream, AnthropicStreamWrapper
@@ -245,6 +283,49 @@ ToolResultContent: TypeAlias = str | list[ToolMessageContentPart]
 class _CarriesUsage(Protocol):
     @property
     def usage(self) -> Usage: ...
+
+
+def target_keeps_claude_code_billing_header(
+    model: str | None, custom_llm_provider: str | None, base_model: str | None = None
+) -> bool:
+    if custom_llm_provider != "bedrock" or model is None:
+        return False
+    names_no_model: Final = is_bedrock_application_inference_profile_arn(model)
+    if names_no_model and base_model is None:
+        return True
+    capability_model: Final = get_bedrock_base_model(bedrock_capability_model(model, base_model))
+    return capability_model.startswith("anthropic.claude") or (
+        names_no_model and _cost_map_lists_as_anthropic(capability_model)
+    )
+
+
+def _cost_map_lists_as_anthropic(base_model: str) -> bool:
+    entry: Final = GetModelCostMap.loaded_model_cost_map().get(base_model.removeprefix("anthropic/"))
+    return entry is not None and entry.get("litellm_provider") == "anthropic"
+
+
+def _billing_header_as_own_block(system: str, *, only_claude_code_fields: bool) -> str | Sequence[object]:
+    """Bedrock drops a whole text block that starts with the billing header, so the instructions need their own."""
+    header: Final = claude_code_billing_header_text(system, only_claude_code_fields=only_claude_code_fields)
+    instructions: Final = system.partition("\n")[2]
+    if header is None or not instructions.strip():
+        return system
+    return [{"type": "text", "text": header}, {"type": "text", "text": instructions}]
+
+
+def _system_sent_to_target(
+    system: object,
+    model: str,
+    custom_llm_provider: str | None,
+    base_model: str | None,
+    *,
+    only_claude_code_fields: bool = False,
+) -> str | Sequence[object] | None:
+    if not target_keeps_claude_code_billing_header(model, custom_llm_provider, base_model):
+        return system_without_claude_code_billing_header(system, only_claude_code_fields=only_claude_code_fields)
+    if isinstance(system, str):
+        return _billing_header_as_own_block(system, only_claude_code_fields=only_claude_code_fields)
+    return as_object_list(system)
 
 
 def target_supports_mid_conversation_system(model: str | None, custom_llm_provider: str | None) -> bool:
@@ -272,21 +353,31 @@ def _inferred_provider(model: str) -> str | None:
         return None
 
 
+def _registered_model_info(model: str, custom_llm_provider: str) -> Mapping[str, object] | None:
+    try:
+        return litellm.get_model_info(model=model, custom_llm_provider=custom_llm_provider)
+    except Exception:
+        return None
+
+
 def openai_thinking_routes_to_responses(
     model: str | None,
     custom_llm_provider: str | None,
     thinking: Mapping[str, object] | None,
+    deployment_model_info: Mapping[str, object] | None = None,
+    api_base: str | None = None,
 ) -> bool:
+    from litellm.responses.bridge_check import openai_compatible_backend_is_pinned_to_chat
+
     if not model or thinking is None or thinking.get("type") != "enabled":
         return False
     provider: Final = custom_llm_provider if custom_llm_provider is not None else _inferred_provider(model)
     if provider != "openai":
         return False
-    try:
-        model_info: Final = litellm.get_model_info(model=model, custom_llm_provider=provider)
-    except Exception:
-        return True
-    return model_info.get("supports_reasoning") is not False
+    model_info: Final = _registered_model_info(model, provider)
+    if openai_compatible_backend_is_pinned_to_chat(model, api_base, deployment_model_info, model_info or {}):
+        return False
+    return model_info is None or model_info.get("supports_reasoning") is not False
 
 
 def _keeps_encrypted_reasoning_for_responses(
@@ -298,7 +389,7 @@ def _keeps_encrypted_reasoning_for_responses(
     from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
 
     return openai_thinking_routes_to_responses(
-        model, custom_llm_provider, route.thinking
+        model, custom_llm_provider, route.thinking, deployment_model_info, route.api_base
     ) or chat_completion_ends_in_responses_api(
         model,
         custom_llm_provider,
@@ -317,17 +408,95 @@ def _anthropic_thinking_blocks(source: object) -> tuple[Mapping[str, object], ..
     )
 
 
+def _anthropic_thinking_content(
+    thinking_block: Mapping[str, object],
+) -> tuple[dict[str, object], ...]:  # mutable-ok: blocks of the response content
+    if thinking_block.get("type") == "thinking":
+        if is_empty_unsigned_thinking_block(thinking_block):
+            return ()
+        thinking_value: Final = thinking_block.get("thinking", "")
+        signature_value: Final = thinking_block.get("signature", "")
+        return (
+            AnthropicResponseContentBlockThinking(
+                type="thinking",
+                thinking=(str(thinking_value) if thinking_value is not None else ""),
+                signature=(str(signature_value) if signature_value is not None else ""),
+            ).model_dump(),
+        )
+    if thinking_block.get("type") == "redacted_thinking":
+        data_value: Final = thinking_block.get("data", "")
+        return (
+            AnthropicResponseContentBlockRedactedThinking(
+                type="redacted_thinking",
+                data=str(data_value) if data_value is not None else "",
+            ).model_dump(),
+        )
+    return ()
+
+
+def _text_content(text: str) -> tuple[dict[str, object], ...]:  # mutable-ok: blocks of the response content
+    return (AnthropicResponseContentBlockText(type="text", text=text).model_dump(),) if text else ()
+
+
+def _thinking_and_text_content(
+    message: Message, has_compaction: bool
+) -> tuple[dict[str, object], ...]:  # mutable-ok: blocks of the response content
+    """
+    A thinking block written after text carries ``text_offset``, so the text is
+    split there and each block goes back where the model wrote it.
+    """
+    thinking_blocks: Final = _anthropic_thinking_blocks(message)
+    server_tool_blocks: Final = tuple(dict(block) for block in _server_tool_blocks(message))
+    written: Final = text_split_at_thinking_blocks(message.content, thinking_blocks)
+    if written is not None:
+        return (
+            *chain.from_iterable(
+                (*_text_content(text), *(_anthropic_thinking_content(block) if block is not None else ()))
+                for text, block in written[:-1]
+            ),
+            *server_tool_blocks,
+            *_text_content(written[-1][0]),
+        )
+    reasoning_content: Final = getattr(message, "reasoning_content", None)
+    thinking: Final = (
+        tuple(chain.from_iterable(map(_anthropic_thinking_content, thinking_blocks)))
+        if thinking_blocks
+        else (
+            (
+                AnthropicResponseContentBlockThinking(
+                    type="thinking", thinking=str(reasoning_content), signature=""
+                ).model_dump(),
+            )
+            if reasoning_content
+            else ()
+        )
+    )
+    text: Final = (
+        (AnthropicResponseContentBlockText(type="text", text=message.content).model_dump(),)
+        if message.content is not None and (message.content != "" or not has_compaction)
+        else ()
+    )
+    return (*thinking, *server_tool_blocks, *text)
+
+
 def _streamed_thinking_blocks(delta: object) -> tuple[Mapping[str, object], ...]:
     return tuple(block for item in attribute_items(delta, "thinking_blocks") if (block := as_str_mapping(item)))
 
 
-def _chat_tool_param(function_chunk: ChatCompletionToolParamFunctionChunk, tool: object) -> ChatCompletionToolParam:
+def _chat_tool_param(
+    function_chunk: ChatCompletionToolParamFunctionChunk, tool: object, keeps_deferral: bool = False
+) -> ChatCompletionToolParam:
     eager_input_streaming: Final = eager_input_streaming_flag(tool)
-    if eager_input_streaming is None:
-        return ChatCompletionToolParam(type="function", function=function_chunk)
-    return ChatCompletionToolParam(
-        type="function", function=function_chunk, eager_input_streaming=eager_input_streaming
+    tool_param: Final = (
+        ChatCompletionToolParam(type="function", function=function_chunk)
+        if eager_input_streaming is None
+        else ChatCompletionToolParam(
+            type="function", function=function_chunk, eager_input_streaming=eager_input_streaming
+        )
     )
+    if keeps_deferral and is_deferred(as_str_mapping(tool) or {}):
+        return {**tool_param, "defer_loading": True}
+    return tool_param
 
 
 class AnthropicAdapter:
@@ -344,11 +513,30 @@ class AnthropicAdapter:
         Note: Use translate_completion_input_params_with_tool_mapping() if you need
         the tool name mapping for restoring original names in responses.
         """
+        from litellm.responses.bridge_check import empty_user_turn_for_model_turn_end
+
+        route_params: Final = MappingProxyType({**kwargs})
+        caller_messages: Final = as_object_list(route_params.get("messages"))
+        custom_llm_provider: Final = route_params.get("custom_llm_provider")
         result, _ = self.translate_completion_input_params_with_tool_mapping(
             kwargs,
             drop_params=litellm.drop_params is True or normalize_drop_params(kwargs.get("drop_params")) is True,
         )
-        return result
+        if result is None:
+            return None
+        return {
+            **result,
+            "messages": [
+                *result["messages"],
+                *empty_user_turn_for_model_turn_end(
+                    as_str_mapping(caller_messages[-1]) if caller_messages else None,
+                    result["messages"],
+                    result["model"],
+                    custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+                    route_params,
+                ),
+            ],
+        }
 
     def translate_completion_input_params_with_tool_mapping(
         self,
@@ -359,6 +547,8 @@ class AnthropicAdapter:
         deployment_model_info: Mapping[str, object] | None = None,
         reasoning_summary: object | None = None,
         drop_params: bool = True,
+        translate_bare_output_effort: bool = False,
+        default_effort: str | None = None,
     ) -> tuple[ChatCompletionRequest | None, dict[str, str]]:
         """
         Translate Anthropic request params to OpenAI format, returning tool name mapping.
@@ -379,12 +569,17 @@ class AnthropicAdapter:
         if not model:
             raise ValueError("Bad Request: model is required for Anthropic Messages Request")
         if not messages:
-            raise ValueError("Bad Request: messages is required for Anthropic Messages Request")
+            raise litellm.MalformedRequestFieldError(
+                message="messages: at least one message with content is required",
+                model=model if isinstance(model, str) else None,
+                llm_provider=custom_llm_provider,
+                body={"type": "invalid_request_error", "param": "messages"},
+            )
 
         #########################################################
         # Created Typed Request Body
         #########################################################
-        request_body: Final = AnthropicMessagesRequest(model=model, messages=messages, **kwargs)
+        request_body: Final = AnthropicMessagesRequest(model=model, messages=messages, **kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
 
         (
             translated_body,
@@ -397,6 +592,8 @@ class AnthropicAdapter:
             reasoning_summary=reasoning_summary,
             drop_params=drop_params,
             report_reasoning_drops=True,
+            translate_bare_output_effort=translate_bare_output_effort,
+            default_effort=default_effort,
         )
 
         return translated_body, tool_name_mapping
@@ -465,7 +662,7 @@ class AnthropicAdapter:
         )
         # Return the SSE-wrapped version for proper event formatting.
         if is_async:
-            return AnthropicSSEStream(anthropic_wrapper)
+            return AnthropicSSEStream(anthropic_wrapper, fireworks_provider_headers_hidden_params(completion_stream))
         return anthropic_wrapper.anthropic_sse_wrapper()
 
 
@@ -473,12 +670,27 @@ _BlockT = TypeVar("_BlockT", bound=Mapping[str, object])
 
 
 _CLAUDE_OVER_REASONING_EFFORT_PROVIDERS: Final = frozenset({LlmProviders.KYMA.value})
+UNRESOLVED_ARN_EFFORT_WITHOUT_THINKING_WARNING: Final = (
+    "Dropping `output_config.effort` for model=%s: an application inference profile ARN does not name its model, "
+    "so LiteLLM cannot tell whether it takes an effort without a `thinking` block. Set `base_model` on the "
+    "deployment (for example `us.anthropic.claude-opus-4-8`) to send it."
+)
+EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING: Final = (
+    "Dropping `output_config.effort` for model=%s: the model does not take an effort parameter."
+)
 
 
 class LiteLLMAnthropicMessagesAdapter:
-    def __init__(self, *, keep_cache_control: bool = False, keep_tool_errors: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        keep_cache_control: bool = False,
+        keep_tool_errors: bool = False,
+        only_claude_code_billing_fields: bool = False,
+    ) -> None:
         self.keep_cache_control: Final = keep_cache_control
         self.keep_tool_errors: Final = keep_tool_errors
+        self.only_claude_code_billing_fields: Final = only_claude_code_billing_fields
 
     ### FOR [BETA] `/v1/messages` endpoint support
 
@@ -531,8 +743,11 @@ class LiteLLMAnthropicMessagesAdapter:
             model: Model name to check if cache_control should be preserved
         """
         # TypedDict objects are dicts at runtime, so .get() works
+        source_mapping: Final = as_str_mapping(source)
         cache_control: Final = (
-            source.get("cache_control") if isinstance(source, dict) else getattr(source, "cache_control", None)
+            source_mapping.get("cache_control")
+            if isinstance(source_mapping, dict)
+            else getattr(source, "cache_control", None)
         )
         if cache_control and (self.keep_cache_control or (model and self.target_consumes_cache_control(model))):
             # TypedDict objects support dict operations at runtime
@@ -545,8 +760,9 @@ class LiteLLMAnthropicMessagesAdapter:
 
     @staticmethod
     def _add_prompt_cache_breakpoint_if_present(source: object, target: _BlockT) -> _BlockT:
-        if isinstance(source, dict) and "prompt_cache_breakpoint" in source:
-            return with_prompt_cache_breakpoint(target, source["prompt_cache_breakpoint"])
+        source_mapping: Final = as_str_mapping(source)
+        if isinstance(source_mapping, dict) and "prompt_cache_breakpoint" in source_mapping:
+            return with_prompt_cache_breakpoint(target, source_mapping["prompt_cache_breakpoint"])
         return target
 
     def translatable_anthropic_params(self) -> list[str]:
@@ -563,6 +779,7 @@ class LiteLLMAnthropicMessagesAdapter:
             "output_format",
             "output_config",
             "stop_sequences",
+            "service_tier",
         ]
 
     def _is_web_search_tool(self, tool: Mapping[str, object]) -> bool:
@@ -661,6 +878,7 @@ class LiteLLMAnthropicMessagesAdapter:
             has_cache_control_in_text = False
             tool_calls: list[ChatCompletionAssistantToolCall] = []
             thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] = []
+            text_written = 0
             if m["role"] == "assistant":
                 if isinstance(m.get("content"), str):
                     assistant_message_str = str(m.get("content", ""))
@@ -678,6 +896,7 @@ class LiteLLMAnthropicMessagesAdapter:
                                 if "cache_control" in text_block:
                                     has_cache_control_in_text = True
                                 assistant_content_list.append(text_block)
+                                text_written += len(text_block["text"])
                             elif content.get("type") == "tool_use":
                                 # Truncate tool name for OpenAI's 64-char limit
                                 tool_name = truncate_tool_name(content.get("name", ""))
@@ -713,13 +932,19 @@ class LiteLLMAnthropicMessagesAdapter:
                                     thinking=content.get("thinking") or "",
                                     signature=content.get("signature") or "",
                                 )
-                                thinking_blocks.append(thinking_block)
+                                thinking_blocks.append(
+                                    {**thinking_block, "text_offset": text_written} if text_written else thinking_block
+                                )
                             elif content.get("type") == "redacted_thinking":
                                 redacted_thinking_block = ChatCompletionRedactedThinkingBlock(
                                     type="redacted_thinking",
                                     data=content.get("data") or "",
                                 )
-                                thinking_blocks.append(redacted_thinking_block)
+                                thinking_blocks.append(
+                                    {**redacted_thinking_block, "text_offset": text_written}
+                                    if text_written
+                                    else redacted_thinking_block
+                                )
 
             if (
                 assistant_message_str is not None
@@ -781,10 +1006,7 @@ class LiteLLMAnthropicMessagesAdapter:
                 return reasoning_effort_from_thinking(thinking, model=model, drop_params=drop_params)
             return reasoning_effort_from_thinking_silently(thinking, drop_params=drop_params)
         elif thinking_type == "adaptive":
-            # Adaptive thinking: effort is controlled by output_config.effort,
-            # not budget_tokens. Return a default; caller should override with
-            # output_config.effort when available.
-            return "medium"
+            return ANTHROPIC_DEFAULT_EFFORT
 
         return None
 
@@ -816,8 +1038,20 @@ class LiteLLMAnthropicMessagesAdapter:
         return "arn:" in model_lower and ":bedrock:" in model_lower
 
     @classmethod
+    def _is_bedrock_claude_target(cls, model: str) -> bool:
+        is_bedrock_route: Final = model.startswith(("bedrock/", "converse/", "invoke/"))
+        return cls.is_bedrock_arn_model(model) or (is_bedrock_route and cls.is_anthropic_claude_model(model))
+
+    @classmethod
     def target_consumes_cache_control(cls, model: str) -> bool:
-        return cls.is_anthropic_claude_model(model) or cls.is_bedrock_arn_model(model) or "gemini" in model.lower()
+        from litellm.llms.bedrock.common_utils import bedrock_model_known_to_accept_cache_points
+
+        return (
+            cls.is_anthropic_claude_model(model)
+            or cls.is_bedrock_arn_model(model)
+            or "gemini" in model.lower()
+            or bedrock_model_known_to_accept_cache_points(model)
+        )
 
     @staticmethod
     def translate_thinking_for_model(
@@ -872,7 +1106,7 @@ class LiteLLMAnthropicMessagesAdapter:
         reasoning_effort as a plain string, not a summary dict.
         """
         thinking_type: Final = thinking.get("type") if isinstance(thinking, dict) else None
-        if thinking_type == "disabled":
+        if thinking_type == "disabled" or reasoning_effort == REASONING_EFFORT_OFF:
             return reasoning_effort
 
         summary: Final = thinking.get("summary") if isinstance(thinking, dict) else None
@@ -885,23 +1119,22 @@ class LiteLLMAnthropicMessagesAdapter:
     def translate_anthropic_tool_choice_to_openai(
         self, tool_choice: AnthropicMessagesToolChoice
     ) -> ChatCompletionToolChoiceValues:
-        if tool_choice["type"] == "any":
-            return "required"
-        elif tool_choice["type"] == "auto":
-            return "auto"
-        elif tool_choice["type"] == "tool":
-            # Truncate tool name if it exceeds OpenAI's 64-char limit
-            original_name: Final = tool_choice.get("name", "")
-            truncated_name: Final = truncate_tool_name(original_name)
-            tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
-            return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
-        elif tool_choice["type"] == "none":
-            return "none"
-        else:
-            raise ValueError(f"Incompatible tool choice param submitted - {tool_choice}")
+        reject_malformed_anthropic_tool_choice(tool_choice)
+        match tool_choice["type"]:
+            case "any":
+                return "required"
+            case "auto":
+                return "auto"
+            case "tool":
+                # Truncate tool name if it exceeds OpenAI's 64-char limit
+                truncated_name: Final = truncate_tool_name(tool_choice.get("name", ""))
+                tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
+                return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
+            case "none":
+                return "none"
 
     def translate_anthropic_tools_to_openai(
-        self, tools: list[AllAnthropicToolsValues], model: str | None = None
+        self, tools: list[AllAnthropicToolsValues], model: str | None = None, keeps_deferral: bool = False
     ) -> tuple[list[ChatCompletionToolParam], dict[str, str]]:
         """
         Translate Anthropic tools to OpenAI format.
@@ -926,6 +1159,7 @@ class LiteLLMAnthropicMessagesAdapter:
             "strict",
             "type",
             "eager_input_streaming",
+            "defer_loading",
         ]
 
         for idx, tool in enumerate(json_copy_or_original(tool) for tool in tools):
@@ -964,7 +1198,7 @@ class LiteLLMAnthropicMessagesAdapter:
             for k, v in tool.items():
                 if k not in mapped_tool_params:  # pass additional computer kwargs
                     function_chunk.setdefault("parameters", {}).update({k: v})
-            tool_param = _chat_tool_param(function_chunk, tool)
+            tool_param = _chat_tool_param(function_chunk, tool, keeps_deferral)
             self._add_cache_control_if_applicable(tool, tool_param, model)
             new_tools.append(tool_param)
 
@@ -1027,11 +1261,19 @@ class LiteLLMAnthropicMessagesAdapter:
         self,
         new_messages: list[AllMessageValues],
         anthropic_message_request: AnthropicMessagesRequest,
+        custom_llm_provider: str | None,
+        base_model: str | None = None,
     ) -> None:
         """Add system message to messages list if present in request."""
         if "system" not in anthropic_message_request:
             return
-        system_content: Final = system_without_claude_code_billing_header(anthropic_message_request["system"])
+        system_content: Final = _system_sent_to_target(
+            anthropic_message_request["system"],
+            anthropic_message_request["model"],
+            custom_llm_provider,
+            base_model,
+            only_claude_code_fields=self.only_claude_code_billing_fields,
+        )
         if not system_content:
             return
         # Handle system as string or array of content blocks
@@ -1059,7 +1301,7 @@ class LiteLLMAnthropicMessagesAdapter:
                 )
 
     @staticmethod
-    def _supports_prompt_cache_key(
+    def supports_prompt_cache_key(
         prompt_cache_key: str, model: str | None, custom_llm_provider: str | None, api_base: str | None
     ) -> bool:
         if not model or not custom_llm_provider:
@@ -1082,7 +1324,9 @@ class LiteLLMAnthropicMessagesAdapter:
         ) and mistral_config.accepts_prompt_cache_key_at(resolved_api_base)
 
     @staticmethod
-    def _target_declares_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
+    def _target_declares_reasoning_effort(
+        model: str, custom_llm_provider: str | None, *, base_model: str | None = None
+    ) -> bool:
         """Whether the target declares ``reasoning_effort`` among its supported params.
 
         A Claude-family target is recognized by name, which says nothing about the carrier the
@@ -1095,14 +1339,14 @@ class LiteLLMAnthropicMessagesAdapter:
         resolve the provider through a lookup that runs an OAuth device flow for two of them, and
         this runs inside a logging callback as well as on the request path.
 
-        Unlike ``_supports_prompt_cache_key`` this does not exclude a provider that proxies an
+        Unlike ``supports_prompt_cache_key`` this does not exclude a provider that proxies an
         unknown backend, because that provider declares this param and forwards it to a proxy
         that resolves the real target itself, where a derived cache key has no such guarantee.
         """
         if not model or not custom_llm_provider:
             return False
         supported_params: Final = litellm.get_supported_openai_params(
-            model=model, custom_llm_provider=custom_llm_provider
+            model=model, custom_llm_provider=custom_llm_provider, base_model=base_model
         )
         return "reasoning_effort" in (supported_params or ())
 
@@ -1120,7 +1364,7 @@ class LiteLLMAnthropicMessagesAdapter:
             if metadata and "user_id" in metadata:
                 new_kwargs["user"] = metadata["user_id"]
                 prompt_cache_key: Final = prompt_cache_key_from_user_id(metadata["user_id"])
-                if prompt_cache_key is not None and self._supports_prompt_cache_key(
+                if prompt_cache_key is not None and self.supports_prompt_cache_key(
                     prompt_cache_key, anthropic_message_request.get("model"), custom_llm_provider, api_base
                 ):
                     new_kwargs["prompt_cache_key"] = prompt_cache_key
@@ -1160,6 +1404,7 @@ class LiteLLMAnthropicMessagesAdapter:
         self,
         anthropic_message_request: AnthropicMessagesRequest,
         new_kwargs: ChatCompletionRequest,
+        keeps_deferral: bool = False,
     ) -> dict[str, str]:
         """Translate tools and extract web_search_options when needed."""
         if "tools" not in anthropic_message_request:
@@ -1187,9 +1432,137 @@ class LiteLLMAnthropicMessagesAdapter:
         translated_tools, tool_name_mapping = self.translate_anthropic_tools_to_openai(
             tools=regular_tools,
             model=new_kwargs.get("model"),
+            keeps_deferral=keeps_deferral,
         )
         new_kwargs["tools"] = translated_tools
         return tool_name_mapping
+
+    @classmethod
+    def _is_claude_target(cls, model: str, custom_llm_provider: str | None) -> bool:
+        return (
+            cls.is_anthropic_claude_model(model) or cls.is_bedrock_arn_model(model)
+        ) and custom_llm_provider not in _CLAUDE_OVER_REASONING_EFFORT_PROVIDERS
+
+    @staticmethod
+    def _bare_output_effort(
+        output_effort: object, model: str, custom_llm_provider: str | None, deployment_model_info: object
+    ) -> str | None:
+        return (
+            output_effort
+            if isinstance(output_effort, str)
+            and maps_bare_output_effort(model, custom_llm_provider, deployment_model_info=deployment_model_info)
+            else None
+        )
+
+    @staticmethod
+    def _without_thought_output(
+        reasoning_effort: str, model: str, custom_llm_provider: str | None
+    ) -> str | Mapping[str, object]:
+        return (
+            {"effort": reasoning_effort, "summary": None}
+            if reasoning_effort != REASONING_EFFORT_OFF
+            and chat_target_accepts_reasoning_summary(model, custom_llm_provider)
+            else reasoning_effort
+        )
+
+    @staticmethod
+    def _supported_effort_or(
+        fallback: str | None,
+        requested: object,
+        *,
+        param: str,
+        model: str,
+        excludes_effort: Callable[[str], bool],
+        normalize_effort: Callable[[str], str],
+        drop_params: bool,
+        report_drops: bool,
+    ) -> str | None:
+        effort: Final = requested_reasoning_effort_or(fallback, requested)
+        if effort is None or effort == fallback:
+            return effort
+        normalized: Final = normalize_effort(effort)
+        drop_reason: Final = (
+            None
+            if not drop_params
+            else "no reasoning API defines it"
+            if effort not in KNOWN_REASONING_EFFORTS
+            else "its model cost map entry does not list it"
+            if excludes_effort(normalized)
+            else None
+        )
+        if drop_reason is not None and report_drops:
+            warn_dropped_reasoning(param, normalized, model, drop_reason, drop_params_gated=True)
+        return fallback if drop_reason is not None else normalized
+
+    @staticmethod
+    def _between_tools_reasoning_effort(
+        anthropic_message_request: Mapping[str, object], effort: str | None
+    ) -> str | None:
+        return effort if is_between_tool_calls(anthropic_message_request) else REASONING_EFFORT_OFF
+
+    @staticmethod
+    def _client_effort(anthropic_message_request: Mapping[str, object]) -> str | None:
+        output_config: Final = as_str_mapping(anthropic_message_request.get("output_config"))
+        effort: Final = output_config.get("effort") if output_config is not None else None
+        return effort if isinstance(effort, str) and effort else None
+
+    @classmethod
+    def _effort_support(
+        cls,
+        model: str,
+        custom_llm_provider: str | None,
+        deployment_model_info: object,
+        *,
+        drop_params: bool,
+        report_drops: bool,
+    ) -> partial[str | None]:
+        return partial(
+            cls._supported_effort_or,
+            model=model,
+            excludes_effort=partial(
+                model_excludes_effort,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                deployment_model_info=deployment_model_info,
+            ),
+            normalize_effort=partial(
+                normalize_reasoning_effort_value,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                deployment_model_info=deployment_model_info,
+            ),
+            drop_params=drop_params,
+            report_drops=report_drops,
+        )
+
+    @classmethod
+    def drops_deployment_effort(
+        cls,
+        anthropic_message_request: Mapping[str, object],
+        model: str,
+        *,
+        custom_llm_provider: str | None,
+        deployment_model_info: object,
+        drop_params: bool,
+        default_effort: str | None,
+    ) -> bool:
+        thinking: Final = as_str_mapping(anthropic_message_request.get("thinking"))
+        thinking_type: Final = thinking.get("type") if thinking is not None else None
+        takes_deployment_effort: Final = thinking_type == "adaptive" or (
+            thinking_type == "between_tools"
+            and custom_llm_provider in RESPONSES_API_PROVIDERS
+            and is_between_tool_calls(anthropic_message_request)
+        )
+        return (
+            default_effort is not None
+            and takes_deployment_effort
+            and cls._client_effort(anthropic_message_request) is None
+            and not cls._is_claude_target(model, custom_llm_provider)
+            and cls._effort_support(
+                model, custom_llm_provider, deployment_model_info, drop_params=drop_params, report_drops=False
+            )(None, default_effort, param="reasoning_effort")
+            is None
+        )
 
     def _translate_thinking_to_openai(
         self,
@@ -1199,6 +1572,9 @@ class LiteLLMAnthropicMessagesAdapter:
         custom_llm_provider: str | None = None,
         drop_params: bool = True,
         report_reasoning_drops: bool = False,
+        translate_bare_output_effort: bool = False,
+        deployment_model_info: object = None,
+        default_effort: str | None = None,
     ) -> None:
         """Translate Anthropic thinking to either thinking or reasoning_effort.
 
@@ -1207,8 +1583,9 @@ class LiteLLMAnthropicMessagesAdapter:
         ``reasoning_effort``, so its Claude models get the non-Claude mapping. Carrying its adaptive effort tier alongside takes two different params,
         because the two are not interchangeable at the provider mapping below.
 
-        Bedrock takes ``output_config`` directly, which attaches the tier and leaves ``thinking``
-        alone. Another bridged Claude target takes ``reasoning_effort`` if it declares that param,
+        Bedrock takes ``output_config`` directly (see ``_translate_output_config_to_openai``), which
+        attaches the tier and leaves ``thinking`` alone. Another bridged Claude target takes
+        ``reasoning_effort`` if it declares that param,
         and used to be sent no tier at all, so an adaptive request arrived byte-identical whichever
         effort the caller asked for. That tier stays a plain string there, since the summary it
         would otherwise be wrapped with already travels inside the forwarded ``thinking`` block,
@@ -1224,56 +1601,166 @@ class LiteLLMAnthropicMessagesAdapter:
         An adaptive request with no tier stays untouched either way, so the provider's own default
         still applies.
         """
-        if "thinking" not in anthropic_message_request:
-            return
-
-        thinking: Final = anthropic_message_request["thinking"]
-        if not thinking:
-            return
-
         model: Final = new_kwargs.get("model", "")
-        is_bedrock_target: Final = model.startswith(("bedrock/", "converse/", "invoke/")) or self.is_bedrock_arn_model(
-            model
-        )
-        is_claude_target: Final = (
-            self.is_anthropic_claude_model(model) or self.is_bedrock_arn_model(model)
-        ) and custom_llm_provider not in _CLAUDE_OVER_REASONING_EFFORT_PROVIDERS
         output_config: Final = anthropic_message_request.get("output_config")
+        output_effort: Final = output_config.get("effort") if isinstance(output_config, dict) else None
+        thinking: Final = anthropic_message_request.get("thinking")
+        is_claude_target: Final = self._is_claude_target(model, custom_llm_provider)
 
-        if is_claude_target:
+        if thinking and is_claude_target:
             new_kwargs["thinking"] = thinking
-            if is_bedrock_target:
-                if isinstance(output_config, dict):
-                    effort_config: Final = {k: v for k, v in output_config.items() if k != "format"}
-                    if effort_config:
-                        new_kwargs["output_config"] = effort_config  # rebind-ok: out-param store like thinking above
+            if self._is_bedrock_claude_target(model):
                 return
             if not self._target_declares_reasoning_effort(model, custom_llm_provider):
                 return
 
         thinking_type: Final = thinking.get("type") if isinstance(thinking, dict) else None
-        declared_effort: Final = (
-            output_config.get("effort") if thinking_type == "adaptive" and isinstance(output_config, dict) else None
-        )
+        is_between_tools: Final = isinstance(thinking_type, str) and thinking_type == "between_tools"
+        declared_effort: Final = output_effort if thinking_type == "adaptive" else None
         if is_claude_target and not declared_effort:
             return
 
-        reasoning_effort: Final = declared_effort or self.translate_anthropic_thinking_to_reasoning_effort(
-            cast(AnthropicThinkingParam, thinking),
-            model=model,
+        mirrors_responses_bridge: Final = custom_llm_provider in RESPONSES_API_PROVIDERS
+        supported_effort_or: Final = self._effort_support(
+            model,
+            custom_llm_provider,
+            deployment_model_info,
             drop_params=drop_params,
-            report_reasoning_drops=report_reasoning_drops,
+            report_drops=report_reasoning_drops,
+        )
+        unset_effort: Final = partial(
+            supported_effort_or,
+            (
+                unset_reasoning_effort(model, custom_llm_provider, deployment_model_info=deployment_model_info)
+                if default_effort is None
+                else None
+            ),
+            default_effort,
+            param="reasoning_effort",
+        )
+        thinking_effort: Final = (
+            self.translate_anthropic_thinking_to_reasoning_effort(
+                cast(AnthropicThinkingParam, thinking),
+                model=model,
+                drop_params=drop_params,
+                report_reasoning_drops=report_reasoning_drops,
+            )
+            if thinking and thinking_type not in ("adaptive", "between_tools")
+            else None
+        )
+        reasoning_effort: Final = declared_effort or (
+            self._between_tools_reasoning_effort(
+                anthropic_message_request, self._client_effort(anthropic_message_request) or unset_effort()
+            )
+            if is_between_tools and mirrors_responses_bridge
+            else unset_effort()
+            if thinking_type == "adaptive"
+            else supported_effort_or(thinking_effort, output_effort, param="output_config.effort")
+            if thinking_type == "enabled"
+            else thinking_effort
+            if thinking
+            else supported_effort_or(
+                None,
+                self._bare_output_effort(output_effort, model, custom_llm_provider, deployment_model_info),
+                param="output_config.effort",
+            )
+            if translate_bare_output_effort
+            and self._target_declares_reasoning_effort(
+                local_model_name(model, custom_llm_provider),
+                custom_llm_provider,
+                base_model=deployment_base_model(deployment_model_info),
+            )
+            else None
         )
         if not reasoning_effort:
             return
 
-        new_kwargs["reasoning_effort"] = (
+        effort_sent: Final = (
             reasoning_effort
             if is_claude_target
+            else self._without_thought_output(reasoning_effort, model, custom_llm_provider)
+            if not thinking
             else self._apply_reasoning_summary_wrapping(
                 reasoning_effort, cast(dict[str, object], thinking), model, custom_llm_provider
             )
         )
+        off_switch: Final = thinking_off_switch(anthropic_message_request)
+        target_effort: Final = (
+            reasoning_off_level(
+                model,
+                custom_llm_provider,
+                deployment_model_info=deployment_model_info,
+                drop_params=drop_params,
+                between_tools=off_switch == "between_tools",
+            )
+            if mirrors_responses_bridge and off_switch is not None and effort_sent == REASONING_EFFORT_OFF
+            else effort_sent
+        )
+        if target_effort is None or target_effort is ClientEffort.DROPPED:
+            return
+        new_kwargs["reasoning_effort"] = target_effort
+
+    def _translate_output_config_to_openai(
+        self,
+        anthropic_message_request: AnthropicMessagesRequest,
+        new_kwargs: ChatCompletionRequest,
+        custom_llm_provider: str | None,
+        deployment_model_info: Mapping[str, object] | None,
+        translate_bare_output_effort: bool,
+    ) -> None:
+        """Forward the effort-bearing part of ``output_config`` to a Bedrock Claude target.
+
+        Bedrock Converse takes the tier in ``output_config`` with or without a ``thinking`` block, so
+        it travels on its own instead of only alongside ``thinking``. ``format`` stays behind, since
+        ``_translate_output_format_to_openai`` carries it as ``response_format``. Without ``thinking``
+        only ``effort`` goes, since the other keys (``task_budget``) never reached Converse there and
+        it rejects them, and only through the ``bedrock`` provider, since an ARN-named model on another
+        (``litellm_proxy``) never got it there. It also goes only when ``translate_bare_output_effort``
+        says the deployment pins no ``reasoning_effort``, since that pin outranks a bare client effort
+        here as on every other target.
+
+        Without ``thinking`` the effort also goes only to a model known to take it. Clients like Claude
+        Code send it with ``thinking`` off, and to model names they don't recognize, and the effort was
+        always dropped there, so a model without effort support or a profile ARN that names no model
+        keeps that drop instead of turning those requests into Bedrock 400s.
+        """
+        if "output_config" not in anthropic_message_request or not self._is_bedrock_claude_target(new_kwargs["model"]):
+            return
+
+        output_config: Final = anthropic_message_request["output_config"]
+        if not isinstance(output_config, dict):
+            return
+
+        has_thinking: Final = bool(anthropic_message_request.get("thinking"))
+        if not has_thinking and (custom_llm_provider != "bedrock" or not translate_bare_output_effort):
+            return
+        effort_config: Final = {
+            k: v for k, v in output_config.items() if k == "effort" or (has_thinking and k != "format")
+        }
+        if not effort_config:
+            return
+        model: Final = new_kwargs["model"]
+        unsupported_effort_warning: Final = (
+            None if has_thinking else self._bedrock_effort_unsupported_warning(model, deployment_model_info)
+        )
+        if unsupported_effort_warning is not None:
+            litellm.verbose_logger.warning(unsupported_effort_warning, model)
+            return
+        new_kwargs["output_config"] = effort_config  # rebind-ok: out-param store like its sibling translators
+
+    @staticmethod
+    def _bedrock_effort_unsupported_warning(
+        model: str, deployment_model_info: Mapping[str, object] | None
+    ) -> str | None:
+        capability_model: Final = strip_bedrock_routing_prefix(
+            bedrock_capability_model(model, deployment_base_model(deployment_model_info))
+        )
+        if is_bedrock_application_inference_profile_arn(capability_model):
+            return UNRESOLVED_ARN_EFFORT_WITHOUT_THINKING_WARNING
+        takes_effort: Final = AnthropicConfig.model_supports_effort_param(
+            capability_model, "bedrock"
+        ) or AnthropicConfig.is_adaptive_thinking_model(capability_model, "bedrock")
+        return None if takes_effort else EFFORT_UNSUPPORTED_WITHOUT_THINKING_WARNING
 
     def _translate_output_format_to_openai(
         self,
@@ -1325,6 +1812,8 @@ class LiteLLMAnthropicMessagesAdapter:
         preserve_midturn_system: bool = False,
         drop_params: bool = True,
         report_reasoning_drops: bool = False,
+        translate_bare_output_effort: bool = False,
+        default_effort: str | None = None,
     ) -> tuple[ChatCompletionRequest, dict[str, str]]:
         """
         This is used by the beta Anthropic Adapter, for translating anthropic `/v1/messages` requests to the openai format.
@@ -1361,6 +1850,10 @@ class LiteLLMAnthropicMessagesAdapter:
         tool_name_mapping = self._translate_tools_to_openai(
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,
+            keeps_deferral=routed_deferred_tools_mode(
+                deployment_model_info, custom_llm_provider, anthropic_message_request["model"], api_base
+            )
+            == "passthrough",
         )
         ## CONVERT THINKING
         self._translate_thinking_to_openai(
@@ -1369,6 +1862,16 @@ class LiteLLMAnthropicMessagesAdapter:
             custom_llm_provider=custom_llm_provider,
             drop_params=drop_params,
             report_reasoning_drops=report_reasoning_drops,
+            translate_bare_output_effort=translate_bare_output_effort,
+            deployment_model_info=deployment_model_info,
+            default_effort=default_effort,
+        )
+        self._translate_output_config_to_openai(
+            anthropic_message_request=anthropic_message_request,
+            new_kwargs=new_kwargs,
+            custom_llm_provider=custom_llm_provider,
+            deployment_model_info=deployment_model_info,
+            translate_bare_output_effort=translate_bare_output_effort,
         )
         ## CONVERT ANTHROPIC MESSAGES TO OPENAI, after tools and thinking pick the route
         new_messages: Final = self.translate_anthropic_messages_to_openai(
@@ -1386,7 +1889,9 @@ class LiteLLMAnthropicMessagesAdapter:
             ),
         )
         ## ADD SYSTEM MESSAGE TO MESSAGES
-        self._add_system_message_to_messages(new_messages, anthropic_message_request)
+        self._add_system_message_to_messages(
+            new_messages, anthropic_message_request, custom_llm_provider, deployment_base_model(deployment_model_info)
+        )
         new_kwargs["messages"] = new_messages
         ## CONVERT STOP_SEQUENCES
         self._translate_stop_sequences_to_openai(
@@ -1398,6 +1903,8 @@ class LiteLLMAnthropicMessagesAdapter:
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,
         )
+        if "service_tier" in anthropic_message_request and anthropic_message_request["service_tier"] is not None:
+            new_kwargs["service_tier"] = openai_service_tier(anthropic_message_request["service_tier"])
         self._copy_untranslated_anthropic_params(
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,
@@ -1492,45 +1999,7 @@ class LiteLLMAnthropicMessagesAdapter:
             for choice in choices
         ):
             new_content.extend(dict(_COMPACTION_BLOCK.validate_python(block)) for block in compaction_blocks)
-            signed_thinking_blocks = _anthropic_thinking_blocks(choice.message)
-            if signed_thinking_blocks:
-                for thinking_block in signed_thinking_blocks:
-                    if thinking_block.get("type") == "thinking":
-                        if is_empty_unsigned_thinking_block(thinking_block):
-                            continue
-                        thinking_value = thinking_block.get("thinking", "")
-                        signature_value = thinking_block.get("signature", "")
-                        new_content.append(
-                            AnthropicResponseContentBlockThinking(
-                                type="thinking",
-                                thinking=(str(thinking_value) if thinking_value is not None else ""),
-                                signature=(str(signature_value) if signature_value is not None else ""),
-                            ).model_dump()
-                        )
-                    elif thinking_block.get("type") == "redacted_thinking":
-                        data_value = thinking_block.get("data", "")
-                        new_content.append(
-                            AnthropicResponseContentBlockRedactedThinking(
-                                type="redacted_thinking",
-                                data=str(data_value) if data_value is not None else "",
-                            ).model_dump()
-                        )
-            # Handle reasoning_content when thinking_blocks is not present
-            elif hasattr(choice.message, "reasoning_content") and choice.message.reasoning_content:
-                new_content.append(
-                    AnthropicResponseContentBlockThinking(
-                        type="thinking",
-                        thinking=str(choice.message.reasoning_content),
-                        signature="",
-                    ).model_dump()
-                )
-
-            new_content.extend(dict(block) for block in _server_tool_blocks(choice.message))
-            # Handle text content
-            if choice.message.content is not None and (choice.message.content != "" or not compaction_blocks):
-                new_content.append(
-                    AnthropicResponseContentBlockText(type="text", text=choice.message.content).model_dump()
-                )
+            new_content.extend(_thinking_and_text_content(choice.message, bool(compaction_blocks)))
             if (refusal_text := refusal_reply_text(choice.message)) is not None:
                 new_content.append(AnthropicResponseContentBlockText(type="text", text=refusal_text).model_dump())
             # Handle tool calls (in parallel to text content)
@@ -1549,13 +2018,10 @@ class LiteLLMAnthropicMessagesAdapter:
                         tool_name_mapping.get(truncated_name, truncated_name) if tool_name_mapping else truncated_name
                     )
 
-                    # Strip Gemini thought-signature suffix and normalize id chars
-                    # (e.g. ``functions.Bash:0`` from cross-provider clients).
-                    raw_id = tool_call.id or ""
                     tool_use_block = AnthropicResponseContentBlockToolUse.model_validate(
                         {
                             "type": "tool_use",
-                            "id": normalize_anthropic_tool_use_id(raw_id),
+                            "id": _tool_use_id(tool_call.id),
                             "name": original_name,
                             "input": parse_tool_call_arguments(
                                 tool_call.function.arguments,
@@ -1606,9 +2072,10 @@ class LiteLLMAnthropicMessagesAdapter:
         if prompt_tokens_details is None:
             return 0
 
+        details_mapping: Final = as_str_mapping(prompt_tokens_details)
         for field_name in field_names:
-            if isinstance(prompt_tokens_details, dict):
-                value = cls._positive_int(prompt_tokens_details.get(field_name))
+            if isinstance(details_mapping, dict):
+                value = cls._positive_int(details_mapping.get(field_name))
             else:
                 value = cls._positive_int(_optional_attr(prompt_tokens_details, field_name))
             if value > 0:
@@ -1633,9 +2100,7 @@ class LiteLLMAnthropicMessagesAdapter:
 
     @classmethod
     def _get_web_search_request_count(cls, usage: Usage) -> int:
-        from litellm.litellm_core_utils.llm_cost_calc.utils import (
-            get_web_search_requests_from_usage,
-        )
+        from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 
         from_server_tool_use: Final = cls._positive_int(get_web_search_requests_from_usage(usage))
         if from_server_tool_use > 0:
@@ -1781,7 +2246,6 @@ class LiteLLMAnthropicMessagesAdapter:
         Literal["text", "tool_use", "thinking", "redacted_thinking"],
         "ContentBlockContentBlockDict",
     ]:
-        from litellm._uuid import uuid
         from litellm.types.llms.anthropic import TextBlock
 
         for choice in choices:
@@ -1795,7 +2259,7 @@ class LiteLLMAnthropicMessagesAdapter:
                 thought_sig = self._streamed_tool_call_signature(raw_id, choice.delta.tool_calls[0])
                 tool_block: dict[str, object] = {
                     "type": "tool_use",
-                    "id": normalize_anthropic_tool_use_id(raw_id),
+                    "id": _tool_use_id(raw_id),
                     "name": tool_name,
                     "input": {},
                 }

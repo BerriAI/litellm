@@ -2,7 +2,7 @@
 //! `scripts/record_goldens.py`: the bytes each row costs, for a row Python queued and for the same
 //! row built in Rust, and the queue an overflow leaves.
 
-use litellm_callbacks_spend_log::{LedgerColumns, SpendLogRow};
+use litellm_spend_log_row::{LedgerColumns, SpendLogRow};
 use litellm_spend_log_writer::{QueuedSpendLog, SpendLogQueue};
 use rstest::{fixture, rstest};
 use serde::Deserialize;
