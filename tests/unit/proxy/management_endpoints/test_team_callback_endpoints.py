@@ -491,7 +491,7 @@ async def test_add_team_callbacks_writes_encrypted_callback_vars(monkeypatch):
 @pytest.mark.asyncio
 async def test_add_team_callbacks_response_hides_team_secret_manager_credentials():
     settings: Final = {"aws_secret_access_key": "stored-secret", "aws_region_name": "us-gov-west-1"}
-    mock_prisma = _patch_prisma(_team_row(team_id="team-1", metadata={"secret_manager_settings": settings}))
+    mock_prisma: Final = _patch_prisma(_team_row(team_id="team-1", metadata={"secret_manager_settings": settings}))
     mock_prisma.db.litellm_teamtable.update = AsyncMock(
         return_value=LiteLLM_TeamTable(team_id="team-1", metadata={"secret_manager_settings": settings})
     )
@@ -501,7 +501,7 @@ async def test_add_team_callbacks_response_hides_team_secret_manager_credentials
         patch("litellm.proxy.proxy_server.litellm_proxy_admin_name", "admin"),
         patch("litellm.proxy.proxy_server.master_key", None),
     ):
-        response = await add_team_callbacks(
+        response: Final = await add_team_callbacks(
             data=AddTeamCallback(callback_name="langsmith", callback_type="success", callback_vars={}),
             http_request=MagicMock(spec=Request),
             team_id="team-1",
