@@ -735,3 +735,30 @@ def test_sparkmaas_drops_n_above_one_under_drop_params_and_refuses_it_otherwise(
     assert "n" not in dropped
     assert kept["n"] == 1
     assert route.call_count == 2
+
+
+def test_sparkmaas_sends_tools_to_a_spark_model_the_cost_map_does_not_list(monkeypatch: pytest.MonkeyPatch):
+    import respx
+
+    import litellm
+
+    monkeypatch.setenv("SPARKMAAS_API_KEY", uuid.uuid4().hex)
+    monkeypatch.delenv("SPARKMAAS_API_BASE", raising=False)
+    tools: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions").respond(
+            200, json={**_CHAT_COMPLETION, "model": "spark-x2.6-1.7b"}
+        )
+        litellm.completion(
+            model="sparkmaas/spark-x2.6-1.7b",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=tools,
+            tool_choice="auto",
+            reasoning_effort="low",
+        )
+
+    payload: Final = json.loads(route.calls.last.request.content)
+    assert payload["tools"] == tools
+    assert payload["tool_choice"] == "auto"
+    assert payload["reasoning_effort"] == "low"

@@ -469,6 +469,11 @@
     "special_handling": {
       "round_reasoning_effort_to_declared_levels": true
     },
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_tool_choice": true,
+      "supports_reasoning": true
+    },
     "supported_endpoints": [
       "/v1/chat/completions"
     ]
