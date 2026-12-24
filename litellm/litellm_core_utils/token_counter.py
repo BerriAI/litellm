@@ -1441,7 +1441,10 @@ def _count_messages(
                     text_field_by_block_type=params.text_field_by_block_type,
                 )
             elif key == "thinking_blocks":
-                num_tokens += sum(map(params.count_function, thinking_block_texts))
+                num_tokens += max(
+                    sum(map(params.count_function, thinking_block_texts)),
+                    _skipped_reasoning_tokens(msg_map, thinking_block_texts, params.count_function),
+                )
             elif key == "provider_specific_fields":
                 num_tokens += sum(map(params.count_function, _compaction_summaries(value)))
             elif key == "search_results" and isinstance(value, list):
@@ -1473,6 +1476,15 @@ def _thinking_block_texts(thinking_blocks: object) -> tuple[str, ...]:
         and isinstance(thinking := block.get("thinking"), str)
         and thinking
     )
+
+
+def _skipped_reasoning_tokens(
+    msg_map: Mapping[str, object] | None, thinking_block_texts: tuple[str, ...], count_function: TokenCounterFunction
+) -> int:
+    if msg_map is None or not thinking_block_texts:
+        return 0
+    reasoning_content: Final = msg_map.get("reasoning_content")
+    return count_function(reasoning_content) if isinstance(reasoning_content, str) else 0
 
 
 def _compaction_summaries(provider_specific_fields: object) -> tuple[str, ...]:
