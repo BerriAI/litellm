@@ -201,6 +201,7 @@ mod parity {
                 resolution: case["resolution"].as_str().map(Into::into),
                 edit: case["edit"] == true,
                 svg_authoring: false,
+                first_listed_unit: false,
                 steps: case["steps"].as_u64(),
                 reports_billable_units: case["reports_billable_units"] == true,
                 ratio: case["ratio"].as_str().map(Into::into),

@@ -71,6 +71,10 @@ pub struct ImageQuery {
     /// The request's `steps`, which picks a Bedrock Stability 1 model's row
     #[cfg_attr(feature = "serde", serde(default))]
     pub steps: Option<u64>,
+    /// The call reached Python's default calculator, which bills the first unit price the row lists whatever the
+    /// provider
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub first_listed_unit: bool,
 }
 
 /// The price of one image at the resolution the request names, tried as written and then in upper case
@@ -261,7 +265,11 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
         height: DEFAULT_SIDE,
         width: DEFAULT_SIDE,
     });
-    let rule = rule(&query.header);
+    let rule = if query.first_listed_unit {
+        Rule::FirstListedUnit
+    } else {
+        rule(&query.header)
+    };
     let by_token = matches!(
         rule,
         Rule::TokensOrReturnedImages
@@ -528,6 +536,7 @@ mod tests {
             edit: false,
             reports_billable_units: false,
             svg_authoring: false,
+            first_listed_unit: false,
             steps: None,
         }
     }
@@ -551,6 +560,7 @@ mod tests {
             edit: false,
             reports_billable_units: false,
             svg_authoring: false,
+            first_listed_unit: false,
             steps: None,
         }
     }
@@ -594,6 +604,15 @@ mod tests {
     #[case::input_image_rate_is_read_first(&[(INPUT_IMAGE, 0.25), (OUTPUT_IMAGE, 0.5)], request(Some(2), None), 0.5)]
     #[case::pixels_of_the_default_square(&[(INPUT_PIXEL, 0.5)], request(None, None), 524_288.0)]
     #[case::pixels_of_each_image(&[(INPUT_PIXEL, 0.5)], request(Some(2), Some((2, 4))), 8.0)]
+    #[case::any_provider_that_reached_the_default_calculator(
+        &[(OUTPUT_IMAGE, 0.5)],
+        ImageQuery {
+            header: header(vec![candidate(Provider::Other("tencent".into()), "dall-e-3")]),
+            first_listed_unit: true,
+            ..request(Some(3), None)
+        },
+        1.5
+    )]
     fn bills_the_first_unit_price_the_row_lists(
         #[case] rates: &[(Meter, f64)],
         #[case] query: ImageQuery,

@@ -22,6 +22,42 @@ def prices_image_units(model_info: ModelInfo) -> bool:
     return any(model_info.get(key) is not None for key in _IMAGE_UNIT_PRICE_KEYS)
 
 
+def _plain_price(value: object) -> bool:
+    return value is None or (type(value) in (int, float) and value >= 0)
+
+
+def _rust_first_listed_unit_cost(
+    matched_model: str | None,
+    custom_llm_provider: str | None,
+    deployment_cost_info: Mapping[str, object] | None,
+    image_count: int,
+    height: int,
+    width: int,
+) -> float | None:
+    """The Rust cost core's price for the first unit price listed, on the deployment's own table when it lists one
+    and else on the cost map row. None for a count or a price the typed query cannot hold, which Python bills."""
+    from litellm.cost.shared.rust_routes import rust_image_cost
+
+    if type(image_count) is not int or image_count < 0 or height < 0 or width < 0:
+        return None
+    own_prices: Final = {
+        key: value
+        for key in _IMAGE_UNIT_PRICE_KEYS
+        if (value := (deployment_cost_info or {}).get(key)) is not None
+    }
+    if not all(_plain_price(value) for value in own_prices.values()):
+        return None
+    if not own_prices and matched_model is None:
+        return None
+    provider: Final = custom_llm_provider or ""
+    return rust_image_cost(
+        matched_model or "",
+        provider,
+        {"images": image_count, "size": {"height": height, "width": width}, "first_listed_unit": True},
+        {"litellm_provider": provider, **own_prices} if own_prices else None,
+    )
+
+
 def default_image_cost_calculator(
     model: str,
     custom_llm_provider: str | None = None,
@@ -81,6 +117,11 @@ def default_image_cost_calculator(
     deployment_cost_info: Final = _IMAGE_COST_INFO.validate_python(model_info) if model_info is not None else None
     price_tables: Final = tuple(table for table in (deployment_cost_info, shared_cost_info) if table is not None)
     image_count: Final = n if n is not None else 1
+    rust_cost: Final = _rust_first_listed_unit_cost(
+        matched_model, custom_llm_provider, deployment_cost_info, image_count, height, width
+    )
+    if rust_cost is not None:
+        return rust_cost
     unit_counts: Final = (
         ("input_cost_per_image", image_count),
         ("output_cost_per_image", image_count),
