@@ -291,14 +291,20 @@ def test_a_team_anthropic_name_resolves_only_for_that_team():
     assert dict(names.listed_anthropic_names((("team-sonnet", "model_name_team-a_sonnet"),))) == {
         "team-sonnet": "claude-team-sonnet"
     }
-    assert dict(names.listed_anthropic_names((("team-sonnet", "team-sonnet"),))) == {"team-sonnet": "claude-team-sonnet"}
-    assert dict(ClaudeCodeRoutingNames(router, "team-b").listed_anthropic_names((("team-sonnet", "team-sonnet"),))) == {}
+    assert dict(names.listed_anthropic_names((("team-sonnet", "team-sonnet"),))) == {
+        "team-sonnet": "claude-team-sonnet"
+    }
+    assert (
+        dict(ClaudeCodeRoutingNames(router, "team-b").listed_anthropic_names((("team-sonnet", "team-sonnet"),))) == {}
+    )
     assert claude_code_requested_group("claude-team-sonnet", router, "team-a") == "team-sonnet"
     assert claude_code_requested_group("claude-team-sonnet", router, "team-b") is None
     assert claude_code_requested_group("claude-team-sonnet", router, None) is None
 
 
-@pytest.mark.parametrize("owner", ["deployment", "deployment_id", "router_alias", "hidden_router_alias", "key_alias", "global"])
+@pytest.mark.parametrize(
+    "owner", ["deployment", "deployment_id", "router_alias", "hidden_router_alias", "key_alias", "global"]
+)
 def test_a_name_another_route_owns_is_never_reinterpreted_and_the_row_keeps_its_public_id(monkeypatch, owner):
     taken = "claude-sonnet-5-6-eu"
     alias = {taken: "other"}
@@ -320,7 +326,9 @@ def test_a_name_another_route_owns_is_never_reinterpreted_and_the_row_keeps_its_
 
 @pytest.mark.parametrize("pattern", ["*", "claude-*"])
 def test_a_wildcard_route_that_matches_an_anthropic_name_does_not_take_it(pattern):
-    router = Router(model_list=[_deployment(SONNET_EU, "claude-sonnet-5-6-eu"), _deployment(pattern, model="anthropic/*")])
+    router = Router(
+        model_list=[_deployment(SONNET_EU, "claude-sonnet-5-6-eu"), _deployment(pattern, model="anthropic/*")]
+    )
     names = ClaudeCodeRoutingNames(router)
     anthropic_names = names.listed_anthropic_names(((SONNET_EU, SONNET_EU),))
     view = claude_code_view_ids((_row(SONNET_EU),), CLAUDE_CODE, names, anthropic_names)
@@ -369,6 +377,22 @@ def test_a_visible_alias_of_another_name_neither_takes_the_anthropic_name_nor_st
 
     assert dict(ClaudeCodeRoutingNames(router).listed_anthropic_names(entries)) == {SONNET_EU: "claude-sonnet-5-6-eu"}
     assert claude_code_requested_group("claude-sonnet-5-6-eu", router, None) == SONNET_EU
+
+
+def test_a_routing_group_member_keeps_its_own_anthropic_name():
+    router = Router(
+        model_list=[_deployment("haiku-a", "claude-haiku-a"), _deployment("haiku-b", "claude-haiku-b")],
+        routing_groups=[
+            {"group_name": "haiku-pool", "models": ["haiku-a", "haiku-b"], "routing_strategy": "simple-shuffle"}
+        ],
+    )
+    entries = (("haiku-pool", "haiku-pool"), ("haiku-a", "haiku-a"), ("haiku-b", "haiku-b"))
+
+    assert dict(ClaudeCodeRoutingNames(router).listed_anthropic_names(entries)) == {
+        "haiku-a": "claude-haiku-a",
+        "haiku-b": "claude-haiku-b",
+    }
+    assert claude_code_requested_group("claude-haiku-a", router, None) == "haiku-a"
 
 
 def test_two_groups_sharing_an_anthropic_name_resolve_to_the_first_deployment_at_list_and_request():

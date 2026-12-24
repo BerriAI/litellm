@@ -22,15 +22,16 @@ from pydantic import TypeAdapter, ValidationError
 import litellm
 from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.router_api import deployment_usable_by_team
 from litellm.rust_bridge import _rust
 
 if TYPE_CHECKING:
     from litellm.router import Router
     from litellm.types.proxy.model_listing import ModelInfoResponse
-    from litellm.types.router import DeploymentTypedDict
 
 _ALIAS_ENTRIES: Final = TypeAdapter(Mapping[object, object])
 _MODEL_INFO: Final = TypeAdapter(Mapping[str, object])
+_DEPLOYMENTS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _NO_ALIASES: Final[Mapping[str, str]] = MappingProxyType({})
 _NO_SETTINGS: Final[Mapping[str, object]] = MappingProxyType({})
 claude_code_looks_listed: Final = _rust.claude_code_looks_listed
@@ -153,8 +154,16 @@ def anthropic_listing(
 
 @dataclass(frozen=True, slots=True)
 class _AnthropicNamed:
-    deployment: DeploymentTypedDict
+    deployment: Mapping[str, object]
     public_id: str
+
+
+def _configured_deployments(llm_router: Router) -> tuple[tuple[Mapping[str, object], str], ...]:
+    """The deployments `model_list` configures, never the copies the router lists under an alias or routing group"""
+    deployments: Final = _DEPLOYMENTS.validate_python(llm_router.registry().all() or ())
+    return tuple(
+        (deployment, name) for deployment in deployments if isinstance(name := deployment.get("model_name"), str)
+    )
 
 
 def _anthropic_name(deployment: Mapping[str, object]) -> str | None:
@@ -169,13 +178,11 @@ def _anthropic_name(deployment: Mapping[str, object]) -> str | None:
 @lru_cache(maxsize=1)
 def _anthropic_names(llm_router: Router, registry_version: int) -> Mapping[str, tuple[_AnthropicNamed, ...]]:
     public_ids: Final = TeamModelNameTranslator.build_internal_to_public_map(llm_router, _NO_SETTINGS)
-    registry: Final = llm_router.registry()
-    aliases: Final = registry.aliases()  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # registry().aliases() is the untyped model_group_alias dict
     named: Final = sorted(
         (
-            (name, _AnthropicNamed(deployment, public_ids.get(deployment["model_name"], deployment["model_name"])))
-            for deployment in registry.deployments() or ()
-            if deployment["model_name"] not in aliases and (name := _anthropic_name(deployment)) is not None
+            (name, _AnthropicNamed(deployment, public_ids.get(model_name, model_name)))
+            for deployment, model_name in _configured_deployments(llm_router)
+            if (name := _anthropic_name(deployment)) is not None
         ),
         key=lambda pair: pair[0],
     )
@@ -242,7 +249,7 @@ class ClaudeCodeRoutingNames:
         registry: Final = self.llm_router.registry()
         named: Final = _anthropic_names(self.llm_router, registry.version).get(name, ())
         return next(
-            (entry.public_id for entry in named if registry.includes(entry.deployment, team_id=self.team_id)), None
+            (entry.public_id for entry in named if deployment_usable_by_team(entry.deployment, self.team_id)), None
         )
 
     def anthropic_group(self, name: str) -> str | None:
