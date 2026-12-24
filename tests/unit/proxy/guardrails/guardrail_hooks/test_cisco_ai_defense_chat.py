@@ -2359,7 +2359,7 @@ class TestCiscoAIDefenseInstructionOrder:
 
     @pytest.mark.parametrize("on_flagged_action", ["block", "monitor"])
     @pytest.mark.asyncio
-    async def test_mask_reply_of_another_length_is_applied_as_is(
+    async def test_mask_reply_with_different_message_count_blocks(
         self, on_flagged_action: str
     ) -> None:
         g: Final = _make_guardrail(event_hook="pre_call", on_flagged_action=on_flagged_action)
@@ -2375,15 +2375,18 @@ class TestCiscoAIDefenseInstructionOrder:
             {"role": "user", "content": "card [REDACTED] and the expiry"},
         ]
 
+        original_messages = [dict(message) for message in data["messages"]]
         with _patch_inspection_post(g, AsyncMock(return_value=_redact_response(sanitized_messages=reply))):
-            await g.async_pre_call_hook(
-                user_api_key_dict=UserAPIKeyAuth(),
-                cache=DualCache(),
-                data=data,
-                call_type="completion",
-            )
+            with pytest.raises(HTTPException) as exc:
+                await g.async_pre_call_hook(
+                    user_api_key_dict=UserAPIKeyAuth(),
+                    cache=DualCache(),
+                    data=data,
+                    call_type="completion",
+                )
 
-        assert data["messages"] == reply
+        assert exc.value.status_code == 400
+        assert data["messages"] == original_messages
 
     @pytest.mark.parametrize("sent_index,request_index", [("1", "0"), (1, 0)])
     @pytest.mark.asyncio
