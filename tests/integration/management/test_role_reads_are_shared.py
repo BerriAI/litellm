@@ -34,7 +34,7 @@ WAITING: Final = (
     "AND strpos(query, 'LiteLLM_RoleAssignment') > 0"
 )
 SESSION: Final = "SELECT current_setting('statement_timeout') AS statement_timeout, pg_backend_pid() AS pid"
-CODE: Final = "def apply_guardrail(inputs, request_data, input_type):\n    return allow()"
+GUARDRAIL: Final = "saved-word-filter"
 
 
 @pytest.fixture(scope="module")
@@ -47,6 +47,9 @@ def proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) ->
         config=_config_with_the_default_pool(directory),
         state=OwnedState.PRIVATE,
     ) as owned:
+        word: Final = {"keyword": "osprey", "action": "BLOCK"}
+        params: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call", "blocked_words": [word]}
+        owned.post("/guardrails", {"guardrail": {"guardrail_name": GUARDRAIL, "litellm_params": params}})
         yield owned
 
 
@@ -72,11 +75,11 @@ def people(proxy: Gateway) -> Iterator[list[tuple[str, str]]]:
         yield created
 
 
-def _test_code(proxy: Gateway, key: str, calls: int = 1) -> list[int]:
-    body: Final = {"custom_code": CODE, "test_input": {"texts": ["hello"]}}
+def _apply(proxy: Gateway, key: str, calls: int = 1) -> list[int]:
+    body: Final = {"guardrail_name": GUARDRAIL, "text": "hello"}
     with ThreadPoolExecutor(calls) as pool:
         sent: Final = [
-            pool.submit(proxy.request, "POST", "/guardrails/test_custom_code", body, key=key) for _ in range(calls)
+            pool.submit(proxy.request, "POST", "/guardrails/apply_guardrail", body, key=key) for _ in range(calls)
         ]
         return [each.result().status_code for each in sent]
 
@@ -143,12 +146,12 @@ async def test_one_statement_answers_many_people_and_any_id(proxy: Gateway, peop
 
 def test_a_lock_of_six_seconds_is_waited_out(proxy: Gateway, people: list[tuple[str, str]]) -> None:
     (_, tester), _ = people
-    assert _test_code(proxy, tester) == [200]
+    assert _apply(proxy, tester) == [200]
     with psycopg.connect(proxy.database_url or "") as other_session, ThreadPoolExecutor(1) as pool:
         other_session.execute(LOCK)
         release: Final = threading.Timer(6, other_session.rollback)
         release.start()
-        burst: Final = pool.submit(_test_code, proxy, tester, 20)
+        burst: Final = pool.submit(_apply, proxy, tester, 20)
         assert burst.result() == [200] * 20
 
 
@@ -158,11 +161,11 @@ def test_behind_a_long_lock_role_reads_hold_three_connections_at_most(
     (_, tester), _ = people
     with psycopg.connect(proxy.database_url or "") as other_session, ThreadPoolExecutor(1) as pool:
         other_session.execute(LOCK)
-        burst: Final = pool.submit(_test_code, proxy, tester, 20)
+        burst: Final = pool.submit(_apply, proxy, tester, 20)
         assert 1 <= max(_waiting_until_done(proxy, burst)) <= 3
         assert burst.result() == [401] * 20
         assert eventually(lambda: _waiting(proxy), lambda reads: reads == [], seconds=15) == []
-    assert eventually(lambda: _test_code(proxy, tester), lambda answers: answers == [200]) == [200]
+    assert eventually(lambda: _apply(proxy, tester), lambda answers: answers == [200]) == [200]
 
 
 @pytest.mark.asyncio

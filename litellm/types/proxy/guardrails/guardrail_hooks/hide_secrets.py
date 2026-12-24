@@ -12,7 +12,7 @@ class HideSecretsGuardrailConfigModel(GuardrailConfigModel):
 
     detect_secrets_config: dict | None = Field(  # mutable-ok: UI type derivation maps dict to "object"
         default=None,
-        description="Optional detect-secrets configuration (plugins_used, filters_used) overriding the bundled plugin set",
+        description="Optional detect-secrets configuration: plugins_used replaces the bundled plugin set, plugins_removed drops detectors from the plugin set, filters_used sets filters",
     )
 
     @staticmethod

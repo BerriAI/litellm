@@ -102,6 +102,37 @@ async def test_tagged_key_embeds_on_an_untagged_model_when_tag_filtering_is_on()
     assert embedding_spend_metadata(caller)["tags"] == ["release", "mobile"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prefix", "policy_tag"),
+    (("", "&region:eu"), ("", "!region:us"), ("route:", "route:&region:eu"), ("route:", "!region:us")),
+)
+async def test_key_tag_policy_still_limits_which_deployment_embeds_the_text(prefix: str, policy_tag: str) -> None:
+    caller: Final = UserAPIKeyAuth(metadata={"tags": ["release", policy_tag]})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "<API_KEY>",
+                    "mock_response": vector,
+                    "tags": tags,
+                },
+            }
+            for vector, tags in (([1.0, 0.0], ["region:eu", "default"]), ([0.0, 1.0], ["region:us", "default"]))
+        ],
+        enable_tag_filtering=True,
+        tag_routing_prefix=prefix,
+        num_retries=0,
+    )
+    embedder: Final = router_embedder(router, "embed", caller, ProxyLogging(UserApiKeyCache()))
+
+    served: Final = {(await embedder(("note",)))[0] for _ in range(20)}
+
+    assert served == {(1.0, 0.0)}
+
+
 _EMBED: Final = "memory-embed"
 _MEMBER: Final = (
     LiteLLM_UserTable(user_id="user-1", teams=["t-1"]),
