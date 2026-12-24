@@ -1019,7 +1019,7 @@ class TestModelManagementAuthChecks:
             ({"access_groups": "ab"}, "ab"),
             ({"access_groups": [7]}, [7]),
             ({"access_groups": {"my-tag": True}}, None),
-            ({"team_id": "other_team", "access_groups": []}, ["a"]),
+            ({"team_id": "other_team"}, ["a"]),
         ],
     )
     def test_team_admin_may_keep_or_remove_a_models_access_groups(
@@ -1041,8 +1041,7 @@ class TestModelManagementAuthChecks:
             ({"access_groups": ["a", "my-tag"]}, ["a"]),
             ({"access_groups": "ab"}, ["a"]),
             ({"access_groups": [7]}, ["7"]),
-            ({"team_id": "other_team"}, ["a"]),
-            ({"team_id": "other_team", "access_groups": ["a"]}, ["a"]),
+            ({"team_id": "other_team", "access_groups": ["a", "my-tag"]}, ["a"]),
         ],
     )
     def test_team_admin_cannot_add_a_model_to_an_access_group(self, requested: dict[str, object], existing: object):
@@ -1088,7 +1087,7 @@ class TestModelManagementAuthChecks:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "requested",
-        [{"access_groups": ["a", "my-tag"]}, {"team_id": "other_team"}],
+        [{"access_groups": ["a", "my-tag"]}, {"access_groups": "my-tag"}],
     )
     async def test_patch_model_refuses_a_team_admin_adding_an_access_group_before_writing(
         self, requested: dict[str, object]

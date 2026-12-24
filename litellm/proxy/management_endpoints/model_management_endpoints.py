@@ -2985,15 +2985,6 @@ def _access_group_names(value: object) -> frozenset[str] | None:
     return frozenset(names) if len(names) == len(items) else None
 
 
-def _moves_to_another_team(model_info: ModelInfo | None, existing_model_info: ModelInfo | None) -> bool:
-    return (
-        model_info is not None
-        and existing_model_info is not None
-        and model_info.team_id is not None
-        and model_info.team_id != existing_model_info.team_id
-    )
-
-
 class ModelManagementAuthChecks:
     """
     Common auth checks for model management endpoints
@@ -3108,10 +3099,9 @@ class ModelManagementAuthChecks:
         stored: Final = _access_groups_value(existing_model_info)
         requested: Final = _access_groups_value(model_info)
         written: Final = stored if requested is None else requested
-        kept: Final = None if _moves_to_another_team(model_info, existing_model_info) else stored
         written_names: Final = _access_group_names(written)
-        if written == kept or (
-            written_names is not None and written_names <= (_access_group_names(kept) or frozenset())
+        if written == stored or (
+            written_names is not None and written_names <= (_access_group_names(stored) or frozenset())
         ):
             return True
         raise ProxyException(
