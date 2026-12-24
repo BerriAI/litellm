@@ -4508,6 +4508,10 @@ def test_settings_leave_pricing_to_python_for_an_invoked_bedrock_model_id() -> N
         ("claude-opus-4-7", "claude-opus-4-6"),
         ("claude-opus-5-unreleased", "claude-opus-4-7"),
         ("claude-not-in-the-router", "claude-not-in-the-router"),
+        ("claude-advisor-1", "claude-opus-4-8"),
+        ("claude-opus-4.8", "claude-opus-4-8"),
+        ("claude-prod-1", "claude-opus-4-7"),
+        ("claude-opus-4-5", "claude-opus-4-5"),
     ],
 )
 def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_serves(
@@ -4526,9 +4530,13 @@ def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_s
                 {"model_name": "bedrock-opus", "litellm_params": {"model": "bedrock/us.anthropic.claude-opus-4-8"}},
                 {"model_name": "claude-opus-5*", "litellm_params": {"model": "anthropic/claude-opus-4-7"}},
                 {"model_name": "claude-opus-4-7", "litellm_params": {"model": "anthropic/claude-opus-4-6"}},
+                {"model_name": "claude-prod-*", "litellm_params": {"model": "anthropic/claude-opus-4-7"}},
             ],
             model_group_alias={
                 "opus-alias": "code/claude-opus-4-8",
+                "claude-advisor-1": "code/claude-opus-4-8",
+                "claude-opus-4.8": "code/claude-opus-4-8",
+                "claude-opus-4-5": {"model": "code/claude-opus-4-8"},
                 "claude-opus-4-6": "code/claude-opus-4-8",
                 "claude-opus-4-7": "code/claude-opus-4-8",
             },
@@ -4566,7 +4574,7 @@ def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_s
         ("team-b", "claude-opus-4-5", "claude-opus-4-5"),
         ("team-a", "claude-opus-4-6", "claude-opus-4-8"),
         ("team-b", "claude-opus-4-6", "claude-opus-4-8"),
-        ("team-a", "claude-opus-4-1", "claude-opus-4-1"),
+        ("team-a", "claude-opus-4-1", "claude-opus-4-7"),
         ("team-a", "claude-opus-5-5", "claude-opus-5-5"),
     ],
 )

@@ -19,6 +19,9 @@ from collections.abc import (
     MutableMapping,
     Sequence,
 )
+from collections.abc import (
+    Set as AbstractSet,
+)
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from datetime import datetime
@@ -47,10 +50,11 @@ from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter, ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.requests import HTTPConnection
 from starlette.routing import BaseRoute, Match, Route
 from starlette.types import Scope
 from starlette.websockets import WebSocketState
-from typing_extensions import ReadOnly
+from typing_extensions import NotRequired, ReadOnly
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import (
     ConnectionClosedError,
@@ -80,6 +84,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.lens.policy import LENS_LOGGING_POLICY_PARAM, lens_policy_for_auth
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -177,6 +182,7 @@ from litellm.proxy.common_utils.switched_route import SwitchedRoute
 from litellm.proxy.hooks.parallel_request_limiter_v3 import ResponsesWebSocketClose
 from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy module exports
     ROUTER_RESERVED_METADATA_FIELDS,
+    GuardrailRequestContext,
     LiteLLMProxyRequestSetup,
     _get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _key_or_team_allows_client_pricing_override,  # pyright: ignore[reportPrivateUsage]  # reuse the proxy's pricing trust policy
@@ -186,6 +192,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     filter_iap_provider_headers,
     filter_iap_provider_query,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
+    guardrail_request_context,
     matches_proxy_key_header,
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
@@ -259,6 +266,7 @@ pass_through_endpoint_logging: Final = PassThroughEndpointLogging()
 
 _METADATA_KEYS: Final = frozenset(("litellm_metadata", "metadata"))
 _DECODED_JSON: Final = TypeAdapter(object)
+_REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _RELAY_HEADERS: Final = TypeAdapter(dict[str, str])
 _RELAY_METADATA: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 _KEPT_OUT_OF_LITELLM_PARAMS: Final = _METADATA_KEYS | frozenset(wire_names(ProxyRequestState))
@@ -276,6 +284,7 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
             "used_client_oauth_token",
             "claude_subscription_usage",
             "routing_decision",
+            "headers",
             SESSION_ID_INHERITED_METADATA_KEY,
         )
         and (key != "model_info" or isinstance(value, Mapping))
@@ -315,6 +324,10 @@ class _RegisteredPassThroughRoute(TypedDict):
     methods: ReadOnly[str | bool | list[str] | tuple[str, ...] | Mapping[str, object]]
     auth: ReadOnly[bool]
     passthrough_params: ReadOnly[Mapping[str, object]]
+    # methods a kept last working version leaves to the routes registered by the latest sync
+    replaced_methods: NotRequired[ReadOnly[tuple[str, ...]]]
+    # the same for requests below the path, which only another subpath route can answer
+    replaced_subpath_methods: NotRequired[ReadOnly[tuple[str, ...]]]
 
 
 # Global registry to track registered pass-through routes and prevent memory leaks
@@ -469,7 +482,8 @@ async def chat_completion_pass_through_endpoint(
         ### ROUTE THE REQUESTs ###
         router_model_names: Final = llm_router.registry().names(kind="group_set") if llm_router is not None else []
         # skip router if user passed their key
-        if "api_key" in data:
+        request_fields: Final = _REQUEST_FIELDS.validate_python(data)
+        if not is_blank_credential(request_fields.get("api_key")):
             llm_response = asyncio.create_task(litellm.aadapter_completion(**data))
         elif (
             llm_router is not None
@@ -1847,6 +1861,29 @@ def _prepare_passthrough_billing(
         prepare_custom_guardrail_billing(body)
 
 
+def _guardrail_request_context(request: HTTPConnection, auth: UserAPIKeyAuth) -> GuardrailRequestContext:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import redact_caller_secrets
+    from litellm.proxy.proxy_server import general_settings_view
+
+    context: Final = guardrail_request_context(request, general_settings_view(), auth)
+    return {
+        "url": context["url"],
+        "method": context["method"],
+        "headers": redact_caller_secrets(context["headers"], auth),
+    }
+
+
+def _guardrail_context_fields(body: object, context: GuardrailRequestContext) -> Mapping[str, object]:
+    metadata: Final = _json_object(body).get("metadata")
+    client_metadata: Final = _json_object(metadata)
+    with_headers: Final[Mapping[str, object]] = (
+        {"metadata": {**client_metadata, "headers": context["headers"]}}
+        if metadata is None or isinstance(metadata, Mapping)
+        else {}
+    )
+    return {"proxy_server_request": context, **with_headers}
+
+
 async def pass_through_request(
     request: Request,
     target: str,
@@ -1999,7 +2036,7 @@ async def pass_through_request(
         )
 
         # Add guardrails to metadata if any should run
-        if guardrails_to_run and len(guardrails_to_run) > 0:
+        if guardrails_to_run:
             if "metadata" not in _parsed_body:
                 _parsed_body["metadata"] = {}
             _parsed_body["metadata"]["guardrails"] = guardrails_to_run
@@ -2037,8 +2074,10 @@ async def pass_through_request(
 
         # Store logging_obj in data so guardrails can access it
         _parsed_body["litellm_logging_obj"] = logging_obj
+        request_context: Final = _guardrail_request_context(request, user_api_key_dict)
 
         typed_body: Final = cast(dict[str, object], _parsed_body)  # cast-ok: JSON request after client field filtering
+        typed_body.update(_guardrail_context_fields(typed_body, request_context))
         _prepare_passthrough_billing(typed_body, general_settings_view())
         is_streaming_pass_through: Final = bool(
             HttpPassThroughEndpointHelpers._update_stream_param_based_on_request_body(
@@ -2612,11 +2651,13 @@ async def pass_through_request(
             # so we re-attach the configured guardrails here so should_run_guardrail
             # sees them.
             hook_data: Final = dict(_parsed_body or {})
+            hook_data["proxy_server_request"] = request_context
             existing_metadata = hook_data.get("metadata")
             if not isinstance(existing_metadata, dict):
                 existing_metadata = {}
             hook_data["metadata"] = {
                 **existing_metadata,
+                "headers": request_context["headers"],
                 "guardrails": guardrails_to_run,
                 "user_api_key_team_id": user_api_key_dict.team_id,
             }
@@ -4075,8 +4116,10 @@ async def websocket_passthrough_request(
         ledger.close_turn(lane, end_time)
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
+    websocket_request_context: Final = _guardrail_request_context(websocket, user_api_key_dict)
     websocket_hook_data: Final = guardrail_request_data_with_streaming(
-        MappingProxyType({"litellm_call_id": litellm_call_id}), is_streaming=True
+        MappingProxyType({"litellm_call_id": litellm_call_id, "proxy_server_request": websocket_request_context}),
+        is_streaming=True,
     )
     stamp_request_team_id(websocket_hook_data, user_api_key_dict.team_id)
     try:
@@ -4347,7 +4390,10 @@ async def websocket_passthrough_request(
 
             # Call the proxy logging success hook
             if proxy_logging_obj:
-                success_hook_data: Final = {"metadata": {"user_api_key_team_id": user_api_key_dict.team_id}}
+                success_hook_data: Final = {
+                    "metadata": {"user_api_key_team_id": user_api_key_dict.team_id},
+                    "proxy_server_request": websocket_request_context,
+                }
                 await proxy_logging_obj.post_call_success_hook(
                     data=success_hook_data,
                     user_api_key_dict=user_api_key_dict,
@@ -4919,6 +4965,28 @@ class InitPassThroughEndpointHelpers:
         return frozenset(chain.from_iterable(map(InitPassThroughEndpointHelpers._llm_api_routes_of_route, route_infos)))
 
     @staticmethod
+    def registered_methods(path: str) -> frozenset[str]:
+        """Every method a registered route answers on ``path``."""
+        return frozenset[str]().union(
+            *(
+                _route_methods(route)
+                for route in InitPassThroughEndpointHelpers.registered_pass_through_routes(route=path)
+            )
+        )
+
+    @staticmethod
+    def serves_with_auth(path: str, method: str) -> bool:
+        """Whether the route now serving ``method`` on ``path`` was registered requiring auth."""
+        direct: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=path, method=method)
+        # HEAD falls back to the GET route when no route handles it directly
+        serving: Final = (
+            InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=path, method="GET")
+            if direct is None and method == "HEAD"
+            else direct
+        )
+        return serving is not None and serving["auth"] is True
+
+    @staticmethod
     def drop_llm_api_routes(routes: frozenset[str]) -> None:
         openai_routes: Final = LiteLLMRoutes.openai_routes.value
         for route in routes.intersection(openai_routes):
@@ -5045,7 +5113,13 @@ class InitPassThroughEndpointHelpers:
                         path_matches = True
 
                 # If path matches and method filter is provided, check if method is allowed
-                if path_matches:
+                entry = _registered_pass_through_routes[key]
+                replaced = method is not None and method.upper() in (
+                    entry.get("replaced_methods", ())
+                    if comparison_route == registered_path
+                    else entry.get("replaced_subpath_methods", ())
+                )
+                if path_matches and not replaced:
                     if method is None or not route_methods or method.upper() in (str(m).upper() for m in route_methods):
                         yield _registered_pass_through_routes[key]
 
@@ -5188,18 +5262,75 @@ class PassThroughRouteFailure:
     error: Exception
 
 
+def _route_methods(route: _RegisteredPassThroughRoute) -> frozenset[str]:
+    methods: Final = route["methods"]
+    return frozenset(method.upper() for method in methods) if isinstance(methods, (list, tuple)) else frozenset()
+
+
+def _served_methods(
+    routes: Mapping[str, _RegisteredPassThroughRoute], visited: AbstractSet[str]
+) -> Mapping[tuple[str | None, str], frozenset[str]]:
+    slots: Final = frozenset((route["path"], route["type"]) for key, route in routes.items() if key in visited)
+    return MappingProxyType(
+        {
+            slot: frozenset[str]().union(
+                *(
+                    _route_methods(route)
+                    for key, route in routes.items()
+                    if key in visited and (route["path"], route["type"]) == slot
+                )
+            )
+            for slot in slots
+        }
+    )
+
+
+def _is_served(
+    route: _RegisteredPassThroughRoute, served_methods: Mapping[tuple[str | None, str], frozenset[str]]
+) -> bool:
+    served: Final = served_methods.get((route["path"], route["type"]))
+    return served is not None and _route_methods(route) <= served
+
+
+def _leaving_served_methods(
+    route: _RegisteredPassThroughRoute, served_methods: Mapping[tuple[str | None, str], frozenset[str]]
+) -> _RegisteredPassThroughRoute:
+    """
+    A kept last working version, leaving the methods a route registered this sync covers on its path to
+    that route. Lookups take the first match, so without this it would answer ahead of a working
+    replacement. Its own methods stay as registered, so it answers them again once nothing else does.
+    """
+    methods: Final = _route_methods(route)
+    below_path: Final = served_methods.get((route["path"], "subpath"), frozenset[str]())
+    # an exact route and a subpath route both answer the path itself
+    on_path: Final = below_path | served_methods.get((route["path"], "exact"), frozenset[str]())
+    return {
+        **route,
+        "replaced_methods": tuple(sorted(methods & on_path)),
+        "replaced_subpath_methods": tuple(sorted(methods & below_path)),
+    }
+
+
 def _owned_route_keys(
     endpoint: Mapping[str, object] | PassThroughGenericEndpoint,
     registered_routes: Mapping[str, _RegisteredPassThroughRoute],
+    served_methods: Mapping[tuple[str | None, str], frozenset[str]],
 ) -> frozenset[str]:
+    """
+    The registry keys a route that failed to register keeps: those under its id, plus those on its path
+    with a method nothing registered there this sync (the route may have been saved under another id, or none).
+    """
     endpoint_id, path = (
         (endpoint.id, endpoint.path)
         if isinstance(endpoint, PassThroughGenericEndpoint)
         else (endpoint.get("id"), endpoint.get("path"))
     )
-    if endpoint_id is not None:
-        return frozenset(key for key, route in registered_routes.items() if route["endpoint_id"] == endpoint_id)
-    return frozenset(key for key, route in registered_routes.items() if route["path"] == path)
+    return frozenset(
+        key
+        for key, route in registered_routes.items()
+        if (endpoint_id is not None and route["endpoint_id"] == endpoint_id)
+        or (route["path"] == path and not _is_served(route, served_methods))
+    )
 
 
 async def _registration_failure(
@@ -5262,15 +5393,11 @@ async def initialize_pass_through_endpoints(
     # mark the ones that are visited in the list
     # remove the ones that are not visited from the list
     registered_routes: Final = MappingProxyType(dict(_registered_pass_through_routes))
-    owned_route_keys: Final = tuple(
-        _owned_route_keys(endpoint, registered_routes) for endpoint in combined_pass_through_endpoints
-    )
-
     visited_endpoints: Final[set[str]] = set()
 
     failures: Final = [
         (
-            owned,
+            endpoint,
             await _registration_failure(
                 endpoint,
                 _register_pass_through_endpoint(
@@ -5282,10 +5409,15 @@ async def initialize_pass_through_endpoints(
                 ),
             ),
         )
-        for endpoint, owned in zip(combined_pass_through_endpoints, owned_route_keys)
+        for endpoint in combined_pass_through_endpoints
     ]
+    served_methods: Final = _served_methods(_registered_pass_through_routes, visited_endpoints)
     kept_route_keys: Final = frozenset(visited_endpoints).union(
-        *(owned for owned, failure in failures if failure is not None)
+        *(
+            _owned_route_keys(endpoint, registered_routes, served_methods)
+            for endpoint, failure in failures
+            if failure is not None
+        )
     )
 
     # Drop stale registry entries by their exact route key. registered_routes is keyed by route key
@@ -5296,6 +5428,10 @@ async def initialize_pass_through_endpoints(
     for endpoint_key in registered_routes:
         if endpoint_key not in kept_route_keys:
             _registered_pass_through_routes.pop(endpoint_key, None)
+        elif endpoint_key not in visited_endpoints:
+            _registered_pass_through_routes[endpoint_key] = _leaving_served_methods(
+                registered_routes[endpoint_key], served_methods
+            )
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
     return tuple(failure for _, failure in failures if failure is not None)

@@ -2699,6 +2699,7 @@ class MCPRequestHandler:
         scoped_server: MCPServer | None = None,
         native_tool_name: str | None = None,
         allowed_mcp_servers: Sequence[MCPServer] | None = None,
+        client_ip: str | None = None,
     ) -> UserAPIKeyAuth:
         """The auth object a tool call's SPEND should be recorded against.
 
@@ -2714,18 +2715,18 @@ class MCPRequestHandler:
             from litellm.proxy.mcp_server.operations import (
                 _get_allowed_mcp_servers,
                 _resolve_display_name_to_original,
-                resolve_scoped_mcp_server,
+                single_scoped_server,
             )
 
             servers_for_name_resolution: Final = (
                 allowed_mcp_servers
                 if allowed_mcp_servers is not None
-                else await _get_allowed_mcp_servers(auth, mcp_servers)
+                else await _get_allowed_mcp_servers(auth, mcp_servers, client_ip)
             )
             resolved_tool_name: Final = _resolve_display_name_to_original(tool_name, servers_for_name_resolution)
             server: Final = (
                 scoped_server
-                or (await resolve_scoped_mcp_server(auth, mcp_servers) if mcp_servers is not None else None)
+                or single_scoped_server(mcp_servers, servers_for_name_resolution)
                 or global_mcp_server_manager.get_mcp_server_from_tool_name(resolved_tool_name)
                 or global_mcp_server_manager.server_owning_tool_name_prefix(resolved_tool_name)
             )

@@ -172,10 +172,12 @@ def test_without_a_role_the_parameter_changes_nothing(monkeypatch: pytest.Monkey
     assert (asked.status_code, asked.headers.items(), asked.content) == (200, plain.headers.items(), plain.content)
 
 
-def test_the_picker_parameter_is_not_in_the_api_schema() -> None:
+def test_the_picker_parameter_leaves_the_api_schema_alone() -> None:
     app: Final = FastAPI()
     app.include_router(guardrail_endpoints.router)
-    assert "usable_only" not in json.dumps(app.openapi())
+    schema: Final = app.openapi()
+    assert "usable_only" not in json.dumps(schema)
+    assert list(schema["paths"]["/v2/guardrails/list"]["get"]["responses"]) == ["200"]
 
 
 def test_submissions_show_own_teams_as_before_and_others_without_settings(monkeypatch: pytest.MonkeyPatch) -> None:
