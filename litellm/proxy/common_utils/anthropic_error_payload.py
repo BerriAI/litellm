@@ -1,6 +1,7 @@
 """Auth, budget and model-access failures are raised by ``user_api_key_auth`` before the Messages
 handler runs, so the central handlers pick the Anthropic envelope from the request route."""
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
@@ -38,6 +39,7 @@ ANTHROPIC_MESSAGES_ROUTES: Final[frozenset[str]] = frozenset(
 ANTHROPIC_PASS_THROUGH_PREFIX: Final = "/anthropic/"
 ANTHROPIC_SKILLS_ROUTE: Final = "/v1/skills"
 ANTHROPIC_MODEL_ROUTES: Final = frozenset({"/v1/models", "/models", "/claude_code_gateway/v1/models"})
+LITELLM_SKILL_ARCHIVE_ROUTE: Final = re.compile(r"/v1/skills/[^/]+/archive")
 PROXY_ERROR_TYPE_BY_STATUS: Final[Mapping[int, AnthropicErrorType]] = MappingProxyType(
     {**ANTHROPIC_ERROR_TYPE_MAP, 402: "billing_error", 409: "conflict_error", 504: "timeout_error"}
 )
@@ -56,11 +58,16 @@ def _is_at_or_under(route: str, root: str) -> bool:
     return route == root or route.startswith(f"{root}/")
 
 
-def _is_root_or_one_item_under(route: str, root: str) -> bool:
-    if route == root:
-        return True
-    before, separator, item = route.partition(f"{root}/")
-    return not before and bool(separator) and bool(item) and "/" not in item
+def _is_litellm_skill_archive(route: str) -> bool:
+    return LITELLM_SKILL_ARCHIVE_ROUTE.fullmatch(route) is not None
+
+
+def _answers_model_denial_as_not_found(route: str) -> bool:
+    return (
+        route in ANTHROPIC_MESSAGES_ROUTES
+        or route.startswith(ANTHROPIC_PASS_THROUGH_PREFIX)
+        or route in ANTHROPIC_MODEL_ROUTES
+    )
 
 
 def uses_anthropic_error_envelope(request: Request) -> bool:
@@ -69,9 +76,9 @@ def uses_anthropic_error_envelope(request: Request) -> bool:
         return True
     if "anthropic-version" not in request.headers or is_google_native_model_route(route):
         return False
-    return _is_root_or_one_item_under(route, ANTHROPIC_SKILLS_ROUTE) or any(
-        _is_at_or_under(route, root) for root in ANTHROPIC_MODEL_ROUTES
-    )
+    if _is_at_or_under(route, ANTHROPIC_SKILLS_ROUTE):
+        return not _is_litellm_skill_archive(route)
+    return any(_is_at_or_under(route, root) for root in ANTHROPIC_MODEL_ROUTES)
 
 
 def route_error_content(
@@ -86,9 +93,7 @@ def route_error_content(
 
 
 def anthropic_error_status_code(exc: ProxyException, route: str) -> int:
-    if isinstance(exc, ModelAccessDeniedProxyException) and not _is_root_or_one_item_under(
-        route, ANTHROPIC_SKILLS_ROUTE
-    ):
+    if isinstance(exc, ModelAccessDeniedProxyException) and _answers_model_denial_as_not_found(route):
         return status.HTTP_404_NOT_FOUND
     return http_response_status(exc.code) or status.HTTP_500_INTERNAL_SERVER_ERROR
 

@@ -455,24 +455,24 @@ async def test_openai_exception_handler_keeps_the_openai_envelope_off_the_messag
 
 
 _ANTHROPIC_VERSION: Final = ((b"anthropic-version", b"2023-06-01"),)
-_ANTHROPIC_VERSION_GATED_MODEL_PATHS: Final = (
-    "/v1/models",
-    "/models",
-    "/claude_code_gateway/v1/models",
+_ANTHROPIC_VERSION_GATED_MODEL_LIST_PATHS: Final = ("/v1/models", "/models", "/claude_code_gateway/v1/models")
+_ANTHROPIC_VERSION_GATED_LOOKUP_PATHS: Final = (
     "/v1/models/claude-haiku-5-5",
     "/models/claude-haiku-5-5",
     "/v1/models/anthropic.claude-haiku-5-5-v1:0",
     "/v1/models/anthropic/claude-haiku-5-5",
+    "/v1/skills",
+    "/v1/skills/skill_01AbCdEf",
+    "/v1/skills/skill_01AbCdEf/versions",
 )
-_ANTHROPIC_VERSION_GATED_SKILL_PATHS: Final = ("/v1/skills", "/v1/skills/skill_01AbCdEf")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("path", "anthropic_status", "anthropic_type"),
     (
-        *((path, 404, "not_found_error") for path in _ANTHROPIC_VERSION_GATED_MODEL_PATHS),
-        *((path, 403, "permission_error") for path in _ANTHROPIC_VERSION_GATED_SKILL_PATHS),
+        *((path, 404, "not_found_error") for path in _ANTHROPIC_VERSION_GATED_MODEL_LIST_PATHS),
+        *((path, 403, "permission_error") for path in _ANTHROPIC_VERSION_GATED_LOOKUP_PATHS),
     ),
 )
 async def test_an_anthropic_sdk_route_answers_errors_in_the_shape_its_caller_asked_for(
@@ -503,9 +503,7 @@ async def test_an_anthropic_sdk_route_answers_errors_in_the_shape_its_caller_ask
     "path",
     (
         "/v1/skillsets",
-        "/v1/skills/",
         "/v1/skills/skill_01AbCdEf/archive",
-        "/v1/skills/skill_01AbCdEf/versions",
         "/v1/model/info",
         "/v1/chat/completions",
         "/v1/models/gemini-2.5-flash:generateContent",
