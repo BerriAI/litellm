@@ -258,6 +258,23 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
         scoped._customer_model_scopes = scopes
         return scoped
 
+    _object_model_scopes: tuple[tuple[str, ...], ...] = PrivateAttr(default=())
+
+    def apply_object_model_scopes(self, scopes: tuple[tuple[str, ...], ...]) -> None:
+        self._object_model_scopes = scopes
+
+    @property
+    def model_scopes(self) -> tuple[tuple[str, ...], ...]:
+        """Every model list besides the key's and team's that the request is held to, each on its own, which routing
+        reads to keep a list granting a model only through access groups to those groups' deployments. Never
+        serialized."""
+        hierarchy: Final = self.customer_hierarchy.scopes if self.customer_hierarchy is not None else ()
+        return (
+            *self._object_model_scopes,
+            *self._customer_model_scopes,
+            *(scope.allowed_models for scope in hierarchy if scope.allowed_models),
+        )
+
     @property
     def access_group_rule_grants(self) -> frozenset[str]:
         return self._access_group_rule_grants

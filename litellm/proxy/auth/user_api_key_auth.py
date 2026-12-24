@@ -100,6 +100,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     key_access_group_grants_model,
     key_model_aliases_for_auth_check,
     model_max_budget_of,
+    object_model_scopes,
     personal_key_team_model_access_applies,
     request_skips_budget_checks,
     resolve_and_validate_end_user_id,
@@ -3400,6 +3401,15 @@ async def run_centralized_common_checks(
         user_api_key_cache=user_api_key_cache,
     )
 
+    user_api_key_auth_obj.apply_object_model_scopes(
+        object_model_scopes(
+            user_api_key_auth_obj,
+            typed_team_object,
+            user_object,
+            project_object if isinstance(project_object, LiteLLM_ProjectTableCachedObj) else None,
+            end_user_object,
+        )
+    )
     bind_admission_counter_keys(user_api_key_auth_obj, end_user_id=end_user_id)
     bind_committed_admission_counters(user_api_key_auth_obj, end_user_id=end_user_id)
     try:

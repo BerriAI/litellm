@@ -159,26 +159,29 @@ pub fn filter_reserved(
 /// `_filter_deployments_by_model_access_groups`: a caller that reaches `model` only through access
 /// groups is kept to the deployments in those groups. A key's own `key_models` decide when they
 /// restrict the key and reach `model`; otherwise its `allowed_models` (`models` plus
-/// `team_models`) do. `model_groups` are the access groups the rows listed for `model` carry.
+/// `team_models`) do. Each of `scope_models` then narrows the same way on its own, so a deployment
+/// stays only when every list that grants groups grants one of its own. `model_groups` are the
+/// access groups the rows listed for `model` carry.
 pub fn filter_by_access_groups(
     model: &str,
     deployments: Vec<Arc<Deployment>>,
     key_models: &[String],
     allowed_models: &[String],
+    scope_models: &[Vec<String>],
     model_groups: impl FnOnce() -> BTreeSet<String>,
 ) -> Vec<Arc<Deployment>> {
-    if deployments.is_empty() || allowed_models.is_empty() {
-        return deployments;
-    }
     let special = |list: &[String], kind| {
         list.iter()
             .any(|m| ModelEntry::of(m) == ModelEntry::Special(kind))
     };
-    let whole =
-        |list: &[String]| list.iter().any(|m| m == model) || special(list, SpecialModel::Every);
+    let whole = |list: &[String]| {
+        list.is_empty() || list.iter().any(|m| m == model) || special(list, SpecialModel::Every)
+    };
     let key =
         Some(key_models).filter(|key| !key.is_empty() && !special(key, SpecialModel::TeamModels));
-    if whole(key.unwrap_or(allowed_models)) {
+    let caller_narrows = !allowed_models.is_empty() && !whole(key.unwrap_or(allowed_models));
+    let scopes: Vec<&Vec<String>> = scope_models.iter().filter(|s| !whole(s)).collect();
+    if deployments.is_empty() || (!caller_narrows && scopes.is_empty()) {
         return deployments;
     }
     let model_groups = model_groups();
@@ -189,23 +192,31 @@ pub fn filter_by_access_groups(
             .collect()
     };
     let key_groups = key.map(granted).unwrap_or_default();
-    let groups = if !key_groups.is_empty() {
+    let caller_groups = if !caller_narrows {
+        BTreeSet::new()
+    } else if !key_groups.is_empty() {
         key_groups
     } else if whole(allowed_models) {
-        return deployments;
+        BTreeSet::new()
     } else {
         granted(allowed_models)
     };
-    if groups.is_empty() {
+    let narrowing: Vec<BTreeSet<&String>> = std::iter::once(caller_groups)
+        .chain(scopes.into_iter().map(|scope| granted(scope)))
+        .filter(|groups| !groups.is_empty())
+        .collect();
+    if narrowing.is_empty() {
         return deployments;
     }
     deployments
         .into_iter()
         .filter(|d| {
-            d.model_info
-                .access_groups
-                .iter()
-                .any(|g| groups.contains(g))
+            narrowing.iter().all(|groups| {
+                d.model_info
+                    .access_groups
+                    .iter()
+                    .any(|g| groups.contains(g))
+            })
         })
         .collect()
 }
