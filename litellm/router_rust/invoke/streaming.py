@@ -145,6 +145,7 @@ _RESPONSES_EMPTY_ANNOUNCEMENT_EVENT_TYPES: Final = frozenset(
     {"response.output_item.added", "response.content_part.added", "response.reasoning_summary_part.added"}
 )
 
+_RESPONSES_FAILURE_EVENT_TYPES: Final = (ResponsesAPIStreamEvents.RESPONSE_FAILED, ResponsesAPIStreamEvents.ERROR)
 _RESPONSES_TERMINAL_EVENT_TYPES: Final = (
     ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
     ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
@@ -347,6 +348,10 @@ class StreamAttempt:
         self.outcome_reported = True
         return True
 
+    def take_fallbacks(self, *hops: Callable[[bool], Coroutine[object, object, None]]) -> None:
+        """The wrapper logs the fallbacks that led to this stream, and these of them, when it ends."""
+        self.fallback_hops = (*(self.fallback_hops or ()), *hops)
+
     async def log_fallbacks(self, *, succeeded: bool) -> None:
         hops: Final = self.fallback_hops or ()
         if hops:
@@ -530,28 +535,38 @@ def _reported(attempt: StreamAttempt, items: Iterable[_ItemT]) -> Generator[_Ite
 
 
 def _alogging_fallbacks(attempt: StreamAttempt, items: AsyncGenerator[_ItemT, None]) -> AsyncGenerator[_ItemT, None]:
-    """``items``, logging the fallbacks that led to the stream once it ends: failed when it raises,
-    successful when it finishes or its reader leaves."""
-    attempt.fallback_hops = ()
+    """``items``, logging the fallbacks that led to the stream once it ends: failed when it raises or
+    its wrapper sent the caller an error (which logs them itself), successful when it finishes or its
+    reader leaves."""
+    attempt.take_fallbacks()
 
     async def logged() -> AsyncGenerator[_ItemT, None]:
         try:
             async for item in items:
                 yield item
         except Exception:
-            await attempt.log_fallbacks(succeeded=False)
+            with anyio.CancelScope(shield=True):
+                await attempt.log_fallbacks(succeeded=False)
             raise
         finally:
             with anyio.CancelScope(shield=True):
-                await attempt.log_fallbacks(succeeded=True)
-                await items.aclose()
+                try:
+                    await items.aclose()
+                finally:
+                    await attempt.log_fallbacks(succeeded=True)
 
     return logged()
 
 
+async def _log_fallbacks_failed(attempt: StreamAttempt, *, sent_error: bool) -> None:
+    """A stream that sends its caller an error event failed, though it raises nothing."""
+    if sent_error:
+        await attempt.log_fallbacks(succeeded=False)
+
+
 def _logging_fallbacks(attempt: StreamAttempt, items: Generator[_ItemT, None, None]) -> Generator[_ItemT, None, None]:
     """``_alogging_fallbacks`` for a sync stream."""
-    attempt.fallback_hops = ()
+    attempt.take_fallbacks()
 
     def logged() -> Generator[_ItemT, None, None]:
         try:
@@ -2364,6 +2379,7 @@ def wrap_anthropic_stream(
                 for buffered_chunk in buffered:
                     yield buffered_chunk
                 buffered = ()
+                await _log_fallbacks_failed(attempt, sent_error=error_event is not None)
                 yield (
                     _hop_error_frame(attempt, chunk, error_event, model, bridged_failure)
                     if error_event is not None and before_content
@@ -3003,6 +3019,9 @@ def wrap_responses_stream(  # noqa: C901  # one function per Python wrapper it p
                     yield held_event
                 held = ()
                 output_started = True
+                await _log_fallbacks_failed(
+                    attempt, sent_error=getattr(item, "type", None) in _RESPONSES_FAILURE_EVENT_TYPES
+                )
                 yield item
             for held_event in held:
                 yield held_event

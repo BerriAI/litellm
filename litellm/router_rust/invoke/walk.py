@@ -447,8 +447,13 @@ _Logging: TypeAlias = Coroutine[object, object, None]
 def _log_hop(original: str, kwargs: Mapping[str, object], error: Exception, succeeded: bool) -> _Logging:
     from litellm.router_utils import fallback_event_handlers as handlers
 
-    log: Final = handlers.log_success_fallback_event if succeeded else handlers.log_failure_fallback_event
-    return log(original_model_group=original, kwargs=dict(kwargs), original_exception=error)  # pyright: ignore[reportUnknownMemberType]  # takes the kwargs as an untyped dict
+    if succeeded:
+        return handlers.log_success_fallback_event(  # pyright: ignore[reportUnknownMemberType]  # takes the kwargs as an untyped dict
+            original_model_group=original, kwargs=dict(kwargs), original_exception=error
+        )
+    return handlers.log_failure_fallback_event(  # pyright: ignore[reportUnknownMemberType]  # see above
+        original_model_group=original, kwargs=dict(kwargs), original_exception=error
+    )
 
 
 class FallbackOutcomes:
@@ -502,7 +507,7 @@ class FallbackOutcomes:
         the stream turns out when it ends."""
         if served is None or served.fallback_hops is None:
             return
-        served.fallback_hops = (*served.fallback_hops, *(call for call in self._pending if isinstance(call, partial)))
+        served.take_fallbacks(*(call for call in self._pending if isinstance(call, partial)))
         self._pending[:] = [call for call in self._pending if not isinstance(call, partial)]
 
     def add_headers(self, response: object, attempted_fallbacks: int) -> object:
