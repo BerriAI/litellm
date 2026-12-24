@@ -1014,6 +1014,12 @@ def _schema_parts_to_inline_within(
     return _schema_parts_gemini_receives(body, defs, bytes_left, _TYPES_KEEPING_ENUMS)
 
 
+def _gemini_receives_every_part(body: Mapping[str, JsonValue], defs: Mapping[str, JsonValue]) -> bool:
+    return _node_gemini_receives(body, _TYPES_KEEPING_ENUMS) == body and all(
+        _schema_gemini_receives(definition, _TYPES_KEEPING_ENUMS) == definition for definition in defs.values()
+    )
+
+
 def _defs_bytes_inlined_at_least(parameters: Mapping[str, JsonValue], bytes_left: int) -> int:
     body: Final = {key: value for key, value in parameters.items() if key not in ("$defs", "definitions")}
     return _schema_parts_to_inline_within(body, _root_defs(parameters), bytes_left)[2]
@@ -1525,8 +1531,12 @@ def build_vertex_schema_within(
     defs: Final = _root_defs(schema)
     schema.pop("$defs", None)
     schema.pop("definitions", None)
-    body, defs_to_inline, _ = _schema_parts_to_inline_within(
-        schema, defs, merge_budget.inlined_defs_bytes_left, sends_integer_enums=send_integer_enums
+    body, defs_to_inline = (
+        (schema, defs_with_alias_chains_shortened(schema, defs))
+        if _gemini_receives_every_part(schema, defs)
+        else _schema_parts_to_inline_within(
+            schema, defs, merge_budget.inlined_defs_bytes_left, sends_integer_enums=send_integer_enums
+        )[:2]
     )
     # Expand $ref references in parameters using the definitions
     # Note: We don't pre-flatten defs as that causes exponential memory growth
