@@ -531,6 +531,8 @@ class AnthropicMessagesRequestOptionalParams(TypedDict, total=False):
     safeguards: ReadOnly[list[dict[str, object]] | None]
     service_tier: ReadOnly[str | None]
     thread: ReadOnly[AnthropicMessageThread | None]
+    resumption: ReadOnly[Mapping[str, object] | None]
+    server_timeout_minutes: ReadOnly[int | None]
     diagnostics: ReadOnly[AnthropicMessagesDiagnostics | None]
 
 
@@ -957,6 +959,7 @@ class ANTHROPIC_BETA_HEADER_VALUES(str, Enum):
     DANGEROUS_TOOL_USE_2026_09_03 = "dangerous-tool-use-2026-09-03"
     MCP_CLIENT_2025_04_04 = "mcp-client-2025-04-04"
     MESSAGE_THREADS_2026_08_12 = "message-threads-2026-08-12"
+    RESUMPTION_2026_10_08 = "resumption-2026-10-08"
 
 
 # Tool search beta header constant (for Anthropic direct API and Microsoft Foundry)

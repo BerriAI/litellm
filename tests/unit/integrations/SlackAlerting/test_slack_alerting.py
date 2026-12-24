@@ -852,18 +852,95 @@ async def test_send_alert_prefers_slack_webhook_url_over_fallback(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_send_alert_raises_when_no_webhook_url_configured(monkeypatch):
+@pytest.mark.parametrize("saved_webhooks", [None, {AlertType.budget_alerts: ""}], ids=["nothing-saved", "empty-saved"])
+async def test_send_alert_drops_the_alert_without_raising_when_no_webhook_url_is_set(
+    monkeypatch: pytest.MonkeyPatch, saved_webhooks: dict[AlertType, list[str] | str] | None
+) -> None:
     monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
     slack_alerting: Final = _slack_alerting_with_env_resolution()
+    slack_alerting.update_values(alert_to_webhook_url=saved_webhooks)
 
-    with pytest.raises(ValueError, match="SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL"):
-        await slack_alerting.send_alert(
-            message="budget crossed",
-            level="High",
-            alert_type=AlertType.budget_alerts,
-            alerting_metadata={},
-        )
+    await slack_alerting.send_alert(
+        message="budget crossed",
+        level="High",
+        alert_type=AlertType.budget_alerts,
+        alerting_metadata={},
+    )
+
+    assert slack_alerting.log_queue == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("saved_webhook", "expected_urls"),
+    [
+        (
+            "https://chat.example.com/hooks/a,https://chat.example.com/hooks/b",
+            ["https://chat.example.com/hooks/a", "https://chat.example.com/hooks/b"],
+        ),
+        (["https://chat.example.com/hooks/a", ""], ["https://chat.example.com/hooks/a"]),
+        (
+            "https://relay.example/hook?targets=https://a.example/x,https://b.example/y",
+            ["https://relay.example/hook?targets=https://a.example/x,https://b.example/y"],
+        ),
+        (
+            "https://chat.example.com/hooks/a,https://chat.example.com/hooks/b?thread=1,2",
+            ["https://chat.example.com/hooks/a", "https://chat.example.com/hooks/b?thread=1,2"],
+        ),
+        (
+            "https://chat.example.com/hooks/a?thread=1, https://chat.example.com/hooks/b",
+            ["https://chat.example.com/hooks/a?thread=1", "https://chat.example.com/hooks/b"],
+        ),
+        ("https://chat.example.com/hooks/a, ", ["https://chat.example.com/hooks/a"]),
+    ],
+    ids=[
+        "comma-joined",
+        "list-with-empty-entry",
+        "url-in-query-string",
+        "query-on-last-url",
+        "query-on-first-url",
+        "trailing-comma",
+    ],
+)
+async def test_send_alert_posts_to_each_url_in_a_saved_webhook(
+    monkeypatch: pytest.MonkeyPatch, saved_webhook: list[str] | str, expected_urls: list[str]
+) -> None:
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://chat.example.com/hooks/default")
+    slack_alerting: Final = _slack_alerting_with_env_resolution()
+    slack_alerting.update_values(alert_to_webhook_url={AlertType.llm_exceptions: saved_webhook})
+
+    await slack_alerting.send_alert(
+        message="call failed", level="High", alert_type=AlertType.llm_exceptions, alerting_metadata={}
+    )
+
+    assert [item["url"] for item in slack_alerting.log_queue] == expected_urls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved_webhook", ["", "http***********************hall", "https://[bad"], ids=["empty", "masked", "malformed"]
+)
+async def test_send_alert_uses_the_default_webhook_for_an_alert_type_saved_without_a_usable_webhook(
+    monkeypatch: pytest.MonkeyPatch, saved_webhook: str
+) -> None:
+    default_webhook: Final = "https://chat.example.com/hooks/default"
+    exceptions_webhook: Final = "https://chat.example.com/hooks/exceptions"
+    monkeypatch.setenv("SLACK_WEBHOOK_URL", default_webhook)
+    monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
+    slack_alerting: Final = _slack_alerting_with_env_resolution()
+    slack_alerting.update_values(
+        alert_to_webhook_url={AlertType.budget_alerts: saved_webhook, AlertType.llm_exceptions: exceptions_webhook}
+    )
+
+    await slack_alerting.send_alert(
+        message="budget crossed", level="High", alert_type=AlertType.budget_alerts, alerting_metadata={}
+    )
+    await slack_alerting.send_alert(
+        message="call failed", level="High", alert_type=AlertType.llm_exceptions, alerting_metadata={}
+    )
+
+    assert [item["url"] for item in slack_alerting.log_queue] == [default_webhook, exceptions_webhook]
 
 
 SLACK_WEBHOOK_URL: Final = "https://hooks.slack.com/services/test"

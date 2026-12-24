@@ -9,7 +9,9 @@ from itertools import chain
 from typing import Final, Literal
 
 import pytest
+from fastapi import HTTPException
 
+from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms import get_guardrail_translation_mapping
@@ -3172,6 +3174,9 @@ class TestPIIMaskingScenario:
 
     @staticmethod
     def _only_reply(reply: str) -> CustomGuardrail:
+        """Answers the transcript scan with `reply` alone and finds nothing in a copy scanned by itself"""
+        replies: Final = iter((reply,))
+
         class OneTextReply(CustomGuardrail):
             async def apply_guardrail(
                 self,
@@ -3180,7 +3185,7 @@ class TestPIIMaskingScenario:
                 input_type: Literal["request", "response"],
                 logging_obj: LiteLLMLoggingObj | None = None,
             ) -> GenericGuardrailAPIInputs:
-                return {"texts": [reply]}
+                return {"texts": [next(replies, inputs["texts"][0])]}
 
         return OneTextReply(guardrail_name="one_text_reply")
 
@@ -4418,14 +4423,14 @@ class TestPIIMaskingScenario:
                 "[PIN]",
                 "My pin is 4 and I will call at four PM tomorrow.",
                 "My pin is 4. I'll call at 4pm tomorrow.",
-                "My pin is [PIN]. I'll call at 4pm tomorrow.",
+                "My pin is [PIN]. I'll call at [PIN]pm tomorrow.",
             ),
             (
                 "4",
                 "[PIN]",
                 "My pin is 4 and I will call at four PM tomorrow.",
                 "My pin is #4. Call at 4pm.",
-                "My pin is #[PIN]. Call at 4pm.",
+                "My pin is #[PIN]. Call at [PIN]pm.",
             ),
             (
                 "Kim",
@@ -5229,6 +5234,356 @@ class TestPIIMaskingScenario:
         assert [entry["text"] for entry in result.segments] == [
             "REDACTEDREDACTEDREDACTED说,好",
             "REDACTED REDACTED REDACTEDさんも来ました",
+        ]
+
+
+class _PatternMask(CustomGuardrail):
+    """Masks a name, a spelled-out phone number and digit groups, then returns only some of the texts"""
+
+    def __init__(self, returns: Literal["first", "distinct"]):
+        super().__init__(guardrail_name="pattern_mask")
+        self.returns: Final = returns
+        self.scans: tuple[tuple[str, ...], ...] = ()
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        texts: Final = tuple(inputs["texts"])
+        self.scans = (*self.scans, texts)
+        masked: Final = tuple(
+            re.sub(
+                r"\b\d{3}-\d{3}\b|\b\d{3}, \d{3}\b|\b\d{6}\b|\b\d{3} \d{3} \d{4}\b|one two three four five six",
+                "[NUMBER]",
+                re.sub("[Dd]ana", "[PERSON]", re.sub(r"\bcard\b", "[CARD]", re.sub(r"Kim(?=,)", "KIM", re.sub(r"Kim(?=\s)", "[PERSON]", text)))),
+            )
+            for text in texts
+        )
+        return {"texts": list(masked[:1] if self.returns == "first" else dict.fromkeys(masked))}
+
+
+class TestCopiesTheGuardrailReturnedNothingFor:
+    """A guardrail that returns fewer texts than it got still decides what every copy may show"""
+
+    @staticmethod
+    def _response(text: str, polished: str | None, caption: str | None, spoken: str | None) -> TranscriptionResponse:
+        response: Final = TranscriptionResponse(text=text)
+        if polished is not None:
+            response["polished_text"] = polished
+        if caption is not None:
+            response["segments"] = [{"id": 0, "start": 0.0, "end": 9.0, "text": caption}]
+        if spoken is not None:
+            response["words"] = [
+                {"word": word, "start": float(index), "end": float(index + 1)}
+                for index, word in enumerate(spoken.split())
+            ]
+        return response
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("returns", "text", "polished", "caption", "spoken", "expected", "scans"),
+        [
+            pytest.param(
+                "distinct",
+                "Hello Dana how are you today.",
+                None,
+                "Hello Dana how are you today. My code is 123-456 thanks",
+                "Hello Dana how are you today. My code is 123-456 thanks",
+                {
+                    "text": "Hello [PERSON] how are you today.",
+                    "segments": ["Hello [PERSON] how are you today. My code is [NUMBER] thanks"],
+                    "words": "Hello [PERSON] how are you today. My code is [NUMBER] thanks".split(),
+                },
+                2,
+                id="words_longer_than_text_when_equal_results_are_merged",
+            ),
+            pytest.param(
+                "first",
+                "it's one two three four five six that's my code",
+                "My code is 123-456.",
+                None,
+                None,
+                {"text": "it's [NUMBER] that's my code", "polished_text": "My code is [NUMBER]."},
+                2,
+                id="polished_copy_writes_the_masked_value_in_digits",
+            ),
+            pytest.param(
+                "first",
+                "this is dana my code is one twenty three four fifty six thanks",
+                "This is Dana. My code is 123-456. Thanks.",
+                None,
+                None,
+                {
+                    "text": "this is [PERSON] my code is one twenty three four fifty six thanks",
+                    "polished_text": "This is [PERSON]. My code is [NUMBER]. Thanks.",
+                },
+                2,
+                id="value_the_first_scan_could_not_see",
+            ),
+            pytest.param(
+                "first",
+                "my code is 123 456 thanks",
+                None,
+                "my code is 123456 thanks",
+                None,
+                {"text": "my code is 123 456 thanks", "segments": ["my code is [NUMBER] thanks"]},
+                2,
+                id="copy_that_differs_only_in_spacing_inside_a_number",
+            ),
+            pytest.param(
+                "first",
+                "my code is 123 456 thanks",
+                "My code is 123, 456. Thanks.",
+                "my code is 123, 456 thanks",
+                None,
+                {
+                    "text": "my code is 123 456 thanks",
+                    "polished_text": "My code is [NUMBER]. Thanks.",
+                    "segments": ["my code is [NUMBER] thanks"],
+                },
+                3,
+                id="copy_that_adds_a_sentence_mark_inside_a_value",
+            ),
+            pytest.param(
+                "first",
+                "Hello, Dana. My code is 123-456.",
+                None,
+                " Hello, Dana. My code is 123-456.",
+                "hello dana my code is 123-456",
+                {
+                    "text": "Hello, [PERSON]. My code is [NUMBER].",
+                    "segments": [" Hello, [PERSON]. My code is [NUMBER]."],
+                    "words": "hello [PERSON] my code is [NUMBER]".split(),
+                },
+                2,
+                id="copy_that_only_drops_marks_keeps_its_carried_masks",
+            ),
+            pytest.param(
+                "first",
+                "My number is 415. 555. 1212. Thanks.",
+                None,
+                " My number is 415. 555. 1212. Thanks.",
+                "My number is 415 555 1212 Thanks",
+                {
+                    "text": "My number is 415. 555. 1212. Thanks.",
+                    "segments": [" My number is 415. 555. 1212. Thanks."],
+                    "words": ["My", "number", "is", "[NUMBER]", "", "", "Thanks"],
+                },
+                2,
+                id="value_that_only_matches_once_the_copy_drops_its_marks",
+            ),
+            pytest.param(
+                "first",
+                "My Card, is here.",
+                None,
+                None,
+                "my card is here",
+                {"text": "My Card, is here.", "words": ["my", "[CARD]", "is", "here"]},
+                2,
+                id="mask_label_that_spells_the_word_it_hides",
+            ),
+            pytest.param(
+                "first",
+                "Hello Kim, welcome back.",
+                None,
+                None,
+                "Hello Kim welcome back",
+                {"text": "Hello KIM, welcome back.", "words": ["Hello", "[PERSON]", "welcome", "back"]},
+                2,
+                id="carried_change_of_letter_case_is_not_a_mask",
+            ),
+            pytest.param(
+                "first",
+                "One two three four five six, then 415, 555.",
+                None,
+                None,
+                "one two three four five six then 415 555",
+                {
+                    "text": "One two three four five six, then [NUMBER].",
+                    "words": ["[NUMBER]", "", "", "", "", "", "then", "[NUMBER]", ""],
+                },
+                2,
+                id="copy_whose_scan_and_carried_masks_each_hide_what_the_other_shows_hides_both",
+            ),
+        ],
+    )
+    async def test_every_copy_shows_only_what_the_guardrail_allows(
+        self,
+        returns: Literal["first", "distinct"],
+        text: str,
+        polished: str | None,
+        caption: str | None,
+        spoken: str | None,
+        expected: dict[str, object],
+        scans: int,
+    ):
+        guardrail: Final = _PatternMask(returns)
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            self._response(text, polished, caption, spoken), guardrail
+        )
+
+        shown: Final = {
+            "text": result.text,
+            "polished_text": result.get("polished_text"),
+            "segments": [segment["text"] for segment in result.get("segments") or ()],
+            "words": [word["word"] for word in result.get("words") or ()],
+        }
+        assert {field: value for field, value in shown.items() if value} == expected
+        assert len(guardrail.scans) == scans
+
+    async def test_quotes_a_guardrail_wraps_its_reply_in_do_not_count_as_a_mask(self):
+        """The quoted word is no mask, so the word list shows what its own scan put in its place"""
+        class _Quoted(_PatternMask):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                replied: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+                return {"texts": [f'"{text}"' for text in replied.get("texts") or ()]}
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            self._response("Card.", None, None, "card"),
+            _Quoted("first"),
+        )
+
+        assert result.text == '"Card."'
+        assert [word["word"] for word in result.get("words") or ()] == ['"[CARD]"']
+
+    async def test_a_copy_whose_own_scan_fails_is_emptied_and_the_scanned_transcript_is_still_returned(self):
+        class _FailsAfterFirstScan(_PatternMask):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                if self.scans:
+                    self.scans = (*self.scans, tuple(inputs["texts"]))
+                    raise RuntimeError("guardrail upstream 503")
+                return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+        guardrail: Final = _FailsAfterFirstScan("first")
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            self._response(
+                "this is Dana my code is one two three four five six thanks",
+                "This is Dana. My code is 123-456. Thanks.",
+                "This is Dana, my code is 123-456, thanks",
+                None,
+            ),
+            guardrail,
+        )
+
+        assert result.text == "this is [PERSON] my code is [NUMBER] thanks"
+        assert result.get("polished_text") == ""
+        assert [segment["text"] for segment in result.get("segments") or ()] == [""]
+        assert len(guardrail.scans) == 3
+
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            GuardrailRaisedException(guardrail_name="pattern_mask", message="blocked"),
+            HTTPException(status_code=400, detail="blocked"),
+        ],
+        ids=["guardrail_raised", "http_400"],
+    )
+    async def test_a_copy_the_guardrail_refuses_on_its_own_scan_still_blocks_the_transcript(self, refusal: Exception):
+        class _RefusesAfterFirstScan(_PatternMask):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                if self.scans:
+                    raise refusal
+                return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+        with pytest.raises(type(refusal)):
+            await OpenAIAudioTranscriptionHandler().process_output_response(
+                self._response("My code is 123. 456. Thanks.", None, None, "my code is 123 456 thanks"),
+                _RefusesAfterFirstScan("first"),
+            )
+
+    @pytest.mark.parametrize(
+        ("text", "spoken", "first_reply", "own_reply", "words"),
+        [
+            pytest.param(
+                "Dana told secret code abcdef thanks",
+                "dana told secret code abcdef thanks",
+                "[PERSON] told secret code ***def thanks",
+                "dana told [HIDDEN] code abc*** thanks",
+                ["[PERSON]", "told", "[HIDDEN]", "code", "", "thanks"],
+                id="word_each_scan_hides_a_different_part_of_is_emptied",
+            ),
+            pytest.param(
+                "Dana Alice. Paris; 123456789 Alice 123456789 phone",
+                "dana Alice. Paris; 123456789 Alice 123456789 phone",
+                "Dana [PERSON]. Paris; 123456789 [PERSON] 123456789 phone",
+                "dana Alice Paris  Alice  phone",
+                ["dana", "", "", "", "[PERSON]", "", "phone"],
+                id="word_the_first_scan_hid_is_not_shown_where_the_own_scan_moved_it",
+            ),
+        ],
+    )
+    async def test_a_copy_whose_scans_disagree_shows_no_word_either_scan_hid(
+        self, text: str, spoken: str, first_reply: str, own_reply: str, words: list[str]
+    ):
+        class _Scripted(CustomGuardrail):
+            def __init__(self) -> None:
+                super().__init__(guardrail_name="scripted")
+                self.replies: Final = iter((first_reply, own_reply))
+
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                return {"texts": [next(self.replies)]}
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            TestCopiesTheGuardrailReturnedNothingFor._response(text, None, None, spoken), _Scripted()
+        )
+
+        assert result.text == first_reply
+        assert [word["word"] for word in result.get("words") or ()] == words
+
+    async def test_a_note_beside_the_reply_to_a_scan_of_one_copy_does_not_empty_that_copy(self):
+        class _AddsNote(_PatternMask):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                replied: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+                return {"texts": [*(replied.get("texts") or ()), "scan summary: 1 entity"]}
+
+        result: Final = await OpenAIAudioTranscriptionHandler().process_output_response(
+            self._response(
+                "this is Dana my code is 123-456 thanks",
+                "This is Dana. My code is 123-456. Thanks.",
+                "This is Dana, my code is 123-456, thanks",
+                None,
+            ),
+            _AddsNote("first"),
+        )
+
+        assert result.text == "this is [PERSON] my code is [NUMBER] thanks"
+        assert [segment["text"] for segment in result.get("segments") or ()] == [
+            "This is [PERSON], my code is [NUMBER], thanks"
         ]
 
 
