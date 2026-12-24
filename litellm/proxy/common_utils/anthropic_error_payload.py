@@ -92,8 +92,8 @@ def route_error_content(
     return content if request_id is None else {**content, "request_id": request_id}
 
 
-def anthropic_error_status_code(exc: ProxyException, route: str) -> int:
-    if isinstance(exc, ModelAccessDeniedProxyException) and _answers_model_denial_as_not_found(route):
+def anthropic_error_status_code(exc: ProxyException, *, model_denial_as_not_found: bool) -> int:
+    if isinstance(exc, ModelAccessDeniedProxyException) and model_denial_as_not_found:
         return status.HTTP_404_NOT_FOUND
     return http_response_status(exc.code) or status.HTTP_500_INTERNAL_SERVER_ERROR
 
@@ -178,24 +178,31 @@ def _anthropic_json_response(
     exc: ProxyException,
     request: Request,
     build_content: Callable[[ProxyException, int, str | None, Mapping[str, object]], AnthropicErrorResponse],
+    *,
+    model_denial_as_not_found: bool,
 ) -> JSONResponse:
     from litellm.proxy.proxy_server import (
         _close_dangling_otel_server_span,  # pyright: ignore[reportPrivateUsage]  # proxy_server keeps the span-close helper private; a JSONResponse returned instead of a raised error must stamp the OTel server span like the global ProxyException handler does
         general_settings_view,
     )
 
-    status_code: Final = anthropic_error_status_code(exc, get_request_route(request))
+    status_code: Final = anthropic_error_status_code(exc, model_denial_as_not_found=model_denial_as_not_found)
     _close_dangling_otel_server_span(request, status_code, exc=exc)
     content: Final = build_content(exc, status_code, request.headers.get("x-request-id"), general_settings_view())
     return JSONResponse(status_code=status_code, content=content, headers=sendable_headers(exc.headers))
 
 
 def anthropic_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:
-    return _anthropic_json_response(exc, request, anthropic_error_content)
+    return _anthropic_json_response(
+        exc,
+        request,
+        anthropic_error_content,
+        model_denial_as_not_found=_answers_model_denial_as_not_found(get_request_route(request)),
+    )
 
 
 def anthropic_handler_error_json_response(exc: ProxyException, request: Request) -> JSONResponse:
-    return _anthropic_json_response(exc, request, anthropic_handler_error_content)
+    return _anthropic_json_response(exc, request, anthropic_handler_error_content, model_denial_as_not_found=True)
 
 
 def anthropic_validation_error_response(request: Request, errors: Sequence[ValidationErrorDetail]) -> JSONResponse:
