@@ -313,6 +313,9 @@ async def run_with_timeout(
         return {"error": "Timeout exceeded", "exception": timeout_exception}
 
 
+_VOICE_REJECTIONS: Final = (litellm.BadRequestError, litellm.NotFoundError, litellm.UnprocessableEntityError)
+
+
 def _default_voice_retry_params(
     model_info: Mapping[str, object], probe_params: Mapping[str, object], mode: str | None
 ) -> Mapping[str, object] | None:
@@ -331,7 +334,7 @@ async def probe_with_default_voice_retry(
     "alloy" probe, so it cannot fail a check that passed before."""
     first: Final = await probe(probe_params)
     retry_params: Final = _default_voice_retry_params(model_info, probe_params, mode)
-    if retry_params is None or not isinstance(first.get("exception"), (litellm.BadRequestError, litellm.NotFoundError)):
+    if retry_params is None or not isinstance(first.get("exception"), _VOICE_REJECTIONS):
         return first
     retried: Final = await probe(retry_params)
     return first if "error" in retried else retried

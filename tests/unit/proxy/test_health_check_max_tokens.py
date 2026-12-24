@@ -969,6 +969,31 @@ async def test_run_model_health_check_retries_a_rejected_configured_voice_with_a
 
 
 @pytest.mark.asyncio
+async def test_probe_with_default_voice_retry_retries_a_422_mapped_as_unprocessable_entity() -> None:
+    sent: Final[list[Mapping[str, object]]] = []
+    rejection: Final = {
+        "error": "Input validation failed: voice",
+        "exception": litellm.UnprocessableEntityError(
+            "Input validation failed: voice",
+            "replicate/kokoro",
+            "replicate",
+            response=httpx.Response(422, request=httpx.Request("POST", "https://api.replicate.com/v1/predictions")),
+        ),
+    }
+
+    async def probe(params: Mapping[str, object]) -> Mapping[str, object]:
+        sent.append(params)
+        return rejection if params["voice"] == "Puck" else {}
+
+    reported: Final = await probe_with_default_voice_retry(
+        probe, {"model": "replicate/kokoro", "voice": "Puck"}, {}, "audio_speech"
+    )
+
+    assert [params["voice"] for params in sent] == ["Puck", "alloy"]
+    assert reported == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("mode", "first"),
     [
