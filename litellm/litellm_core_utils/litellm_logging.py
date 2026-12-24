@@ -8296,7 +8296,15 @@ def build_custom_logger_compatible_class(
             if isinstance(callback, S3V2Logger) and callback.org_destination == org_destination:
                 return callback
 
-        _s3_v2_logger: Final = S3V2Logger(org_destination=org_destination)
+        _s3_v2_logger: Final = (
+            S3V2Logger.for_organization(
+                org_destination,
+                litellm._async_success_callback,  # pyright: ignore[reportPrivateUsage]  # shared logging registry
+                litellm._async_failure_callback,  # pyright: ignore[reportPrivateUsage]  # shared logging registry
+            )
+            if org_destination
+            else S3V2Logger()
+        )
         _in_memory_loggers.append(_s3_v2_logger)
         return _s3_v2_logger
     elif logging_integration == "clickhouse":

@@ -5,7 +5,7 @@ import json
 import re
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -52,6 +52,7 @@ from litellm.proxy._types import LiteLLM_OrganizationTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import CallbackLogsReplayer
 from litellm.proxy.request_auth_context import LOG_DESTINATION_AUTH, REQUEST_AUTH, log_destination_auth
+from litellm.proxy.utils import ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.interactions import InteractionsAPIResponse
@@ -1988,3 +1989,151 @@ async def test_calls_for_one_destination_share_a_logger_and_other_destinations_d
     assert logger_for({}) is proxy_wide
     assert len({id(org_a), id(proxy_wide), id(logger_for({"s3_bucket_name": "org-a", "s3_path": "team"}))}) == 3
     assert litellm_logging.get_custom_logger_compatible_class("s3_v2") is proxy_wide
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("callbacks", "custom_region", "proxy_wide_answers", "org_answer"),
+    [
+        (("custom",), "us-east-1", (False,), False),
+        (("custom", "s3_v2"), "us-east-1", (False,), False),
+        (("s3_v2", "custom"), "us-east-1", (True,), True),
+        (("custom", "s3_v2"), "eu-west-1", (False, True), True),
+    ],
+    ids=["custom alone", "s3_v2 dropped as a duplicate", "custom dropped as a duplicate", "both write"],
+)
+async def test_an_orgs_logs_leave_out_the_answer_when_every_proxy_wide_one_does(
+    bucket: FakeBucket,
+    monkeypatch: pytest.MonkeyPatch,
+    callbacks: tuple[str, ...],
+    custom_region: str,
+    proxy_wide_answers: tuple[bool, ...],
+    org_answer: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "s3_callback_params", _params(bucket.url, {"s3_path": "proxy"}))
+    custom: Final = S3Logger(
+        _params(bucket.url, {"s3_path": "custom", "s3_region_name": custom_region, "s3_log_prompts_only": True})
+    )
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setattr(litellm, "callbacks", [custom if name == "custom" else name for name in callbacks])
+    for registered in (
+        "input_callback",
+        "success_callback",
+        "failure_callback",
+        "_async_input_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
+    ):
+        monkeypatch.setattr(litellm, registered, [])
+    ProxyLogging(user_api_key_cache=UserApiKeyCache())._init_litellm_callbacks(llm_router=None)
+
+    async def every_log_written() -> None:
+        while len(bucket.puts()) < 3 + len(proxy_wide_answers):
+            await asyncio.sleep(0.01)
+            await GLOBAL_LOGGING_WORKER.flush()
+            for logger in (custom, *litellm_logging._in_memory_loggers):
+                await logger.flush_queue()
+
+    for served in (_serving(_org_caller()), nullcontext(), _serving(_someone_else()), _serving(_org_caller())):
+        with served:
+            await litellm.acompletion(
+                model="gpt-4o", messages=[{"role": "user", "content": "hi"}], mock_response="the answer"
+            )
+    await asyncio.wait_for(every_log_written(), timeout=20)
+    written: Final = tuple(
+        ("/".join(put.path.split("/")[1:3]), "the answer" in str(json.loads(put.body)["response"]))
+        for put in bucket.puts()
+    )
+    assert sorted(answer for place, answer in written if place.startswith("logs/")) == sorted(proxy_wide_answers)
+    assert sorted(log for log in written if not log[0].startswith("logs/")) == [
+        ("bucket-of-whoever-is-served/proxy", org_answer),
+        ("org-bucket/proxy", org_answer),
+        ("org-bucket/proxy", org_answer),
+    ]
+
+
+class _OwnInit(S3Logger):
+    def __init__(self) -> None:
+        return
+
+
+def _without_answers() -> S3Logger:
+    return S3Logger(s3_log_prompts_only=True)
+
+
+def _with_answers() -> S3Logger:
+    return S3Logger(s3_log_prompts_only=False)
+
+
+def _without_files() -> S3Logger:
+    return S3Logger(s3_strip_base64_files=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("proxy_params", "for_successes", "for_failures", "answer", "file"),
+    [
+        ({}, (_without_answers,), (S3Logger,), False, True),
+        ({}, (), (_without_answers,), False, True),
+        ({}, (_without_files,), (), True, False),
+        ({}, (_without_files, S3Logger), (), True, True),
+        ({"s3_log_prompts_only": True}, (_with_answers,), (), False, True),
+        ({}, (_OwnInit,), (), True, True),
+        ({}, (), (), True, True),
+    ],
+    ids=[
+        "no answers in the logs of successes",
+        "no answers, only for failures",
+        "no files",
+        "files in one of two",
+        "no answers in s3_callback_params",
+        "a subclass that skips the S3Logger constructor",
+        "no proxy-wide logger",
+    ],
+)
+async def test_an_org_logger_leaves_out_what_every_proxy_wide_one_leaves_out(
+    bucket: FakeBucket,
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_params: Mapping[str, object],
+    for_successes: tuple[Callable[[], S3Logger], ...],
+    for_failures: tuple[Callable[[], S3Logger], ...],
+    answer: bool,
+    file: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "s3_callback_params", _params(bucket.url, proxy_params))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [build() for build in for_successes])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [build() for build in for_failures])
+    org_logger: Final = litellm_logging._init_custom_logger_compatible_class(
+        "s3_v2",
+        internal_usage_cache=None,
+        llm_router=None,
+        custom_logger_init_args={"s3_bucket_name": "org-bucket"},
+    )
+    assert isinstance(org_logger, S3Logger)
+    attached: Final = {"type": "file", "file": {"file_data": "data:application/pdf;base64,QUJD"}}
+    await _log(
+        org_logger,
+        _payload(messages=[{"role": "user", "content": [{"type": "text", "text": "read this"}, attached]}]),
+    )
+    await org_logger.flush_queue()
+    (put,) = bucket.puts()
+    logged: Final = json.loads(put.body)
+    assert put.path.startswith("/org-bucket/")
+    assert (logged["response"] is not None, "base64," in str(logged["messages"])) == (answer, file)
+
+
+@pytest.mark.asyncio
+async def test_the_s3_v2_name_logs_the_answer_next_to_an_operators_own_logger_that_does_not(
+    bucket: FakeBucket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "s3_callback_params", _params(bucket.url, {}))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [_without_answers()])
+    named: Final = litellm_logging._init_custom_logger_compatible_class(
+        "s3_v2", internal_usage_cache=None, llm_router=None
+    )
+    assert isinstance(named, S3Logger)
+    await _log(named, _payload())
+    await named.flush_queue()
+    assert json.loads(bucket.puts()[0].body)["response"] is not None

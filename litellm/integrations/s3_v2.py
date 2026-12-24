@@ -2,7 +2,7 @@ import asyncio
 import copy
 import json
 import os
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from typing import TYPE_CHECKING, Final
 
 from typing_extensions import Unpack
@@ -35,7 +35,11 @@ from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2, on
 from litellm.integrations.custom_logger_v2.outcomes import Abort, Patch
 from litellm.integrations.custom_logger_v2.rust import RustLogger
 from litellm.integrations.custom_logger_v2.selection import Selection
-from litellm.integrations.s3 import resolve_s3_max_queue_size, resolve_s3_max_retry_age_seconds
+from litellm.integrations.s3 import (
+    resolve_s3_log_prompts_only,
+    resolve_s3_max_queue_size,
+    resolve_s3_max_retry_age_seconds,
+)
 from litellm.llms.bedrock.web_identity_session_policy import S3_LOGGING_SESSION_POLICY, session_policy_document
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.integrations.s3_v2 import NO_S3_DESTINATION, S3LoggerSettings, S3PartitionGranularity
@@ -360,6 +364,8 @@ _ATTEMPT_ENDED_READS: Final = frozenset(
 
 class S3Logger(RustLogger):
     selection = Selection(name=CALLBACK_NAME, honors_no_log=True)
+    _log_prompts_only: object = None
+    _strip_base64_files: bool = False
 
     def __init__(
         self,
@@ -381,6 +387,8 @@ class S3Logger(RustLogger):
         )
         self.s3_region_name: Final[object] = params.get("s3_region_name") or settings.get("s3_region_name")
         self.org_destination: Final = org_destination
+        self._log_prompts_only = params.get("s3_log_prompts_only")
+        self._strip_base64_files = sink.strip_base64_files
         self.sink: Final = sink
         self.s3_host: Final = host
         self.periodic_flush_task: Final = asyncio.create_task(
@@ -391,6 +399,21 @@ class S3Logger(RustLogger):
             S3StripBase64Files(litellm.logging_callback_manager.get_custom_logger_key(self))
             if sink.strip_base64_files
             else None
+        )
+
+    @staticmethod
+    def for_organization(
+        org_destination: Mapping[str, str], for_successes: Iterable[object], for_failures: Iterable[object]
+    ) -> "S3Logger":
+        """An organization's logger, which also leaves out the content that every proxy-wide S3 logger leaves out."""
+        proxy_wide: Final = _s3_loggers(for_successes) or _s3_loggers(for_failures)
+        if not proxy_wide:
+            return S3Logger(org_destination=org_destination)
+        prompts_only: Final = all(resolve_s3_log_prompts_only(logger._log_prompts_only) for logger in proxy_wide)
+        return S3Logger(
+            org_destination=org_destination,
+            s3_log_prompts_only=prompts_only or None,
+            s3_strip_base64_files=all(logger._strip_base64_files for logger in proxy_wide),
         )
 
     @on(Hook.attempt_ended, reads=_ATTEMPT_ENDED_READS, awaited=True)
@@ -476,6 +499,10 @@ class S3Logger(RustLogger):
         except Exception as e:  # noqa: BLE001  # a failed read is None, as in S3Logger
             verbose_logger.exception("Error retrieving object %s from cold storage: %s", object_key, e)
             return None
+
+
+def _s3_loggers(callbacks: Iterable[object]) -> tuple[S3Logger, ...]:
+    return tuple(callback for callback in callbacks if isinstance(callback, S3Logger))
 
 
 __all__ = [
