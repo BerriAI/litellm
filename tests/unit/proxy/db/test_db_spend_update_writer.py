@@ -1456,7 +1456,8 @@ async def test_update_customer_hierarchy_db_enqueues_one_increment_per_level():
 def test_a_request_is_charged_to_its_customer_usage_attribution_unless_auth_stamped_an_organization(
     bucket: str,
 ) -> None:
-    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+    from litellm.constants import CUSTOMER_USAGE_METADATA_KEY
+    from litellm.proxy.common_utils.customer_usage import CustomerUsageAttribution
     from litellm.proxy.spend_tracking.customer_cost_margin import charged_customer_hierarchy
     from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyIds
 

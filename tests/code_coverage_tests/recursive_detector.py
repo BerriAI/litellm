@@ -69,6 +69,7 @@ IGNORE_FUNCTIONS = [
     "_collect_argument_paths",  # max depth set.
     "_split_text",  # max depth set.
     "_mask_sequence",  # max depth set.
+    "_proxy_record_safe_to_log",  # rerank callback masking: follows only the fixed _ProxyRecord layout, at most 4 levels (metadata, key record, customer hierarchy, scope), and stops at the masker's depth limit.
     "_encrypted_param",  # max depth set.
     "_decrypted_param",  # max depth set.
     "contains_encrypted_marker",  # max depth set.

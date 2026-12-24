@@ -2052,6 +2052,7 @@ UI_THEME_ASSET_CACHE_MAX_ITEMS: Final = 8
 UI_THEME_ASSET_CACHE_TTL_SECONDS: Final = 3600
 UI_THEME_ASSET_MISS_CACHE_TTL_SECONDS: Final = 60
 EXACT_CACHE_PARTITION_METADATA_KEY: Final = "user_api_key_exact_cache_partition"
+CUSTOMER_USAGE_METADATA_KEY: Final = "user_api_key_customer_usage"
 # Stamped as the partition for a caller with no key or user of its own: exact-cache reads and writes are skipped.
 EXACT_CACHE_NO_PARTITION: Final = ""
 LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_ENABLED = os.getenv("LITELLM_EXPIRED_UI_SESSION_KEY_CLEANUP_ENABLED", "false")

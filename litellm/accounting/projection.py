@@ -9,13 +9,14 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
+    CUSTOMER_USAGE_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     JWT_SESSION_KEY_PREFIX,
     MODEL_INSIGHTS_DEFAULT_TASK,
     MODEL_INSIGHTS_TASK_TAG_PREFIX,
 )
 from litellm.cost.shared.guardrail_cost import GuardrailCostByUnitEntry
-from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+from litellm.proxy.common_utils.customer_usage import CustomerUsageAttribution
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, daily_spend_entity_ids
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
 from litellm.proxy.db.model_usage_rollup import date_from_start_time, utc_date_from_start_time

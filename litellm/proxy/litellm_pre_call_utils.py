@@ -40,6 +40,7 @@ from litellm.constants import (
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    CUSTOMER_USAGE_METADATA_KEY,
     EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
     GOOGLE_DECISIONS_REQUEST_KWARG,
@@ -136,7 +137,6 @@ from litellm.proxy.common_utils.callback_utils import (
     strip_callback_config,
 )
 from litellm.proxy.common_utils.customer_usage import (
-    CUSTOMER_USAGE_METADATA_KEY,
     CustomerUsageDatabase,
     CustomerUsageFailure,
     ResolvedCustomerUsage,
@@ -222,7 +222,6 @@ _STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _CREDENTIAL_HEADER_NAMES: Final = SpecialHeaders.litellm_credential_header_names() | frozenset(
     {"cookie", "proxy-authorization", "x-amz-security-token"}
 )
-_TRANSPORT_ONLY_CREDENTIAL_KEYS: Final = frozenset({"provider_specific_header", "headers", "api_key"})
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -527,6 +526,7 @@ from litellm.types.utils import (
     CAPTURE_MESSAGE_CONTENT_VAR,
     EXCLUDED_SERVICES_VAR,
     OTEL_DESTINATION_VARS,
+    CallerCredentialField,
     CustomPricingLiteLLMParams,
     LlmProviders,
     ProviderSpecificHeader,
@@ -537,6 +537,9 @@ from litellm.types.utils import (
 
 _DESTINATION_ONLY_CALLBACK_VARS: Final[frozenset[str]] = frozenset(OTEL_DESTINATION_VARS)
 
+_TRANSPORT_ONLY_CREDENTIAL_KEYS: Final[frozenset[CallerCredentialField]] = frozenset(
+    {"provider_specific_header", "headers", "api_key"}
+)
 _CALLBACK_CREDENTIAL_KEYS: Final = frozenset(StandardCallbackDynamicParams.__annotations__) | frozenset(
     {TRUSTED_CALLBACK_VARS_FIELD}
 )
@@ -2387,7 +2390,7 @@ def _caller_credential_fields(data: Mapping[str, object]) -> tuple[str, ...]:
     ``extra_headers`` that carry any header besides the key and user details the proxy adds under
     ``add_user_information_to_llm_headers`` and the ``anthropic-version`` and ``anthropic-beta`` headers.
     """
-    carried: Final = {
+    carried: Final[Mapping[CallerCredentialField, bool]] = {
         "api_key": "api_key" in data,
         "extra_headers": _carries_a_caller_header(data.get("extra_headers")),
         "headers": _carries_a_caller_header(data.get("headers")),

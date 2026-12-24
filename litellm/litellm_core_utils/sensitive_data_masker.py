@@ -182,7 +182,9 @@ def mask_sensitive_structure(data: object) -> object:
     return _error_masker.mask(data)
 
 
-def mask_credentials_in_payload(data: object, masker: SensitiveDataMasker = _default_masker) -> object:
+def mask_credentials_in_payload(
+    data: object, masker: SensitiveDataMasker = _default_masker, *, depth: int = 0
+) -> object:
     """Return a copy of ``data`` where string values under sensitive-named keys
     are masked but every other value (``None``, ``int``, ``float``, ``bool``,
     ``bytes``, ``datetime``, tuples, sets, typed objects) is preserved by
@@ -198,12 +200,17 @@ def mask_credentials_in_payload(data: object, masker: SensitiveDataMasker = _def
     fans out into independent copies, and a reference back into a container
     still being rebuilt (a cycle) becomes ``REDACTED``. A container nested past
     ``DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER`` is replaced by
-    ``REDACTED`` rather than returned unmasked.
+    ``REDACTED`` rather than returned unmasked. ``depth`` is how deep ``data``
+    already sits when it is one part of a larger payload masked piece by piece.
 
     Sensitive-key detection is delegated to the shared
     :class:`SensitiveDataMasker` so pattern updates stay in one place.
     """
-    return _PayloadWalker(masker).walk(data, key_is_sensitive=False, depth=0)
+    return _PayloadWalker(masker).walk(data, key_is_sensitive=False, depth=depth)
+
+
+def is_past_masking_depth(depth: int) -> bool:
+    return depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +223,7 @@ class _PayloadWalker:
     def walk(self, node: object, key_is_sensitive: bool, depth: int) -> object:
         if not isinstance(node, (Mapping, list, tuple, BaseModel)):
             return self.masker.mask_value(node) if key_is_sensitive and isinstance(node, str) and node else node
-        if depth >= DEFAULT_MAX_RECURSE_DEPTH_SENSITIVE_DATA_MASKER:
+        if is_past_masking_depth(depth):
             return REDACTED
         memo_key: Final = (id(node), key_is_sensitive and not isinstance(node, Mapping))
         cached: Final = self._memo.get(memo_key)

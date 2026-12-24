@@ -5,7 +5,8 @@ from typing import Final
 
 from litellm.accounting.delivery_projection import project_deliveries
 from litellm.accounting.projection import Contribution
-from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+from litellm.constants import CUSTOMER_USAGE_METADATA_KEY
+from litellm.proxy.common_utils.customer_usage import CustomerUsageAttribution
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, merge_by_conflict_key
 from litellm.repositories.accounting_delivery_repository import DeliveryProjection
 

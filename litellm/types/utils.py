@@ -3226,6 +3226,11 @@ class AdapterCompletionStreamWrapper:
             raise StopAsyncIteration
 
 
+CallerCredentialField: TypeAlias = Literal[
+    "api_key", "extra_headers", "headers", "organization", "provider_specific_header"
+]
+
+
 class StandardLoggingUserAPIKeyMetadata(TypedDict):
     user_api_key_app_id: ReadOnly[NotRequired[str | None]]
     user_api_key_app_group_id: ReadOnly[NotRequired[str | None]]

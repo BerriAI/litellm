@@ -11,9 +11,13 @@ from litellm.accounting.delivery_projection import entity_transactions, project_
 from litellm.accounting.application import _window
 from litellm.accounting.projection import project
 from litellm.accounting.snapshot import build_accounting_payload
-from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_ORIGIN_METADATA_KEY
+from litellm.constants import (
+    BILLED_RETRY_ATTEMPT_METADATA_KEY,
+    CUSTOMER_USAGE_METADATA_KEY,
+    INTERNAL_CALL_ORIGIN_METADATA_KEY,
+)
 from litellm.proxy._types import SpendLogsPayload
-from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+from litellm.proxy.common_utils.customer_usage import CustomerUsageAttribution
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.proxy_server import proxy_logging_obj
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload

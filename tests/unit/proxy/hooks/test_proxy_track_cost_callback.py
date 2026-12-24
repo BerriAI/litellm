@@ -5356,7 +5356,8 @@ def test_a_billed_failure_with_no_snapshot_records_the_surcharge_on_its_spend_ro
 async def test_a_billed_responses_failure_on_a_customer_bound_key_writes_a_spend_row_at_its_app_surcharge(
     app_margin: float | None, billed: float
 ) -> None:
-    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+    from litellm.constants import CUSTOMER_USAGE_METADATA_KEY
+    from litellm.proxy.common_utils.customer_usage import CustomerUsageAttribution
     from litellm.proxy.spend_tracking.customer_cost_margin import customer_margin_share_of_spend
 
     writer: Final = MagicMock(spec=DBSpendUpdateWriter)
@@ -5406,7 +5407,8 @@ async def test_a_billed_responses_failure_on_a_customer_bound_key_writes_a_spend
 
 
 def _customer_bound_stream_failure(app_margin: float | None) -> dict[str, object]:
-    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+    from litellm.constants import CUSTOMER_USAGE_METADATA_KEY
+    from litellm.proxy.common_utils.customer_usage import CustomerUsageAttribution
 
     return {
         "model": "gpt-5.6",
@@ -5636,7 +5638,8 @@ async def test_a_charged_failure_row_carries_the_tier_the_provider_served_over_t
 
 
 def test_a_billed_failure_is_surcharged_from_the_binding_the_proxy_stamped_beside_litellm_params() -> None:
-    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+    from litellm.constants import CUSTOMER_USAGE_METADATA_KEY
+    from litellm.proxy.common_utils.customer_usage import CustomerUsageAttribution
     from litellm.proxy.hooks.proxy_track_cost_callback import _failure_row_with_customer_surcharge
 
     row: Final = {
@@ -5698,7 +5701,8 @@ def test_a_billed_failure_is_charged_the_app_surcharge_from_either_metadata_buck
 def test_a_billed_failure_on_a_customer_bound_key_is_surcharged_from_either_metadata_bucket(
     trusted_bucket: str,
 ) -> None:
-    from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
+    from litellm.constants import CUSTOMER_USAGE_METADATA_KEY
+    from litellm.proxy.common_utils.customer_usage import CustomerUsageAttribution
     from litellm.proxy.hooks.proxy_track_cost_callback import _failure_row_with_customer_surcharge
 
     binding: Final = CustomerUsageAttribution(customer_org_id="org-1").model_dump_json()
