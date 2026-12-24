@@ -236,6 +236,16 @@ prefix = "litellm.proxy.client.cli.commands."
 print(json.dumps({"modules": sorted(name[len(prefix):] for name in sys.modules if name.startswith(prefix))}))
 """
 
+_CLIENT_SUBMODULE_AFTER_A_BARE_IMPORT: Final = """
+import json, sys
+import litellm.proxy.client as client
+name = sys.argv[1]
+loaded_by_import = sorted(module for module in sys.modules if module.startswith("litellm.proxy.client."))
+listed = name in dir(client)
+served = getattr(client, name) is sys.modules[f"litellm.proxy.client.{name}"]
+print(json.dumps({"loaded_by_import": loaded_by_import, "listed": listed, "served": served}))
+"""
+
 _PRINT_MCP_HEADERS_FOR_A_STORED_LOGIN: Final = """
 import contextlib, io, json, sys
 from litellm_cli.main import cli
@@ -332,6 +342,30 @@ def test_lite_imports_only_the_command_it_runs(
 
     assert loaded <= set(modules)
     assert not not_loaded & set(modules)
+
+
+@pytest.mark.parametrize(
+    "submodule",
+    [
+        "chat",
+        "client",
+        "credentials",
+        "exceptions",
+        "health",
+        "http_client",
+        "keys",
+        "model_groups",
+        "models",
+        "teams",
+        "users",
+    ],
+)
+def test_the_client_package_loads_no_submodule_on_import_and_still_serves_it_as_an_attribute(
+    submodule: str, tmp_path: Path
+):
+    run: Final = _run(_CLIENT_SUBMODULE_AFTER_A_BARE_IMPORT, (submodule,), tmp_path)
+
+    assert run == {"loaded_by_import": [], "listed": True, "served": True}
 
 
 def test_the_mcp_headers_helper_prints_a_stored_login_without_loading_an_llm_client_library(

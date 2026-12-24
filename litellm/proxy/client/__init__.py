@@ -51,6 +51,10 @@ _SUBMODULES: Final = frozenset(
 )
 
 
+def __dir__() -> tuple[str, ...]:
+    return tuple(sorted(frozenset((*globals(), *__all__, *_SUBMODULES))))
+
+
 def __getattr__(name: str) -> object:
     if name in _SUBMODULES:
         return importlib.import_module(f".{name}", __name__)
