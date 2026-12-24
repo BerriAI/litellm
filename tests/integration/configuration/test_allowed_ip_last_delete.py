@@ -108,7 +108,11 @@ def test_allowlist_is_lifted_only_when_its_last_address_is_removed(rig: Rig) -> 
     removed: Final = rig.proxy.request("POST", "/delete/allowed_ip", {"ip": CALLER_IP})
 
     assert removed.status_code == 200, removed.text
-    assert removed.json() == {"message": f"IP {CALLER_IP} deleted successfully", "status": "success"}
+    assert removed.json() == {
+        "message": f"IP {CALLER_IP} deleted successfully",
+        "status": "success",
+        "allowed_ips": None,
+    }
     _listed_on_every_worker(rig.proxy, None)
     _answered_on_every_worker(rig.proxy, 200)
     assert _allowlist(rig.proxy) == (200, None)
