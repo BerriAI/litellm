@@ -1,8 +1,8 @@
-"""tool_use x OpenAI (GPT-5.6).
+"""tool_use x OpenAI (GPT-6).
 
 Drive the real `claude` CLI against a running LiteLLM proxy that
-routes Anthropic Messages requests to OpenAI's GPT-5.6 family (Sol,
-Terra, Luna), ask the model to invoke a built-in tool (`Bash`), and
+routes Anthropic Messages requests to OpenAI's GPT-6 family (Sol,
+Terra, Luna, Astra), ask the model to invoke a built-in tool (`Bash`), and
 assert that a `tool_use` content block came back over the wire.
 
 Claude Code declares its tools in Anthropic `tools` format; LiteLLM's
@@ -24,11 +24,14 @@ The (feature, provider) for this cell is inferred from the file path by
 
 from __future__ import annotations
 
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import pytest
+from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
 
 from claude_code._env import require_proxy
+from claude_code._gpt_cells import skip_unless_openai_gpt_cells_enabled
 from claude_code.cli_driver import (
     ClaudeCLIError,
     failure_diagnostic,
@@ -36,14 +39,13 @@ from claude_code.cli_driver import (
 )
 
 OPENAI_MODELS = [
-    "gpt-5-6-sol-openai",
-    "gpt-5-6-terra-openai",
-    "gpt-5-6-luna-openai",
+    "gpt-6-2-sol-openai",
+    "gpt-6-1-terra-openai",
+    "gpt-6-luna-openai",
+    "gpt-6-3-astra-openai",
 ]
 
-TOOL_USE_PROMPT = (
-    "Use the Bash tool to run the command `echo pong` and report what it printed."
-)
+TOOL_USE_PROMPT = "Use the Bash tool to run the command `echo pong` and report what it printed."
 TOOL_USE_ARGS = [
     "--allowed-tools",
     "Bash(echo pong)",
@@ -66,9 +68,20 @@ def _has_tool_use_event(events: Sequence[Mapping[str, Any]]) -> bool:
     return False
 
 
+@meta(
+    Subject(
+        domain=Domain.LLM_TRANSLATION,
+        route=Route.MESSAGES,
+        providers=(Provider.OPENAI,),
+        models=tuple(OPENAI_MODELS),
+        capabilities=(Capability.FUNCTION_CALLING,),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_tool_use_openai(compat_result):
     """Drive the `claude` CLI against the LiteLLM proxy and assert a
-    tool call was emitted on the wire by each GPT-5.6 tier."""
+    tool call was emitted on the wire by each GPT-6 model."""
+    skip_unless_openai_gpt_cells_enabled()
     proxy = require_proxy(compat_result)
 
     outcomes = run_claude_models_parallel(
@@ -95,9 +108,7 @@ def test_tool_use_openai(compat_result):
             continue
 
         if not _has_tool_use_event(outcome.events):
-            error = (
-                f"[{model}] no tool_use content block observed in stream-json events"
-            )
+            error = f"[{model}] no tool_use content block observed in stream-json events"
             compat_result.add({"status": "fail", "error": error})
             failures.append(error)
             continue

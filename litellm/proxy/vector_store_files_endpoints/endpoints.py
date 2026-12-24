@@ -1,41 +1,265 @@
-from typing import TYPE_CHECKING, Dict, Optional
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Optional, cast
 
+import openai
 from fastapi import APIRouter, Depends, Request, Response
-from fastapi.responses import ORJSONResponse
+from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.llms.base_llm.managed_resources.utils import (
+    extract_target_model_names_from_unified_id,
+    is_base64_encoded_unified_id,
+)
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.auth.auth_checks import _can_object_call_model, can_key_call_model
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_body,
     get_custom_llm_provider_from_request_headers,
     get_custom_llm_provider_from_request_query,
 )
 from litellm.proxy.openai_files_endpoints.common_utils import (
+    authorize_model_for_key,
+    caller_may_use_model,
+    caller_may_use_team_model,
+    carries_explicit_credentials,
+    explicit_request_credentials,
+    get_credentials_for_model,
     handle_model_based_routing,
+    managed_file_copy_on_deployment,
+    managed_file_ids_for_provider_file_ids,
     prepare_data_with_credentials,
+    provider_file_id_from_managed_id,
+    team_deployment_the_caller_may_use,
 )
+from litellm.proxy.rag_endpoints.upload_security import safe_download_headers
 from litellm.proxy.vector_store_endpoints.utils import (
     assert_user_can_access_vector_store_id,
     is_allowed_to_call_vector_store_files_endpoint,
 )
+from litellm.router_rust.invoke.endpoints import PINNED_DEPLOYMENT_KEY
+from litellm.types.router import Deployment
 from litellm.types.utils import LlmProviders
+from litellm.types.vector_store_files import (
+    VectorStoreFileListResponse,
+    VectorStoreFileObject,
+)
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
+from litellm.vector_store_files.main import aretrieve as vector_store_file_aretrieve
 
 if TYPE_CHECKING:
     from litellm.router import Router
 
-router = APIRouter()
+router: Final = APIRouter()
 
 
-def _update_request_data_with_managed_file_id(
-    data: Dict,
+def _with_provider_file_id_cursors(
+    query_params: Mapping[str, str],
+) -> Mapping[str, str | None]:
+    return MappingProxyType(
+        {
+            key: (provider_file_id_from_managed_id(value) if key in {"after", "before"} else value)
+            for key, value in query_params.items()
+        }
+    )
+
+
+def _managed_file_id_or_original(
+    file_id: str | None,
+    id_map: Mapping[str, str],
+) -> str | None:
+    return id_map.get(file_id, file_id) if file_id is not None else None
+
+
+def _with_managed_file_id(
+    file: VectorStoreFileObject,
+    id_map: Mapping[str, str],
+) -> VectorStoreFileObject:
+    file_id: Final = file.get("id")
+    if not isinstance(file_id, str) or file_id not in id_map:
+        return file
+    managed_file: Final[VectorStoreFileObject] = {**file, "id": id_map[file_id]}
+    return managed_file
+
+
+def _with_managed_file_ids(
+    response: VectorStoreFileListResponse,
+    id_map: Mapping[str, str],
+) -> VectorStoreFileListResponse:
+    data: Final = response.get("data")
+    if not data:
+        return response
+
+    first_id: Final = response.get("first_id")
+    last_id: Final = response.get("last_id")
+    mapped_data: Final = [_with_managed_file_id(file, id_map) for file in data]
+    mapped_response: Final[VectorStoreFileListResponse] = {
+        **response,
+        "data": mapped_data,
+        "first_id": _managed_file_id_or_original(first_id, id_map),
+        "last_id": _managed_file_id_or_original(last_id, id_map),
+    }
+    return mapped_response
+
+
+async def _with_managed_file_list_ids(
+    response: VectorStoreFileListResponse,
+    managed_files_obj: object | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> VectorStoreFileListResponse:
+    data: Final = response.get("data")
+    if not data:
+        return response
+
+    id_map: Final = await managed_file_ids_for_provider_file_ids(
+        tuple(provider_file_id for file in data if isinstance(provider_file_id := file.get("id"), str)),
+        managed_files_obj,
+        user_api_key_dict,
+    )
+    return _with_managed_file_ids(response, id_map)
+
+
+@dataclass(frozen=True, slots=True)
+class _ManagedFileCopy:
+    deployment_id: str
+    provider_file_id: str
+
+
+_PROBE_ARGUMENTS: Final = frozenset(
+    {"vector_store_id", "file_id", "extra_headers", "timeout", "custom_llm_provider", "no-log"}
+)
+_EXTRA_HEADERS: Final[TypeAdapter[dict[str, str] | None]] = TypeAdapter(dict[str, str] | None)
+
+
+async def _store_lacks_file(
+    provider: LlmProviders, vector_store_id: str, file_id: str, credentials: Mapping[str, object]
+) -> bool:
+    try:
+        await vector_store_file_aretrieve(
+            vector_store_id=vector_store_id,
+            file_id=file_id,
+            extra_headers=_EXTRA_HEADERS.validate_python(credentials.get("extra_headers")),
+            timeout=None,
+            custom_llm_provider=provider.value,
+            **{key: value for key, value in credentials.items() if key not in _PROBE_ARGUMENTS},
+            **{"no-log": True},
+        )
+    except openai.NotFoundError:
+        return True
+    except openai.APIError:
+        return False
+    return False
+
+
+def _raw_vector_store_id(data: Mapping[str, object]) -> str | None:
+    vector_store_id: Final = data.get("vector_store_id")
+    if not isinstance(vector_store_id, str) or is_base64_encoded_unified_id(vector_store_id):
+        return None
+    return vector_store_id
+
+
+async def _caller_team_copy_of_managed_file(
+    provider: LlmProviders | None,
+    file_id: str,
+    upload_copy: str | None,
+    upload_credentials: Mapping[str, object] | None,
+    vector_store_id: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    managed_files_obj: object | None,
+    llm_router: Optional["Router"],
+) -> _ManagedFileCopy | None:
+    if provider is None:
+        return None
+    team_deployment: Final = await team_deployment_the_caller_may_use(llm_router, user_api_key_dict, provider.value)
+    provider_file_id: Final = await managed_file_copy_on_deployment(
+        file_id, team_deployment, managed_files_obj, user_api_key_dict.parent_otel_span
+    )
+    if team_deployment is None or provider_file_id is None:
+        return None
+    team_copy: Final = _ManagedFileCopy(team_deployment.deployment_id, provider_file_id)
+    if provider_file_id == upload_copy:
+        return team_copy
+    store_lacks_upload_copy: Final = (
+        upload_copy is None
+        or upload_credentials is None
+        or await _store_lacks_file(provider, vector_store_id, upload_copy, upload_credentials)
+    )
+    return team_copy if store_lacks_upload_copy else None
+
+
+def _store_carries_credentials(store: LiteLLM_ManagedVectorStore | None) -> bool:
+    return store is not None and (
+        carries_explicit_credentials(store.get("litellm_params") or MappingProxyType({}))
+        or carries_explicit_credentials(
+            MappingProxyType({"litellm_credential_name": store.get("litellm_credential_name")})
+        )
+    )
+
+
+_CALLER_DESTINATION_KEYS: Final = frozenset({"api_base", "base_url"})
+
+
+def _keys_a_pinned_call_drops(data: Mapping[str, object]) -> frozenset[str]:
+    if explicit_request_credentials(data):
+        return frozenset({"custom_llm_provider"})
+    return frozenset({"custom_llm_provider", *_CALLER_DESTINATION_KEYS})
+
+
+def _deployment_provider(deployment: Deployment) -> str:
+    model: Final = deployment.litellm_params.model
+    return deployment.litellm_params.custom_llm_provider or (
+        model.split("/", 1)[0] if "/" in model else LlmProviders.OPENAI.value
+    )
+
+
+async def _caller_may_use_deployment_by(
+    model_name: str,
+    deployment: Deployment,
+    llm_router: Optional["Router"],
+    user_api_key_dict: UserAPIKeyAuth,
+) -> bool:
+    if deployment.model_info.team_id is None:
+        return await caller_may_use_model(model_name, llm_router, user_api_key_dict)
+    return await caller_may_use_team_model(model_name, _deployment_provider(deployment), llm_router, user_api_key_dict)
+
+
+async def _caller_may_use_credentials_of(
+    model_name: str,
+    team_id: str | None,
+    llm_router: "Router",
+    user_api_key_dict: UserAPIKeyAuth,
+) -> bool:
+    deployment: Final = llm_router.registry().credentials(model_name, form="deployment", team_id=team_id)
+    return deployment is not None and await _caller_may_use_deployment_by(
+        model_name, deployment, llm_router, user_api_key_dict
+    )
+
+
+def _public_model_name_reaching(llm_router: "Router", deployment: Deployment, team_id: str | None) -> str | None:
+    public_model_name: Final = deployment.model_info.team_public_model_name or deployment.model_name
+    reachable_ids: Final = frozenset(
+        (as_str_mapping(row.get("model_info")) or {}).get("id")
+        for row in llm_router.registry().deployments(
+            public_model_name, source="for_request", request={"metadata": {"user_api_key_team_id": team_id}}
+        )
+    )
+    return public_model_name if deployment.model_info.id in reachable_ids else None
+
+
+async def _update_request_data_with_managed_file_id(
+    data: dict[str, object],
     file_id: str,
     request: Request,
+    user_api_key_dict: UserAPIKeyAuth,
+    managed_files_obj: object | None,
     llm_router: Optional["Router"] = None,
-) -> tuple[Dict, Optional[str]]:
+    managed_vector_store: LiteLLM_ManagedVectorStore | None = None,
+) -> tuple[dict[str, object], str | None]:
     """
     Update request data with model routing information from managed file ID.
 
@@ -58,64 +282,141 @@ def _update_request_data_with_managed_file_id(
         Tuple of (updated request data, original_managed_file_id)
         - original_managed_file_id is the original file_id if it was managed/encoded, None otherwise
     """
-    import re
-
     from litellm import verbose_logger
     from litellm.llms.base_llm.managed_resources.utils import (
-        is_base64_encoded_unified_id,
         parse_unified_id,
+    )
+    from litellm.proxy.openai_files_endpoints.common_utils import (
+        validate_managed_id_requirement,
+    )
+
+    await validate_managed_id_requirement(
+        resource_id=file_id,
+        resource_kind="file",
+        user_api_key_dict=user_api_key_dict,
+        managed_files_obj=managed_files_obj,
     )
 
     # First, check if this is a unified managed file ID (base64 encoded)
-    decoded_id = is_base64_encoded_unified_id(file_id)
+    decoded_id: Final = is_base64_encoded_unified_id(file_id)
 
     if decoded_id:
         # This is a unified managed file ID
-        verbose_logger.debug(f"Processing unified managed file ID: {file_id}")
+        verbose_logger.debug("Processing unified managed file ID: %s", file_id)
 
         # Parse the unified ID to extract components
-        parsed_id = parse_unified_id(file_id)
+        parsed_id: Final = parse_unified_id(file_id)
 
         if parsed_id:
-            target_model_names = parsed_id.get("target_model_names", [])
+            target_model_names: Final = extract_target_model_names_from_unified_id(decoded_id)
 
             # Extract the actual provider file ID from llm_output_file_id field
             # Format: litellm_proxy:...;llm_output_file_id,{actual_file_id};...
             llm_output_file_id = None
             try:
-                match = re.search(r"llm_output_file_id,([^;]+)", decoded_id)
+                match: Final = re.search(r"llm_output_file_id,([^;]+)", decoded_id)
                 if match:
                     llm_output_file_id = match.group(1).strip()
             except Exception:
                 pass
 
             verbose_logger.debug(
-                f"Decoded unified file ID - target_model_names: {target_model_names}, llm_output_file_id: {llm_output_file_id}"
+                "Decoded unified file ID - target_model_names: %s, llm_output_file_id: %s",
+                target_model_names,
+                llm_output_file_id,
             )
 
-            # Set the model for routing
-            if target_model_names and len(target_model_names) > 0:
-                routing_model = target_model_names[0]
+            stored_deployment_match: Final = re.search(r";llm_output_file_model_id,([^;]+)", decoded_id)
+            stored_deployment_id: Final = stored_deployment_match.group(1).strip() if stored_deployment_match else None
+            stored_deployment: Final = (
+                llm_router.registry().credentials(stored_deployment_id, form="deployment")
+                if stored_deployment_id and llm_router
+                else None
+            )
+            raw_vector_store_id: Final = _raw_vector_store_id(data)
+            upload_deployment_id: Final = (
+                stored_deployment_id
+                if raw_vector_store_id is not None
+                and stored_deployment is not None
+                and stored_deployment.model_info.team_id in (None, user_api_key_dict.team_id)
+                and await _caller_may_use_deployment_by(
+                    stored_deployment.model_info.team_public_model_name or stored_deployment.model_name,
+                    stored_deployment,
+                    llm_router,
+                    user_api_key_dict,
+                )
+                else None
+            )
+            upload_routing_model: Final = upload_deployment_id or (
+                target_model_names[0] if target_model_names else None
+            )
+            team_copy: Final = (
+                None
+                if raw_vector_store_id is None
+                or carries_explicit_credentials(data)
+                or _store_carries_credentials(managed_vector_store)
+                else await _caller_team_copy_of_managed_file(
+                    await _resolve_provider(data=data, request=request),
+                    file_id,
+                    llm_output_file_id,
+                    (
+                        llm_router.registry().credentials(upload_routing_model, form="with_provider")
+                        if llm_router and upload_routing_model
+                        else None
+                    ),
+                    raw_vector_store_id,
+                    user_api_key_dict,
+                    managed_files_obj,
+                    llm_router,
+                )
+            )
+            routing_deployment_id: Final = team_copy.deployment_id if team_copy is not None else upload_deployment_id
+            routing_deployment: Final = (
+                llm_router.registry().credentials(routing_deployment_id, form="deployment")
+                if llm_router and routing_deployment_id
+                else None
+            )
+            provider_file_id: Final = team_copy.provider_file_id if team_copy is not None else llm_output_file_id
+            if llm_router and routing_deployment is not None:
+                verbose_logger.info(
+                    "Routing vector store file operation to deployment: %s, file_id: %s -> %s",
+                    routing_deployment_id,
+                    file_id,
+                    provider_file_id,
+                )
+                dropped_keys: Final = _keys_a_pinned_call_drops(data)
+                return {
+                    **{key: value for key, value in data.items() if key not in dropped_keys},
+                    "model": _public_model_name_reaching(llm_router, routing_deployment, user_api_key_dict.team_id)
+                    or routing_deployment_id,
+                    "file_id": provider_file_id,
+                    PINNED_DEPLOYMENT_KEY: routing_deployment_id,
+                }, file_id
+            routing_model: Final = team_copy.deployment_id if team_copy is not None else upload_routing_model
+            if routing_model:
                 data["model"] = routing_model
 
                 # Get credentials for the model
                 if llm_router:
-                    credentials = llm_router.get_deployment_credentials_with_provider(model_id=routing_model)
+                    credentials = llm_router.registry().credentials(routing_model, form="with_provider")
                     if credentials:
                         prepare_data_with_credentials(
                             data=data,
                             credentials=credentials,
-                            file_id=llm_output_file_id,  # Use the actual provider file ID
+                            file_id=provider_file_id,
                         )
                         verbose_logger.info(
-                            f"Routing vector store file operation to model: {routing_model}, file_id: {file_id} -> {llm_output_file_id}"
+                            "Routing vector store file operation to model: %s, file_id: %s -> %s",
+                            routing_model,
+                            file_id,
+                            provider_file_id,
                         )
                         return data, file_id  # Return original managed file ID
 
             # If we extracted the provider file ID but no routing, still use it
             if llm_output_file_id:
                 data["file_id"] = llm_output_file_id
-                verbose_logger.debug(f"Replaced unified file ID with provider file ID: {llm_output_file_id}")
+                verbose_logger.debug("Replaced unified file ID with provider file ID: %s", llm_output_file_id)
                 return data, file_id  # Return original managed file ID
 
         return data, file_id if decoded_id else None
@@ -126,11 +427,12 @@ def _update_request_data_with_managed_file_id(
         model_used,
         original_file_id,
         credentials,
-    ) = handle_model_based_routing(
+    ) = await handle_model_based_routing(
         file_id=file_id,
         request=request,
         llm_router=llm_router,
         data=data,
+        user_api_key_dict=user_api_key_dict,
         check_file_id_encoding=True,
     )
 
@@ -138,7 +440,7 @@ def _update_request_data_with_managed_file_id(
         # Use model-based routing with credentials from config
         prepare_data_with_credentials(
             data=data,
-            credentials=credentials,  # type: ignore
+            credentials=credentials,
             file_id=original_file_id,  # Use decoded file ID if from encoded ID
         )
 
@@ -151,7 +453,7 @@ def _update_request_data_with_managed_file_id(
     return data, None
 
 
-def _replace_file_id_in_response(response, original_file_id: str):
+def _replace_file_id_in_response(response, original_file_id: str) -> object:
     """
     Replace the provider file ID in the response with the original managed file ID.
 
@@ -184,48 +486,46 @@ def _replace_file_id_in_response(response, original_file_id: str):
     return response
 
 
+_TEAM_MODEL_SENTINELS: Final = frozenset({"all-team-models", "all-proxy-models", "no-default-models"})
+
+
+def _team_model_names(team_models: Sequence[object]) -> tuple[str, ...]:
+    return tuple(model_name for model_name in team_models if isinstance(model_name, str))
+
+
+def _credentials_provider(credentials: Mapping[str, object]) -> object:
+    provider: Final = credentials.get("custom_llm_provider")
+    model: Final = credentials.get("model")
+    if provider is None and isinstance(model, str) and "/" in model:
+        return model.split("/", 1)[0]
+    return provider
+
+
 async def _authorize_model_routing_hint(
     *,
     model: str,
     llm_router: Optional["Router"],
-    user_api_key_dict: Optional[UserAPIKeyAuth],
+    user_api_key_dict: UserAPIKeyAuth | None,
 ) -> None:
     if user_api_key_dict is None:
         return
-
-    key_models = getattr(user_api_key_dict, "models", None)
-    if not (isinstance(key_models, list) and "all-team-models" in key_models):
-        await can_key_call_model(
-            model=model,
-            llm_model_list=None,
-            valid_token=user_api_key_dict,
-            llm_router=llm_router,
-        )
-
-    team_models = getattr(user_api_key_dict, "team_models", None)
-    if isinstance(team_models, list) and len(team_models) > 0:
-        _can_object_call_model(
-            model=model,
-            llm_router=llm_router,
-            models=team_models,
-            team_model_aliases=user_api_key_dict.team_model_aliases,
-            team_id=user_api_key_dict.team_id,
-            object_type="team",
-        )
+    await authorize_model_for_key(model_id=model, llm_router=llm_router, user_api_key_dict=user_api_key_dict)
 
 
 async def _update_request_data_with_model_routing_hint(
-    data: Dict,
+    data: dict[str, object],
     request: Request,
     llm_router: Optional["Router"] = None,
-    user_api_key_dict: Optional[UserAPIKeyAuth] = None,
-) -> Dict:
+    user_api_key_dict: UserAPIKeyAuth | None = None,
+) -> dict[str, object]:
     if data.get("api_key") is not None or data.get("api_base") is not None:
         return data
 
-    user_controlled_model_hint = request.query_params.get("model") or request.headers.get("x-litellm-model")
-    model_hint = data.get("model") or user_controlled_model_hint
-    should_authorize_model_hint = isinstance(model_hint, str) and model_hint == user_controlled_model_hint
+    user_controlled_model_hint: Final = request.query_params.get("model") or request.headers.get("x-litellm-model")
+    model_hint: Final = data.get("model") or user_controlled_model_hint
+    should_authorize_model_hint: Final = isinstance(model_hint, str) and model_hint == user_controlled_model_hint
+
+    caller_team_id: Final = getattr(user_api_key_dict, "team_id", None) if user_api_key_dict else None
 
     should_route = False
     credentials = None
@@ -237,27 +537,17 @@ async def _update_request_data_with_model_routing_hint(
                     llm_router=llm_router,
                     user_api_key_dict=user_api_key_dict,
                 )
-            credentials = llm_router.get_deployment_credentials_with_provider(model_id=model_hint)
+            credentials = llm_router.registry().credentials(model_hint, form="with_provider", team_id=caller_team_id)
             should_route = credentials is not None
-    else:
-        if isinstance(model_hint, str) and should_authorize_model_hint:
+    elif isinstance(model_hint, str):
+        if should_authorize_model_hint:
             await _authorize_model_routing_hint(
                 model=model_hint,
                 llm_router=llm_router,
                 user_api_key_dict=user_api_key_dict,
             )
-        (
-            should_route,
-            _model_used,
-            _original_file_id,
-            credentials,
-        ) = handle_model_based_routing(
-            file_id="",
-            request=request,
-            llm_router=llm_router,
-            data=data,
-            check_file_id_encoding=False,
-        )
+        credentials = get_credentials_for_model(llm_router=llm_router, model_id=model_hint)
+        should_route = True
 
     if should_route and credentials is not None:
         prepare_data_with_credentials(
@@ -269,44 +559,40 @@ async def _update_request_data_with_model_routing_hint(
     if llm_router is None or user_api_key_dict is None:
         return data
 
-    team_models = getattr(user_api_key_dict, "team_models", None) or []
+    team_models: Final = getattr(user_api_key_dict, "team_models", None) or []
     if not isinstance(team_models, list):
         return data
 
-    model_names_to_check = []
-    for model_name in team_models:
-        if not isinstance(model_name, str) or model_name in {
-            "all-team-models",
-            "all-proxy-models",
-            "no-default-models",
-        }:
-            continue
-        model_names_to_check.append(model_name)
+    model_names_to_check: Final = tuple(
+        model_name for model_name in _team_model_names(team_models) if model_name not in _TEAM_MODEL_SENTINELS
+    )
 
-    openai_credentials = None
-    for model_name in model_names_to_check:
-        credentials = llm_router.get_deployment_credentials_with_provider(model_id=model_name)
-        if credentials is None:
-            continue
-
-        provider = credentials.get("custom_llm_provider")
-        model = credentials.get("model")
-        if provider is None and isinstance(model, str) and "/" in model:
-            provider = model.split("/", 1)[0]
-        if provider != LlmProviders.OPENAI.value:
-            continue
-
+    team_model_credentials: Final = tuple(
+        (model_name, llm_router.registry().credentials(model_name, form="with_provider", team_id=caller_team_id))
+        for model_name in model_names_to_check
+    )
+    openai_team_models: Final = tuple(
+        (model_name, team_credentials)
+        for model_name, team_credentials in team_model_credentials
+        if team_credentials is not None and _credentials_provider(team_credentials) == LlmProviders.OPENAI.value
+    )
+    usable_openai_credentials: Final = tuple(
+        [
+            team_credentials
+            for model_name, team_credentials in openai_team_models
+            if await _caller_may_use_credentials_of(model_name, caller_team_id, llm_router, user_api_key_dict)
+        ]
+    )
+    if len(usable_openai_credentials) > 1:
+        return data
+    if usable_openai_credentials:
+        prepare_data_with_credentials(data=data, credentials=usable_openai_credentials[0])
+    elif openai_team_models:
         await _authorize_model_routing_hint(
-            model=model_name,
+            model=openai_team_models[0][0],
             llm_router=llm_router,
             user_api_key_dict=user_api_key_dict,
         )
-        if openai_credentials is not None:
-            return data
-        openai_credentials = credentials
-
-    if openai_credentials is not None:
-        prepare_data_with_credentials(data=data, credentials=openai_credentials)
     elif len(model_names_to_check) == 1:
         await _authorize_model_routing_hint(
             model=model_names_to_check[0],
@@ -319,12 +605,12 @@ async def _update_request_data_with_model_routing_hint(
 
 
 def _update_request_data_with_litellm_managed_vector_store_registry(
-    data: Dict,
+    data: dict[str, object],
     vector_store_id: str,
     llm_router: Optional["Router"] = None,
-    managed_vector_store: Optional[LiteLLM_ManagedVectorStore] = None,
+    managed_vector_store: LiteLLM_ManagedVectorStore | None = None,
     should_lookup_registry: bool = True,
-) -> Dict:
+) -> dict[str, object]:
     """
     Update request data with model routing information from managed vector store.
 
@@ -353,21 +639,24 @@ def _update_request_data_with_litellm_managed_vector_store_registry(
     )
 
     # Check if this is a managed vector store ID (base64 encoded unified ID)
-    decoded_id = is_base64_encoded_unified_id(vector_store_id)
+    decoded_id: Final = is_base64_encoded_unified_id(vector_store_id)
 
     if decoded_id:
         # This is a managed vector store - decode and extract routing information
-        verbose_logger.debug(f"Processing managed vector store ID: {vector_store_id}")
+        verbose_logger.debug("Processing managed vector store ID: %s", vector_store_id)
 
-        parsed_id = parse_unified_id(vector_store_id)
+        parsed_id: Final = parse_unified_id(vector_store_id)
 
         if parsed_id:
-            model_id = parsed_id.get("model_id")
-            provider_resource_id = parsed_id.get("provider_resource_id")
-            target_model_names = parsed_id.get("target_model_names", [])
+            model_id: Final = parsed_id.get("model_id")
+            provider_resource_id: Final = parsed_id.get("provider_resource_id")
+            target_model_names: Final = extract_target_model_names_from_unified_id(decoded_id)
 
             verbose_logger.debug(
-                f"Decoded vector store - model_id: {model_id}, provider_resource_id: {provider_resource_id}, target_model_names: {target_model_names}"
+                "Decoded vector store - model_id: %s, provider_resource_id: %s, target_model_names: %s",
+                model_id,
+                provider_resource_id,
+                target_model_names,
             )
 
             # Set the model for routing - this tells the router which deployment to use
@@ -380,13 +669,13 @@ def _update_request_data_with_litellm_managed_vector_store_registry(
 
             if routing_model:
                 data["model"] = routing_model
-                verbose_logger.info(f"Routing vector store files operation to model: {routing_model}")
+                verbose_logger.info("Routing vector store files operation to model: %s", routing_model)
 
             # Replace unified vector store ID with provider resource ID
             if provider_resource_id:
                 data["vector_store_id"] = provider_resource_id
                 verbose_logger.debug(
-                    f"Replaced unified vector store ID with provider resource ID: {provider_resource_id}"
+                    "Replaced unified vector store ID with provider resource ID: %s", provider_resource_id
                 )
 
         return data
@@ -404,7 +693,7 @@ def _update_request_data_with_litellm_managed_vector_store_registry(
         if "litellm_credential_name" in vector_store_to_run:
             data["litellm_credential_name"] = vector_store_to_run.get("litellm_credential_name")
         if "litellm_params" in vector_store_to_run:
-            litellm_params = vector_store_to_run.get("litellm_params", {}) or {}
+            litellm_params: Final = vector_store_to_run.get("litellm_params", {}) or {}
             data.update(litellm_params)
 
     return data
@@ -412,9 +701,9 @@ def _update_request_data_with_litellm_managed_vector_store_registry(
 
 async def _resolve_provider(
     *,
-    data: Dict,
+    data: dict[str, object],
     request: Request,
-) -> Optional[LlmProviders]:
+) -> LlmProviders | None:
     provider = (
         data.get("custom_llm_provider")
         or get_custom_llm_provider_from_request_headers(request=request)
@@ -435,15 +724,15 @@ async def _resolve_provider(
 
 def _maybe_check_permissions(
     *,
-    provider: Optional[LlmProviders],
+    provider: LlmProviders | None,
     vector_store_id: str,
     request: Request,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> None:
     if provider is None:
         return
-    metadata = user_api_key_dict.metadata or {}
-    team_metadata = user_api_key_dict.team_metadata or {}
+    metadata: Final = user_api_key_dict.metadata or {}
+    team_metadata: Final = user_api_key_dict.team_metadata or {}
     if not metadata.get("allowed_vector_store_indexes") and not team_metadata.get("allowed_vector_store_indexes"):
         return
     is_allowed_to_call_vector_store_files_endpoint(
@@ -457,13 +746,13 @@ def _maybe_check_permissions(
 @router.post(
     "/v1/vector_stores/{vector_store_id}/files",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.post(
     "/vector_stores/{vector_store_id}/files",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_create(
@@ -473,11 +762,11 @@ async def vector_store_file_create(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     from litellm.proxy.proxy_server import (
-        _read_request_body,
         general_settings,
         llm_router,
         proxy_config,
         proxy_logging_obj,
+        read_request_body,
         select_data_generator,
         user_api_base,
         user_max_tokens,
@@ -487,9 +776,9 @@ async def vector_store_file_create(
         version,
     )
 
-    data = await _read_request_body(request=request)
+    data = await read_request_body(request=request)  # rebind-ok: pre-existing rebinding on a rename-only line
     data["vector_store_id"] = vector_store_id
-    managed_vector_store = await assert_user_can_access_vector_store_id(
+    managed_vector_store: Final = await assert_user_can_access_vector_store_id(
         vector_store_id=vector_store_id,
         user_api_key_dict=user_api_key_dict,
     )
@@ -497,8 +786,14 @@ async def vector_store_file_create(
     # Handle managed file IDs if present in request body
     original_managed_file_id = None
     if "file_id" in data:
-        data, original_managed_file_id = _update_request_data_with_managed_file_id(
-            data=data, file_id=data["file_id"], request=request, llm_router=llm_router
+        data, original_managed_file_id = await _update_request_data_with_managed_file_id(
+            data=data,
+            file_id=data["file_id"],
+            request=request,
+            user_api_key_dict=user_api_key_dict,
+            managed_files_obj=proxy_logging_obj.get_proxy_hook("managed_files"),
+            llm_router=llm_router,
+            managed_vector_store=managed_vector_store,
         )
 
     # Then handle managed vector store IDs
@@ -510,7 +805,7 @@ async def vector_store_file_create(
         should_lookup_registry=False,
     )
 
-    provider_enum = await _resolve_provider(data=data, request=request)
+    provider_enum: Final = await _resolve_provider(data=data, request=request)
 
     _maybe_check_permissions(
         provider=provider_enum,
@@ -521,9 +816,9 @@ async def vector_store_file_create(
     if provider_enum is not None and "custom_llm_provider" not in data:
         data["custom_llm_provider"] = provider_enum.value
 
-    processor = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
-        response = await processor.base_process_llm_request(
+        response: object = await processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
             user_api_key_dict=user_api_key_dict,
@@ -548,7 +843,7 @@ async def vector_store_file_create(
 
         return response
     except Exception as e:  # noqa: BLE001
-        raise await processor._handle_llm_api_exception(
+        raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
@@ -559,13 +854,13 @@ async def vector_store_file_create(
 @router.get(
     "/v1/vector_stores/{vector_store_id}/files",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.get(
     "/vector_stores/{vector_store_id}/files",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_list(
@@ -588,11 +883,11 @@ async def vector_store_file_list(
         version,
     )
 
-    query_params = dict(request.query_params)
-    data: Dict[str, Optional[str]] = {"vector_store_id": vector_store_id}
+    query_params: Final = _with_provider_file_id_cursors(request.query_params)
+    data: dict[str, object] = {"vector_store_id": vector_store_id}
     data.update(query_params)
     data["vector_store_id"] = vector_store_id
-    managed_vector_store = await assert_user_can_access_vector_store_id(
+    managed_vector_store: Final = await assert_user_can_access_vector_store_id(
         vector_store_id=vector_store_id,
         user_api_key_dict=user_api_key_dict,
     )
@@ -612,7 +907,7 @@ async def vector_store_file_list(
         user_api_key_dict=user_api_key_dict,
     )
 
-    provider_enum = await _resolve_provider(data=data, request=request)
+    provider_enum: Final = await _resolve_provider(data=data, request=request)
 
     _maybe_check_permissions(
         provider=provider_enum,
@@ -623,9 +918,9 @@ async def vector_store_file_list(
     if provider_enum is not None and "custom_llm_provider" not in data:
         data["custom_llm_provider"] = provider_enum.value
 
-    processor = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
-        return await processor.base_process_llm_request(
+        response: Final[object] = await processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
             user_api_key_dict=user_api_key_dict,
@@ -643,8 +938,19 @@ async def vector_store_file_list(
             user_api_base=user_api_base,
             version=version,
         )
+        if not isinstance(response, dict):
+            return response
+        managed_files_obj: Final[object | None] = proxy_logging_obj.get_proxy_hook("managed_files")
+        return await _with_managed_file_list_ids(
+            response=cast(  # cast-ok: [LIT006] this route returns the provider's file-list response shape
+                VectorStoreFileListResponse,
+                response,
+            ),
+            managed_files_obj=managed_files_obj,
+            user_api_key_dict=user_api_key_dict,
+        )
     except Exception as e:  # noqa: BLE001
-        raise await processor._handle_llm_api_exception(
+        raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
@@ -655,13 +961,13 @@ async def vector_store_file_list(
 @router.get(
     "/v1/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.get(
     "/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_retrieve(
@@ -685,18 +991,24 @@ async def vector_store_file_retrieve(
         version,
     )
 
-    data: Dict[str, str] = {
+    data: dict[str, object] = {
         "vector_store_id": vector_store_id,
         "file_id": file_id,
     }
-    managed_vector_store = await assert_user_can_access_vector_store_id(
+    managed_vector_store: Final = await assert_user_can_access_vector_store_id(
         vector_store_id=vector_store_id,
         user_api_key_dict=user_api_key_dict,
     )
 
     # Handle managed file IDs first
-    data, original_managed_file_id = _update_request_data_with_managed_file_id(
-        data=data, file_id=file_id, request=request, llm_router=llm_router
+    data, original_managed_file_id = await _update_request_data_with_managed_file_id(
+        data=data,
+        file_id=file_id,
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+        managed_files_obj=proxy_logging_obj.get_proxy_hook("managed_files"),
+        llm_router=llm_router,
+        managed_vector_store=managed_vector_store,
     )
 
     # Then handle managed vector store IDs
@@ -708,7 +1020,7 @@ async def vector_store_file_retrieve(
         should_lookup_registry=False,
     )
 
-    provider_enum = await _resolve_provider(data=data, request=request)
+    provider_enum: Final = await _resolve_provider(data=data, request=request)
 
     _maybe_check_permissions(
         provider=provider_enum,
@@ -719,9 +1031,9 @@ async def vector_store_file_retrieve(
     if provider_enum is not None and "custom_llm_provider" not in data:
         data["custom_llm_provider"] = provider_enum.value
 
-    processor = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
-        response = await processor.base_process_llm_request(
+        response: object = await processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
             user_api_key_dict=user_api_key_dict,
@@ -746,7 +1058,7 @@ async def vector_store_file_retrieve(
 
         return response
     except Exception as e:  # noqa: BLE001
-        raise await processor._handle_llm_api_exception(
+        raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
@@ -757,13 +1069,13 @@ async def vector_store_file_retrieve(
 @router.get(
     "/v1/vector_stores/{vector_store_id}/files/{file_id}/content",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.get(
     "/vector_stores/{vector_store_id}/files/{file_id}/content",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_content(
@@ -787,18 +1099,24 @@ async def vector_store_file_content(
         version,
     )
 
-    data: Dict[str, str] = {
+    data: dict[str, object] = {
         "vector_store_id": vector_store_id,
         "file_id": file_id,
     }
-    managed_vector_store = await assert_user_can_access_vector_store_id(
+    managed_vector_store: Final = await assert_user_can_access_vector_store_id(
         vector_store_id=vector_store_id,
         user_api_key_dict=user_api_key_dict,
     )
 
     # Handle managed file IDs first
-    data, original_managed_file_id = _update_request_data_with_managed_file_id(
-        data=data, file_id=file_id, request=request, llm_router=llm_router
+    data, original_managed_file_id = await _update_request_data_with_managed_file_id(
+        data=data,
+        file_id=file_id,
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+        managed_files_obj=proxy_logging_obj.get_proxy_hook("managed_files"),
+        llm_router=llm_router,
+        managed_vector_store=managed_vector_store,
     )
 
     # Then handle managed vector store IDs
@@ -810,7 +1128,7 @@ async def vector_store_file_content(
         should_lookup_registry=False,
     )
 
-    provider_enum = await _resolve_provider(data=data, request=request)
+    provider_enum: Final = await _resolve_provider(data=data, request=request)
 
     _maybe_check_permissions(
         provider=provider_enum,
@@ -821,9 +1139,9 @@ async def vector_store_file_content(
     if provider_enum is not None and "custom_llm_provider" not in data:
         data["custom_llm_provider"] = provider_enum.value
 
-    processor = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
-        response = await processor.base_process_llm_request(
+        response: object = await processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
             user_api_key_dict=user_api_key_dict,
@@ -846,9 +1164,12 @@ async def vector_store_file_content(
         if original_managed_file_id:
             response = _replace_file_id_in_response(response, original_managed_file_id)
 
+        for header_name, header_value in safe_download_headers(file_id).items():
+            fastapi_response.headers[header_name] = header_value
+
         return response
     except Exception as e:  # noqa: BLE001
-        raise await processor._handle_llm_api_exception(
+        raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
@@ -859,13 +1180,13 @@ async def vector_store_file_content(
 @router.post(
     "/v1/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.post(
     "/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_update(
@@ -876,11 +1197,11 @@ async def vector_store_file_update(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
     from litellm.proxy.proxy_server import (
-        _read_request_body,
         general_settings,
         llm_router,
         proxy_config,
         proxy_logging_obj,
+        read_request_body,
         select_data_generator,
         user_api_base,
         user_max_tokens,
@@ -890,17 +1211,23 @@ async def vector_store_file_update(
         version,
     )
 
-    data = await _read_request_body(request=request)
+    data = await read_request_body(request=request)  # rebind-ok: pre-existing rebinding on a rename-only line
     data["vector_store_id"] = vector_store_id
     data["file_id"] = file_id
-    managed_vector_store = await assert_user_can_access_vector_store_id(
+    managed_vector_store: Final = await assert_user_can_access_vector_store_id(
         vector_store_id=vector_store_id,
         user_api_key_dict=user_api_key_dict,
     )
 
     # Handle managed file IDs first
-    data, original_managed_file_id = _update_request_data_with_managed_file_id(
-        data=data, file_id=file_id, request=request, llm_router=llm_router
+    data, original_managed_file_id = await _update_request_data_with_managed_file_id(
+        data=data,
+        file_id=file_id,
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+        managed_files_obj=proxy_logging_obj.get_proxy_hook("managed_files"),
+        llm_router=llm_router,
+        managed_vector_store=managed_vector_store,
     )
 
     # Then handle managed vector store IDs
@@ -912,7 +1239,7 @@ async def vector_store_file_update(
         should_lookup_registry=False,
     )
 
-    provider_enum = await _resolve_provider(data=data, request=request)
+    provider_enum: Final = await _resolve_provider(data=data, request=request)
 
     _maybe_check_permissions(
         provider=provider_enum,
@@ -923,9 +1250,9 @@ async def vector_store_file_update(
     if provider_enum is not None and "custom_llm_provider" not in data:
         data["custom_llm_provider"] = provider_enum.value
 
-    processor = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
-        response = await processor.base_process_llm_request(
+        response: object = await processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
             user_api_key_dict=user_api_key_dict,
@@ -950,7 +1277,7 @@ async def vector_store_file_update(
 
         return response
     except Exception as e:  # noqa: BLE001
-        raise await processor._handle_llm_api_exception(
+        raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,
@@ -961,13 +1288,13 @@ async def vector_store_file_update(
 @router.delete(
     "/v1/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.delete(
     "/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_delete(
@@ -991,18 +1318,24 @@ async def vector_store_file_delete(
         version,
     )
 
-    data: Dict[str, str] = {
+    data: dict[str, object] = {
         "vector_store_id": vector_store_id,
         "file_id": file_id,
     }
-    managed_vector_store = await assert_user_can_access_vector_store_id(
+    managed_vector_store: Final = await assert_user_can_access_vector_store_id(
         vector_store_id=vector_store_id,
         user_api_key_dict=user_api_key_dict,
     )
 
     # Handle managed file IDs first
-    data, original_managed_file_id = _update_request_data_with_managed_file_id(
-        data=data, file_id=file_id, request=request, llm_router=llm_router
+    data, original_managed_file_id = await _update_request_data_with_managed_file_id(
+        data=data,
+        file_id=file_id,
+        request=request,
+        user_api_key_dict=user_api_key_dict,
+        managed_files_obj=proxy_logging_obj.get_proxy_hook("managed_files"),
+        llm_router=llm_router,
+        managed_vector_store=managed_vector_store,
     )
 
     # Then handle managed vector store IDs
@@ -1014,7 +1347,7 @@ async def vector_store_file_delete(
         should_lookup_registry=False,
     )
 
-    provider_enum = await _resolve_provider(data=data, request=request)
+    provider_enum: Final = await _resolve_provider(data=data, request=request)
 
     _maybe_check_permissions(
         provider=provider_enum,
@@ -1025,9 +1358,9 @@ async def vector_store_file_delete(
     if provider_enum is not None and "custom_llm_provider" not in data:
         data["custom_llm_provider"] = provider_enum.value
 
-    processor = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
     try:
-        response = await processor.base_process_llm_request(
+        response: object = await processor.base_process_llm_request(
             request=request,
             fastapi_response=fastapi_response,
             user_api_key_dict=user_api_key_dict,
@@ -1052,7 +1385,7 @@ async def vector_store_file_delete(
 
         return response
     except Exception as e:  # noqa: BLE001
-        raise await processor._handle_llm_api_exception(
+        raise await processor.handle_llm_api_exception(
             e=e,
             user_api_key_dict=user_api_key_dict,
             proxy_logging_obj=proxy_logging_obj,

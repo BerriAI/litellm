@@ -28,43 +28,47 @@ returned 400 to proxy gateways; see Claude Code release notes 2.1.121).
 Treating it as a matrix row keeps regressions in the cron's daily
 diff.
 
-The cell goes red if *any* tier's probe fails the minimal shape
-check; the matrix's per-cell aggregator handles that automatically.
-Three tiers run sequentially because count_tokens is cheap (<100ms
-per request typical) and the parallelization that matters for the
-CLI rows isn't useful here.
+The cell goes red if any tier's probe fails the minimal shape
+check. The probes run sequentially.
 """
 
 from __future__ import annotations
 
 import pytest
+from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
 
-from claude_code._env import require_proxy
+from claude_code._env import require_proxy_client
 from claude_code.http_probe import (
     assert_count_tokens_shape,
     probe_count_tokens,
 )
 
-
 VERTEX_AI_MODELS = [
-    "claude-haiku-4-5-vertex",
-    "claude-sonnet-4-5-vertex",
-    "claude-opus-4-7-vertex",
+    "claude-haiku-5-5-vertex",
+    "claude-sonnet-5-6-vertex",
+    "claude-opus-5-6-vertex",
+    "claude-fable-5-2-vertex",
 ]
 
 
-@pytest.mark.skip(reason="stage red: Vertex returns not supported for token counting for Claude aliases")
 @pytest.mark.covers("llm.messages.vertex.count_tokens.nonstream.works")
+@meta(
+    Subject(
+        domain=Domain.LLM_TRANSLATION,
+        route=Route.COUNT_TOKENS,
+        providers=(Provider.VERTEX_AI,),
+        models=tuple(VERTEX_AI_MODELS),
+        mode=Mode.NONSTREAM,
+    )
+)
 def test_count_tokens_vertex_ai(compat_result):
     """Probe `/v1/messages/count_tokens` for each Vertex AI tier and
     assert the response shape."""
-    base_url, api_key = require_proxy(compat_result)
+    client, api_key = require_proxy_client(compat_result)
 
     failures = []
     for model in VERTEX_AI_MODELS:
-        result = probe_count_tokens(
-            base_url=base_url, api_key=api_key, model=model
-        )
+        result = probe_count_tokens(client=client, api_key=api_key, model=model)
         shape_error = assert_count_tokens_shape(result)
         if shape_error is not None:
             error = f"[{model}] count_tokens probe failed: {shape_error}"

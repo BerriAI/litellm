@@ -5,15 +5,25 @@ CustomLogger that compresses inbound Anthropic Messages requests and fulfills
 litellm_content_retrieve tool calls server-side via the typed agentic loop plan.
 """
 
+import itertools
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple, cast
+from collections.abc import Mapping, Sequence
+from typing import ClassVar, Final, Protocol, cast
+
+from pydantic import TypeAdapter, ValidationError
+from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.compression import compress
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.allowed_tools_tool_choice import allowed_tools_tool_choice_with_function
+from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.core_helpers import int_of
+from litellm.llms.anthropic.messages.utils import object_mapping
 from litellm.types.integrations.compression_interception import (
     CompressionInterceptionConfig,
+    CompressionSavingsMetadata,
 )
 from litellm.types.integrations.custom_logger import (
     AgenticLoopPlan,
@@ -21,8 +31,70 @@ from litellm.types.integrations.custom_logger import (
 )
 from litellm.types.utils import CallTypes
 
-LITELLM_CONTENT_RETRIEVE_TOOL_NAME = "litellm_content_retrieve"
-_CACHE_TTL_SECONDS = 15 * 60
+LITELLM_CONTENT_RETRIEVE_TOOL_NAME: Final = "litellm_content_retrieve"
+_CACHE_TTL_SECONDS: Final = 15 * 60
+_CONTENT_BLOCKS: Final = TypeAdapter(list[Mapping[str, object]])
+
+
+class _AgenticLoopParams(TypedDict, total=False):
+    """The ``agentic_loop_params`` entry the agentic loop driver records on the logging object."""
+
+    model: ReadOnly[str]
+
+
+class _AgenticLoopLoggingObj(Protocol):
+    """Logging object view exposing the untyped call details this handler reads."""
+
+    @property
+    def model_call_details(self) -> Mapping[str, _AgenticLoopParams]: ...
+
+
+def _text_blocks_streamed_before_first_tool_use(response: object) -> tuple[Mapping[str, str], ...]:
+    message: Final = object_mapping(response)
+    if message is None:
+        return ()
+    try:
+        blocks: Final = _CONTENT_BLOCKS.validate_python(message.get("content"))
+    except ValidationError:
+        return ()
+    leading_blocks: Final = itertools.takewhile(lambda block: block.get("type") != "tool_use", blocks)
+    texts: Final = (block.get("text") for block in leading_blocks if block.get("type") == "text")
+    return tuple({"type": "text", "text": text} for text in texts if isinstance(text, str) and text)
+
+
+def _compression_savings_from_counts(
+    original_tokens: object, compressed_tokens: object
+) -> CompressionSavingsMetadata | None:
+    if isinstance(original_tokens, bool) or not isinstance(original_tokens, int):
+        return None
+    if isinstance(compressed_tokens, bool) or not isinstance(compressed_tokens, int):
+        return None
+    if compressed_tokens < 0 or original_tokens < compressed_tokens:
+        return None
+    return CompressionSavingsMetadata(
+        tokens_before=original_tokens,
+        tokens_after=compressed_tokens,
+        tokens_saved=original_tokens - compressed_tokens,
+        source="compression_interception",
+    )
+
+
+def _record_compression_savings(kwargs: dict[str, object], savings: CompressionSavingsMetadata) -> None:
+    """
+    Attach savings to the request's litellm metadata so they land in the
+    SpendLog row's metadata JSON under ``compression_savings``.
+
+    ``/v1/messages`` requests carry proxy metadata under ``litellm_metadata``
+    (the ``metadata`` key is Anthropic's own API field). The existing dict is
+    updated in place because the proxy and the logging object hold references
+    to the same object; replacing it would orphan writes made through those
+    references.
+    """
+    existing: Final = kwargs.get("litellm_metadata")
+    if isinstance(existing, dict):
+        existing["compression_savings"] = savings
+        return
+    kwargs["litellm_metadata"] = {"compression_savings": savings}
 
 
 class CompressionInterceptionLogger(CustomLogger):
@@ -36,13 +108,15 @@ class CompressionInterceptionLogger(CustomLogger):
     4. Build typed rerun plan with tool_result blocks from the compressed cache.
     """
 
+    server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset({LITELLM_CONTENT_RETRIEVE_TOOL_NAME})
+
     def __init__(
         self,
         enabled: bool = True,
         compression_trigger: int = 200_000,
-        compression_target: Optional[int] = None,
-        embedding_model: Optional[str] = None,
-        embedding_model_params: Optional[Dict[str, Any]] = None,
+        compression_target: int | None = None,
+        embedding_model: str | None = None,
+        embedding_model_params: dict[str, object] | None = None,
     ):
         super().__init__()
         self.enabled = enabled
@@ -50,7 +124,7 @@ class CompressionInterceptionLogger(CustomLogger):
         self.compression_target = compression_target
         self.embedding_model = embedding_model
         self.embedding_model_params = embedding_model_params
-        self._compression_cache_by_call_id: Dict[str, Tuple[Dict[str, str], float]] = {}
+        self._compression_cache_by_call_id: dict[str, tuple[dict[str, str], float]] = {}
 
     @classmethod
     def from_config_yaml(cls, config: CompressionInterceptionConfig) -> "CompressionInterceptionLogger":
@@ -64,8 +138,8 @@ class CompressionInterceptionLogger(CustomLogger):
 
     @staticmethod
     def initialize_from_proxy_config(
-        litellm_settings: Dict[str, Any],
-        callback_specific_params: Dict[str, Any],
+        litellm_settings: Mapping[str, CompressionInterceptionConfig],
+        callback_specific_params: Mapping[str, object],
     ) -> "CompressionInterceptionLogger":
         compression_params: CompressionInterceptionConfig = {}
         if "compression_interception_params" in litellm_settings:
@@ -80,17 +154,21 @@ class CompressionInterceptionLogger(CustomLogger):
         return CompressionInterceptionLogger.from_config_yaml(compression_params)
 
     async def async_pre_call_deployment_hook(
-        self, kwargs: Dict[str, Any], call_type: Optional[CallTypes]
-    ) -> Optional[dict]:
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
         if not self.enabled:
             return None
         if call_type is not None and call_type != CallTypes.anthropic_messages:
             return None
-        if int(kwargs.get("_agentic_loop_depth", 0) or 0) > 0:
+        if int_of(kwargs.get("_agentic_loop_depth", 0) or 0) > 0:
             return None
 
-        messages = kwargs.get("messages")
-        model = kwargs.get("model")
+        messages: Final = kwargs.get("messages")
+        model: Final = kwargs.get("model")
+        custom_llm_provider: Final = kwargs.get("custom_llm_provider")
+        model_info: Final = object_mapping(kwargs.get("model_info")) or {}
+        base_model: Final = kwargs.get("base_model") or model_info.get("base_model")
+        thinking_block_binding: Final = model_info.get("supports_thinking_block_binding")
         if not isinstance(messages, list) or not isinstance(model, str):
             return None
 
@@ -99,7 +177,7 @@ class CompressionInterceptionLogger(CustomLogger):
 
         self._prune_expired_cache()
 
-        compressed = compress(  # type: ignore
+        compressed: Final = await asyncify(compress)(
             messages=messages,
             model=model,
             call_type=CallTypes.anthropic_messages,
@@ -107,29 +185,49 @@ class CompressionInterceptionLogger(CustomLogger):
             compression_target=self.compression_target,
             embedding_model=self.embedding_model,
             embedding_model_params=self.embedding_model_params,
+            custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+            base_model=base_model if isinstance(base_model, str) else None,
+            thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
         )
 
-        cache = cast(Dict[str, str], compressed.get("cache", {}))
-        skip_reason = cast(Optional[str], compressed.get("compression_skipped_reason"))
-        compressed_tools = cast(List[Dict[str, Any]], compressed.get("tools", []))
+        cache: Final = compressed.get("cache", {})
+        skip_reason: Final = compressed.get("compression_skipped_reason")
+        compressed_tools: Final = compressed.get("tools", [])
 
         # Only mutate kwargs when compression actually produced a result.
         # If compression was a no-op (below trigger, invalid tool sequence, etc.),
         # leave ``messages`` and ``tools`` untouched — injecting an empty
         # ``tools: []`` onto a request that originally had no tools breaks
         # Anthropic Messages requests.
-        if cache:
+        if cache or compressed.get("replayed_thinking_dropped"):
             kwargs["messages"] = compressed["messages"]
             if compressed_tools:
                 kwargs["tools"] = self._merge_tools(
-                    existing_tools=cast(Optional[List[Dict[str, Any]]], kwargs.get("tools")),
+                    existing_tools=cast(list[dict[str, object]] | None, kwargs.get("tools")),
                     compressed_tools=compressed_tools,
                 )
-            call_id = cast(Optional[str], kwargs.get("litellm_call_id"))
+                if "tool_choice" in kwargs:
+                    kwargs["tool_choice"] = allowed_tools_tool_choice_with_function(
+                        kwargs["tool_choice"], LITELLM_CONTENT_RETRIEVE_TOOL_NAME
+                    )
+            call_id = cast(str | None, kwargs.get("litellm_call_id"))
             if not call_id:
                 call_id = str(uuid.uuid4())
                 kwargs["litellm_call_id"] = call_id
             self._compression_cache_by_call_id[call_id] = (cache, time.time())
+            savings: Final = _compression_savings_from_counts(
+                original_tokens=compressed.get("original_tokens"),
+                compressed_tokens=compressed.get("compressed_tokens"),
+            )
+            if savings is not None:
+                _record_compression_savings(kwargs=kwargs, savings=savings)
+            if compressed.get("replayed_thinking_dropped"):
+                verbose_logger.info(
+                    "CompressionInterception: dropped the replayed thinking past the compression trigger "
+                    "[call_id=%s model=%s]",
+                    call_id,
+                    model,
+                )
             verbose_logger.debug(
                 "CompressionInterception: compressed request [call_id=%s original=%d compressed=%d cached_keys=%d]",
                 call_id,
@@ -149,14 +247,14 @@ class CompressionInterceptionLogger(CustomLogger):
 
     async def async_should_run_agentic_loop(
         self,
-        response: Any,
+        response: object,
         model: str,
-        messages: List[Dict],
-        tools: Optional[List[Dict]],
+        messages: Sequence[Mapping[str, object]],
+        tools: Sequence[Mapping[str, object]] | None,
         stream: bool,
         custom_llm_provider: str,
-        kwargs: Dict,
-    ) -> Tuple[bool, Dict]:
+        kwargs: Mapping[str, object],
+    ) -> tuple[bool, dict[str, object]]:
         if not self.enabled:
             return False, {}
         if not self._has_retrieval_tool(tools):
@@ -174,64 +272,70 @@ class CompressionInterceptionLogger(CustomLogger):
 
     async def async_build_agentic_loop_plan(
         self,
-        tools: Dict,
+        tools: Mapping[str, object],
         model: str,
-        messages: List[Dict],
-        response: Any,
-        anthropic_messages_provider_config: Any,
-        anthropic_messages_optional_request_params: Dict,
-        logging_obj: Any,
+        messages: list[dict[str, object]],
+        response: object,
+        anthropic_messages_provider_config: object,
+        anthropic_messages_optional_request_params: Mapping[str, object],
+        logging_obj: _AgenticLoopLoggingObj | None,
         stream: bool,
-        kwargs: Dict,
+        kwargs: Mapping[str, object],
     ) -> AgenticLoopPlan:
         self._prune_expired_cache()
-        tool_calls = cast(List[Dict[str, Any]], tools.get("tool_calls", []))
-        thinking_blocks = cast(List[Dict[str, Any]], tools.get("thinking_blocks", []))
+        tool_calls: Final = cast(list[dict[str, object]], tools.get("tool_calls", []))
+        thinking_blocks: Final = cast(list[dict[str, object]], tools.get("thinking_blocks", []))
 
-        call_id = self._resolve_call_id(logging_obj=logging_obj, kwargs=kwargs)
-        cache = self._get_cache(call_id=call_id)
-        retrieval_results = [self._resolve_retrieval_content(tc, cache) for tc in tool_calls]
+        call_id: Final = self._resolve_call_id(logging_obj=logging_obj, kwargs=kwargs)
+        cache: Final = self._get_cache(call_id=call_id)
+        retrieval_results: Final = [self._resolve_retrieval_content(tc, cache) for tc in tool_calls]
+        streamed_text_blocks: Final = _text_blocks_streamed_before_first_tool_use(response) if stream else ()
 
-        assistant_message = {
-            "role": "assistant",
-            "content": thinking_blocks
-            + [
-                {
-                    "type": "tool_use",
-                    "id": tc.get("id"),
-                    "name": tc.get("name", LITELLM_CONTENT_RETRIEVE_TOOL_NAME),
-                    "input": tc.get("input", {}),
-                }
-                for tc in tool_calls
-            ],
-        }
-        user_message = {
-            "role": "user",
-            "content": [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": tool_calls[i].get("id"),
-                    "content": retrieval_results[i],
-                }
-                for i in range(len(tool_calls))
-            ],
-        }
-        follow_up_messages = messages + [assistant_message, user_message]
+        assistant_message: Final = dict[str, object](
+            {
+                "role": "assistant",
+                "content": thinking_blocks
+                + list(streamed_text_blocks)
+                + [
+                    {
+                        "type": "tool_use",
+                        "id": tc.get("id"),
+                        "name": tc.get("name", LITELLM_CONTENT_RETRIEVE_TOOL_NAME),
+                        "input": tc.get("input", {}),
+                    }
+                    for tc in tool_calls
+                ],
+            }
+        )
+        user_message: Final = dict[str, object](
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tool_calls[i].get("id"),
+                        "content": retrieval_results[i],
+                    }
+                    for i in range(len(tool_calls))
+                ],
+            }
+        )
+        follow_up_messages: Final = messages + [assistant_message, user_message]
 
-        max_tokens = cast(
-            Optional[int],
+        max_tokens: Final = cast(
+            int | None,
             anthropic_messages_optional_request_params.get("max_tokens") or kwargs.get("max_tokens"),
         )
-        optional_params_without_max_tokens = {
+        optional_params_without_max_tokens: Final = {
             k: v for k, v in anthropic_messages_optional_request_params.items() if k != "max_tokens"
         }
 
         full_model_name = model
         if logging_obj is not None:
-            agentic_params = logging_obj.model_call_details.get("agentic_loop_params", {})
-            full_model_name = cast(str, agentic_params.get("model", model))
+            agentic_params: Final = logging_obj.model_call_details.get("agentic_loop_params", {})
+            full_model_name = agentic_params.get("model", model)
 
-        request_patch = AgenticLoopRequestPatch(
+        request_patch: Final = AgenticLoopRequestPatch(
             model=full_model_name,
             messages=follow_up_messages,
             max_tokens=max_tokens,
@@ -246,7 +350,7 @@ class CompressionInterceptionLogger(CustomLogger):
         )
 
     def _prune_expired_cache(self) -> None:
-        now = time.time()
+        now: Final = time.time()
         self._compression_cache_by_call_id = {
             call_id: (cache, created_at)
             for call_id, (
@@ -256,24 +360,24 @@ class CompressionInterceptionLogger(CustomLogger):
             if now - created_at <= _CACHE_TTL_SECONDS
         }
 
-    def _get_cache(self, call_id: Optional[str]) -> Dict[str, str]:
+    def _get_cache(self, call_id: str | None) -> dict[str, str]:
         if not call_id:
             return {}
-        cache_entry = self._compression_cache_by_call_id.get(call_id)
+        cache_entry: Final = self._compression_cache_by_call_id.get(call_id)
         if cache_entry is None:
             return {}
         return cache_entry[0]
 
-    def _resolve_call_id(self, logging_obj: Any, kwargs: Dict[str, Any]) -> Optional[str]:
+    def _resolve_call_id(self, logging_obj: _AgenticLoopLoggingObj | None, kwargs: Mapping[str, object]) -> str | None:
         if logging_obj is not None:
-            logging_call_id = getattr(logging_obj, "litellm_call_id", None)
+            logging_call_id: Final = getattr(logging_obj, "litellm_call_id", None)
             if isinstance(logging_call_id, str) and logging_call_id:
                 return logging_call_id
-        kwargs_call_id = kwargs.get("litellm_call_id")
-        return cast(Optional[str], kwargs_call_id if isinstance(kwargs_call_id, str) else None)
+        kwargs_call_id: Final = kwargs.get("litellm_call_id")
+        return kwargs_call_id if isinstance(kwargs_call_id, str) else None
 
-    def _resolve_retrieval_content(self, tool_call: Dict[str, Any], cache: Dict[str, str]) -> str:
-        raw_input = tool_call.get("input", {})
+    def _resolve_retrieval_content(self, tool_call: Mapping[str, object], cache: Mapping[str, str]) -> str:
+        raw_input: Final = tool_call.get("input", {})
         key = ""
         if isinstance(raw_input, dict):
             key = str(raw_input.get("key", "") or "")
@@ -283,7 +387,9 @@ class CompressionInterceptionLogger(CustomLogger):
             return cache[key]
         return f"[compressed content key '{key}' not found]"
 
-    def _extract_retrieval_tool_calls(self, response: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    def _extract_retrieval_tool_calls(
+        self, response: object
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
         if isinstance(response, dict):
             content = response.get("content", [])
         else:
@@ -292,8 +398,8 @@ class CompressionInterceptionLogger(CustomLogger):
         if not isinstance(content, list):
             return [], []
 
-        tool_calls: List[Dict[str, Any]] = []
-        thinking_blocks: List[Dict[str, Any]] = []
+        tool_calls: Final[list[dict[str, object]]] = []
+        thinking_blocks: Final[list[dict[str, object]]] = []
 
         for block in content:
             if isinstance(block, dict):
@@ -340,13 +446,13 @@ class CompressionInterceptionLogger(CustomLogger):
 
         return tool_calls, thinking_blocks
 
-    def _prepare_followup_kwargs(self, kwargs: Dict[str, Any]) -> Dict[str, Any]:
-        internal_keys = {"litellm_logging_obj"}
+    def _prepare_followup_kwargs(self, kwargs: Mapping[str, object]) -> dict[str, object]:
+        internal_keys: Final = {"litellm_logging_obj"}
         return {
             k: v for k, v in kwargs.items() if not k.startswith("_compression_interception") and k not in internal_keys
         }
 
-    def _has_retrieval_tool(self, tools: Any) -> bool:
+    def _has_retrieval_tool(self, tools: object) -> bool:
         if not isinstance(tools, list):
             return False
         for tool in tools:
@@ -362,10 +468,10 @@ class CompressionInterceptionLogger(CustomLogger):
 
     def _merge_tools(
         self,
-        existing_tools: Optional[List[Dict[str, Any]]],
-        compressed_tools: List[Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
-        merged = list(existing_tools or [])
+        existing_tools: Sequence[Mapping[str, object]] | None,
+        compressed_tools: Sequence[Mapping[str, object]],
+    ) -> list[Mapping[str, object]]:
+        merged: Final = list(existing_tools or [])
         if self._has_retrieval_tool(merged):
             return merged
         merged.extend(compressed_tools)

@@ -3,11 +3,16 @@ Utils used for slack alerting
 """
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, Final, cast
+
+from pydantic import TypeAdapter
 
 import litellm
-from litellm.proxy._types import AlertType
+from litellm._logging import verbose_proxy_logger
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.secret_managers.main import get_secret
+from litellm.types.integrations.slack_alerting import AlertType
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _Logging
@@ -17,47 +22,47 @@ else:
     Logging = Any
 
 
+_WEBHOOK_LIST: Final = TypeAdapter(tuple[object, ...])
+
+
+def _resolved_webhook(alert_type: str, webhook: object) -> str:
+    if not isinstance(webhook, str):
+        verbose_proxy_logger.error(
+            "Ignoring a %s Slack webhook in general_settings.alert_to_webhook_url that is not text", alert_type
+        )
+        return ""
+    if "os.environ/" not in webhook:
+        return webhook
+    env_value: Final = get_secret(secret_name=webhook)
+    if isinstance(env_value, str):
+        return env_value
+    verbose_proxy_logger.error(
+        "Ignoring the %s Slack webhook %s in general_settings.alert_to_webhook_url, which is not set",
+        alert_type,
+        webhook,
+    )
+    return ""
+
+
+def _resolved_webhooks(alert_type: str, webhooks: object) -> list[str] | str:
+    if not isinstance(webhooks, list):
+        return _resolved_webhook(alert_type, webhooks)
+    return [_resolved_webhook(alert_type, webhook) for webhook in _WEBHOOK_LIST.validate_python(webhooks)]
+
+
 def process_slack_alerting_variables(
-    alert_to_webhook_url: Optional[Dict[AlertType, Union[List[str], str]]],
-) -> Optional[Dict[AlertType, Union[List[str], str]]]:
-    """
-    process alert_to_webhook_url
-    - check if any urls are set as os.environ/SLACK_WEBHOOK_URL_1 read env var and set the correct value
-    """
+    alert_to_webhook_url: Mapping[AlertType, object] | None,
+) -> dict[AlertType, list[str] | str] | None:
     if alert_to_webhook_url is None:
         return None
-
-    for alert_type, webhook_urls in alert_to_webhook_url.items():
-        if isinstance(webhook_urls, list):
-            _webhook_values: List[str] = []
-            for webhook_url in webhook_urls:
-                if "os.environ/" in webhook_url:
-                    _env_value = get_secret(secret_name=webhook_url)
-                    if not isinstance(_env_value, str):
-                        raise ValueError(f"Invalid webhook url value for: {webhook_url}. Got type={type(_env_value)}")
-                    _webhook_values.append(_env_value)
-                else:
-                    _webhook_values.append(webhook_url)
-
-            alert_to_webhook_url[alert_type] = _webhook_values
-        else:
-            _webhook_value_str: str = webhook_urls
-            if "os.environ/" in webhook_urls:
-                _env_value = get_secret(secret_name=webhook_urls)
-                if not isinstance(_env_value, str):
-                    raise ValueError(f"Invalid webhook url value for: {webhook_urls}. Got type={type(_env_value)}")
-                _webhook_value_str = _env_value
-            else:
-                _webhook_value_str = webhook_urls
-
-            alert_to_webhook_url[alert_type] = _webhook_value_str
-
-    return alert_to_webhook_url
+    return {
+        alert_type: _resolved_webhooks(alert_type, webhooks) for alert_type, webhooks in alert_to_webhook_url.items()
+    }
 
 
-async def _add_langfuse_trace_id_to_alert(
-    request_data: Optional[dict] = None,
-) -> Optional[str]:
+async def add_langfuse_trace_id_to_alert(
+    request_data: dict[str, object] | None = None,
+) -> str | None:
     """
     Returns langfuse trace url
 
@@ -66,25 +71,32 @@ async def _add_langfuse_trace_id_to_alert(
     -> trace_id
     -> litellm_call_id
     """
-    if "langfuse" not in litellm.logging_callback_manager._get_all_callbacks():
+    from litellm.integrations.langfuse.langfuse import LangFuseLogger, resolve_langfuse_host
+
+    callbacks: Final[list[CustomLogger | Callable[..., object] | str]] = (
+        litellm.logging_callback_manager.get_all_callbacks()
+    )
+    if not any(callback == "langfuse" or isinstance(callback, LangFuseLogger) for callback in callbacks):
         return None
-    #########################################################
-    # Only run if langfuse is added as a callback
-    #########################################################
 
-    if request_data is not None and request_data.get("litellm_logging_obj", None) is not None:
-        trace_id: Optional[str] = None
-        litellm_logging_obj: Logging = request_data["litellm_logging_obj"]
+    if request_data is None or request_data.get("litellm_logging_obj", None) is None:
+        return None
 
-        for _ in range(3):
-            trace_id = litellm_logging_obj._get_trace_id(service_name="langfuse")
-            if trace_id is not None:
-                break
-            await asyncio.sleep(3)  # wait 3s before retrying for trace id
-        #########################################################
-        langfuse_object = litellm_logging_obj._get_callback_object(service_name="langfuse")
-        if langfuse_object is not None:
-            base_url = langfuse_object.Langfuse.base_url
-            return f"{base_url}/trace/{trace_id}"
+    litellm_logging_obj: Final = cast(  # cast-ok: logging object crosses the dynamic callback payload boundary
+        Logging, request_data["litellm_logging_obj"]
+    )
+    instance_host: Final = next(
+        (callback.langfuse_host for callback in callbacks if isinstance(callback, LangFuseLogger)), None
+    )
+    host: Final = resolve_langfuse_host(
+        litellm_logging_obj.standard_callback_dynamic_params.get("langfuse_host") or instance_host
+    )
+    for _ in range(3):
+        if (trace_id := litellm_logging_obj.get_trace_id(service_name="langfuse")) is not None:
+            return f"{host}/trace/{trace_id}"
+        await asyncio.sleep(3)  # wait 3s before retrying for trace id
 
     return None
+
+
+_add_langfuse_trace_id_to_alert = add_langfuse_trace_id_to_alert

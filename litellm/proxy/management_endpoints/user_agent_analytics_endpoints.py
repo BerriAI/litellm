@@ -12,45 +12,45 @@ user metrics from tag activity data and return time series for dashboard visuali
 """
 
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import ConfigDict, TypeAdapter
+
+from litellm.types.llms.base import LiteLLMBaseModel
+
+if TYPE_CHECKING:
+    from litellm.proxy.utils import PrismaClient
 
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.repositories.table_repositories import DailyTagSpendRepository
-from litellm.repositories.user_repository import UserRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
 
 # Constants for analytics periods
-MAX_DAYS = 7  # Number of days to show in DAU analytics
-MAX_WEEKS = 7  # Number of weeks to show in WAU analytics
-MAX_MONTHS = 7  # Number of months to show in MAU analytics
-MAX_TAGS = 250  # Maximum number of distinct tags to return
+MAX_DAYS: Final = 7  # Number of days to show in DAU analytics
+MAX_WEEKS: Final = 7  # Number of weeks to show in WAU analytics
+MAX_MONTHS: Final = 7  # Number of months to show in MAU analytics
+MAX_TAGS: Final = 250  # Maximum number of distinct tags to return
 
-router = APIRouter()
+router: Final = APIRouter()
 
 
-class TagActiveUsersResponse(BaseModel):
+class TagActiveUsersResponse(LiteLLMBaseModel):
     """Response for tag active users metrics"""
 
     tag: str
     active_users: int
     date: str  # The specific date or period identifier
-    period_start: Optional[str] = None  # For WAU/MAU, this will be the start of the period
-    period_end: Optional[str] = None  # For WAU/MAU, this will be the end of the period
+    period_start: str | None = None  # For WAU/MAU, this will be the start of the period
+    period_end: str | None = None  # For WAU/MAU, this will be the end of the period
 
 
-class ActiveUsersAnalyticsResponse(BaseModel):
+class ActiveUsersAnalyticsResponse(LiteLLMBaseModel):
     """Response for active users analytics"""
 
-    results: List[TagActiveUsersResponse]
+    results: list[TagActiveUsersResponse]
 
 
-class TagSummaryMetrics(BaseModel):
+class TagSummaryMetrics(LiteLLMBaseModel):
     """Summary metrics for a tag"""
 
     tag: str
@@ -62,30 +62,30 @@ class TagSummaryMetrics(BaseModel):
     total_spend: float
 
 
-class TagSummaryResponse(BaseModel):
+class TagSummaryResponse(LiteLLMBaseModel):
     """Response for tag summary analytics"""
 
-    results: List[TagSummaryMetrics]
+    results: list[TagSummaryMetrics]
 
 
-class DistinctTagResponse(BaseModel):
+class DistinctTagResponse(LiteLLMBaseModel):
     """Response for distinct user agent tags"""
 
     tag: str
 
 
-class DistinctTagsResponse(BaseModel):
+class DistinctTagsResponse(LiteLLMBaseModel):
     """Response for all distinct user agent tags"""
 
-    results: List[DistinctTagResponse]
+    results: list[DistinctTagResponse]
 
 
-class PerUserMetrics(BaseModel):
+class PerUserMetrics(LiteLLMBaseModel):
     """Metrics for individual user"""
 
     user_id: str
-    user_email: Optional[str] = None
-    user_agent: Optional[str] = None
+    user_email: str | None = None
+    user_agent: str | None = None
     successful_requests: int = 0
     failed_requests: int = 0
     total_requests: int = 0
@@ -93,14 +93,85 @@ class PerUserMetrics(BaseModel):
     spend: float = 0.0
 
 
-class PerUserAnalyticsResponse(BaseModel):
+class PerUserAnalyticsResponse(LiteLLMBaseModel):
     """Response for per-user analytics"""
 
-    results: List[PerUserMetrics]
+    results: list[PerUserMetrics]
     total_count: int
     page: int
     page_size: int
     total_pages: int
+
+
+class _DistinctTagRow(LiteLLMBaseModel):
+    tag: str
+
+
+class _ActiveUsersRow(LiteLLMBaseModel):
+    tag: str
+    active_users: int
+    date: str
+    period_start: str | None = None
+    period_end: str | None = None
+
+
+class _TagSummaryRow(LiteLLMBaseModel):
+    tag: str
+    unique_users: int | None = None
+    total_requests: float | int | str | None = None
+    successful_requests: float | int | str | None = None
+    failed_requests: float | int | str | None = None
+    total_tokens: float | int | str | None = None
+    total_spend: float | int | str | None = None
+
+
+class _PerUserRow(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    user_id: str
+    user_email: str | None = None
+    user_agent: str | None = None
+    successful_requests: float | int | str | None = None
+    failed_requests: float | int | str | None = None
+    total_requests: float | int | str | None = None
+    total_tokens: float | int | str | None = None
+    spend: float | int | str | None = None
+
+
+_DISTINCT_TAG_ROWS: Final = TypeAdapter(list[_DistinctTagRow])
+_ACTIVE_USERS_ROWS: Final = TypeAdapter(list[_ActiveUsersRow])
+_TAG_SUMMARY_ROWS: Final = TypeAdapter(list[_TagSummaryRow])
+_PER_USER_ROWS: Final = TypeAdapter(list[_PerUserRow])
+
+_USER_TOTALS: Final = """
+    SELECT
+        vt.user_id,
+        SUM(rollup.successful_requests) AS successful_requests,
+        SUM(rollup.failed_requests) AS failed_requests,
+        SUM(rollup.api_requests) AS total_requests,
+        SUM(rollup.prompt_tokens + rollup.completion_tokens) AS total_tokens,
+        SUM(rollup.spend) AS spend
+    FROM {rollup}
+    JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
+    WHERE rollup.date >= $1 AND rollup.date <= $2 AND vt.user_id IS NOT NULL AND vt.user_id <> ''{tag_condition}
+    GROUP BY vt.user_id
+"""
+
+
+def _per_user_tag_condition(tag_filter: str | None, tag_filters: list[str] | None) -> tuple[str | None, list[str]]:
+    if tag_filters:
+        return "(" + " OR ".join(
+            f"rollup.tag = ${index}" for index in range(3, 3 + len(tag_filters))
+        ) + ")", tag_filters
+    if tag_filter:
+        return "strpos(rollup.tag, $3) > 0", [tag_filter]
+    return None, []
+
+
+async def _query_raw(prisma_client: "PrismaClient", sql_query: str, *params: object) -> object:
+    from litellm.proxy.utils import query_raw_rows
+
+    return await query_raw_rows(prisma_client.db, sql_query, *params)
 
 
 @router.get(
@@ -130,7 +201,7 @@ async def get_distinct_user_agent_tags(
         )
 
     try:
-        sql_query = f"""
+        sql_query: Final = f"""
         SELECT 
             dts.tag,
             COUNT(*) as usage_count
@@ -141,16 +212,16 @@ async def get_distinct_user_agent_tags(
         LIMIT {MAX_TAGS}
         """
 
-        db_response = await prisma_client.db.query_raw(sql_query)
+        db_response: Final = _DISTINCT_TAG_ROWS.validate_python(await _query_raw(prisma_client, sql_query))
 
-        results = [DistinctTagResponse(tag=row["tag"]) for row in db_response]
+        results: Final = [DistinctTagResponse(tag=row.tag) for row in db_response]
 
         return DistinctTagsResponse(results=results)
 
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch distinct user agent tags: {str(e)}",
+            detail=f"Failed to fetch distinct user agent tags: {e}",
         )
 
 
@@ -161,11 +232,11 @@ async def get_distinct_user_agent_tags(
     dependencies=[Depends(user_api_key_auth)],
 )
 async def get_daily_active_users(
-    tag_filter: Optional[str] = Query(
+    tag_filter: str | None = Query(
         default=None,
         description="Filter by specific tag (optional)",
     ),
-    tag_filters: Optional[List[str]] = Query(
+    tag_filters: list[str] | None = Query(
         default=None,
         description="Filter by multiple specific tags (optional, takes precedence over tag_filter)",
     ),
@@ -197,19 +268,19 @@ async def get_daily_active_users(
         from datetime import timezone
 
         end_dt = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        end_date = end_dt.strftime("%Y-%m-%d")
+        end_date: Final = end_dt.strftime("%Y-%m-%d")
 
         # Calculate date range (last MAX_DAYS days)
-        start_dt = end_dt - timedelta(days=MAX_DAYS)
-        start_date = start_dt.strftime("%Y-%m-%d")
+        start_dt: Final = end_dt - timedelta(days=MAX_DAYS)
+        start_date: Final = start_dt.strftime("%Y-%m-%d")
 
         # Build SQL query with optional tag filter(s)
         where_clause = "WHERE dts.date >= $1 AND dts.date <= $2 AND vt.user_id IS NOT NULL"
-        params = [start_date, end_date]
+        params: Final = [start_date, end_date]
 
         # Handle multiple tag filters (takes precedence over single tag filter)
         if tag_filters and len(tag_filters) > 0:
-            tag_conditions = []
+            tag_conditions: Final[list[str]] = []
             for i, tag in enumerate(tag_filters):
                 param_index = len(params) + 1
                 tag_conditions.append(f"dts.tag = ${param_index}")
@@ -219,7 +290,7 @@ async def get_daily_active_users(
             where_clause += " AND dts.tag ILIKE $3"
             params.append(f"%{tag_filter}%")
 
-        sql_query = f"""
+        sql_query: Final = f"""
         SELECT 
             dts.tag,
             dts.date,
@@ -231,11 +302,10 @@ async def get_daily_active_users(
         ORDER BY dts.date DESC, active_users DESC
         """
 
-        db_response = await prisma_client.db.query_raw(sql_query, *params)
+        db_response: Final = _ACTIVE_USERS_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
 
-        results = [
-            TagActiveUsersResponse(tag=row["tag"], active_users=row["active_users"], date=row["date"])
-            for row in db_response
+        results: Final = [
+            TagActiveUsersResponse(tag=row.tag, active_users=row.active_users, date=row.date) for row in db_response
         ]
 
         return ActiveUsersAnalyticsResponse(results=results)
@@ -243,7 +313,7 @@ async def get_daily_active_users(
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch DAU analytics: {str(e)}",
+            detail=f"Failed to fetch DAU analytics: {e}",
         )
 
 
@@ -254,11 +324,11 @@ async def get_daily_active_users(
     dependencies=[Depends(user_api_key_auth)],
 )
 async def get_weekly_active_users(
-    tag_filter: Optional[str] = Query(
+    tag_filter: str | None = Query(
         default=None,
         description="Filter by specific tag (optional)",
     ),
-    tag_filters: Optional[List[str]] = Query(
+    tag_filters: list[str] | None = Query(
         default=None,
         description="Filter by multiple specific tags (optional, takes precedence over tag_filter)",
     ),
@@ -294,20 +364,20 @@ async def get_weekly_active_users(
         from datetime import timezone
 
         end_dt = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        end_date = end_dt.strftime("%Y-%m-%d")
+        end_date: Final = end_dt.strftime("%Y-%m-%d")
 
         # Calculate date range for all weeks (49 days total)
         # Start from 48 days before end_date to cover exactly MAX_WEEKS complete weeks
-        start_dt = end_dt - timedelta(days=(MAX_WEEKS * 7 - 1))  # MAX_WEEKS weeks * 7 days - 1
-        start_date = start_dt.strftime("%Y-%m-%d")
+        start_dt: Final = end_dt - timedelta(days=(MAX_WEEKS * 7 - 1))  # MAX_WEEKS weeks * 7 days - 1
+        start_date: Final = start_dt.strftime("%Y-%m-%d")
 
         # Build SQL query with optional tag filter(s)
         where_clause = "WHERE dts.date >= $1 AND dts.date <= $2 AND vt.user_id IS NOT NULL"
-        params = [start_date, end_date]
+        params: Final = [start_date, end_date]
 
         # Handle multiple tag filters (takes precedence over single tag filter)
         if tag_filters and len(tag_filters) > 0:
-            tag_conditions = []
+            tag_conditions: Final[list[str]] = []
             for i, tag in enumerate(tag_filters):
                 param_index = len(params) + 1
                 tag_conditions.append(f"dts.tag = ${param_index}")
@@ -318,7 +388,7 @@ async def get_weekly_active_users(
             params.append(f"%{tag_filter}%")
 
         # Use window function to group by weeks with clear week numbering
-        sql_query = f"""
+        sql_query: Final = f"""
         WITH weekly_data AS (
             SELECT 
                 dts.tag,
@@ -346,15 +416,15 @@ async def get_weekly_active_users(
         ORDER BY week_offset DESC, active_users DESC
         """
 
-        db_response = await prisma_client.db.query_raw(sql_query, *params)
+        db_response: Final = _ACTIVE_USERS_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
 
-        results = [
+        results: Final = [
             TagActiveUsersResponse(
-                tag=row["tag"],
-                active_users=row["active_users"],
-                date=row["date"],  # This will be "Week 1 (Jan 15)", "Week 2 (Jan 8)", etc.
-                period_start=row["period_start"],
-                period_end=row["period_end"],
+                tag=row.tag,
+                active_users=row.active_users,
+                date=row.date,  # This will be "Week 1 (Jan 15)", "Week 2 (Jan 8)", etc.
+                period_start=row.period_start,
+                period_end=row.period_end,
             )
             for row in db_response
         ]
@@ -364,7 +434,7 @@ async def get_weekly_active_users(
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch WAU analytics: {str(e)}",
+            detail=f"Failed to fetch WAU analytics: {e}",
         )
 
 
@@ -375,11 +445,11 @@ async def get_weekly_active_users(
     dependencies=[Depends(user_api_key_auth)],
 )
 async def get_monthly_active_users(
-    tag_filter: Optional[str] = Query(
+    tag_filter: str | None = Query(
         default=None,
         description="Filter by specific tag (optional)",
     ),
-    tag_filters: Optional[List[str]] = Query(
+    tag_filters: list[str] | None = Query(
         default=None,
         description="Filter by multiple specific tags (optional, takes precedence over tag_filter)",
     ),
@@ -415,20 +485,20 @@ async def get_monthly_active_users(
         from datetime import timezone
 
         end_dt = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        end_date = end_dt.strftime("%Y-%m-%d")
+        end_date: Final = end_dt.strftime("%Y-%m-%d")
 
         # Calculate date range for all months (210 days total)
         # Start from 209 days before end_date to cover exactly MAX_MONTHS complete months
-        start_dt = end_dt - timedelta(days=(MAX_MONTHS * 30 - 1))  # MAX_MONTHS months * 30 days - 1
-        start_date = start_dt.strftime("%Y-%m-%d")
+        start_dt: Final = end_dt - timedelta(days=(MAX_MONTHS * 30 - 1))  # MAX_MONTHS months * 30 days - 1
+        start_date: Final = start_dt.strftime("%Y-%m-%d")
 
         # Build SQL query with optional tag filter(s)
         where_clause = "WHERE dts.date >= $1 AND dts.date <= $2 AND vt.user_id IS NOT NULL"
-        params = [start_date, end_date]
+        params: Final = [start_date, end_date]
 
         # Handle multiple tag filters (takes precedence over single tag filter)
         if tag_filters and len(tag_filters) > 0:
-            tag_conditions = []
+            tag_conditions: Final[list[str]] = []
             for i, tag in enumerate(tag_filters):
                 param_index = len(params) + 1
                 tag_conditions.append(f"dts.tag = ${param_index}")
@@ -439,7 +509,7 @@ async def get_monthly_active_users(
             params.append(f"%{tag_filter}%")
 
         # Use window function to group by months (30-day periods) with clear month numbering
-        sql_query = f"""
+        sql_query: Final = f"""
         WITH monthly_data AS (
             SELECT 
                 dts.tag,
@@ -467,15 +537,15 @@ async def get_monthly_active_users(
         ORDER BY month_offset DESC, active_users DESC
         """
 
-        db_response = await prisma_client.db.query_raw(sql_query, *params)
+        db_response: Final = _ACTIVE_USERS_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
 
-        results = [
+        results: Final = [
             TagActiveUsersResponse(
-                tag=row["tag"],
-                active_users=row["active_users"],
-                date=row["date"],  # This will be "Month 1 (Jan)", "Month 2 (Dec)", etc.
-                period_start=row["period_start"],
-                period_end=row["period_end"],
+                tag=row.tag,
+                active_users=row.active_users,
+                date=row.date,  # This will be "Month 1 (Jan)", "Month 2 (Dec)", etc.
+                period_start=row.period_start,
+                period_end=row.period_end,
             )
             for row in db_response
         ]
@@ -485,7 +555,7 @@ async def get_monthly_active_users(
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch MAU analytics: {str(e)}",
+            detail=f"Failed to fetch MAU analytics: {e}",
         )
 
 
@@ -498,11 +568,11 @@ async def get_monthly_active_users(
 async def get_tag_summary(
     start_date: str = Query(description="Start date in YYYY-MM-DD format"),
     end_date: str = Query(description="End date in YYYY-MM-DD format"),
-    tag_filter: Optional[str] = Query(
+    tag_filter: str | None = Query(
         default=None,
         description="Filter by specific tag (optional)",
     ),
-    tag_filters: Optional[List[str]] = Query(
+    tag_filters: list[str] | None = Query(
         default=None,
         description="Filter by multiple specific tags (optional, takes precedence over tag_filter)",
     ),
@@ -535,11 +605,11 @@ async def get_tag_summary(
 
         # Build SQL query with optional tag filter(s)
         where_clause = "WHERE dts.date >= $1 AND dts.date <= $2"
-        params = [start_date, end_date]
+        params: Final = [start_date, end_date]
 
         # Handle multiple tag filters (takes precedence over single tag filter)
         if tag_filters and len(tag_filters) > 0:
-            tag_conditions = []
+            tag_conditions: Final[list[str]] = []
             for i, tag in enumerate(tag_filters):
                 param_index = len(params) + 1
                 tag_conditions.append(f"dts.tag = ${param_index}")
@@ -549,7 +619,7 @@ async def get_tag_summary(
             where_clause += " AND dts.tag ILIKE $3"
             params.append(f"%{tag_filter}%")
 
-        sql_query = f"""
+        sql_query: Final = f"""
         SELECT 
             dts.tag,
             COUNT(DISTINCT vt.user_id) as unique_users,
@@ -565,17 +635,17 @@ async def get_tag_summary(
         ORDER BY total_requests DESC
         """
 
-        db_response = await prisma_client.db.query_raw(sql_query, *params)
+        db_response: Final = _TAG_SUMMARY_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
 
-        results = [
+        results: Final = [
             TagSummaryMetrics(
-                tag=row["tag"],
-                unique_users=row["unique_users"] or 0,
-                total_requests=int(row["total_requests"] or 0),
-                successful_requests=int(row["successful_requests"] or 0),
-                failed_requests=int(row["failed_requests"] or 0),
-                total_tokens=int(row["total_tokens"] or 0),
-                total_spend=float(row["total_spend"] or 0.0),
+                tag=row.tag,
+                unique_users=row.unique_users or 0,
+                total_requests=int(row.total_requests or 0),
+                successful_requests=int(row.successful_requests or 0),
+                failed_requests=int(row.failed_requests or 0),
+                total_tokens=int(row.total_tokens or 0),
+                total_spend=float(row.total_spend or 0.0),
             )
             for row in db_response
         ]
@@ -585,12 +655,12 @@ async def get_tag_summary(
     except ValueError as e:
         raise HTTPException(
             status_code=400,
-            detail=f"Invalid date format. Use YYYY-MM-DD: {str(e)}",
+            detail=f"Invalid date format. Use YYYY-MM-DD: {e}",
         )
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch tag summary analytics: {str(e)}",
+            detail=f"Failed to fetch tag summary analytics: {e}",
         )
 
 
@@ -601,11 +671,11 @@ async def get_tag_summary(
     dependencies=[Depends(user_api_key_auth)],
 )
 async def get_per_user_analytics(
-    tag_filter: Optional[str] = Query(
+    tag_filter: str | None = Query(
         default=None,
         description="Filter by specific tag (optional)",
     ),
-    tag_filters: Optional[List[str]] = Query(
+    tag_filters: list[str] | None = Query(
         default=None,
         description="Filter by multiple specific tags (optional, takes precedence over tag_filter)",
     ),
@@ -616,8 +686,10 @@ async def get_per_user_analytics(
     """
     Get per-user analytics including successful requests, tokens, and spend by individual users.
 
-    This endpoint provides usage metrics broken down by individual users based on their
-    tag activity during the last 30 days ending on UTC today + 1 day.
+    This endpoint provides usage metrics broken down by individual users during the last 30 days
+    ending on UTC today + 1 day. Without a tag filter each request is counted once. With a tag
+    filter a request is counted once per selected tag it carries, since the daily tag rollup
+    keeps no per-request data.
 
     Args:
         tag_filter: Optional filter to specific tag (legacy)
@@ -641,93 +713,68 @@ async def get_per_user_analytics(
         from datetime import timezone
 
         end_dt = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        end_date = end_dt.strftime("%Y-%m-%d")
+        end_date: Final = end_dt.strftime("%Y-%m-%d")
 
         # Calculate date range (last 30 days)
-        start_dt = end_dt - timedelta(days=30)
-        start_date = start_dt.strftime("%Y-%m-%d")
+        start_dt: Final = end_dt - timedelta(days=30)
+        start_date: Final = start_dt.strftime("%Y-%m-%d")
 
-        # Build where clause with date range
-        where_clause: Dict[str, Any] = {"date": {"gte": start_date, "lte": end_date}}
+        tag_condition, tag_params = _per_user_tag_condition(tag_filter, tag_filters)
+        params: Final = [start_date, end_date, *tag_params]
 
-        # Add tag filtering if provided
-        if tag_filters and len(tag_filters) > 0:
-            where_clause["tag"] = {"in": tag_filters}
-        elif tag_filter:
-            where_clause["tag"] = {"contains": tag_filter}
+        user_totals: Final = (
+            _USER_TOTALS.format(rollup='"LiteLLM_DailyUserSpend" rollup', tag_condition="")
+            if tag_condition is None
+            else _USER_TOTALS.format(rollup='"LiteLLM_DailyTagSpend" rollup', tag_condition=f" AND {tag_condition}")
+        )
+        sql_query: Final = f"""
+        WITH user_totals AS ({user_totals}),
+        top_tag AS (
+            SELECT DISTINCT ON (vt.user_id) vt.user_id, rollup.tag
+            FROM "LiteLLM_DailyTagSpend" rollup
+            JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
+            WHERE rollup.date >= $1 AND rollup.date <= $2 AND {tag_condition or "rollup.tag LIKE 'User-Agent:%'"}
+            GROUP BY vt.user_id, rollup.tag
+            ORDER BY vt.user_id, SUM(rollup.api_requests) DESC, rollup.tag
+        )
+        SELECT
+            ut.user_id,
+            u.user_email,
+            tt.tag AS user_agent,
+            ut.successful_requests,
+            ut.failed_requests,
+            ut.total_requests,
+            ut.total_tokens,
+            ut.spend
+        FROM user_totals ut
+        LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = ut.user_id
+        JOIN top_tag tt ON tt.user_id = ut.user_id
+        """
 
-        # Get all tag records in the date range with optional tag filtering
-        tag_records = await DailyTagSpendRepository(prisma_client).table.find_many(where=where_clause)
+        db_response: Final = _PER_USER_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
 
-        # Get unique api_keys
-        api_keys = set(record.api_key for record in tag_records if record.api_key)
-
-        if not api_keys:
-            return PerUserAnalyticsResponse(
-                results=[],
-                total_count=0,
-                page=page,
-                page_size=page_size,
-                total_pages=0,
+        user_metrics: Final = [
+            PerUserMetrics(
+                user_id=row.user_id,
+                user_email=row.user_email,
+                user_agent=row.user_agent,
+                successful_requests=int(row.successful_requests or 0),
+                failed_requests=int(row.failed_requests or 0),
+                total_requests=int(row.total_requests or 0),
+                total_tokens=int(row.total_tokens or 0),
+                spend=float(row.spend or 0.0),
             )
+            for row in db_response
+        ]
 
-        # Lookup user_id for each api_key
-        api_key_records = await VerificationTokenRepository(prisma_client).table.find_many(
-            where={"token": {"in": list(api_keys)}}
-        )
-
-        # Create mapping from api_key to user_id
-        api_key_to_user_id = {record.token: record.user_id for record in api_key_records if record.user_id}
-
-        # Get user emails for the user_ids
-        user_ids = list(set(api_key_to_user_id.values()))
-        user_records = await UserRepository(prisma_client).table.find_many(where={"user_id": {"in": user_ids}})
-
-        # Create mapping from user_id to user_email
-        user_id_to_email = {record.user_id: record.user_email for record in user_records}
-
-        # Aggregate metrics by user
-        user_metrics: Dict[str, PerUserMetrics] = {}
-
-        for record in tag_records:
-            if record.api_key in api_key_to_user_id:
-                user_id = api_key_to_user_id[record.api_key]
-                tag = record.tag  # Use the full tag as user_agent
-
-                if user_id not in user_metrics:
-                    user_metrics[user_id] = PerUserMetrics(
-                        user_id=user_id,
-                        user_email=user_id_to_email.get(user_id),
-                        user_agent=tag,
-                    )
-                else:
-                    # If tag is different, keep the first one or prioritize certain ones
-                    if tag and not user_metrics[user_id].user_agent:
-                        user_metrics[user_id].user_agent = tag
-
-                # Aggregate metrics
-                user_metrics[user_id].successful_requests += record.successful_requests or 0
-                user_metrics[user_id].failed_requests += record.failed_requests or 0
-                user_metrics[user_id].total_requests += record.api_requests or 0
-                # Calculate total_tokens from prompt_tokens + completion_tokens
-                prompt_tokens = record.prompt_tokens or 0
-                completion_tokens = record.completion_tokens or 0
-                user_metrics[user_id].total_tokens += int(prompt_tokens + completion_tokens)
-                user_metrics[user_id].spend += record.spend or 0.0
-
-        # Convert to list and sort by successful requests (descending)
-        results = sorted(
-            list(user_metrics.values()),
-            key=lambda x: x.successful_requests,
-            reverse=True,
-        )
+        results: Final = sorted(user_metrics, key=lambda x: (-x.successful_requests, x.user_id))
 
         # Apply pagination
-        total_count = len(results)
-        total_pages = (total_count + page_size - 1) // page_size
-        start_idx = (page - 1) * page_size
-        end_idx = start_idx + page_size
-        paginated_results = results[start_idx:end_idx]
+        total_count: Final = len(results)
+        total_pages: Final = (total_count + page_size - 1) // page_size
+        start_idx: Final = (page - 1) * page_size
+        end_idx: Final = start_idx + page_size
+        paginated_results: Final = results[start_idx:end_idx]
 
         return PerUserAnalyticsResponse(
             results=paginated_results,
@@ -740,5 +787,5 @@ async def get_per_user_analytics(
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=f"Failed to fetch per-user analytics: {str(e)}",
+            detail=f"Failed to fetch per-user analytics: {e}",
         )
