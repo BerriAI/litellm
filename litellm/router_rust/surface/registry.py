@@ -1245,7 +1245,11 @@ class HostRegistry(HostModelInfo):
     async def _arefresh_deployment_model_info(
         self, raw_deployment: Mapping[str, object], *, client: "AsyncHTTPHandler | None"
     ) -> bool:
+        from litellm.utils import names_unloaded_credential
+
         deployment: Final = Deployment.model_validate(raw_deployment)
+        if names_unloaded_credential(deployment.litellm_params.model_dump(exclude_none=True)):
+            return False
         params: Final = LiteLLM_Params.model_validate(
             MappingProxyType(
                 {

@@ -136,6 +136,49 @@ async def test_discovered_limits_survive_deployment_growth_and_removal(
     publish(litellm.model_cost)
 
 
+async def test_limits_refresh_skips_a_deployment_naming_an_unloaded_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    monkeypatch.setenv("HOSTED_VLLM_API_KEY", "proxy-env-key")
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "misnamed",
+                "litellm_params": {
+                    "model": "hosted_vllm/local-model",
+                    "api_base": "https://misnamed.test/v1",
+                    "litellm_credential_name": "not-loaded",
+                },
+                "model_info": {"id": "misnamed"},
+            },
+            {
+                "model_name": "loaded",
+                "litellm_params": {
+                    "model": "hosted_vllm/local-model",
+                    "api_base": "https://loaded.test/v1",
+                    "api_key": "loaded-key",
+                },
+                "model_info": {"id": "loaded"},
+            },
+        ]
+    )
+    seen: Final[queue.SimpleQueue[tuple[str, str | None]]] = queue.SimpleQueue()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.put((request.url.host, request.headers.get("authorization")))
+        return httpx.Response(200, json={"data": [{"id": "local-model", "max_model_len": 4096}]})
+
+    handler: Final = AsyncHTTPHandler()
+    await handler.client.aclose()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+        handler.client = client
+        await router.arefresh_model_info(client=handler)
+    sent: Final = tuple(seen.get_nowait() for _ in range(seen.qsize()))
+    assert ("loaded.test", "Bearer loaded-key") in sent
+    assert all(host != "misnamed.test" for host, _ in sent)
+    assert router.get_configured_token_limits("misnamed") != (4096, 4096)
+    publish(litellm.model_cost)
+
+
 async def test_discovery_discards_metadata_for_a_replaced_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
     router: Final = Router(

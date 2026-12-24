@@ -36,7 +36,12 @@ import litellm
 from litellm._logging import LevelRoutingStreamHandler
 from litellm.caching.caching import DualCache
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
-from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, ModifyResponseException
+from litellm.exceptions import (
+    BlockedPiiEntityError,
+    GuardrailRaisedException,
+    ModifyResponseException,
+    UnloadedCredentialError,
+)
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prometheus import PrometheusLogger
@@ -5875,6 +5880,7 @@ class TestAnthropicPassthroughVirtualKeyLeak:
         authenticated: UserAPIKeyAuth | None = None,
         master_key: str | None = SHARED_MASTER_KEY,
         proxy_api_key: str | None = None,
+        llm_router: litellm.Router | None = None,
     ) -> tuple[HTTPException | None, dict | None]:
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import HttpPassThroughEndpointHelpers
         from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import (
@@ -5910,7 +5916,7 @@ class TestAnthropicPassthroughVirtualKeyLeak:
             return AsyncMock(return_value={"status": "success"})
 
         module = "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints"
-        monkeypatch.setattr(f"{module}.passthrough_endpoint_router", PassthroughEndpointRouter(lambda: None))
+        monkeypatch.setattr(f"{module}.passthrough_endpoint_router", PassthroughEndpointRouter(lambda: llm_router))
         raised: HTTPException | None = None
         with (
             mock.patch(f"{module}.create_pass_through_route", side_effect=fake_create_pass_through_route),
@@ -6006,6 +6012,52 @@ class TestAnthropicPassthroughVirtualKeyLeak:
         )
         assert forwarded is not None
         assert forwarded.get(header.decode()) == value.decode()
+
+    @staticmethod
+    def _router_with_unloaded_pass_through_credential() -> litellm.Router:
+        return litellm.Router(
+            model_list=[
+                {
+                    "model_name": "claude",
+                    "litellm_params": {
+                        "model": "anthropic/claude-sonnet-5-6",
+                        "litellm_credential_name": "not-loaded",
+                        "use_in_pass_through": True,
+                    },
+                }
+            ]
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_callers_own_anthropic_key_forwards_when_the_pass_through_credential_is_not_loaded(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+        monkeypatch.setattr("litellm.proxy.proxy_server.user_custom_auth", None)
+        raised, forwarded = await self._run(
+            monkeypatch,
+            [(b"x-api-key", b"sk-ant-api03-callers-own-key"), (b"content-type", b"application/json")],
+            authenticated=UserAPIKeyAuth(
+                api_key="sk-ant-api03-callers-own-key", user_role=LitellmUserRoles.INTERNAL_USER
+            ),
+            master_key=None,
+            proxy_api_key=self.PROXY_KEY,
+            llm_router=self._router_with_unloaded_pass_through_credential(),
+        )
+        assert raised is None
+        assert forwarded is not None
+        assert forwarded.get("x-api-key") == "sk-ant-api03-callers-own-key"
+        assert self.PROXY_KEY not in self._blob(forwarded)
+
+    @pytest.mark.asyncio
+    async def test_a_virtual_key_caller_is_refused_naming_the_unloaded_pass_through_credential(self, monkeypatch):
+        with pytest.raises(UnloadedCredentialError, match="No credential named 'not-loaded' is loaded"):
+            await self._run(
+                monkeypatch,
+                [(b"authorization", f"Bearer {self.VKEY}".encode()), (b"content-type", b"application/json")],
+                proxy_api_key=self.PROXY_KEY,
+                llm_router=self._router_with_unloaded_pass_through_credential(),
+            )
 
     @pytest.mark.asyncio
     async def test_without_a_master_key_a_custom_auth_credential_is_still_stripped(self, monkeypatch):

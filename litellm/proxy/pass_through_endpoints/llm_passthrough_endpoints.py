@@ -64,6 +64,7 @@ from litellm.exceptions import (
     BlockedPiiEntityError,
     GuardrailRaisedException,
     ServiceUnavailableError,
+    UnloadedCredentialError,
 )
 from litellm.integrations.custom_guardrail import guardrail_request_data_with_streaming, is_guardrail_intervention
 from litellm.litellm_core_utils.aws_partition import get_aws_dns_suffix
@@ -1631,7 +1632,7 @@ async def anthropic_proxy_route(
     )
 
     ## CREATE PASS-THROUGH
-    auth_header: Final = await anthropic_route_auth_header()
+    auth_header: Final = await anthropic_route_auth_header(request, user_api_key_dict)
     endpoint_func: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(updated_url),
@@ -3713,13 +3714,29 @@ async def _forwarded_headers_for_credentialless_vertex_passthrough(
     return forwarded
 
 
-async def anthropic_route_auth_header() -> Mapping[str, str] | None:
-    credential: Final = passthrough_endpoint_router.get_credentials(custom_llm_provider="anthropic", region_name=None)
+async def anthropic_route_auth_header(request: Request, user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str] | None:
+    try:
+        credential: Final = passthrough_endpoint_router.get_credentials(
+            custom_llm_provider="anthropic", region_name=None
+        )
+    except UnloadedCredentialError:
+        if await _caller_sends_anthropic_credential(request, user_api_key_dict):
+            return None
+        raise
     return await AnthropicModelInfo.aget_auth_header(credential or None, allow_workload_identity=True)
 
 
+async def _caller_sends_anthropic_credential(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    caller_headers: Final = await caller_headers_without_litellm_secrets(
+        request, user_api_key_dict, _HEADERS_NEVER_FORWARDED_TO_ANTHROPIC
+    )
+    return not _ANTHROPIC_UPSTREAM_CREDENTIAL_HEADERS.isdisjoint(caller_headers)
+
+
 async def anthropic_route_uses_client_oauth(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
-    await _upstream_headers_for_anthropic_route(request, user_api_key_dict, await anthropic_route_auth_header())
+    await _upstream_headers_for_anthropic_route(
+        request, user_api_key_dict, await anthropic_route_auth_header(request, user_api_key_dict)
+    )
     return getattr(request.state, ANTHROPIC_CLIENT_OAUTH_STATE_KEY, False) is True
 
 
