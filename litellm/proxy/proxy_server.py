@@ -6563,6 +6563,7 @@ class ProxyConfig:
         self._bucket_config_read: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
+        self._db_credential_names: frozenset[str] = frozenset()
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
@@ -9958,7 +9959,8 @@ class ProxyConfig:
         changed_credentials: Final = tuple(
             credential
             for credential in upload.credentials
-            if live_credentials.get(credential.credential_name) != credential
+            if credential.credential_name not in self._db_credential_names
+            and live_credentials.get(credential.credential_name) != credential
         )
         if changed_credentials:
             CredentialAccessor.upsert_credentials(list(changed_credentials))
@@ -10101,8 +10103,10 @@ class ProxyConfig:
 
     def _remove_credentials_dropped_by(self, upload: _BucketConfigUpload, router: Router) -> None:
         dropped: Final = (
-            _credential_names_in(self._bucket_config_accepted) | self._bucket_credentials_kept_in_use
-        ) - frozenset(credential.credential_name for credential in upload.credentials)
+            (_credential_names_in(self._bucket_config_accepted) | self._bucket_credentials_kept_in_use)
+            - frozenset(credential.credential_name for credential in upload.credentials)
+            - self._db_credential_names
+        )
         still_used: Final = (dropped & _credential_names_used_by(router)) if dropped else frozenset[str]()
         self._bucket_credentials_kept_in_use = still_used
         if not dropped:
@@ -11308,6 +11312,7 @@ class ProxyConfig:
         try:
             stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
             decrypted: Final = [self.decrypt_credentials(cred) for cred in stored]
+            self._db_credential_names = frozenset(credential.credential_name for credential in decrypted)
             await self.delete_credentials(decrypted)  # delete credentials that are not in the all-up list
             credentials: Final = list(await asyncio.to_thread(resolved_credentials, decrypted))
             CredentialAccessor.upsert_credentials(credentials)  # upsert credentials that are in the all-up list

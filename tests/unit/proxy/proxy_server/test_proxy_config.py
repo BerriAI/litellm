@@ -3273,6 +3273,39 @@ async def test_bucket_config_reload_keeps_sending_the_old_key_when_the_router_re
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edited_credential_list",
+    [[{**_LUNA_CREDENTIAL, "credential_values": {"api_key": "luna-file-key-edited"}}], []],
+    ids=["file-copy-edited", "file-copy-dropped"],
+)
+async def test_bucket_config_reload_keeps_sending_the_key_the_db_stores_for_a_credential_the_file_also_names(
+    monkeypatch: pytest.MonkeyPatch, edited_credential_list: Sequence[Mapping[str, object]]
+) -> None:
+    with _luna_upstream() as (api_base, authorizations):
+        vault_model: Final = {
+            "model_name": "luna-vault",
+            "litellm_params": {
+                "model": "openai/gpt-6-luna",
+                "api_base": api_base,
+                "litellm_credential_name": "luna-vault",
+            },
+        }
+        bucket: Final = _FakeBucket({"credential_list": [dict(_LUNA_CREDENTIAL)], "model_list": [vault_model]})
+        proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
+        monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
+        stored_in_db: Final = _fake_prisma_with_encrypted_credential("luna-vault", "luna-db-key")
+        await proxy_config.get_credentials(prisma_client=stored_in_db)
+        bucket.config = {"credential_list": edited_credential_list, "model_list": [vault_model, _luna_entry("luna-new")]}
+
+        await proxy_config.reload_bucket_config_models()
+        await router.acompletion(model="luna-vault", messages=list(_HI))
+
+    assert authorizations == ["Bearer luna-db-key"]
+    assert _model_names(router) == {"luna-vault", "luna-new"}
+
+
+@pytest.mark.asyncio
 async def test_db_credential_refresh_keeps_a_credential_the_bucket_reload_kept_for_a_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
