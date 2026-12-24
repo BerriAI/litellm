@@ -661,6 +661,7 @@ def test_a_fork_is_refused_once_its_model_is_at_the_keys_model_budget(
         proxy_server.model_max_budget_limiter.dual_cache.delete_cache(spend_key)
 
     assert (response.status_code == 400) is refused, response.text
+    assert ("Budget exceeded for model=live-group, so this session cannot be forked" in response.text) is refused
     assert fork.called is not refused
     assert (started_sidebands == []) is refused
 
@@ -828,3 +829,18 @@ def test_a_stored_websocket_session_whose_routing_lookup_fails_still_runs_withou
 
     assert connector.urls == ["wss://api.openai.com/v1/live/sessions"]
     assert started["session"] == json.loads(_STARTED)["session"]
+
+
+def test_a_stored_websocket_session_opened_through_a_key_alias_gets_a_token_for_its_target_group(
+    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _relay_through(monkeypatch, (_STARTED,))
+    aliased: Final = _OWNER.model_copy(update={"aliases": {"my-live": "live-group"}})
+
+    with client_for(aliased).websocket_connect("/v1/live/sessions") as socket:
+        socket.send_json({"type": "session.start", "session": {"model": "my-live", "store": True}})
+        started: Final = socket.receive_json()
+
+    opened: Final = _usable_session(started["session"]["litellm_session_id"], aliased, retained=True)
+    assert opened is not None
+    assert opened.session == _LiveSession(session_id="live_primary", model="live-group", deployment_id="deployment-1")

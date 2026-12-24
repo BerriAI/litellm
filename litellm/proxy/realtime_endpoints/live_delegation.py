@@ -136,7 +136,7 @@ def _budgeted_names(model: str, team_id: str | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys((model, *chain.from_iterable(map(budget_names_of, provider_models or (model,))))))
 
 
-async def refuse_model_over_budget(model: str, caller: UserAPIKeyAuth, *, purpose: str) -> None:
+async def refuse_model_over_budget(model: str, caller: UserAPIKeyAuth, *, refusal: str) -> None:
     from litellm.proxy.auth.user_api_key_auth import (
         _is_within_every_model_budget,  # pyright: ignore[reportPrivateUsage]  # the same per-model budget walk a request's own model gets
     )
@@ -147,7 +147,7 @@ async def refuse_model_over_budget(model: str, caller: UserAPIKeyAuth, *, purpos
             valid_token=caller, model_max_budget_limiter=model_max_budget_limiter, model=budgeted
         ):
             raise ProxyException(
-                message=f"Budget exceeded for model={budgeted}, so the proxy will not {purpose}",
+                message=f"Budget exceeded for model={budgeted}, so {refusal}",
                 type=ProxyErrorTypes.budget_exceeded,
                 param="model",
                 code=400,
@@ -162,7 +162,7 @@ async def authorize_live_delegation(session: object, caller: UserAPIKeyAuth) -> 
         await can_key_call_resolved_model(
             model=model, valid_token=caller, llm_model_list=_proxy_model_list(), llm_router=proxy_server.llm_router
         )
-        await refuse_model_over_budget(model, caller, purpose=f"let this session delegate to {model}")
+        await refuse_model_over_budget(model, caller, refusal=f"this session cannot delegate to {model}")
     if delegation.vector_store_ids:
         await vector_store_access_check_for_caller(delegation.vector_store_ids, caller)
     for tool_request in _delegated_tool_requests(session):

@@ -337,11 +337,13 @@ async def stored_session_relay(
         )
     except Exception:  # noqa: BLE001  # the session route that follows refuses the same request and releases its holds
         return None
-    deployment_id: Final = await _serving_deployment_id(llm_router, model, routing)
+    routed_model: Final = routing.get("model")
+    group: Final = routed_model if isinstance(routed_model, str) and routed_model else model
+    deployment_id: Final = await _serving_deployment_id(llm_router, group, routing)
     if deployment_id is None:
         return None
     return StoredSessionRelay(
-        client=_stored_session_socket(websocket, model, deployment_id, caller), deployment_id=deployment_id
+        client=_stored_session_socket(websocket, group, deployment_id, caller), deployment_id=deployment_id
     )
 
 
@@ -492,7 +494,7 @@ async def fork_live_session(
 ) -> Response:
     """Start a new session from a stored one over WebRTC. The answer carries a new session token and is metered."""
     target: Final = await _stored_target(session_id, user_api_key_dict)
-    await refuse_model_over_budget(target.session.model, user_api_key_dict, purpose="fork it")
+    await refuse_model_over_budget(target.session.model, user_api_key_dict, refusal="this session cannot be forked")
     body: Final = await _optional_json_body(request) or {}
     transport: Final = as_str_mapping(body.get("transport"))
     if transport is None:

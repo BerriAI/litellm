@@ -3259,3 +3259,25 @@ async def test_common_checks_enforces_key_max_budget_for_custom_auth_keys(
         assert (exc_info.value.current_cost, exc_info.value.max_budget) == (spend, max_budget)
     else:
         assert await run() is True
+
+
+@pytest.mark.parametrize(
+    ("route", "needs_user"),
+    [
+        ("/v1/live/sessions/live_abc/hangup", False),
+        ("/v1/live/sessions/live_abc/refer", False),
+        ("/v1/live/sessions/live_abc/reject", False),
+        ("/v1/live/sessions/live_abc/accept", True),
+        ("/v1/live/sessions/live_abc/fork", True),
+        ("/v1/live/sessions", True),
+    ],
+)
+def test_enforce_user_param_spares_only_live_controls_that_start_no_session(route: str, needs_user: bool) -> None:
+    from litellm.proxy.auth.auth_checks import _enforce_user_param_check
+
+    request: Final = Request({"type": "http", "method": "POST", "path": route})
+    if needs_user:
+        with pytest.raises(Exception, match="'user' param not passed"):
+            _enforce_user_param_check({"enforce_user_param": True}, request, {}, route)
+    else:
+        _enforce_user_param_check({"enforce_user_param": True}, request, {}, route)
