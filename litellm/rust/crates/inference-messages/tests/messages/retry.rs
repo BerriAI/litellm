@@ -181,7 +181,7 @@ async fn the_raw_head_of_a_retried_call_carries_the_retried_bytes(
 
 #[rstest]
 #[tokio::test]
-async fn a_second_rejection_is_the_error_the_caller_sees(
+async fn a_rejection_once_no_thinking_block_is_left_is_the_error_the_caller_sees(
     call: MessagesCall,
     #[values(false, true)] stream: bool,
 ) {
@@ -191,17 +191,31 @@ async fn a_second_rejection_is_the_error_the_caller_sees(
             400,
             "messages.0.content.0: Invalid `signature` in `thinking` block, again",
         ),
+        rejection(
+            400,
+            "messages.0.content.0: Invalid `signature` in `thinking` block, a third time",
+        ),
+        message_response(),
     ])
     .await;
     let host = RecordingCall::<Messages>::new(replay(call, upstream.uri(), stream, enabled()));
 
-    let error = execute(&host).await.err().expect("the retry fails");
+    let error = execute(&host).await.err().expect("the retries stop");
 
-    assert_eq!(received(&upstream).await.len(), 2);
+    let [_, _, third] = <[_; 3]>::try_from(received(&upstream).await).unwrap();
+    assert_eq!(third.json()["thinking"], enabled());
+    assert_eq!(
+        third.json()["messages"],
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+            {"role": "user", "content": "again"}
+        ])
+    );
     let (status, body) = error.upstream_response().unwrap();
     assert_eq!(status, 400);
-    assert!(body.contains("again"), "{body}");
-    assert_eq!(host.retried.lock().unwrap().len(), 1);
+    assert!(body.contains("a third time"), "{body}");
+    assert_eq!(host.retried.lock().unwrap().len(), 2);
 }
 
 #[rstest]
@@ -570,9 +584,10 @@ async fn a_rejected_strict_tool_reaches_the_caller_without_drop_params(call: Mes
 
 #[rstest]
 #[tokio::test]
-async fn strict_tools_and_a_thinking_replay_are_each_recovered_once(call: MessagesCall) {
+async fn strict_tools_stay_dropped_while_every_thinking_block_is_stripped(call: MessagesCall) {
     let upstream = upstream([
         rejection(400, STRICT_REJECTION),
+        rejection(400, INVALID_SIGNATURE),
         rejection(400, INVALID_SIGNATURE),
         rejection(400, INVALID_SIGNATURE),
         message_response(),
@@ -588,9 +603,9 @@ async fn strict_tools_and_a_thinking_replay_are_each_recovered_once(call: Messag
     let error = execute(&host)
         .await
         .err()
-        .expect("the third rejection is raised");
+        .expect("the fourth rejection is raised");
 
-    let [first, second, third] = <[_; 3]>::try_from(received(&upstream).await).unwrap();
+    let [first, second, third, fourth] = <[_; 4]>::try_from(received(&upstream).await).unwrap();
     assert_eq!(first.json()["thinking"], enabled());
     assert_eq!(second.json()["thinking"], enabled());
     assert_eq!(
@@ -602,7 +617,16 @@ async fn strict_tools_and_a_thinking_replay_are_each_recovered_once(call: Messag
         third.json()["messages"][1],
         json!({"role": "assistant", "content": [{"type": "text", "text": "hello"}]})
     );
+    assert_eq!(
+        fourth.json()["messages"],
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+            {"role": "user", "content": "again"}
+        ])
+    );
     assert_eq!(third.json()["tools"], second.json()["tools"]);
+    assert_eq!(fourth.json()["tools"], second.json()["tools"]);
     assert!(error.upstream_response().unwrap().1.contains("signature"));
 }
 
