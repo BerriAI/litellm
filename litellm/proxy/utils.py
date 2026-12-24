@@ -81,7 +81,11 @@ from litellm.constants import (
     VLLM_CHOICE_FIELDS,
 )
 from litellm.cost.realtime.calculator import BaseTokenUsageProcessor
-from litellm.cost.shared.model_resolution import base_model_for_pricing
+from litellm.cost.shared.model_resolution import (
+    base_model_for_pricing,
+    base_model_own_pricing_provider,
+    base_model_pricing_provider,
+)
 from litellm.cost.shared.ptu import is_covered_by_ptu
 from litellm.cost.shared.response_usage import served_service_tier
 from litellm.decisions.call import log_caller_request
@@ -420,6 +424,7 @@ from litellm.types.utils import LLMResponseTypes, LoggedLiteLLMParams
 from litellm.utils import (
     add_configured_callback_to_specific_event,
     get_base_model_from_metadata,
+    looks_up_model_info_at_runtime,
     without_huggingface_tokenizer_downloads,
 )
 
@@ -2010,10 +2015,29 @@ def _input_cost_per_query(
         return None
     custom_llm_provider: Final = str(model_call_details.get("custom_llm_provider") or "") or None
     published_rates: Final = (
-        _published_cost_per_query(pricing_model, custom_llm_provider)
-        for pricing_model in pricing_models(base_model, model)
+        _published_cost_per_query(pricing_model, pricing_provider)
+        for pricing_model, pricing_provider in _pricing_candidates(base_model, model, custom_llm_provider)
     )
     return next((rate for rate in published_rates if rate is not None), None)
+
+
+def _pricing_candidates(
+    base_model: str | None, model: str, custom_llm_provider: str | None
+) -> tuple[tuple[str, str | None], ...]:
+    return tuple(
+        (pricing_model, _candidate_pricing_provider(pricing_model, base_model, custom_llm_provider))
+        for pricing_model in pricing_models(base_model, model)
+    )
+
+
+def _candidate_pricing_provider(
+    pricing_model: str, base_model: str | None, custom_llm_provider: str | None
+) -> str | None:
+    if pricing_model != base_model or looks_up_model_info_at_runtime(pricing_model, None):
+        return custom_llm_provider
+    if looks_up_model_info_at_runtime(None, custom_llm_provider):
+        return base_model_own_pricing_provider(pricing_model) or custom_llm_provider
+    return base_model_pricing_provider(pricing_model, custom_llm_provider) or custom_llm_provider
 
 
 def _cost_per_query(model_cost_key: str) -> float | None:
@@ -2046,9 +2070,9 @@ def _estimated_token_input_cost(
     deployment_pricing: Final = deployment_pricing_model_info(model_id=deployment_id, deployment_model=model)
     if deployment_pricing is not None:
         return _deployment_priced_input_cost(model, custom_llm_provider, prompt_tokens, deployment_pricing)
-    pricing_models_to_try: Final = pricing_models(base_model, model)
     candidate_costs: Final = (
-        _priced_input_cost(pricing_model, custom_llm_provider, prompt_tokens) for pricing_model in pricing_models_to_try
+        _priced_input_cost(pricing_model, pricing_provider, prompt_tokens)
+        for pricing_model, pricing_provider in _pricing_candidates(base_model, model, custom_llm_provider)
     )
     return next((cost for cost in candidate_costs if cost is not None), None)
 
