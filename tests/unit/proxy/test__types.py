@@ -956,6 +956,25 @@ def test_a_proxy_exception_keeps_the_aws_signing_details_out_of_what_it_reports(
     assert not [message for message in reported if session_token in message or canonical_request in message]
 
 
+def test_a_proxy_exception_keeps_the_fallback_status_when_a_cut_short_aws_echo_comes_first() -> None:
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+    cut_short_echo: Final = (
+        'litellm.PermissionDeniedError: BedrockException - {"message":"The request signature we calculated does not '
+        "match the signature you provided.\\n\\nThe Canonical String for this request should have been\\n'POST\\n"
+        "/model/m/converse\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\nx-amz-date:20261224T000000Z\\n"
+        f"x-amz-security-token:{session_token}"
+    )
+    fallback_summary: Final = (
+        "\n\nLiteLLM: model group 'qa-chat' failed with the error above. Fallback to qa-chat-backup also failed: "
+        "litellm.RateLimitError: No healthy deployment available, passed model=qa-chat-backup"
+    )
+
+    error: Final = ProxyException(message=cut_short_echo + fallback_summary, type="None", param="None", code=403)
+
+    assert error.code == "429"
+    assert session_token not in error.message
+
+
 @pytest.mark.parametrize(
     "message",
     (

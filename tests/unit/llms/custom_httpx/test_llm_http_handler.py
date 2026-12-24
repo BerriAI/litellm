@@ -8952,6 +8952,27 @@ def test_an_aws_rejection_the_provider_config_raises_keeps_the_signing_credentia
         assert _JSON_SERVICE_CANONICAL_REQUEST not in shown
 
 
+@pytest.mark.parametrize("status_code, s3_rejection, kept", _S3_REJECTIONS)
+def test_a_redacted_bedrock_file_rejection_reports_the_length_of_the_body_it_carries(
+    status_code: int, s3_rejection: str, kept: str
+) -> None:
+    request: Final = httpx.Request("GET", "https://qa-bucket.s3.us-west-2.amazonaws.com/batch.jsonl")
+    body: Final = s3_rejection.encode()
+    rejected: Final = httpx.Response(
+        status_code,
+        headers={"content-type": "application/xml", "content-length": str(len(body))},
+        content=body,
+        request=request,
+    )
+
+    with pytest.raises(BaseLLMException) as caught:
+        BaseLLMHTTPHandler()._raise_for_provider_error_status(response=rejected, provider_config=BedrockFilesConfig())
+
+    reply: Final = caught.value.response
+    _assert_keeps_only_the_aws_error(reply.text, kept)
+    assert reply.headers["content-length"] == str(len(reply.content))
+
+
 _CALL_ID_LIMIT: Final = 64
 _OVERLONG_FUNCTION_ID: Final = "call_" + "f" * 80
 _OVERLONG_CUSTOM_ID: Final = "call_" + "c" * 80
