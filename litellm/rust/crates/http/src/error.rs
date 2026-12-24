@@ -280,7 +280,7 @@ impl Error {
 
     /// The request may have reached the provider, so retrying elsewhere could
     /// repeat a billed call.
-    pub fn dispatched(&self) -> bool {
+    pub fn may_have_reached_provider(&self) -> bool {
         match &*self.0 {
             Repr::Network(_)
             | Repr::BodyCut { .. }
@@ -638,17 +638,17 @@ pub(crate) struct UpstreamBody(String);
 
 impl fmt::Display for UpstreamBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&bounded(&self.0), f)
+        fmt::Display::fmt(&truncate_body(&self.0), f)
     }
 }
 
 impl fmt::Debug for UpstreamBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&bounded(&self.0), f)
+        fmt::Debug::fmt(&truncate_body(&self.0), f)
     }
 }
 
-fn bounded(body: &str) -> Cow<'_, str> {
+fn truncate_body(body: &str) -> Cow<'_, str> {
     match body.char_indices().nth(UPSTREAM_BODY_MAX_CHARS) {
         None => Cow::Borrowed(body),
         Some((cut, _)) => Cow::Owned(format!("{}{TRUNCATION_MARKER}", &body[..cut])),
@@ -721,7 +721,7 @@ mod tests {
             .expect_err("invalid port");
         let error = crate::Error::from(error);
         let report = Report::new(&error).to_string();
-        assert!(!error.dispatched());
+        assert!(!error.may_have_reached_provider());
         assert!(!report.contains("secret"), "{report}");
         assert!(!report.contains("private"), "{report}");
     }
@@ -856,7 +856,7 @@ mod tests {
         let error = response.expect_err("server does not respond");
         assert!(error.is_timeout());
         let error = crate::Error::from(error);
-        assert!(error.dispatched());
+        assert!(error.may_have_reached_provider());
         assert!(error.is_timeout());
         assert!(!error.is_connect());
         assert_eq!(error.status(), Some(408));
@@ -935,7 +935,7 @@ mod tests {
                 reset: false,
             })
         );
-        assert!(error.dispatched());
+        assert!(error.may_have_reached_provider());
         assert_eq!(error.to_string(), "upstream network error");
     }
 }

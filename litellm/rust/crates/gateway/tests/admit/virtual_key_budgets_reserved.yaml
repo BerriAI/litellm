@@ -28,11 +28,11 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python
 
   - name: a key whose budget resets
     headers: {authorization: Bearer sk-reset}
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python

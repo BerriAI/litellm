@@ -20,13 +20,12 @@ use std::{
     time::Duration,
 };
 
-use litellm_model_catalog::bedrock_base_model;
 use litellm_router_core::{
-    Attempt, AttemptError, AttemptFailure, Blocked, BuildAsk, BuildPath, Built, CallbackFiltered,
-    Deployment, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
+    Attempt, AttemptError, AttemptFailure, Blocked, BuildPath, Built, CallbackFiltered, Deployment,
+    DeploymentBuildCall, Error, HealthState, LimitCounter, Outcomes, PreRoute, PreRouted, Provided,
     Randomness, RegistryHost, RouterCache, RouterEvent, RouterHost, RouterResponse, RoutingContext,
     SecretRef, SelectStage, Served, ThreadRandomness, UsageCounts, UsageWindow,
-    build::BuiltDeployment, health::CooldownValue, host::ModelInfoLookup,
+    build::BuiltDeployment, fallback::FallbackTarget, health::CooldownValue, host::ModelInfoLookup,
     model_info::MergedModelInfo, precall::PreCallFacts, shape::AttemptShape,
 };
 use pyo3::{PyResult, Python, types::PyAnyMethods};
@@ -206,7 +205,7 @@ pub(crate) enum CacheOutcome {
 }
 
 impl CacheOutcome {
-    fn answers(&self, op: CacheOp) -> bool {
+    fn serves(&self, op: CacheOp) -> bool {
         matches!(
             (self, op),
             (Self::Value(_), CacheOp::HealthStates)
@@ -262,6 +261,7 @@ pub(crate) enum HostCall {
         shape: AttemptShape,
         refused_ids: Vec<String>,
         provider_refused_window: bool,
+        attempted_targets: Vec<FallbackTarget>,
     },
     Sleep {
         seconds: f64,
@@ -292,6 +292,9 @@ pub(crate) enum HostCall {
         model: String,
         fallback_depth: u32,
         retry: u32,
+        excluded_ids: Vec<String>,
+        skipped_ids: Vec<String>,
+        target_order: Option<i64>,
     },
     Cache(CacheCall),
     /// The deployment build's `os.environ/` references: answered with one value per ref.
@@ -343,6 +346,7 @@ pub(crate) enum HostCallResponse {
     /// host reports when it ends (`deferred`), with its tokens.
     Served {
         total_tokens: u64,
+        cached_tokens: u64,
         blocked: Option<Blocked>,
         deferred: bool,
         tracks_usage: Option<bool>,
@@ -411,7 +415,7 @@ impl HostCallResponse {
             return Ok(());
         }
         if self.kind() != call.kind() {
-            return Err(DriveError::WrongAnswer {
+            return Err(DriveError::WrongResponse {
                 expected: call.kind(),
                 got: self.kind(),
             });
@@ -445,7 +449,7 @@ impl HostCallResponse {
         }
         if let (Self::Cache(outcome), HostCall::Cache(cache)) = (self, call) {
             let op = cache.op();
-            if !outcome.answers(op) {
+            if !outcome.serves(op) {
                 return Err(DriveError::WrongCacheOutcome { op });
             }
             if let (CacheOutcome::Values(values), Some(expected)) = (outcome, cache.values_len())
@@ -516,7 +520,7 @@ pub(crate) enum DriveError {
     #[error("the router call is waiting for an outcome of its `{expected}` step")]
     MissingResponse { expected: StepKind },
     #[error("the router call is waiting for an outcome of its `{expected}` step, not `{got}`")]
-    WrongAnswer { expected: StepKind, got: StepKind },
+    WrongResponse { expected: StepKind, got: StepKind },
     #[error("deployment `{id}` was not one of the select step's candidates")]
     UnknownCandidate { id: String },
     #[error("the outcome does not answer a `{op}` cache step")]
@@ -539,7 +543,7 @@ impl DriveError {
         match self {
             Self::UnexpectedResponse
             | Self::MissingResponse { .. }
-            | Self::WrongAnswer { .. }
+            | Self::WrongResponse { .. }
             | Self::UnknownCandidate { .. }
             | Self::WrongCacheOutcome { .. }
             | Self::BatchLength { .. }
@@ -585,7 +589,7 @@ impl Drop for Bound {
 
 /// Park the host call `call` in the bound exchange and wait for its response.
 /// `response`, or the failure a step answered with instead ([`HostCallResponse::Raised`]).
-fn answered(response: HostCallResponse) -> Result<HostCallResponse, AttemptError> {
+fn raised_as_error(response: HostCallResponse) -> Result<HostCallResponse, AttemptError> {
     match response {
         HostCallResponse::Raised(failure) => Err(failure),
         response => Ok(response),
@@ -635,28 +639,28 @@ async fn cache_step(call: CacheCall) -> CacheOutcome {
     outcome
 }
 
-async fn stored(call: CacheCall) -> Result<(), litellm_cache::Error> {
+async fn store_in_cache(call: CacheCall) -> Result<(), litellm_cache::Error> {
     let CacheOutcome::Stored = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
     Ok(())
 }
 
-async fn counted(call: CacheCall) -> Result<f64, litellm_cache::Error> {
+async fn increment_in_cache(call: CacheCall) -> Result<f64, litellm_cache::Error> {
     let CacheOutcome::Number(next) = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
     Ok(next)
 }
 
-async fn value(call: CacheCall) -> Result<Option<Value>, litellm_cache::Error> {
+async fn read_value(call: CacheCall) -> Result<Option<Value>, litellm_cache::Error> {
     let CacheOutcome::Value(value) = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
     Ok(value)
 }
 
-async fn values(call: CacheCall) -> Result<Vec<Option<Value>>, litellm_cache::Error> {
+async fn read_values(call: CacheCall) -> Result<Vec<Option<Value>>, litellm_cache::Error> {
     let CacheOutcome::Values(values) = cache_step(call).await else {
         unreachable!("{CHECKED}");
     };
@@ -664,11 +668,11 @@ async fn values(call: CacheCall) -> Result<Vec<Option<Value>>, litellm_cache::Er
 }
 
 impl RouterCache for PythonRouterCache {
-    async fn cooldowns(
+    async fn get_cooldowns(
         &self,
         ids: &[String],
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
-        let stored = values(CacheCall::Cooldowns { ids: ids.to_vec() }).await?;
+        let stored = read_values(CacheCall::Cooldowns { ids: ids.to_vec() }).await?;
         // A cooldown that does not read as one is no cooldown.
         Ok(stored
             .into_iter()
@@ -682,7 +686,7 @@ impl RouterCache for PythonRouterCache {
         cooldown: &CooldownValue,
         ttl: Duration,
     ) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::PutCooldown {
+        store_in_cache(CacheCall::PutCooldown {
             id: id.to_owned(),
             cooldown: cooldown.clone(),
             ttl: ttl.as_secs_f64(),
@@ -696,7 +700,7 @@ impl RouterCache for PythonRouterCache {
         suffix: Option<&str>,
         ttl: Duration,
     ) -> Result<f64, litellm_cache::Error> {
-        counted(CacheCall::IncrementAllowedFails {
+        increment_in_cache(CacheCall::IncrementAllowedFails {
             id: id.to_owned(),
             suffix: suffix.map(str::to_owned),
             ttl: ttl.as_secs_f64(),
@@ -710,7 +714,7 @@ impl RouterCache for PythonRouterCache {
         tokens: f64,
         requests: f64,
     ) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::AddUsage {
+        store_in_cache(CacheCall::AddUsage {
             window: window.clone(),
             tokens,
             requests,
@@ -719,14 +723,14 @@ impl RouterCache for PythonRouterCache {
     }
 
     async fn add_request(&self, window: &UsageWindow) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::AddRequest {
+        store_in_cache(CacheCall::AddRequest {
             window: window.clone(),
         })
         .await
     }
 
-    async fn usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
-        let read = values(CacheCall::Usage {
+    async fn get_usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
+        let read = read_values(CacheCall::Usage {
             window: window.clone(),
         })
         .await?;
@@ -738,14 +742,14 @@ impl RouterCache for PythonRouterCache {
     }
 
     async fn health_states(&self) -> Result<HashMap<String, HealthState>, litellm_cache::Error> {
-        let states = value(CacheCall::HealthStates).await?;
+        let states = read_value(CacheCall::HealthStates).await?;
         Ok(states
             .and_then(|states| serde_json::from_value(states).ok())
             .unwrap_or_default())
     }
 
-    async fn outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
-        let read = values(CacheCall::Outcomes { id: id.to_owned() }).await?;
+    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
+        let read = read_values(CacheCall::Outcomes { id: id.to_owned() }).await?;
         let count = |index: usize| {
             read.get(index)
                 .cloned()
@@ -760,11 +764,11 @@ impl RouterCache for PythonRouterCache {
     }
 
     async fn count_success(&self, id: &str) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::CountSuccess { id: id.to_owned() }).await
+        store_in_cache(CacheCall::CountSuccess { id: id.to_owned() }).await
     }
 
     async fn count_failure(&self, id: &str) -> Result<(), litellm_cache::Error> {
-        stored(CacheCall::CountFailure { id: id.to_owned() }).await
+        store_in_cache(CacheCall::CountFailure { id: id.to_owned() }).await
     }
 
     /// Python's `ModelRateLimitingCheck` counts the model rate limits on this host.
@@ -802,7 +806,7 @@ fn shares_ids(candidates: &[Arc<Deployment>]) -> bool {
 
 /// The candidates a host answer names, in its order. An id names every candidate that carries
 /// it, so deployments sharing an id stay together through a filter, as Python's list keeps them.
-fn answered_by_id(candidates: &[Arc<Deployment>], ids: &[String]) -> Vec<Arc<Deployment>> {
+fn candidates_in_id_order(candidates: &[Arc<Deployment>], ids: &[String]) -> Vec<Arc<Deployment>> {
     let mut positions: std::collections::HashMap<&str, Vec<usize>> =
         std::collections::HashMap::new();
     for (position, deployment) in candidates.iter().enumerate() {
@@ -865,14 +869,6 @@ impl RouterHost for PythonRouterHost {
     type Failure = ();
     type Cache = PythonRouterCache;
 
-    fn provider_model_id<'a>(&self, model_id: &'a str, provider: &str) -> &'a str {
-        if provider.starts_with("bedrock") {
-            bedrock_base_model(model_id)
-        } else {
-            model_id
-        }
-    }
-
     async fn attempt(&self, attempt: &Attempt) -> Result<Served<()>, AttemptFailure<()>> {
         let call = HostCall::Attempt {
             deployment_id: attempt.deployment.id.clone(),
@@ -896,19 +892,28 @@ impl RouterHost for PythonRouterHost {
             shape: AttemptShape::of(attempt),
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
+            attempted_targets: attempt.attempted_targets.clone(),
         };
-        let (result, blocked, deferred, tracks_usage) = match call_host(call).await {
-            HostCallResponse::Attempt(result) => (result, None, false, None),
+        let (result, cached_tokens, blocked, deferred, tracks_usage) = match call_host(call).await {
+            HostCallResponse::Attempt(result) => (result, 0, None, false, None),
             HostCallResponse::Served {
                 total_tokens,
+                cached_tokens,
                 blocked,
                 deferred,
                 tracks_usage,
-            } => (Ok(total_tokens), blocked, deferred, tracks_usage),
+            } => (
+                Ok(total_tokens),
+                cached_tokens,
+                blocked,
+                deferred,
+                tracks_usage,
+            ),
             _ => unreachable!("{CHECKED}"),
         };
         result
             .map(|total_tokens| Served {
+                cached_tokens,
                 blocked,
                 deferred,
                 tracks_usage,
@@ -951,8 +956,8 @@ impl RouterHost for PythonRouterHost {
             group: group.map(str::to_owned),
             candidates: candidates.iter().map(|d| d.id.clone()).collect(),
         };
-        match answered(call_host(call).await)? {
-            HostCallResponse::Select(ids) => Ok(answered_by_id(&candidates, &ids)),
+        match raised_as_error(call_host(call).await)? {
+            HostCallResponse::Select(ids) => Ok(candidates_in_id_order(&candidates, &ids)),
             HostCallResponse::Positions(positions) => Ok(positions
                 .iter()
                 .map(|position| candidates[*position].clone())
@@ -966,14 +971,17 @@ impl RouterHost for PythonRouterHost {
             model: pre.name.to_owned(),
             fallback_depth: pre.fallback_depth,
             retry: pre.retry,
+            excluded_ids: pre.excluded_ids.to_vec(),
+            skipped_ids: pre.skipped_ids.to_vec(),
+            target_order: pre.target_order,
         };
-        let HostCallResponse::PreRoute(routed) = answered(call_host(call).await)? else {
+        let HostCallResponse::PreRoute(routed) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");
         };
         Ok(routed)
     }
 
-    async fn routing_plugin_models(
+    async fn run_routing_plugins(
         &self,
         ctx: &RoutingContext<'_>,
         run: bool,
@@ -988,13 +996,16 @@ impl RouterHost for PythonRouterHost {
             group: group.map(str::to_owned),
             candidates: Vec::new(),
         };
-        let HostCallResponse::Models(models) = answered(call_host(call).await)? else {
+        let HostCallResponse::Models(models) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");
         };
         Ok(models)
     }
 
-    async fn provider_request(&self, ctx: &RoutingContext<'_>) -> Result<Option<String>, Error> {
+    async fn infer_provider_request(
+        &self,
+        ctx: &RoutingContext<'_>,
+    ) -> Result<Option<String>, Error> {
         let (scope, group) = ctx.scope.wire();
         let call = HostCall::Select {
             stage: Stage::ProviderRequest,
@@ -1005,13 +1016,13 @@ impl RouterHost for PythonRouterHost {
             group: group.map(str::to_owned),
             candidates: Vec::new(),
         };
-        let HostCallResponse::Models(models) = answered(call_host(call).await)? else {
+        let HostCallResponse::Models(models) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");
         };
         Ok(models.into_iter().flatten().next())
     }
 
-    async fn pre_call_facts(
+    async fn find_pre_call_facts(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: &[Arc<Deployment>],
@@ -1026,17 +1037,17 @@ impl RouterHost for PythonRouterHost {
             group: group.map(str::to_owned),
             candidates: candidates.iter().map(|d| d.id.clone()).collect(),
         };
-        let HostCallResponse::PreCall(facts) = answered(call_host(call).await)? else {
+        let HostCallResponse::PreCall(facts) = raised_as_error(call_host(call).await)? else {
             unreachable!("{CHECKED}");
         };
         Ok(facts)
     }
 
-    async fn callback_filters(
+    async fn filter_deployments_by_callbacks(
         &self,
         ctx: &RoutingContext<'_>,
         candidates: Vec<Arc<Deployment>>,
-    ) -> Result<CallbackFiltered, Error> {
+    ) -> Result<CallbackFiltered, AttemptError> {
         let (scope, group) = ctx.scope.wire();
         let joined = |own: &[String], walked: &[String]| [own, walked].concat();
         let call = HostCall::Select {
@@ -1055,9 +1066,9 @@ impl RouterHost for PythonRouterHost {
         let HostCallResponse::Filtered(result) = call_host(call).await else {
             unreachable!("{CHECKED}");
         };
-        let (ids, preferred) = result.map_err(Error::from)?;
+        let (ids, preferred) = result?;
         Ok(CallbackFiltered {
-            kept: answered_by_id(&candidates, &ids),
+            kept: candidates_in_id_order(&candidates, &ids),
             preferred,
         })
     }
@@ -1066,7 +1077,8 @@ impl RouterHost for PythonRouterHost {
         let call = HostCall::AllowFallback {
             target: target.to_owned(),
         };
-        let HostCallResponse::AllowFallback(allowed) = answered(call_host(call).await)? else {
+        let HostCallResponse::AllowFallback(allowed) = raised_as_error(call_host(call).await)?
+        else {
             unreachable!("{CHECKED}");
         };
         Ok(allowed)
@@ -1137,7 +1149,7 @@ impl RouterHost for PythonRouterHost {
 }
 
 impl RegistryHost for PythonRouterHost {
-    async fn secrets(&self, index: usize, refs: &[SecretRef]) -> Result<Vec<Value>, Error> {
+    async fn resolve_secrets(&self, index: usize, refs: &[SecretRef]) -> Result<Vec<Value>, Error> {
         let HostCallResponse::Secrets(values) = call_host(HostCall::Secrets {
             index,
             refs: refs.to_vec(),
@@ -1149,7 +1161,7 @@ impl RegistryHost for PythonRouterHost {
         Ok(values)
     }
 
-    async fn validate(&self, build: &BuildAsk<'_>) -> Result<Built, Error> {
+    async fn validate(&self, build: &DeploymentBuildCall<'_>) -> Result<Built, Error> {
         let HostCallResponse::Validated(built) =
             call_host(build_host_call(StepKind::Validate, build, None)).await
         else {
@@ -1158,7 +1170,7 @@ impl RegistryHost for PythonRouterHost {
         Ok(built)
     }
 
-    async fn provider(&self, build: &BuildAsk<'_>) -> Result<Provided, Error> {
+    async fn resolve_provider(&self, build: &DeploymentBuildCall<'_>) -> Result<Provided, Error> {
         let HostCallResponse::Provided(provided) =
             call_host(build_host_call(StepKind::Provider, build, None)).await
         else {
@@ -1167,7 +1179,11 @@ impl RegistryHost for PythonRouterHost {
         Ok(provided)
     }
 
-    async fn added(&self, build: &BuildAsk<'_>, provider: Option<&str>) -> Result<Built, Error> {
+    async fn add_deployment(
+        &self,
+        build: &DeploymentBuildCall<'_>,
+        provider: Option<&str>,
+    ) -> Result<Built, Error> {
         let HostCallResponse::Added(built) =
             call_host(build_host_call(StepKind::Added, build, provider)).await
         else {
@@ -1176,7 +1192,7 @@ impl RegistryHost for PythonRouterHost {
         Ok(built)
     }
 
-    async fn model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
+    async fn find_model_info(&self, lookup: &ModelInfoLookup) -> Result<Value, Error> {
         let lookup = serde_json::to_value(lookup).unwrap_or(Value::Null);
         let HostCallResponse::ModelInfo(response) = call_host(HostCall::ModelInfo { lookup }).await
         else {
@@ -1186,7 +1202,11 @@ impl RegistryHost for PythonRouterHost {
     }
 }
 
-fn build_host_call(kind: StepKind, build: &BuildAsk<'_>, provider: Option<&str>) -> HostCall {
+fn build_host_call(
+    kind: StepKind,
+    build: &DeploymentBuildCall<'_>,
+    provider: Option<&str>,
+) -> HostCall {
     HostCall::Build {
         kind,
         path: build.path,
@@ -1341,7 +1361,7 @@ mod tests {
                 Ok::<_, litellm_cache::Error>(match cache_call {
                     CacheCall::Cooldowns { ids } => CacheOutcome::Values(
                         cache
-                            .cooldowns(ids)
+                            .get_cooldowns(ids)
                             .await?
                             .iter()
                             .map(|cooldown| cooldown.as_ref().map(|cooldown| json!(cooldown)))
@@ -1369,7 +1389,7 @@ mod tests {
                         CacheOutcome::Stored
                     }
                     CacheCall::Usage { window } => {
-                        let counts = cache.usage(window).await?;
+                        let counts = cache.get_usage(window).await?;
                         CacheOutcome::Values(
                             [counts.tokens, counts.requests]
                                 .map(|count| count.map(Value::from))
@@ -1378,7 +1398,7 @@ mod tests {
                     }
                     CacheCall::HealthStates => CacheOutcome::Value(None),
                     CacheCall::Outcomes { id } => {
-                        let outcomes = cache.outcomes(id).await?;
+                        let outcomes = cache.get_outcomes(id).await?;
                         CacheOutcome::Values(
                             [outcomes.successes, outcomes.fails]
                                 .map(|count| Some(Value::from(count)))
@@ -1720,7 +1740,7 @@ mod tests {
             .collect();
         let ids = ["c", "a", "x", "a"].map(String::from);
 
-        let kept = answered_by_id(&candidates, &ids);
+        let kept = candidates_in_id_order(&candidates, &ids);
 
         let positions: Vec<usize> = kept
             .iter()

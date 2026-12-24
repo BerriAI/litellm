@@ -19,7 +19,7 @@ use crate::{client::ClientSocket, connections::Connections, forward::MAX_HEADERS
 
 /// Serves each public connection with hyper directly, because `axum::serve` cannot configure
 /// the connection timeouts uvicorn applied to the same clients. Every request reaches `app` with
-/// its `ClientSocket` in the extensions, and its peer as axum's `ConnectInfo`, which the native
+/// its `ClientSocket` in the extensions, and its peer as axum's `ConnectInfo`, which the Rust
 /// app reads it from in both modes. The listener closes once `shutdown` resolves, before
 /// the drain starts.
 pub(crate) async fn serve<S>(

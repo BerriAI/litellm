@@ -5,46 +5,109 @@ use axum::http::{
     header::{CONTENT_ENCODING, CONTENT_TYPE, USER_AGENT},
     request::Parts,
 };
-use litellm_config::LiteLlmSettings;
+use litellm_config::{LiteLlmSettings, PassThroughEndpoint};
+use litellm_gateway_inference::{client_headers, messages::INCLUDE_COST_HEADER};
 
 use super::{Admit, Reason, Refused, config::messages_only};
-use crate::callbacks::registration::{self, HostFact};
+use crate::callbacks::{
+    prometheus,
+    registration::{self, HostFact},
+};
+use crate::middleware::root_path;
 
 const MESSAGES: &str = "/v1/messages";
 const CALL_ID: &str = "x-litellm-call-id";
 /// The one proxy header the auth core reads, so the caller check decides on it.
 pub(super) const TEAM_HEADER: &str = "x-litellm-team-id";
+/// The proxy headers the Rust call reads as Python does.
+const SERVED_PROXY_HEADERS: [&str; 3] = [CALL_ID, TEAM_HEADER, INCLUDE_COST_HEADER];
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CLAUDE_CODE: [&str; 2] = ["claude-cli/", "claude-code/"];
 
-/// The native app serves `POST /v1/messages` and nothing else, and not even that when a setting
-/// Python reads only there is on.
+pub(crate) fn is_messages(request: &Parts) -> bool {
+    request.method == Method::POST && request.uri.path() == MESSAGES
+}
+
 pub(super) fn route(admit: &Admit, request: &Parts) -> Option<Reason> {
-    if request.method != Method::POST || request.uri.path() != MESSAGES {
+    let path = request.uri.path();
+    // With `SERVER_ROOT_PATH=/v1`, both apps route `/v1/messages` as `/messages`.
+    let root_path_takes_off_v1 =
+        root_path::Settings::from_environment(&admit.environment).route(path) != path;
+    if !is_messages(request) || root_path_takes_off_v1 {
         return Some(Reason::new(Refused::Route, "unserved_route"));
+    }
+    if admit
+        .config
+        .general_settings
+        .pass_through_endpoints
+        .iter()
+        .flatten()
+        .any(overlaps_messages)
+    {
+        return Some(Reason::new(
+            Refused::Settings,
+            "general_settings.pass_through_endpoints",
+        ));
     }
     messages_only(&admit.config).map(|over| Reason::new(Refused::Settings, over))
 }
 
+/// Python also looks up auth by path alone, before dispatching by method or checking the target.
+fn overlaps_messages(endpoint: &PassThroughEndpoint) -> bool {
+    if endpoint.path.matches(MESSAGES) {
+        return true;
+    }
+    endpoint.include_subpath
+        && MESSAGES.match_indices('/').any(|(slash, _)| {
+            endpoint.path.matches(&MESSAGES[..slash]) || endpoint.path.matches(&MESSAGES[..=slash])
+        })
+}
+
 /// With `use_x_forwarded_for` off, the client's address is the one Python's server resolved, which
-/// reads `x-forwarded-for` from a peer the operator trusts, and the native app does not know that
+/// reads `x-forwarded-for` from a peer the operator trusts, and the Rust app does not know that
 /// trust. So a request that sends the header is left to Python when its address decides
 /// anything: the address `allowed_ips` checks, or the one a callback that reads
 /// `HostFact::TrustedClientAddress` logs.
 pub(super) fn forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
-    if admit.config.general_settings.use_x_forwarded_for
-        || !request.headers.contains_key(FORWARDED_FOR)
-    {
+    if !is_forwarded_untrusted(admit, request) {
         return None;
     }
     if admit.allowlists.client_addresses.reads_address() {
-        return Some(Reason::new(
-            Refused::Headers,
-            "general_settings.allowed_ips",
-        ));
+        return Some(allowed_ips_reason());
     }
     registration::reads(&admit.config, HostFact::TrustedClientAddress)
         .then(|| Reason::new(Refused::Headers, "litellm_settings.callbacks"))
+}
+
+/// Whether `request` sends `x-forwarded-for` while `use_x_forwarded_for` is off, so the address
+/// Python reads is one its server resolved from a peer the gateway does not know it trusts.
+fn is_forwarded_untrusted(admit: &Admit, request: &Parts) -> bool {
+    !admit.config.general_settings.use_x_forwarded_for
+        && request.headers.contains_key(FORWARDED_FOR)
+}
+
+fn allowed_ips_reason() -> Reason {
+    Reason::new(Refused::Headers, "general_settings.allowed_ips")
+}
+
+/// In front of Python a scrape of `/metrics` goes to Python, which merges what every process,
+/// this one included, wrote to `PROMETHEUS_MULTIPROC_DIR`.
+pub(super) fn scrape(admit: &Admit, _request: &Parts) -> Option<Reason> {
+    admit
+        .environment
+        .is_in_front_of_python()
+        .then(|| Reason::new(Refused::Route, "/metrics"))
+}
+
+/// `PrometheusAuthMiddleware` checks a scrape it authenticates against `allowed_ips` first, so one
+/// whose address Python would resolve from `x-forwarded-for` is left to Python while that
+/// allowlist reads the address, as [`forwarded_for`] leaves a call. A scrape the config opens to
+/// everyone is checked against no allowlist.
+pub(super) fn scrape_forwarded_for(admit: &Admit, request: &Parts) -> Option<Reason> {
+    (!prometheus::is_open(&admit.config)
+        && is_forwarded_untrusted(admit, request)
+        && admit.allowlists.client_addresses.reads_address())
+    .then(allowed_ips_reason)
 }
 
 pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
@@ -54,7 +117,7 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
         (
             "proxy_header",
             headers.keys().map(|name| name.as_str()).any(|name| {
-                name.starts_with("x-litellm-") && name != CALL_ID && name != TEAM_HEADER
+                name.starts_with("x-litellm-") && !SERVED_PROXY_HEADERS.contains(&name)
             }),
         ),
         (
@@ -86,6 +149,23 @@ pub(super) fn headers(admit: &Admit, request: &Parts) -> Option<Reason> {
     .map(|(over, _)| Reason::new(Refused::Headers, over))
 }
 
+/// With `forward_client_headers_to_llm_api` on, a header the call would forward holding a value
+/// Python cannot encode, which fails the call in Python.
+pub(super) fn unsendable_forwarded_header(admit: &Admit, request: &Parts) -> Option<Reason> {
+    (admit
+        .config
+        .general_settings
+        .forward_client_headers_to_llm_api
+        == Some(true)
+        && client_headers::holds_unsendable(&request.headers))
+    .then(|| {
+        Reason::new(
+            Refused::Headers,
+            "general_settings.forward_client_headers_to_llm_api",
+        )
+    })
+}
+
 fn text(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> Option<&str> {
     headers.get(name)?.to_str().ok()
 }
@@ -108,7 +188,7 @@ fn is_coding_agent(user_agent: &str) -> bool {
             .any(|prefix| user_agent.starts_with(prefix))
 }
 
-/// The proxy turns `drop_params` on for a coding agent unless the setting is set, and the native
+/// The proxy turns `drop_params` on for a coding agent unless the setting is set, and the Rust
 /// app only reads the setting.
 fn defaults_differ_for_a_coding_agent(settings: &LiteLlmSettings) -> bool {
     settings.drop_params.is_none()
@@ -136,7 +216,8 @@ mod tests {
             .unwrap()
             .into_parts()
             .0;
-        let checks: [fn(&Admit, &Parts) -> Option<Reason>; 2] = [route, headers];
+        let checks: [fn(&Admit, &Parts) -> Option<Reason>; 3] =
+            [route, headers, unsendable_forwarded_header];
         checks
             .iter()
             .find_map(|check| check(&admit, &request))
@@ -165,9 +246,43 @@ mod tests {
         );
     }
 
+    const FORWARDING: &str = "general_settings:\n  forward_client_headers_to_llm_api: true\n";
+
+    #[rstest]
+    #[case::a_forwarded_header(
+        FORWARDING,
+        "x-app",
+        Some("general_settings.forward_client_headers_to_llm_api")
+    )]
+    #[case::the_anthropic_beta(
+        FORWARDING,
+        "anthropic-beta",
+        Some("general_settings.forward_client_headers_to_llm_api")
+    )]
+    #[case::forwarding_off(
+        "general_settings:\n  forward_client_headers_to_llm_api: false\n",
+        "x-app",
+        None
+    )]
+    #[case::a_header_never_forwarded(FORWARDING, "x-stainless-os", None)]
+    #[case::a_credential_never_forwarded(FORWARDING, "x-api-key", None)]
+    fn a_forwarded_header_python_cannot_encode_stays_with_python(
+        #[case] yaml: &str,
+        #[case] name: &str,
+        #[case] over: Option<&str>,
+    ) {
+        assert_eq!(messages(yaml, MESSAGES, &[(name, "café")]).as_deref(), over);
+    }
+
+    #[rstest]
+    fn a_forwarded_ascii_header_is_served() {
+        assert_eq!(messages(FORWARDING, MESSAGES, &[("x-app", "cli")]), None);
+    }
+
     #[rstest]
     #[case::json_with_a_charset(&[("content-type", "Application/JSON; charset=utf-8")])]
     #[case::the_call_id(&[("x-litellm-call-id", "abc")])]
+    #[case::the_stream_cost_header(&[("x-litellm-include-cost-in-streaming-usage", "true")])]
     #[case::a_session_of_another_client(&[("x-claude-code-session-id", "0af404e1")])]
     fn a_header_only_the_client_reads_is_not_named(#[case] sent: &[(&str, &str)]) {
         assert_eq!(messages(DROP_PARAMS, "/v1/messages", sent), None);

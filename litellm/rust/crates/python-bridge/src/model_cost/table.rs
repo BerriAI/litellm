@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use indexmap::IndexSet;
 use litellm_host_python::to_py;
 use litellm_model_catalog::wire::Fields;
-use litellm_model_catalog::{CostMap, FALLBACK_GENERALIZATIONS, Written};
+use litellm_model_catalog::{CostMap, FALLBACK_GENERALIZATIONS, KeyChange, Written};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use serde_json::Value;
 
 use super::host::{self, Landing};
+use super::live;
 
 const ALIASES: &str = "aliases";
 
@@ -23,10 +24,10 @@ enum Served<'a> {
 }
 
 /// Every served key in dict order. An `alias_of` row repeats among the aliases and keeps its document position
-fn served(cost_map: &CostMap) -> impl Iterator<Item = (&str, Served<'_>)> {
+fn served_keys(cost_map: &CostMap) -> impl Iterator<Item = (&str, Served<'_>)> {
     let catalog = cost_map.catalog();
     let documented = catalog
-        .written()
+        .entries_as_written()
         .filter(|(key, _)| *key != FALLBACK_GENERALIZATIONS)
         .filter_map(|(key, written)| {
             let served = match written {
@@ -51,7 +52,7 @@ fn served(cost_map: &CostMap) -> impl Iterator<Item = (&str, Served<'_>)> {
 pub(crate) fn build<'py>(py: Python<'py>, cost_map: &CostMap) -> PyResult<Bound<'py, PyDict>> {
     let table = PyDict::new(py);
     let mut rows = HashMap::new();
-    for (key, served) in served(cost_map) {
+    for (key, served) in served_keys(cost_map) {
         let value = match served {
             Served::Model => row(py, cost_map, key, &mut rows)?,
             Served::AliasOf(owner) => row(py, cost_map, owner, &mut rows)?,
@@ -78,7 +79,7 @@ fn row<'a, 'py>(
     let fields = to_py(py, without_alias_list(fields).as_ref())?.into_bound(py);
     let row = match cost_map.names(owner) {
         [] => fields,
-        names => host::entry(fields, names)?,
+        names => host::build_entry(fields, names)?,
     };
     rows.insert(owner, row.clone());
     Ok(row)
@@ -130,7 +131,7 @@ pub(crate) fn registered_keys<'a>(
     cost_map: &'a CostMap,
     registered: impl Iterator<Item = &'a str>,
 ) -> Vec<String> {
-    let served: IndexSet<&str> = served(cost_map).map(|(key, _)| key).collect();
+    let served: IndexSet<&str> = served_keys(cost_map).map(|(key, _)| key).collect();
     let only_registered: Vec<&str> = registered.filter(|key| !served.contains(key)).collect();
     served
         .into_iter()
@@ -144,9 +145,9 @@ pub(crate) fn write<'py>(
     rows: &Bound<'py, PyDict>,
     landing: &Landing<'py>,
     registration: &Bound<'py, PyAny>,
-) -> PyResult<()> {
+) -> PyResult<KeyChange> {
     let current = rows.get_item(&landing.key)?;
-    let row = host::merged(current.as_ref(), landing, registration)?;
+    let row = host::merge_registration(current.as_ref(), landing, registration)?;
     let names: Vec<String> = row.getattr("names")?.extract()?;
     let sharing: Vec<&String> = names
         .iter()
@@ -162,5 +163,14 @@ pub(crate) fn write<'py>(
     sharing
         .into_iter()
         .try_for_each(|name| written.set_item(name, &row))?;
-    host::write(rows, &written)
+    let keys_before = rows.len();
+    host::write(rows, &written)?;
+    Ok(match current {
+        None if rows.len() == keys_before + 1 => KeyChange::Appended {
+            key: landing.key.clone(),
+            group: live::provider(&row),
+        },
+        Some(current) if live::provider(&current) == live::provider(&row) => KeyChange::Values,
+        _ => KeyChange::Keys,
+    })
 }

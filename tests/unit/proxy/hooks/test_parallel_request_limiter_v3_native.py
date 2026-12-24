@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
 import pytest
@@ -27,7 +27,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.caching.redis_cache import RedisCache
-from litellm.constants import REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
+from litellm.constants import BATCH_ENQUEUED_TOKEN_TTL_SECONDS, REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
 from litellm.integrations.custom_logger_v2.call import CallContext, CallFacts, CallIds, CallKind, CallTarget, CallTiming
 from litellm.integrations.custom_logger_v2.enforcement import FieldView
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
@@ -39,12 +39,16 @@ from litellm.integrations.custom_logger_v2.rust import RustState
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.llms.gemini.empty_image_response import ImageRefusalError
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_request_processing import (
-    _release_pre_call_hold,  # pyright: ignore[reportPrivateUsage]  # the proxy's fallback walk releases holds through it
-)
+from litellm.proxy.common_request_processing import release_pre_call_hold
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.hooks import parallel_request_limiter_v3
+from litellm.proxy.hooks.batch_enqueued_tokens import (
+    BatchEnqueuedTokenOverLimit,
+    BatchEnqueuedTokenReservation,
+    BatchEnqueuedTokenScope,
+    BatchEnqueuedTokenStore,
+)
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PARALLEL_REQUEST_SLOT_TTL_SECONDS,
     PROXY_MaxParallelRequestsHandler_v3,
@@ -80,10 +84,10 @@ from tests._support.parallel_request_limiter_golden import Golden, Ttl
 from tests._support.rust_parallel_request_limiter import declared_reads
 from tests.unit.proxy.hooks.native_capacity_handler import NativeDynamicRateLimitHandler
 
-pytest.importorskip("litellm.rust_bridge._native")
+pytest.importorskip("litellm.rust_bridge._rust")
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import NativeParallelRequestLimiterState
+    from litellm.rust_bridge._rust import ParallelRequestLimiterState
 
 _ADMIT_ERROR: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("admit_error")
 _NO_CALL_ID: Final = object()
@@ -330,7 +334,7 @@ async def _admit(side: Side, index: int, request: Request) -> object:
             stash = get_request_stash()
             owner = (stash.native_state if stash is not None else None) if request.nested else state.handle
             assert owner is not None or request.nested
-            assert owner is None or side.native.bridge.owned(owner)  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
+            assert owner is None or side.native.bridge.is_owned(owner)  # pyright: ignore[reportArgumentType]  # the handle is the bridge state
             if isinstance(outcome, Abort):
                 assert outcome.exception is not None
                 raise outcome.exception
@@ -685,12 +689,12 @@ async def test_the_fallback_walk_releases_a_refused_attempts_holds_like_python(
     async def walk(side: Side) -> object:
         proxy: Final = SimpleNamespace(get_proxy_hook=lambda name: side.limiter)
         await _admit(side, 0, requested)
-        await _release_pre_call_hold(proxy, side.datas[0], refusal, auth)  # pyright: ignore[reportArgumentType]  # only get_proxy_hook is read
+        await release_pre_call_hold(proxy, side.datas[0], refusal, auth)  # pyright: ignore[reportArgumentType]  # only get_proxy_hook is read
         released: Final = _snapshot(side, scopes)
         attempt: Final = await _admit(side, 1, fallback)
         if attempt is None:
             return (released, attempt, _snapshot(side, scopes), await _end(side, 1, fallback))
-        await _release_pre_call_hold(proxy, side.datas[1], refusal, auth)  # pyright: ignore[reportArgumentType]  # only get_proxy_hook is read
+        await release_pre_call_hold(proxy, side.datas[1], refusal, auth)  # pyright: ignore[reportArgumentType]  # only get_proxy_hook is read
         replayed: Final = await _admit(side, 2, replay)
         return (released, attempt, _snapshot(side, scopes), replayed, await _end(side, 2, replay))
 
@@ -1136,11 +1140,99 @@ async def test_a_responses_websocket_frame_is_held_to_key_and_team_io_limits_and
         await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 30, 60)
     after_refusal: Final = _io_tokens(side)
     assert refund is not None
-    await refund()
+    await refund(0, 0)
 
     assert refusing in str(refused.value.detail)
     assert after_refusal[built : built + 2] == [30, 60]
     assert _io_tokens(side)[built : built + 2] == [0, 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("limited", "built"), [("metadata", 0), ("team_metadata", 2)], ids=["key", "team"])
+async def test_a_responses_websocket_frame_hold_settles_to_the_usage_its_turn_reports(
+    backend: int | None, limited: str, built: int
+) -> None:
+    side: Final = _side(_clock(backend), port=backend)
+    auth: Final = _auth(
+        team_id="t1", **{limited: {"model_itpm_limit": {"gpt-4o": 400}, "model_otpm_limit": {"gpt-4o": 100}}}
+    )
+
+    settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 30, 60)
+    held: Final = _io_tokens(side)
+    assert settle is not None
+    await settle(18, 9)
+
+    assert held[built : built + 2] == [30, 60]
+    assert _io_tokens(side)[built : built + 2] == [18, 9]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("held_input", "used"),
+    [(30, 5), (30, 80), (0, 80)],
+    ids=["under-its-hold", "over-its-hold", "no-input-held"],
+)
+async def test_a_responses_websocket_turn_that_outlives_its_minute_leaves_the_next_minute_as_it_found_it(
+    held_input: int,
+    used: int,
+) -> None:
+    clock: Final = _clock(None)
+    side: Final = _side(clock)
+    auth: Final = _auth(metadata={"model_itpm_limit": {"gpt-4o": 400}, "model_otpm_limit": {"gpt-4o": 100}})
+
+    settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", held_input, 60)
+    clock.advance(side.limiter.window_size + 1)
+    await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 20, 10)
+    next_minute: Final = _io_tokens(side)
+    assert settle is not None
+    await settle(used, used)
+
+    assert next_minute[:2] == [20, 10]
+    assert _io_tokens(side)[:2] == [20, 10]
+
+
+@pytest.mark.asyncio
+async def test_a_responses_websocket_turn_with_a_negative_estimate_settles_only_the_tokens_it_used() -> None:
+    side: Final = _side(_clock(None))
+    auth: Final = _auth(metadata={"model_itpm_limit": {"gpt-4o": 400}, "model_otpm_limit": {"gpt-4o": 1000}})
+
+    settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", -50, -200000)
+    assert settle is not None
+    await settle(1, 1)
+
+    assert _io_tokens(side)[:2] == [1, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("held", "used", "frames_already_admitted", "admitted_while_settling"),
+    [
+        pytest.param(30, 30, 2, False, id="never-sees-room-the-turn-has-not-freed"),
+        pytest.param(60, 30, 0, True, id="never-refused-for-the-turn-counted-twice"),
+    ],
+)
+async def test_a_frame_checked_while_another_turn_settles_sees_that_turn_counted_once(
+    backend: int | None, held: int, used: int, frames_already_admitted: int, admitted_while_settling: bool
+) -> None:
+    side: Final = _side(_clock(backend), port=backend)
+    models: Final = tuple(f"gpt-4o-{attempt}" for attempt in range(20))
+    auth: Final = _auth(metadata={"model_itpm_limit": dict.fromkeys(models, 100)})
+
+    async def frame_admitted(model: str) -> bool:
+        try:
+            await side.limiter.enforce_project_io_token_quota_for_frame(auth, model, 30, 0)
+        except HTTPException:
+            return False
+        return True
+
+    async def admitted_while_a_turn_settles(model: str) -> bool:
+        settle: Final = await side.limiter.enforce_project_io_token_quota_for_frame(auth, model, held, 0)
+        assert settle is not None
+        assert [await frame_admitted(model) for _ in range(frames_already_admitted)] == [True] * frames_already_admitted
+        _, admitted = await asyncio.gather(settle(used, 0), frame_admitted(model))
+        return admitted
+
+    assert [await admitted_while_a_turn_settles(model) for model in models] == [admitted_while_settling] * len(models)
 
 
 @pytest.mark.asyncio
@@ -1190,7 +1282,7 @@ async def test_a_responses_websocket_frame_is_held_only_to_the_key_io_limits_whe
         await side.limiter.enforce_project_io_token_quota_for_frame(auth, "gpt-4o", 30, 60)
     after_refusal: Final = _io_tokens_by_counter(side)
     assert refund is not None
-    await refund()
+    await refund(0, 0)
 
     assert "model_per_key_otpm" in str(refused.value.detail)
     assert after_refusal == {
@@ -1527,8 +1619,6 @@ _RECORD: Final = TypeAdapter(dict[str, object])
 
 
 def _enqueued_probe(batch_ids: Sequence[str]) -> Callable[[Side], Awaitable[object]]:
-    from litellm.proxy.hooks.batch_enqueued_tokens import BatchEnqueuedTokenScope
-
     scopes: Final = (
         BatchEnqueuedTokenScope(key="api_key", value=_KEY, limit=1),
         BatchEnqueuedTokenScope(key="team", value=_TEAM_ENQUEUED, limit=1),
@@ -1544,7 +1634,9 @@ def _enqueued_probe(batch_ids: Sequence[str]) -> Callable[[Side], Awaitable[obje
         for batch_id in batch_ids:
             raw = remote.get(f"batch_enqueued_token_reservation:{batch_id}")
             record = {} if not raw else _RECORD.validate_json(str(raw))
-            parsed = {name: value for name, value in record.items() if name != "reserved_at_monotonic"}
+            parsed = {
+                name: value for name, value in record.items() if name not in ("reserved_at_monotonic", "reservation_id")
+            }
             records.append((parsed, _ttl_bucket(remote.pttl(f"batch_enqueued_token_reservation:{batch_id}"))))
         keys = sorted(str(key) for key in remote.scan_iter("batch_enqueued_tokens:*"))
         return counters, records, [(key, remote.get(key), _ttl_bucket(remote.pttl(key))) for key in keys]
@@ -1602,6 +1694,128 @@ async def test_batch_enqueued_tokens_are_reserved_saved_and_refunded_like_python
     assert observed[0] is None
     assert (observed[2] is not None) == (end != "proxy_failure")
     assert observed[2] is None or "enqueued token limit" in str(observed[2])
+
+
+def _enqueued_store(side: Side, clock: Clock, engine: Literal["python", "rust"]) -> BatchEnqueuedTokenStore:
+    if engine == "rust":
+        return side.limiter.batch_enqueued_token_store
+    return BatchEnqueuedTokenStore(
+        internal_usage_cache=side.limiter.internal_usage_cache, clock=lambda: clock.now().timestamp()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("model", "team_model"))
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_each_pool_and_team_allocation_reservation_expires_on_its_own_however_busy_the_scope_stays(
+    engine: Literal["python", "rust"], key: Literal["model", "team_model"], backend: int | None
+) -> None:
+    clock: Final = _clock(backend)
+    store: Final = _enqueued_store(_side(clock, port=backend), clock, engine)
+    scope: Final = BatchEnqueuedTokenScope(key=key, value="team-1:gpt-5.5", limit=2000)
+
+    assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+    clock.advance(BATCH_ENQUEUED_TOKEN_TTL_SECONDS - 1)
+    later: Final = await store.reserve(500, (scope,))
+    assert isinstance(later, BatchEnqueuedTokenReservation)
+    await store.refund(later)
+    assert await store.reserve(1224, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1224)
+
+    clock.advance(2)
+    assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("model", "team_model"))
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_refunding_a_pool_reservation_twice_leaves_another_live_reservation_counted(
+    engine: Literal["python", "rust"], key: Literal["model", "team_model"], backend: int | None
+) -> None:
+    clock: Final = _clock(backend)
+    store: Final = _enqueued_store(_side(clock, port=backend), clock, engine)
+    scope: Final = BatchEnqueuedTokenScope(key=key, value="team-1:gpt-5.5", limit=2000)
+
+    refunded: Final = await store.reserve(500, (scope,))
+    assert isinstance(refunded, BatchEnqueuedTokenReservation)
+    assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+    await store.refund(refunded)
+    await store.refund(refunded)
+
+    assert await store.reserve(1000, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1224)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("model", "team_model"))
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_refunding_a_pool_reservation_after_it_expired_frees_nothing_a_live_one_holds(
+    engine: Literal["python", "rust"], key: Literal["model", "team_model"], backend: int | None
+) -> None:
+    clock: Final = _clock(backend)
+    store: Final = _enqueued_store(_side(clock, port=backend), clock, engine)
+    scope: Final = BatchEnqueuedTokenScope(key=key, value="team-1:gpt-5.5", limit=2000)
+
+    expired: Final = await store.reserve(1224, (scope,))
+    assert isinstance(expired, BatchEnqueuedTokenReservation)
+    clock.advance(BATCH_ENQUEUED_TOKEN_TTL_SECONDS - 1)
+    assert isinstance(await store.reserve(300, (scope,)), BatchEnqueuedTokenReservation)
+    clock.advance(2)
+    assert await store.reserve(1701, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=300)
+    assert isinstance(await store.reserve(1500, (scope,)), BatchEnqueuedTokenReservation)
+    await store.refund(expired)
+
+    assert await store.reserve(201, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1800)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_a_pool_keeps_counting_its_open_reservations_when_redis_evicts_its_running_total(
+    engine: Literal["python", "rust"],
+) -> None:
+    if shutil.which("redis-server") is None:
+        _GOLDEN.skip_case()
+        pytest.skip("redis-server is not installed")
+    with _redis_server() as port:
+        clock: Final = _clock(port)
+        side: Final = _side(clock, port=port)
+        store: Final = _enqueued_store(side, clock, engine)
+        scope: Final = BatchEnqueuedTokenScope(key="model", value="gpt-5.5", limit=2000)
+        remote: Final = side.remote
+        assert remote is not None
+
+        assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+        totals: Final = list(remote.scan_iter("batch_enqueued_reserved_tokens:*"))
+        assert len(totals) == 1
+        remote.delete(*totals)
+
+        assert await store.reserve(1000, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1224)
+        assert isinstance(await store.reserve(776, (scope,)), BatchEnqueuedTokenReservation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ("api_key", "team"))
+@pytest.mark.parametrize("engine", ("python", "rust"))
+async def test_key_and_team_reservations_keep_the_one_counter_older_pods_charge_and_refund(
+    engine: Literal["python", "rust"], key: Literal["api_key", "team"], backend: int | None
+) -> None:
+    clock: Final = _clock(backend)
+    side: Final = _side(clock, port=backend)
+    store: Final = _enqueued_store(side, clock, engine)
+    scope: Final = BatchEnqueuedTokenScope(key=key, value="shared", limit=2000)
+
+    assert isinstance(await store.reserve(1224, (scope,)), BatchEnqueuedTokenReservation)
+    clock.advance(BATCH_ENQUEUED_TOKEN_TTL_SECONDS + 1)
+    assert isinstance(await store.reserve(500, (scope,)), BatchEnqueuedTokenReservation)
+    assert await store.reserve(500, (scope,)) == BatchEnqueuedTokenOverLimit(scope=scope, enqueued=1724)
+
+    remote: Final = side.remote
+    if remote is None:
+        return
+    counter: Final = f"batch_enqueued_tokens:{key}:shared"
+    assert remote.get(counter) == "1724"
+    assert not list(remote.scan_iter("batch_enqueued_reservations:*"))
+    remote.expire(counter, 60)
+    assert isinstance(await store.reserve(1, (scope,)), BatchEnqueuedTokenReservation)
+    assert remote.ttl(counter) > BATCH_ENQUEUED_TOKEN_TTL_SECONDS - 60
 
 
 _PASS_THROUGH: Final = {"model": "gpt-4o", "messages": [{"role": "user", "content": "decide on this case please"}]}
@@ -1794,7 +2008,7 @@ _AUTH_VARIANTS: Final[tuple[Mapping[str, object], ...]] = (
 
 async def _native_first_pass(
     side: Side, request: Request, data: dict[str, object]
-) -> "NativeParallelRequestLimiterState":
+) -> "ParallelRequestLimiterState":
     native: Final = side.native
     assert native is not None
     request_state: Final = native.request_state
@@ -2184,7 +2398,7 @@ async def test_fail_closed_refuses_in_a_request_batch_with_the_breaker_open_like
         health = redis_cache._health  # pyright: ignore[reportPrivateUsage]  # the breaker every client on this Redis shares
         assert health is not None
         for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD):
-            health.breaker.failed(False)
+            health.breaker.record_failure(False)
         assert health.breaker.state == "open"
         with request_redis_batch_scope():
             outcomes.append(await _run(side, 0, _admit, request))
@@ -2479,6 +2693,25 @@ _ESTIMATE_INPUTS: Final[tuple[object, ...]] = (
     [[1, 2], [3]],
     [{"type": "message", "role": "user", "content": "hi"}, {"type": "function_call_output", "output": "ok"}],
     [{"type": "compaction", "encrypted_content": "x"}, {"role": "user", "content": "after"}],
+    [
+        {"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "status": "completed"},
+        {"type": "web_search_call", "id": "ws_67f0a1b2", "status": "completed"},
+        {"role": "user", "content": "q"},
+    ],
+    [
+        {"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "cache_control": {"type": "ephemeral"}},
+        {"type": "web_search_call", "id": "ws_gsearch_resp_1_4567cdef", "provider_specific_fields": {"k": "v"}},
+        {"role": "user", "content": "q"},
+    ],
+    [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "persimmon " * 200},
+        {"type": "web_search_call", "id": "ws_gsearch_resp_1_0123abcd", "status": "completed"},
+        {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+        {"type": "compaction", "encrypted_content": '{"type": "compaction", "content": "summary"}'},
+        {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        {"role": "user", "content": "next"},
+    ],
     [{"type": "input_image", "image_url": "https://x/y.png"}],
     ["data:image/png;base64,AAAA"],
     {"a": 1},

@@ -13,7 +13,8 @@ Endpoints for /organization operations
 
 #### ORGANIZATION MANAGEMENT ####
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from functools import partial
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -27,17 +28,20 @@ from typing import (
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import ConfigDict, TypeAdapter
+from fastapi.exceptions import RequestValidationError
+from pydantic import ConfigDict, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.models.budget import CUSTOMER_ONLY_BUDGET_FIELDS
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
     can_user_call_model,
     delete_cache_key_objects,
+    escape_ilike,
     get_jwt_key_mapping_cache_keys_for_tokens,
     get_user_object,
 )
@@ -129,6 +133,8 @@ class _ObjectPermissionRow(Protocol):
 
 class _UserTableClient(Protocol):
     async def find_unique(self, where: Mapping[str, object]) -> "PrismaUserTable | None": ...
+
+    async def find_many(self, where: Mapping[str, object]) -> "Sequence[PrismaUserTable]": ...
 
 
 class _BudgetTableClient(Protocol):
@@ -422,7 +428,13 @@ async def new_organization(
     - soft_budget: *Optional[float]* - [Not Implemented Yet] Get a slack alert when this soft budget is reached. Don't block requests.
     - model_max_budget: *Optional[dict]* - Max budget for a specific model
     - budget_duration: *Optional[str]* - Frequency of reseting org budget
-    - metadata: *Optional[dict]* - Metadata for organization, store information for organization. Example metadata - {"extra_info": "some info"}
+    - metadata: *Optional[dict]* - Set `max_budget_alert_emails` to a map such as
+      `{"50": ["finance@example.com"], "100": ["ops@example.com"]}` to email these recipients
+      when combined organization spend reaches each percentage of a positive max_budget.
+      Enable `email` in `general_settings.alerting` and configure an email provider.
+      LiteLLM queues one alert per recipient and threshold in each organization budget period.
+      Removing an address from a threshold cancels pending retries for that address.
+      New recipients only receive alerts for future crossings.
     - blocked: *bool* - Flag indicating if the org is blocked or not - will stop all calls from keys with this org_id.
     - tags: *Optional[List[str]]* - Tags for [tracking spend](https://litellm.vercel.app/docs/proxy/enterprise#tracking-spend-for-custom-tags) and/or doing [tag-based routing](https://litellm.vercel.app/docs/proxy/tag_routing).
     - organization_id: *Optional[str]* - The organization id of the team. Default is None. Create via `/organization/new`.
@@ -498,6 +510,7 @@ async def new_organization(
             status_code=400,
             detail={"error": f"soft_budget must be a non-negative finite number. Received: {data.soft_budget}"},
         )
+    validate_budget_duration(data.budget_duration)
 
     user_object_correct_type: LiteLLM_UserTable | None = None
 
@@ -721,12 +734,37 @@ async def _set_object_permission(
             existing_mcp_tool_permissions=None,
             prisma_client=prisma_client,
         )
+        permission_fields: Final = data.object_permission.model_dump(exclude_none=True)
+        if data.object_permission.mcp_tool_permissions is not None:
+            permission_fields["mcp_tool_permissions"] = safe_dumps(data.object_permission.mcp_tool_permissions)
         created_object_permission: Final = await _table(ObjectPermissionRepository(prisma_client)).create(
-            data=data.object_permission.model_dump(exclude_none=True),
+            data=permission_fields,
         )
         del data.object_permission
         return created_object_permission.object_permission_id
     return None
+
+
+async def _require_assignable_budget(
+    prisma_client: PrismaClient, user_api_key_dict: UserAPIKeyAuth, budget_id: str
+) -> None:
+    from litellm.proxy.management_helpers.utils import validate_scalar_budget_attachment
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Only proxy admins can assign a different budget_id to an organization"},
+        )
+    if await validate_scalar_budget_attachment(prisma_client, budget_id) is None:
+        raise HTTPException(status_code=400, detail={"error": f"Budget not found for budget_id={budget_id}"})
+
+
+def _parse_organization_update(payload: dict[str, object]) -> LiteLLM_OrganizationTableUpdate:
+    flattened: Final = handle_nested_budget_structure_in_organization_update_request(payload)
+    try:
+        return LiteLLM_OrganizationTableUpdate.model_validate(flattened)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors(include_input=False, include_context=False)) from exc
 
 
 @router.patch(
@@ -758,12 +796,8 @@ async def update_organization(
             },
         )
 
-    # Transform UI payload to expected format
     raw_data: Final = _STR_OBJECT_DICT_ADAPTER.validate_python(await request.json())
-    raw_data_with_flat_budget_fields: Final = handle_nested_budget_structure_in_organization_update_request(raw_data)
-
-    # Create validated data model
-    data: Final = LiteLLM_OrganizationTableUpdate(**raw_data_with_flat_budget_fields)
+    data: Final = _parse_organization_update(raw_data)
 
     # Validate budget values are not negative
     if data.max_budget is not None and (not math.isfinite(data.max_budget) or data.max_budget < 0):
@@ -802,6 +836,10 @@ async def update_organization(
     if existing_organization_row is None:
         raise ValueError(f"Organization not found for organization_id={data.organization_id}")
 
+    reassigned_budget_id: Final = data.budget_id if data.budget_id != existing_organization_row.budget_id else None
+    if reassigned_budget_id is not None:
+        await _require_assignable_budget(prisma_client, user_api_key_dict, reassigned_budget_id)
+
     updated_organization_row_json: Final = data.model_dump(exclude_none=True)
     # Merge metadata from existing organization with updated metadata
     if updated_organization_row_json.get("metadata") is not None:
@@ -833,17 +871,17 @@ async def update_organization(
         if k in _BUDGET_SETTABLE_FIELDS and k in data.model_fields_set
     }
 
-    if budget_fields and existing_organization_row.budget_id:
+    target_budget_id: Final = reassigned_budget_id or existing_organization_row.budget_id
+    if budget_fields and target_budget_id:
         await update_budget(
-            budget_obj=BudgetNewRequest.model_validate(
-                {"budget_id": existing_organization_row.budget_id, **budget_fields}
-            ),
+            budget_obj=BudgetNewRequest.model_validate({"budget_id": target_budget_id, **budget_fields}),
             user_api_key_dict=user_api_key_dict,
         )
 
-    # Remove budget fields from organization update data
     for field in LiteLLM_BudgetTable.model_fields:
         updated_organization_row.pop(field, None)
+    if reassigned_budget_id is not None:
+        updated_organization_row["budget_id"] = reassigned_budget_id
 
     response: Final = await _table(OrganizationRepository(prisma_client)).update(
         where={"organization_id": data.organization_id},
@@ -1403,7 +1441,7 @@ async def organization_member_add(
         "organization_id": "45e3e396-ee08-4a61-a88e-16b3ce7e0849",
         "member": {
             "role": "internal_user",
-            "user_id": "krrish247652@berri.ai"
+            "user_id": "alice@example.com"
         },
         "max_budget_in_organization": 100.0
     }'
@@ -1449,8 +1487,19 @@ async def organization_member_add(
         else:
             members = [data.member]
 
+        if any(
+            member.user_email is not None and not member.user_email.strip() and not member.user_id for member in members
+        ):
+            raise HTTPException(status_code=400, detail={"error": "Either user_id or user_email must be provided"})
+
         updated_users: Final[list[LiteLLM_UserTable]] = []
         updated_organization_memberships: Final[list[LiteLLM_OrganizationMembershipTable]] = []
+
+        create_budget: Final = (
+            partial(_create_member_budget, data.max_budget_in_organization, user_api_key_dict)
+            if data.max_budget_in_organization is not None
+            else None
+        )
 
         for member in members:
             (
@@ -1460,6 +1509,8 @@ async def organization_member_add(
                 member=member,
                 organization_id=data.organization_id,
                 prisma_client=prisma_client,
+                create_budget=create_budget,
+                may_match_email=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             )
 
             updated_users.append(updated_user)
@@ -1477,9 +1528,33 @@ async def organization_member_add(
         raise proxy_exception_for(e, default_status_code=status.HTTP_500_INTERNAL_SERVER_ERROR) from e
 
 
-async def find_member_if_email(user_email: str, prisma_client: PrismaClient) -> LiteLLM_UserTable:
+async def _create_member_budget(max_budget: float, user_api_key_dict: UserAPIKeyAuth) -> str:
+    budget_id: Final = str(uuid.uuid4())
+    await new_budget(
+        budget_obj=BudgetNewRequest(budget_id=budget_id, max_budget=max_budget), user_api_key_dict=user_api_key_dict
+    )
+    return budget_id
+
+
+async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> "Sequence[PrismaUserTable]":
+    """Users whose email matches in any letter case, or only the exact matches when there are some
+
+    Several users can have a blank email, so a blank one never identifies anybody. A lagging read replica
+    would miss a user who was just created and get them a second account, so this reads the writer"""
+    email: Final = user_email.strip()
+    if not email:
+        return ()
+    users: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_many(
+        where={"user_email": {"equals": escape_ilike(email), "mode": "insensitive"}}
+    )
+    return [user for user in users if user.user_email == email] or users
+
+
+async def find_member_if_email(user_email: str, organization_id: str, prisma_client: PrismaClient) -> LiteLLM_UserTable:
     """
-    Find a member if the user_email is in LiteLLM_UserTable
+    Find the one member of the organization with this email
+
+    Somebody outside the organization gets the same answer as an unknown email
     """
 
     not_unique_user_email_error: Final = HTTPException(
@@ -1488,16 +1563,22 @@ async def find_member_if_email(user_email: str, prisma_client: PrismaClient) -> 
             "error": f"Unique user not found for user_email={user_email}. Potential duplicate OR non-existent user_email in LiteLLM_UserTable. Use 'user_id' instead."
         },
     )
-    try:
-        existing_user_email_row: Final = await UserRepository(prisma_client).table.find_unique(
-            where={"user_email": user_email}
+    users: Final = await _find_users_by_email(user_email, prisma_client)
+    memberships: Final = (
+        await _table(OrganizationMembershipRepository(prisma_client, use_writer=True)).find_many(
+            where={
+                "organization_id": organization_id,
+                "user_id": {"in": [user.user_id for user in users]},  # bounded-ok: accounts sharing one email
+            }
         )
-    except Exception:
+        if users
+        else ()
+    )
+    member_ids: Final = frozenset(membership.user_id for membership in memberships)
+    members: Final = tuple(user for user in users if user.user_id in member_ids)
+    if len(members) != 1:
         raise not_unique_user_email_error
-    if existing_user_email_row is None:
-        raise not_unique_user_email_error
-    existing_user_email_row_pydantic: Final = LiteLLM_UserTable.model_validate(existing_user_email_row.model_dump())
-    return existing_user_email_row_pydantic
+    return LiteLLM_UserTable.model_validate(members[0].model_dump())
 
 
 @router.patch(
@@ -1547,7 +1628,9 @@ async def organization_member_update(
 
         # Check if member exists in organization
         if data.user_email is not None and data.user_id is None:
-            existing_user_email_row: Final = await find_member_if_email(data.user_email, prisma_client)
+            existing_user_email_row: Final = await find_member_if_email(
+                data.user_email, data.organization_id, prisma_client
+            )
             data.user_id = existing_user_email_row.user_id
 
         try:
@@ -1682,14 +1765,19 @@ async def organization_member_delete(
             prisma_client=prisma_client,
         )
 
-        if data.user_email is not None and data.user_id is None:
-            existing_user_email_row: Final = await find_member_if_email(data.user_email, prisma_client)
-            data.user_id = existing_user_email_row.user_id
+        member_user_id: Final = await _member_delete_user_id(data, prisma_client)
+
+        await _remove_user_from_organization_teams(
+            user_id=member_user_id,
+            organization_id=data.organization_id,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+        )
 
         member_to_delete: Final = await _table(OrganizationMembershipRepository(prisma_client)).delete(
             where={
                 "user_id_organization_id": {
-                    "user_id": data.user_id,
+                    "user_id": member_user_id,
                     "organization_id": data.organization_id,
                 }
             }
@@ -1701,10 +1789,55 @@ async def organization_member_delete(
         raise e
 
 
+async def _member_delete_user_id(data: OrganizationMemberDeleteRequest, prisma_client: PrismaClient) -> str:
+    if data.user_id is not None:
+        return data.user_id
+    assert data.user_email is not None, "MemberDeleteRequest.check_user_info requires user_id or user_email"
+    return (await find_member_if_email(data.user_email, data.organization_id, prisma_client)).user_id
+
+
+async def _remove_user_from_organization_teams(
+    user_id: str,
+    organization_id: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+) -> None:
+    """Membership in an organization's teams is granted through the organization, so leaving it takes the user off
+    every one of its teams."""
+    organization_teams: Final = await TeamRepository(prisma_client, use_writer=True).find_by_organization_id(
+        organization_id
+    )
+    user: Final = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(where={"user_id": user_id})
+    user_team_ids: Final = frozenset(user.teams if user is not None else ())
+    member_team_ids: Final = tuple(
+        team.team_id
+        for team in organization_teams
+        if team.team_id in user_team_ids or any(member.user_id == user_id for member in team.members_with_roles)
+    )
+    for team_id in member_team_ids:
+        await _remove_user_from_team_unless_already_gone(team_id, user_id, user_api_key_dict)
+
+
+async def _remove_user_from_team_unless_already_gone(
+    team_id: str, user_id: str, user_api_key_dict: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.management_endpoints.team_endpoints import UserNotInTeamError, team_member_delete
+
+    try:
+        await team_member_delete(
+            data=TeamMemberDeleteRequest(team_id=team_id, user_id=user_id),
+            user_api_key_dict=user_api_key_dict,
+        )
+    except UserNotInTeamError:
+        return
+
+
 async def add_member_to_organization(
     member: OrgMember,
     organization_id: str,
     prisma_client: PrismaClient,
+    create_budget: Callable[[], Awaitable[str]] | None = None,
+    may_match_email: bool = False,
 ) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable]:
     """
     Add a member to an organization
@@ -1712,57 +1845,71 @@ async def add_member_to_organization(
     - Checks if member.user_id or member.user_email is in LiteLLM_UserTable
     - If not found, create a new user in LiteLLM_UserTable
     - Add user to organization in LiteLLM_OrganizationMembership
+
+    create_budget makes the member's budget. It runs only once the member is known to be addable,
+    so a refused member leaves no budget behind
+
+    may_match_email lets the caller add an existing user by email, which is kept to proxy admins
     """
 
     try:
         user_object: LiteLLM_UserTable | None = None
         existing_user_id_row = None
-        existing_user_email_row = None
         ## Check if user exists in LiteLLM_UserTable - user exists - either the user_id or user_email is in LiteLLM_UserTable
         if member.user_id is not None:
-            existing_user_id_row = await _table(UserRepository(prisma_client)).find_unique(
+            # The writer, like the email lookup, or a lagging replica makes one user look like two
+            existing_user_id_row = await _table(UserRepository(prisma_client, use_writer=True)).find_unique(
                 where={"user_id": member.user_id}
             )
 
-        if existing_user_id_row is None and member.user_email is not None:
-            try:
-                existing_user_email_row = await UserRepository(prisma_client).table.find_unique(
-                    where={"user_email": member.user_email}
-                )
-            except Exception as e:
-                raise ValueError(
-                    f"Potential NON-Existent or Duplicate user email in DB: Error finding a unique instance of user_email={member.user_email} in LiteLLM_UserTable.: {e}"
-                )
+        users_with_email: Final = (
+            await _find_users_by_email(member.user_email, prisma_client)
+            if existing_user_id_row is None and member.user_email is not None
+            else ()
+        )
+
+        if users_with_email and not may_match_email:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": "Only a proxy admin can add an existing user by email. Use 'user_id' instead."},
+            )
+        if len(users_with_email) > 1:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": "Multiple users with this email found in db. Please use 'user_id' instead."},
+            )
+        if member.user_id and users_with_email:
+            raise HTTPException(
+                status_code=400,
+                detail={"error": f"user_email={member.user_email} belongs to a user other than {member.user_id}"},
+            )
+
+        existing_user: Final = existing_user_id_row or next(iter(users_with_email), None)
+        if existing_user is not None and create_budget is not None:
+            memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
+            existing_membership: Final = await memberships.find_unique(
+                where={
+                    "user_id_organization_id": {"user_id": existing_user.user_id, "organization_id": organization_id}
+                }
+            )
+            if existing_membership is not None:
+                raise ValueError("User is already a member of this organization")
+        budget_id: Final = await create_budget() if create_budget is not None else None
 
         ## If user does not exist, create a new user
-        if existing_user_id_row is None and existing_user_email_row is None:
+        if existing_user is None:
             # Create a new user - since user does not exist
             user_id: Final[str] = member.user_id or str(uuid.uuid4())
             new_user_defaults: Final = get_new_internal_user_defaults(
                 user_id=user_id,
-                user_email=member.user_email,
+                user_email=(member.user_email or "").strip() or None,
             )
 
             _returned_user = await prisma_client.insert_data(data=new_user_defaults, table_name="user")
             if _returned_user is not None:
                 user_object = LiteLLM_UserTable.model_validate(_returned_user.model_dump())
-        elif existing_user_email_row is not None and (
-            len(existing_user_email_row)  # pyright: ignore[reportArgumentType]  # find_unique yields a row, not a list
-            > 1
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail={"error": "Multiple users with this email found in db. Please use 'user_id' instead."},
-            )
-        elif existing_user_email_row is not None:
-            user_object = LiteLLM_UserTable.model_validate(existing_user_email_row.model_dump())
-        elif existing_user_id_row is not None:
-            user_object = LiteLLM_UserTable.model_validate(existing_user_id_row.model_dump())
         else:
-            raise HTTPException(
-                status_code=404,
-                detail={"error": f"User not found for user_id={member.user_id} and user_email={member.user_email}"},
-            )
+            user_object = LiteLLM_UserTable.model_validate(existing_user.model_dump())
 
         if user_object is None:
             raise ValueError(
@@ -1775,6 +1922,7 @@ async def add_member_to_organization(
                 "organization_id": organization_id,
                 "user_id": user_object.user_id,
                 "user_role": member.role,
+                **({"budget_id": budget_id} if budget_id is not None else {}),
             }
         )
         organization_membership: Final = LiteLLM_OrganizationMembershipTable.model_validate(
@@ -1782,5 +1930,7 @@ async def add_member_to_organization(
         )
         return user_object, organization_membership
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise ValueError(f"Error adding member={member} to organization={organization_id}: {e}")

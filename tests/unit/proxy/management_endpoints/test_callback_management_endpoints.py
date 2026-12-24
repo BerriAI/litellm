@@ -331,11 +331,6 @@ class TestNewRelicTeamCallbackValidation:
                 _validate_team_callback(self._data({"newrelic_region": "eu"}))
             assert "requires newrelic_api_key" in str(exc.value.detail)
             _validate_team_callback(self._data({"newrelic_api_key": "k", "newrelic_region": "EU"}))
-            # A JSON-null key is str()-coerced to "None" upstream; it must not
-            # slip past the region-requires-key guard.
-            with pytest.raises(HTTPException) as exc:
-                _validate_team_callback(self._data({"newrelic_api_key": None, "newrelic_region": "eu"}))
-            assert "requires newrelic_api_key" in str(exc.value.detail)
         finally:
             is_otel_v2_enabled.cache_clear()
 

@@ -77,15 +77,15 @@ impl<V: Clone> Memory<V> {
 
     /// A key memory already holds keeps its deadline, as a counter keeps its window.
     pub fn set(&self, key: &str, value: V, ttl: Option<Duration>) -> Result<(), Error> {
-        self.cache
-            .set_cache(key, value, Expiry::KeepExisting(ttl))
-            .map(drop)
+        self.write(key, value, Expiry::KeepExisting(ttl))
     }
 
     pub fn refresh(&self, key: &str, value: V, ttl: Duration) -> Result<(), Error> {
-        self.cache
-            .set_cache(key, value, Expiry::Refresh(Some(ttl)))
-            .map(drop)
+        self.write(key, value, Expiry::Refresh(Some(ttl)))
+    }
+
+    pub(crate) fn write(&self, key: &str, value: V, expiry: Expiry) -> Result<(), Error> {
+        self.cache.set_cache(key, value, expiry).map(drop)
     }
 
     /// Writes `value` when memory holds nothing for `key` or `replaces` what it holds.
@@ -99,6 +99,22 @@ impl<V: Clone> Memory<V> {
         let _guard = self.guard();
         self.cache.update(key, Expiry::KeepExisting(ttl), |held| {
             Ok((held.is_none_or(replaces).then_some(value), ()))
+        })
+    }
+
+    /// Returns the value chosen while holding the same lock as local writers.
+    pub fn get_or_fill(
+        &self,
+        key: &str,
+        value: V,
+        ttl: Duration,
+        keep: impl FnOnce(&V) -> bool,
+    ) -> Result<V, Error> {
+        self.cache.update(key, Expiry::Refresh(Some(ttl)), |held| {
+            if let Some(current) = held.filter(|entry| keep(entry)) {
+                return Ok((None, current.clone()));
+            }
+            Ok((Some(value.clone()), value))
         })
     }
 
@@ -148,6 +164,15 @@ impl<V: Clone> Memory<V> {
 
     pub fn updates(&self) -> &UpdateLock {
         &self.updates
+    }
+}
+
+impl<V: Clone + PartialEq> Memory<V> {
+    /// Ends the entry `ttl` from now while memory still holds `value`, leaving a newer write alone.
+    pub(crate) fn expire_held(&self, key: &str, value: &V, ttl: Duration) -> Result<(), Error> {
+        self.cache.update(key, Expiry::Refresh(Some(ttl)), |held| {
+            Ok((held.filter(|held| *held == value).cloned(), ()))
+        })
     }
 }
 

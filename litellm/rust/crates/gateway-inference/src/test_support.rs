@@ -1,4 +1,4 @@
-//! Callers for the inline tests, over rows that hold a key, which the native host's do not yet,
+//! Callers for the inline tests, over rows that hold a key, which the Rust host's do not yet,
 //! and the deployments they call.
 
 use std::sync::Arc;

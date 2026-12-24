@@ -14,15 +14,20 @@ use crate::{
 };
 
 const MODEL: &str = "model";
+const SERVICE_TIER: &str = "service_tier";
 const STREAM: &str = "stream";
 
 /// The request body of one call. The route owns it, so it is only held while the pre-call hook
-/// runs, and what it named of the call is all that stays once it is handed back. The model and
-/// the stream flag are read from whichever is there, so a change to a held body is what every
-/// later reader sees.
+/// runs, and what it named of the call is all that stays once it is handed back. The model, the
+/// service tier, and the stream flag are read from whichever is there, so a change to a held body
+/// is what every later reader sees.
 enum Request {
     Held(Map<String, Value>),
-    Named { model: Option<String>, stream: bool },
+    Named {
+        model: Option<String>,
+        service_tier: Option<String>,
+        stream: bool,
+    },
 }
 
 impl Request {
@@ -33,6 +38,13 @@ impl Request {
         }
     }
 
+    fn service_tier(&self) -> Option<&str> {
+        match self {
+            Self::Held(body) => body.get(SERVICE_TIER).and_then(Value::as_str),
+            Self::Named { service_tier, .. } => service_tier.as_deref(),
+        }
+    }
+
     fn stream(&self) -> bool {
         match self {
             Self::Held(body) => body.get(STREAM).and_then(Value::as_bool) == Some(true),
@@ -40,9 +52,10 @@ impl Request {
         }
     }
 
-    fn named(&self) -> Self {
+    fn to_named(&self) -> Self {
         Self::Named {
             model: self.model().map(str::to_owned),
+            service_tier: self.service_tier().map(str::to_owned),
             stream: self.stream(),
         }
     }
@@ -67,6 +80,8 @@ struct ResponseHeaders {
 /// What the response to a call that ended on an error tells of how it ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ErrorResponse {
+    /// The status the call is answered with.
+    pub status: u16,
     /// The error was raised inside the route's handler, past the checks the proxy makes before
     /// it, so its response carries the proxy's error headers.
     pub in_handler: bool,
@@ -134,9 +149,9 @@ pub struct CallState {
     broke: Option<Charge>,
     ended: Option<Ended>,
     routing: Option<Routing>,
-    /// The deployment that served the call, which `CallState::routed` writes.
+    /// The deployment that served the call, which `CallState::record_routing` writes.
     pub served_deployment: Option<ServedDeployment>,
-    /// What the attempt that served the call recorded, which `CallState::routed` writes.
+    /// What the attempt that served the call recorded, which `CallState::record_routing` writes.
     pub attempt: Option<AttemptRecord>,
     /// What each attempt that failed recorded, in the order they failed. A call that ended on an
     /// error has every attempt here.
@@ -183,6 +198,7 @@ impl CallState {
             started: Instant::now(),
             request: Request::Named {
                 model: None,
+                service_tier: None,
                 stream: false,
             },
             rate_limit_statuses: None,
@@ -227,7 +243,7 @@ impl CallState {
     /// What the router did for the call once it served it, the deployment that served it and
     /// what the served attempt recorded. An attempt that failed is in [`Self::failed_attempts`]
     /// instead, a held stream that failed before it sent content among them.
-    pub fn routed(
+    pub fn record_routing(
         &mut self,
         routing: Routing,
         deployment: Option<ServedDeployment>,
@@ -251,7 +267,7 @@ impl CallState {
     }
 
     /// When the record was made, as the request came in on its route.
-    pub fn started(&self) -> Instant {
+    pub fn start_instant(&self) -> Instant {
         self.started
     }
 
@@ -277,7 +293,7 @@ impl CallState {
     /// The body as the pre-call hook left it, back to the route, which calls the provider with it
     /// next.
     pub fn release(&mut self) -> Map<String, Value> {
-        let named = self.request.named();
+        let named = self.request.to_named();
         match std::mem::replace(&mut self.request, named) {
             Request::Held(body) => body,
             Request::Named { .. } => Map::new(),
@@ -301,6 +317,10 @@ impl CallState {
 
     pub fn model(&self) -> Option<&str> {
         self.request.model()
+    }
+
+    pub fn service_tier(&self) -> Option<&str> {
+        self.request.service_tier()
     }
 
     pub fn stream(&self) -> bool {
@@ -371,7 +391,7 @@ impl CallState {
         self.broke.as_ref()
     }
 
-    pub fn served(&self) -> Option<&ServedCall> {
+    pub fn served_call(&self) -> Option<&ServedCall> {
         self.served.as_ref()
     }
 
@@ -423,12 +443,21 @@ mod tests {
             .body_mut()
             .unwrap()
             .insert(MODEL.to_owned(), json!("claude-fallback"));
+        entries
+            .body_mut()
+            .unwrap()
+            .insert(SERVICE_TIER.to_owned(), json!("flex"));
         if released {
             entries.release();
         }
         assert_eq!(
-            (entries.model(), entries.stream(), entries.body().is_some()),
-            (Some("claude-fallback"), true, !released)
+            (
+                entries.model(),
+                entries.service_tier(),
+                entries.stream(),
+                entries.body().is_some()
+            ),
+            (Some("claude-fallback"), Some("flex"), true, !released)
         );
     }
 

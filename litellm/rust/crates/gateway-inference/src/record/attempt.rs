@@ -8,8 +8,8 @@ use std::{
 };
 
 use litellm_host::interceptors::{
-    Cost, ExecutionFacts, Interceptors, RawResponse, RequestContext, ResultSource, RetriedRequest,
-    WireRequest,
+    Cost, ExecutionFacts, Interceptors, PromptCache, RawResponse, RequestContext, ResultSource,
+    RetriedRequest, WireRequest,
 };
 
 use litellm_router_core::Deployment;
@@ -45,6 +45,8 @@ pub struct AttemptRecord {
     pub source: Option<ResultSource>,
     /// What the route settled the attempt's cost as.
     pub cost: Option<Cost>,
+    /// What the route did to the attempt's prompt cache.
+    pub prompt_cache: PromptCache,
 }
 
 impl AttemptRecord {
@@ -61,10 +63,17 @@ impl AttemptRecord {
             provider_headers: Vec::new(),
             source: None,
             cost: None,
+            prompt_cache: Default::default(),
         }
     }
 
     /// The key of the cached response the attempt was served from.
+    /// The deployment whose request the route put cache breakpoints on, the id Python's
+    /// `record_gateway_injection` stamps for the savings it credits to the gateway.
+    pub fn injected_cache(&self) -> Option<&str> {
+        (self.prompt_cache.breakpoints_added > 0).then_some(self.deployment.id.as_str())
+    }
+
     pub fn cache_key(&self) -> Option<&str> {
         match self.source.as_ref()? {
             ResultSource::Cache { key } => Some(key),
@@ -103,7 +112,7 @@ impl AttemptRecord {
 
     /// An attempt served from the cached response `key`.
     #[cfg(test)]
-    pub(crate) fn cached(key: &str) -> Self {
+    pub(crate) fn from_cache(key: &str) -> Self {
         Self {
             source: Some(ResultSource::Cache {
                 key: key.to_owned(),
@@ -148,8 +157,15 @@ impl<E> Interceptors<E> for Recorder {
         wire: WireRequest,
         context: RequestContext,
     ) -> Result<WireRequest, E> {
-        super::note(|record| record.record_sent(Some(wire.url.clone())));
-        super::write(|entries| entries.logged_request.gated(&context.optional_params));
+        super::note(|record| {
+            record.record_sent(Some(wire.url.clone()));
+            record.prompt_cache = context.prompt_cache;
+        });
+        super::write(|entries| {
+            entries
+                .logged_request
+                .drop_gated_params(&context.optional_params)
+        });
         Ok(wire)
     }
 
@@ -199,6 +215,7 @@ mod tests {
             secret_fields: Vec::new(),
             api_key: None,
             host_transport: false,
+            prompt_cache: Default::default(),
         }
     }
 
@@ -337,6 +354,31 @@ mod tests {
     }
 
     #[rstest]
+    #[case::breakpoints_added(2, Some("d1"))]
+    #[case::none_added(0, None)]
+    #[tokio::test]
+    async fn an_attempt_names_its_deployment_when_the_route_added_cache_breakpoints(
+        #[case] breakpoints_added: usize,
+        #[case] injected_cache: Option<&str>,
+    ) {
+        let sent = RequestContext {
+            prompt_cache: PromptCache { breakpoints_added },
+            ..context()
+        };
+        let (_, record) = super::super::scope(super::super::CallRecord::new(), async {
+            super::super::attempt(&test_deployment("d1"), async {
+                Interceptors::<()>::before_provider_request(&Recorder, wire(), sent)
+                    .await
+                    .map_err(|()| Error::Internal)
+            })
+            .await
+        })
+        .await;
+
+        assert_eq!(record.injected_cache(), injected_cache);
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn the_logged_params_leave_out_what_the_sent_request_dropped() {
         let body = json!({"max_tokens": 8, "stream": true, "temperature": 0.5, "top_p": 0.9});
@@ -348,7 +390,11 @@ mod tests {
             ..context()
         };
         let logged = super::super::scope(super::super::CallRecord::new(), async {
-            super::super::write(|entries| entries.logged_request.attempted(&body, &[], false, 64));
+            super::super::write(|entries| {
+                entries
+                    .logged_request
+                    .record_attempt_body(&body, &[], false, 64)
+            });
             let _ = super::super::attempt(&test_deployment("d1"), async {
                 Interceptors::<()>::before_provider_request(&Recorder, wire(), sent)
                     .await

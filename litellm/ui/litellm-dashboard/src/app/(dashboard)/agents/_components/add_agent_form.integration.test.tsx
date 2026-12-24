@@ -4,13 +4,15 @@ import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event"
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import AddAgentForm from "./add_agent_form";
 import * as networking from "@/components/networking";
+import { toast } from "@/lib/toast";
 import type { AgentCreateInfo } from "@/components/networking";
 import { chooseSelectOption, renderWithProviders as render } from "../../../../../tests/test-utils";
 
 vi.mock("@/components/networking", () => ({
   apiClient: { get: vi.fn() },
   createAgentCall: vi.fn(),
-  getProxyBaseUrl: vi.fn(() => "http://gw.test:4000/"),
+  getProxyBaseUrl: () => "http://admin.test:4000/",
+  getGatewayBaseUrl: () => "http://gw.test:4000/",
   getAgentCreateMetadata: vi.fn(),
   getAgentsList: vi.fn(),
   keyCreateForAgentCall: vi.fn(),
@@ -119,6 +121,87 @@ describe("AddAgentForm submit payload", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("drops the Entra issuer list when the Okta list fails to load", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    vi.mocked(networking.apiClient.get)
+      .mockReset()
+      .mockImplementation(async (path) => {
+        if (path === "/v1/agents/identity/providers/okta") throw new Error("temporarily unavailable");
+        return ["https://example.okta.com/oauth2/people"];
+      });
+    renderForm();
+    await user.click(await screen.findByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Microsoft Entra ID" }));
+    await waitFor(() => expect(networking.apiClient.get).toHaveBeenCalledTimes(1));
+    await user.click(screen.getByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Okta" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not load the gateway's trusted identity providers",
+    );
+    await user.click(screen.getByLabelText("Trusted Okta Authorization Server"));
+    expect(within(await screen.findByRole("listbox")).queryAllByRole("option")).toEqual([]);
+  });
+
+  it("keeps an Entra load failure off the Okta fields", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const issuer = "https://example.okta.com/oauth2/aus1agents";
+    vi.mocked(networking.apiClient.get)
+      .mockReset()
+      .mockImplementation(async (path) => {
+        if (path === "/v1/agents/identity/providers/okta") return [issuer];
+        throw new Error("temporarily unavailable");
+      });
+    renderForm();
+    await user.click(await screen.findByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Microsoft Entra ID" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not load the gateway's trusted identity providers",
+    );
+    await user.click(screen.getByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Okta" }));
+    await user.click(screen.getByLabelText("Trusted Okta Authorization Server"));
+    expect(await screen.findByRole("option", { name: issuer })).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("waits for the Okta list before saying no server is available", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    vi.mocked(networking.apiClient.get)
+      .mockReset()
+      .mockImplementation(() => new Promise(() => undefined));
+    renderForm();
+    await user.click(await screen.findByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Okta" }));
+    await waitFor(() =>
+      expect(networking.apiClient.get).toHaveBeenCalledWith("/v1/agents/identity/providers/okta", {
+        accessToken: "tok",
+      }),
+    );
+    expect(screen.getByLabelText("Trusted Okta Authorization Server")).toBeInTheDocument();
+    expect(screen.queryByText(/agent_identity_provider: okta and okta_org/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the loaded Entra tenants while reselecting Entra", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const tenant = "11111111-1111-4111-8111-111111111111";
+    vi.mocked(networking.apiClient.get)
+      .mockReset()
+      .mockResolvedValueOnce([`https://login.microsoftonline.com/${tenant}/v2.0`])
+      .mockImplementation(() => new Promise(() => undefined));
+    renderForm();
+    await user.click(await screen.findByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Microsoft Entra ID" }));
+    await user.click(screen.getByLabelText("Trusted Entra Tenant"));
+    await user.click(await screen.findByRole("option", { name: tenant }));
+    await user.click(screen.getByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "No explicit identity binding" }));
+    await user.click(screen.getByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Microsoft Entra ID" }));
+    await waitFor(() => expect(networking.apiClient.get).toHaveBeenCalledTimes(2));
+    await user.click(screen.getByLabelText("Trusted Entra Tenant"));
+    expect(await screen.findByRole("option", { name: tenant })).toBeInTheDocument();
+  });
+
   it("registers a readable agent with an explicit Entra identity and no virtual key", async () => {
     const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     const tenant = "11111111-1111-4111-8111-111111111111";
@@ -139,6 +222,10 @@ describe("AddAgentForm submit payload", () => {
     fireEvent.change(screen.getByLabelText("Enterprise Application Object ID"), {
       target: { value: "33333333-3333-4333-8333-333333333333" },
     });
+    await user.click(screen.getByRole("combobox", { name: "Execution Mode" }));
+    await user.click(await screen.findByRole("option", { name: "Both" }));
+    await user.click(screen.getByRole("combobox", { name: "Execution", exact: true }));
+    await user.click(await screen.findByRole("option", { name: "Disabled" }));
     await user.click(screen.getByRole("button", { name: /^Next/ }));
     await user.click(screen.getByRole("button", { name: /^Next/ }));
     await user.click(screen.getByRole("button", { name: /^Next/ }));
@@ -154,6 +241,8 @@ describe("AddAgentForm submit payload", () => {
       required_roles: [],
       required_scopes: ["user_impersonation"],
     };
+    expect(createdPayload().execution_mode).toBe("both");
+    expect(createdPayload().enabled).toBe(false);
     expect(createdPayload().identity).toEqual(expectedIdentity);
     expect(createdPayload()).not.toHaveProperty("litellm_params.identity");
     expect(networking.keyCreateForAgentCall).not.toHaveBeenCalled();
@@ -161,6 +250,57 @@ describe("AddAgentForm submit payload", () => {
       screen.getByText(
         "Microsoft Entra ID is configured. Send an authenticated agent request to verify the connection.",
       ),
+    ).toBeInTheDocument();
+  });
+
+  it("registers an Okta-bound agent from an Okta authorization server only", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const issuer = "https://example.okta.com/oauth2/aus1agents";
+    const trusted = [
+      "https://login.microsoftonline.com/11111111-1111-4111-8111-111111111111/v2.0",
+      "https://example.okta.com/oauth2/people",
+      issuer,
+    ];
+    vi.mocked(networking.apiClient.get).mockImplementation(async (path) =>
+      path === "/v1/agents/identity/providers/okta" ? [issuer] : trusted,
+    );
+    renderForm();
+    fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "Okta agent" } });
+    fireEvent.change(screen.getByLabelText("URL"), { target: { value: "https://runtime.example/a2a" } });
+    fireEvent.change(screen.getByLabelText("Display Name"), { target: { value: "Okta agent" } });
+    fireEvent.change(screen.getByPlaceholderText("Describe what this agent does..."), {
+      target: { value: "Test agent" },
+    });
+    await user.click(screen.getByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Okta" }));
+    await user.click(screen.getByLabelText("Trusted Okta Authorization Server"));
+    const options = await screen.findAllByRole("option");
+    expect(options.map((option) => option.textContent)).toEqual([issuer]);
+    await user.click(options[0]);
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "0oa1AgentClient" } });
+    fireEvent.change(screen.getByLabelText("Required Scopes"), { target: { value: "agents:invoke" } });
+    await user.click(screen.getByLabelText("Execution Mode"));
+    await user.click(await screen.findByRole("option", { name: "On behalf of a user" }));
+    await user.click(screen.getByRole("button", { name: /^Next/ }));
+    await user.click(screen.getByRole("button", { name: /^Next/ }));
+    await user.click(screen.getByRole("button", { name: /^Next/ }));
+    expect(
+      screen.getByText("This agent will authenticate with Okta. You can skip Virtual Key creation."),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Use Okta JWT authentication" }));
+    await user.click(screen.getByRole("button", { name: /Create Agent/ }));
+    await waitFor(() => expect(networking.createAgentCall).toHaveBeenCalledTimes(1));
+    const expectedIdentity = {
+      provider: "okta",
+      issuer,
+      client_id: "0oa1AgentClient",
+      required_scopes: ["agents:invoke"],
+    };
+    expect(createdPayload().identity).toEqual(expectedIdentity);
+    expect(createdPayload().execution_mode).toBe("delegated");
+    expect(networking.keyCreateForAgentCall).not.toHaveBeenCalled();
+    expect(
+      screen.getByText("Okta is configured. Send an authenticated agent request to verify the connection."),
     ).toBeInTheDocument();
   });
 
@@ -310,6 +450,92 @@ describe("AddAgentForm submit payload", () => {
     });
   });
 
+  it("blocks an Okta client ID that is only whitespace", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const issuer = "https://example.okta.com/oauth2/aus1agents";
+    vi.mocked(networking.apiClient.get).mockResolvedValue([issuer]);
+    renderForm();
+
+    await screen.findByLabelText("Agent Name");
+    await openAgentTypeMenu(user);
+    await user.click(await screen.findByText("Custom / Other"));
+    fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "okta-custom-agent" } });
+    await user.click(screen.getByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Okta" }));
+    await user.click(screen.getByLabelText("Trusted Okta Authorization Server"));
+    await user.click(await screen.findByRole("option", { name: issuer }));
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "   " } });
+    await user.click(screen.getByRole("button", { name: /^Next/ }));
+
+    expect(await screen.findByText("Enter the Okta application client ID")).toBeInTheDocument();
+    expect(networking.createAgentCall).not.toHaveBeenCalled();
+  });
+
+  it("tells the admin how to opt in when no Okta authorization server is available", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    vi.mocked(networking.apiClient.get).mockResolvedValue([]);
+    renderForm();
+
+    await screen.findByLabelText("Agent Name");
+    await user.click(screen.getByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Okta" }));
+
+    expect(await screen.findByText(/agent_identity_provider: okta and okta_org/)).toBeInTheDocument();
+  });
+
+  it("shows the API's reason when it refuses an Okta agent", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const issuer = "https://example.okta.com";
+    const reason = "Autonomous mode requires a custom Okta authorization server issuer";
+    vi.mocked(networking.apiClient.get).mockResolvedValue([issuer]);
+    vi.mocked(networking.createAgentCall).mockRejectedValue(new Error(JSON.stringify({ detail: reason })));
+    vi.mocked(toast.error).mockClear();
+    renderForm();
+    await screen.findByLabelText("Agent Name");
+    await openAgentTypeMenu(user);
+    await user.click(await screen.findByText("Custom / Other"));
+    fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "org-agent" } });
+    await chooseSelectOption(user, screen.getByLabelText("Identity Provider"), "Okta");
+    await chooseSelectOption(user, screen.getByLabelText("Trusted Okta Authorization Server"), issuer);
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "0oa1AgentClient" } });
+
+    await goToLastStepAndCreate(user);
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(`Failed to create agent: ${reason}`));
+    expect(createdPayload().identity).toMatchObject({ provider: "okta", issuer });
+    expect(createdPayload().execution_mode).toBe("autonomous");
+    await user.click(screen.getByRole("button", { name: /Create Agent/ }));
+    await waitFor(() => expect(networking.createAgentCall).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(networking.createAgentCall).mock.calls[1][1]).toEqual(createdPayload());
+  });
+
+  it("sends a custom Okta-bound agent without a synthesized agent card", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const issuer = "https://example.okta.com/oauth2/aus1agents";
+    vi.mocked(networking.apiClient.get).mockResolvedValue([issuer]);
+    renderForm();
+
+    await screen.findByLabelText("Agent Name");
+    await openAgentTypeMenu(user);
+    await user.click(await screen.findByText("Custom / Other"));
+    fireEvent.change(await screen.findByLabelText("Agent Name"), { target: { value: "okta-custom-agent" } });
+    await user.click(screen.getByLabelText("Identity Provider"));
+    await user.click(await screen.findByRole("option", { name: "Okta" }));
+    await user.click(screen.getByLabelText("Trusted Okta Authorization Server"));
+    await user.click(await screen.findByRole("option", { name: issuer }));
+    fireEvent.change(screen.getByLabelText("Client ID"), { target: { value: "0oa1AgentClient" } });
+
+    await goToLastStepAndCreate(user);
+
+    const expectedPayload = {
+      agent_name: "okta-custom-agent",
+      identity: { provider: "okta", issuer, client_id: "0oa1AgentClient", required_scopes: [] },
+      execution_mode: "autonomous",
+      enabled: true,
+    };
+    expect(createdPayload()).toEqual(expectedPayload);
+  });
+
   it("sends credential fields and the model template for a dynamic agent type", async () => {
     const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
     renderForm();
@@ -421,6 +647,7 @@ describe("AddAgentForm submit payload", () => {
       null,
     );
     expect(await screen.findByText("Agent Created!")).toBeInTheDocument();
+    expect(screen.getByText("http://gw.test:4000")).toBeInTheDocument();
     expect(within(screen.getByText("Agent Created!").parentElement!).getByText("created-agent")).toBeInTheDocument();
   });
   it("blocks creation after clearing the existing key and assigns the reselected key", async () => {
@@ -451,5 +678,66 @@ describe("AddAgentForm submit payload", () => {
       }),
     );
     expect(networking.createAgentCall).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("AddAgentForm filled in by the caller", () => {
+  beforeEach(() => {
+    vi.mocked(networking.getAgentCreateMetadata).mockResolvedValue([a2aInfo, langgraphInfo]);
+    vi.mocked(networking.createAgentCall).mockReset().mockResolvedValue({ agent_id: "agent-1", agent_name: "Found" });
+    vi.mocked(networking.getAgentsList).mockReset().mockResolvedValue({ agents: [] });
+    vi.mocked(networking.keyListCall).mockReset().mockResolvedValue({ keys: [] });
+    vi.mocked(networking.modelAvailableCall).mockReset().mockResolvedValue({ data: [] });
+    vi.mocked(networking.keyCreateForAgentCall)
+      .mockReset()
+      .mockResolvedValue({ key: "created-key" } as never);
+  });
+
+  it("holds Next until the given type's fields load, then checks the required ones", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const metadata = Promise.withResolvers<AgentCreateInfo[]>();
+    vi.mocked(networking.getAgentCreateMetadata).mockReturnValue(metadata.promise);
+    render(
+      <AddAgentForm
+        visible={true}
+        onClose={vi.fn()}
+        accessToken="tok"
+        onSuccess={vi.fn()}
+        initial={{ agentType: "langgraph", values: { agent_name: "Found" } }}
+      />,
+    );
+    const next = await screen.findByRole("button", { name: /^Next/ });
+    expect(next).toBeDisabled();
+    metadata.resolve([a2aInfo, langgraphInfo]);
+    await waitFor(() => expect(next).toBeEnabled());
+    await user.click(next);
+    expect(await screen.findByText(/enter API Base/i)).toBeVisible();
+  });
+
+  it("starts on the given type with the given values, and sends them", async () => {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const values = { agent_name: "Found", api_base: "https://found.example", assistant_id: "asst-7" };
+    render(
+      <AddAgentForm
+        visible={true}
+        onClose={vi.fn()}
+        accessToken="tok"
+        onSuccess={vi.fn()}
+        initial={{ agentType: "langgraph", values }}
+      />,
+    );
+    expect(await screen.findByDisplayValue("asst-7")).toBeVisible();
+    expect(screen.getByDisplayValue("Found")).toBeVisible();
+    await goToLastStepAndCreate(user);
+    expect(createdPayload()).toMatchObject({
+      agent_name: "Found",
+      litellm_params: { api_base: "https://found.example", model: "langgraph/asst-7" },
+    });
+  });
+
+  it("starts empty on the A2A type when nothing is given", async () => {
+    renderForm();
+    expect(await screen.findByText("A2A Agent")).toBeVisible();
+    expect(screen.queryByDisplayValue("Found")).not.toBeInTheDocument();
   });
 });

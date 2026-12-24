@@ -119,7 +119,7 @@ impl Subscriber {
     async fn subscribe(&self, channel: &str) -> RedisResult<PubSubStream> {
         match &self.source {
             Source::Sentinel(sentinel) => {
-                let master = sentinel.master().await?;
+                let master = sentinel.discover_master().await?;
                 self.subscribe_on(master.get_connection_info().clone(), channel)
                     .await
             }
@@ -138,7 +138,7 @@ impl Subscriber {
 
     async fn subscribe_on(&self, info: ConnectionInfo, channel: &str) -> RedisResult<PubSubStream> {
         let settings =
-            config::authenticated(info.redis_settings().clone(), &self.credentials).await?;
+            config::with_credentials(info.redis_settings().clone(), &self.credentials).await?;
         let client = redis::Client::open(info.set_redis_settings(settings))?;
         let mut pubsub = tokio::time::timeout(self.connect_timeout, client.get_async_pubsub())
             .await

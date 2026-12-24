@@ -5,16 +5,16 @@
 //! `organization`, and the order everything happens in. What needs the embedding process is a
 //! host step, asked for one deployment at a time so an error surfaces exactly where the Python
 //! router raises it:
-//! - [`RegistryHost::secrets`]: the `os.environ/` references the entry holds;
+//! - [`RegistryHost::resolve_secrets`]: the `os.environ/` references the entry holds;
 //! - [`RegistryHost::validate`]: the host's checks, and the entry as it normalizes it;
-//! - [`RegistryHost::provider`]: the provider that serves it;
-//! - [`RegistryHost::added`]: the host's side effects, and the entry as the registry stores it.
+//! - [`RegistryHost::resolve_provider`]: the provider that serves it;
+//! - [`RegistryHost::add_deployment`]: the host's side effects, and the entry as the registry stores it.
 
 use serde_json::{Map, Value};
 
 use crate::{
     error::{ConfigError, Error},
-    host::{BuildAsk, BuildPath, Built, Provided, RegistryHost, SecretAt, SecretRef},
+    host::{BuildPath, Built, DeploymentBuildCall, Provided, RegistryHost, SecretAt, SecretRef},
     registry::{DeploymentSpec, deployment_id},
 };
 
@@ -64,7 +64,7 @@ pub async fn build(
         if resolve_secrets {
             let refs = param_refs(&params);
             if !refs.is_empty() {
-                let values = host.secrets(index, &refs).await?;
+                let values = host.resolve_secrets(index, &refs).await?;
                 for (secret, value) in refs.into_iter().zip(values) {
                     if let SecretAt::Param(key) = secret.at {
                         params.insert(key, value);
@@ -133,26 +133,29 @@ async fn build_one(
     declared_id: Option<&str>,
     duplicate_id: bool,
 ) -> Result<Option<DeploymentSpec>, Error> {
-    let ask = |entry| BuildAsk {
+    let call = |entry| DeploymentBuildCall {
         path,
         index,
         entry,
         declared_id,
         duplicate_id,
     };
-    let validated = match host.validate(&ask(entry)).await? {
+    let validated = match host.validate(&call(entry)).await? {
         Built::Entry(validated) => validated,
         Built::Skip | Built::Invalid => return Ok(None),
     };
-    let provider = match host.provider(&ask(&validated)).await? {
+    let provider = match host.resolve_provider(&call(&validated)).await? {
         Provided::Provider(provider) => provider,
         Provided::Invalid => return Ok(None),
     };
     let refs = data_source_refs(&validated);
     if !refs.is_empty() {
-        let _ = host.secrets(index, &refs).await?;
+        let _ = host.resolve_secrets(index, &refs).await?;
     }
-    let stored = match host.added(&ask(&validated), provider.as_deref()).await? {
+    let stored = match host
+        .add_deployment(&call(&validated), provider.as_deref())
+        .await?
+    {
         Built::Entry(stored) => stored,
         Built::Skip | Built::Invalid => return Ok(None),
     };
@@ -245,33 +248,44 @@ mod tests {
     }
 
     impl RegistryHost for Recording {
-        async fn secrets(&self, _index: usize, refs: &[SecretRef]) -> Result<Vec<Value>, Error> {
+        async fn resolve_secrets(
+            &self,
+            _index: usize,
+            refs: &[SecretRef],
+        ) -> Result<Vec<Value>, Error> {
             self.steps.lock().unwrap().push(format!("secrets {refs:?}"));
             Ok(refs
                 .iter()
                 .map(|r| json!(format!("secret-{}", &r.name[SECRET_PREFIX.len()..])))
                 .collect())
         }
-        async fn validate(&self, ask: &BuildAsk<'_>) -> Result<Built, Error> {
+        async fn validate(&self, call: &DeploymentBuildCall<'_>) -> Result<Built, Error> {
             self.steps.lock().unwrap().push(format!(
                 "validate {} {}",
-                ask.index, ask.entry["litellm_params"]
+                call.index, call.entry["litellm_params"]
             ));
-            Ok(Built::Entry(ask.entry.clone()))
+            Ok(Built::Entry(call.entry.clone()))
         }
-        async fn provider(&self, ask: &BuildAsk<'_>) -> Result<Provided, Error> {
+        async fn resolve_provider(
+            &self,
+            call: &DeploymentBuildCall<'_>,
+        ) -> Result<Provided, Error> {
             self.steps
                 .lock()
                 .unwrap()
-                .push(format!("provider {}", ask.index));
+                .push(format!("provider {}", call.index));
             Ok(Provided::Provider(Some("azure".to_owned())))
         }
-        async fn added(&self, ask: &BuildAsk<'_>, provider: Option<&str>) -> Result<Built, Error> {
+        async fn add_deployment(
+            &self,
+            call: &DeploymentBuildCall<'_>,
+            provider: Option<&str>,
+        ) -> Result<Built, Error> {
             self.steps
                 .lock()
                 .unwrap()
-                .push(format!("added {} {provider:?}", ask.index));
-            Ok(Built::Entry(ask.entry.clone()))
+                .push(format!("added {} {provider:?}", call.index));
+            Ok(Built::Entry(call.entry.clone()))
         }
     }
 
