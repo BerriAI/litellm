@@ -11302,9 +11302,10 @@ class ProxyConfig:
         Delete any from litellm.credential_list that are not in the all-up list
         """
         ## CONFIG credentials ##
+        reloads_from_bucket: Final = ProxyStartupEvent.bucket_config_reload_enabled()
         config: Final = (
             dict(self._bucket_config_accepted)
-            if ProxyStartupEvent.bucket_config_reload_enabled()
+            if reloads_from_bucket
             else await self.get_config(config_file_path=user_config_file_path)
         )
         credential_list: Final = self.load_credential_list(config=config)
@@ -11313,8 +11314,14 @@ class ProxyConfig:
             frozenset(cred.credential_name for cred in db_credentials + credential_list)
             | self._bucket_credentials_kept_in_use
         )
+        stored_names: Final = frozenset(cred.credential_name for cred in db_credentials)
+        from_config: Final = {cred.credential_name: cred for cred in credential_list} if reloads_from_bucket else {}
         litellm.credential_list[:] = tuple(
-            cred for cred in litellm.credential_list if cred.credential_name in names_to_keep
+            from_config.get(cred.credential_name, cred)
+            if cred.source == "db" and cred.credential_name not in stored_names
+            else cred
+            for cred in litellm.credential_list
+            if cred.credential_name in names_to_keep
         )
 
     async def get_credentials(self, prisma_client: PrismaClient):
