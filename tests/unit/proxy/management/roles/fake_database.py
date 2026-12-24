@@ -19,6 +19,7 @@ def _refusal(code: str) -> Exception:
 class FakeDatabase:
     users: dict[str, str | None] = field(default_factory=lambda: {"ada": "internal_user", "root": "proxy_admin"})
     assignments: dict[tuple[str, str], str] = field(default_factory=dict)
+    roles: dict[str, dict[str, object]] = field(default_factory=dict)
     failure: Exception | None = None
 
     @property
@@ -40,6 +41,10 @@ class FakeDatabase:
             "created_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
         }
 
+    def _refuse_taken(self, name: object, but: str = "") -> None:
+        if any(row["name"] == name and role_id != but for role_id, row in self.roles.items()):
+            raise _refusal("23505")
+
     def _assign(self, user_id: str, role_id: str, assigned_by: str) -> Sequence[Mapping[str, object]]:
         if user_id not in self.users:
             raise _refusal("23503")
@@ -55,6 +60,30 @@ class FakeDatabase:
         del self.assignments[(user_id, role_id)]
         return [removed]
 
+    def _create(
+        self, role_id: str, name: object, description: object, permissions: object
+    ) -> Sequence[Mapping[str, object]]:
+        self._refuse_taken(name)
+        self.roles[role_id] = dict(
+            role_id=role_id, name=name, description=description, permissions=permissions, version=1
+        )
+        return [dict(self.roles[role_id])]
+
+    def _update(
+        self, role_id: str, version: object, name: object, description: object, permissions: object
+    ) -> Sequence[Mapping[str, object]]:
+        row: Final = self.roles.get(role_id)
+        if row is None or row["version"] != version:
+            return []
+        self._refuse_taken(name, but=role_id)
+        row.update(name=name, description=description, permissions=permissions, version=int(str(version)) + 1)
+        return [dict(row)]
+
+    def _delete(self, role_id: str) -> Sequence[Mapping[str, object]]:
+        if role_id not in self.roles or any(held == role_id for _, held in self.assignments):
+            return []
+        return [self.roles.pop(role_id)]
+
     async def query_raw(self, query: str, *args: object) -> Sequence[Mapping[str, object]]:
         if self.failure is not None:
             raise self.failure
@@ -66,6 +95,14 @@ class FakeDatabase:
             return [{"user_role": self.users[first]}] if first in self.users else []
         if 'INSERT INTO "LiteLLM_RoleAssignment"' in statement:
             return self._assign(first, str(args[1]), str(args[2]))
-        if statement.startswith("DELETE"):
+        if statement.startswith('INSERT INTO "LiteLLM_Role"'):
+            return self._create(first, *args[1:4])
+        if statement.startswith("UPDATE"):
+            return self._update(first, *args[1:5])
+        if statement.startswith('DELETE FROM "LiteLLM_RoleAssignment"'):
             return self._unassign(first, str(args[1]))
-        return [self._assignment(*key) for key in sorted(self.assignments) if key[0] == first]
+        if statement.startswith("DELETE"):
+            return self._delete(first)
+        if 'FROM "LiteLLM_RoleAssignment"' in statement:
+            return [self._assignment(*key) for key in sorted(self.assignments) if key[0] == first]
+        return [dict(row) for role_id, row in self.roles.items() if not args or role_id == first]
