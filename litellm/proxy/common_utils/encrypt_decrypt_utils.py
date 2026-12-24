@@ -150,6 +150,10 @@ def derive_key_from_salt_key(label: bytes, context: bytes) -> str:
 _FIPS_AT_REST_KEY_LABEL: Final = b"litellm-at-rest:aes-256-gcm:"
 _FIPS_BEARER_TOKEN_KEY_LABEL: Final = b"litellm-bearer-token:aes-256-gcm:"
 LITELLM_SESSION_TOKEN_PREFIX: Final = "litellm_login_"
+GATEWAY_AUTH_CODE_PREFIX: Final = "llm_gcode_"
+"""Marker prefix on the gateway-sealed authorization code, distinct from the bridge
+``llm_bcode_`` so neither flow can consume the other's codes."""
+_MASTER_KEY_TOKEN_PREFIXES: Final = frozenset({LITELLM_SESSION_TOKEN_PREFIX, GATEWAY_AUTH_CODE_PREFIX})
 _LOGIN_TOKEN_KEY_DOMAIN: Final = b"litellm-login-token:v1"
 _GCM_NONCE_BYTES: Final = 12
 _GCM_TAG_BYTES: Final = 16
@@ -317,10 +321,10 @@ def _decrypt_aes_gcm(value: str, signing_key: str) -> str:
 
 
 def _bearer_token_key(prefix: str) -> str | None:
-    """The key a bearer token of this kind is sealed under. A login token's comes from the master key, through
-    HMAC-SHA256 or, with fips_mode on, the salt key's KBKDF with the master key as context, and is None without a
-    master key. Every other kind uses the salt key."""
-    if prefix != LITELLM_SESSION_TOKEN_PREFIX:
+    """The key a bearer token of this kind is sealed under. A login token's and a gateway authorization code's
+    comes from the master key, through HMAC-SHA256 or, with fips_mode on, the salt key's KBKDF with the master key
+    as context, and is None without a master key. Every other kind uses the salt key."""
+    if prefix not in _MASTER_KEY_TOKEN_PREFIXES:
         return get_salt_key()
     from litellm.proxy.proxy_server import master_key  # noqa: PLC0415  # proxy import cycle
 
@@ -337,8 +341,8 @@ def encrypt_bearer_token(value: str, prefix: str) -> str:
     signing_key: Final = _bearer_token_key(prefix)
     if signing_key is None:
         raise ValueError(
-            "Set a master key to mint login tokens"
-            if prefix == LITELLM_SESSION_TOKEN_PREFIX
+            "Set a master key to mint login tokens and gateway authorization codes"
+            if prefix in _MASTER_KEY_TOKEN_PREFIXES
             else "Set LITELLM_SALT_KEY or a master key to mint bearer tokens"
         )
     sealed: Final = (

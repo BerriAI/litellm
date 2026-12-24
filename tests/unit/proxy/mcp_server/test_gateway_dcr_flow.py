@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -102,6 +103,7 @@ CODE_CHALLENGE = urlsafe_b64encode(hashlib.sha256(CODE_VERIFIER.encode("ascii"))
 @pytest.fixture(autouse=True)
 def _salt_key(monkeypatch):
     monkeypatch.setenv("LITELLM_SALT_KEY", MASTER_KEY)
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", MASTER_KEY)
 
 
 def _request(path="/authorize", query="", cookies=None, method="GET", headers=()):
@@ -1138,6 +1140,31 @@ def _sealed_wire_json(sealed, prefix, debug_key):
     )
     assert isinstance(raw, str)
     return json.loads(raw)
+
+
+@pytest.mark.parametrize("sealed_with", ["salt key", "master key hash"])
+def test_an_authorization_code_sealed_without_the_master_key_does_not_open(monkeypatch, sealed_with: str):
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-a-different-salt-key")
+    payload: Final = {
+        "user_id": "an-admin",
+        "client_id": "llm_dcrc_client",
+        "redirect_uri": REDIRECT_URI,
+        "code_challenge": CODE_CHALLENGE,
+        "jti": "code-jti",
+        "iat": int(time.time()),
+        "exp": int(time.time()) + 60,
+        "audience": "proxy_api",
+    }
+    key: Final = "sk-a-different-salt-key" if sealed_with == "salt key" else MASTER_KEY
+    nonce: Final = secrets.token_bytes(12)
+    sealed: Final = AESGCM(hashlib.sha256(key.encode()).digest()).encrypt(
+        nonce, json.dumps(payload).encode(), GATEWAY_AUTH_CODE_PREFIX.encode()
+    )
+    forged: Final = GATEWAY_AUTH_CODE_PREFIX + urlsafe_b64encode(nonce + sealed).decode().rstrip("=")
+    minted: Final = encrypt_bearer_token(json.dumps(payload), prefix=GATEWAY_AUTH_CODE_PREFIX)
+
+    assert _open_sealed(minted, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is not None
+    assert _open_sealed(forged, GATEWAY_AUTH_CODE_PREFIX, _GatewayAuthCode, _AUTH_CODE_DEBUG_KEY) is None
 
 
 def test_legacy_server_scope_payloads_open_as_single_server_ids():
