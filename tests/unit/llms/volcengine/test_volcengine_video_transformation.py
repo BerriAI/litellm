@@ -20,7 +20,7 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.videos.main import VideoCreateOptionalRequestParams
 from litellm.types.videos.utils import decode_video_id_with_provider, encode_video_id_with_provider
 from litellm.utils import ProviderConfigManager
-from litellm.videos.main import avideo_content, avideo_generation
+from litellm.videos.main import avideo_content, avideo_delete, avideo_generation
 
 PNG_BYTES: Final = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -1257,3 +1257,139 @@ def test_aspect_ratio_preserves_native_ratio_precedence_over_size(drop_params: b
     assert config.map_openai_params(
         cast(VideoCreateOptionalRequestParams, {"size": "1280x720", "ratio": "9:16"}), SEEDANCE_2_5, drop_params,
     ) == {"ratio": "9:16", "resolution": "720p"}
+
+
+def test_delete_request_decodes_task_id_and_targets_ark_tasks_endpoint() -> None:
+    encoded_id: Final = encode_video_id_with_provider(TASK_ID, "volcengine", SEEDANCE_2_5)
+    url, data = VolcEngineVideoConfig().transform_video_delete_request(
+        video_id=encoded_id,
+        api_base=API_BASE,
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+    assert url == f"{TASKS_URL}/{TASK_ID}"
+    assert data == {}
+
+
+@pytest.mark.parametrize(
+    ("raw_response", "expected_status"),
+    [
+        pytest.param(
+            httpx.Response(200, json={}, request=httpx.Request("DELETE", f"{TASKS_URL}/{TASK_ID}")),
+            "deleted",
+            id="ark_empty_json",
+        ),
+        pytest.param(
+            httpx.Response(204, content=b"", request=httpx.Request("DELETE", f"{TASKS_URL}/{TASK_ID}")),
+            "deleted",
+            id="no_content",
+        ),
+        pytest.param(
+            httpx.Response(
+                200,
+                json={"id": TASK_ID, "status": "cancelled"},
+                request=httpx.Request("DELETE", f"{TASKS_URL}/{TASK_ID}"),
+            ),
+            "cancelled",
+            id="explicit_cancelled",
+        ),
+    ],
+)
+def test_delete_response_builds_video_object(raw_response: httpx.Response, expected_status: str) -> None:
+    video_obj: Final = VolcEngineVideoConfig().transform_video_delete_response(
+        raw_response=raw_response,
+        logging_obj=Mock(litellm_params={}),
+    )
+    assert video_obj.id == TASK_ID
+    assert video_obj.object == "video"
+    assert video_obj.status == expected_status
+
+
+def test_delete_response_prefers_logging_video_id_when_body_is_empty() -> None:
+    encoded_id: Final = encode_video_id_with_provider(TASK_ID, "volcengine", SEEDANCE_2_5)
+    raw_response: Final = httpx.Response(200, json={})
+    video_obj: Final = VolcEngineVideoConfig().transform_video_delete_response(
+        raw_response=raw_response,
+        logging_obj=Mock(litellm_params={"video_id": encoded_id}),
+    )
+    assert video_obj.id == TASK_ID
+    assert video_obj.status == "deleted"
+
+
+def test_delete_response_rejects_invalid_json_or_unknown_status() -> None:
+    config: Final = VolcEngineVideoConfig()
+    with pytest.raises(VolcEngineVideoError) as invalid_json:
+        _ = config.transform_video_delete_response(_text_response("not-json"), Mock(litellm_params={}))
+    assert invalid_json.value.status_code == 502
+
+    with pytest.raises(VolcEngineVideoError) as unknown_status:
+        _ = config.transform_video_delete_response(_response({"status": "mystery"}), Mock(litellm_params={}))
+    assert unknown_status.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_avideo_delete_sends_ark_delete_request_and_handles_empty_body() -> None:
+    sent: Final[list[httpx.Request]] = []
+    encoded_id: Final = encode_video_id_with_provider(TASK_ID, "volcengine", SEEDANCE_2_5)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
+        handler: Final = AsyncHTTPHandler()
+        await handler.close()
+        handler.client = http_client
+        deleted: Final = await avideo_delete(
+            video_id=encoded_id,
+            api_key="sk-test",
+            api_base=API_BASE,
+            client=handler,
+        )
+
+    (request,) = sent
+    assert request.method == "DELETE"
+    assert (str(request.url), request.headers["authorization"]) == (f"{TASKS_URL}/{TASK_ID}", "Bearer sk-test")
+    assert deleted.id == TASK_ID
+    assert deleted.object == "video"
+    assert deleted.status == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_avideo_delete_propagates_upstream_conflict_for_running_task() -> None:
+    encoded_id: Final = encode_video_id_with_provider(TASK_ID, "volcengine", SEEDANCE_2_5)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(409, json={"error": {"code": "InvalidTaskStatus", "message": "cannot cancel running task"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
+        handler: Final = AsyncHTTPHandler()
+        await handler.close()
+        handler.client = http_client
+        with pytest.raises(Exception) as exc_info:
+            _ = await avideo_delete(
+                video_id=encoded_id,
+                api_key="sk-test",
+                api_base=API_BASE,
+                client=handler,
+            )
+
+    assert getattr(exc_info.value, "status_code", None) == 409
+
+
+@respx.mock
+def test_a_video_is_deleted_on_the_ark_account_that_created_it() -> None:
+    router = _two_account_router()
+    _ = respx.post(f"{ACCOUNT_B_HOST}/api/v3/contents/generations/tasks").mock(
+        return_value=httpx.Response(200, json={"id": TASK_ID})
+    )
+    task_delete = respx.delete(f"{ACCOUNT_B_HOST}/api/v3/contents/generations/tasks/{TASK_ID}").mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    created = router.video_generation(model="seedance-b", prompt="a cat", seconds="4")
+    deleted = router.video_delete(model=_proxy_poll_model(router, created.id), video_id=created.id)
+
+    assert deleted.id == TASK_ID
+    assert deleted.status == "deleted"
+    assert [call.request.headers["authorization"] for call in task_delete.calls] == ["Bearer key-b"]
