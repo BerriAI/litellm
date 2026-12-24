@@ -977,7 +977,6 @@
         "issuer": {
           "label": "Serveur d'autorisation Okta de confiance",
           "required": "Sélectionnez un serveur d'autorisation de confiance",
-          "autonomousRequiresCustom": "Choisissez un serveur d'autorisation personnalisé pour l'exécution autonome.",
           "placeholder": "Sélectionner le serveur d'autorisation de confiance de la passerelle",
           "noneAvailable": "Ajoutez un émetteur Okta de confiance avec une audience, agent_identity_provider: okta et okta_org dans les paramètres JWT de la passerelle.",
           "description": "Choisissez un serveur d'autorisation personnalisé pour les tokens d'accès d'agent. Un serveur d'autorisation d'organisation sert à l'échange ID-JAG délégué."
@@ -1252,7 +1251,8 @@
       "toasts": {
         "loadFailed": "Échec du chargement des informations de l'agent",
         "updated": "Agent mis à jour avec succès",
-        "updateFailed": "Échec de la mise à jour de l'agent"
+        "updateFailed": "Échec de la mise à jour de l'agent",
+        "updateFailedWithError": "Échec de la mise à jour de l'agent : {{error}}"
       },
       "notFound": "Agent introuvable",
       "backToList": "Retour à la liste des agents",
