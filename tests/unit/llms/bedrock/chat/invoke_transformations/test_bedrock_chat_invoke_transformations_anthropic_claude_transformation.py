@@ -1502,14 +1502,8 @@ def test_bedrock_chat_invoke_keeps_client_dangerous_tool_use_beta_with_safeguard
         pytest.param(
             {},
             f"{NEWER_DANGEROUS_TOOL_USE_BETA},claude-code-20250219,{DANGEROUS_TOOL_USE_BETA}",
-            ["claude-code-20250219"],
-            id="every_one_dropped_without_safeguards",
-        ),
-        pytest.param(
-            {},
-            f"claude-code-20250219,{NEWER_DANGEROUS_TOOL_USE_BETA}",
-            ["claude-code-20250219"],
-            id="a_newer_one_dropped_without_safeguards",
+            ["claude-code-20250219", NEWER_DANGEROUS_TOOL_USE_BETA],
+            id="only_the_default_dropped_without_safeguards",
         ),
         pytest.param(
             {"safeguards": [{"type": "dangerous_tool_use"}]},
@@ -1519,7 +1513,7 @@ def test_bedrock_chat_invoke_keeps_client_dangerous_tool_use_beta_with_safeguard
         ),
     ),
 )
-def test_bedrock_chat_invoke_body_keeps_a_newer_client_dangerous_tool_use_beta_only_with_safeguards(
+def test_bedrock_chat_invoke_keeps_a_newer_client_dangerous_tool_use_beta(
     extra_optional_params: dict[str, object], client_beta: str, expected: list[str]
 ) -> None:
     assert _chat_invoke_betas(extra_optional_params, client_beta) == expected
@@ -2689,7 +2683,7 @@ def _text_reply(request: httpx.Request) -> httpx.Response:
             {},
             f"context-1m-2025-08-07,{NEWER_DANGEROUS_TOOL_USE_BETA}",
             "context-1m-2025-08-07",
-            ["context-1m-2025-08-07"],
+            ["context-1m-2025-08-07", NEWER_DANGEROUS_TOOL_USE_BETA],
             id="invoke-newer-without-safeguards",
         ),
         pytest.param(
@@ -2697,8 +2691,16 @@ def _text_reply(request: httpx.Request) -> httpx.Response:
             {},
             f"{DANGEROUS_TOOL_USE_BETA},{NEWER_DANGEROUS_TOOL_USE_BETA}",
             DANGEROUS_TOOL_USE_BETA,
-            None,
+            [NEWER_DANGEROUS_TOOL_USE_BETA],
             id="invoke-default-and-newer-without-safeguards",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            {"extra_body": {"safeguards": []}},
+            NEWER_DANGEROUS_TOOL_USE_BETA,
+            None,
+            [NEWER_DANGEROUS_TOOL_USE_BETA],
+            id="invoke-newer-with-safeguards-in-extra-body",
         ),
         pytest.param(
             "bedrock/mantle/anthropic.claude-scripted-9",

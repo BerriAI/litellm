@@ -6,7 +6,7 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
-from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers, is_dangerous_tool_use_beta
+from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers
 from litellm.constants import DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -49,6 +49,7 @@ from litellm.llms.bedrock.common_utils import (
     tools_without_eager_input_streaming,
 )
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,
     ANTHROPIC_TOOL_SEARCH_BETA_HEADER,
     AnthropicThinkingParam,
@@ -445,7 +446,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         user_beta_set: Final = (
             client_beta_set
             if "safeguards" in optional_params
-            else {beta for beta in client_beta_set if not is_dangerous_tool_use_beta(beta)}
+            else client_beta_set - {ANTHROPIC_BETA_HEADER_VALUES.DANGEROUS_TOOL_USE_2026_09_03.value}
         )
         beta_set: Final = set(user_beta_set)
         auto_betas: Final = self.get_anthropic_beta_list(
