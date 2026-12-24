@@ -244,15 +244,30 @@ def _without(deployments: Sequence[Mapping[str, object]], replaced_id: str | Non
     return tuple(deployment for deployment in deployments if _deployment_id(deployment) != replaced_id)
 
 
+def _first_pattern_deployments_without(
+    pattern_router: PatternMatchRouter | None, model: str, replaced_id: str | None
+) -> tuple[Mapping[str, object], ...]:
+    if pattern_router is None:
+        return ()
+    spellings: Final = _wildcard_spellings(frozenset((model,)))
+    matching: Final = (
+        _without(deployments, replaced_id)
+        for regex, deployments in pattern_router.patterns.items()
+        if any(re.match(regex, spelling) is not None for spelling in spellings)
+    )
+    return next((kept for kept in matching if kept), ())
+
+
 def _routed_deployments_without(
     llm_router: "Router", model: str, team_id: str, replaced_id: str | None
 ) -> tuple[Mapping[str, object], ...]:
-    target: Final = llm_router.registry().resolve(model)
+    registry: Final = llm_router.registry()
+    target: Final = registry.resolve(model)
     return (
         _without(_named_deployments(llm_router, target, team_id), replaced_id)
         or _without(_named_deployments(llm_router, target, None), replaced_id)
-        or _without(llm_router.registry().deployments(target, source="wildcard", team_id=team_id), replaced_id)
-        or _without(llm_router.registry().deployments(target, source="wildcard", team_id=None), replaced_id)
+        or _first_pattern_deployments_without(registry.patterns(team=True).get(team_id), target, replaced_id)
+        or _first_pattern_deployments_without(registry.patterns(), target, replaced_id)
     )
 
 

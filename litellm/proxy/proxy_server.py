@@ -2,6 +2,7 @@ import asyncio
 import copy
 import enum
 import gc
+import hashlib
 import importlib
 import inspect
 import io
@@ -18,6 +19,7 @@ import threading
 import time
 import traceback
 import warnings
+import weakref
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -2966,6 +2968,17 @@ def _unloaded_served_deployment(model_id: str, deployment: Deployment) -> Unload
 class _DbModelLoad:
     unloaded: tuple[UnloadedDbModel, ...]
     changed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadedDbRows:
+    router: "weakref.ref[Router]"
+    registry_version: int
+    fingerprints: Mapping[str, str]
+
+
+def _db_row_fingerprint(row: _ProxyModelRow) -> str:
+    return hashlib.blake2b(row.model_dump_json().encode(), digest_size=16).hexdigest()
 
 
 def _first_router_reload(rows: Sequence[_ProxyModelRow]) -> ModelRoutesReload:
@@ -6575,13 +6588,23 @@ def _configured_db_callbacks(litellm_settings: Mapping[str, object], setting_key
     return tuple((setting_key, callback) for callback in callbacks if isinstance(callback, str))
 
 
+def _schedule_model_info_refresh() -> None:
+    ProxyStartupEvent.schedule_model_info_refresh()
+
+
 class ProxyConfig:
     """
     Abstraction class on top of config loading/updating logic. Gives us one place to control all config updating logic.
     """
 
-    def __init__(self, *, read_bucket_config: BucketConfigReader = get_config_from_bucket) -> None:
+    def __init__(
+        self,
+        *,
+        read_bucket_config: BucketConfigReader = get_config_from_bucket,
+        schedule_model_info_refresh: Callable[[], None] = _schedule_model_info_refresh,
+    ) -> None:
         self._read_bucket_config: Final = read_bucket_config
+        self._schedule_model_info_refresh: Final = schedule_model_info_refresh
         self._config_models_on_router: Mapping[str, Mapping[str, object]] = MappingProxyType({})
         self._config_models_file_path: str | None = None
         self._bucket_config_read: Mapping[str, object] = MappingProxyType({})
@@ -6591,6 +6614,7 @@ class ProxyConfig:
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
         self._jwt_auth_off_until_restart: bool = False
+        self._db_rows_loaded: _LoadedDbRows | None = None
         self._bucket_config_unresolved: frozenset[str] = frozenset()
         self._litellm_setting_defaults: Final = MappingProxyType(
             {key: _litellm_attribute(key) for key in _LIVE_LITELLM_DB_OVERRIDES}
@@ -8740,7 +8764,7 @@ class ProxyConfig:
     def add_deployments_and_refresh_model_info(self, db_models: Sequence[_ProxyModelRow]) -> int:
         added: Final = self._add_deployment(db_models=list(db_models))
         if added > 0:
-            ProxyStartupEvent.schedule_model_info_refresh()
+            self._schedule_model_info_refresh()
         return added
 
     def decrypt_model_list_from_db(self, new_models: list) -> list:
@@ -8835,7 +8859,7 @@ class ProxyConfig:
                         )
                     )
                     verbose_proxy_logger.debug("updated llm_router: %s", llm_router)
-                    ProxyStartupEvent.schedule_model_info_refresh()
+                    self._schedule_model_info_refresh()
             else:
                 verbose_proxy_logger.debug("len new_models: %s", len(models_list))
                 if search_tools is not None and llm_router is not None:
@@ -10035,7 +10059,7 @@ class ProxyConfig:
         )
         llm_model_list = llm_router.registry().deployments()
         if upsert_ids:
-            ProxyStartupEvent.schedule_model_info_refresh()
+            self._schedule_model_info_refresh()
         self._remove_credentials_dropped_by(upload, llm_router)
         await self._reload_bucket_settings(upload, llm_router)
         self._accept_bucket_config(upload.content, location=upload.location)
@@ -10329,29 +10353,56 @@ class ProxyConfig:
             if built is not None and not await self._reload_db_router_settings(built, prisma_client):
                 return ModelRoutesReload(routes_current=False)
             return _first_router_reload(rows)
+        loaded: Final = self._rows_still_loaded_on(router)
         if not await self._reload_db_router_settings(router, prisma_client):
             return ModelRoutesReload(routes_current=False)
         self._evict_db_models_missing_from(router, frozenset(row.model_id for row in rows))
+        fingerprinted: Final = tuple((row, _db_row_fingerprint(row)) for row in rows)
+        changed_rows: Final = tuple(
+            row for row, fingerprint in fingerprinted if loaded.get(row.model_id) != fingerprint
+        )
         with model_cost_registration_batch():
-            loads: Final = tuple(self._load_db_model(router, row) for row in rows)
+            loads: Final = tuple(self._load_db_model(router, row) for row in changed_rows)
         if any(load.changed for load in loads):
-            ProxyStartupEvent.schedule_model_info_refresh()
+            self._schedule_model_info_refresh()
         unloaded: Final = frozenset(itertools.chain.from_iterable(load.unloaded for load in loads))
+        unloaded_ids: Final = frozenset(model.model_id for model in unloaded)
+        self._db_rows_loaded = _LoadedDbRows(
+            router=weakref.ref(router),
+            registry_version=router.registry().version,
+            fingerprints=MappingProxyType(
+                {row.model_id: fingerprint for row, fingerprint in fingerprinted if row.model_id not in unloaded_ids}
+            ),
+        )
         return ModelRoutesReload(routes_current=True, unloaded=unloaded)
+
+    def _rows_still_loaded_on(self, router: Router) -> Mapping[str, str]:
+        loaded: Final = self._db_rows_loaded
+        if loaded is None or loaded.router() is not router or loaded.registry_version != router.registry().version:
+            return MappingProxyType({})
+        return loaded.fingerprints
 
     async def _upsert_db_credentials(self, prisma_client: PrismaClient) -> bool:
         from prisma.errors import PrismaError
 
         try:
-            credentials: Final = [
-                self.decrypt_credentials(credential)
-                for credential in await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
-            ]
+            stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
         except (PrismaError, httpx.HTTPError, asyncio.TimeoutError, ValueError) as e:
             verbose_proxy_logger.warning("Could not read the credentials from the database: %s", e)
             return False
-        CredentialAccessor.upsert_credentials(credentials)
+        decrypted: Final = (self._loadable_db_credential(credential) for credential in stored)
+        credentials: Final = tuple(credential for credential in decrypted if credential is not None)
+        CredentialAccessor.upsert_credentials(list(await asyncio.to_thread(resolved_credentials, credentials)))
         return True
+
+    def _loadable_db_credential(self, credential: "prisma_models.LiteLLM_CredentialsTable") -> CredentialItem | None:
+        try:
+            return self.decrypt_credentials(credential)
+        except ValidationError as e:
+            verbose_proxy_logger.warning(
+                "Skipping credential %s from the database, which does not load: %s", credential.credential_name, e
+            )
+            return None
 
     def _evict_db_models_missing_from(self, router: Router, db_model_ids: frozenset[str]) -> None:
         registry: Final = router.registry()
