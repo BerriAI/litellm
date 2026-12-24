@@ -100,6 +100,7 @@ _LUMA_RAY_PROFILE: Final[_ModelProfile] = _ModelProfile(
     integer_duration=False,
     reference_key="image_url",
     reference_as_list=False,
+    duration_suffix="s",  # https://fal.ai/models/luma/agent/ray/v3.2/text-to-video/llms.txt (2026-12-23)
 )
 _SEEDANCE_REFERENCE_PROFILE: Final[_ModelProfile] = replace(
     _SEEDANCE_PROFILE,
