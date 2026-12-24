@@ -4,7 +4,7 @@ import hmac
 import json
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -90,10 +90,12 @@ class RecordingDataLakeSink:
     """Speaks enough of the Azure Data Lake Gen2 REST surface for the SDK's account-key upload: filesystem
     HEAD/PUT, blob HEAD for `exists`, PUT ?resource=directory|file, PATCH ?action=append|flush. Flushed
     files are kept by path and can be failed, delayed or served slowly for the chaos cells, and an append can be
-    held until `appends_released` is set."""
+    held until `appends_released` is set. With a `bearer_token` it takes the Entra ID REST requests signed with that
+    token instead of SharedKey."""
 
     fail_status: int = 0
     delay_seconds: float = 0.0
+    bearer_token: str = ""
     lock: threading.Lock = field(default_factory=threading.Lock)
     directories: set[str] = field(default_factory=set)  # mutable-ok: the sink is the durable store for the run
     pending: dict[str, bytearray] = field(default_factory=dict)  # mutable-ok: append lands before flush
@@ -122,7 +124,8 @@ class RecordingDataLakeSink:
             presented: Final = next(
                 (value for name, value in request.headers.items() if name.lower() == "authorization"), ""
             )
-            if presented != shared_key_signature(request):
+            expected: Final = f"Bearer {self.bearer_token}" if self.bearer_token else shared_key_signature(request)
+            if presented != expected:
                 self.unauthenticated.append(request.target)
                 return Reply(
                     status=403, headers={"x-ms-error-code": "AuthenticationFailed"}, body=AUTHENTICATION_FAILED
@@ -228,6 +231,27 @@ def azure_storage_config(
     target: Final = path / "azure_storage.yaml"
     target.write_text(yaml.safe_dump(config))
     return target
+
+
+def managed_identity_reply(token: str) -> Callable[[Request], Reply]:
+    """The App Service managed identity endpoint `IDENTITY_ENDPOINT` names: a GET carrying the
+    `X-IDENTITY-HEADER` secret gets a storage token that stays valid for an hour."""
+
+    def respond(request: Request) -> Reply:
+        assert request.method == "GET", request.method
+        assert parse_qs(urlsplit(request.target).query)["resource"] == ["https://storage.azure.com"], request.target
+        return Reply(
+            body=json.dumps(
+                {
+                    "access_token": token,
+                    "expires_on": str(int(time.time()) + 3600),
+                    "resource": "https://storage.azure.com",
+                    "token_type": "Bearer",
+                }
+            ).encode()
+        )
+
+    return respond
 
 
 def azure_storage_environment(sink_url: str, cert_file: Path) -> Mapping[str, str]:

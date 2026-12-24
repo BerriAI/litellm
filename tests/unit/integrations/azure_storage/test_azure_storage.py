@@ -905,10 +905,11 @@ class _SdkFile:
 
 
 @pytest.fixture(params=["entra", "account-key"])
-def cold_storage(request, mock_env_vars, monkeypatch):
-    """The store behind a logger named as the cold storage logger, once per auth mode"""
+def data_lake(request, mock_env_vars, monkeypatch):
+    """The store behind the logger, once per auth mode"""
     monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
-    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
+    monkeypatch.delenv("AZURE_STORAGE_USE_TEAM_PREFIX", raising=False)
+    monkeypatch.delenv("AZURE_STORAGE_USE_KEY_PREFIX", raising=False)
     if request.param == "entra":
         rest: Final = _DataLakeOverRest()
         monkeypatch.setattr(azure_storage_module, "get_async_httpx_client", lambda **_: rest)
@@ -920,6 +921,13 @@ def cold_storage(request, mock_env_vars, monkeypatch):
         sys.modules, {"azure.storage.filedatalake.aio": SimpleNamespace(DataLakeServiceClient=lambda **_: sdk)}
     ):
         yield sdk
+
+
+@pytest.fixture
+def cold_storage(data_lake, monkeypatch):
+    """The store behind a logger named as the cold storage logger, once per auth mode"""
+    monkeypatch.setattr(litellm, "cold_storage_custom_logger", "azure_storage")
+    return data_lake
 
 
 def _logger_holding_a_token() -> AzureBlobStorageLogger:
@@ -1006,6 +1014,71 @@ async def test_background_cost_event_does_not_overwrite_the_cold_storage_file_of
         "time-12-00-00-000123_resp_YWJjZA.json",
     ]
     assert await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY) == create
+
+
+def _request_from_a_key(team_alias: object, key_alias: object) -> StandardLoggingPayload:
+    return StandardLoggingPayload(
+        id="chatcmpl-folders",
+        call_type="acompletion",
+        metadata={"user_api_key_team_alias": team_alias, "user_api_key_alias": key_alias},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "team_alias", "key_alias", "folders"),
+    [
+        pytest.param(("TEAM", "KEY"), "analytics", "svc", "analytics/svc/", id="team-and-key"),
+        pytest.param(("TEAM",), "analytics", "svc", "analytics/", id="team-only"),
+        pytest.param(("KEY",), "analytics", "svc", "svc/", id="key-only"),
+        pytest.param(("TEAM", "KEY"), None, None, "", id="no-team-or-alias"),
+        pytest.param(
+            ("TEAM", "KEY"), "Data Science=EU/West", "svc/prod", "Data ScienceEU_West/svc_prod/", id="cleaned"
+        ),
+        pytest.param(("TEAM", "KEY"), "R&D #1?", "svc", "R&D #1?/svc/", id="url-separators-stay-in-the-name"),
+        pytest.param(("TEAM", "KEY"), "ops\\eu", "svc\tprod\n", "ops_eu/svc_prod_/", id="backslash-and-control-chars"),
+        pytest.param(
+            ("TEAM", "KEY"), "Ops\x81EU\x9f", "svc\x7fprod", "Ops_EU_/svc_prod/", id="c1-controls-azure-rejects"
+        ),
+        pytest.param(("TEAM", "KEY"), "ops\ud800eu", "svc", "ops?eu/svc/", id="lone-surrogate"),
+        pytest.param(("TEAM", "KEY"), "é" * 200, "svc", f"{'é' * 127}/svc/", id="cut-to-255-bytes-on-a-character"),
+        pytest.param(("TEAM", "KEY"), "..", "=", "", id="dot-or-empty-once-cleaned"),
+        pytest.param(("TEAM", "KEY"), "Eng.", "svc. ..", "Eng/svc. /", id="trailing-dots-the-service-drops"),
+        pytest.param(("TEAM", "KEY"), "...", "svc", "svc/", id="only-dots"),
+        pytest.param(("TEAM", "KEY"), "  ", "\u3000", "", id="only-whitespace-the-service-rejects"),
+        pytest.param(("TEAM", "KEY"), " ops ", "svc", " ops /svc/", id="inner-and-edge-spaces-kept"),
+        pytest.param(("TEAM", "KEY"), 42, ["svc"], "", id="not-text"),
+    ],
+)
+async def test_log_goes_in_its_team_and_key_folders_then_a_date_folder_in_both_auth_modes(
+    data_lake, monkeypatch, settings, team_alias, key_alias, folders
+):
+    """With either setting on, both auth modes write `<team>/<key>/<YYYY-MM-DD>/<file>` as S3 logging does. A folder
+    whose alias is unset, or names no folder once `=` is dropped and `/` becomes `_`, is left out"""
+    for setting in settings:
+        monkeypatch.setenv(f"AZURE_STORAGE_USE_{setting}_PREFIX", "true")
+    monkeypatch.setattr(azure_storage_module, "datetime", _FrozenDatetime)
+    logger, store = _logger_holding_a_token(), data_lake
+
+    await _log_and_flush(logger, (_success_event(_request_from_a_key(team_alias, key_alias)),))
+
+    assert sorted(store.files) == [f"{folders}2026-09-29/chatcmpl-folders.json"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("setting", [None, "false", "yes"])
+async def test_without_a_folder_setting_on_each_auth_mode_keeps_its_path(data_lake, monkeypatch, setting):
+    if setting is not None:
+        monkeypatch.setenv("AZURE_STORAGE_USE_TEAM_PREFIX", setting)
+        monkeypatch.setenv("AZURE_STORAGE_USE_KEY_PREFIX", setting)
+    monkeypatch.setattr(azure_storage_module, "datetime", _FrozenDatetime)
+    logger, store = _logger_holding_a_token(), data_lake
+
+    await _log_and_flush(logger, (_success_event(_request_from_a_key("analytics", "svc")),))
+
+    assert sorted(store.files) == [
+        "chatcmpl-folders.json" if isinstance(store, _DataLakeOverRest) else "2026-09-29/chatcmpl-folders.json"
+    ]
 
 
 @pytest.mark.asyncio
