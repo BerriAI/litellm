@@ -71,13 +71,12 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     with_persistent_reasoning_requirements,
     without_persistent_reasoning_items,
 )
-from litellm.litellm_core_utils.tool_fields import drop_policy, qualified_member_name
+from litellm.litellm_core_utils.tool_fields import qualified_member_name
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.bridges.completion_transformation import (
     CompletionTransformationBridge,
 )
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
-from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.responses.instructions_length import with_long_instructions_in_input
@@ -751,7 +750,7 @@ _CONTENT_PART_TEXT_EVENTS: Final = (
     ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA.value,
     ResponsesAPIStreamEvents.OUTPUT_TEXT_ANNOTATION_ADDED.value,
 )
-_TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call")
+_TOOL_CALL_ITEM_TYPES: Final = ("function_call", "custom_tool_call", "apply_patch_call")
 _TOOL_ARGUMENTS_DELTA_EVENTS: Final = (
     ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA.value,
     ResponsesAPIStreamEvents.CUSTOM_TOOL_CALL_INPUT_DELTA.value,
@@ -769,6 +768,9 @@ def _tool_item_arguments(raw_item: object) -> str | None:
         return None
     if item.get("type") not in _TOOL_CALL_ITEM_TYPES:
         return None
+    if item.get("type") == "apply_patch_call":
+        operation: Final = item.get("operation")
+        return json.dumps(operation) if isinstance(operation, dict) else None
     arguments: Final = item.get("input") if item.get("type") == "custom_tool_call" else item.get("arguments")
     return arguments if isinstance(arguments, str) and arguments else None
 
@@ -957,7 +959,9 @@ def completed_stream_history(
     structured_output: bool,
 ) -> dict[str, object] | None:  # mutable-ok: Delta.provider_specific_fields is typed as a dict
     items: Final = _STREAMED_OUTPUT_ITEMS.validate_python(output_payload)
-    calls: Final = tuple(item for item in items if item.get("type") in ("function_call", "custom_tool_call"))
+    calls: Final = tuple(
+        item for item in items if item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call")
+    )
     carried: Final = {**(tool_search_fields or {}), **persistent_reasoning_fields(items)}
     streamed_message: Final = {
         "role": "assistant",
@@ -999,44 +1003,14 @@ def requests_background_run(params: Mapping[str, object]) -> bool:
     )
 
 
-_BACKGROUND_RUN_FIELDS: Final = frozenset({"background", "background_options"})
-_BACKGROUND_OPTIONS_FIELD: Final = frozenset({"background_options"})
-
-
-def _without_fields(
-    optional_params: Mapping[str, object], fields: frozenset[str]
-) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    kept: Final = {key: value for key, value in optional_params.items() if key not in fields}
-    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
-    if extra_body is None or fields.isdisjoint(extra_body):
-        return kept
-    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key not in fields}}
-
-
 def without_background(
     optional_params: Mapping[str, object],
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    return _without_fields(optional_params, _BACKGROUND_RUN_FIELDS)
-
-
-def without_dropped_background_for_responses(params: Mapping[str, object]) -> Mapping[str, object]:
-    if not drop_policy(params).drops("background"):
-        return params
-    return _without_fields(
-        params, _BACKGROUND_RUN_FIELDS if requests_background_run(params) else _BACKGROUND_OPTIONS_FIELD
-    )
-
-
-def without_dropped_background_for_chat(params: Mapping[str, object]) -> Mapping[str, object]:
-    if not drop_policy(params).drops("background"):
-        return params
-    return without_background(params)
-
-
-_DROP_BACKGROUND_HINT: Final = (
-    "To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
-    "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
-)
+    kept: Final = {key: value for key, value in optional_params.items() if key != "background"}
+    extra_body: Final = as_str_mapping(optional_params.get("extra_body"))
+    if extra_body is None or "background" not in extra_body:
+        return kept
+    return {**kept, "extra_body": {key: value for key, value in extra_body.items() if key != "background"}}
 
 
 def unretrievable_background_run(
@@ -1052,22 +1026,9 @@ def unretrievable_background_run(
         llm_provider=custom_llm_provider,
         message=(
             f"LiteLLM does not support parameters: ['background'], for model={model} outside the Responses API. "
-            f"{outcome} that only the Responses API can retrieve. {_DROP_BACKGROUND_HINT}"
-        ),
-    )
-
-
-def reject_background_on_messages(model: str, params: Mapping[str, object]) -> None:
-    if not requests_background_run(params) or drop_policy(params).drops("background"):
-        return
-    provider_hint: Final = params.get("custom_llm_provider")
-    raise litellm.UnsupportedParamsError(
-        model=model,
-        llm_provider=provider_hint if isinstance(provider_hint, str) else litellm.get_llm_provider(model=model)[1],
-        message=(
-            f"/v1/messages does not support parameters: ['background'], for model={model}. "
-            "A background run answers with a response id the Anthropic Messages API has no way to retrieve. "
-            f"{_DROP_BACKGROUND_HINT}"
+            f"{outcome} that only the Responses API can retrieve. "
+            "To drop it, pass `additional_drop_params=['background']`, set `litellm.drop_params=True`, "
+            "or for proxy:\n\n`litellm_settings:\n drop_params: true`\n"
         ),
     )
 
@@ -1211,11 +1172,12 @@ def bounded_call_id_fields(request: Mapping[str, object]) -> Mapping[str, object
 def tool_call_dict_from_output_item(
     item: Mapping[str, Any], index: int, *, include_namespace: bool = False
 ) -> _ChatToolCallDict:
-    """Convert a ``function_call`` or ``custom_tool_call`` output item dict to a chat
-    completions tool_call dict. Custom (grammar/freeform) tool calls carry their raw
-    string payload in ``input`` rather than ``arguments``; both map to
-    ``function.arguments`` so chat clients (e.g. Cursor agent mode) receive them like
-    any other tool call. The single conversion rule shared by the non-streaming
+    """Convert a ``function_call``, ``custom_tool_call`` or ``apply_patch_call`` output
+    item dict to a chat completions tool_call dict. Custom (grammar/freeform) tool
+    calls carry their raw string payload in ``input`` rather than ``arguments``;
+    apply_patch calls carry their operation object in ``operation``. All three map
+    to ``function.arguments`` so chat clients (e.g. Cursor agent mode) receive them
+    like any other tool call. The single conversion rule shared by the non-streaming
     accumulator and the streaming ``output_item.added`` branch."""
     from litellm.responses.litellm_completion_transformation.transformation import (
         LiteLLMCompletionResponsesConfig,
@@ -1223,8 +1185,14 @@ def tool_call_dict_from_output_item(
 
     item_type: Final[object] = item.get("type")
     is_custom: Final = item_type == "custom_tool_call"
-    arguments: Final = (item.get("input") if is_custom else item.get("arguments")) or ""
-    name: Final = item.get("name") or ("custom_tool" if is_custom else "")
+    is_apply_patch: Final = item_type == "apply_patch_call"
+    operation: Final = item.get("operation")
+    arguments: Final = (
+        json.dumps(operation)
+        if is_apply_patch and isinstance(operation, dict)
+        else (item.get("input") if is_custom else item.get("arguments")) or ""
+    )
+    name: Final = "apply_patch" if is_apply_patch else item.get("name") or ("custom_tool" if is_custom else "")
     function_chunk: Final = ChatCompletionToolCallFunctionChunk(name=name, arguments=arguments)
     tool_call_dict: Final = _ChatToolCallDict(
         id=LiteLLMCompletionResponsesConfig.tool_call_id_from_responses_item(item.get("id"), item.get("call_id")),
@@ -1761,9 +1729,6 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         base_model: Final = litellm_params.get("base_model")
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
         named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
-        supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
-            provider == LlmProviders.BEDROCK.value and litellm.BedrockOpenAIResponsesConfig.supports_model(model)
-        )
         supports_prompt_cache_breakpoint: Final = any(
             supports_openai_prompt_cache_breakpoint(name, provider, model_info) for name in named_models
         )
@@ -1789,7 +1754,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             target_trims_breakpoints=drops_unsupported_params(litellm_params.get("drop_params")),
             keep_prompt_cache_breakpoints=supports_prompt_cache_breakpoint,
             keep_system_order=marked_a_system_string,
-            preserve_system_instructions=preserve_system_instructions or not supports_system_input,
+            preserve_system_instructions=preserve_system_instructions or provider not in _SYSTEM_INPUT_PROVIDERS,
             replay_tool_search=_requests_tool_search(cast(object, optional_params)),  # cast-ok: upcast
             include_namespace=True,
             replay_openai_history=replays_responses_history(provider),
@@ -2003,7 +1968,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 # openai SDK class above: typed ResponseCustomToolCall and litellm's own
                 # GenericResponseOutputItem from the completion bridge both land here
                 raw_item = item if isinstance(item, dict) else item.model_dump()
-                if raw_item.get("type") in ("function_call", "custom_tool_call"):
+                if raw_item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call"):
                     # Tool calls accumulate into the single trailing tool_calls choice
                     # like the typed branches above; a choice per call would hide every
                     # call after choices[0] from chat clients
@@ -2652,7 +2617,6 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         streams_reasoning_signatures: bool = False,
     ):
         super().__init__(streaming_response, sync_stream, json_mode)
-        self._relayed_stream: Final = streaming_response
         self._usage_counts_filler: Final = (
             streaming_response if isinstance(streaming_response, FillsMissingUsageCounts) else None
         )
@@ -2669,18 +2633,6 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
         self._streamed_content_length: int = 0
         self._content_part_offsets: Mapping[tuple[int, int], int] = MappingProxyType({})
-
-    async def aclose(self) -> None:
-        try:
-            await aclose_if_supported(self._relayed_stream)
-        finally:
-            await super().aclose()
-
-    def close(self) -> None:
-        try:
-            close_if_supported(self._relayed_stream)
-        finally:
-            super().close()
 
     def _handle_string_chunk(
         self, str_line: Union[str, "BaseModel"]
@@ -2790,7 +2742,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         elif event_type == "response.output_item.added":
             # New output item added
             output_item = parsed_chunk.get("item", {})
-            if output_item.get("type") in ("function_call", "custom_tool_call"):
+            if output_item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call"):
                 converted: Final = tool_call_dict_from_output_item(
                     output_item, parsed_chunk.get("output_index", 0), include_namespace=True
                 )
@@ -2855,7 +2807,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         elif event_type == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE:
             # New output item added
             output_item = parsed_chunk.get("item", {})
-            if output_item.get("type") in ("function_call", "custom_tool_call"):
+            if output_item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call"):
                 if tool_call_index_map is None:
                     # Stateless callers (the responses guardrail handler extracting
                     # tool calls from a buffered output_item.done) get the complete
@@ -2967,7 +2919,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
             output_items: Final = response_data.get("output", []) if response_data else []
 
             has_function_calls: Final = any(
-                item.get("type") in ("function_call", "custom_tool_call")
+                item.get("type") in ("function_call", "custom_tool_call", "apply_patch_call")
                 for item in output_items
                 if isinstance(item, dict)
             )

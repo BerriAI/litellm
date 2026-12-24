@@ -7,7 +7,7 @@ import os
 import queue
 import threading
 import unittest
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, List, Literal, Optional, Tuple, cast, get_args
@@ -440,13 +440,6 @@ def test_bridged_chat_rejects_background_before_any_upstream_call(
         (False, {"background": True, "additional_drop_params": ["background"]}),
         (False, {"extra_body": {"background": True}, "additional_drop_params": ["background"]}),
         (True, {"background": True}),
-        (
-            False,
-            {
-                "extra_body": {"background": True, "background_options": {"completion_window": "8h"}},
-                "drop_params": True,
-            },
-        ),
     ],
     ids=[
         "drop-params",
@@ -454,7 +447,6 @@ def test_bridged_chat_rejects_background_before_any_upstream_call(
         "additional-drop-params",
         "additional-drop-params-extra-body",
         "global-drop-params",
-        "drop-params-extra-body-background-options",
     ],
 )
 @_BRIDGED_PROVIDERS
@@ -478,7 +470,7 @@ def test_bridged_chat_serves_a_foreground_run_when_background_is_dropped_or_off(
 
     assert isinstance(response, ModelResponse)
     assert response.choices[0].message.content == "pong"
-    assert {"background", "background_options"}.isdisjoint(json.loads(upstream.calls.last.request.content))
+    assert "background" not in json.loads(upstream.calls.last.request.content)
 
 
 @pytest.mark.parametrize(
@@ -3009,118 +3001,6 @@ class _ThreadRecordingEstimator:
             generated_reasoning=generated_reasoning,
             use_default_image_token_count=use_default_image_token_count,
         )
-
-
-class _ProviderStreamThatSendsItsWholeAnswerAtOnce(httpx.SyncByteStream, httpx.AsyncByteStream):
-    def __init__(self) -> None:
-        self.closed = False
-
-    @staticmethod
-    def _frames() -> tuple[bytes, ...]:
-        created: Final = {
-            "type": "response.created",
-            "sequence_number": 0,
-            "response": {
-                "id": "resp_cut",
-                "object": "response",
-                "created_at": 1700000000,
-                "model": "gpt-4o-mini",
-                "status": "in_progress",
-                "output": [],
-                "parallel_tool_calls": True,
-                "tool_choice": "auto",
-                "tools": [],
-            },
-        }
-        deltas: Final = tuple(
-            {
-                "type": "response.output_text.delta",
-                "sequence_number": sequence_number,
-                "item_id": "msg_cut",
-                "output_index": 0,
-                "content_index": 0,
-                "delta": f"word {sequence_number} ",
-            }
-            for sequence_number in range(1, 50)
-        )
-        return tuple(
-            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in (created, *deltas)
-        )
-
-    def __iter__(self) -> Iterator[bytes]:
-        yield from self._frames()
-
-    async def __aiter__(self) -> AsyncIterator[bytes]:
-        for frame in self._frames():
-            yield frame
-
-    def close(self) -> None:
-        self.closed = True
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
-def _bridged_chat_stream(provider_stream: _ProviderStreamThatSendsItsWholeAnswerAtOnce, sync: bool) -> CustomStreamWrapper:
-    from litellm.completion_extras.litellm_responses_transformation.transformation import (
-        OpenAiResponsesToChatCompletionStreamIterator,
-    )
-    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
-    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
-    from litellm.responses.streaming_iterator import (
-        ResponsesAPIStreamingIterator,
-        SyncResponsesAPIStreamingIterator,
-    )
-
-    logging_obj: Final = LitellmLogging(
-        model="gpt-4o-mini",
-        messages=[{"role": "user", "content": "tell me a story"}],
-        stream=True,
-        call_type="completion" if sync else "acompletion",
-        start_time=datetime.datetime(2026, 1, 1),
-        litellm_call_id="bridged-chat-cut",
-        function_id="bridged-chat-cut",
-    )
-    responses_stream_type: Final = SyncResponsesAPIStreamingIterator if sync else ResponsesAPIStreamingIterator
-    return CustomStreamWrapper(
-        completion_stream=OpenAiResponsesToChatCompletionStreamIterator(
-            streaming_response=responses_stream_type(
-                response=httpx.Response(200, stream=provider_stream),
-                model="gpt-4o-mini",
-                responses_api_provider_config=OpenAIResponsesAPIConfig(),
-                logging_obj=logging_obj,
-                request_data={"model": "gpt-4o-mini", "input": "tell me a story"},
-                custom_llm_provider="openai",
-            ),
-            sync_stream=sync,
-        ),
-        model="gpt-4o-mini",
-        custom_llm_provider="openai",
-        logging_obj=logging_obj,
-    )
-
-
-@pytest.mark.asyncio
-async def test_closing_a_bridged_chat_stream_mid_answer_closes_the_provider_stream_it_relays() -> None:
-    provider_stream: Final = _ProviderStreamThatSendsItsWholeAnswerAtOnce()
-    chat_stream: Final = _bridged_chat_stream(provider_stream, sync=False)
-
-    first_chunk: Final = await chat_stream.__anext__()
-    await chat_stream.aclose()
-
-    assert first_chunk.choices[0].delta.content == "word 1 "
-    assert provider_stream.closed is True
-
-
-def test_closing_a_sync_bridged_chat_stream_mid_answer_closes_the_provider_stream_it_relays() -> None:
-    provider_stream: Final = _ProviderStreamThatSendsItsWholeAnswerAtOnce()
-    chat_stream: Final = _bridged_chat_stream(provider_stream, sync=True)
-
-    first_chunk: Final = next(chat_stream)
-    chat_stream.close()
-
-    assert first_chunk.choices[0].delta.content == "word 1 "
-    assert provider_stream.closed is True
 
 
 async def _relayed(stream: AsyncIterator[object]) -> AsyncIterator[object]:
@@ -5886,6 +5766,136 @@ def test_chunk_parser_custom_tool_call_stream_sequence():
     assert completed.usage.total_tokens == 10
 
 
+def test_chunk_parser_apply_patch_call_stream_sequence():
+    """An ``apply_patch_call`` item must stream like any other tool call: the added
+    event opens the call with the serialised operation, the done event must not
+    finish the stream, and ``response.completed`` must report
+    finish_reason="tool_calls". Before the fix every one of these events fell
+    through to an empty-content chunk and the completed event said "stop", so an
+    agent loop running tool calls stopped after the streamed turn."""
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    operation = {
+        "type": "create_file",
+        "path": "hello.py",
+        "diff": "--- /dev/null\n+++ b/hello.py\n@@ -0,0 +1 @@\n+print('hello world')\n",
+    }
+
+    added = iterator.chunk_parser(
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "type": "apply_patch_call",
+                "id": "apc_1",
+                "call_id": "call_patch1",
+                "operation": operation,
+                "status": "in_progress",
+            },
+        }
+    )
+    tool_call = added.choices[0].delta.tool_calls[0]
+    assert tool_call.id == "call_patch1"
+    assert tool_call.type == "function"
+    assert tool_call.function.name == "apply_patch"
+    assert json.loads(tool_call.function.arguments) == operation
+    assert tool_call.index == 0
+    assert added.choices[0].finish_reason is None
+
+    done = iterator.chunk_parser(
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "apply_patch_call",
+                "id": "apc_1",
+                "call_id": "call_patch1",
+                "operation": operation,
+                "status": "completed",
+            },
+        }
+    )
+    assert done.choices[0].finish_reason is None
+
+    completed = iterator.chunk_parser(
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {"type": "apply_patch_call", "call_id": "call_patch1", "operation": operation},
+                ],
+                "usage": {"input_tokens": 30, "output_tokens": 40, "total_tokens": 70},
+            },
+        }
+    )
+    assert completed.choices[0].finish_reason == "tool_calls"
+    assert completed.usage is not None
+    assert completed.usage.total_tokens == 70
+
+
+def test_chunk_parser_apply_patch_call_operation_arrives_at_done():
+    """When the added event carries no operation yet, the done event must still
+    deliver the full operation as arguments, the same way an unstreamed
+    function_call arguments payload is synthesised at done time."""
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+
+    iterator = OpenAiResponsesToChatCompletionStreamIterator(streaming_response=None, sync_stream=True)
+    operation = {"type": "update_file", "path": "hello.py", "diff": "*** Begin Patch\n*** End Patch\n"}
+
+    added = iterator.chunk_parser(
+        {
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "type": "apply_patch_call",
+                "id": "apc_2",
+                "call_id": "call_patch2",
+                "status": "in_progress",
+            },
+        }
+    )
+    tool_call = added.choices[0].delta.tool_calls[0]
+    assert tool_call.id == "call_patch2"
+    assert tool_call.function.name == "apply_patch"
+    assert tool_call.function.arguments == ""
+    assert added.choices[0].finish_reason is None
+
+    done = iterator.chunk_parser(
+        {
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "item": {
+                "type": "apply_patch_call",
+                "id": "apc_2",
+                "call_id": "call_patch2",
+                "operation": operation,
+                "status": "completed",
+            },
+        }
+    )
+    done_tool_call = done.choices[0].delta.tool_calls[0]
+    assert json.loads(done_tool_call.function.arguments) == operation
+    assert done_tool_call.index == 0
+    assert done.choices[0].finish_reason is None
+
+    completed = iterator.chunk_parser(
+        {
+            "type": "response.completed",
+            "response": {
+                "output": [
+                    {"type": "apply_patch_call", "call_id": "call_patch2", "operation": operation},
+                ],
+            },
+        }
+    )
+    assert completed.choices[0].finish_reason == "tool_calls"
+
+
 def test_chunk_parser_remaps_tool_call_indices_sequentially():
     """Responses API output_index counts every output item, so a reasoning model's
     first tool call arrives at output_index >= 1. Chat-completions clients accumulate
@@ -8437,29 +8447,6 @@ def test_system_input_is_limited_to_openai_family_bridges(provider: str | None, 
         *([_system_input_item("Be brief.")] if system_in_input else []),
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
-
-
-@pytest.mark.parametrize(
-    ("model", "base_model", "native"),
-    [
-        ("qa-native", None, True),
-        ("chat_completions/qa-native", None, True),
-        ("qa-chat-only", "qa-native", False),
-        ("qa-chat-only", None, False),
-    ],
-)
-def test_bedrock_system_prompt_follows_native_responses_capability(
-    model: str, base_model: str | None, native: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
-    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-chat-only", {"supported_endpoints": ["/v1/chat/completions"]})
-    request: Final = _bridged_transform_request(
-        model,
-        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
-        {"custom_llm_provider": "bedrock", "base_model": base_model},
-    )
-    assert request.get("instructions") == (None if native else "Be brief.")
-    assert request["input"] == [*([_system_input_item("Be brief.")] if native else []), _USER_HI]
 
 
 def test_mid_conversation_system_reminder_as_string_and_as_text_block_produce_identical_input_items():
