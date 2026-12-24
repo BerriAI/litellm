@@ -78,6 +78,9 @@ class AmazonMantleMessagesConfig(AmazonAnthropicClaudeMessagesConfig):
             params,
         )
 
+    def adds_interleaved_beta_for_injected_thinking(self) -> bool:
+        return True
+
     def get_complete_url(
         self,
         api_base: str | None,

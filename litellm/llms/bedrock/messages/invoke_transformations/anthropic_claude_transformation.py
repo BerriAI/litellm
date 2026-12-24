@@ -43,6 +43,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_supports_per_turn_control,
     bedrock_supports_per_turn_effort,
     bedrock_supports_resumption,
+    bedrock_supports_thinking_token_count,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
     get_anthropic_beta_from_headers,
@@ -123,6 +124,9 @@ class AmazonAnthropicClaudeMessagesConfig(
     def drops_dangerous_tool_use_beta_without_safeguards(self) -> bool:
         return True
 
+    def adds_interleaved_beta_for_injected_thinking(self) -> bool:
+        return False
+
     def supports_diagnostics(self) -> bool:
         return False
 
@@ -146,19 +150,19 @@ class AmazonAnthropicClaudeMessagesConfig(
         return targets_govcloud(model, params["model_id"], self.bedrock_runtime_region(model, params))
 
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
-        per_turn_control: Final = bedrock_supports_per_turn_control(
-            model, _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
+        model_info: Final = _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
+        served: Final = (
+            (ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01, bedrock_supports_per_turn_control(model, model_info)),
+            (
+                ANTHROPIC_BETA_HEADER_VALUES.THINKING_TOKEN_COUNT_2026_05_13,
+                bedrock_supports_thinking_token_count(model, model_info),
+            ),
+            (ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08, self._serves_resumption(model, litellm_params)),
         )
         return frozenset(
-            beta
-            for beta, served in (
-                (ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value, per_turn_control),
-                (
-                    ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value,
-                    self._serves_resumption(model, litellm_params),
-                ),
-            )
-            if served
+            beta.value
+            for beta, supported in served
+            if supported
         )
 
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
@@ -618,7 +622,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         )
         beta_set.update(auto_betas)
 
-        if injected_thinking_for_clear_thinking:
+        if injected_thinking_for_clear_thinking and self.adds_interleaved_beta_for_injected_thinking():
             beta_set.add("interleaved-thinking-2025-05-14")
 
         if anthropic_model_info.is_eager_input_streaming_used(tools):

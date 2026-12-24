@@ -36,6 +36,7 @@ import litellm.proxy.proxy_server as ps
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RETURN_RAW_MODEL_NAME_METADATA_KEY
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.lago import LagoLogger
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import create_response
@@ -1281,6 +1282,113 @@ async def test_async_data_generator_runs_a_per_chunk_hook_assigned_mid_stream_on
     ps.ProxyLogging._callback_capabilities_cache.clear()
 
     assert (seen, len(sent)) == (["onetwo", "onetwothree"], 4)
+
+
+async def _frames_of_text_stream(chunks: AsyncIterator[ModelResponseStream]) -> list[str]:
+    ps.ProxyLogging._callback_capabilities_cache.clear()
+    frames = [
+        frame
+        async for frame in async_data_generator(
+            response=chunks, user_api_key_dict=_user_auth(), request_data={"model": "gpt-4"}
+        )
+    ]
+    ps.ProxyLogging._callback_capabilities_cache.clear()
+    return frames
+
+
+async def _two_chunk_stream() -> AsyncIterator[ModelResponseStream]:
+    yield _simple_chunk(content="one")
+    yield _simple_chunk(content="two")
+
+
+class _GuardrailWithFailingHookLookup(CustomGuardrail):
+    def __getattribute__(self, name: str) -> object:
+        if name == "async_post_call_streaming_hook":
+            raise RuntimeError("per-chunk hook lookup failed")
+        return super().__getattribute__(name)
+
+
+@pytest.mark.asyncio
+async def test_unselected_guardrail_whose_per_chunk_hook_lookup_fails_does_not_break_the_stream(monkeypatch):
+    unselected = _GuardrailWithFailingHookLookup(
+        guardrail_name="not-requested", default_on=False, event_hook="post_call"
+    )
+    monkeypatch.setattr(litellm, "callbacks", [unselected])
+
+    frames = await _frames_of_text_stream(_two_chunk_stream())
+
+    assert [json.loads(frame[len("data: ") :])["choices"][0]["delta"]["content"] for frame in frames[:-1]] == [
+        "one",
+        "two",
+    ]
+    assert frames[-1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+async def test_per_chunk_hook_patched_onto_custom_logger_runs_beside_a_guardrail(monkeypatch):
+    seen: list[str] = []
+
+    async def record_text_so_far(self: CustomLogger, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        seen.append(response)
+
+    monkeypatch.setattr(CustomLogger, "async_post_call_streaming_hook", record_text_so_far)
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [CustomGuardrail(guardrail_name="scans-whole-stream", default_on=True, event_hook="post_call")],
+    )
+
+    await _frames_of_text_stream(_two_chunk_stream())
+
+    assert seen == ["one", "onetwo"]
+
+
+@pytest.mark.asyncio
+async def test_string_callback_whose_instance_appears_mid_stream_checks_the_rest_of_that_stream(monkeypatch):
+    seen: list[str] = []
+
+    class _RecordsEachChunk(LagoLogger):
+        def __init__(self) -> None:
+            CustomLogger.__init__(self)
+
+        async def async_post_call_streaming_hook(self, user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+            seen.append(response)
+
+    loggers: list[CustomLogger] = []
+    monkeypatch.setattr(litellm.litellm_core_utils.litellm_logging, "_in_memory_loggers", loggers)
+    monkeypatch.setattr(litellm, "callbacks", ["lago", CustomGuardrail(guardrail_name="scans-whole-stream")])
+
+    async def provider_stream() -> AsyncIterator[ModelResponseStream]:
+        yield _simple_chunk(content="one")
+        loggers.append(_RecordsEachChunk())
+        yield _simple_chunk(content="two")
+
+    await _frames_of_text_stream(provider_stream())
+
+    assert seen == ["onetwo"]
+
+
+@pytest.mark.asyncio
+async def test_per_chunk_hook_assigned_mid_stream_gets_the_sent_text_when_the_source_reuses_its_chunk(monkeypatch):
+    guardrail = CustomGuardrail(guardrail_name="starts-checking-late", default_on=True, event_hook="post_call")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    seen: list[str] = []
+
+    async def record_text_so_far(user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        seen.append(response)
+
+    async def provider_stream() -> AsyncIterator[ModelResponseStream]:
+        reused = _simple_chunk(content="one ")
+        yield reused
+        reused.choices[0].delta.content = "two "
+        yield reused
+        setattr(guardrail, "async_post_call_streaming_hook", record_text_so_far)
+        reused.choices[0].delta.content = "three"
+        yield reused
+
+    await _frames_of_text_stream(provider_stream())
+
+    assert seen == ["one two three"]
 
 
 @pytest.mark.asyncio

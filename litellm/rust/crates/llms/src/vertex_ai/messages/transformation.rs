@@ -1197,7 +1197,12 @@ mod tests {
         )
         .unwrap();
         let wire = VERTEX_AI_MESSAGES_CONFIG.wire_body(body);
-        let keys: Vec<&str> = wire.as_object().unwrap().keys().map(String::as_str).collect();
+        let keys: Vec<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         assert_eq!(keys[keys.len() - 2..], ["messages", "resumption"], "{wire}");
     }
 

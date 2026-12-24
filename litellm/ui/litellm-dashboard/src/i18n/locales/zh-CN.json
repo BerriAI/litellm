@@ -391,6 +391,14 @@
       "loading": "加载中…",
       "emptyQueue": "这里没有变更。",
       "emptyHistory": "此智能体没有已保存的版本。",
+      "emptyHint": "提议的变更会显示在这里。",
+      "emptyHistoryHint": "此智能体的已保存版本会显示在这里。",
+      "columns": {
+        "change": "变更",
+        "state": "状态",
+        "by": "提交人",
+        "date": "日期"
+      },
       "deletedAgent": "已删除的智能体",
       "version": "版本 {{version}}",
       "author": "{{author}}，{{time}}",
@@ -13876,6 +13884,10 @@
     },
     "connectionStatus": {
       "title": "连接状态",
+      "signInAfterSave": {
+        "title": "保存服务器之前无法加载工具",
+        "description": "请先保存，并请代理管理员授予您访问此服务器的权限，然后打开该服务器，在“MCP 工具”标签页中点击“授权”。"
+      },
       "incomplete": {
         "title": "填写必填字段以测试连接",
         "description": "填写 URL、传输方式和认证信息，以测试 MCP 服务器连接"
@@ -13977,6 +13989,7 @@
         "oauthAuthorized": "OAuth 授权成功！请点击“创建 MCP 服务器”以保存配置。",
         "created": "MCP 服务器已创建",
         "submittedForReview": "MCP 服务器已提交管理员审核",
+        "askProxyAdmin": "请换一个名称，或请代理管理员添加此服务器。",
         "submittedForReviewDescription": "管理员批准后，该服务器将显示在您的 MCP 服务器列表中。",
         "createFailed": "创建 MCP 服务器出错：{{reason}}",
         "submitFailed": "提交 MCP 服务器出错：{{reason}}"
@@ -22434,11 +22447,25 @@
       },
       "toasts": {
         "notDeleted": "角色未删除",
-        "deleted": "已删除 {{name}}"
+        "deleted": "已删除 {{name}}",
+        "saved": "已保存 {{name}}"
       },
+      "create": "创建角色",
+      "edit": "编辑",
+      "licenseNeeded": "创建角色需要企业许可证。",
       "editor": {
+        "createTitle": "创建角色",
+        "editTitle": "编辑角色",
         "name": "名称",
-        "description": "描述"
+        "description": "描述",
+        "permissions": "权限",
+        "nameRequired": "请输入名称",
+        "changed": "编辑期间此角色已被他人修改。重新加载会用已保存的版本替换您输入的内容。",
+        "permissionsRequired": "请至少选择一项权限",
+        "reload": "重新加载角色",
+        "cancel": "取消",
+        "save": "保存",
+        "selected": "已选 {{selected}} / {{total}}"
       },
       "title": "角色",
       "custom": "自定义",

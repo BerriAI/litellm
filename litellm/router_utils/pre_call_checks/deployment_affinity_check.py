@@ -123,9 +123,11 @@ class DeploymentAffinityCheck(CustomLogger):
             [str, Mapping[str, object], Sequence[AllMessageValues] | None, Mapping[str, object]], Awaitable[bool]
         ]
         | None = None,
+        registered_deployment_ids: Callable[[str], Sequence[str]] | None = None,
     ):
         super().__init__()
         self.session_pin_admits = session_pin_admits
+        self.registered_deployment_ids = registered_deployment_ids
         self.pins: Final = pins
         self.ttl_seconds = ttl_seconds
         self.enable_user_key_affinity = enable_user_key_affinity
@@ -383,6 +385,26 @@ class DeploymentAffinityCheck(CustomLogger):
         self, cache_key: PinKey, pin_value: DeploymentAffinityCacheValue, ttl_seconds: int
     ) -> str | None:
         winner: Final = await claim_affinity_pin(self.pins, cache_key, pin_value, ttl_seconds)
+        return self._pinned_model_id(winner)
+
+    async def _claim_caller_pin(
+        self, model_group: str, cache_key: PinKey, pin_value: DeploymentAffinityCacheValue, ttl_seconds: int
+    ) -> str | None:
+        """A pin whose deployment left the group is taken over; one that is only cooling down is kept."""
+        claimed: Final = await self._claim_pin(cache_key, pin_value, ttl_seconds)
+        if claimed == pin_value["model_id"] or self.registered_deployment_ids is None:
+            return claimed
+        registered: Final = self.registered_deployment_ids(model_group)
+        if claimed in registered or pin_value["model_id"] not in registered:
+            return claimed
+        winner: Final = await claim_affinity_pin(
+            self.pins,
+            cache_key,
+            pin_value,
+            ttl_seconds,
+            eligible_values=tuple(DeploymentAffinityCacheValue(model_id=model_id) for model_id in registered),
+            preserve_legacy_model_ids=True,
+        )
         return self._pinned_model_id(winner)
 
     @staticmethod
@@ -727,7 +749,8 @@ class DeploymentAffinityCheck(CustomLogger):
         if enable_user_key and user_key is not None:
             try:
                 cache_key: Final = self.get_affinity_cache_key(model_group=deployment_model_name, user_key=user_key)
-                claimed_user_pin: Final = await self._claim_pin(
+                claimed_user_pin: Final = await self._claim_caller_pin(
+                    model_group=deployment_model_name,
                     cache_key=cache_key,
                     pin_value=pin_value,
                     ttl_seconds=self.ttl_seconds,

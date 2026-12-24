@@ -32,6 +32,7 @@ const CONFIG_NATIVE_OUTPUT_BY_DEFAULT: &str = "supports_native_structured_output
 const OUTPUT_CONFIG: &str = "supports_output_config";
 const PER_TURN_CONTROL: &str = "supports_per_turn_control";
 const BEDROCK_RESUMPTION: &str = "bedrock_supports_resumption";
+const THINKING_TOKEN_COUNT: &str = "supports_thinking_token_count";
 const PER_TURN_EFFORT: &str = "supports_per_turn_effort";
 const SERVER_SIDE_FALLBACK: &str = "supports_server_side_fallback";
 const PROMPT_CACHE_TTL_PRICE: &str = "cache_creation_input_token_cost_above_1hr";
@@ -245,6 +246,8 @@ pub fn bedrock_model_capabilities(
             .unwrap_or_else(|| probe.supports(PER_TURN_CONTROL)),
         supports_resumption: declared(BEDROCK_RESUMPTION)
             .unwrap_or_else(|| probe.supports(BEDROCK_RESUMPTION)),
+        supports_thinking_token_count: declared(THINKING_TOKEN_COUNT)
+            .unwrap_or_else(|| probe.supports(THINKING_TOKEN_COUNT)),
         supports_per_turn_effort: declared(PER_TURN_EFFORT)
             .unwrap_or_else(|| probe.supports(PER_TURN_EFFORT)),
         supports_server_side_fallback: declared(SERVER_SIDE_FALLBACK)
@@ -774,7 +777,11 @@ mod tests {
         )
         .unwrap()
         .value;
-        let lookup = |capability: &str| (capability == "bedrock_supports_resumption").then_some(declared).flatten();
+        let lookup = |capability: &str| {
+            (capability == "bedrock_supports_resumption")
+                .then_some(declared)
+                .flatten()
+        };
         assert_eq!(
             bedrock_model_capabilities(&catalog, model, None, &lookup).supports_resumption,
             expected
@@ -1021,6 +1028,43 @@ mod tests {
         assert_eq!(
             bedrock_model_capabilities(&bundled, model, None, &lookup)
                 .supports_server_side_fallback,
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::haiku_4_5("bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0", &[], true)]
+    #[case::sonnet_4_6("bedrock/us.anthropic.claude-sonnet-4-6", &[], true)]
+    #[case::opus_5_6_invoke("bedrock/invoke/global.anthropic.claude-opus-5-6", &[], true)]
+    #[case::unmapped_claude_version("bedrock/anthropic.claude-opus-9-9-v1:0", &[], true)]
+    #[case::opus_4_1("bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0", &[], false)]
+    #[case::other_family("bedrock/amazon.nova-pro-v1:0", &[], false)]
+    #[case::declared_off(
+        "bedrock/us.anthropic.claude-sonnet-4-6",
+        &[("supports_thinking_token_count", false)],
+        false
+    )]
+    #[case::declared_on(
+        "bedrock/us.anthropic.claude-opus-4-1-20250805-v1:0",
+        &[("supports_thinking_token_count", true)],
+        true
+    )]
+    fn thinking_token_count_reads_the_deployment_flag_then_the_catalog(
+        bundled: Catalog,
+        #[case] model: &str,
+        #[case] declared: &[(&str, bool)],
+        #[case] expected: bool,
+    ) {
+        let lookup = |capability: &str| {
+            declared
+                .iter()
+                .find(|(name, _)| *name == capability)
+                .map(|(_, supported)| *supported)
+        };
+
+        assert_eq!(
+            bedrock_model_capabilities(&bundled, model, None, &lookup)
+                .supports_thinking_token_count,
             expected
         );
     }

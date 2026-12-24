@@ -41,6 +41,7 @@ interface MCPToolConfigurationProps {
   externalError?: string | null;
   externalErrorStatus?: number | null;
   externalCanFetch?: boolean;
+  signInAfterSave?: boolean;
   /** When true, do not auto-select all tools for servers with no stored allowlist. */
   isEditMode?: boolean;
 }
@@ -192,6 +193,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   externalError,
   externalErrorStatus = null,
   externalCanFetch,
+  signInAfterSave = false,
   isEditMode = false,
 }) => {
   const { t } = useTranslation();
@@ -507,8 +509,16 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
         {!canFetchTools && (formValues.url || formValues.spec_path) && (
           <div className="rounded-lg border border-dashed py-6 text-center text-muted-foreground">
             <Wrench className="mx-auto mb-2 size-6" />
-            <p className="text-sm">{t("mcpServers.toolConfiguration.incomplete.title")}</p>
-            <p className="text-sm">{t("mcpServers.toolConfiguration.incomplete.hint")}</p>
+            <p className="text-sm">
+              {signInAfterSave
+                ? t("mcpServers.connectionStatus.signInAfterSave.title")
+                : t("mcpServers.toolConfiguration.incomplete.title")}
+            </p>
+            <p className="text-sm">
+              {signInAfterSave
+                ? t("mcpServers.connectionStatus.signInAfterSave.description")
+                : t("mcpServers.toolConfiguration.incomplete.hint")}
+            </p>
           </div>
         )}
 

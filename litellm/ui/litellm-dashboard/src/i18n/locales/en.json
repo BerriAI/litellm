@@ -609,6 +609,14 @@
       "loading": "Loading…",
       "emptyQueue": "No changes here.",
       "emptyHistory": "This agent has no saved versions.",
+      "emptyHint": "Proposed changes show up here.",
+      "emptyHistoryHint": "Saved versions of this agent show up here.",
+      "columns": {
+        "change": "Change",
+        "state": "State",
+        "by": "By",
+        "date": "Date"
+      },
       "deletedAgent": "Deleted agent",
       "version": "Version {{version}}",
       "author": "{{author}}, {{time}}",
@@ -14182,6 +14190,10 @@
     },
     "connectionStatus": {
       "title": "Connection Status",
+      "signInAfterSave": {
+        "title": "Tools can't be loaded before the server is saved",
+        "description": "Save it, ask a proxy admin to give you access to it, then open it and pick Authorize on the MCP Tools tab."
+      },
       "incomplete": {
         "title": "Complete required fields to test connection",
         "description": "Fill in URL, Transport, and Authentication to test MCP server connection"
@@ -14283,6 +14295,7 @@
         "oauthAuthorized": "OAuth authorization successful! Please click 'Create MCP Server' to save the configuration.",
         "created": "MCP Server created successfully",
         "submittedForReview": "MCP Server submitted for admin review",
+        "askProxyAdmin": "Try another name, or ask a proxy admin to add this server.",
         "submittedForReviewDescription": "Once an admin approves it, the server will appear in your MCP Servers list.",
         "createFailed": "Error creating MCP Server: {{reason}}",
         "submitFailed": "Error submitting MCP Server: {{reason}}"
@@ -22846,11 +22859,25 @@
       },
       "toasts": {
         "notDeleted": "Role not deleted",
-        "deleted": "Deleted {{name}}"
+        "deleted": "Deleted {{name}}",
+        "saved": "Saved {{name}}"
       },
+      "create": "Create Role",
+      "edit": "Edit",
+      "licenseNeeded": "Creating a role needs an enterprise license.",
       "editor": {
+        "createTitle": "Create Role",
+        "editTitle": "Edit Role",
         "name": "Name",
-        "description": "Description"
+        "description": "Description",
+        "permissions": "Permissions",
+        "nameRequired": "Enter a name",
+        "changed": "This role changed while you were editing it. Reloading replaces what you typed with the saved version.",
+        "permissionsRequired": "Choose at least one permission",
+        "reload": "Reload Role",
+        "cancel": "Cancel",
+        "save": "Save",
+        "selected": "{{selected}} of {{total}}"
       },
       "title": "Roles",
       "custom": "Custom",
