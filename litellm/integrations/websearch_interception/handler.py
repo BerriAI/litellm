@@ -542,6 +542,31 @@ def _searches_through_web_search_options_on_the_responses_api(
     ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider, model_info)
 
 
+def _turns_web_search_options_into_the_search_tool(kwargs: Mapping[str, object], custom_llm_provider: str) -> bool:
+    if _hands_the_request_to_another_model(kwargs):
+        return False
+    model: Final = _optional_str(kwargs.get("model"))
+    additional_drop_params: Final = kwargs.get("additional_drop_params")
+    if (
+        kwargs.get("web_search_options") is None
+        or model is None
+        or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
+        or (isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params)
+    ):
+        return False
+    return not _web_search_options_pass_the_param_check(
+        kwargs, model, custom_llm_provider, str_keyed_mapping(kwargs.get("model_info"))
+    )
+
+
+def _chat_tool_choice_naming_litellm_web_search(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    if _forces_responses_web_search(kwargs.get("tool_choice")):
+        return MappingProxyType(
+            {"tool_choice": {"type": "function", "function": {"name": LITELLM_WEB_SEARCH_TOOL_NAME}}}
+        )
+    return _tool_choice_naming_litellm_web_search(kwargs, is_chat_completion_request_web_search_tool)
+
+
 def _requested_thinking(thinking: object) -> AnthropicThinkingParam | None:
     if thinking is None:
         return None
@@ -880,8 +905,9 @@ class WebSearchInterceptionLogger(CustomLogger):
             return None
 
         tools: Final[Sequence[dict[str, object]] | None] = kwargs.get("tools")
-        if call_type == CallTypes.acompletion and _searches_through_web_search_options_on_the_responses_api(
-            kwargs, tools or (), custom_llm_provider
+        if call_type == CallTypes.acompletion and (
+            _searches_through_web_search_options_on_the_responses_api(kwargs, tools or (), custom_llm_provider)
+            or _turns_web_search_options_into_the_search_tool(kwargs, custom_llm_provider)
         ):
             return await self.async_pre_call_deployment_hook(
                 dict(_with_web_search_options_as_a_web_search_tool(kwargs, tools or ())), call_type
@@ -923,7 +949,11 @@ class WebSearchInterceptionLogger(CustomLogger):
         converted_request: Final = {
             **kwargs,
             "tools": converted_tools,
-            **_tool_choice_naming_litellm_web_search(kwargs, lambda tool: is_search_tool(dict(tool))),
+            **(
+                _chat_tool_choice_naming_litellm_web_search(kwargs)
+                if call_type == CallTypes.acompletion
+                else _tool_choice_naming_litellm_web_search(kwargs, lambda tool: is_search_tool(dict(tool)))
+            ),
         }
         converted_kwargs: Final = (
             converted_request if call_type == CallTypes.acompletion else self._with_max_agentic_loops(converted_request)
