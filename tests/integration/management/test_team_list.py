@@ -1,4 +1,4 @@
-from typing import FrozenSet, Optional
+from typing import Final, FrozenSet, Optional
 from uuid import uuid4
 
 import pytest
@@ -112,15 +112,15 @@ async def test_team_list_own_query(
 async def test_team_list_finds_the_teams_of_a_user_id_with_a_unicode_line_separator(
     separator: str, gateway_client: GatewayClient, scenario: Scenario
 ) -> None:
-    prefix = f"team-list-{uuid4().hex}"
-    user_id = f"{prefix}{separator}end"
+    prefix: Final = f"team-list-{uuid4().hex}"
+    user_id: Final = f"{prefix}{separator}end"
     scenario.cleanups.callback(
         write_rows, 'DELETE FROM "LiteLLM_UserTable" WHERE starts_with(user_id, %s)', (prefix,)
     )
-    team_id = scenario.team(members_with_roles=[{"role": "user", "user_id": user_id}])
+    team_id: Final = scenario.team(members_with_roles=[{"role": "user", "user_id": user_id}])
     scenario.team(members_with_roles=[{"role": "user", "user_id": scenario.user()}])
 
-    resp = await gateway_client.get(
+    resp: Final = await gateway_client.get(
         "/team/list",
         params={"user_id": user_id},
         headers={"Authorization": f"Bearer {scenario.gateway.key}"},
