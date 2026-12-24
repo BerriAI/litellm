@@ -4104,6 +4104,23 @@ fn a_fallback_hop_stream_is_taken_over_only_by_a_target_its_chain_has_not_tried(
 }
 
 #[rstest]
+fn a_stream_on_the_last_group_of_a_chain_can_fall_back_to_the_dict_target_the_walk_starts_over_from(
+    config: RouterConfig,
+) {
+    let settings =
+        json!({"fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}, "backup"]}]});
+    let router = router(config, settings, Arc::new(ScriptedHost::default()));
+    let hop = json!({
+        "group": "backup",
+        "depth": 2,
+        "level": 2,
+        "attempted_targets": ["primary", {"model": "primary", "max_tokens": 16}, "backup"],
+    });
+    let policy = router.stream_policy(&request(), &origin(hop), None);
+    assert!(policy.can_fall_back);
+}
+
+#[rstest]
 #[case::past_a_dict_target_of_the_failed_group(
     json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}, "backup"]}]}),
     &["primary", "backup"]

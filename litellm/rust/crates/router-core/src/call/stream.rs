@@ -245,9 +245,8 @@ impl StreamOrigin {
 
     /// Whether the fallback walk would still run a target of `chain` for this stream: one that
     /// is not the bare name of the group that failed and that the chain has not tried.
-    fn has_untried(&self, request: &RouterRequest, chain: &[FallbackTarget]) -> bool {
+    fn has_untried(&self, tried: &[Tried], chain: &[FallbackTarget]) -> bool {
         let failed = self.target.routed.as_deref().unwrap_or(&self.target.group);
-        let tried = self.tried(request);
         chain
             .iter()
             .map(FallbackTarget::identity)
@@ -257,20 +256,20 @@ impl StreamOrigin {
 
     /// `has_unattempted_fallback_target`. The first attempt carries no attempted targets, so any
     /// resolved chain counts; a fallback hop counts what the chain has not tried.
-    fn has_unattempted(&self, request: &RouterRequest, chain: Option<Vec<FallbackTarget>>) -> bool {
-        chain.is_some_and(|chain| self.depth == 0 || self.has_untried(request, &chain))
-            || self.has_pending(request)
+    fn has_unattempted(&self, tried: &[Tried], chain: Option<Vec<FallbackTarget>>) -> bool {
+        chain.is_some_and(|chain| self.depth == 0 || self.has_untried(tried, &chain))
+            || self.has_pending(tried)
     }
 
     /// Whether a chain above the stream's level still has a target the walk would run.
-    fn has_pending(&self, request: &RouterRequest) -> bool {
+    fn has_pending(&self, tried: &[Tried]) -> bool {
         let pending: Vec<FallbackTarget> = self
             .walked
             .pending
             .iter()
             .map(|pending| pending.target.clone())
             .collect();
-        self.has_untried(request, &pending)
+        self.has_untried(tried, &pending)
     }
 }
 
@@ -768,12 +767,13 @@ fn stream_can_fall_back(
     }
     let lists = Lists::of(snapshot, request);
     let lookup = origin.lookup(snapshot, request);
+    let tried = origin.tried_after_a_passing_failure(request);
     if let Some(chain) = content_policy_targets(&lists, &lookup)
-        && origin.has_unattempted(request, chain)
+        && origin.has_unattempted(&tried, chain)
     {
         return true;
     }
-    regular_fallback_available(snapshot, request, origin, &lists, &lookup)
+    regular_fallback_available(snapshot, request, origin, &tried, &lists, &lookup)
 }
 
 /// `_stream_order_levels`: whether the fallback walk sees an order level above the stream's.
@@ -803,6 +803,7 @@ fn regular_fallback_available(
     snapshot: &RouterStateSnapshot,
     request: &RouterRequest,
     origin: &StreamOrigin,
+    tried: &[Tried],
     lists: &Lists<'_>,
     lookup: &[&str],
 ) -> bool {
@@ -815,7 +816,7 @@ fn regular_fallback_available(
     {
         return true;
     }
-    origin.has_unattempted(request, regular_targets(snapshot, request, lists, lookup))
+    origin.has_unattempted(tried, regular_targets(snapshot, request, lists, lookup))
 }
 
 /// Whether the fallback walk would try a target of `chain`: the depth is under `max_fallbacks`,
@@ -830,8 +831,9 @@ fn chain_is_runnable(
     let max_fallbacks = request
         .max_fallbacks
         .unwrap_or(snapshot.settings.max_fallbacks);
+    let tried = origin.tried(request);
     origin.depth < max_fallbacks
-        && (origin.has_untried(request, chain) || origin.has_pending(request))
+        && (origin.has_untried(&tried, chain) || origin.has_pending(&tried))
 }
 
 /// The chain the group matched in `context_window_fallbacks` is the only one the walk runs for a
@@ -885,7 +887,10 @@ fn context_window_fallback_available(
     let lists = Lists::of(snapshot, request);
     let lookup = origin.lookup(snapshot, request);
     lists.context_window.is_some_and(|list| {
-        origin.has_unattempted(request, list.lookup_groups(&lookup, lists.keys))
+        origin.has_unattempted(
+            &origin.tried(request),
+            list.lookup_groups(&lookup, lists.keys),
+        )
     })
 }
 
@@ -899,11 +904,12 @@ fn refusal_fallback_available(
     }
     let lists = Lists::of(snapshot, request);
     let lookup = origin.lookup(snapshot, request);
+    let tried = origin.tried(request);
     if let Some(chain) = content_policy_targets(&lists, &lookup) {
-        return origin.has_unattempted(request, chain);
+        return origin.has_unattempted(&tried, chain);
     }
     if has_default_fallbacks(snapshot) {
         return true;
     }
-    origin.has_unattempted(request, regular_targets(snapshot, request, &lists, &lookup))
+    origin.has_unattempted(&tried, regular_targets(snapshot, request, &lists, &lookup))
 }
