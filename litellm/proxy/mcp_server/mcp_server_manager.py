@@ -6161,7 +6161,8 @@ class MCPServerManager:
             llm_provider=httpxSpecialProvider.MCP,
             params={"timeout": MCP_METADATA_TIMEOUT},
         )
-        return await asyncio.wait_for(async_safe_get(client, url), timeout=MCP_METADATA_TIMEOUT)
+        # 0 sets no deadline here, so a pinned issuer still loads after the resource lookup ran out of time.
+        return await asyncio.wait_for(async_safe_get(client, url), timeout=MCP_METADATA_TIMEOUT or None)
 
     async def _descovery_metadata(
         self,

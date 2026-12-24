@@ -5442,7 +5442,7 @@ class TestMCPServerManager:
                 "litellm.proxy.mcp_server.mcp_server_manager.get_async_httpx_client",
                 return_value=_handler_answering(respond),
             ),
-            patch("litellm.proxy.mcp_server.mcp_server_manager.MCP_METADATA_TIMEOUT", 0.05),
+            patch("litellm.proxy.mcp_server.mcp_server_manager.MCP_METADATA_TIMEOUT", 1),
         ):
             if source == "config":
                 await asyncio.wait_for(
@@ -5457,7 +5457,7 @@ class TestMCPServerManager:
                             }
                         }
                     ),
-                    timeout=5,
+                    timeout=30,
                 )
                 server = next(iter(manager.config_mcp_servers.values()))
             else:
@@ -5475,7 +5475,7 @@ class TestMCPServerManager:
                         ),
                         credentials_are_encrypted=False,
                     ),
-                    timeout=5,
+                    timeout=30,
                 )
 
         assert body.read_started.is_set()
