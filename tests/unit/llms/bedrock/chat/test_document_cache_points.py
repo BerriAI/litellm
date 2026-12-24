@@ -159,3 +159,48 @@ def test_completion_sends_nova_cache_points_where_the_client_put_them(
     body: Final = _completion_body(respx_mock, [{"role": "user", "content": content}], model=_NOVA)
 
     assert _block_kinds(body) == expected_kinds
+
+
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/profile-id"
+_FLAG: Final = "bedrock_supports_converse_cache_point_after_non_pdf_document"
+
+
+def _routed_body(respx_mock: respx.MockRouter, model: str, model_info: dict) -> dict:
+    route: Final = respx_mock.post(_converse_url(model.replace(":", "%3A").replace("/", "%2F"))).mock(
+        return_value=httpx.Response(200, json=_REPLY)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "deployment",
+                "litellm_params": {"model": f"bedrock/converse/{model}", **_CREDENTIALS},
+                "model_info": model_info,
+            }
+        ]
+    )
+    router.completion(
+        model="deployment",
+        messages=[{"role": "user", "content": [_QUESTION, _file("text/plain")]}],
+        client=HTTPHandler(),
+    )
+    return json.loads(route.calls[0].request.content)
+
+
+@pytest.mark.parametrize(
+    ("model", "model_info", "expected_kinds"),
+    [
+        pytest.param(_PROFILE_ARN, {}, [["text", "document", "cachePoint"]], id="unmapped_arn_keeps_its_cache_point"),
+        pytest.param(_PROFILE_ARN, {_FLAG: False}, [["text", "document"]], id="deployment_flag_off_moves_it"),
+        pytest.param(_CLAUDE, {_FLAG: True}, [["text", "document", "cachePoint"]], id="deployment_flag_on_keeps_it"),
+    ],
+)
+def test_deployment_model_info_decides_before_the_cost_map(
+    model: str,
+    model_info: dict,
+    expected_kinds: list[list[str]],
+    respx_mock: respx.MockRouter,
+    local_model_cost_map: None,
+) -> None:
+    body: Final = _routed_body(respx_mock, model, model_info)
+
+    assert _block_kinds(body) == expected_kinds

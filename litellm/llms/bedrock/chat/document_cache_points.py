@@ -1,6 +1,6 @@
 """Keep Converse cache points where Bedrock accepts them around non-PDF documents."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from typing import Final
@@ -16,7 +16,9 @@ class _Stripped:
     settled: bool = False
 
 
-def place_document_cache_points(messages: Sequence[MessageBlock], model: str) -> tuple[MessageBlock, ...]:
+def place_document_cache_points(
+    messages: Sequence[MessageBlock], model: str, model_info: Mapping[str, object] | None
+) -> tuple[MessageBlock, ...]:
     """
     Claude on Bedrock answers 400 to a cachePoint right after a non-PDF document unless an earlier cachePoint
     sits in the same message (issue #50923, checked live on 2026-12-24). A cachePoint placed anywhere inside a
@@ -24,7 +26,7 @@ def place_document_cache_points(messages: Sequence[MessageBlock], model: str) ->
     replayed thinking signature is refused. So a refused cachePoint only moves to a message end: its own
     message's when that ends with a block that takes one, else the previous assistant message's, else it goes.
     """
-    if bedrock_converse_supports_cache_point_after_non_pdf_document(model):
+    if bedrock_converse_supports_cache_point_after_non_pdf_document(model, model_info):
         return tuple(messages)
     return reduce(_with_message_placed, messages, ())
 
