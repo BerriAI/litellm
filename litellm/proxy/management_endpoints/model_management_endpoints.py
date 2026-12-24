@@ -35,7 +35,7 @@ from typing import (
 )
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, TypeAdapter, ValidationError, field_validator
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -2114,6 +2114,12 @@ async def _patch_model_once(
             null_detaches="aws_session_tags" in removals,
         )
 
+        ModelManagementAuthChecks.can_user_add_access_groups(
+            model_info=effective_patch.model_info,
+            user_api_key_dict=user_api_key_dict,
+            existing_model_info=db_model.model_info,
+        )
+
         _raise_on_strategy_router_write_violation(
             incoming_params=incoming_params,
             existing_params=remaining_params,
@@ -2963,6 +2969,18 @@ def _canonical_session_tags(tags: Sequence[AwsSessionTag]) -> tuple[tuple[str, s
     return tuple(sorted((tag["Key"], tag["Value"]) for tag in tags))
 
 
+_ACCESS_GROUP_NAMES: Final[TypeAdapter[tuple[str, ...] | None]] = TypeAdapter(tuple[StrictStr, ...] | None)
+
+
+def _declared_access_groups(model_info: ModelInfo | None) -> frozenset[str] | None:
+    extra: Final = model_info.model_extra if model_info is not None else None
+    declared: Final = _STR_OBJECT_DICT.validate_python(extra).get("access_groups") if extra else None
+    try:
+        return frozenset(_ACCESS_GROUP_NAMES.validate_python(declared) or ())
+    except ValidationError:
+        return None
+
+
 class ModelManagementAuthChecks:
     """
     Common auth checks for model management endpoints
@@ -3064,6 +3082,27 @@ class ModelManagementAuthChecks:
             type=ProxyErrorTypes.auth_error.value,
             code=status.HTTP_403_FORBIDDEN,
             param="aws_session_tags",
+        )
+
+    @staticmethod
+    def can_user_add_access_groups(
+        model_info: ModelInfo | None,
+        user_api_key_dict: UserAPIKeyAuth,
+        existing_model_info: ModelInfo | None = None,
+    ) -> Literal[True]:
+        if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            return True
+        declared: Final = _declared_access_groups(model_info)
+        if declared is not None and declared <= (_declared_access_groups(existing_model_info) or frozenset()):
+            return True
+        raise ProxyException(
+            message=(
+                "Only a proxy admin can add a model to an access group (model_info.access_groups). "
+                f"Your role={user_api_key_dict.user_role}."
+            ),
+            type=ProxyErrorTypes.auth_error.value,
+            code=status.HTTP_403_FORBIDDEN,
+            param="access_groups",
         )
 
     @staticmethod
@@ -3601,6 +3640,11 @@ async def add_new_model(
 
         ModelManagementAuthChecks.can_user_set_aws_session_tags(
             litellm_params=model_params.litellm_params,
+            user_api_key_dict=user_api_key_dict,
+        )
+
+        ModelManagementAuthChecks.can_user_add_access_groups(
+            model_info=model_params.model_info,
             user_api_key_dict=user_api_key_dict,
         )
 
