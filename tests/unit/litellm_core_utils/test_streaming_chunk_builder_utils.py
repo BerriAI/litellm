@@ -3704,3 +3704,37 @@ def test_rebuilt_chat_stream_a_guardrail_may_rewrite_has_no_logprobs() -> None:
 
     assert rebuilt.choices[0].message.content == "Yes sure"
     assert getattr(rebuilt.choices[0], "logprobs", None) is None
+
+
+def _rebuilt_yes_sure() -> litellm.ModelResponse:
+    return stream_chunk_builder(
+        [
+            _logprobs_chunk(0, "Yes", {"content": [_logprob_entry("Yes", -0.1)]}),
+            _logprobs_chunk(0, " sure", {"content": [_logprob_entry(" sure", -0.7)]}),
+        ]
+    )
+
+
+def test_rebuilt_logprobs_are_not_replayed_as_a_stream_whose_text_may_have_been_rewritten() -> None:
+    from litellm.llms.base_llm.base_model_iterator import convert_model_response_to_streaming
+
+    rebuilt: Final = _rebuilt_yes_sure()
+    rebuilt.choices[0].message.content = "<MASKED>"
+
+    replayed: Final = convert_model_response_to_streaming(rebuilt)
+
+    assert replayed.choices[0].delta.content == "<MASKED>"
+    assert getattr(replayed.choices[0], "logprobs", None) is None
+
+
+def test_rebuilt_logprobs_read_back_from_a_cache_are_replayed_as_a_stream() -> None:
+    from litellm.llms.base_llm.base_model_iterator import convert_model_response_to_streaming
+
+    cached: Final = litellm.ModelResponse(**json.loads(_rebuilt_yes_sure().model_dump_json()))
+
+    replayed: Final = convert_model_response_to_streaming(cached)
+
+    assert replayed.choices[0].logprobs.model_dump()["content"] == [
+        _logprob_entry("Yes", -0.1),
+        _logprob_entry(" sure", -0.7),
+    ]

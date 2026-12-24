@@ -67,6 +67,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     PromptTokensDetailsWrapper,
+    RebuiltStreamLogprobs,
     ServerToolUse,
     StreamingChoices,
     TextChoices,
@@ -1792,14 +1793,14 @@ def _as_choice_logprobs(logprobs: object) -> ChoiceLogprobs | None:
     return parsed if isinstance(parsed, ChoiceLogprobs) else None
 
 
-def _joined_choice_logprobs(choices: Iterable[object]) -> ChoiceLogprobs | None:
+def _joined_choice_logprobs(choices: Iterable[object]) -> RebuiltStreamLogprobs | None:
     sent: Final = tuple(logprobs for choice in choices if (logprobs := _field_of(choice, "logprobs")) is not None)
     parts: Final = tuple(part for part in map(_as_choice_logprobs, sent) if part is not None)
     if not parts or len(parts) < len(sent):
         return None
     content: Final = _joined_or_none(part.content for part in parts)
     refusal: Final = _joined_or_none(part.refusal for part in parts)
-    return ChoiceLogprobs(content=content, refusal=refusal) if content or refusal else None
+    return RebuiltStreamLogprobs(content=content, refusal=refusal) if content or refusal else None
 
 
 def _choice_extras(choice: object) -> Mapping[str, object]:
