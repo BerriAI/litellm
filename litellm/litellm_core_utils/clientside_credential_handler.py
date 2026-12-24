@@ -94,12 +94,25 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     return any(not is_blank_credential(request_kwargs.get(key)) for key in clientside_credential_keys)
 
 
-_AWS_CREDENTIAL_KEYS: Final = tuple(field for field in CredentialLiteLLMParams.model_fields if field.startswith("aws_"))
+_AWS_CREDENTIAL_KEYS: Final = tuple(
+    field for field in CredentialLiteLLMParams.model_fields if field.startswith(("aws_", "s3_"))
+)
 CONFIGURABLE_CREDENTIAL_KEYS: Final = (
     *clientside_credential_keys,
     "litellm_credential_name",
     "organization",
     *_AWS_CREDENTIAL_KEYS,
+)
+_AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS: Final = frozenset(
+    (
+        "aws_session_token",
+        "aws_session_name",
+        "aws_profile_name",
+        "aws_role_name",
+        "aws_web_identity_token",
+        "aws_external_id",
+        "aws_session_tags",
+    )
 )
 _ENDPOINT_KEYS: Final = ("api_base", "base_url")
 
@@ -136,7 +149,32 @@ def blank_request_credentials_over_configured(
     )
     if not blank:
         return frozenset()
-    return frozenset(key for key in blank if configures_credential(key, request, *configured))
+    caller_sends_key_pair: Final = _sends_aws_key_pair(request)
+    return frozenset(
+        key
+        for key in blank
+        if not (caller_sends_key_pair and key in _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS)
+        and configures_credential(key, request, *configured)
+    )
+
+
+def whitespace_request_aws_credential_over_configured(
+    request: Mapping[str, object], *configured: Mapping[str, object]
+) -> str | None:
+    return next(
+        (
+            key
+            for key in _AWS_CREDENTIAL_KEYS
+            if is_whitespace_only(request.get(key)) and configures_credential(key, request, *configured)
+        ),
+        None,
+    )
+
+
+def _sends_aws_key_pair(request: Mapping[str, object]) -> bool:
+    return not is_blank_credential(request.get("aws_access_key_id")) and not is_blank_credential(
+        request.get("aws_secret_access_key")
+    )
 
 
 def configures_credential(key: str, request: Mapping[str, object], *configured: Mapping[str, object]) -> bool:

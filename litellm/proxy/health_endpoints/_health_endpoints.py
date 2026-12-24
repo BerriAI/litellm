@@ -30,6 +30,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the router path
     blank_request_credentials_over_configured,
     clientside_credential_keys,
+    is_blank_configurable_credential,
     is_blank_credential,
 )
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
@@ -200,9 +201,7 @@ def _request_inherits_config_credentials(
     if allow_client_side_credentials:
         return True
     set_params: Final = frozenset(
-        key
-        for key, value in request_params.items()
-        if key not in clientside_credential_keys or not is_blank_credential(value)
+        key for key, value in request_params.items() if not is_blank_configurable_credential(key, value)
     )
     return not any(param in set_params for param in _BANNED_CONNECTION_PARAMS)
 

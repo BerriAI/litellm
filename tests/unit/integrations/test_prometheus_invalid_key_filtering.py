@@ -362,8 +362,20 @@ class TestSkipMetricsValidation:
     @pytest.mark.parametrize("blank", [None, ""])
     @pytest.mark.parametrize(
         ("field", "skipped"),
-        [("litellm_credential_name", False), ("aws_access_key_id", True), ("aws_bedrock_runtime_endpoint", True)],
-        ids=["credential-name-the-router-restores", "aws-key-the-router-leaves", "endpoint-the-router-leaves"],
+        [
+            ("litellm_credential_name", False),
+            ("aws_access_key_id", False),
+            ("aws_bedrock_runtime_endpoint", False),
+            ("azure_ad_token", True),
+            ("sagemaker_base_url", True),
+        ],
+        ids=[
+            "credential-name-the-router-restores",
+            "aws-key-the-router-restores",
+            "aws-endpoint-the-router-restores",
+            "credential-the-router-leaves",
+            "endpoint-the-router-leaves",
+        ],
     )
     def test_a_blank_body_field_counts_as_the_callers_only_when_the_router_leaves_it(
         self, prometheus_logger, field, skipped, blank

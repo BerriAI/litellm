@@ -46,6 +46,9 @@ _AWS_FIELDS: Final = (
     "aws_profile_name",
     "aws_web_identity_token",
     "aws_bedrock_runtime_endpoint",
+    "s3_access_key_id",
+    "s3_secret_access_key",
+    "s3_endpoint_url",
 )
 
 
@@ -76,6 +79,78 @@ async def test_a_real_request_aws_key_still_replaces_the_deployments_own() -> No
 
     (call,) = host.calls_to("acompletion")
     assert call.kwargs["aws_access_key_id"] == "caller-key"
+
+
+_PINNED_AWS_IDENTITY: Final = {
+    "aws_access_key_id": "pinned-key",
+    "aws_secret_access_key": "pinned-secret",
+    "aws_session_token": "pinned-token",
+    "aws_role_name": "pinned-role",
+    "aws_profile_name": "pinned-profile",
+    "aws_web_identity_token": "pinned-web-identity",
+}
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.parametrize("key", ["aws_session_token", "aws_role_name", "aws_profile_name", "aws_web_identity_token"])
+@pytest.mark.asyncio
+async def test_a_blank_aws_identity_field_beside_a_callers_own_key_pair_stays_blank(
+    key: str, blank: str | None
+) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(model=_BEDROCK_MODEL, **_PINNED_AWS_IDENTITY)], num_retries=0)
+
+    await complete(core, aws_access_key_id="caller-key", aws_secret_access_key="caller-secret", **{key: blank})
+
+    (call,) = host.calls_to("acompletion")
+    assert (call.kwargs["aws_access_key_id"], call.kwargs["aws_secret_access_key"]) == ("caller-key", "caller-secret")
+    assert call.kwargs[key] == blank
+
+
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.parametrize(
+    ("sent", "blanked"),
+    [("aws_access_key_id", "aws_secret_access_key"), ("aws_secret_access_key", "aws_access_key_id")],
+)
+@pytest.mark.asyncio
+async def test_half_of_a_caller_key_pair_never_blanks_the_deployments_other_half(
+    sent: str, blanked: str, blank: str | None
+) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(host, model_list=[_deployment(model=_BEDROCK_MODEL, **_PINNED_AWS_IDENTITY)], num_retries=0)
+
+    await complete(core, **{sent: "caller-value", blanked: blank, "aws_session_token": blank})
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs[blanked] == _PINNED_AWS_IDENTITY[blanked]
+    assert call.kwargs["aws_session_token"] == "pinned-token"
+
+
+@pytest.mark.asyncio
+async def test_a_blank_region_beside_a_callers_own_key_pair_keeps_the_deployments_region() -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(
+        host, model_list=[_deployment(model=_BEDROCK_MODEL, aws_region_name="us-east-1")], num_retries=0
+    )
+
+    await complete(core, aws_access_key_id="caller-key", aws_secret_access_key="caller-secret", aws_region_name=None)
+
+    (call,) = host.calls_to("acompletion")
+    assert call.kwargs["aws_region_name"] == "us-east-1"
+
+
+@pytest.mark.parametrize("key", ["aws_access_key_id", "aws_session_token", "aws_region_name", "s3_secret_access_key"])
+@pytest.mark.asyncio
+async def test_a_whitespace_request_aws_field_over_the_deployments_own_is_refused(key: str) -> None:
+    host: Final = ScriptedHost()
+    core: Final = rust_core(
+        host, model_list=[_deployment(model=_BEDROCK_MODEL, **{key: _CONFIGURED})], num_retries=0
+    )
+
+    with pytest.raises(BadRequestError, match=f"{key} is only whitespace"):
+        await complete(core, **{key: "   "})
+
+    assert host.calls_to("acompletion") == []
 
 
 @pytest.mark.asyncio
