@@ -10419,11 +10419,21 @@ def _with_failed_attempts_cost(breakdown: CostBreakdown, own_cost: float, failed
     )
 
 
-def _cached_cost_breakdown(served: CostBreakdown | None, failed_attempts: tuple[ServedRound, ...]) -> CostBreakdown:
+def _cached_cost_breakdown(
+    served: CostBreakdown | None, failed_attempts: tuple[ServedRound, ...], continued_partial_cost: float
+) -> CostBreakdown:
     cached: Final = _cache_hit_cost_breakdown(served)
-    if not failed_attempts:
-        return cached
-    return _with_failed_attempts_cost(cached, 0.0, sum(cost for _, cost in failed_attempts))
+    with_failed_attempts: Final = (
+        _with_failed_attempts_cost(cached, 0.0, sum(cost for _, cost in failed_attempts)) if failed_attempts else cached
+    )
+    if not continued_partial_cost:
+        return with_failed_attempts
+    return _with_partial_cost(with_failed_attempts, with_failed_attempts.get("total_cost", 0.0), continued_partial_cost)
+
+
+def _continued_partial_cost_billed(logging_obj: Logging) -> float:
+    partial_cost: Final = logging_obj.model_call_details.get("continued_partial_cost")
+    return partial_cost if logging_obj.continued_spend_billed_on_success and isinstance(partial_cost, float) else 0.0
 
 
 def _finalized_cost_of(logging_obj: object) -> FinalizedCost | None:
@@ -10637,7 +10647,11 @@ def get_standard_logging_object_payload(
             if finalized_cost is not None
             else cost_breakdown_with_guardrail(
                 (
-                    _cached_cost_breakdown(uncached_price.cost_breakdown, logging_obj.failed_attempts_billed_on_success)
+                    _cached_cost_breakdown(
+                        uncached_price.cost_breakdown,
+                        logging_obj.failed_attempts_billed_on_success,
+                        _continued_partial_cost_billed(logging_obj),
+                    )
                     if uncached_price is not None
                     else logging_obj.cost_breakdown
                 ),

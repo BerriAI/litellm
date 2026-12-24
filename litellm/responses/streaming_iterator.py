@@ -1975,11 +1975,12 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         transformed: ResponsesAPIResponse,
         logging_obj: LiteLLMLoggingObj,
     ) -> None:
-        self._events = build_synthetic_response_events(
-            transformed=transformed,
-            logging_obj=logging_obj,
-            chunk_size=MockResponsesAPIStreamingIterator.CHUNK_SIZE,
-        )
+        with logging_obj.pricing_left_unrecorded():
+            self._events = build_synthetic_response_events(
+                transformed=transformed,
+                logging_obj=logging_obj,
+                chunk_size=MockResponsesAPIStreamingIterator.CHUNK_SIZE,
+            )
         self._idx = 0
         self.completed_response = self._events[-1]
 

@@ -10,7 +10,7 @@ import json
 import threading
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -50,7 +50,7 @@ from litellm.types.llms.openai import (
     ResponsesAPIStreamEvents,
     ResponsesAPIStreamingResponse,
 )
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from litellm.responses import streaming_iterator as streaming_module
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.utils import CallTypes
@@ -2862,6 +2862,10 @@ class _FakeLoggingObj:
 
     def fixed_margin_repeated_after_cuts(self, cost: float) -> float:
         return 0.0
+
+    @contextmanager
+    def pricing_left_unrecorded(self) -> Iterator[None]:
+        yield
 
     # Signature alignment with Logging handlers
     async def dispatch_success_handlers(self, *args, **kwargs):
