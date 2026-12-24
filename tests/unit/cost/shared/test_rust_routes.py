@@ -4,6 +4,8 @@ import pytest
 
 import litellm
 from litellm.cost.shared.rust_routes import (
+    rust_ocr_batch_cost,
+    rust_ocr_cost,
     rust_azure_assistant_tools_cost,
     rust_guardrail_cost_by_unit,
     rust_image_cost,
@@ -18,6 +20,7 @@ from litellm.cost.shared.rust_routes import (
     rust_transcription_cost,
     rust_video_cost,
 )
+from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.types.utils import Usage
 
 
@@ -91,6 +94,51 @@ def test_video_bills_generated_seconds_at_the_rows_second_price() -> None:
     second_price: Final = litellm.model_cost["openai/sora-2"]["output_cost_per_video_per_second"]
 
     assert rust_video_cost("openai/sora-2", "openai", 8.0, None, 1, 0) == pytest.approx(8 * second_price)
+
+
+def test_video_count_multiplies_one_videos_cost_on_a_deployment_row() -> None:
+    row: Final = {"output_cost_per_second": 0.0825}
+
+    assert rust_video_cost("openai/sora-2", "openai", 7.3, None, 5, 0, row) == 0.0825 * 7.3 * 5
+
+
+def test_ocr_reads_each_price_from_the_deployment_row_before_the_cost_map() -> None:
+    usage_info: Final = OCRUsageInfo(pages_processed=7, pages_processed_annotation=2)
+    response: Final = OCRResponse(pages=[], model="mistral-ocr-latest", usage_info=usage_info)
+    annotation_price: Final = litellm.model_cost["mistral/mistral-ocr-latest"]["annotation_cost_per_page"]
+
+    assert rust_ocr_cost("mistral-ocr-latest", "mistral", response, {"ocr_cost_per_page": 0.003}) == (
+        0.003 * 7 + annotation_price * 2,
+        0.0,
+    )
+
+
+def test_ocr_batch_line_reads_the_deployment_rows_batch_price_first() -> None:
+    usage_info: Final = OCRUsageInfo(pages_processed=7, pages_processed_annotation=0)
+    row: Final = {"ocr_cost_per_page_batches": 0.001, "ocr_cost_per_page": 0.003}
+
+    assert rust_ocr_batch_cost("an-ocr-model-no-row-names", "mistral", usage_info, row) == (0.001 * 7, 0.0)
+
+
+def test_ocr_on_a_deployment_row_with_a_negative_price_is_left_to_python() -> None:
+    usage_info: Final = OCRUsageInfo(pages_processed=7)
+    response: Final = OCRResponse(pages=[], model="mistral-ocr-latest", usage_info=usage_info)
+
+    assert rust_ocr_cost("mistral-ocr-latest", "mistral", response, {"ocr_cost_per_page": -1.0}) is None
+
+
+def test_an_override_row_bills_the_data_residency_uplift_on_a_provider_with_its_own_rule() -> None:
+    row: Final = {
+        "input_cost_per_token": 1e-6,
+        "output_cost_per_token": 2e-6,
+        "regional_processing_uplift_multiplier_eu": 1.5,
+    }
+    usage: Final = Usage(prompt_tokens=100, completion_tokens=50, total_tokens=150)
+
+    assert rust_token_kind_cost("generic_tokens", "qwen-plus", "dashscope", usage, None, "eu", row=row) == (
+        pytest.approx(100 * 1e-6 * 1.5),
+        pytest.approx(50 * 2e-6 * 1.5),
+    )
 
 
 def test_vector_store_search_bills_one_query_at_the_rows_query_price() -> None:

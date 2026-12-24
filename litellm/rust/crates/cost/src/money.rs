@@ -33,6 +33,11 @@ impl UnitPrice {
 }
 
 impl Usd {
+    /// This amount billed `count` times over
+    pub(crate) fn times(self, count: u64) -> Self {
+        Self(self.0 * count as f64)
+    }
+
     pub const ZERO: Self = Self(0.0);
 
     pub fn new(amount: f64) -> Option<Self> {

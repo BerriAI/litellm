@@ -68,11 +68,26 @@ pub(crate) fn price_generic_usage<S: RowSource>(
     query: &TokensQuery,
     kind: Kind,
 ) -> PriceOutcome {
+    price_forced(source, query, kind, Rule::Generic)
+}
+
+/// A token call on a row the caller passed as an override, which `cost_per_token` prices with
+/// `generic_cost_per_token` whatever the provider, handing it the call's residency and Vertex AI location
+pub(crate) fn price_override_row<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutcome {
+    price_forced(source, query, Kind::Tokens, Rule::GenericAsCalled)
+}
+
+fn price_forced<S: RowSource>(
+    source: &S,
+    query: &TokensQuery,
+    kind: Kind,
+    rule: Rule,
+) -> PriceOutcome {
     let header = &query.header;
     if header.reported.is_some() {
         return Unpriced::NotPorted(kind).into();
     }
-    let generic = Some(Rule::Generic);
+    let generic = Some(rule);
     let priced = match &header.source {
         PriceSource::Catalog => header.candidates.iter().find_map(|candidate| {
             let at = source.resolve(candidate)?;
@@ -841,7 +856,7 @@ mod tests {
             },
             ..query
         };
-        let receipt = priced(price_generic_usage(&source, &query, Kind::Tokens));
+        let receipt = priced(price_override_row(&source, &query));
 
         assert_eq!(receipt.total, 50.0);
     }

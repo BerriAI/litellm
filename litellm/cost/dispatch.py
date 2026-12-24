@@ -466,12 +466,6 @@ def _rust_override_row_speech_cost(
     )
 
 
-_OWN_RULE_IN_RUST_PROVIDERS: Final = frozenset(
-    {"dashscope", "lemonade", "perplexity", "qwen_ai_platform", "qwencloud", "xai"}
-)
-"""Providers Rust prices with their own rule, where an override row is priced with the generic one."""
-
-
 def _rust_override_row_token_cost(
     row: ModelInfo,
     model: str,
@@ -482,11 +476,12 @@ def _rust_override_row_token_cost(
     vertex_location: str | None,
     completion_window: str | None,
 ) -> tuple[float, float] | None:
-    """Rust's token cost on an override row. None leaves the call to the Python generic rule."""
+    """Rust's token cost on an override row, the generic rule whatever the provider. None leaves the call to the
+    Python generic rule."""
     if not custom_llm_provider or completion_window is not None:
         return None
     return rust_token_kind_cost(
-        "generic_tokens" if custom_llm_provider in _OWN_RULE_IN_RUST_PROVIDERS else "tokens",
+        "generic_tokens",
         model,
         custom_llm_provider,
         usage,

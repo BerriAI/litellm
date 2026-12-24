@@ -22,6 +22,8 @@ pub(crate) struct Charge {
     pub side: Side,
     /// The meter whose rate bills this charge when the row has none for `meter`
     pub fallback: Option<Meter>,
+    /// How many times the priced quantity is billed, multiplied in after the rate as Python does for a video count
+    pub times: u64,
 }
 
 impl Charge {
@@ -31,6 +33,7 @@ impl Charge {
             quantity,
             side: Side::Prompt,
             fallback: None,
+            times: 1,
         }
     }
 
@@ -39,6 +42,10 @@ impl Charge {
             side: Side::Completion,
             ..Self::prompt(meter, quantity)
         }
+    }
+
+    pub(crate) fn times(self, times: u64) -> Self {
+        Self { times, ..self }
     }
 
     pub(crate) fn or_rate_of(self, fallback: Meter) -> Self {
@@ -233,7 +240,10 @@ fn receipt_at(
                 meter: charge.meter.clone(),
                 quantity: charge.quantity,
                 unit_price: rate.unit_price,
-                amount: rate.unit_price * charge.quantity,
+                amount: match charge.times {
+                    1 => rate.unit_price * charge.quantity,
+                    times => (rate.unit_price * charge.quantity).times(times),
+                },
                 fallback_from: rate.fallback_from.clone(),
                 side: charge.side,
             })

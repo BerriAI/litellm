@@ -100,6 +100,11 @@ def ocr_batch_cost(
     usage_info: OCRUsageInfo,
     model_info: ModelInfo | None = None,
 ) -> tuple[float, float]:
+    from litellm.cost.shared.rust_routes import rust_ocr_batch_cost
+
+    rust_priced: Final = rust_ocr_batch_cost(model, custom_llm_provider, usage_info, model_info)
+    if rust_priced is not None:
+        return rust_priced
     pages_processed: Final = usage_info.pages_processed or 0
     annotation_pages: Final = usage_info.pages_processed_annotation or 0
     deployment_page_rate: Final = first_price(model_info, *_OCR_BATCH_PAGE_RATE_KEYS)

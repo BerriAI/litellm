@@ -76,15 +76,9 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &VideoQuery) -> PriceOutcom
             } else if quote.rate(&VIDEO).is_some() {
                 Some(Charge::completion(VIDEO, Quantity::Count(videos)))
             } else if quote.rate(&VIDEO_SECOND).is_some() {
-                Some(Charge::completion(
-                    VIDEO_SECOND,
-                    Quantity::Duration(length.saturating_mul(videos as u32)),
-                ))
+                Some(Charge::completion(VIDEO_SECOND, Quantity::Duration(length)).times(videos))
             } else if quote.rate(&per_second).is_some() {
-                Some(Charge::completion(
-                    per_second,
-                    Quantity::Duration(length.saturating_mul(videos as u32)),
-                ))
+                Some(Charge::completion(per_second, Quantity::Duration(length)).times(videos))
             } else {
                 None
             };
@@ -171,6 +165,17 @@ mod tests {
     ) {
         let source = TestSource::with_row("sora-2", unit_row(rates));
         assert_eq!(total_of(price(&source, &query)), expected);
+    }
+
+    /// Python multiplies one video's cost by the count, which differs in the last bit from pricing the summed length
+    #[rstest]
+    fn the_count_multiplies_one_videos_cost() {
+        let source = TestSource::with_row("sora-2", unit_row(&[(SECOND, 0.0825)]));
+        let query = VideoQuery {
+            duration: Some(Duration::from_millis(7300)),
+            ..sora(None, None, Some(5), 0)
+        };
+        assert_eq!(total_of(price(&source, &query)), 0.0825 * 7.3 * 5.0);
     }
 
     fn reported(source: PriceSource) -> VideoQuery {

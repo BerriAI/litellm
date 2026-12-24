@@ -38,6 +38,9 @@ pub(super) enum Rule {
     /// `chat/providers/openai.py`, and `_cost_map_row_cost` for a provider without a branch of its own: the generic
     /// token math with the call's data residency
     GenericWithResidency,
+    /// `generic_cost_per_token` handed every fact of the call, as the override row path of `cost_per_token` hands
+    /// it: the data residency and the Vertex AI location both reach the price
+    GenericAsCalled,
     /// `chat/providers/dashscope.py`: every prompt token that is not a cache read or write bills as text, and
     /// every completion token that is not reasoning bills as output text
     Dashscope,
@@ -221,7 +224,8 @@ impl Rule {
             | Self::Vertex
             | Self::AzureAi
             | Self::Generic
-            | Self::GenericWithResidency => usage.clone(),
+            | Self::GenericWithResidency
+            | Self::GenericAsCalled => usage.clone(),
         }
     }
 
@@ -281,6 +285,12 @@ impl Rule {
                 non_global_endpoint: basis.non_global_endpoint(),
                 ..base
             }),
+            Self::GenericAsCalled => Some(CallContext {
+                residency: basis.residency(),
+                fedramp_endpoint: basis.fedramp(),
+                non_global_endpoint: basis.non_global_endpoint(),
+                ..base
+            }),
         }
     }
 
@@ -305,6 +315,7 @@ impl Rule {
         match self {
             Self::Generic
             | Self::GenericWithResidency
+            | Self::GenericAsCalled
             | Self::Dashscope
             | Self::Lemonade
             | Self::Perplexity

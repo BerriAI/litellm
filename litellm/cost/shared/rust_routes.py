@@ -3,6 +3,7 @@ resolved into the query document of its kind. ``None`` means Rust leaves the cal
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -16,7 +17,7 @@ from litellm.constants import (
 from litellm.cost.shared.billed_usage import billed_usage
 from litellm.cost.shared.pricing_bridge import billed_at
 from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
-from litellm.llms.base_llm.ocr.transformation import OCRResponse
+from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.rust_bridge._rust import RustReceipt
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CompletionTokensDetailsWrapper, PromptTokensDetailsWrapper, Usage
@@ -99,13 +100,35 @@ def rust_speech_cost(
     )
 
 
-def rust_ocr_cost(
-    model: str, custom_llm_provider: str, response: object, custom_model_info: Mapping[str, object] | None
+_OCR_ROW_RATE_KEYS: Final = (
+    "ocr_cost_per_page",
+    "ocr_cost_per_credit",
+    "annotation_cost_per_page",
+    "ocr_cost_per_page_batches",
+    "annotation_cost_per_page_batches",
+)
+
+
+def _ocr_deployment_rates(custom_model_info: Mapping[str, object] | None) -> Mapping[str, int | float]:
+    """The OCR rates of a deployment's own row, the only fields the Python calculator reads off it."""
+    return {
+        key: rate for key in _OCR_ROW_RATE_KEYS if isinstance(rate := (custom_model_info or {}).get(key), int | float)
+    }
+
+
+def _rust_ocr_usage_cost(
+    model: str,
+    custom_llm_provider: str,
+    usage_info: OCRUsageInfo,
+    custom_model_info: Mapping[str, object] | None,
+    *,
+    batch: bool,
 ) -> tuple[float, float] | None:
-    if not isinstance(response, OCRResponse) or response.usage_info is None or custom_model_info:
+    row: Final = _ocr_deployment_rates(custom_model_info)
+    # a rate the typed row cannot hold is priced by Python
+    if any(isinstance(rate, bool) or not math.isfinite(rate) or rate < 0 for rate in row.values()):
         return None
-    usage_info: Final = response.usage_info
-    credits: Final[object] = getattr(usage_info, "credits", None)
+    credits: Final[object] = None if batch else getattr(usage_info, "credits", None)
     return _split(
         price_query(
             "ocr",
@@ -114,10 +137,27 @@ def rust_ocr_cost(
                 "pages_processed": usage_info.pages_processed,
                 "annotation_pages": usage_info.pages_processed_annotation or 0,
                 "credits": credits if isinstance(credits, int | float) else None,
-                "batch": False,
+                "batch": batch,
             },
+            row or None,
         )
     )
+
+
+def rust_ocr_cost(
+    model: str, custom_llm_provider: str, response: object, custom_model_info: Mapping[str, object] | None
+) -> tuple[float, float] | None:
+    if not isinstance(response, OCRResponse) or response.usage_info is None:
+        return None
+    return _rust_ocr_usage_cost(model, custom_llm_provider, response.usage_info, custom_model_info, batch=False)
+
+
+def rust_ocr_batch_cost(
+    model: str, custom_llm_provider: str | None, usage_info: OCRUsageInfo, model_info: Mapping[str, object] | None
+) -> tuple[float, float] | None:
+    if custom_llm_provider is None:
+        return None
+    return _rust_ocr_usage_cost(model, custom_llm_provider, usage_info, model_info, batch=True)
 
 
 def _duration(seconds: float) -> Mapping[str, int]:
@@ -218,6 +258,7 @@ def rust_video_cost(
     resolution: str | None,
     video_count: int,
     billable_input_images: int,
+    row: Mapping[str, object] | None = None,
 ) -> float | None:
     if custom_llm_provider is None or duration_seconds < 0:
         return None
@@ -230,6 +271,7 @@ def rust_video_cost(
             "video_count": video_count,
             "billable_input_images": billable_input_images,
         },
+        row,
     )
     return None if receipt is None else receipt.total
 
