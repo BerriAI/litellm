@@ -1339,7 +1339,11 @@ def _node_gemini_receives(
     received: Final = {
         keyword: value for keyword, value in node.items() if _gemini_receives(keyword, node, types_keeping_enums)
     }
-    kept: Final = node if _is_vacuous(received) and not _is_vacuous(node) else received
+    kept: Final = (
+        {keyword: received.get(keyword) for keyword in node}
+        if _is_vacuous(received) and not _is_vacuous(node)
+        else received
+    )
     return {
         keyword: _subschemas_gemini_receives(keyword, value, types_keeping_enums, depth)
         for keyword, value in kept.items()

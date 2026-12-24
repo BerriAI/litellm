@@ -806,6 +806,32 @@ def test_a_tool_whose_shared_def_copies_past_the_limit_only_in_parts_gemini_drop
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "field",
+    [{"$ref": "#/$defs/Code"}, {"anyOf": [{"$ref": "#/$defs/Code"}, {"type": "null"}]}],
+    ids=["ref", "nullable-union"],
+)
+@pytest.mark.parametrize(
+    "dropped",
+    [lambda size: {"x-codes": list(range(size))}, lambda size: {"not": {"enum": list(range(size))}}],
+    ids=["extension", "not"],
+)
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_shared_def_holding_only_keywords_gemini_drops_maps_like_one_holding_a_small_copy_of_them(
+    config: VertexGeminiConfig, dropped: Callable[[int], dict[str, object]], field: dict[str, object]
+) -> None:
+    def mapped_tools(code: dict[str, object]) -> object:
+        return config.map_openai_params(
+            non_default_params={"tools": [_codes_tool("codes", 150, field, code)]},
+            optional_params={},
+            model="gemini-3.8-flash",
+            drop_params=False,
+        )["tools"]
+
+    assert mapped_tools(dropped(20_000)) == mapped_tools(dropped(1))
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
 def test_an_untyped_enum_beside_prefix_items_maps_the_same_when_an_extension_takes_its_copy_past_the_limit(
     config: VertexGeminiConfig,
