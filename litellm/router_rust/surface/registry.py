@@ -61,6 +61,7 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.cost.shared.batch_rates import carries_half_of_its_real_time_rate, flat_batch_field
 from litellm.cost.shared.model_resolution import (
     base_model_declares_rates,
     base_model_for_pricing,
@@ -159,10 +160,11 @@ from litellm.utils import (
     catalog_with_runtime_registrations,
     declares_foreign_provider,
     deployment_row_registered_alone,
-    get_potential_model_names,
     get_secret,
     lookup_model_info_for_registration,
+    model_cost_registration_batch,
     model_cost_registration_key,
+    potential_model_names_in_lookup_order,
     pricing_with_overrides,
 )
 
@@ -198,6 +200,7 @@ _CACHE_PRICING_FIELDS: Final = (
 )
 _TIME_WINDOW_PRICING_FIELDS: Final = ("off_peak_pricing", "scheduled_pricing")
 _UPLIFT_MULTIPLIER_MARKER: Final = "_uplift_multiplier"
+_DISCOUNT_MULTIPLIER_MARKER: Final = "_discount_multiplier"
 _OFF_PEAK_BASE_RATE_FIELDS: Final = (
     "input_cost_per_token",
     "input_cost_per_second",
@@ -409,14 +412,21 @@ def _inherited_off_peak_base_rates(
 def _inherited_base_rates_for_service_tier_only(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
-    """The whole backend entry copied by an entry whose only prices are service-tier rates."""
-    declared_prices: Final = tuple(
+    """The whole backend entry copied by an entry whose only prices are service-tier rates, or that sets a discount
+    multiplier and no other price, since the discount scales rates the entry does not have."""
+    declared_fields: Final = tuple(
         field
         for field, value in model_info.items()
         if value is not None
         and (field in CustomPricingLiteLLMParams.model_fields or ABOVE_THRESHOLD_COST_KEY_PATTERN.search(field))
     )
-    if not declared_prices or not all(field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) for field in declared_prices):
+    sets_discount: Final = any(_DISCOUNT_MULTIPLIER_MARKER in field for field in declared_fields)
+    declared_prices: Final = (
+        tuple(field for field in declared_fields if not _is_price_multiplier(field))
+        if sets_discount
+        else declared_fields
+    )
+    if not declared_fields or not all(field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) for field in declared_prices):
         return {}
     backend_entry: Final = _backend_cost_entry(host, backend_model, provider)
     if backend_entry is None:
@@ -428,8 +438,19 @@ def _inherited_base_rates_for_service_tier_only(
     }
 
 
+def _is_price_multiplier(field: str) -> bool:
+    return _UPLIFT_MULTIPLIER_MARKER in field or _DISCOUNT_MULTIPLIER_MARKER in field
+
+
 def _is_token_rate(field: str) -> bool:
     return "token" in field and "cost" in field
+
+
+def _discounts_an_own_cache_rate(field: str, rates: Mapping[str, object], backend_entry: Mapping[str, object]) -> bool:
+    if not (field.startswith("cache_") and field.endswith("_batches")):
+        return False
+    real_time: Final = field.removesuffix("_batches")
+    return rates.get(real_time) != backend_entry.get(real_time)
 
 
 def _inherited_unset_prices(
@@ -438,17 +459,19 @@ def _inherited_unset_prices(
     """Every token rate a token-priced entry leaves unset, read from the backend model's cost map row. An explicit 0
     is a set price and stays, and a flat rate the entry sets stands in for that direction's threshold, tier, and batch
     variants. The cost calculator bills one unit per request, so a per-image, per-second, or other non-token rate is
-    never copied beside a token price and an entry that sets one inherits nothing. An uplift multiplier scales token
-    rates and is no price of its own, so it neither blocks nor starts the fallback. A set flat rate also stands in for
+    never copied beside a token price and an entry that sets one inherits nothing. An uplift or discount multiplier
+    scales token rates and is no price of its own, so it neither blocks nor starts the fallback. A set flat rate also stands in for
     its direction's image, audio, and reasoning token rates, which would otherwise bill ahead of it, and a set batch
-    rate for its direction's other batch rates."""
+    rate for its direction's other batch rates. Beside a set flat input rate, a cost map cache batch rate stays only
+    next to the cost map real-time rate it discounts, so a cache price the entry sets or replaces gets its batch rate
+    from that price."""
     custom_prices: Final = tuple(
         field
         for field, value in model_info.items()
         if value is not None
         and is_server_derived_pricing_key(field)
         and field not in _TIME_WINDOW_PRICING_FIELDS
-        and _UPLIFT_MULTIPLIER_MARKER not in field
+        and not _is_price_multiplier(field)
     )
     if not custom_prices or declares_ptu(model_info) or not all(_is_token_rate(field) for field in custom_prices):
         return {}
@@ -459,6 +482,10 @@ def _inherited_unset_prices(
         model_info.get(field) is not None for field in ("input_cost_per_token", "output_cost_per_token")
     )
     superseded: Final = base_fields_replaced_by(model_info)
+    replaced_cache_read_variants: Final = (
+        *(("_tokens",) if model_info.get("cache_read_input_token_cost") is not None else ()),
+        *(("_batches",) if model_info.get("cache_read_input_token_cost_batches") is not None else ()),
+    )
     modality_rates_of_set_directions: Final = tuple(
         f"{direction}_cost_per_"
         for direction in ("input", "output")
@@ -474,6 +501,9 @@ def _inherited_unset_prices(
             for field, value in backend_entry.items()
             if (
                 _is_token_rate(field)
+                and not (
+                    field.startswith("cache_read_input_token_cost_") and field.endswith(replaced_cache_read_variants)
+                )
                 and not field.startswith(modality_rates_of_set_directions)
                 and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
             )
@@ -481,10 +511,19 @@ def _inherited_unset_prices(
         },
         model_info,
     )
+    sets_flat_input: Final = model_info.get("input_cost_per_token") is not None
     return {
         field: copy.deepcopy(value)
         for field, value in resolved.items()
-        if value is not None and model_info.get(field) is None and field not in superseded
+        if value is not None
+        and model_info.get(field) is None
+        and field not in superseded
+        and not (sets_flat_input and _discounts_an_own_cache_rate(field, resolved, backend_entry))
+        and not (
+            field == flat_batch_field(field)
+            and _discounts_an_own_cache_rate(field, resolved, backend_entry)
+            and carries_half_of_its_real_time_rate(backend_entry, field)
+        )
     }
 
 
@@ -710,17 +749,7 @@ def _catalog_backend_keys(
     )
     if catalog_provider is None:
         return (*backend_keys, model)
-    potential_names: Final = get_potential_model_names(model, catalog_provider)
-    return (
-        *backend_keys,
-        model,
-        potential_names["split_model"],
-        potential_names["stripped_model_name"],
-        potential_names["combined_model_name"],
-        potential_names["combined_stripped_model_name"],
-        potential_names["provider_prefixed_model_name"],
-        potential_names["region_free_combined_model_name"],
-    )
+    return (*backend_keys, *potential_model_names_in_lookup_order(model, catalog_provider))
 
 
 def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object]) -> None:
@@ -736,6 +765,8 @@ def _forget_earlier_registrations(model_id: str, registered: Mapping[str, object
     model_cost_table.write(
         rows, {model_id: model_cost_table.AliasedCostEntry(alone, row.names, alone.registered_fields)}
     )
+    if alone.get("litellm_provider") != row.get("litellm_provider"):
+        model_cost_table.changed_in_place()
 
 
 def register_deployment_in_model_cost(
@@ -1066,6 +1097,7 @@ class HostRegistry(HostModelInfo):
         self._zero_cost_cache: dict[str, bool] = {}  # mutable-ok: the auth checks write into it
         self._group_members_cache: dict[str, tuple[object, GroupMembers | None]] = {}  # mutable-ok: by model group
         self._group_counters_cache = {}
+        self._deployment_catalog_keys = {}
         # The routing cache usage reads come from; RustCore sets it to the one its Rust core writes.
         self._core_cache: DualCache = DualCache()
         # The tpm/rpm store usage reads come from; RustCore sets it to the one its Rust core writes.
@@ -1342,6 +1374,7 @@ class HostRegistry(HostModelInfo):
         self._core_cached_deployment_model_info.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self.cached_deployment_tracks_usage.cache_clear()  # pyright: ignore[reportFunctionMemberAccess]  # an lru_cache
         self._zero_cost_cache.clear()
+        self._deployment_catalog_keys.clear()
 
     def set_routing_groups(self, groups: Sequence[RoutingGroup]) -> None:
         """``_init_routing_groups``' registry side: the groups by name, and the caches they feed."""
@@ -1358,13 +1391,14 @@ class HostRegistry(HostModelInfo):
         the deployments served before the call are put back and the error is raised."""
         previous: Final = [copy.deepcopy(dict(entry)) for entry in self._core_model_list]
         attempt: Final = _creating(model_list)
-        try:
-            self._replace_model_list(attempt)
-        except Exception:
-            self._replace_model_list(_creating(previous))
-            self._withdraw_shared_capabilities(attempt.reached_entries(), self._served_by_live_routers())
-            raise
-        self._withdraw_shared_capabilities(previous, self._served_by_live_routers())
+        with model_cost_registration_batch():
+            try:
+                self._replace_model_list(attempt)
+            except Exception:
+                self._replace_model_list(_creating(previous))
+                self._withdraw_shared_capabilities(attempt.reached_entries(), self._served_by_live_routers())
+                raise
+            self._withdraw_shared_capabilities(previous, self._served_by_live_routers())
 
     def _withdraw_shared_capabilities(
         self, entries: Iterable[Mapping[str, object]], served: Sequence[Mapping[str, object]]

@@ -1293,6 +1293,90 @@ def test_chat_translation_ignores_leading_claude_code_billing_header(as_blocks: 
     assert request["system"] == with_billing
 
 
+_APPLICATION_INFERENCE_PROFILE_ARN: Final = (
+    "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123def456"
+)
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "base_model", "keeps_billing_header"),
+    [
+        ("converse/us.anthropic.claude-fable-5-2", "bedrock", None, True),
+        ("us.anthropic.claude-opus-5", "bedrock", None, True),
+        ("converse/us.amazon.nova-pro-v1:0", "bedrock", None, False),
+        ("anthropic/claude-fable-5-2", "openrouter", None, False),
+        ("us.anthropic.claude-fable-5-2", None, None, False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", None, True),
+        (f"converse/{_APPLICATION_INFERENCE_PROFILE_ARN}", "bedrock", None, True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "bedrock/us.anthropic.claude-fable-5-2", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "anthropic/claude-haiku-4-5", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "claude-haiku-4-5", True),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "gpt-4o", False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, "bedrock", "us.amazon.nova-pro-v1:0", False),
+        (_APPLICATION_INFERENCE_PROFILE_ARN, None, None, False),
+    ],
+)
+def test_chat_translation_keeps_claude_code_billing_header_only_for_bedrock_claude(
+    model: str, custom_llm_provider: str | None, base_model: str | None, keeps_billing_header: bool
+) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": [{"type": "text", "text": billing}, {"type": "text", "text": "Be concise."}],
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request,
+        custom_llm_provider=custom_llm_provider,
+        deployment_model_info={"base_model": base_model} if base_model else None,
+    )
+
+    assert translated["messages"][0] == {
+        "role": "system",
+        "content": [
+            *([{"type": "text", "text": billing}] if keeps_billing_header else []),
+            {"type": "text", "text": "Be concise."},
+        ],
+    }
+
+
+@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
+def test_chat_translation_keeps_instructions_after_a_kept_billing_header_line(model: str) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": f"{billing}\nBe concise.\nAnswer in French.",
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request, custom_llm_provider="bedrock"
+    )
+
+    assert translated["messages"][0] == {
+        "role": "system",
+        "content": [{"type": "text", "text": billing}, {"type": "text", "text": "Be concise.\nAnswer in French."}],
+    }
+
+
+@pytest.mark.parametrize("model", [_APPLICATION_INFERENCE_PROFILE_ARN, "converse/us.anthropic.claude-fable-5-2"])
+@pytest.mark.parametrize("blank_tail", ["\n", "\n\n", "\n   ", "\n\t\n "])
+def test_chat_translation_sends_no_blank_block_after_a_kept_billing_header_line(model: str, blank_tail: str) -> None:
+    billing: Final = "x-anthropic-billing-header: cc_version=2.1.263.abc; cc_entrypoint=cli; cch=781fd;"
+    request: Final[AnthropicMessagesRequest] = {
+        "model": model,
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "system": f"{billing}{blank_tail}",
+    }
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        request, custom_llm_provider="bedrock"
+    )
+
+    assert translated["messages"][0] == {"role": "system", "content": f"{billing}{blank_tail}"}
+
+
 @pytest.mark.parametrize(
     "system",
     [
@@ -4797,6 +4881,30 @@ def test_translate_anthropic_tool_choice_none():
     assert result == "none"
 
 
+_OVERSIZED_TOOL_CHOICE_TYPE = "x" * 5000
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "expected_message"),
+    [
+        ({"name": "get_weather"}, "tool_choice.type: Field required"),
+        ({"type": "web_search"}, "Input tag 'web_search' found using 'type'"),
+        ({"type": _OVERSIZED_TOOL_CHOICE_TYPE}, "Input tag <str> found using 'type'"),
+        ({"type": ["tool"]}, "Input tag <list> found using 'type'"),
+        ("auto", "tool_choice: Input should be a valid dictionary"),
+        ({"type": "tool", "name": 5}, "tool_choice.tool.name: Input should be a valid string"),
+        ({"type": "tool", "name": None}, "tool_choice.tool.name: Input should be a valid string"),
+    ],
+)
+def test_translate_anthropic_tool_choice_rejects_malformed_choice_with_400(tool_choice, expected_message):
+    with pytest.raises(litellm.MalformedRequestFieldError) as raised:
+        LiteLLMAnthropicMessagesAdapter().translate_anthropic_tool_choice_to_openai(tool_choice)
+
+    assert raised.value.status_code == 400
+    assert expected_message in raised.value.message
+    assert _OVERSIZED_TOOL_CHOICE_TYPE not in raised.value.message
+
+
 # ---------------------------------------------------------------------------
 # PolyfillResult integration tests
 # ---------------------------------------------------------------------------
@@ -7563,9 +7671,7 @@ _APPLICATION_INFERENCE_PROFILE: Final = (
         pytest.param(None, True, {}, False, id="no_thinking_drop_params"),
         pytest.param({"type": "enabled", "budget_tokens": 1024}, False, {}, True, id="thinking"),
         pytest.param({"type": "enabled", "budget_tokens": 1024}, True, {}, True, id="thinking_drop_params"),
-        pytest.param(
-            None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"
-        ),
+        pytest.param(None, True, {"base_model": _CONVERSE_EFFORT_MODEL}, True, id="no_thinking_drop_params_base_model"),
         pytest.param(
             None,
             True,
@@ -7654,3 +7760,71 @@ def test_bedrock_converse_claude_without_an_effort_gets_no_output_config(
     )
 
     assert "output_config" not in openai_request
+
+
+_INTERLEAVED_ANTHROPIC_TURN: Final = (
+    {"type": "thinking", "thinking": "t0", "signature": "s0"},
+    {"type": "text", "text": "Plan"},
+    {"type": "thinking", "thinking": "t1", "signature": "s1"},
+    {"type": "text", "text": "Answer"},
+    {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
+    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}},
+)
+
+
+def test_request_marks_thinking_written_after_text_so_converse_gets_the_written_order():
+    messages: Final = LiteLLMAnthropicMessagesAdapter().translate_anthropic_messages_to_openai(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": list(_INTERLEAVED_ANTHROPIC_TURN)},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "18C"}]},
+        ]
+    )
+    assistant: Final = next(message for message in messages if message["role"] == "assistant")
+    assert [block.get("text_offset") for block in assistant["thinking_blocks"]] == [None, 4, 10]
+
+    converse: Final = _bedrock_converse_messages_pt(messages, "us.anthropic.claude-opus-5-6", "bedrock_converse")
+    assert [next(iter(block)) for block in converse[1]["content"]] == [
+        "reasoningContent",
+        "text",
+        "reasoningContent",
+        "text",
+        "reasoningContent",
+        "toolUse",
+    ]
+
+
+def test_response_puts_thinking_back_where_text_offset_says():
+    response: Final = ModelResponse(
+        choices=[
+            {
+                "finish_reason": "tool_calls",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "PlanAnswer",
+                    "thinking_blocks": [
+                        {"type": "thinking", "thinking": "t0", "signature": "s0"},
+                        {"type": "thinking", "thinking": "t1", "signature": "s1", "text_offset": 4},
+                        {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ=", "text_offset": 10},
+                    ],
+                    "tool_calls": [
+                        {"id": "toolu_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+                    ],
+                },
+            }
+        ],
+        usage=Usage(prompt_tokens=1, completion_tokens=1, total_tokens=2),
+    )
+    result: Final = LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(response)
+    assert [
+        {key: value for key, value in block.items() if key in ("type", "text", "thinking", "signature", "data")}
+        for block in result["content"]
+    ] == [
+        {"type": "thinking", "thinking": "t0", "signature": "s0"},
+        {"type": "text", "text": "Plan"},
+        {"type": "thinking", "thinking": "t1", "signature": "s1"},
+        {"type": "text", "text": "Answer"},
+        {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
+        {"type": "tool_use"},
+    ]

@@ -946,50 +946,6 @@ def test_ui_slash_redirects_stay_on_the_public_host(
     assert response.headers["location"] == expected_location
 
 
-def test_restructure_always_happens(monkeypatch):
-    """
-    Test that restructuring logic always executes regardless of LITELLM_NON_ROOT setting.
-    In development (is_non_root=False), restructuring happens directly in _experimental/out.
-    In non-root Docker (is_non_root=True), restructuring happens in /var/lib/litellm/ui.
-    """
-    # Test Case 1: is_non_root is True - restructuring happens in /var/lib/litellm/ui
-    monkeypatch.setenv("LITELLM_NON_ROOT", "true")
-
-    runtime_ui_path = "/var/lib/litellm/ui"
-    packaged_ui_path = "/some/packaged/ui/path"
-
-    # Simulate the logic from proxy_server.py
-    is_non_root = os.getenv("LITELLM_NON_ROOT", "").lower() == "true"
-    if is_non_root:
-        ui_path = runtime_ui_path
-    else:
-        ui_path = packaged_ui_path
-
-    # Restructuring always happens now, regardless of ui_path vs packaged_ui_path
-    should_restructure = True
-
-    assert is_non_root is True
-    assert should_restructure is True
-    assert ui_path == runtime_ui_path
-
-    # Test Case 2: is_non_root is False - restructuring happens directly in packaged_ui_path
-    monkeypatch.delenv("LITELLM_NON_ROOT", raising=False)
-
-    # Simulate the logic from proxy_server.py
-    is_non_root = os.getenv("LITELLM_NON_ROOT", "").lower() == "true"
-    if is_non_root:
-        ui_path = runtime_ui_path
-    else:
-        ui_path = packaged_ui_path
-
-    # Restructuring always happens now, even when ui_path == packaged_ui_path
-    should_restructure = True
-
-    assert is_non_root is False
-    assert should_restructure is True
-    assert ui_path == packaged_ui_path
-
-
 def _mock_scheduled_proxy_config() -> MagicMock:
     config: Final = proxy_server_module.ProxyConfig()
     return MagicMock(
@@ -1000,6 +956,7 @@ def _mock_scheduled_proxy_config() -> MagicMock:
         add_deployment=create_autospec(config.add_deployment),
         reload_search_tools_from_db=create_autospec(config.reload_search_tools_from_db),
         reload_mcp_servers_from_db=create_autospec(config.reload_mcp_servers_from_db),
+        reload_bucket_config_models=create_autospec(config.reload_bucket_config_models),
     )
 
 
@@ -1242,6 +1199,60 @@ async def test_periodic_reload_job_scheduled_without_store_model_in_db(monkeypat
         assert scheduler.get_job("periodic_reload_job") is not None
         assert scheduler.get_job("skill_hub_refresh_job") is not None
         assert scheduler.get_job("add_deployment_job") is None
+    finally:
+        scheduler.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("store_model_in_db", "bucket_reload", "reloads"),
+    [(False, None, True), (True, None, True), (False, "false", False), (True, "false", False)],
+)
+async def test_bucket_config_reload_runs_on_its_own_schedule_unless_turned_off(
+    monkeypatch: pytest.MonkeyPatch, store_model_in_db: bool, bucket_reload: str | None, reloads: bool
+) -> None:
+    monkeypatch.delenv("DISABLE_PRISMA_SCHEMA_UPDATE", raising=False)
+    monkeypatch.delenv("STORE_MODEL_IN_DB", raising=False)
+    if bucket_reload is None:
+        monkeypatch.delenv("LITELLM_CONFIG_BUCKET_RELOAD", raising=False)
+    else:
+        monkeypatch.setenv("LITELLM_CONFIG_BUCKET_RELOAD", bucket_reload)
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "prod/config.yaml")
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+    from litellm.proxy.utils import ProxyLogging
+
+    mock_prisma_client: Final = MagicMock()
+    mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
+    mock_proxy_logging: Final = MagicMock(spec=ProxyLogging)
+    mock_proxy_logging.slack_alerting_instance = MagicMock()
+    mock_proxy_logging.db_spend_update_writer = MagicMock()
+    mock_proxy_config: Final = _mock_scheduled_proxy_config()
+    scheduler: Final = AsyncIOScheduler()
+
+    try:
+        with (
+            patch("litellm.proxy.proxy_server.proxy_config", mock_proxy_config),
+            patch("litellm.proxy.proxy_server.store_model_in_db", store_model_in_db),
+            patch("litellm.proxy.proxy_server.get_secret_bool", return_value=False),
+            patch("litellm.proxy.proxy_server.AsyncIOScheduler", return_value=scheduler),
+        ):
+            await ProxyStartupEvent.initialize_scheduled_background_jobs(
+                general_settings={},
+                prisma_client=mock_prisma_client,
+                proxy_budget_rescheduler_min_time=1,
+                proxy_budget_rescheduler_max_time=2,
+                proxy_batch_write_at=5,
+                proxy_logging_obj=mock_proxy_logging,
+            )
+            reload_job: Final = scheduler.get_job("bucket_config_reload_job")
+            if reload_job is not None:
+                await reload_job.func()
+
+        assert mock_proxy_config.reload_bucket_config_models.await_count == (1 if reloads else 0)
+        assert (scheduler.get_job("add_deployment_job") is not None) is store_model_in_db
     finally:
         scheduler.shutdown(wait=False)
 
@@ -2102,6 +2113,7 @@ async def test_proxy_startup_loads_models_from_config_bucket(
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
     monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "prod/config.yaml")
     monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
+    monkeypatch.setattr(proxy_server_module, "proxy_config", proxy_server_module.ProxyConfig())
     monkeypatch.setattr(proxy_server_module, "llm_router", None)
     monkeypatch.setattr(proxy_server_module, "scheduler", None)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test_access_key")
@@ -2115,6 +2127,44 @@ async def test_proxy_startup_loads_models_from_config_bucket(
             assert list(router.registry().names()) == ["bucket-only-model"]
 
     s3_client.get_object.assert_called_once_with(Bucket="proxy-config", Key="prod/config.yaml")
+
+
+@pytest.mark.asyncio
+async def test_proxy_without_a_db_serves_the_bucket_configs_new_model_list_without_a_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def bucket_object(model_names: Sequence[str]) -> Mapping[str, object]:
+        model_list: Final = [
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "fake-luna-key"}}
+            for name in model_names
+        ]
+        return {"Body": MagicMock(read=MagicMock(return_value=yaml.safe_dump({"model_list": model_list}).encode()))}
+
+    monkeypatch.chdir(tmp_path)
+    s3_client: Final = MagicMock()
+    s3_client.get_object.return_value = bucket_object(["luna-fast", "luna-old"])
+    monkeypatch.delenv("CONFIG_FILE_PATH", raising=False)
+    monkeypatch.delenv("WORKER_CONFIG", raising=False)
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_NAME", "proxy-config")
+    monkeypatch.setenv("LITELLM_CONFIG_BUCKET_OBJECT_KEY", "prod/config.yaml")
+    monkeypatch.setenv("LITELLM_MASTER_KEY", MASTER_KEY)
+    monkeypatch.setattr(proxy_server_module, "llm_router", None)
+    monkeypatch.setattr(proxy_server_module, "scheduler", None)
+    monkeypatch.setattr(proxy_server_module, "proxy_config_reload_interval_seconds", 1)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test_access_key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test_secret_key")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+
+    with patch("boto3.client", return_value=s3_client):
+        async with proxy_server_module.proxy_startup_event(FastAPI()):
+            router: Final = proxy_server_module.llm_router
+            assert router is not None
+            assert sorted(router.registry().names()) == ["luna-fast", "luna-old"]
+            s3_client.get_object.return_value = bucket_object(["luna-fast", "luna-new"])
+
+            async with asyncio.timeout(10):
+                while sorted(router.registry().names()) != ["luna-fast", "luna-new"]:
+                    await asyncio.sleep(0.05)
 
 
 def _boot_with_general_settings(monkeypatch, tmp_path, general_settings):
@@ -2826,6 +2876,31 @@ def test_add_team_models_to_all_models():
         llm_router=llm_router,
     )
     assert result == {"gpt-4-model-2": {"team1"}}
+
+
+def test_add_team_models_to_all_models_walks_the_proxy_model_names_once_for_any_number_of_teams():
+    from litellm.proxy._types import LiteLLM_TeamTable
+    from litellm.proxy.proxy_server import _add_team_models_to_all_models
+
+    class _CountsWalks(list):
+        walks = 0
+
+        def __iter__(self):
+            type(self).walks += 1
+            return super().__iter__()
+
+    names = [f"model-{index}" for index in range(20)]
+    llm_router = _make_router_with_access_groups(
+        model_names=_CountsWalks(names),
+        model_access_groups={},
+        deployments=[{"model_name": name, "model_info": {"id": f"{name}-id"}} for name in names],
+    )
+    teams = [LiteLLM_TeamTable(team_id=f"team-{index}", models=[f"model-{index}"]) for index in range(20)]
+
+    result = _add_team_models_to_all_models(team_db_objects_typed=teams, llm_router=llm_router)
+
+    assert result == {f"model-{index}-id": {f"team-{index}"} for index in range(20)}
+    assert _CountsWalks.walks == 1
 
 
 def _make_router_with_access_groups(model_names, model_access_groups, deployments):
@@ -6034,34 +6109,6 @@ class TestPriceDataReloadIntegration:
                     "dropping it destroys any existing schedule"
                 )
 
-    def test_config_file_parsing(self):
-        """Test parsing of config file with reload settings"""
-        config_content = f"""
-general_settings:
-  master_key: {MASTER_KEY}
-  model_cost_map_reload_interval: 21600
-
-model_list:
-  - model_name: gpt-3.5-turbo
-    litellm_params:
-      model: gpt-3.5-turbo
-  - model_name: gpt-4
-    litellm_params:
-      model: gpt-4
-"""
-
-        # Parse the config
-        config = yaml.safe_load(config_content)
-
-        # Verify the reload setting is present
-        assert "general_settings" in config
-        assert "model_cost_map_reload_interval" in config["general_settings"]
-        assert config["general_settings"]["model_cost_map_reload_interval"] == 21600
-
-        # Verify models are present
-        assert "model_list" in config
-        assert len(config["model_list"]) == 2
-
 
 @pytest.mark.asyncio
 async def test_add_router_settings_from_db_config_merge_logic():
@@ -6541,7 +6588,7 @@ async def test_add_router_settings_from_db_config_edge_cases():
     mock_prisma_client = MagicMock()
     mock_prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
 
-    config_data = {"router_settings": {"routing_strategy": "usage-based"}}
+    config_data = {"router_settings": {"routing_strategy": "usage-based-routing-v2"}}
 
     proxy_config.router_settings.load_yaml(config_data["router_settings"])
     await proxy_config._add_router_settings_from_db_config(
@@ -6550,7 +6597,7 @@ async def test_add_router_settings_from_db_config_edge_cases():
     )
 
     # Should use only config settings
-    mock_router.update_settings.assert_called_once_with(routing_strategy="usage-based")
+    mock_router.update_settings.assert_called_once_with(routing_strategy="usage-based-routing-v2")
     mock_router.reset_mock()
 
     # Test Case 4: Config has no router_settings
@@ -12058,6 +12105,73 @@ def test_model_info_sort_preserves_input_order_for_default_and_tied_names(field:
     assert proxy_server_module._sort_models(models, field) == models
 
 
+@pytest.mark.parametrize(
+    ("direction", "expected_names"),
+    [
+        ("asc", ("cheap-chat", "pricey-chat", "cheap-stt", "pricey-video", "unpriced")),
+        ("desc", ("pricey-chat", "cheap-chat", "pricey-video", "cheap-stt", "unpriced")),
+    ],
+)
+def test_model_info_cost_sort_keeps_per_second_priced_models_apart_from_unpriced_ones(
+    direction: str, expected_names: tuple[str, ...]
+) -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "pricey-video", "model_info": {"output_cost_per_second": 0.4}},
+        {"model_name": "unpriced", "model_info": {"input_cost_per_token": None, "input_cost_per_second": None}},
+        {"model_name": "pricey-chat", "model_info": {"input_cost_per_token": 3e-06, "output_cost_per_token": 1e-05}},
+        {"model_name": "cheap-stt", "model_info": {"input_cost_per_second": 7.5e-05, "output_cost_per_second": 0.0}},
+        {"model_name": "cheap-chat", "model_info": {"input_cost_per_token": 1e-06}},
+    ]
+
+    sorted_models: Final = proxy_server_module._sort_models(models, "costs", direction)
+
+    assert tuple(model["model_name"] for model in sorted_models) == expected_names
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected_names"),
+    [
+        ("asc", ("stt-both-rates", "video-mid", "video-high")),
+        ("desc", ("video-high", "video-mid", "stt-both-rates")),
+    ],
+)
+@pytest.mark.parametrize("stt_mode", ["audio_transcription", None])
+def test_model_info_cost_sort_ranks_a_transcription_model_by_the_output_rate_the_table_shows(
+    direction: str, expected_names: tuple[str, ...], stt_mode: str | None
+) -> None:
+    stt_output_rate: Final = 0.0001
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "video-high", "model_info": {"mode": "video_generation", "output_cost_per_second": 0.0003}},
+        {
+            "model_name": "stt-both-rates",
+            "model_info": {
+                "mode": stt_mode,
+                "input_cost_per_second": stt_output_rate,
+                "output_cost_per_second": stt_output_rate,
+            },
+        },
+        {"model_name": "video-mid", "model_info": {"mode": "video_generation", "output_cost_per_second": 0.00015}},
+    ]
+
+    sorted_models: Final = proxy_server_module._sort_models(models, "costs", direction)
+
+    assert tuple(model["model_name"] for model in sorted_models) == expected_names
+
+
+def test_model_info_cost_sort_still_adds_both_per_second_rates_for_modes_that_show_both() -> None:
+    models: Final[list[dict[str, object]]] = [
+        {"model_name": "video-out-only", "model_info": {"mode": "video_generation", "output_cost_per_second": 0.3}},
+        {
+            "model_name": "video-both-rates",
+            "model_info": {"mode": "video_generation", "input_cost_per_second": 0.2, "output_cost_per_second": 0.2},
+        },
+    ]
+
+    sorted_models: Final = proxy_server_module._sort_models(models, "costs", "desc")
+
+    assert tuple(model["model_name"] for model in sorted_models) == ("video-both-rates", "video-out-only")
+
+
 class TestSortModelsByDisplayName:
     """Regression: team BYOK rows persist an internal `model_name` like
     `model_name_{team_id}_{uuid}` and expose the user-facing name via
@@ -12340,6 +12454,28 @@ def test_get_config_list_includes_user_api_key_cache_max_size(monkeypatch):
         assert resp.status_code == 200, resp.text
         fields = {item["field_name"]: item for item in resp.json()}
         assert fields["user_api_key_cache_max_size"]["field_type"] == "Integer"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_get_config_list_shows_the_safeguards_classifier_settings_the_proxy_runs_with(monkeypatch):
+    mock_prisma = MagicMock()
+    mock_prisma.db.litellm_config.find_first = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server_module, "prisma_client", mock_prisma)
+    monkeypatch.setattr(
+        proxy_server_module,
+        "general_settings",
+        {"safeguards_classifier_model": "jev", "safeguards_classifier_threshold": 0.3},
+    )
+    app.dependency_overrides[proxy_server_module.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    try:
+        resp = TestClient(app).get("/config/list", params={"config_type": "general_settings"})
+        assert resp.status_code == 200, resp.text
+        fields = {item["field_name"]: (item["field_type"], item["field_value"]) for item in resp.json()}
+        assert fields["safeguards_classifier_model"] == ("String", "jev")
+        assert fields["safeguards_classifier_threshold"] == ("Float", 0.3)
     finally:
         app.dependency_overrides.clear()
 
@@ -12708,6 +12844,23 @@ def test_log_auth_failure_key_identity_follows_db_config_reload(monkeypatch, wor
     )
 
     assert litellm.log_auth_failure_key_identity is db_value
+
+
+@pytest.mark.parametrize("worker_value, db_value", [(True, False), (False, True)])
+def test_strip_base64_files_from_logs_follows_db_config_reload(monkeypatch, worker_value, db_value):
+    """A dashboard edit of `strip_base64_files_from_logs` lands on the DB row; every worker must
+    take that value on its next config reload."""
+    import litellm.proxy.proxy_server as ps
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", worker_value)
+
+    pc = ps.ProxyConfig()
+    pc._apply_litellm_settings_db_values(
+        pc._prepared_db_settings_values("litellm_settings", {"strip_base64_files_from_logs": db_value})
+    )
+
+    assert litellm.strip_base64_files_from_logs is db_value
+    assert ps._GENERAL_SETTINGS_UI_LITELLM_FIELDS["strip_base64_files_from_logs"]["type"] == "Boolean"
 
 
 @pytest.mark.asyncio
@@ -17503,6 +17656,30 @@ def test_initialize_jwt_auth_refuses_a_global_audience_or_jwks_url_naming_an_uns
         )
 
 
+def test_initialize_jwt_auth_refuses_a_spiffe_trust_domain_naming_an_unset_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pydantic import ValidationError
+
+    from litellm.proxy.proxy_server import ProxyConfig, ProxyStartupEvent
+
+    monkeypatch.delenv("UNSET_SPIFFE_TRUST_DOMAIN", raising=False)
+    monkeypatch.setattr(proxy_server_module, "litellm_jwtauth", proxy_server_module.litellm_jwtauth)
+    issuer: Final = {
+        "issuer": "https://spire.example",
+        "audience": "litellm",
+        "spiffe_trust_domain": "os.environ/UNSET_SPIFFE_TRUST_DOMAIN",
+    }
+    general_settings: Final = ProxyConfig()._check_for_os_environ_vars(
+        config={"enable_jwt_auth": True, "litellm_jwtauth": {"issuers": [issuer]}}
+    )
+
+    with pytest.raises(ValidationError, match="spiffe_trust_domain"):
+        ProxyStartupEvent.initialize_jwt_auth(
+            general_settings=general_settings, prisma_client=None, user_api_key_cache=DualCache()
+        )
+
+
 def test_spend_capture_rate_check_job_validates_the_boot_settings_and_reads_them_again_on_every_run(monkeypatch):
     monkeypatch.setenv("LITELLM_ENABLE_EXPERIMENTAL_SPEND_RECONCILIATION", "true")
     from pydantic import ValidationError
@@ -17624,8 +17801,6 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_setting_is
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
         call(api_provider="bedrock", capture_rate=None),
-        call(api_provider="azure", capture_rate=None),
-        call(api_provider="vertex_ai", capture_rate=None),
         call(api_provider="anthropic", capture_rate=None),
     ]
 
@@ -17669,8 +17844,6 @@ async def test_spend_capture_rate_check_job_clears_the_gauge_once_the_spend_reco
         call(api_provider="openai", capture_rate=0.97),
         call(api_provider="openai", capture_rate=None),
         call(api_provider="bedrock", capture_rate=None),
-        call(api_provider="azure", capture_rate=None),
-        call(api_provider="vertex_ai", capture_rate=None),
         call(api_provider="anthropic", capture_rate=None),
     ]
 
@@ -17810,6 +17983,24 @@ async def test_accounting_window_keys_cover_the_stored_key_and_the_cached_team()
             "window_start": (team_reset - timedelta(days=7)).isoformat(),
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_accounting_window_keys_skip_only_the_key_row_of_a_jwt_session_value():
+    reset_at: Final = datetime(2026, 11, 13, tzinfo=timezone.utc)
+    row: Final = _StoredRow(
+        budget_limits=[{"budget_duration": "30d", "max_budget": 100.0, "reset_at": reset_at.isoformat()}]
+    )
+    client: Final = _prisma_with_rows(
+        keys={"jwt-session-alice": row, "cli-session-alice": row}, teams={"jwt-session-alice": row}
+    )
+
+    with _accounting_window_env({}, client):
+        jwt_windows: Final = await proxy_server_module.accounting_window_keys("jwt-session-alice", "jwt-session-alice")
+        cli_windows: Final = await proxy_server_module.accounting_window_keys("cli-session-alice", None)
+
+    assert [(window["entity_type"], window["entity_id"]) for window in jwt_windows] == [("team", "jwt-session-alice")]
+    assert [window["entity_id"] for window in cli_windows] == ["cli-session-alice"]
 
 
 @pytest.mark.asyncio
