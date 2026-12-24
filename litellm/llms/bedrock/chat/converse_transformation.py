@@ -45,7 +45,10 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    invalid_type_message,
+    thinking_block_without_text_offset,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockConverseMessagesProcessor,
     _bedrock_converse_messages_pt,
@@ -3633,6 +3636,15 @@ class AmazonConverseConfig(BaseConfig):
         return {**block, "text_offset": text_offset}
 
     @staticmethod
+    def _without_text_offsets(
+        thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None,
+    ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+        return cast(  # cast-ok: the same blocks minus text_offset
+            "tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]",
+            tuple(thinking_block_without_text_offset(block) for block in thinking_blocks or ()),
+        )
+
+    @staticmethod
     def _written_after_text(
         thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
         content_blocks: Sequence[ContentBlock],
@@ -4033,6 +4045,10 @@ class AmazonConverseConfig(BaseConfig):
                 if "annotations" in chat_completion_message:
                     del chat_completion_message["annotations"]  # rebind-ok: response is built in place
                 chat_completion_message["content"] = json_mode_content_str
+                if "thinking_blocks" in chat_completion_message:
+                    chat_completion_message["thinking_blocks"] = list(  # rebind-ok: response is built in place
+                        AmazonConverseConfig._without_text_offsets(chat_completion_message["thinking_blocks"])
+                    )
             return None
 
         # Mixed: filter out json_tool_call, keep real tools.
