@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Mapping, Sequence
+from itertools import chain, repeat
 from typing import Final, Literal, Protocol, TypeVar
 
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -59,10 +60,12 @@ def _iterable_items(items: Sequence[_ItemT] | None) -> Sequence[_ItemT]:
     return items
 
 
-def _sized_items(items: Sequence[_ItemT] | None) -> Sequence[_ItemT]:
-    if items is None:
-        raise TypeError("object of type 'NoneType' has no len()")
-    return items
+def _result_texts(result: _StoreResultView) -> tuple[str, ...]:
+    return tuple(
+        text
+        for content in _iterable_items(result.get("content", []))
+        if content.get("type") == "text" and (text := content.get("text"))
+    )
 
 
 class RAGQuery:
@@ -150,29 +153,31 @@ class RAGQuery:
         search_response: VectorStoreSearchResponse,
     ) -> list[str | dict[str, object]]:
         """Extract text documents from vector store search response."""
-        documents: Final[list[str | dict[str, object]]] = []
         results: Final[Sequence[_StoreResultView]] = _iterable_items(search_response.get("data", []))
-        for result in results:
-            for content in _iterable_items(result.get("content", [])):
-                if content.get("type") == "text" and (content_text := content.get("text")):
-                    documents.append(content_text)
-        return documents
+        return list(chain.from_iterable(map(_result_texts, results)))
 
     @staticmethod
     def get_top_chunks_from_rerank(
         search_response: VectorStoreSearchResponse,
         rerank_response: _RerankResultsSource | Awaitable[RerankResponse],
     ) -> list[_StoreResultView]:
-        """Get the original search results corresponding to the top reranked results."""
-        top_chunks: Final[list[_StoreResultView]] = []
-        original_results: Final = search_response.get("data", [])
+        """Get the original search results corresponding to the top reranked results.
+
+        Rerank indexes count the documents from extract_documents_from_search, where a result
+        contributes one document per text part, so they are mapped back to the owning result.
+        """
+        results: Final[Sequence[_StoreResultView]] = _iterable_items(search_response.get("data", []))
+        document_owners: Final = tuple(
+            chain.from_iterable(repeat(position, len(_result_texts(result))) for position, result in enumerate(results))
+        )
         reranked: Final[_RerankResultsView] = {
             "results": _iterable_items(
                 require_attributes(rerank_response, _RerankResultsSource, "get").get("results", [])
             )
         }
-        for result in reranked["results"]:
-            index = result.get("index")
-            if index is not None and index < len(sized_results := _sized_items(original_results)):
-                top_chunks.append(sized_results[index])
-        return top_chunks
+        ranked_owners: Final = dict.fromkeys(
+            document_owners[index]
+            for item in reranked["results"]
+            if (index := item.get("index")) is not None and index < len(document_owners)
+        )
+        return [results[position] for position in ranked_owners]

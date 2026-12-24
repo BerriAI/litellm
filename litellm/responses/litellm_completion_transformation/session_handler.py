@@ -127,6 +127,32 @@ def _custom_tool_names_declared_in(proxy_server_request: Mapping[str, object] | 
     )
 
 
+def _offers_remote_mcp(proxy_server_request: Mapping[str, object] | None) -> bool:
+    if proxy_server_request is None:
+        return False
+    hoisted: Final = with_additional_tools_hoisted(proxy_server_request, drop_params=False)
+    tools: Final = as_object_list(hoisted.get("tools")) or ()
+    return any((as_str_mapping(tool) or {}).get("type") == "mcp" for tool in tools)
+
+
+def _with_only_the_newest_thinking_block(message: Message) -> Message:
+    """Claude rejects thinking blocks resent side by side once the remote MCP step between them is gone."""
+    blocks: Final = as_object_list(getattr(message, "thinking_blocks", None)) or ()
+    if len(blocks) < 2 or not message.tool_calls:
+        return message
+    provider_fields: Final = as_str_mapping(getattr(message, "provider_specific_fields", None))
+    return message.model_copy(
+        update={
+            "thinking_blocks": list(blocks[-1:]),
+            **(
+                {"provider_specific_fields": {**provider_fields, "thinking_blocks": list(blocks[-1:])}}
+                if provider_fields is not None and provider_fields.get("thinking_blocks")
+                else {}
+            ),
+        }
+    )
+
+
 def _custom_tool_names_by_turn(
     proxy_server_requests: Sequence[Mapping[str, object] | None],
 ) -> tuple[frozenset[str], ...]:
@@ -963,8 +989,9 @@ class ResponsesSessionHandler:
             _custom_tool_names_declared_in(proxy_server_request_dict)
             if custom_tool_names is None
             else custom_tool_names,
-            replayed_claude_tool_calls,
-            requests_openai_computer_use((proxy_server_request_dict or {}).get("tools")),
+            replayed_claude_tool_calls=replayed_claude_tool_calls,
+            computer_use_requested=requests_openai_computer_use((proxy_server_request_dict or {}).get("tools")),
+            request_has_remote_mcp=_offers_remote_mcp(proxy_server_request_dict),
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -978,6 +1005,7 @@ class ResponsesSessionHandler:
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
                 replayed_claude_tool_calls=replayed_claude_tool_calls,
+                request_has_remote_mcp=_offers_remote_mcp(proxy_server_request_dict),
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(
@@ -1010,6 +1038,7 @@ class ResponsesSessionHandler:
         custom_tool_names: frozenset[str] = frozenset(),
         replayed_claude_tool_calls: frozenset[ClaudeHostedToolCall] = frozenset(),
         computer_use_requested: bool = False,
+        request_has_remote_mcp: bool = False,
     ) -> Sequence[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -1032,6 +1061,7 @@ class ResponsesSessionHandler:
                 replay_tool_search=True,
                 tool_names=tool_names,
                 replayed_claude_tool_calls=replayed_claude_tool_calls,
+                request_has_remote_mcp=request_has_remote_mcp,
             )
         if not isinstance(stored_response, dict) or not stored_response:
             return ()
@@ -1044,11 +1074,16 @@ class ResponsesSessionHandler:
         )
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
-        return tuple(
+        replayed_messages: Final = tuple(
             kept
             for message in chat_completion_messages
             if (kept := stored_claude_reply_to_replay(message, computer_use_requested, replayed_claude_tool_calls))
             is not None
+        )
+        return (
+            tuple(map(_with_only_the_newest_thinking_block, replayed_messages))
+            if request_has_remote_mcp
+            else replayed_messages
         )
 
     @staticmethod

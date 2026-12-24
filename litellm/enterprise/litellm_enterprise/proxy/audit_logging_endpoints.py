@@ -7,7 +7,9 @@ GET - /audit/{id} - Get audit log by id
 GET - /audit - Get all audit logs
 """
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
+from urllib.parse import urlsplit
 
 #### AUDIT LOGGING ####
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -16,8 +18,19 @@ from litellm_enterprise.types.proxy.audit_logging_endpoints import (
     PaginatedAuditLogResponse,
 )
 
-from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth, masked_audit_log_value
+from litellm.litellm_core_utils.untyped import is_mapping
+from litellm.proxy._types import (
+    CommonProxyErrors,
+    LiteLLM_MCPServerTable,
+    LitellmTableNames,
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+    masked_audit_log_value,
+)
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.management.roles.authorize import may, role_route
+from litellm.proxy.management.roles.permissions import Permission
+from litellm.proxy.mcp_server.role_view import CONFIG, HIDDEN, name_for_role
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import AuditLogRepository
 
@@ -32,12 +45,81 @@ _AUDIT_READ_ROLES: Final = (
 )
 
 
-def _require_audit_log_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
-    if user_api_key_dict.user_role not in _AUDIT_READ_ROLES:
+_IMPERSONATION: Final = "_litellm_impersonation"
+_MCP_TABLES: Final = (
+    LitellmTableNames.MCP_SERVER_TABLE_NAME.value,
+    LitellmTableNames.MCP_TOOLSET_TABLE_NAME.value,
+)
+
+
+def _hidden_from(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str] | None:
+    """None for an admin, who reads every row. For a role holder, the fields to leave out of the MCP rows."""
+    if user_api_key_dict.user_role in _AUDIT_READ_ROLES:
+        return None
+    if not may(user_api_key_dict, Permission.MCP_AUDIT_READ):
         raise HTTPException(
             status_code=403,
             detail={"error": "Only proxy admins can access audit logs."},
         )
+    return frozenset() if may(user_api_key_dict, Permission.MCP_SERVER_CONFIG_READ) else CONFIG
+
+
+def _host(text: object) -> str | None:
+    """The host of an address, written with or without its scheme."""
+    if not isinstance(text, str):
+        return None
+    try:
+        return urlsplit(text if "://" in text else f"//{text}").hostname
+    except ValueError:
+        return None
+
+
+def _without_address_names(fields: Mapping[object, object]) -> Mapping[object, object]:
+    """An entry can hold the server's address as one of its names. Read it as a role without settings reads a server."""
+    server: Final = LiteLLM_MCPServerTable.model_construct(url=fields.get("url"), spec_path=fields.get("spec_path"))
+
+    # A stored entry keeps the host alone, or nothing, so a longer address is matched by how it starts.
+    unknown: Final = HIDDEN in (fields.get("url"), fields.get("spec_path"))
+
+    hosts: Final = frozenset(_host(address) for address in (fields.get("url"), fields.get("spec_path"))) - {None}
+
+    def is_address(name: str) -> bool:
+        return name_for_role(name, server) is None or _host(name) in hosts or (unknown and "/" in name)
+
+    def named(values: Mapping[object, object], keys: tuple[str, ...]) -> Mapping[object, object]:
+        dropped: Final = {key for key in keys if isinstance(name := values.get(key), str) and is_address(name)}
+        return {key: value for key, value in values.items() if key not in dropped}
+
+    shown: Final = named(fields, ("server_name", "alias"))
+    info: Final = shown.get("mcp_info")
+    return {**shown, "mcp_info": named(info, ("server_name",))} if is_mapping(info) else shown
+
+
+def _shown_without(response: AuditLogResponse, hidden: frozenset[str] | None) -> AuditLogResponse:
+    """A role never gets the key that made a change, which a key without a user also leaves as the author."""
+    if hidden is None:
+        return response
+    key: Final = response.changed_by_api_key
+
+    def without_key(fields: Mapping[object, object]) -> dict[object, object]:
+        return {name: HIDDEN if key and item == key else item for name, item in fields.items() if name not in hidden}
+
+    def shown(value: object) -> dict[object, object] | None:
+        if not is_mapping(value):
+            return None
+        fields: Final = without_key(_without_address_names(value) if hidden else value)
+        # A change made for someone else names the caller's key one level down.
+        acted: Final = fields.get(_IMPERSONATION)
+        return {**fields, _IMPERSONATION: without_key(acted)} if is_mapping(acted) else fields
+
+    return response.model_copy(
+        update={
+            "changed_by_api_key": "",
+            "changed_by": HIDDEN if key and response.changed_by == key else response.changed_by,
+            "before_value": shown(response.before_value),
+            "updated_values": shown(response.updated_values),
+        }
+    )
 
 
 def _stored_value(value: object) -> object:
@@ -78,14 +160,14 @@ def _build_json_field_or_condition(json_key: str, value: str) -> dict[str, objec
     }
 
 
-def _build_search_condition(search: str) -> dict[str, object]:
+def _build_search_condition(search: str, *, by_key: bool) -> dict[str, object]:
     """Match a row whose id, changed_by, object_id, or changed_by_api_key equals the search value."""
     return {
         "OR": (
             {"id": search},
             {"changed_by": search},
             {"object_id": search},
-            {"changed_by_api_key": search},
+            *(({"changed_by_api_key": search},) if by_key else ()),
         )
     }
 
@@ -96,6 +178,7 @@ def _build_search_condition(search: str) -> dict[str, object]:
     dependencies=[Depends(user_api_key_auth)],
     response_model=PaginatedAuditLogResponse,
 )
+@role_route(Permission.MCP_AUDIT_READ)
 async def get_audit_logs(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
@@ -145,7 +228,12 @@ async def get_audit_logs(
     Note: object_team_id and object_key_hash use Prisma JSON path filtering,
     which requires PostgreSQL.
     """
-    _require_audit_log_admin(user_api_key_dict)
+    hidden: Final = _hidden_from(user_api_key_dict)
+    if hidden is not None and (changed_by_api_key or sort_by == "changed_by_api_key"):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "Only proxy admins can filter or sort by API key."},
+        )
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -168,7 +256,11 @@ async def get_audit_logs(
 
     and_conditions: Final[tuple[dict[str, object], ...]] = (
         *json_field_conditions,
-        *((_build_search_condition(search),) if search else ()),
+        *((_build_search_condition(search, by_key=hidden is None),) if search else ()),
+        # bounded-ok: two table names
+        *(({"table_name": {"in": _MCP_TABLES}},) if hidden is not None else ()),
+        # bounded-ok: two values. A key without a user is also the author, so asking for it as an author finds nothing.
+        *({"NOT": {"changed_by_api_key": value}} for value in (search, changed_by) if value and hidden is not None),
     )
 
     # Build filter conditions
@@ -202,7 +294,7 @@ async def get_audit_logs(
 
     # Return paginated response
     return PaginatedAuditLogResponse(
-        audit_logs=[_audit_log_response(audit_log) for audit_log in audit_logs],
+        audit_logs=[_shown_without(_audit_log_response(audit_log), hidden) for audit_log in audit_logs],
         total=total_count,
         page=page,
         page_size=page_size,
@@ -220,6 +312,7 @@ async def get_audit_logs(
         500: {"description": "Database connection error"},
     },
 )
+@role_route(Permission.MCP_AUDIT_READ)
 async def get_audit_log_by_id(
     id: str, user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)
 ):
@@ -235,7 +328,7 @@ async def get_audit_log_by_id(
     Raises:
         HTTPException: If the audit log is not found or if there's a database connection error
     """
-    _require_audit_log_admin(user_api_key_dict)
+    hidden: Final = _hidden_from(user_api_key_dict)
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -249,10 +342,10 @@ async def get_audit_log_by_id(
     # Get the audit log by ID
     audit_log: Final = await audit_log_table.find_unique(where={"id": id})
 
-    if audit_log is None:
+    if audit_log is None or (hidden is not None and audit_log.table_name not in _MCP_TABLES):
         raise HTTPException(
             status_code=404, detail={"message": f"Audit log with ID {id} not found"}
         )
 
     # Convert to response model
-    return _audit_log_response(audit_log)
+    return _shown_without(_audit_log_response(audit_log), hidden)

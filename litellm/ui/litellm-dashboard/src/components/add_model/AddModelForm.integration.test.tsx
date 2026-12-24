@@ -32,6 +32,16 @@ vi.mock("../networking", async () => {
   const actual = await vi.importActual("../networking");
   return {
     ...actual,
+    getProviderPlugins: vi.fn().mockResolvedValue([
+      {
+        provider: "examplecloud",
+        provider_display_name: "Example Cloud",
+        litellm_provider: "examplecloud",
+        credential_fields: [{ key: "api_key", label: "Cloud Key", field_type: "password" }],
+        logo: "data:image/png;base64,AA==",
+        models: ["examplecloud/chat"],
+      },
+    ]),
     getGuardrailsList: vi.fn().mockResolvedValue({
       guardrails: [{ guardrail_name: "test-guardrail-1" }, { guardrail_name: "test-guardrail-2" }],
     }),
@@ -328,6 +338,35 @@ describe("AddModelForm", () => {
     expect(await screen.findByRole("heading", { name: "Add Model" })).toBeInTheDocument();
   });
 
+  it("creates a plugin deployment from the provider and model pickers", async () => {
+    const authorized = vi.mocked(await import("@/app/(dashboard)/hooks/useAuthorized"));
+    authorized.default.mockReturnValue(mockAuthorizedUser("proxy_admin", "user-1", true));
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    const props = { ...createTestProps(), selectedProvider: "examplecloud", providerModels: [] };
+    props.handleOk.mockImplementation(async () => {
+      await handleAddModelSubmit(props.mountedValues(), "test-access-token", { resetFields: vi.fn() });
+      return true;
+    });
+    renderWithProviders(<AddModelForm {...props} />);
+
+    await pickProvider(user, /Example Cloud/);
+    await pickModel(user, "examplecloud/chat");
+    fillApiKey("Cloud Key");
+    await user.click(screen.getByTestId("add-model-btn"));
+    await waitFor(() =>
+      expect(modelCreateCall).toHaveBeenCalledWith(
+        "test-access-token",
+        expect.objectContaining({
+          litellm_params: expect.objectContaining({
+            model: "examplecloud/chat",
+            custom_llm_provider: "examplecloud",
+            api_key: "sk-test",
+          }),
+        }),
+      ),
+    );
+  });
+
   it("should add a LiteLLM Gateway wildcard with its upstream URL and key when no catalog models are known", async () => {
     const mockUseAuthorized = vi.mocked(await import("@/app/(dashboard)/hooks/useAuthorized"));
     mockUseAuthorized.default.mockReturnValue(mockAuthorizedUser("proxy_admin", "user-1", true));
@@ -527,6 +566,10 @@ describe("AddModelForm", () => {
     renderWithProviders(<AddModelForm {...props} />);
 
     expect(await screen.findByText("Provider")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Provider Directory/ })).toHaveAttribute(
+      "href",
+      "https://docs.litellm.ai/docs/providers/plugins",
+    );
     expect((await screen.findAllByRole("button", { name: "Test Connect" })).length).toBeGreaterThan(0);
     expect(await screen.findByRole("button", { name: "Add Model" })).toBeInTheDocument();
   });

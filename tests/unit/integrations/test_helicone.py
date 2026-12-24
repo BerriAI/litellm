@@ -1,4 +1,4 @@
-import asyncio, importlib, litellm, logging, os, pytest, sys
+import asyncio, datetime, importlib, litellm, logging, os, pytest, sys
 import types
 
 
@@ -328,3 +328,36 @@ def test_helicone_removes_otel_span_from_metadata():
     assert result_metadata["other_metadata"] == "some_value"
 
     print("✅ Test passed: litellm_parent_otel_span was successfully removed from metadata")
+
+
+@pytest.mark.usefixtures("anthropic_prompts")
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize("model", ["gpt-4o", "claude-opus-5-5"])
+def test_helicone_request_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, model: str
+) -> None:
+    question: Final = {"type": "text", "text": "What is in this scan?"}
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    client: Final = MagicMock()
+    monkeypatch.setenv("HELICONE_API_KEY", "sk-helicone")
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    monkeypatch.setattr(litellm, "module_level_client", client)
+    now: Final = datetime.datetime(2026, 1, 1)
+
+    HeliconeLogger().log_success(
+        model=model,
+        messages=[{"role": "user", "content": [image, question]}],
+        response_obj={
+            "id": "chatcmpl-1",
+            "choices": [{"message": {"role": "assistant", "content": "a scan"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        },
+        start_time=now,
+        end_time=now,
+        print_verbose=lambda *_: None,
+        kwargs={},
+    )
+
+    assert client.post.call_args.kwargs["json"]["providerRequest"]["json"]["messages"] == [
+        {"role": "user", "content": [question] if strip else [image, question]}
+    ]

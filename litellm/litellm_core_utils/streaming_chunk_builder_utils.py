@@ -223,6 +223,45 @@ class _ThinkingBlockFragment(TypedDict, total=False):
     data: str | None
     thinking: str | None
     signature: str | None
+    text_offset: ReadOnly[int]
+
+
+def _closes_a_thinking_block(fragment: "_ThinkingBlockFragment") -> bool:
+    return bool(fragment.get("data") if fragment.get("type") == "redacted_thinking" else fragment.get("signature"))
+
+
+def _with_text_offsets(
+    thinking_blocks: Sequence[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]],
+    chunks: Sequence["_ThinkingChunk"],
+) -> Iterator[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]]:
+    """
+    A provider marks a thinking block written after text with the length of
+    that text as ``text_offset``, on the block's first fragment. The combined
+    block keeps it, so the turn can go back in the order it was written.
+    """
+    fragments: Final = tuple(chain.from_iterable(map(_thinking_fragments, chunks)))
+    ends: Final = tuple(index + 1 for index, fragment in enumerate(fragments) if _closes_a_thinking_block(fragment))
+    if len(ends) != len(thinking_blocks):
+        yield from thinking_blocks
+        return
+    for block, start, end in zip(thinking_blocks, (0, *ends), ends):
+        offset = next((f["text_offset"] for f in fragments[start:end] if "text_offset" in f), None)
+        if offset is None:
+            yield block
+        elif block["type"] == "thinking":
+            yield {**block, "text_offset": offset}
+        else:
+            yield {**block, "text_offset": offset}
+
+
+def _thinking_fragments(chunk: "_ThinkingChunk") -> tuple["_ThinkingBlockFragment", ...]:
+    return tuple(
+        chain.from_iterable(
+            thinking
+            for choice in chunk["choices"]
+            if isinstance(thinking := choice.get("delta", {}).get("thinking_blocks"), list)
+        )
+    )
 
 
 class _ThinkingDelta(TypedDict, total=False):
@@ -321,6 +360,7 @@ class _ToolCallAccumulator:
     id: str | None = None
     type: str | None = None
     provider_specific_fields: Mapping[str, object] | None = None
+    caller: Mapping[str, object] | None = None
 
 
 _NamePieces: TypeAlias = dict[tuple[_ToolCallKey, Literal["name", "custom_name"]], list[str]]
@@ -810,7 +850,7 @@ class ChunkProcessor:
                     if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
                         name_pieces.pop((index, "name"), None)
                         name_pieces.pop((index, "custom_name"), None)
-                        tool_call_map[index] = replace(tool_call_map[index], type=None)
+                        tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
                     for name_kind, piece in delta_names:
                         name_pieces.setdefault((index, name_kind), []).append(piece)
 
@@ -824,6 +864,9 @@ class ChunkProcessor:
                             tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
+
+                    if (fragment_caller := _code_execution_caller(_field_of(tool_call, "caller"))) is not None:
+                        tool_call_map[index] = replace(tool_call_map[index], caller=fragment_caller)
 
                     # Preserve provider_specific_fields from streaming chunks
                     provider_fields: object = None
@@ -892,6 +935,7 @@ class ChunkProcessor:
                         if tool_call_data.provider_specific_fields
                         else {}
                     ),
+                    **({"caller": dict(tool_call_data.caller)} if tool_call_data.caller is not None else {}),
                 )
                 tool_calls_list.append(tool_call)
 
@@ -996,7 +1040,7 @@ class ChunkProcessor:
         _flush_thinking_block()
 
         if len(thinking_blocks) > 0:
-            return thinking_blocks
+            return list(_with_text_offsets(thinking_blocks, chunks))
         return None
 
     def get_combined_reasoning_content(self, chunks: Sequence["_ContentChunk"]) -> ChatCompletionAssistantContentValue:
@@ -1703,6 +1747,11 @@ def _field_of(value: object, name: str) -> object:
     if isinstance(value, dict):
         return cast(Mapping[str, object], value).get(name)  # cast-ok: chunk dicts are untyped JSON
     return getattr(value, name, None)
+
+
+def _code_execution_caller(caller: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(caller)
+    return fields if fields is not None and isinstance(fields.get("tool_id"), str) else None
 
 
 def _first_streamed_value(chunks: Sequence[object], field: str) -> object:
