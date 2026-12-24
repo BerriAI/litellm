@@ -14,6 +14,7 @@ from litellm.proxy.common_utils.discoverable_model_filter import (
     discoverable_rows,
     undiscoverable_model_names,
 )
+from litellm.types.router import DeploymentTypedDict
 
 
 def _deployment(model_name: str, model: str = "openai/gpt-4o", **model_info):
@@ -112,7 +113,9 @@ def test_flagged_team_model_is_undiscoverable_for_its_team_member():
 
 
 @pytest.mark.parametrize("wildcard", [(), (_deployment("*", model="openai/*"),)])
-def test_alias_written_with_a_flagged_team_public_name_is_undiscoverable_for_its_team_member(wildcard):
+def test_alias_written_with_a_flagged_team_public_name_is_undiscoverable_for_its_team_member(
+    wildcard: tuple[DeploymentTypedDict, ...],
+):
     router: Final = _router(
         *wildcard,
         _deployment("gpt-4"),
