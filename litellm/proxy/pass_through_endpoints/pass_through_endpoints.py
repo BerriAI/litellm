@@ -4569,6 +4569,9 @@ async def _relay_passthrough_response_bytes(
             bind_budget_reservation_to_callbacks(logging_obj.litellm_params)
 
 
+_VERTEX_MODEL_ID: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,255}")
+
+
 def _extract_model_from_vertex_ai_setup(setup_response: Mapping[str, object]) -> str | None:
     """
     Extract the model name from Vertex AI Live setup response.
@@ -4595,7 +4598,7 @@ def _extract_model_from_vertex_ai_setup(setup_response: Mapping[str, object]) ->
         if isinstance(model_path, str) and "/models/" in model_path:
             # Extract the model name after the last "/models/"
             model_name: Final = model_path.split("/models/")[-1]
-            return model_name
+            return model_name if _VERTEX_MODEL_ID.fullmatch(model_name) else None
     except Exception as e:
         verbose_proxy_logger.debug("Error extracting model from setup response: %s", e)
     return None

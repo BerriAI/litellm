@@ -28,7 +28,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._internal_context import current_service_target, service_target
-from litellm._logging import verbose_logger
+from litellm._logging import verbose_logger, verbose_stdout_text
 from litellm.constants import (
     CACHE_ENTRY_PROMPT_FOLLOWS_KEY,
     CACHED_STREAMING_CHUNK_DELAY,
@@ -328,7 +328,7 @@ def print_verbose(print_statement: object):
     try:
         verbose_logger.debug(print_statement)
         if litellm.set_verbose:
-            print(print_statement)  # noqa: T201
+            print(verbose_stdout_text(print_statement))  # noqa: T201
     except Exception:
         pass
 

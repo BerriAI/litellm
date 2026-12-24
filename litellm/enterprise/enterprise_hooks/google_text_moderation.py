@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_proxy_logger, verbose_stdout_text
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails._content_utils import (
@@ -61,7 +61,7 @@ class ENTERPRISE_GoogleTextModeration(CustomLogger):
         try:
             verbose_proxy_logger.debug(print_statement)
             if litellm.set_verbose:
-                print(print_statement)  # noqa
+                print(verbose_stdout_text(print_statement))  # noqa
         except Exception:
             pass
 

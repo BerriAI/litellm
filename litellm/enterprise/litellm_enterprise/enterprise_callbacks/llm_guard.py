@@ -16,7 +16,7 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_proxy_logger, verbose_stdout_text
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.proxy._types import UserAPIKeyAuth
@@ -47,7 +47,7 @@ class _ENTERPRISE_LLMGuard(CustomLogger):
         try:
             verbose_proxy_logger.debug(print_statement)
             if litellm.set_verbose:
-                print(print_statement)  # noqa
+                print(verbose_stdout_text(print_statement))  # noqa
         except Exception:
             pass
 
