@@ -656,20 +656,24 @@ def test_mantle_claude_completion_outside_govcloud_keeps_the_resumption_beta_and
 
 
 @pytest.mark.parametrize("model", MANTLE_CLAUDE_ROUTES)
-def test_mantle_claude_completion_adds_no_resumption_beta_once_the_loaded_beta_map_stops_forwarding_it(
-    monkeypatch: pytest.MonkeyPatch, model: str
+@pytest.mark.parametrize("mantle_cell", (None, "resumption-2026-10-08"), ids=("null_cell", "forwarding_cell"))
+def test_mantle_claude_completion_sends_resumption_outside_govcloud_whatever_the_loaded_beta_map_says(
+    monkeypatch: pytest.MonkeyPatch, model: str, mantle_cell: str | None
 ) -> None:
+    """Older releases download the beta map from main at startup, so Mantle's resumption support lives in code and
+    not in the map's bedrock_mantle cell."""
     from litellm import anthropic_beta_headers_manager
 
     bundled: Final = anthropic_beta_headers_manager.GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
     monkeypatch.setattr(
         anthropic_beta_headers_manager,
         "_BETA_HEADERS_CONFIG",
-        {**bundled, "bedrock_mantle": {**bundled["bedrock_mantle"], "resumption-2026-10-08": None}},
+        {**bundled, "bedrock_mantle": {**bundled["bedrock_mantle"], "resumption-2026-10-08": mantle_cell}},
     )
 
     sent: Final = _mantle_resumption_request(
         model, monkeypatch, {}, aws_region_name="us-east-1", resumption={"type": "enabled"}
     )
 
-    assert "resumption-2026-10-08" not in _sent_betas(sent)
+    assert "resumption-2026-10-08" in _sent_betas(sent)
+    assert json.loads(sent.content)["resumption"] == {"type": "enabled"}

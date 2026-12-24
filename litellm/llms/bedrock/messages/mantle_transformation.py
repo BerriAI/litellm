@@ -11,13 +11,11 @@ from typing import Final
 
 from pydantic import TypeAdapter
 
-from litellm.anthropic_beta_headers_manager import is_beta_header_forwarded
 from litellm.llms.bedrock.common_utils import build_mantle_messages_url, split_bedrock_region_path
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
 from litellm.llms.bedrock_mantle.common_utils import mantle_targets_govcloud
-from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.router import GenericLiteLLMParams
 
 _BODY_FIELDS_MANTLE_READS_FROM_HEADERS: Final = frozenset({"anthropic_version", "anthropic_beta"})
@@ -59,9 +57,7 @@ class AmazonMantleMessagesConfig(AmazonAnthropicClaudeMessagesConfig):
         return False
 
     def supports_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
-        return is_beta_header_forwarded(
-            ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value, self.beta_headers_provider
-        ) and not self._targets_govcloud(model, litellm_params)
+        return not self._targets_govcloud(model, litellm_params)
 
     def _targets_govcloud(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
         params: Final = {key: getattr(litellm_params, key, None) for key in _MANTLE_REGION_PARAMS}

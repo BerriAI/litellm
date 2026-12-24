@@ -329,7 +329,7 @@ from .litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor as ChunkProcessor,  # noqa: PLC0414  # public re-export
 )
 from .llms.anthropic.chat import AnthropicChatCompletion
-from .llms.anthropic.common_utils import is_claude_tool_target
+from .llms.anthropic.common_utils import is_claude_tool_target, resumable_read_timeout
 from .llms.anthropic_google_cloud.common_utils import GOOGLE_CLOUD_DEPLOYMENT_KWARGS
 from .llms.azure.audio_transcriptions import AzureAudioTranscription
 from .llms.azure.azure import AzureChatCompletion, check_dynamic_azure_params
@@ -5567,10 +5567,17 @@ def completion(
         def timeout_for_optional_params(
             attempt_params: Mapping[str, object], *, transport: bool = False
         ) -> float | httpx.Timeout:
-            if not streams:
-                return resolve_timeout(stream_kind=StreamKind.NOT_STREAMED, transport=transport)
+            stream_kind: Final = (
+                StreamKind.NOT_STREAMED
+                if not streams
+                else StreamKind.FAKED
+                if fakes_stream(attempt_params)
+                else StreamKind.LIVE
+            )
             return resolve_timeout(
-                stream_kind=StreamKind.FAKED if fakes_stream(attempt_params) else StreamKind.LIVE, transport=transport
+                stream_kind=stream_kind,
+                transport=transport,
+                unset_read_timeout=None if stream_kind is StreamKind.LIVE else resumable_read_timeout(attempt_params),
             )
 
         timeout = timeout_for_optional_params(optional_params)

@@ -114,6 +114,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_supports_tool_search,
     deployment_model_info,
     resolve_bedrock_service_tier,
+    without_bedrock_route_prefix,
 )
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
@@ -348,6 +349,31 @@ def _effort_outranks_output_config(request_params: object, *, drop_params: bool)
 
 
 _FIELDS_ONLY_INVOKE_MODEL_SERVES: Final = frozenset({"resumption", "server_timeout_minutes"})
+
+
+def _invoke_model_only_fields_message(fields: Sequence[str], model: str) -> str:
+    return (
+        f"Bedrock serves {', '.join(fields)} only through InvokeModel, not Converse, so send resumption requests "
+        f"to bedrock/invoke/{without_bedrock_route_prefix(model)}."
+    )
+
+
+def _without_fields_only_invoke_model_serves(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object]:
+    requested: Final = sorted(field for field in _FIELDS_ONLY_INVOKE_MODEL_SERVES if params.get(field) is not None)
+    if requested and not drop_params:
+        raise litellm.utils.UnsupportedParamsError(
+            message=f"{_invoke_model_only_fields_message(requested, model)} {DROP_UNSUPPORTED_PARAMS_HINT}",
+            status_code=400,
+            model=model,
+            llm_provider="bedrock",
+        )
+    if requested:
+        verbose_logger.warning(
+            "%s Dropping them because drop_params is set.", _invoke_model_only_fields_message(requested, model)
+        )
+    return {key: value for key, value in params.items() if key not in _FIELDS_ONLY_INVOKE_MODEL_SERVES}
 
 
 def _with_extra_body_fields(params: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
@@ -3218,7 +3244,7 @@ class AmazonConverseConfig(BaseConfig):
         base_model: Final = litellm_params.get("base_model")
         capability_model: Final = bedrock_capability_model(model, base_model)
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
-        request_params: Final = self._request_params(optional_params, litellm_params)
+        request_params: Final = self._request_params(model, optional_params, litellm_params)
         json_optional_params: Final = _JSON_OBJECT.validate_python(request_params)
         requested_messages: Final = (
             _without_numeric_thinking_blocks(messages)
@@ -3327,15 +3353,16 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _request_params(
+        model: str,
         optional_params: dict[str, object],  # mutable-ok: the internal marker is popped off the caller's params
         litellm_params: Mapping[str, object],
     ) -> dict[str, object]:  # mutable-ok: the tool block and thinking checks edit the params they are given
         drop_params: Final = drops_unsupported_params(litellm_params.get("drop_params"))
-        request_params: Final = {
-            key: value
-            for key, value in _with_extra_body_fields(optional_params, drop_params).items()
-            if not drop_params or key not in _FIELDS_ONLY_INVOKE_MODEL_SERVES
-        }
+        request_params: Final = dict(
+            _without_fields_only_invoke_model_serves(
+                _with_extra_body_fields(optional_params, drop_params), model, drop_params
+            )
+        )
         optional_params.pop(_OUTPUT_CONFIG_NORMALIZED, None)
         optional_params.pop(_OUTPUT_CONFIG_EFFORT_OUTRANKED, None)
         return request_params
@@ -3389,7 +3416,7 @@ class AmazonConverseConfig(BaseConfig):
         base_model: Final = litellm_params.get("base_model")
         capability_model: Final = bedrock_capability_model(model, base_model)
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
-        request_params: Final = self._request_params(optional_params, litellm_params)
+        request_params: Final = self._request_params(model, optional_params, litellm_params)
         json_optional_params: Final = _JSON_OBJECT.validate_python(request_params)
         requested_messages: Final = (
             _without_numeric_thinking_blocks(messages)

@@ -983,6 +983,7 @@ impl MessagesReply for BedrockMantleMessagesConfig {
 
 #[cfg(test)]
 mod tests {
+    use litellm_llms_types::providers::anthropic::AnthropicBeta;
     use rstest::rstest;
     use serde_json::json;
 
@@ -2213,6 +2214,44 @@ mod tests {
             [!targets_govcloud; 2],
             "{body}"
         );
+    }
+
+    #[rstest]
+    #[case::client_beta_alone(json!({}), &[("anthropic-beta", "resumption-2026-10-08")])]
+    #[case::resumption_field_alone(json!({"resumption": {"type": "enabled"}}), &[])]
+    fn mantle_sends_the_resumption_beta_outside_govcloud_with_no_beta_map_cell_for_it(
+        #[case] fields: Value,
+        #[case] forwarded: &'static [(&'static str, &'static str)],
+        #[values(false, true)] targets_govcloud: bool,
+        #[values(&BEDROCK_MANTLE_MESSAGES_CONFIG, &BEDROCK_MANTLE_ROUTE_MESSAGES_CONFIG)]
+        config: &BedrockMantleMessagesConfig,
+    ) {
+        assert_eq!(
+            AnthropicBeta::Resumption20261008.on(BetaProvider::BedrockMantle),
+            None
+        );
+        let request: MessagesRequest =
+            serde_json::from_value(request("anthropic.claude-sonnet-5", fields)).unwrap();
+        let capabilities = MessagesModelCapabilities {
+            bedrock: BedrockCapabilities {
+                targets_govcloud,
+                ..BedrockCapabilities::default()
+            },
+            ..MessagesModelCapabilities::default()
+        };
+        let (_, headers) = config
+            .finalize_request(
+                request,
+                headers(forwarded),
+                &MessagesTransformContext::new(capabilities, false),
+            )
+            .unwrap();
+        let sends_beta = header(&headers, "anthropic-beta").iter().any(|value| {
+            value
+                .split(',')
+                .any(|beta| beta.trim() == "resumption-2026-10-08")
+        });
+        assert_eq!(sends_beta, !targets_govcloud, "{headers:?}");
     }
 
     #[rstest]

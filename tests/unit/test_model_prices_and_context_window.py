@@ -316,6 +316,37 @@ def test_claude_5_5_costs_the_same_on_both_govcloud_bedrock_prefixes(
     )
 
 
+def _bedrock_claude_rows_reported_serving_resumption() -> frozenset[str]:
+    return frozenset(
+        key
+        for key, row in litellm.model_cost.items()
+        if "claude" in key
+        and row.get("litellm_provider") in ("bedrock", "bedrock_converse")
+        and litellm.get_model_info(model=key, custom_llm_provider=row["litellm_provider"]).get(
+            "bedrock_supports_resumption"
+        )
+    )
+
+
+def test_bedrock_resumption_flag_leaves_out_the_rows_anthropic_excludes(local_model_cost_map: None) -> None:
+    """Anthropic's resumption docs (https://platform.claude.com/docs/en/build-with-claude/resumption, read
+    2026-12-24) say Bedrock resumption is "Not available in AWS GovCloud", list Claude Platform on AWS as a platform
+    of its own, and leave Mythos 5 out of the bedrock-runtime list while listing Fable 5.2, Mythos 5.1, and Haiku 5.5
+    there and Mythos 5 on Mantle."""
+    flagged: Final = _bedrock_claude_rows_reported_serving_resumption()
+
+    assert sorted(key for key in flagged if "us-gov" in key or "claude_platform/" in key) == []
+    assert "us.anthropic.claude-mythos-5" not in flagged
+    assert {
+        "us.anthropic.claude-haiku-5-5",
+        "global.anthropic.claude-fable-5-2",
+        "global.anthropic.claude-mythos-5-1",
+        "eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "anthropic.claude-opus-5-5",
+        "bedrock/mantle/anthropic.claude-mythos-5",
+    } <= flagged
+
+
 @pytest.mark.parametrize(
     ("provider", "region", "model"),
     (

@@ -135,15 +135,14 @@ class AmazonAnthropicClaudeMessagesConfig(
             model, litellm_params
         )
 
-    def _serves_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
-        return (
-            self.beta_headers_provider == "bedrock"
-            and bedrock_supports_resumption(
-                bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
-                _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
-            )
-            and not self._targets_govcloud(model, litellm_params)
+    def _flags_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return self.beta_headers_provider == "bedrock" and bedrock_supports_resumption(
+            bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
+            _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
         )
+
+    def _serves_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return self._flags_resumption(model, litellm_params) and not self._targets_govcloud(model, litellm_params)
 
     def _targets_govcloud(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
         params: Final = {key: getattr(litellm_params, key, None) for key in _REQUEST_REGION_PARAMS}
@@ -152,18 +151,17 @@ class AmazonAnthropicClaudeMessagesConfig(
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
         model_info: Final = _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
         served: Final = (
-            (ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01, bedrock_supports_per_turn_control(model, model_info)),
+            (
+                ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01,
+                bedrock_supports_per_turn_control(model, model_info),
+            ),
             (
                 ANTHROPIC_BETA_HEADER_VALUES.THINKING_TOKEN_COUNT_2026_05_13,
                 bedrock_supports_thinking_token_count(model, model_info),
             ),
-            (ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08, self._serves_resumption(model, litellm_params)),
+            (ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08, self._flags_resumption(model, litellm_params)),
         )
-        return frozenset(
-            beta.value
-            for beta, supported in served
-            if supported
-        )
+        return frozenset(beta.value for beta, supported in served if supported)
 
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
 

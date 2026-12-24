@@ -10,7 +10,6 @@ at a different endpoint (bedrock-mantle.{region}.api.aws) with AWS SigV4 auth.
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
-from litellm.anthropic_beta_headers_manager import is_beta_header_forwarded
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import async_inline_remote_media
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig, JsonModeRequest
@@ -43,9 +42,7 @@ _RESUMPTION_FIELDS: Final = frozenset({"resumption", "server_timeout_minutes"})
 
 
 def mantle_serves_resumption(url: str, params: Mapping[str, object]) -> bool:
-    return is_beta_header_forwarded(
-        ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value, "bedrock_mantle"
-    ) and not mantle_targets_govcloud(url, params)
+    return not mantle_targets_govcloud(url, params)
 
 
 def with_requested_resumption_beta(

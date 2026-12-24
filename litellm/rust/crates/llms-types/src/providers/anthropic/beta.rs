@@ -321,6 +321,7 @@ impl AnthropicBeta {
             Self::Resumption20261008 => &[
                 BetaProvider::BedrockConverse,
                 BetaProvider::Bedrock,
+                BetaProvider::BedrockMantle,
                 BetaProvider::Databricks,
             ],
             Self::AdvisorTool20260301 => &[

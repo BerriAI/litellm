@@ -70,6 +70,7 @@ def _native_kwargs(fields: Mapping[str, object], kwargs: Mapping[str, object]) -
         ),
         stream=bool(fields.get("stream")),
         custom_llm_provider=provider or "",
+        request_params=kwargs,
     )
     if timeout is None:
         return kwargs

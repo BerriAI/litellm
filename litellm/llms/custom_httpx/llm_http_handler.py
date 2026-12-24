@@ -143,7 +143,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
     snapshot_original_request_before_retry,
 )
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
+from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers, resumable_read_timeout
 from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
@@ -3194,6 +3194,7 @@ class BaseLLMHTTPHandler:
         litellm_params: GenericLiteLLMParams,
         stream: bool,
         custom_llm_provider: str,
+        request_params: Mapping[str, object],
     ) -> float | httpx.Timeout | None:
         from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, StreamKind
         from litellm.litellm_core_utils.request_timeout_resolver import (
@@ -3206,7 +3207,14 @@ class BaseLLMHTTPHandler:
         model_timeout: Final = timeout_param if isinstance(timeout_param, (int, float, str, httpx.Timeout)) else None
         request_timeout: Final = litellm_params.get("request_timeout")
         global_timeout: Final = get_configured_request_timeout()
-        if stream_timeout is None and model_timeout is None and request_timeout is None and global_timeout is None:
+        unset_read_timeout: Final = None if stream else resumable_read_timeout(request_params)
+        if (
+            stream_timeout is None
+            and model_timeout is None
+            and request_timeout is None
+            and global_timeout is None
+            and unset_read_timeout is None
+        ):
             return None
         return CompletionTimeout.resolve(
             model_timeout,
@@ -3215,6 +3223,7 @@ class BaseLLMHTTPHandler:
             global_timeout=global_timeout,
             supports_httpx_timeout=supports_httpx_timeout,
             stream_kind=StreamKind.LIVE if stream else StreamKind.NOT_STREAMED,
+            unset_read_timeout=unset_read_timeout,
         )
 
     async def async_anthropic_messages_handler(
@@ -3414,6 +3423,7 @@ class BaseLLMHTTPHandler:
             litellm_params=litellm_params,
             stream=stream or False,
             custom_llm_provider=custom_llm_provider,
+            request_params=request_params,
         )
         if applied_timeout is not None:
             logging_obj.record_applied_timeout(applied_timeout)

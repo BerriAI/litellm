@@ -27,6 +27,8 @@ from litellm.constants import (
     ANTHROPIC_BILLING_METADATA_PREFIX,
     ANTHROPIC_COMPATIBLE_MAX_USER_ID_LENGTH,
     ANTHROPIC_MAX_USER_ID_LENGTH,
+    ANTHROPIC_RESUMPTION_CLIENT_TIMEOUT_MARGIN_SECONDS,
+    ANTHROPIC_RESUMPTION_DEFAULT_SERVER_TIMEOUT_MINUTES,
     DEFAULT_MODEL_CREATED_AT_TIME,
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
@@ -474,6 +476,23 @@ def requests_resumption(optional_params: Mapping[str, object]) -> bool:
         source.get("resumption") is not None or source.get("server_timeout_minutes") is not None
         for source in _resumption_sources(optional_params)
     )
+
+
+def _server_timeout_minutes(source: Mapping[str, object]) -> float | None:
+    minutes: Final = source.get("server_timeout_minutes")
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) or minutes <= 0:
+        return None
+    return float(minutes)
+
+
+def resumable_read_timeout(optional_params: Mapping[str, object]) -> float | None:
+    if not requests_resumption(optional_params):
+        return None
+    requested_minutes: Final = (
+        minutes for minutes in map(_server_timeout_minutes, _resumption_sources(optional_params)) if minutes is not None
+    )
+    server_timeout_minutes: Final = max(requested_minutes, default=ANTHROPIC_RESUMPTION_DEFAULT_SERVER_TIMEOUT_MINUTES)
+    return server_timeout_minutes * 60 + ANTHROPIC_RESUMPTION_CLIENT_TIMEOUT_MARGIN_SECONDS
 
 
 def resumes_a_paused_answer(optional_params: Mapping[str, object]) -> bool:

@@ -2427,7 +2427,7 @@ mod tests {
     #[case::null_fields(BetaProvider::Anthropic, json!({"resumption": null, "server_timeout_minutes": null}), &[])]
     #[case::vertex_ai(BetaProvider::VertexAi, json!({"server_timeout_minutes": 30}), &["resumption-2026-10-08"])]
     #[case::bedrock_has_a_null_cell(BetaProvider::Bedrock, json!({"resumption": {"type": "enabled"}}), &[])]
-    #[case::bedrock_mantle(BetaProvider::BedrockMantle, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
+    #[case::bedrock_mantle_has_a_null_cell(BetaProvider::BedrockMantle, json!({"resumption": {"type": "enabled"}}), &[])]
     #[case::azure_ai(BetaProvider::AzureAi, json!({"resumption": {"type": "enabled"}}), &["resumption-2026-10-08"])]
     #[case::bedrock_converse_has_a_null_cell(BetaProvider::BedrockConverse, json!({"resumption": {"type": "enabled"}}), &[])]
     #[case::databricks_has_a_null_cell(BetaProvider::Databricks, json!({"server_timeout_minutes": 30}), &[])]

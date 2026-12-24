@@ -7,7 +7,7 @@ import pytest
 
 import litellm
 from litellm.caching.caching import Cache
-from litellm.constants import COMPLETION_HTTP_FALLBACK_SECONDS
+from litellm.constants import ANTHROPIC_RESUMPTION_CLIENT_TIMEOUT_MARGIN_SECONDS, COMPLETION_HTTP_FALLBACK_SECONDS
 from litellm.exceptions import UnsupportedParamsError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
@@ -229,9 +229,21 @@ def test_native_receives_normalized_request_and_original_call_shape() -> None:
         pytest.param(
             {"timeout": httpx.Timeout(None, connect=2.0)}, COMPLETION_HTTP_FALLBACK_SECONDS, id="httpx-timeout-no-read"
         ),
+        pytest.param(
+            {"resumption": {"type": "enabled"}},
+            60 * 60 + ANTHROPIC_RESUMPTION_CLIENT_TIMEOUT_MARGIN_SECONDS,
+            id="resumable-waits-past-the-60-minute-server-timeout",
+        ),
+        pytest.param(
+            {"server_timeout_minutes": 15},
+            15 * 60 + ANTHROPIC_RESUMPTION_CLIENT_TIMEOUT_MARGIN_SECONDS,
+            id="resumable-waits-past-server-timeout-minutes",
+        ),
+        pytest.param({"timeout": 30.0, "resumption": {"type": "enabled"}}, 30.0, id="caller-timeout-beats-resumable"),
+        pytest.param({"stream": True, "resumption": {"type": "enabled"}}, None, id="resumable-stream-unchanged"),
     ),
 )
-def test_native_timeout_resolves_like_python(kwargs: Mapping[str, object], expected_timeout: float) -> None:
+def test_native_timeout_resolves_like_python(kwargs: Mapping[str, object], expected_timeout: float | None) -> None:
     captured: Final[list[NativeCall]] = []
 
     def python(*call_args: object, **call_kwargs: object) -> AnthropicMessagesResponse:  # kwargs-ok: rejected fallback
@@ -249,7 +261,7 @@ def test_native_timeout_resolves_like_python(kwargs: Mapping[str, object], expec
         native=lambda hook, request, call_args, call_kwargs: hook(request),
         rules=RUST_RULES,
     )
-    assert captured[0].resolved["timeout"] == expected_timeout
+    assert captured[0].resolved.get("timeout") == expected_timeout
 
 
 @pytest.mark.parametrize(

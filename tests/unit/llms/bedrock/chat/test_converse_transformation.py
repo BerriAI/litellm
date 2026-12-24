@@ -16319,8 +16319,7 @@ def test_mid_conversation_system_text_is_separated_from_the_user_text_that_follo
     assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text
 
 
-@pytest.mark.usefixtures("local_model_cost_map")
-@pytest.mark.parametrize(
+_RESUMPTION_FIELDS_ON_CONVERSE: Final = pytest.mark.parametrize(
     "resumption_fields",
     (
         {"resumption": {"type": "enabled"}},
@@ -16329,28 +16328,65 @@ def test_mid_conversation_system_text_is_separated_from_the_user_text_that_follo
     ),
     ids=("top_level_resumption", "top_level_server_timeout", "extra_body"),
 )
-@pytest.mark.parametrize("drop_params", (True, False), ids=("drop_params", "no_drop_params"))
-def test_converse_sends_the_invoke_only_resumption_fields_only_without_drop_params(
-    resumption_fields: Mapping[str, object], drop_params: bool
+_INVOKE_ROUTE_FOR_THE_CONVERSE_MODEL: Final = "bedrock/invoke/us.anthropic.claude-haiku-5-5"
+
+
+def _converse_resumption_call(
+    entry_point: Literal["chat_completions", "responses"], drop_params: bool, fields: Mapping[str, object]
+) -> MagicMock:
+    respond: Final = MagicMock(return_value=httpx.Response(200, json=_converse_reply("ok")))
+    common: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "AKIAEXAMPLE",
+        "aws_secret_access_key": "fake-secret",
+        "aws_region_name": "us-east-1",
+        "drop_params": drop_params,
+        "num_retries": 0,
+        "client": HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+        **fields,
+    }
+    if entry_point == "chat_completions":
+        litellm.completion(messages=[{"role": "user", "content": "Reply with ok"}], max_tokens=16, **common)
+    else:
+        litellm.responses(input="Reply with ok", max_output_tokens=16, **common)
+    return respond
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@_RESUMPTION_FIELDS_ON_CONVERSE
+@pytest.mark.parametrize("entry_point", ("chat_completions", "responses"))
+def test_converse_refuses_the_invoke_only_resumption_fields_and_names_the_invoke_route(
+    monkeypatch: pytest.MonkeyPatch,
+    entry_point: Literal["chat_completions", "responses"],
+    resumption_fields: Mapping[str, object],
 ) -> None:
     """Resumption is "InvokeModel only (not Converse)" on Bedrock
-    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24), and Converse answers the
-    fields with 400 "Extra inputs are not permitted"."""
-    respond: Final = MagicMock(return_value=httpx.Response(200, json=_converse_reply("ok")))
+    (https://platform.claude.com/docs/en/build-with-claude/resumption, read 2026-12-24)."""
+    monkeypatch.setattr(litellm, "drop_params", False)
 
-    litellm.completion(
-        model="bedrock/us.anthropic.claude-haiku-5-5",
-        messages=[{"role": "user", "content": "Reply with ok"}],
-        max_tokens=16,
-        aws_access_key_id="AKIAEXAMPLE",
-        aws_secret_access_key="fake-secret",
-        aws_region_name="us-east-1",
-        drop_params=drop_params,
-        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
-        **resumption_fields,
-    )
+    with pytest.raises(litellm.UnsupportedParamsError, match=re.escape(_INVOKE_ROUTE_FOR_THE_CONVERSE_MODEL)) as refused:
+        _converse_resumption_call(entry_point, False, resumption_fields)
+
+    assert refused.value.status_code == 400
+    assert "InvokeModel" in str(refused.value)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@_RESUMPTION_FIELDS_ON_CONVERSE
+@pytest.mark.parametrize("entry_point", ("chat_completions", "responses"))
+def test_converse_drops_the_invoke_only_resumption_fields_under_drop_params_with_a_warning(
+    caplog: pytest.LogCaptureFixture,
+    entry_point: Literal["chat_completions", "responses"],
+    resumption_fields: Mapping[str, object],
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        respond: Final = _converse_resumption_call(entry_point, True, resumption_fields)
 
     sent: Final = respond.call_args.args[0]
     assert sent.url.path.endswith("/converse")
     sent_fields: Final = set(json.loads(sent.content).get("additionalModelRequestFields") or {})
-    assert bool(sent_fields & {"resumption", "server_timeout_minutes"}) is not drop_params
+    assert not sent_fields & {"resumption", "server_timeout_minutes"}, sent_fields
+    warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any(
+        "InvokeModel" in warning and _INVOKE_ROUTE_FOR_THE_CONVERSE_MODEL in warning for warning in warnings
+    ), warnings

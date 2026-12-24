@@ -323,3 +323,58 @@ def test_mantle_messages_forward_resumption_only_outside_govcloud(
     assert ("resumption-2026-10-08" in headers.get("anthropic-beta", "")) is served
     assert ({"resumption", "server_timeout_minutes"} <= set(body)) is served
     assert ({"resumption", "server_timeout_minutes"} & set(body) == set()) is not served
+
+
+@pytest.mark.parametrize(
+    ("config", "model"),
+    (
+        (BedrockMantleAnthropicMessagesConfig(), "anthropic.claude-sonnet-5"),
+        (AmazonMantleMessagesConfig(), "mantle/anthropic.claude-sonnet-5"),
+    ),
+    ids=("bedrock_mantle", "bedrock_mantle_route"),
+)
+@pytest.mark.parametrize("mantle_cell", (None, "resumption-2026-10-08"), ids=("null_cell", "forwarding_cell"))
+@pytest.mark.parametrize(
+    ("request_params", "region", "served"),
+    (
+        ({"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}, "us-east-1", True),
+        ({}, "us-east-1", True),
+        ({}, "us-gov-west-1", False),
+    ),
+    ids=("fields_outside_govcloud", "client_beta_alone_outside_govcloud", "client_beta_alone_in_govcloud"),
+)
+def test_mantle_messages_serve_resumption_outside_govcloud_whatever_the_loaded_beta_map_says(
+    monkeypatch: pytest.MonkeyPatch,
+    config: AnthropicMessagesConfig,
+    model: str,
+    mantle_cell: str | None,
+    request_params: dict[str, object],
+    region: str,
+    served: bool,
+) -> None:
+    """Older releases download the beta map from main at startup, so Mantle's resumption support lives in code and
+    not in the map's bedrock_mantle cell. A client's own resumption beta reaches Mantle outside AWS GovCloud, which
+    Anthropic's resumption docs exclude (https://platform.claude.com/docs/en/build-with-claude/resumption, read
+    2026-12-24)."""
+    from litellm import anthropic_beta_headers_manager
+
+    for name in ("AWS_REGION", "AWS_REGION_NAME", "AWS_DEFAULT_REGION", "BEDROCK_MANTLE_REGION", "BEDROCK_MANTLE_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    bundled: Final = anthropic_beta_headers_manager.GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
+    monkeypatch.setattr(
+        anthropic_beta_headers_manager,
+        "_BETA_HEADERS_CONFIG",
+        {**bundled, "bedrock_mantle": {**bundled["bedrock_mantle"], "resumption-2026-10-08": mantle_cell}},
+    )
+    headers: Final = {"anthropic-beta": "resumption-2026-10-08"}
+
+    body: Final = config.transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "keep going"}],
+        anthropic_messages_optional_request_params={"max_tokens": 64, **request_params},
+        litellm_params=GenericLiteLLMParams(aws_region_name=region),
+        headers=headers,
+    )
+
+    assert ("resumption-2026-10-08" in headers.get("anthropic-beta", "")) is served
+    assert {key: body[key] for key in request_params if key in body} == request_params

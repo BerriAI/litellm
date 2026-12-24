@@ -55,6 +55,9 @@ from litellm.llms.base_llm.search.transformation import BaseSearchConfig, Search
 from litellm.llms.base_llm.text_to_speech.transformation import BaseTextToSpeechConfig
 from litellm.llms.bedrock.base_aws_llm import SignsRequestsWithAWS
 from litellm.llms.bedrock.files.transformation import BedrockFilesConfig
+from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+from litellm.llms.azure_ai.anthropic.messages_transformation import AzureAnthropicMessagesConfig
+from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
@@ -2164,9 +2167,138 @@ def test_resolve_anthropic_messages_timeout(monkeypatch, litellm_params_kwargs, 
         litellm_params=GenericLiteLLMParams(**litellm_params_kwargs),
         stream=stream,
         custom_llm_provider="anthropic",
+        request_params={},
     )
 
     assert resolved == expected
+
+
+@pytest.mark.parametrize(
+    "litellm_params_kwargs, stream, request_params, provider, expected",
+    [
+        ({}, False, {"resumption": {"type": "enabled"}}, "anthropic", 3900.0),
+        ({}, False, {"server_timeout_minutes": 15}, "anthropic", 1200.0),
+        ({}, False, {"resumption": {"type": "enabled"}, "server_timeout_minutes": 30}, "bedrock", httpx.Timeout(600.0, read=2100.0)),
+        ({"timeout": 30.0}, False, {"resumption": {"type": "enabled"}}, "anthropic", 30.0),
+        ({"request_timeout": 90.0}, False, {"server_timeout_minutes": 15}, "anthropic", 90.0),
+        ({}, True, {"resumption": {"type": "enabled"}}, "anthropic", None),
+        ({}, False, {"resumption": None, "server_timeout_minutes": None}, "anthropic", None),
+    ],
+    ids=(
+        "resumption_waits_past_the_60_minute_default",
+        "server_timeout_minutes",
+        "httpx_timeout_provider_keeps_the_other_limits",
+        "caller_timeout_wins",
+        "caller_request_timeout_wins",
+        "streamed",
+        "null_fields",
+    ),
+)
+def test_resolve_anthropic_messages_timeout_waits_past_a_resumable_request_server_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params_kwargs: dict[str, object],
+    stream: bool,
+    request_params: dict[str, object],
+    provider: str,
+    expected: float | httpx.Timeout | None,
+) -> None:
+    """A resumable request can run until its server timeout, 60 minutes unless ``server_timeout_minutes`` shortens
+    it (https://platform.claude.com/docs/en/build-with-claude/resumption-requests, read 2026-12-24). The read limit
+    adds ``ANTHROPIC_RESUMPTION_CLIENT_TIMEOUT_MARGIN_SECONDS`` (300) so the paused reply still arrives."""
+    from litellm.constants import DEFAULT_REQUEST_TIMEOUT_SECONDS
+
+    monkeypatch.setattr("litellm.request_timeout", float(DEFAULT_REQUEST_TIMEOUT_SECONDS), raising=False)
+    monkeypatch.setattr("litellm.request_timeout_explicitly_set", False, raising=False)
+
+    resolved = BaseLLMHTTPHandler._resolve_anthropic_messages_timeout(
+        litellm_params=GenericLiteLLMParams(**litellm_params_kwargs),
+        stream=stream,
+        custom_llm_provider=provider,
+        request_params=request_params,
+    )
+
+    assert resolved == expected
+
+
+_RESUMABLE_MESSAGES_REPLY: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config, model, provider, deployment, api_key, api_base",
+    (
+        pytest.param(AnthropicMessagesConfig(), "claude-sonnet-5-5", "anthropic", {}, "sk-ant-fake", None, id="anthropic"),
+        pytest.param(
+            AzureAnthropicMessagesConfig(),
+            "claude-sonnet-5-5",
+            "azure_ai",
+            {},
+            "fake-key",
+            "https://example-resource.services.ai.azure.com/anthropic",
+            id="azure_ai",
+        ),
+    ),
+)
+@pytest.mark.parametrize(
+    "resumption_fields, server_timeout_minutes",
+    (({"resumption": {"type": "enabled"}}, 60), ({"server_timeout_minutes": 15}, 15)),
+    ids=("resumption_takes_the_60_minute_default", "server_timeout_minutes"),
+)
+async def test_python_messages_handler_waits_past_a_resumable_request_server_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    local_beta_headers_config: None,
+    config: BaseAnthropicMessagesConfig,
+    model: str,
+    provider: str,
+    deployment: dict[str, object],
+    api_key: str | None,
+    api_base: str | None,
+    resumption_fields: dict[str, object],
+    server_timeout_minutes: int,
+) -> None:
+    """A resumable request can run until its server timeout, 60 minutes unless ``server_timeout_minutes`` shortens
+    it (https://platform.claude.com/docs/en/build-with-claude/resumption-requests, read 2026-12-24)."""
+    from litellm.constants import ANTHROPIC_RESUMPTION_CLIENT_TIMEOUT_MARGIN_SECONDS, DEFAULT_REQUEST_TIMEOUT_SECONDS
+
+    monkeypatch.setattr(litellm, "request_timeout", float(DEFAULT_REQUEST_TIMEOUT_SECONDS))
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", False)
+    read_timeouts: Final[list[object]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        read_timeouts.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, json=_RESUMABLE_MESSAGES_REPLY)
+
+    await BaseLLMHTTPHandler().async_anthropic_messages_handler(
+        model=model,
+        messages=[{"role": "user", "content": "Write a long story."}],
+        anthropic_messages_provider_config=config,
+        anthropic_messages_optional_request_params={"max_tokens": 16, **resumption_fields},
+        custom_llm_provider=provider,
+        litellm_params=GenericLiteLLMParams(**deployment),
+        logging_obj=LiteLLMLoggingObj(
+            model=model,
+            messages=[],
+            stream=False,
+            call_type="anthropic_messages",
+            start_time=time.time(),
+            litellm_call_id="call-1",
+            function_id="fn-1",
+        ),
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(answer)),
+        api_key=api_key,
+        api_base=api_base,
+        kwargs={},
+    )
+
+    assert read_timeouts == [server_timeout_minutes * 60 + ANTHROPIC_RESUMPTION_CLIENT_TIMEOUT_MARGIN_SECONDS]
 
 
 @pytest.mark.parametrize("wrong", [["12"], {"read": 12}, b"12"])
@@ -2182,6 +2314,7 @@ def test_resolve_anthropic_messages_timeout_reads_a_wrong_typed_model_timeout_as
         litellm_params=GenericLiteLLMParams.model_construct(timeout=wrong, request_timeout=30.0),
         stream=False,
         custom_llm_provider="anthropic",
+        request_params={},
     )
 
     assert resolved == 30.0

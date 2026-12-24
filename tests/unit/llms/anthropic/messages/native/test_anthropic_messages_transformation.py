@@ -25,7 +25,6 @@ from litellm.llms.azure_ai.anthropic.messages_transformation import AzureAnthrop
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
-from litellm.llms.bedrock_mantle.messages.transformation import BedrockMantleAnthropicMessagesConfig
 from litellm.llms.deepseek.messages.transformation import DeepSeekAnthropicMessagesConfig
 from litellm.llms.minimax.messages.transformation import MinimaxMessagesConfig
 from litellm.llms.openai_like.messages.transformation import OpenAILikeAnthropicMessagesConfig
@@ -773,9 +772,8 @@ def test_messages_request_drops_the_resumption_fields_where_the_beta_map_has_no_
     (
         (VertexAIPartnerModelsAnthropicMessagesConfig(), "vertex_ai", "claude-haiku-5-5"),  # pyright: ignore[reportUnknownArgumentType]  # the Vertex config module is untyped
         (AzureAnthropicMessagesConfig(), "azure_ai", "claude-sonnet-5-5"),
-        (BedrockMantleAnthropicMessagesConfig(), "bedrock_mantle", "anthropic.claude-sonnet-5"),
     ),
-    ids=("vertex_ai", "azure_ai", "bedrock_mantle"),
+    ids=("vertex_ai", "azure_ai"),
 )
 @pytest.mark.parametrize("fields", RESUMPTION_FIELDS, ids=("resumption", "server_timeout_minutes", "both"))
 def test_messages_request_keeps_the_resumption_fields_and_header_beta_on_hosts_that_serve_it(
@@ -818,11 +816,8 @@ def test_bedrock_invoke_messages_request_keeps_the_resumption_fields_with_the_bo
 
 @pytest.mark.parametrize(
     ("config", "provider", "model"),
-    (
-        (AzureAnthropicMessagesConfig(), "azure_ai", "claude-sonnet-5-5"),
-        (BedrockMantleAnthropicMessagesConfig(), "bedrock_mantle", "anthropic.claude-sonnet-5"),
-    ),
-    ids=("azure_ai", "bedrock_mantle"),
+    ((AzureAnthropicMessagesConfig(), "azure_ai", "claude-sonnet-5-5"),),
+    ids=("azure_ai",),
 )
 def test_messages_request_drops_the_resumption_fields_when_the_loaded_beta_map_stops_forwarding_the_beta(
     monkeypatch: pytest.MonkeyPatch, config: AnthropicMessagesConfig, provider: str, model: str

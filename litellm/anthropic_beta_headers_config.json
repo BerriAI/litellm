@@ -274,7 +274,7 @@
     "output-128k-2025-02-19": "output-128k-2025-02-19",
     "per-turn-control-2026-07-01": "per-turn-control-2026-07-01",
     "prompt-caching-scope-2026-01-05": null,
-    "resumption-2026-10-08": "resumption-2026-10-08",
+    "resumption-2026-10-08": null,
     "server-side-fallback-2026-06-01": "server-side-fallback-2026-06-01",
     "server-side-fallback-2026-07-01": null,
     "skills-2025-10-02": null,

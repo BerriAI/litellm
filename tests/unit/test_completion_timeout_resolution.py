@@ -1,7 +1,9 @@
 """Unit tests for litellm.litellm_core_utils.completion_timeout.CompletionTimeout."""
 
+import json
 import os
 import sys
+from collections.abc import Mapping
 from typing import Final, Literal
 
 import httpx
@@ -11,7 +13,9 @@ from openai import Timeout as SDKTimeout
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")))
 
 import litellm
+from google.oauth2.credentials import Credentials
 from litellm.constants import (
+    ANTHROPIC_RESUMPTION_CLIENT_TIMEOUT_MARGIN_SECONDS,
     COMPLETION_HTTP_FALLBACK_SECONDS,
     DEFAULT_A2A_AGENT_TIMEOUT,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
@@ -20,7 +24,7 @@ from litellm.litellm_core_utils.completion_timeout import CompletionTimeout, Str
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_llm import CustomLLM
-from litellm.main import _completion_supports_httpx_timeout
+from litellm.main import _completion_supports_httpx_timeout, vertex_partner_models_chat_completion
 from litellm.utils import supports_httpx_timeout
 
 
@@ -442,3 +446,136 @@ def test_fake_stream_with_only_a_stream_timeout_keeps_the_global_request_timeout
         )
         == 600.0
     )
+
+
+_CLAUDE_REPLY: Final = {
+    "id": "msg_1",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+_CLAUDE_STREAM: Final = b"".join(
+    f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
+    for event in (
+        {"type": "message_start", "message": {**_CLAUDE_REPLY, "content": [], "stop_reason": None}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}},
+        {"type": "message_stop"},
+    )
+)
+_AWS_CREDENTIALS: Final = {
+    "aws_access_key_id": "AKIAEXAMPLE",
+    "aws_secret_access_key": "fake-secret",
+    "aws_region_name": "us-east-1",
+}
+_ANTHROPIC: Final = {"model": "anthropic/claude-sonnet-5-5", "api_key": "sk-ant-fake"}
+
+
+def _read_timeout_sent(monkeypatch: pytest.MonkeyPatch, host: Mapping[str, object], **request: object) -> object:
+    monkeypatch.setitem(
+        vertex_partner_models_chat_completion._credentials_project_mapping,
+        ("test-vertex-credentials", "test-project"),
+        (Credentials(token="test-vertex-token"), "test-project"),
+    )
+    sent_timeouts: Final[list[object]] = []
+
+    def answer(sent: httpx.Request) -> httpx.Response:
+        sent_timeouts.append(sent.extensions["timeout"]["read"])
+        if request.get("stream") is True:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_CLAUDE_STREAM)
+        return httpx.Response(200, json=_CLAUDE_REPLY)
+
+    response: Final = litellm.completion(
+        messages=[{"role": "user", "content": "Write a long story."}],
+        max_tokens=16,
+        num_retries=0,
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+        **host,
+        **request,
+    )
+    if request.get("stream") is True:
+        list(response)
+    assert len(sent_timeouts) == 1, sent_timeouts
+    return sent_timeouts[0]
+
+
+@pytest.mark.parametrize(
+    "host",
+    (
+        pytest.param(_ANTHROPIC, id="anthropic"),
+        pytest.param({"model": "bedrock/invoke/us.anthropic.claude-haiku-5-5", **_AWS_CREDENTIALS}, id="bedrock_invoke"),
+        pytest.param({"model": "bedrock/mantle/anthropic.claude-opus-5-5", **_AWS_CREDENTIALS}, id="bedrock_mantle_route"),
+        pytest.param({"model": "bedrock_mantle/anthropic.claude-opus-5-5", **_AWS_CREDENTIALS}, id="bedrock_mantle"),
+        pytest.param(
+            {
+                "model": "vertex_ai/claude-sonnet-5-5",
+                "vertex_project": "test-project",
+                "vertex_location": "us-east5",
+                "vertex_credentials": "test-vertex-credentials",
+            },
+            id="vertex_ai",
+        ),
+        pytest.param(
+            {
+                "model": "azure_ai/claude-sonnet-5-5",
+                "api_key": "fake-key",
+                "api_base": "https://example-resource.services.ai.azure.com/anthropic",
+            },
+            id="azure_ai",
+        ),
+    ),
+)
+@pytest.mark.parametrize(
+    "resumption_fields, server_timeout_minutes",
+    (
+        ({"resumption": {"type": "enabled"}}, 60),
+        ({"server_timeout_minutes": 15}, 15),
+        ({"extra_body": {"resumption": {"type": "enabled"}, "server_timeout_minutes": 20}}, 20),
+    ),
+    ids=("resumption_takes_the_60_minute_default", "server_timeout_minutes", "extra_body"),
+)
+def test_a_non_streamed_resumable_completion_waits_past_its_server_timeout_on_every_claude_host(
+    monkeypatch: pytest.MonkeyPatch,
+    host: Mapping[str, object],
+    resumption_fields: Mapping[str, object],
+    server_timeout_minutes: int,
+) -> None:
+    """A resumable request can run until its server timeout, 60 minutes unless ``server_timeout_minutes`` shortens
+    it (https://platform.claude.com/docs/en/build-with-claude/resumption-requests, read 2026-12-24)."""
+    monkeypatch.setattr(litellm, "request_timeout", DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", False)
+
+    assert (
+        _read_timeout_sent(monkeypatch, host, **resumption_fields)
+        == server_timeout_minutes * 60 + ANTHROPIC_RESUMPTION_CLIENT_TIMEOUT_MARGIN_SECONDS
+    )
+
+
+@pytest.mark.parametrize(
+    "request_fields, expected",
+    (
+        ({"resumption": {"type": "enabled"}, "timeout": 30.0}, 30.0),
+        ({"resumption": {"type": "enabled"}, "stream": True}, COMPLETION_HTTP_FALLBACK_SECONDS),
+        ({}, COMPLETION_HTTP_FALLBACK_SECONDS),
+    ),
+    ids=("caller_timeout", "streamed", "not_resumable"),
+)
+def test_the_resumable_read_timeout_leaves_caller_timeouts_streams_and_other_calls_alone(
+    monkeypatch: pytest.MonkeyPatch, request_fields: Mapping[str, object], expected: float
+) -> None:
+    monkeypatch.setattr(litellm, "request_timeout", DEFAULT_REQUEST_TIMEOUT_SECONDS)
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", False)
+
+    assert _read_timeout_sent(monkeypatch, _ANTHROPIC, **request_fields) == expected
+
+
+def test_a_configured_request_timeout_beats_the_resumable_read_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "request_timeout", 45.0)
+    monkeypatch.setattr(litellm, "request_timeout_explicitly_set", True)
+
+    assert _read_timeout_sent(monkeypatch, _ANTHROPIC, resumption={"type": "enabled"}) == 45.0
