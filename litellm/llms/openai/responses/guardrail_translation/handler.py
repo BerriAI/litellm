@@ -91,8 +91,8 @@ from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
     ReplayedReasoningText,
     proxy_deployments,
     proxy_router_settings,
+    scan_replayed_reasoning,
     sent_responses_reasoning,
-    write_back_reasoning_texts,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_responses_stream_usage,
@@ -1167,7 +1167,6 @@ class _ExtractedInputs(NamedTuple):
     inputs: GenericGuardrailAPIInputs
     task_mappings: tuple[tuple[int, int | None], ...]
     instructions: str | None
-    reasoning_texts: tuple[ReplayedReasoningText, ...] = ()
 
 
 def scannable_instructions(data: Mapping[str, object], *, skip_system: bool = False) -> str | None:
@@ -1779,11 +1778,11 @@ class OpenAIResponsesHandler(BaseTranslation):
             skip_system=skip_system,
             skip_tool=skip_tool,
             scan_only=scan_only,
-            reasoning_texts=(
-                ()
-                if scan_only or isinstance(input_data, str)
-                else await sent_responses_reasoning(data, input_data, self._reasoning_lookups)
-            ),
+        )
+        reasoning_texts: Final = (
+            ()
+            if scan_only or isinstance(input_data, str)
+            else await sent_responses_reasoning(data, input_data, self._reasoning_lookups)
         )
         history_tool_call_items: Final = (
             tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
@@ -1799,6 +1798,9 @@ class OpenAIResponsesHandler(BaseTranslation):
         if history_tool_calls:
             extracted.inputs["tool_calls"] = copy.deepcopy(history_tool_calls)
         if not extracted.inputs.get("texts") and not extracted.inputs.get("tool_calls"):
+            await self._scan_replayed_reasoning(
+                data, input_data, reasoning_texts, guardrail_to_apply, litellm_logging_obj
+            )
             return data
         if scoped_structured_messages:
             extracted.inputs["structured_messages"] = scoped_structured_messages
@@ -1840,8 +1842,29 @@ class OpenAIResponsesHandler(BaseTranslation):
                 guardrail_to_apply.guardrail_name,
                 strict=effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply),
             )
+        await self._scan_replayed_reasoning(data, input_data, reasoning_texts, guardrail_to_apply, litellm_logging_obj)
         verbose_proxy_logger.debug("OpenAI Responses API: Processed input messages: %s", data.get("input"))
         return data
+
+    @staticmethod
+    async def _scan_replayed_reasoning(
+        data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+        input_data: "str | ResponseInputParam",
+        reasoning_texts: tuple[ReplayedReasoningText, ...],
+        guardrail_to_apply: "CustomGuardrail",
+        litellm_logging_obj: "LiteLLMLoggingObj | None",
+    ) -> None:
+        if isinstance(input_data, str):
+            return
+        await scan_replayed_reasoning(
+            guardrail_to_apply,
+            reasoning_texts,
+            input_data,
+            data,
+            litellm_logging_obj,
+            model=data.get("model"),
+            writable=data.get("input") is input_data,
+        )
 
     async def _apply_guardrailed_texts(
         self,
@@ -1858,7 +1881,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         offset: Final = 0 if extracted.instructions is None else 1
         input_texts: Final = rewritten_texts[offset:]
         expected: Final = 1 if isinstance(input_data, str) else len(extracted.task_mappings)
-        if len(rewritten_texts) != offset + expected + len(extracted.reasoning_texts):
+        if len(rewritten_texts) != offset + expected:
             raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
         if offset:
             data["instructions"] = rewritten_texts[0]  # rebind-ok: data is an out-param
@@ -1867,13 +1890,9 @@ class OpenAIResponsesHandler(BaseTranslation):
             return
         await self._apply_guardrail_responses_to_input(
             messages=input_data,
-            responses=input_texts[:expected],
+            responses=input_texts,
             task_mappings=extracted.task_mappings,
         )
-        if extracted.reasoning_texts:
-            write_back_reasoning_texts(
-                input_data, extracted.reasoning_texts, input_texts[expected:], guardrail_to_apply, data
-            )
 
     def _extract_guardrail_inputs(
         self,
@@ -1884,7 +1903,6 @@ class OpenAIResponsesHandler(BaseTranslation):
         skip_system: bool = False,
         skip_tool: bool = False,
         scan_only: bool = False,
-        reasoning_texts: tuple[ReplayedReasoningText, ...] = (),
     ) -> _ExtractedInputs:
         instructions: Final = scannable_instructions(data, skip_system=skip_system or scan_only)
         texts_to_check: Final[list[str]] = [] if instructions is None else [instructions]
@@ -1918,12 +1936,7 @@ class OpenAIResponsesHandler(BaseTranslation):
                     images_to_check=images_to_check,
                     task_mappings=task_mappings,
                 )
-        all_texts: Final = [*texts_to_check, *(item.text for item in reasoning_texts)]
-        inputs: Final = (
-            GenericGuardrailAPIInputs(texts=all_texts, replayed_reasoning_text_count=len(reasoning_texts))
-            if reasoning_texts
-            else GenericGuardrailAPIInputs(texts=all_texts)
-        )
+        inputs: Final = GenericGuardrailAPIInputs(texts=texts_to_check)
         if images_to_check:
             inputs["images"] = images_to_check
         if tools_to_check:
@@ -1931,12 +1944,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         model: Final = data.get("model")
         if isinstance(model, str):
             inputs["model"] = model
-        return _ExtractedInputs(
-            inputs=inputs,
-            task_mappings=tuple(task_mappings),
-            instructions=instructions,
-            reasoning_texts=reasoning_texts,
-        )
+        return _ExtractedInputs(inputs=inputs, task_mappings=tuple(task_mappings), instructions=instructions)
 
     @staticmethod
     def _written_back_request_fields(

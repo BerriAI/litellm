@@ -75,8 +75,8 @@ from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
     ReasoningLookups,
     proxy_deployments,
     proxy_router_settings,
+    scan_replayed_reasoning,
     sent_messages_thinking,
-    write_back_reasoning_texts,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     anthropic_inline_tool_definitions,
@@ -1324,7 +1324,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                 self._reasoning_lookups,
             )
         )
-        texts_to_check: Final = [*(item.text for item in scanned), *(item.text for item in reasoning_texts)]
+        texts_to_check: Final = [item.text for item in scanned]
         images_to_check: Final = [image for one_message in extracted for image in one_message.images]
         scanned_tool_calls: Final = tuple(item for one_message in extracted for item in one_message.tool_calls)
         tool_calls_to_check: Final = [item.tool_call for item in scanned_tool_calls]
@@ -1332,11 +1332,7 @@ class AnthropicMessagesHandler(BaseTranslation):
 
         # Step 2: Apply guardrail to all texts and tool calls in batch
         if texts_to_check or tool_calls_to_check:
-            inputs: Final = (
-                GenericGuardrailAPIInputs(texts=texts_to_check, replayed_reasoning_text_count=len(reasoning_texts))
-                if reasoning_texts
-                else GenericGuardrailAPIInputs(texts=texts_to_check)
-            )
+            inputs: Final = GenericGuardrailAPIInputs(texts=texts_to_check)
             if images_to_check:
                 inputs["images"] = images_to_check
             if tool_calls_to_check:
@@ -1401,7 +1397,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                     model=model,
                 )
             else:
-                if guardrailed_texts and len(guardrailed_texts) != len(scanned) + len(reasoning_texts):
+                if guardrailed_texts and len(guardrailed_texts) != len(scanned):
                     raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
                 self._apply_guardrail_tool_calls_to_input(
                     messages=messages,
@@ -1413,19 +1409,20 @@ class AnthropicMessagesHandler(BaseTranslation):
                 # Step 3: Map guardrail responses back to original message structure
                 await self._apply_guardrail_responses_to_input(
                     data=data,
-                    responses=guardrailed_texts[: len(scanned)],
+                    responses=guardrailed_texts,
                     scanned=scanned,
                     scanned_system_blocks=scanned_system_blocks,
                 )
-                if guardrailed_texts and reasoning_texts:
-                    write_back_reasoning_texts(
-                        message_items,
-                        reasoning_texts,
-                        guardrailed_texts[len(scanned) :],
-                        guardrail_to_apply,
-                        request_data or cast("dict[str, object]", data),  # cast-ok: the request dict arrives untyped
-                    )
 
+        await scan_replayed_reasoning(
+            guardrail_to_apply,
+            reasoning_texts,
+            message_items,
+            request_data or cast("dict[str, object]", data),  # cast-ok: the request dict arrives untyped
+            litellm_logging_obj,
+            model=model,
+            writable=request_fields.get("messages") is messages,
+        )
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
 
         return data

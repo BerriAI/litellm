@@ -51,8 +51,8 @@ from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
     ReasoningLookups,
     proxy_deployments,
     proxy_router_settings,
+    scan_replayed_reasoning,
     sent_chat_reasoning,
-    write_back_reasoning_texts,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
@@ -200,7 +200,6 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             )
             else ()
         )
-        texts_to_check.extend(item.text for item in reasoning_texts)
 
         structured_messages: Final = self.get_structured_messages(data)
         server_tool_call_tasks: Final = tuple(
@@ -224,11 +223,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
 
         # Step 2: Apply guardrail to all texts and tool calls in batch
         if texts_to_check or tool_calls_with_server_calls:
-            inputs: Final = (
-                GenericGuardrailAPIInputs(texts=texts_to_check, replayed_reasoning_text_count=len(reasoning_texts))
-                if reasoning_texts
-                else GenericGuardrailAPIInputs(texts=texts_to_check)
-            )
+            inputs: Final = GenericGuardrailAPIInputs(texts=texts_to_check)
             if images_to_check:
                 inputs["images"] = images_to_check
             if tool_calls_with_server_calls:
@@ -290,21 +285,13 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             else:
                 # Step 3: Map guardrail responses back to original message structure
                 if guardrailed_texts and texts_to_check:
-                    if len(guardrailed_texts) != len(text_task_mappings) + len(reasoning_texts):
+                    if len(guardrailed_texts) != len(text_task_mappings):
                         raise unappliable_request_rewrite(guardrail_to_apply.guardrail_name)
                     await self._apply_guardrail_responses_to_input_texts(
                         messages=messages,
-                        responses=guardrailed_texts[: len(text_task_mappings)],
+                        responses=guardrailed_texts,
                         task_mappings=text_task_mappings,
                     )
-                    if reasoning_texts:
-                        write_back_reasoning_texts(
-                            message_items,
-                            reasoning_texts,
-                            guardrailed_texts[len(text_task_mappings) :],
-                            guardrail_to_apply,
-                            cast("dict[str, object]", data),  # cast-ok: the hook's request dict arrives untyped
-                        )
 
                 # Step 4: Apply guardrailed tool calls back to messages
                 has_server_or_legacy_calls: Final = bool(server_tool_call_tasks or legacy_function_call_tasks)
@@ -336,7 +323,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                     )
 
         elif (
-            not images_to_check
+            not (images_to_check or reasoning_texts)
             and not guardrail_to_apply.records_own_guardrail_information
             and (not_run_reason := self._not_run_reason(messages)) is not None
         ):
@@ -346,6 +333,15 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 guardrail_status="not_run",
             )
 
+        await scan_replayed_reasoning(
+            guardrail_to_apply,
+            reasoning_texts,
+            message_items,
+            cast("dict[str, object]", data),  # cast-ok: the hook's request dict arrives untyped
+            litellm_logging_obj,
+            model=request_fields.get("model"),
+            writable=request_fields.get("messages") is messages,
+        )
         verbose_proxy_logger.debug(
             "OpenAI Chat Completions: Processed input messages: %s",
             data.get("messages"),

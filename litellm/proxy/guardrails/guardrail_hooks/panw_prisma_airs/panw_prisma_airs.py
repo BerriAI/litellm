@@ -1960,12 +1960,9 @@ class PanwPrismaAirsHandler(CustomGuardrail):
         scannable_indices: frozenset[int] | None = None
         if input_type == "request":
             structured_messages: Final = inputs.get("structured_messages")
-            message_texts: Final = texts[: len(texts) - inputs.get("replayed_reasoning_text_count", 0)]
             if structured_messages:
                 if self._use_latest_user_only(request_data, logging_obj):
-                    scannable_indices = self._get_latest_user_text_indices(
-                        message_texts, structured_messages, request_data
-                    )
+                    scannable_indices = self._get_latest_user_text_indices(texts, structured_messages, request_data)
                     if scannable_indices is not None and not scannable_indices:
                         verbose_proxy_logger.debug(
                             "PANW Prisma AIRS: latest user message has no text, so "
@@ -1973,7 +1970,7 @@ class PanwPrismaAirsHandler(CustomGuardrail):
                             call_id,
                         )
                 if scannable_indices is None:
-                    scannable_indices = self._get_scannable_text_indices(message_texts, structured_messages)
+                    scannable_indices = self._get_scannable_text_indices(texts, structured_messages)
                 if (
                     scannable_indices is not None
                     and not scannable_indices
