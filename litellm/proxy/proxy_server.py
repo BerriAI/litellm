@@ -10912,8 +10912,9 @@ async def async_data_generator(
         # ``apply_guardrail``; the per-chunk hook (which builds ``str_so_far``
         # and calls ``async_post_call_streaming_hook``) is only needed when a
         # callback overriding it runs for this request.
-        stream_caps = proxy_logging_obj.callback_capabilities()  # rebind-ok: replaced when litellm.callbacks changes
+        stream_caps: Final = proxy_logging_obj.callback_capabilities()
         watch_callbacks: Final = stream_caps.has_guardrail or stream_caps.has_streaming_chunk_override
+        registered_callbacks = tuple(litellm.callbacks)  # rebind-ok: the litellm.callbacks members at the last pick
         chunk_callbacks = proxy_logging_obj.needs_per_chunk_streaming_hook(  # rebind-ok: re-picked on a callback change
             request_data, user_api_key_dict
         )
@@ -10956,8 +10957,8 @@ async def async_data_generator(
             chunk = item
             provider_answered = True
             chunk_received_at = time.perf_counter()
-            if watch_callbacks and (caps := proxy_logging_obj.callback_capabilities()) is not stream_caps:
-                stream_caps = caps
+            if watch_callbacks and (current_callbacks := tuple(litellm.callbacks)) != registered_callbacks:
+                registered_callbacks = current_callbacks
                 chunk_callbacks = proxy_logging_obj.needs_per_chunk_streaming_hook(request_data, user_api_key_dict)
             if chunk_callbacks:
                 ### CALL HOOKS ### - modify outgoing data

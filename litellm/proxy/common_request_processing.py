@@ -3584,8 +3584,8 @@ class _StreamChunkHooks:
 
     request_data: dict[str, object]  # mutable-ok: the proxy request dict streaming_chunk_callbacks takes
     user_api_key_dict: UserAPIKeyAuth
-    capabilities: object
     watching: bool
+    registered: tuple[object, ...]
     callbacks: tuple[CustomLogger, ...]
 
     @classmethod
@@ -3598,14 +3598,14 @@ class _StreamChunkHooks:
         return cls(
             request_data,
             user_api_key_dict,
-            capabilities,
             capabilities.has_guardrail or capabilities.has_streaming_chunk_override,
+            tuple(litellm.callbacks),
             ProxyLogging.streaming_chunk_callbacks(request_data, user_api_key_dict),
         )
 
     def for_chunk(self) -> tuple[CustomLogger, ...]:
-        if self.watching and (capabilities := ProxyLogging.callback_capabilities()) is not self.capabilities:
-            self.capabilities = capabilities
+        if self.watching and (registered := tuple(litellm.callbacks)) != self.registered:
+            self.registered = registered
             self.callbacks = ProxyLogging.streaming_chunk_callbacks(self.request_data, self.user_api_key_dict)
         return self.callbacks
 
