@@ -94,7 +94,7 @@ _PINNED_AWS_IDENTITY: Final = {
 @pytest.mark.parametrize("blank", [None, ""])
 @pytest.mark.parametrize("key", ["aws_session_token", "aws_role_name", "aws_profile_name", "aws_web_identity_token"])
 @pytest.mark.asyncio
-async def test_a_blank_aws_identity_field_beside_a_callers_own_key_pair_stays_blank(
+async def test_a_blank_aws_identity_field_beside_a_callers_own_key_pair_clears_the_deployments(
     key: str, blank: str | None
 ) -> None:
     host: Final = ScriptedHost()
@@ -104,7 +104,7 @@ async def test_a_blank_aws_identity_field_beside_a_callers_own_key_pair_stays_bl
 
     (call,) = host.calls_to("acompletion")
     assert (call.kwargs["aws_access_key_id"], call.kwargs["aws_secret_access_key"]) == ("caller-key", "caller-secret")
-    assert call.kwargs[key] == blank
+    assert call.kwargs[key] is None
 
 
 @pytest.mark.parametrize("blank", [None, ""])

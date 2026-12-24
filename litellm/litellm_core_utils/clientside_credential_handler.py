@@ -158,6 +158,12 @@ def blank_request_credentials_over_configured(
     )
 
 
+def empty_aws_identity_fields_beside_a_caller_key_pair(request: Mapping[str, object]) -> frozenset[str]:
+    if not _sends_aws_key_pair(request):
+        return frozenset()
+    return frozenset(key for key in _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS if request.get(key) == "")
+
+
 def _sends_aws_key_pair(request: Mapping[str, object]) -> bool:
     return not is_blank_credential(request.get("aws_access_key_id")) and not is_blank_credential(
         request.get("aws_secret_access_key")
