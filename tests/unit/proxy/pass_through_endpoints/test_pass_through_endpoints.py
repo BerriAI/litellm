@@ -1371,6 +1371,56 @@ async def test_sync_keeps_a_broken_route_ahead_of_a_working_parent_route_listed_
 
 
 @pytest.mark.asyncio
+async def test_sync_answers_every_method_of_a_kept_route_again_once_its_working_replacement_is_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+
+    def targets() -> list[object]:
+        return [
+            (InitPassThroughEndpointHelpers.get_registered_pass_through_route("/sync-return", method) or {})
+            .get("passthrough_params", {})
+            .get("target")
+            for method in ("GET", "POST")
+        ]
+
+    old: Final[dict[str, object]] = {
+        "id": "route-a",
+        "path": "/sync-return",
+        "target": "http://old.test",
+        "methods": ["GET", "POST"],
+    }
+    broken: Final[dict[str, object]] = {**old, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        monkeypatch.setattr(proxy_server, "app", FastAPI())
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+        await initialize_pass_through_endpoints([dict(old)])
+
+        await initialize_pass_through_endpoints(
+            [
+                dict(broken),
+                {"id": "route-b", "path": "/sync-return", "target": "http://new.test", "methods": ["GET", "POST"]},
+            ]
+        )
+        with_replacement: Final = targets()
+        await initialize_pass_through_endpoints([dict(broken)])
+
+        assert (with_replacement, targets()) == (
+            ["http://new.test", "http://new.test"],
+            ["http://old.test", "http://old.test"],
+        )
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
 async def test_sync_keeps_a_child_route_ahead_of_a_working_parent_route_added_beside_a_broken_parent_route(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

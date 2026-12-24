@@ -53,7 +53,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.routing import BaseRoute, Match, Route
 from starlette.types import Scope
 from starlette.websockets import WebSocketState
-from typing_extensions import ReadOnly
+from typing_extensions import NotRequired, ReadOnly
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import (
     ConnectionClosedError,
@@ -318,6 +318,8 @@ class _RegisteredPassThroughRoute(TypedDict):
     methods: ReadOnly[str | bool | list[str] | tuple[str, ...] | Mapping[str, object]]
     auth: ReadOnly[bool]
     passthrough_params: ReadOnly[Mapping[str, object]]
+    # methods a kept last working version leaves to the routes registered by the latest sync
+    replaced_methods: NotRequired[ReadOnly[tuple[str, ...]]]
 
 
 # Global registry to track registered pass-through routes and prevent memory leaks
@@ -5091,7 +5093,10 @@ class InitPassThroughEndpointHelpers:
                         path_matches = True
 
                 # If path matches and method filter is provided, check if method is allowed
-                if path_matches:
+                replaced = method is not None and method.upper() in _registered_pass_through_routes[key].get(
+                    "replaced_methods", ()
+                )
+                if path_matches and not replaced:
                     if method is None or not route_methods or method.upper() in (str(m).upper() for m in route_methods):
                         yield _registered_pass_through_routes[key]
 
@@ -5264,17 +5269,16 @@ def _is_served(
     return served is not None and _route_methods(route) <= served
 
 
-def _answering_uncovered_methods(
+def _leaving_served_methods(
     route: _RegisteredPassThroughRoute, served_methods: Mapping[tuple[str | None, str], frozenset[str]]
 ) -> _RegisteredPassThroughRoute:
     """
-    A kept last working version, answering only the methods no route registered this sync covers on its
-    path. Lookups take the first match, so without this it would answer ahead of a working replacement.
+    A kept last working version, leaving the methods a route registered this sync covers on its path to
+    that route. Lookups take the first match, so without this it would answer ahead of a working
+    replacement. Its own methods stay as registered, so it answers them again once nothing else does.
     """
     served: Final = served_methods.get((route["path"], route["type"]), frozenset[str]())
-    methods: Final = _route_methods(route)
-    uncovered: Final = methods - served
-    return {**route, "methods": sorted(uncovered)} if uncovered and uncovered != methods else route
+    return {**route, "replaced_methods": tuple(sorted(_route_methods(route) & served))}
 
 
 def _owned_route_keys(
@@ -5395,7 +5399,7 @@ async def initialize_pass_through_endpoints(
         if endpoint_key not in kept_route_keys:
             _registered_pass_through_routes.pop(endpoint_key, None)
         elif endpoint_key not in visited_endpoints:
-            _registered_pass_through_routes[endpoint_key] = _answering_uncovered_methods(
+            _registered_pass_through_routes[endpoint_key] = _leaving_served_methods(
                 registered_routes[endpoint_key], served_methods
             )
     if not builtin_pass_through_routes_first():
