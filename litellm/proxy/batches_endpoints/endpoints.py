@@ -323,7 +323,8 @@ async def _batch_read_accounting(
     recorded_cost: Final = (
         None if unified_batch_id else await recorded_unmanaged_batch_cost(batch_id, prisma_client, team_id)
     )
-    if recorded_cost is not None:
+    read_settles_under_its_own_id: Final = _deployment_of_managed_batch(managed_counterpart_id) is None
+    if recorded_cost is not None and read_settles_under_its_own_id:
         return accounting_metadata, recorded_cost
     if await _batch_cost_reported_elsewhere(
         batch_id,

@@ -3924,6 +3924,9 @@ class _RowsTable:
     async def find_first(self, *, where: Mapping[str, object]) -> SimpleNamespace | None:
         return next(iter(self._matches(where)), None)
 
+    async def find_unique(self, *, where: Mapping[str, object]) -> SimpleNamespace | None:
+        return next(iter(self._matches(where)), None)
+
     async def find_many(self, *, where: Mapping[str, object]) -> tuple[SimpleNamespace, ...]:
         return self._matches(where)
 
@@ -3966,7 +3969,13 @@ def _batch_cost_row(
     batch_id: str, spend: float, call_type: str = CallTypes.aretrieve_batch.value, status: str = "success"
 ) -> SimpleNamespace:
     return SimpleNamespace(
-        request_id=f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}", call_type=call_type, status=status, spend=spend
+        request_id=f"{batch_id}{BATCH_COST_REQUEST_ID_SUFFIX}",
+        call_type=call_type,
+        status=status,
+        spend=spend,
+        model="",
+        total_tokens=0,
+        team_id=None,
     )
 
 
@@ -4497,6 +4506,59 @@ async def test_retrieve__first_raw_id_read_of_a_proxy_created_batch_bills_whoeve
         await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock", user=reader)
 
     assert _batch_read_accounting(_provider_call_metadata(retrieve_harness)) == (None, None)
+
+
+_PRE_UPGRADE_RAW_READ_COST: Final = RecordedBatchCost(
+    cost=0.42, model="bedrock/us.amazon.nova-lite-v1:0", prompt_tokens=20, completion_tokens=18, total_tokens=38
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("spend_rows", "reported_elsewhere", "replayed_cost"),
+    (
+        pytest.param(
+            (_batch_create_row(_BEDROCK_JOB_MODEL_ENCODED_ID),), True, None, id="proxy_created_batch_is_not_charged_again"
+        ),
+        pytest.param((), None, _PRE_UPGRADE_RAW_READ_COST, id="batch_made_outside_the_proxy_replays_its_cost"),
+    ),
+)
+async def test_retrieve__a_raw_read_whose_raw_id_was_charged_before_the_upgrade(
+    retrieve_harness: RetrieveHarness,
+    spend_rows: tuple[SimpleNamespace, ...],
+    reported_elsewhere: bool | None,
+    replayed_cost: RecordedBatchCost | None,
+):
+    pre_upgrade_raw_read_row: Final = SimpleNamespace(
+        request_id=f"{_BEDROCK_JOB_ARN}{BATCH_COST_REQUEST_ID_SUFFIX}",
+        call_type=CallTypes.aretrieve_batch.value,
+        status="success",
+        spend=_PRE_UPGRADE_RAW_READ_COST.cost,
+        model=_PRE_UPGRADE_RAW_READ_COST.model,
+        prompt_tokens=_PRE_UPGRADE_RAW_READ_COST.prompt_tokens,
+        completion_tokens=_PRE_UPGRADE_RAW_READ_COST.completion_tokens,
+        total_tokens=_PRE_UPGRADE_RAW_READ_COST.total_tokens,
+        metadata=None,
+        team_id=None,
+    )
+    retrieve_harness.router.registry.return_value.all.return_value = list(_BEDROCK_BATCH_DEPLOYMENTS)
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id=_BEDROCK_JOB_ARN, status="completed", output_file_id="s3://bucket/out"
+    )
+    logging_obj: Final = SimpleNamespace(recorded_batch_cost=None)
+    retrieve_harness.pre_call.side_effect = lambda **_: (retrieve_harness.data["data"], logging_obj)
+    with (
+        patch.object(proxy_server, "scheduler", _scheduler_running(None), create=True),
+        patch.object(
+            proxy_server,
+            "prisma_client",
+            _batch_accounting_db(spend_rows=(pre_upgrade_raw_read_row, *spend_rows)),
+        ),
+    ):
+        await call_retrieve(retrieve_harness, _BEDROCK_JOB_ARN, provider="bedrock", user=_ANOTHER_KEY)
+
+    assert logging_obj.recorded_batch_cost == replayed_cost
+    assert _batch_read_accounting(_provider_call_metadata(retrieve_harness)) == (reported_elsewhere, None)
 
 
 _BEDROCK_WILDCARD_DEPLOYMENTS: Final = (
