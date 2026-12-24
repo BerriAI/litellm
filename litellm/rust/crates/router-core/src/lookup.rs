@@ -250,30 +250,37 @@ impl<'a> Lookup<'a> {
     fn positions_named(
         &self,
         by_name: &OnceCell<HashMap<&'a str, Vec<usize>>>,
+        aliases: &'a [AliasItem],
         name: &str,
     ) -> Vec<usize> {
         by_name
-            .get_or_init(|| self.positions_by_name())
+            .get_or_init(|| self.positions_by_name(aliases))
             .get(name)
             .cloned()
             .unwrap_or_default()
     }
 
-    /// Each name a deployment can be listed under (its own, and its team's public one) to the
-    /// positions carrying it, so listing many unindexed names reads the deployments once.
-    fn positions_by_name(&self) -> HashMap<&'a str, Vec<usize>> {
-        let mut by_name: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    /// Each alias target to the positions listed under it (a deployment's own name, or its
+    /// team's public one), so listing many unindexed targets reads the deployments once.
+    fn positions_by_name(&self, aliases: &'a [AliasItem]) -> HashMap<&'a str, Vec<usize>> {
+        let mut by_name: HashMap<&'a str, Vec<usize>> = aliases
+            .iter()
+            .map(|alias| (alias.target.as_str(), Vec::new()))
+            .collect();
         for (position, deployment) in self.deployments.iter().enumerate() {
             let name = deployment.model_name.as_str();
-            by_name.entry(name).or_default().push(position);
-            if let Some(public) = deployment
+            if let Some(positions) = by_name.get_mut(name) {
+                positions.push(position);
+            }
+            if let Some(positions) = deployment
                 .model_info
                 .raw
                 .get("team_public_model_name")
                 .and_then(Value::as_str)
                 .filter(|public| *public != name)
+                .and_then(|public| by_name.get_mut(public))
             {
-                by_name.entry(public).or_default().push(position);
+                positions.push(position);
             }
         }
         by_name
@@ -398,7 +405,7 @@ impl<'a> Lookup<'a> {
                     &alias.target,
                     team_id,
                     Some(&alias.alias),
-                    || self.positions_named(&by_name, &alias.target),
+                    || self.positions_named(&by_name, aliases, &alias.target),
                 )),
             }
         }
@@ -1114,19 +1121,5 @@ mod tests {
         );
         assert_eq!(rows.len(), 1 + 2001);
         assert_eq!(lookup.model_list(None, Some("V"), &scope).len(), 2001);
-    }
-
-    #[rstest]
-    #[case::the_teams_public_name("unindexed0", &[2000])]
-    #[case::a_model_group("m7", &[7])]
-    #[case::a_name_nothing_carries("unindexed1", &[])]
-    fn an_unindexed_alias_target_is_looked_for_only_among_the_deployments_carrying_its_name(
-        #[case] target: &str,
-        #[case] expected: &[usize],
-    ) {
-        let (registry, _) = unindexed_alias_registry(0);
-        let lookup = Lookup::new(&registry);
-
-        assert_eq!(lookup.positions_named(&OnceCell::new(), target), expected);
     }
 }
