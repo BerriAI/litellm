@@ -9059,6 +9059,8 @@ class ProxyConfig:
         if not isinstance(model_name, str):
             return None
         served: Final = llm_router.registry().deployment(served_id)
+        if served is not None and served.model_info.db_model:
+            return None
         unresolved: Final = () if served is None else sorted(_unresolved_env_reference_params(raw_entry, model, served))
         if unresolved:
             verbose_proxy_logger.warning(
