@@ -6,7 +6,7 @@ import json
 import random
 import re
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypeAlias
@@ -215,20 +215,48 @@ class _RememberedBlock:
 _REMEMBERED_BLOCK: Final = TypeAdapter(_RememberedBlock)
 _V3_BLOCKED_TURN_KEY_PREFIX: Final = "straiker:v3:blocked_turn:"
 
-#: Blocked conversations of every copy of the guardrail in this process. The proxy attaches its
-#: coordination Redis at startup, so a worker or pod that did not see a block still finds it.
-v3_blocked_turns: Final = DualCache(
-    in_memory_cache=InMemoryCache(max_size_in_memory=V3_BLOCKED_TURN_MEMORY, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS),
-    default_in_memory_ttl=V3_BLOCKED_TURN_TTL_SECONDS,
-    default_redis_ttl=V3_BLOCKED_TURN_TTL_SECONDS,
-)
+
+def _attach_redis_to_blocked_turns(memory: DualCache, redis_cache: RedisCache) -> None:
+    memory.attach_redis_cache(redis_cache)
+    memory.update_cache_ttl(default_in_memory_ttl=V3_BLOCKED_TURN_LOCAL_TTL_SECONDS, default_redis_ttl=None)
 
 
-def attach_redis_to_v3_blocked_turns(redis_cache: RedisCache, blocked_turns: DualCache = v3_blocked_turns) -> None:
-    """With Redis attached, Redis holds each block for its full lifetime and a worker keeps its own
-    copy only briefly, so deleting a block from Redis lifts it on every worker within that time."""
-    blocked_turns.attach_redis_cache(redis_cache)
-    blocked_turns.update_cache_ttl(default_in_memory_ttl=V3_BLOCKED_TURN_LOCAL_TTL_SECONDS, default_redis_ttl=None)
+class V3BlockedTurnMemories:
+    """One memory of blocked conversations per Straiker owner (account plus configured agent), so one
+    owner's blocks never evict another's, all sharing the proxy's coordination Redis once the proxy
+    attaches it. With Redis, a copy a worker reads from Redis lives briefly, so deleting a block from
+    Redis lifts it on the workers that only read it, while the worker that recorded it keeps it."""
+
+    def __init__(self, max_size: int = V3_BLOCKED_TURN_MEMORY, clock: Callable[[], float] | None = None) -> None:
+        self._max_size = max_size
+        self._clock = clock
+        self._redis_cache: RedisCache | None = None
+        self._by_owner: dict[str, DualCache] = {}  # mutable-ok: one memory per configured owner, made on first use
+
+    def for_owner(self, owner: str) -> DualCache:
+        existing: Final = self._by_owner.get(owner)
+        if existing is not None:
+            return existing
+        memory: Final = DualCache(
+            in_memory_cache=InMemoryCache(
+                max_size_in_memory=self._max_size, default_ttl=V3_BLOCKED_TURN_TTL_SECONDS, clock=self._clock
+            ),
+            default_in_memory_ttl=V3_BLOCKED_TURN_TTL_SECONDS,
+            default_redis_ttl=V3_BLOCKED_TURN_TTL_SECONDS,
+        )
+        if self._redis_cache is not None:
+            _attach_redis_to_blocked_turns(memory, self._redis_cache)
+        self._by_owner[owner] = memory
+        return memory
+
+    def attach_redis_cache(self, redis_cache: RedisCache) -> None:
+        self._redis_cache = redis_cache
+        for memory in self._by_owner.values():
+            _attach_redis_to_blocked_turns(memory, redis_cache)
+
+
+#: The process's memories, which the proxy attaches its coordination Redis to at startup.
+v3_blocked_turns: Final = V3BlockedTurnMemories()
 
 
 def _v3_blocked_turn_key(owner: str, scope: str, prefix: str) -> str:
@@ -1184,7 +1212,7 @@ class StraikerGuardrail(CustomGuardrail):
         metadata: dict[str, str] | None = None,
         verbose: bool = False,
         async_handler: httpx.AsyncClient | None = None,
-        blocked_turns: DualCache | None = None,
+        blocked_turns: V3BlockedTurnMemories | None = None,
         **kwargs: object,
     ) -> None:
         if not api_key:
@@ -1218,10 +1246,12 @@ class StraikerGuardrail(CustomGuardrail):
         # owned by the Straiker account plus the agent this guardrail is configured with, since
         # Straiker de-duplicates per agent (measured 2026-12-23): copies of one guardrail share
         # blocks, two guardrails configured for different agents never answer for each other.
-        self._v3_blocked_turns = blocked_turns if blocked_turns is not None else v3_blocked_turns
         self._v3_memory_owner = hashlib.sha256(
             f"{self.api_base}\0{api_key}\0{_v3_configured_agent(self.agent_ref, custom_headers or {})}".encode()
         ).hexdigest()
+        self._v3_blocked_turns = (blocked_turns if blocked_turns is not None else v3_blocked_turns).for_owner(
+            self._v3_memory_owner
+        )
         self.source = source
         self.max_retries = max(0, int(max_retries))
         self.initial_backoff = max(0.0, float(initial_backoff))
@@ -1686,6 +1716,7 @@ class StraikerGuardrail(CustomGuardrail):
                 await self._v3_blocked_turns.async_set_cache(
                     _v3_blocked_turn_key(self._v3_memory_owner, scope, prefixes[-1]),
                     {"message": message, "blocked_by": list(parsed.blocked_by), "turn_id": parsed.turn_id},
+                    ttl=V3_BLOCKED_TURN_TTL_SECONDS,
                 )
             self._block(
                 request_data=request_data,
