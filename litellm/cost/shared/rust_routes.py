@@ -19,7 +19,7 @@ from litellm.litellm_core_utils.get_model_cost_map import model_cost_inputs
 from litellm.llms.base_llm.ocr.transformation import OCRResponse
 from litellm.rust_bridge._rust import RustReceipt
 from litellm.types.rerank import RerankBilledUnits
-from litellm.types.utils import Usage
+from litellm.types.utils import CompletionTokensDetailsWrapper, PromptTokensDetailsWrapper, Usage
 
 
 def _header(
@@ -305,6 +305,38 @@ def rust_image_cost(model: str, custom_llm_provider: str, facts: Mapping[str, ob
     """The cost of an image call from the facts its provider's rule reads off the request and the response."""
     receipt: Final = price_query("image", _header(model, custom_llm_provider), facts)
     return None if receipt is None else receipt.total
+
+
+def rust_image_tool_token_cost(
+    model: str,
+    custom_llm_provider: str,
+    input_text_tokens: int,
+    input_image_tokens: int,
+    output_text_tokens: int,
+    output_image_tokens: int,
+    /,
+) -> float | None:
+    """The Rust cost core's price for the tokens a Responses API image generation tool reports, each type at its own
+    rate on the tool model's row. None when Rust bills nothing, so the caller's Python lookup decides."""
+    prompt: Final = input_text_tokens + input_image_tokens
+    completion: Final = output_text_tokens + output_image_tokens
+    usage: Final = Usage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            text_tokens=input_text_tokens, image_tokens=input_image_tokens
+        ),
+        completion_tokens_details=CompletionTokensDetailsWrapper(
+            text_tokens=output_text_tokens, image_tokens=output_image_tokens
+        ),
+    )
+    cost: Final = rust_image_cost(
+        model,
+        custom_llm_provider,
+        {"returned_images": 0, "tokens": {"usage": billed_usage(usage), "itemized": True}},
+    )
+    return cost if cost is not None and cost > 0 else None
 
 
 def rust_vector_store_search_cost(model: str, custom_llm_provider: str) -> tuple[float, float] | None:

@@ -12,7 +12,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
-from litellm.cost.shared.rust_routes import rust_azure_assistant_tools_cost
+from litellm.cost.shared.rust_routes import rust_azure_assistant_tools_cost, rust_image_tool_token_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.shared.web_search_requests import (
     get_anthropic_web_search_requests_from_response,
@@ -422,14 +422,31 @@ class StandardBuiltInToolCostTracking:
             verbose_logger.debug("Could not resolve pricing for image tool model %s: %s", tool_model, e)
             return None
         deployment_rates: Final = StandardBuiltInToolCostTracking._image_tool_deployment_rates(tool_model)
+        image_gen: Final = tool_usage.image_gen
+        input_details: Final = image_gen.input_tokens_details
+        output_details: Final = image_gen.output_tokens_details
+        counts: Final = (
+            ("input_cost_per_token", input_details.text_tokens if input_details else 0),
+            ("input_cost_per_image_token", input_details.image_tokens if input_details else 0),
+            ("output_cost_per_token", output_details.text_tokens if output_details else 0),
+            ("output_cost_per_image_token", output_details.image_tokens if output_details else 0),
+        )
+        # Rust bills a token type the row lists no rate for at a neighbouring rate, Python at zero
+        rust_cost: Final = (
+            rust_image_tool_token_cost(tool_model, custom_llm_provider, *(count for _, count in counts))
+            if not deployment_rates
+            and custom_llm_provider is not None
+            and any(count for _, count in counts)
+            and all(count == 0 or model_info.get(field) for field, count in counts)
+            else None
+        )
+        if rust_cost is not None:
+            return rust_cost
 
         def rate(field: str) -> float:
             configured: Final = deployment_rates.get(field)
             return configured if configured is not None else cast(float, model_info.get(field) or 0)  # cast-ok: price
 
-        image_gen: Final = tool_usage.image_gen
-        input_details: Final = image_gen.input_tokens_details
-        output_details: Final = image_gen.output_tokens_details
         token_cost: Final = (
             (input_details.text_tokens if input_details else 0) * rate("input_cost_per_token")
             + (input_details.image_tokens if input_details else 0) * rate("input_cost_per_image_token")
