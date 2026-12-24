@@ -94,6 +94,7 @@ _WEB_TOOL_STEMS: Final = frozenset({ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value, ANT
 _CODE_CALLABLE_CLIENT_TYPES: Final = frozenset({"function", "custom"})
 _CODE_CALLED_WEB_TOOLS_SINCE: Final = "20260209"
 _WEB_TOOL_DEFAULT_CALLER: Final = "code_execution_20260120"
+_WEB_SEARCH_OPTIONS_KEY: Final = "web_search_options"
 _GEMINI_TYPED_HOSTED_TOOLS: Final = ("computer_use", "web_search", "web_search_preview")
 _NAMED_CHOICE_TYPES: Final = frozenset({"tool", "function", "custom", "allowed_tools", "any", "auto", "none"})
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
@@ -454,10 +455,17 @@ def _request_layers(data: object) -> tuple[Mapping[str, object], ...]:
     return tuple(layer for layer in (fields, extra_body) if layer is not None)
 
 
+def _web_search_options_tools(layer: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    if layer.get(_WEB_SEARCH_OPTIONS_KEY) is None:
+        return ()
+    return ({"type": ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value},)
+
+
 def _layer_sent_tools(layer: Mapping[str, object]) -> tuple[object, ...]:
     return (
         *(_request_list(layer, "tools") or ()),
         *(_request_list(layer, "functions") or ()),
+        *_web_search_options_tools(layer),
         *_tools_in_items(_input_items(layer)),
     )
 
@@ -510,7 +518,12 @@ class _KeptLayer:
 
     def sent_tools(self) -> tuple[object, ...]:
         kept_input: Final = _input_items(self.fields) if self.input is None else self.input
-        return (*(self.tools or ()), *(self.functions or ()), *_tools_in_items(kept_input))
+        return (
+            *(self.tools or ()),
+            *(self.functions or ()),
+            *_web_search_options_tools(self.fields),
+            *_tools_in_items(kept_input),
+        )
 
     def kept_lists(self) -> dict[str, object]:
         lists: Final = (
@@ -1423,6 +1436,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             *chain.from_iterable(map(self._get_request_tool_targets, _request_list(layer, "tools") or ())),
             *map(_mcp_server_target, _request_list(layer, "mcp_servers") or ()),
             *chain.from_iterable(map(self._legacy_function_targets, _request_list(layer, "functions") or ())),
+            *chain.from_iterable(map(self._get_request_tool_targets, _web_search_options_tools(layer))),
         )
 
     def _forced_layer_names(self, layer: Mapping[str, object]) -> tuple[str | None, ...]:
@@ -1460,8 +1474,15 @@ class ToolPermissionGuardrail(CustomGuardrail):
         tools: Final = _request_list(layer, "tools")
         functions: Final = _request_list(layer, "functions")
         mcp_servers: Final = _request_list(layer, "mcp_servers")
+        search_targets: Final = chain.from_iterable(
+            map(self._get_request_tool_targets, _web_search_options_tools(layer))
+        )
         return _KeptLayer(
-            fields=layer,
+            fields=(
+                {key: value for key, value in layer.items() if key != _WEB_SEARCH_OPTIONS_KEY}
+                if any(map(is_denied, search_targets))
+                else layer
+            ),
             tools=None if tools is None else self._kept_tool_list(tools, denied_targets, denied_names),
             functions=None if functions is None else self._kept_tool_list(functions, denied_targets, denied_names),
             mcp_servers=(
@@ -1636,7 +1657,9 @@ class ToolPermissionGuardrail(CustomGuardrail):
             for kept in kept_layers
         )
         data.update(rewritten[0])
-        if len(rewritten) > 1 and rewritten[1]:
+        if _WEB_SEARCH_OPTIONS_KEY not in kept_layers[0].fields:
+            data.pop(_WEB_SEARCH_OPTIONS_KEY, None)
+        if len(rewritten) > 1:
             data["extra_body"] = {**kept_layers[1].fields, **rewritten[1]}  # rebind-ok: rewrite mode edits in place
 
         messages: Final = without_tool_search_items_loading(_REQUEST_DATA.validate_python(data), denied_names)

@@ -885,6 +885,23 @@ async def test_bedrock_claude_chat_does_not_search_when_the_deployment_drops_web
 
 
 @pytest.mark.asyncio
+async def test_a_forced_search_is_refused_rather_than_dropped_when_the_model_takes_no_tool_choice(
+    bedrock_search_interception: respx.Route,
+):
+    with pytest.raises(litellm.BadRequestError, match="web_search"):
+        await litellm.acompletion(
+            model="bedrock/converse/us.deepseek.r1-v1:0",
+            messages=NEWS_QUESTION,
+            aws_region_name="us-east-1",
+            tools=[_HOSTED_SEARCH],
+            tool_choice=_HOSTED_SEARCH,
+            drop_params=True,
+        )
+
+    assert bedrock_search_interception.call_count == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "model", ["bedrock/claude_platform/claude-haiku-4-5", "bedrock/converse/us.amazon.nova-premier-v1:0"]
 )

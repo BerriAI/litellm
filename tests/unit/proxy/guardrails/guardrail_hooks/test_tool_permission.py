@@ -3077,6 +3077,56 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert rewritten["extra_body"] == {"tools": [bash], "seed": 7}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("options", [{}, {"search_context_size": "low"}], ids=["empty", "sized"])
+    @pytest.mark.parametrize("nested", [False, True], ids=["top_level", "extra_body"])
+    async def test_pre_call_checks_and_strips_web_search_options_like_a_web_search_tool(
+        self, options: dict[str, object], nested: bool
+    ) -> None:
+        rules = [{"id": "deny_search", "tool_type": r"^web_search$", "decision": "deny"}]
+        search = {"web_search_options": options, "tool_choice": {"type": "web_search"}}
+        chat = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+        request = {**chat, **({"extra_body": search} if nested else search)}
+
+        message, rewritten = await self._blocked_and_rewritten(rules, request, "acompletion")
+        hosted_tool_message, _ = await self._blocked_and_rewritten(
+            rules, {**chat, "tools": [{"type": "web_search"}]}, "acompletion"
+        )
+
+        assert message == hosted_tool_message
+        asked = rewritten["extra_body"] if nested else rewritten
+        assert "web_search_options" not in asked
+        assert asked["tool_choice"] == "none"
+
+    @pytest.mark.asyncio
+    async def test_rewrite_drops_web_search_options_sent_alone_in_extra_body(self) -> None:
+        guardrail = self._pre_call([{"id": "deny_search", "tool_type": r"^web_search$", "decision": "deny"}], "rewrite")
+        data = {"model": "m", "messages": [], "extra_body": {"web_search_options": {}}}
+
+        assert (await self._run_pre_call(guardrail, data, "acompletion"))["extra_body"] == {}
+
+    @pytest.mark.asyncio
+    async def test_rewrite_keeps_allowed_web_search_options_and_a_choice_they_can_still_satisfy(self) -> None:
+        guardrail = self._pre_call([{"id": "deny_delete", "tool_name": r"^delete_db$", "decision": "deny"}], "rewrite")
+        data = {
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "delete_db"}}],
+            "web_search_options": {},
+            "tool_choice": "required",
+        }
+
+        result = await self._run_pre_call(guardrail, data, "acompletion")
+
+        assert (result["tools"], result["web_search_options"], result["tool_choice"]) == ([], {}, "required")
+
+    @pytest.mark.asyncio
+    async def test_pre_call_ignores_null_web_search_options(self) -> None:
+        guardrail = self._pre_call([], "block", "deny")
+        data = {"model": "m", "messages": [], "web_search_options": None}
+
+        assert (await self._run_pre_call(guardrail, data, "acompletion"))["web_search_options"] is None
+
+    @pytest.mark.asyncio
     async def test_pre_call_checks_and_strips_tools_loaded_in_extra_body_input(self) -> None:
         rules = [{"id": "deny_mcp", "tool_name": r"^mcp__.*$", "decision": "deny"}]
         get_weather = {"type": "function", "name": "get_weather"}

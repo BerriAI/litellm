@@ -426,8 +426,12 @@ def _responses_tool_choice_naming_litellm_web_search(kwargs: Mapping[str, object
     return _tool_choice_naming_litellm_web_search(kwargs, is_web_search_tool_responses)
 
 
-def _chat_tool_choice_naming_litellm_web_search(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+def _chat_tool_choice_naming_litellm_web_search(
+    kwargs: Mapping[str, object], custom_llm_provider: str
+) -> Mapping[str, object]:
     if _forces_responses_web_search(kwargs.get("tool_choice")):
+        if not _model_accepts_param("tool_choice", kwargs, str(kwargs.get("model")), custom_llm_provider):
+            return MappingProxyType({})
         return MappingProxyType(
             {"tool_choice": {"type": "function", "function": {"name": LITELLM_WEB_SEARCH_TOOL_NAME}}}
         )
@@ -498,13 +502,10 @@ def _deployment_drops_web_search_options(kwargs: Mapping[str, object]) -> bool:
     return isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params
 
 
-def _web_search_options_pass_the_param_check(
-    kwargs: Mapping[str, object], model: str, custom_llm_provider: str, model_info: Mapping[str, object] | None
-) -> bool:
-    if _deployment_drops_web_search_options(kwargs):
-        return False
-    if "web_search_options" in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
+def _model_accepts_param(param: str, kwargs: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    if param in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
         return True
+    model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
     resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
     deployment_base_model: Final = model_info.get("base_model") if model_info is not None else None
     supported: Final = _PARAM_NAMES.validate_python(
@@ -515,7 +516,15 @@ def _web_search_options_pass_the_param_check(
         )
         or []
     )
-    return "web_search_options" in supported
+    return param in supported
+
+
+def _web_search_options_pass_the_param_check(
+    kwargs: Mapping[str, object], model: str, custom_llm_provider: str
+) -> bool:
+    return not _deployment_drops_web_search_options(kwargs) and _model_accepts_param(
+        "web_search_options", kwargs, model, custom_llm_provider
+    )
 
 
 def _hands_the_request_to_another_model(kwargs: Mapping[str, object]) -> bool:
@@ -551,7 +560,7 @@ def _searches_through_web_search_options_on_the_responses_api(
         reasoning_summary=peek_reasoning_summary_aliases(kwargs),
         api_base=api_base,
         base_model=_optional_str(kwargs.get("base_model")),
-    ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider, model_info)
+    ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider)
 
 
 def _needs_interception_to_search_through_web_search_options(
@@ -566,9 +575,7 @@ def _needs_interception_to_search_through_web_search_options(
         or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
     ):
         return False
-    return not _web_search_options_pass_the_param_check(
-        kwargs, model, custom_llm_provider, str_keyed_mapping(kwargs.get("model_info"))
-    )
+    return not _model_accepts_param("web_search_options", kwargs, model, custom_llm_provider)
 
 
 def _requested_thinking(thinking: object) -> AnthropicThinkingParam | None:
@@ -954,7 +961,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             **kwargs,
             "tools": converted_tools,
             **(
-                _chat_tool_choice_naming_litellm_web_search(kwargs)
+                _chat_tool_choice_naming_litellm_web_search(kwargs, custom_llm_provider)
                 if call_type == CallTypes.acompletion
                 else _tool_choice_naming_litellm_web_search(kwargs, lambda tool: is_search_tool(dict(tool)))
             ),
