@@ -1,7 +1,7 @@
 use std::{borrow::Cow, fmt, ops::Range};
 
 use aho_corasick::AhoCorasick;
-use fancy_regex::{Captures, NoExpand, Regex};
+use fancy_regex::{NoExpand, Regex};
 
 pub const REDACTED: &str = "REDACTED";
 
@@ -433,7 +433,7 @@ impl fmt::Display for Redacted<'_> {
 pub struct SecretRedactor {
     patterns: Patterns,
     internal_pattern: Regex,
-    system_path_outside_a_url: Regex,
+    any_system_folder_path: Regex,
 }
 
 impl SecretRedactor {
@@ -448,17 +448,14 @@ impl SecretRedactor {
             r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:internal|local|corp|lan|intra|private)\b",
         ))
         .expect("internal detail patterns compile");
-        let system_path_outside_a_url = Regex::new(concat!(
-            r#"(?i)((?<![\w+.-])(?!file://)[a-z][\w+.-]*://(?:[^\s/\\@'"\)\]}>,]+@)?"#,
-            r#"(?!(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/)[^\s/\\@'"\)\]}>,]+"#,
-            r#"(?:[:/?#][^\s\\'"\)\]}>,]*)?)|"#,
-            r#"/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+"#,
-        ))
+        let any_system_folder_path = Regex::new(
+            r#"(?i)/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'"\)\]}>,]+"#,
+        )
         .expect("system path pattern compiles");
         Self {
             patterns,
             internal_pattern,
-            system_path_outside_a_url,
+            any_system_folder_path,
         }
     }
 
@@ -514,13 +511,8 @@ impl SecretRedactor {
         let internal =
             self.internal_pattern
                 .try_replacen(&without_secrets, 0, NoExpand(REDACTED))?;
-        self.system_path_outside_a_url
-            .try_replacen(&internal, 0, |captures: &Captures<'_, str>| {
-                captures
-                    .get(1)
-                    .map_or(REDACTED, |url| url.as_str())
-                    .to_owned()
-            })
+        self.any_system_folder_path
+            .try_replacen(&internal, 0, NoExpand(REDACTED))
             .map(|value| value.into_owned())
     }
 }
@@ -616,20 +608,30 @@ mod tests {
         "src file://localhostREDACTED"
     )]
     #[case::empty_host_after_user("clone ssh://git@/home/git/repo.git", "clone ssh://git@REDACTED")]
-    #[case::url_path_with_system_folder_is_kept(
+    #[case::url_path_with_system_folder_is_cut_as_main_does(
         "image https://example.com/app/tmp/cat.png returned 404",
-        "image https://example.com/app/tmp/cat.png returned 404"
+        "image https://example.com/appREDACTED returned 404"
     )]
+    #[case::file_url_after_escaped_newline(
+        r"upstream said\nfile://localhost/home/alice/app.py",
+        r"upstream said\nfile://localhostREDACTED"
+    )]
+    #[case::drive_letter_scheme_with_nested_folder(
+        "open D://data/home/alice/x",
+        "open D://dataREDACTED"
+    )]
+    #[case::url_with_only_a_port("call http://:8000/home/x", "call http://:8000REDACTED")]
+    #[case::dot_host("sock unix://./var/run/docker.sock", "sock unix://.REDACTED")]
     #[case::quoted_server_path(r#"File "/srv/app/main.py", line 3"#, r#"File "REDACTED", line 3"#)]
     #[case::url_path_is_kept(
-        "image https://example.com/home/cat.png returned 404",
-        "image https://example.com/home/cat.png returned 404"
+        "image https://example.com/images/cat.png returned 404",
+        "image https://example.com/images/cat.png returned 404"
     )]
     #[case::server_path_after_escaped_tab(
         r"engine crashed\n\t/usr/local/lib/python3.12/site-packages/vllm/engine/core.py:512 RuntimeError",
         r"engine crashed\n\tREDACTED RuntimeError"
     )]
-    fn redacts_server_paths_but_keeps_url_paths(#[case] input: &str, #[case] expected: &str) {
+    fn redacts_every_server_path_main_redacts(#[case] input: &str, #[case] expected: &str) {
         assert_eq!(
             SecretRedactor::new(DEFAULT_MINIMUM_CUSTOM_KEY_LENGTH)
                 .try_redact_internal(input)

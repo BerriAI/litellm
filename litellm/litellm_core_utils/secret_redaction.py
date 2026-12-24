@@ -174,19 +174,12 @@ def redact_tokens(value: str, replacement: str = REDACTED) -> str:
     return value if redacted is None else redacted
 
 
-_SYSTEM_FOLDER: Final = r"(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)"
-_SYSTEM_FOLDER_AND_REST: Final = _SYSTEM_FOLDER + r"/[^\s'\"\)\]}>,]+"
+_SYSTEM_FOLDER_AND_REST: Final = r"(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'\"\)\]}>,]+"
 _UNIX_SYSTEM_PATH: Final = (
     r"(?:(?:(?<![\w.@+~%/-])|(?<=\\[nrt]))(?:\.\.?)?/|(?:(?<=://)|(?<=:///)|(?<=[^\s:/]/))/)"
     r"(?:[\w.@+~%-]+/)*" + _SYSTEM_FOLDER_AND_REST
 )
-_URL_HOST_CHARACTER: Final = r"[^\s/\\@'\"\)\]}>,]"
-_URL_WITH_HOST: Final = (
-    r"(?<![\w+.-])(?!file://)[a-z][\w+.-]*://"
-    f"(?:{_URL_HOST_CHARACTER}+@)?(?!{_SYSTEM_FOLDER}/){_URL_HOST_CHARACTER}+"
-    r"(?:[:/?#][^\s\\'\"\)\]}>,]*)?"
-)
-_SYSTEM_PATH_OUTSIDE_A_URL_RE: Final = re.compile(f"({_URL_WITH_HOST})|/{_SYSTEM_FOLDER_AND_REST}", re.IGNORECASE)
+_ANY_SYSTEM_FOLDER_PATH_RE: Final = re.compile("/" + _SYSTEM_FOLDER_AND_REST, re.IGNORECASE)
 _WINDOWS_DRIVE_PATH: Final = r"[A-Za-z]:\\[^\s'\"\)\]}>,]+"
 _PRIVATE_OR_LOOPBACK_IPV4: Final = (
     r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b"
@@ -243,13 +236,9 @@ def _python_redact_internal_details(value: str) -> str:
     on top of redact_string(). For client-facing messages only: server logs keep this detail."""
     marker_index: Final = value.find(_TRACEBACK_MARKER)
     without_traceback: Final = value[:marker_index].rstrip() if marker_index != -1 else value
-    return _SYSTEM_PATH_OUTSIDE_A_URL_RE.sub(
-        _url_kept, _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(without_traceback))
+    return _ANY_SYSTEM_FOLDER_PATH_RE.sub(
+        REDACTED, _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(without_traceback))
     )
-
-
-def _url_kept(match: re.Match[str]) -> str:
-    return match.group() if match.start(1) != -1 else REDACTED
 
 
 def _redact_internal_segment(segment: str) -> str:

@@ -220,8 +220,8 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
     ("message", "expected"),
     [
         pytest.param(
-            "image https://example.com/home/cat.png returned 404",
-            "image https://example.com/home/cat.png returned 404",
+            "image https://example.com/images/cat.png returned 404",
+            "image https://example.com/images/cat.png returned 404",
             id="url_path_kept",
         ),
         pytest.param("failed at /home/app/keys.json", "failed at REDACTED", id="server_path_redacted"),
@@ -252,9 +252,17 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
         pytest.param("clone ssh://git@/home/git/repo.git", "clone ssh://git@REDACTED", id="empty_host_after_user"),
         pytest.param(
             "image https://example.com/app/tmp/cat.png returned 404",
-            "image https://example.com/app/tmp/cat.png returned 404",
-            id="url_path_with_system_folder_kept",
+            "image https://example.com/appREDACTED returned 404",
+            id="url_path_with_system_folder_cut_as_main_does",
         ),
+        pytest.param(
+            r"upstream said\nfile://localhost/home/alice/app.py",
+            r"upstream said\nfile://localhostREDACTED",
+            id="file_url_after_escaped_newline",
+        ),
+        pytest.param("open D://data/home/alice/x", "open D://dataREDACTED", id="drive_letter_scheme_with_nested_folder"),
+        pytest.param("call http://:8000/home/x", "call http://:8000REDACTED", id="url_with_only_a_port"),
+        pytest.param("sock unix://./var/run/docker.sock", "sock unix://.REDACTED", id="dot_host"),
         pytest.param(
             r"engine crashed\n\t/usr/local/lib/python3.12/site-packages/vllm/engine/core.py:512 RuntimeError",
             r"engine crashed\n\tREDACTED RuntimeError",
@@ -267,7 +275,7 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
         ),
     ],
 )
-def test_client_redaction_keeps_url_paths_and_scrubs_server_paths(
+def test_client_redaction_scrubs_every_server_path_main_scrubs(
     monkeypatch: pytest.MonkeyPatch, native: bool, message: str, expected: str
 ) -> None:
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
