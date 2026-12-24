@@ -71,6 +71,8 @@ FILE_LIST_CONTINUATION_CHUNK_SIZE: Final = 500
 PROVIDER_BATCH_ID_MAX_LENGTH: Final = 256
 
 BATCH_CREATE_HIDDEN_PARAM: Final = "batch_create"
+BATCH_CREATE_PROVIDER_HIDDEN_PARAM: Final = "batch_create_provider"
+BATCH_CREATE_MODEL_HIDDEN_PARAM: Final = "batch_create_model"
 LITELLM_EXECUTED_BATCH_ID_PREFIX: Final = "litellm_batch_"
 EXPLICIT_CREDENTIAL_KEYS: Final = frozenset({"api_key", "api_base", "litellm_credential_name"})
 
@@ -1152,15 +1154,22 @@ def add_deployment_model_info(
     (in-place), the way the router does for routed calls, so the completed batch is
     priced by its deployment id instead of the published model rate.
     """
-    if llm_router is None or model_id is None:
+    if model_id is None:
         return
-    deployment: Final = llm_router.registry().credentials(model_id, form="deployment")
-    if deployment is None:
+    model_info: Final = resolved_deployment_model_info(llm_router, model_id)
+    if model_info is None:
         return
     data["litellm_metadata"] = {
         **(data.get("litellm_metadata") or {}),
-        "model_info": deployment.model_info.model_dump(),
+        "model_info": model_info,
     }
+
+
+def resolved_deployment_model_info(llm_router: Optional["Router"], model_id: str) -> Mapping[str, object] | None:
+    deployment: Final = (
+        llm_router.registry().credentials(model_id, form="deployment") if llm_router is not None else None
+    )
+    return deployment.model_info.model_dump() if deployment is not None else None
 
 
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
