@@ -194,10 +194,6 @@ def _names_the_model(identity: tuple[str, ...], target: _TargetModel) -> bool:
     return _same_model_name(served, model)
 
 
-def _names_any(identity: tuple[str, ...], targets: frozenset[_TargetModel]) -> bool:
-    return any(_names_the_model(identity, target) for target in targets)
-
-
 def _target_model(alias: tuple[str, ...], target: str) -> _TargetModel:
     segments: Final = _model_segments(target)
     return _TargetModel(segments, min(_shared_tail(alias, segments), max(len(segments) - 1, 0)))
@@ -212,14 +208,11 @@ def _serves_latest_alias_target(serving: _ServingModel, model: str) -> bool:
     )
     if not identified:
         return True
-    alias: Final = _model_segments(_without_providers(model))
-    hosted: Final = (f"{provider}/{_without_providers(model)}" for provider in providers if provider is not None)
-    targets: Final = frozenset(
-        _target_model(alias, target)
-        for name in (model, *hosted)
-        if (target := _cost_map_model(name, _provider_of(name, None)))
-    )
-    return not targets or any(_names_any(identity, targets) for identity in identified)
+    target: Final = _cost_map_model(model, _provider_of(model, None))
+    if target is None:
+        return True
+    target_model: Final = _target_model(_model_segments(_without_providers(model)), target)
+    return any(_names_the_model(identity, target_model) for identity in identified)
 
 
 def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, team_id: str | None) -> tuple[str, ...]:
@@ -230,7 +223,7 @@ def latest_alias_counted_models(model: str, llm_router: RegistryReader | None, t
     caller's team model included. Limits are checked before the router picks a deployment, so a mapping with any
     deployment that serves the versioned model counts every call against it. A deployment serves the versioned
     model when the cost map cannot identify it, or when its ``base_model`` or model names the same model on any host
-    (``_names_the_model``), a host's own latest alias row included
+    (``_names_the_model``)
     """
     expanded: Final = expand_model_latest_alias(model)
     if llm_router is None or len(expanded) == 1:

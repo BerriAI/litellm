@@ -1300,3 +1300,29 @@ async def test_an_agent_team_alias_to_a_latest_name_is_checked_on_the_model_disp
         return
     with pytest.raises(ProxyException):
         await check
+
+
+def _same_alias_on_two_hosts_with_different_versions() -> tuple[str, str]:
+    by_name: Final = tuple((alias.rsplit("/", 1)[-1], alias, versioned) for alias, versioned in _cost_map_aliases())
+    for name, alias, versioned in by_name:
+        other = next(
+            (
+                other_versioned
+                for other_name, other_alias, other_versioned in by_name
+                if other_name == name
+                and other_alias != alias
+                and re.findall(r"[0-9]+", other_versioned) != re.findall(r"[0-9]+", versioned)
+            ),
+            None,
+        )
+        if other is not None:
+            return alias, other
+    pytest.skip("the cost map has no latest name that two hosts point at different versions")
+
+
+def test_a_latest_name_served_by_another_hosts_version_of_it_is_not_counted_against_its_cost_map_model() -> None:
+    alias, other_hosts_version = _same_alias_on_two_hosts_with_different_versions()
+    router: Final = litellm.Router(
+        model_list=[{"model_name": alias, "litellm_params": {"model": other_hosts_version, "api_key": "k"}}]
+    )
+    assert latest_alias_counted_models(alias, router, None) == (alias,)

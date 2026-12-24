@@ -5,6 +5,7 @@ Unit Tests for the max parallel request limiter v3 for the proxy
 import asyncio
 import base64
 import logging
+import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -3200,6 +3201,12 @@ _ANTHROPIC_SONNET: Final = expand_model_latest_alias("anthropic/claude-sonnet-la
 _DEEPSEEK_PRO: Final = expand_model_latest_alias("deepseek/deepseek-pro-latest")[-1]
 
 
+def _same_version(host_latest: str, latest: str) -> bool:
+    return re.findall(r"[0-9]+", expand_model_latest_alias(host_latest)[-1]) == re.findall(
+        r"[0-9]+", expand_model_latest_alias(latest)[-1]
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("latest", "deployment", "counted"),
@@ -3212,10 +3219,16 @@ _DEEPSEEK_PRO: Final = expand_model_latest_alias("deepseek/deepseek-pro-latest")
             id="bedrock regional model",
         ),
         pytest.param(
-            "claude-sonnet-latest", {"model": "bedrock/claude-sonnet-latest"}, True, id="bedrock latest name"
+            "claude-sonnet-latest",
+            {"model": "bedrock/claude-sonnet-latest"},
+            _same_version("bedrock/claude-sonnet-latest", "claude-sonnet-latest"),
+            id="bedrock latest name",
         ),
         pytest.param(
-            "claude-opus-latest", {"model": "databricks/claude-opus-latest"}, True, id="databricks latest name"
+            "claude-opus-latest",
+            {"model": "databricks/claude-opus-latest"},
+            _same_version("databricks/claude-opus-latest", "claude-opus-latest"),
+            id="databricks latest name",
         ),
         pytest.param(
             "gpt-mini-latest",
