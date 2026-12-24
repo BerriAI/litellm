@@ -3951,6 +3951,7 @@ dependencies = [
  "litellm-redis-store",
  "litellm-redis-testing",
  "litellm-secret-value",
+ "litellm-spend-log-row",
  "rstest",
  "serde",
  "serde_json",
