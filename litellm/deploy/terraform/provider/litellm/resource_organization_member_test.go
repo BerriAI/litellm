@@ -182,7 +182,6 @@ func TestOrganizationMemberBudgetAndEmailPayloads(t *testing.T) {
 		t.Fatalf("update should omit empty user_email, got %v", calls[0].body)
 	}
 
-	// Removing max_budget_in_organization fails instead of silently leaving the old budget on the proxy.
 	calls = nil
 	clearVals := make(map[string]cty.Value, len(attrTypes))
 	for name, ty := range attrTypes {

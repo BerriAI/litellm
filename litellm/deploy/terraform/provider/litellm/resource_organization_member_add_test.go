@@ -199,7 +199,6 @@ func TestOrganizationMemberAddBudgetPayloads(t *testing.T) {
 		t.Fatalf("expected both member_update and member_add calls, got %+v", calls)
 	}
 
-	// Removing max_budget_in_organization fails instead of silently leaving the old budget on the proxy.
 	calls = nil
 	clearCfg := terraform.NewResourceConfigRaw(map[string]interface{}{
 		"organization_id": "org-1",

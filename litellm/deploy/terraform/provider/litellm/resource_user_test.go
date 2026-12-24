@@ -302,7 +302,6 @@ func TestResourceUserUpdate_ExplicitZeroMaxParallelRequestsSendsZero(t *testing.
 		},
 	}
 
-	// Explicit 0 sends 0 rather than null.
 	diffZero := &terraform.InstanceDiff{
 		Attributes: map[string]*terraform.ResourceAttrDiff{
 			"max_parallel_requests": {Old: "5", New: "0"},
@@ -320,7 +319,6 @@ func TestResourceUserUpdate_ExplicitZeroMaxParallelRequestsSendsZero(t *testing.
 		t.Fatalf("expected max_parallel_requests=0 in update payload, got present=%v val=%#v", present, val)
 	}
 
-	// Null raw config sends null to clear.
 	updatePayload = nil
 	diffNull := &terraform.InstanceDiff{
 		Attributes: map[string]*terraform.ResourceAttrDiff{

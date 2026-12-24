@@ -1859,7 +1859,6 @@ func TestResourceKeyAllowedIPsLifecycle(t *testing.T) {
 		t.Fatalf("unrelated update sent allowed_ips = %v, want omitted", updateBodies[0]["allowed_ips"])
 	}
 
-	// Omitting allowed_ips in raw config preserves the stored allowlist and suppresses removal diff.
 	attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
 	makeRawConfig := func(allowedIPs cty.Value) cty.Value {
 		vals := make(map[string]cty.Value, len(attrTypes))
@@ -1891,7 +1890,6 @@ func TestResourceKeyAllowedIPsLifecycle(t *testing.T) {
 		t.Fatalf("omitted allowed_ips update sent allowed_ips = %v, want omitted", updateBodies[1]["allowed_ips"])
 	}
 
-	// Explicitly setting allowed_ips = [] clears the allowlist on /key/update.
 	clearData, err := schema.InternalMap(res.Schema).Data(prior, &terraform.InstanceDiff{
 		Attributes: map[string]*terraform.ResourceAttrDiff{
 			"allowed_ips.#": {Old: "2", New: "0"},

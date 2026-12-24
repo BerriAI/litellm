@@ -153,7 +153,6 @@ func TestOrganizationMaxBudgetAlertEmailsUpdateReplacesAndClearsViaV2(t *testing
 		},
 	}
 
-	// Remove threshold 80, keeping threshold 50.
 	diffDropOne := &terraform.InstanceDiff{
 		Attributes: map[string]*terraform.ResourceAttrDiff{
 			"max_budget_alert_emails": {
@@ -184,7 +183,6 @@ func TestOrganizationMaxBudgetAlertEmailsUpdateReplacesAndClearsViaV2(t *testing
 		t.Fatalf("expected threshold 50 retained, got %#v", alerts1)
 	}
 
-	// Clear all thresholds.
 	state2 := dDropOne.State()
 	diffClear := &terraform.InstanceDiff{
 		Attributes: map[string]*terraform.ResourceAttrDiff{
