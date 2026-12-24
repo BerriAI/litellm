@@ -17,7 +17,7 @@ from importlib import import_module
 import asyncio
 import json
 import copy
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from datetime import datetime
 from typing import Final, List, TypeAlias, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1114,6 +1114,69 @@ async def test_the_headers_and_timeout_a_prompt_manager_sets_reach_the_provider(
     assert (request.headers.get("x-template"), request.extensions["timeout"]["read"]) == ("on", 7.0)
 
 
+def _returns_a_timeout(params: dict[str, object]) -> dict[str, object]:
+    return {**params, "timeout": 7.0}
+
+
+_STREAMED_RESPONSE: Final = "".join(
+    f"event: {kind}\ndata: {json.dumps({'type': kind, 'response': {**_OPENAI_RESPONSE, 'status': status}})}\n\n"
+    for kind, status in (("response.created", "in_progress"), ("response.completed", "completed"))
+)
+_STREAMED_CHAT_COMPLETION: Final = (
+    "data: "
+    + json.dumps(
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1767225600,
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "14C"}, "finish_reason": "stop"}],
+        }
+    )
+    + "\n\ndata: [DONE]\n\n"
+)
+
+
+def _mock_streamed_upstream(respx_mock: respx.MockRouter, bridged: bool) -> respx.Route:
+    path, body = ("chat/completions", _STREAMED_CHAT_COMPLETION) if bridged else ("responses", _STREAMED_RESPONSE)
+    return respx_mock.post(f"https://api.openai.com/v1/{path}").mock(
+        return_value=httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+    )
+
+
+async def _drain(stream: object, is_async: bool) -> None:
+    if is_async:
+        async for _ in cast(AsyncIterator[object], stream):  # cast-ok: a streamed aresponses call returns an iterator
+            pass
+        return
+    for _ in cast(Iterator[object], stream):  # cast-ok: a streamed responses call returns an iterator
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("bridged", [False, True], ids=["native", "chat_bridge"])
+async def test_a_prompt_manager_timeout_bounds_a_streamed_call_over_the_stream_timeout_it_carries(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, bridged: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(_returns_a_timeout)])
+    upstream: Final = _mock_streamed_upstream(respx_mock, bridged)
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "openai/chat_completions/gpt-4o" if bridged else "gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "stream": True,
+        "stream_timeout": 600.0,
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    await _drain(await _send(request, is_async), is_async)
+
+    assert upstream.calls.last.request.extensions["timeout"]["read"] == 7.0
+
+
 def _writes_a_string_extra_body(params: dict[str, object]) -> dict[str, object]:
     params["extra_body"] = "not-an-object"
     return params
@@ -1191,6 +1254,37 @@ async def test_the_emulated_file_search_round_carries_what_the_prompt_manager_se
         litellm.responses(**request)
 
     assert [round_kwargs.get("max_output_tokens") for round_kwargs in rounds] == [64]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+async def test_the_emulated_file_search_round_takes_the_prompt_manager_timeout_over_the_stream_timeout(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    rounds: Final[list[dict[str, object]]] = []
+
+    async def first_round(input: object, model: str, tools: object, **kwargs: object) -> ResponsesAPIResponse:
+        rounds.append(kwargs)
+        return ResponsesAPIResponse.model_validate(_OPENAI_RESPONSE)
+
+    monkeypatch.setattr(import_module("litellm.responses.file_search.emulated_handler"), "_call_aresponses", first_round)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(_returns_a_timeout)])
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "openai/gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_weather"]}],
+        "use_chat_completions_api": True,
+        "stream_timeout": 600.0,
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    await _send(request, is_async)
+
+    assert [(round_kwargs.get("timeout"), round_kwargs.get("stream_timeout")) for round_kwargs in rounds] == [
+        (7.0, None)
+    ]
 
 
 @pytest.mark.asyncio

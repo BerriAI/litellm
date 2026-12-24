@@ -2183,8 +2183,14 @@ def responses(
         )
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
         request_extra_body: Final = _request_extra_body(extra_body, prompt_params)
+        kwargs_the_prompt_timeout_replaces: Final = (
+            frozenset(("stream_timeout",)) if prompt_params.get("timeout") is not None else frozenset(())
+        )
+        call_kwargs: Final = {
+            key: value for key, value in kwargs.items() if key not in kwargs_the_prompt_timeout_replaces
+        }
         tool_round_kwargs: Final = {
-            **{key: value for key, value in kwargs.items() if key != "prompt_id"},
+            **{key: value for key, value in call_kwargs.items() if key != "prompt_id"},
             **{key: value for key, value in prompt_params.items() if key in _PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY},
         }
         tool_round_reasoning: Final = cast(  # cast-ok: a prompt manager's reasoning arrives as a plain dict
@@ -2201,7 +2207,7 @@ def responses(
 
         from litellm.litellm_core_utils.core_helpers import attribute_or_none
 
-        litellm_params: Final = GenericLiteLLMParams(extra_headers=request_extra_headers, **kwargs)
+        litellm_params: Final = GenericLiteLLMParams(extra_headers=request_extra_headers, **call_kwargs)
         provider_headers: Final = ResponsesAPIRequestUtils.merge_provider_specific_headers(
             extra_headers=request_extra_headers,
             provider_specific_header=attribute_or_none(litellm_params, "provider_specific_header"),
@@ -2436,7 +2442,7 @@ def responses(
 
         if _bridges_to_chat_completions(responses_api_provider_config, use_chat_completions_api):
             chat_kwargs: Final = _chat_completions_bridge_kwargs(
-                kwargs,
+                call_kwargs,
                 responses_api_provider_config,
                 allowed_openai_params,
                 model,
