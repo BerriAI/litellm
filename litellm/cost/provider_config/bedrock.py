@@ -22,7 +22,6 @@ class BedrockProviderCostMapConfig(BaseProviderCostMapConfig):
 
     converse_reasoning_signer: str | None = None
     converse_supports_strict_tools: StrictBool | None = None
-    converse_supports_tool_result_status: StrictBool | None = None
     invoke_takes_openai_chat_body: StrictBool | None = None
     output_config_effort_ceiling: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
     supports_all_json_schema_keywords: StrictBool | None = None
@@ -31,6 +30,7 @@ class BedrockProviderCostMapConfig(BaseProviderCostMapConfig):
     supports_converse_cache_point: StrictBool | None = None
     supports_converse_reasoning_effort_block: StrictBool | None = None
     supports_converse_tool_result_images: StrictBool | None = None
+    supports_converse_tool_result_status: StrictBool | None = None
     supports_converse_ultrafast_service_tier: StrictBool | None = None
     supports_embedding_image_input: StrictBool | None = None
     supports_image_input: StrictBool | None = None

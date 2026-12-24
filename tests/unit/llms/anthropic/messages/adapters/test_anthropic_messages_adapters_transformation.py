@@ -8100,7 +8100,7 @@ async def test_a_failed_tool_result_reaches_a_fallback_without_a_failure_field_m
         pytest.param(
             {
                 "model": "bedrock/converse/us.anthropic.claude-haiku-5-5",
-                "model_info": {"bedrock_converse_supports_tool_result_status": False},
+                "model_info": {"bedrock_supports_converse_tool_result_status": False},
             },
             {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"},
             id="bedrock_status_turned_off_on_the_deployment",

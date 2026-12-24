@@ -1385,7 +1385,7 @@ def test_a_bedrock_tool_result_status_override_stays_on_its_own_deployment(
             {
                 "model_name": "status-isolation",
                 "litellm_params": {"model": f"bedrock/converse/{backend_model}"},
-                "model_info": {"id": "status-override-id", "bedrock_converse_supports_tool_result_status": override},
+                "model_info": {"id": "status-override-id", "bedrock_supports_converse_tool_result_status": override},
             },
             {
                 "model_name": "status-isolation",
@@ -1398,7 +1398,7 @@ def test_a_bedrock_tool_result_status_override_stays_on_its_own_deployment(
         assert _bedrock_tool_result(backend_model, {"id": "status-sibling-id"}).get("status") == sibling_status
         assert (
             _bedrock_tool_result(
-                backend_model, {"id": "status-override-id", "bedrock_converse_supports_tool_result_status": override}
+                backend_model, {"id": "status-override-id", "bedrock_supports_converse_tool_result_status": override}
             ).get("status")
             == overridden_status
         )

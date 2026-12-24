@@ -491,7 +491,7 @@ def test_bedrock_converse_resolves_tool_schema_defs_falls_back_to_the_name_for_a
 
 
 def _tool_result_status_row(flag: bool | None) -> dict[str, object]:
-    declared: Final = {} if flag is None else {"bedrock_converse_supports_tool_result_status": flag}
+    declared: Final = {} if flag is None else {"bedrock_supports_converse_tool_result_status": flag}
     return {"litellm_provider": "bedrock", "mode": "chat", "input_cost_per_token": 1e-06, **declared}
 
 
@@ -552,7 +552,7 @@ def test_a_deployment_tool_result_status_flag_wins_over_the_cost_map(
 
     assert (
         bedrock_converse_reads_tool_result_status(
-            model, None, {"bedrock_converse_supports_tool_result_status": deployment_flag}
+            model, None, {"bedrock_supports_converse_tool_result_status": deployment_flag}
         )
         is deployment_flag
     )

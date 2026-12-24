@@ -59,12 +59,12 @@ attributes! {
     audio_transcription_config: String,
     bedrock_converse_reasoning_signer: String,
     bedrock_converse_supports_strict_tools: bool,
-    bedrock_converse_supports_tool_result_status: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    bedrock_supports_converse_tool_result_status: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
     bedrock_supports_tool_call_streaming: bool,
@@ -353,7 +353,6 @@ provider_config! {
     BedrockProviderCostMapConfig {
         converse_reasoning_signer: String,
         converse_supports_strict_tools: bool,
-        converse_supports_tool_result_status: bool,
         cost_per_second: UnitPrice,
         guardrail_cost_per_unit: BTreeMap<String, UnitPrice>,
         invoke_takes_openai_chat_body: bool,
@@ -364,6 +363,7 @@ provider_config! {
         supports_converse_cache_point: bool,
         supports_converse_reasoning_effort_block: bool,
         supports_converse_tool_result_images: bool,
+        supports_converse_tool_result_status: bool,
         supports_converse_ultrafast_service_tier: bool,
         supports_embedding_image_input: bool,
         supports_image_input: bool,

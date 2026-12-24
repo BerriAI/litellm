@@ -8704,8 +8704,8 @@ def _look_up_model_info(
                 default_reasoning_effort=_model_info.get("default_reasoning_effort", None),
                 bedrock_output_config_effort_ceiling=_model_info.get("bedrock_output_config_effort_ceiling", None),
                 bedrock_converse_supports_strict_tools=_model_info.get("bedrock_converse_supports_strict_tools", None),
-                bedrock_converse_supports_tool_result_status=_model_info.get(
-                    "bedrock_converse_supports_tool_result_status", None
+                bedrock_supports_converse_tool_result_status=_model_info.get(
+                    "bedrock_supports_converse_tool_result_status", None
                 ),
                 supports_regex_lookaround=_model_info.get("supports_regex_lookaround", None),
                 supports_computer_use=_model_info.get("supports_computer_use", None),
