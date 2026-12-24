@@ -1,3 +1,4 @@
+import errno
 import functools
 import inspect
 import json
@@ -634,9 +635,20 @@ class TestOpencodeModelSync:
     def _listing(*models):
         return {"object": "list", "data": list(models)}
 
-    def _sync(self, listing, base_env=None, base_url="http://localhost:4000/", groups=()):
+    def _sync(self, listing, base_env=None, base_url="http://localhost:4000/", groups=(), resolved_config="{}"):
         captured = {}
-        env = opencode_model_sync_env(base_env or {}, base_url, "sk-key", get=_routed_get(captured, listing, groups))
+
+        def run(command, **kwargs):
+            captured["command"] = tuple(command)
+            return subprocess.CompletedProcess(command, 0, stdout=resolved_config, stderr="")
+
+        env = opencode_model_sync_env(
+            base_env if base_env is not None else {},
+            base_url,
+            "sk-key",
+            get=_routed_get(captured, listing, groups),
+            run=run,
+        )
         return captured, env
 
     def test_the_unrestricted_access_label_is_not_offered_as_a_model(self):
@@ -772,12 +784,55 @@ class TestOpencodeModelSync:
         _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": inherited})
         assert reference in env["OPENCODE_CONFIG_CONTENT"]
 
-    @pytest.mark.parametrize("blank", ["", "  "])
-    def test_blank_config_content_counts_as_unset(self, blank):
+    @pytest.mark.parametrize(
+        "content",
+        [
+            "",
+            "  ",
+            '{"enabled_providers": ["openai"]}',
+            '{"disabled_providers": ["litellm"]}',
+            '{"username": "\\u007benv:HOME}"}',
+            '{"username": "{env\\u003aHOME}"}',
+            '{"username": "{env:HOME\\u007d"}',
+            '{"compaction": {"reserved": 1e400}}',
+        ],
+    )
+    def test_inline_config_a_rewrite_would_change_or_that_turns_litellm_off_is_left_alone(self, content):
         listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
-        _, unset = self._sync(listing)
-        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": blank})
-        assert env == unset
+        captured, result = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": content})
+        assert isinstance(result, ModelSyncSkipped)
+        assert captured == {}
+
+    @pytest.mark.parametrize(
+        "resolved_config",
+        [
+            '{"provider": {"litellm": {"options": {"baseURL": "http://mine/v1"}}}}',
+            '[{"type": "document", "info": {}}, {"type": "document", "info": {"providers": {"litellm": {}}}}]',
+        ],
+    )
+    @pytest.mark.parametrize("content", ["{}", '{"skills": {}}'])
+    def test_inline_config_beside_the_users_own_litellm_provider_is_left_alone(self, resolved_config, content):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        captured, result = self._sync(
+            listing, base_env={"OPENCODE_CONFIG_CONTENT": content}, resolved_config=resolved_config
+        )
+        assert isinstance(result, ModelSyncSkipped)
+        assert captured == {"command": ("opencode", "debug", "config")}
+
+    def test_inline_config_still_gains_the_provider_when_opencode_cannot_print_its_config(self):
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": '{"skills": {}}'}, resolved_config="oops")
+        assert list(json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]) == ["litellm"]
+
+    def test_config_stays_ascii_when_the_launch_environment_cannot_carry_other_text(self, monkeypatch):
+        def ascii_only(text):
+            return text.encode("ascii")
+
+        monkeypatch.setattr(os, "fsencode", ascii_only)
+        listing = self._listing({"id": "m", "object": "model", "created": 1, "owned_by": "openai"})
+        _, env = self._sync(listing, base_env={"OPENCODE_CONFIG_CONTENT": '{"username": "caf\\u00e9"}'})
+        assert env["OPENCODE_CONFIG_CONTENT"].isascii()
+        assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["username"] == "caf\u00e9"
 
     @pytest.mark.parametrize(
         "content",
@@ -2115,6 +2170,26 @@ class TestRunAgent:
         )
         assert calls["env"]["OPENAI_API_KEY"] == "sk-key"
         assert "model_catalog_json" not in json.dumps(calls["env"])
+
+    def test_a_model_list_too_large_to_pass_on_launches_with_the_config_it_started_with(self):
+        launches = []
+
+        def launcher(path, args, env):
+            launches.append(env.get("OPENCODE_CONFIG_CONTENT"))
+            if len(launches) == 1:
+                raise OSError(errno.E2BIG, "Argument list too long")
+
+        run_agent(
+            "http://localhost:4000",
+            "sk-key",
+            ["opencode"],
+            base_env={"OPENCODE_CONFIG_CONTENT": '{"skills":{}}'},
+            sync_models=lambda *a: {"OPENCODE_CONFIG_CONTENT": '{"skills":{},"provider":{}}'},
+            which=lambda name: "/usr/local/bin/opencode",
+            verify=lambda *a: None,
+            launcher=launcher,
+        )
+        assert launches == ['{"skills":{},"provider":{}}', '{"skills":{}}']
 
     def test_synced_model_config_reaches_the_agent_alongside_profile_env(self):
         calls = {}
