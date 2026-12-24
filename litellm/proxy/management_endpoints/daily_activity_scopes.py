@@ -38,6 +38,7 @@ class EntityQuery:
 class ResolvedScope:
     scope: DailyActivityScope
     entity_metadata: Mapping[str, dict[str, object]] | None
+    view_scope: Literal["team", "own_keys"] | None = None
 
 
 Entity = Literal["user", "team", "tag", "organization", "customer", "agent"]
@@ -76,6 +77,7 @@ def _build_scope(
     exclude_entity_ids: Sequence[str],
     api_key_filter: str | Sequence[str] | None,
     entity_metadata: Mapping[str, dict[str, object]] | None,
+    view_scope: Literal["team", "own_keys"] | None = None,
 ) -> ResolvedScope:
     start_date: Final[str] = query.start_date or ""
     end_date: Final[str] = query.end_date or ""
@@ -95,6 +97,7 @@ def _build_scope(
             team_ids=query.team_ids,
         ),
         entity_metadata=entity_metadata,
+        view_scope=view_scope,
     )
 
 
@@ -138,6 +141,7 @@ async def _resolve_team(
         team_scope.exclude_team_ids or (),
         team_scope.api_key_filter,
         team_scope.team_alias_metadata,
+        view_scope=team_scope.view_scope,
     )
 
 

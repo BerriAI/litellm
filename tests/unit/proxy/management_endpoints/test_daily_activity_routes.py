@@ -1369,6 +1369,29 @@ def test_team_route_fails_closed_for_a_team_member_when_the_team_lookup_hits_a_d
     repository.aggregated.assert_not_called()
 
 
+def test_team_aggregated_route_reports_whether_totals_were_narrowed_to_the_callers_own_keys(
+    daily_activity_client: tuple[TestClient, _FakeRepository],
+) -> None:
+    """user-a is a plain member of team-a, so their team totals only cover their own keys and
+    must say so; a proxy admin sees the whole team and the response must say that instead."""
+    client, _ = daily_activity_client
+    member_headers: Final = {"x-user-role": LitellmUserRoles.INTERNAL_USER.value, "x-user-id": "user-a"}
+
+    member_response: Final = client.get(
+        "/team/daily/activity/aggregated",
+        params=_entity_params("team_ids", "team-a"),
+        headers=member_headers,
+    )
+    admin_response: Final = client.get(
+        "/team/daily/activity/aggregated", params=_entity_params("team_ids", "team-a")
+    )
+
+    assert member_response.status_code == 200, member_response.text
+    assert member_response.json()["metadata"]["scope"] == "own_keys", member_response.text
+    assert admin_response.status_code == 200, admin_response.text
+    assert admin_response.json()["metadata"]["scope"] == "team", admin_response.text
+
+
 def test_user_page_route_forwards_offset_and_limit(
     daily_activity_client: tuple[TestClient, _FakeRepository],
 ) -> None:

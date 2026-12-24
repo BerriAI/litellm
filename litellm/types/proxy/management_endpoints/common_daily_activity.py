@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from datetime import date
 from enum import Enum
+from typing import Literal
 
 from pydantic import ConfigDict, Field
 from typing_extensions import TypedDict
@@ -186,6 +187,12 @@ class DailySpendMetadata(LiteLLMBaseModel):
         description="Distinct API keys per entity over the requested range, set when the entity breakdown is "
         "included. When an entity's count exceeds api_key_limit, its api_key_breakdown lists only its keys "
         "among the top api_key_limit keys overall.",
+    )
+    scope: Literal["team", "own_keys"] | None = Field(
+        default=None,
+        exclude_if=_is_none,
+        description="Team activity only: 'team' when the totals cover every key in the requested teams, "
+        "'own_keys' when the caller lacks a team-wide view and the totals were narrowed to their own API keys.",
     )
 
 

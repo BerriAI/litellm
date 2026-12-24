@@ -7838,6 +7838,7 @@ class _TeamDailyActivityScope(NamedTuple):
     exclude_team_ids: list[str] | None  # mutable-ok: downstream daily-activity signatures take str | list unions
     team_alias_metadata: dict[str, dict[str, object]]  # mutable-ok: entity_metadata_field shape
     api_key_filter: str | list[str] | None  # mutable-ok: downstream daily-activity signatures take str | list unions
+    view_scope: Literal["team", "own_keys"]
 
 
 _EVERY_TEAM_ALIAS_SQL: Final = 'SELECT team_id, team_alias FROM "LiteLLM_TeamTable"'
@@ -7973,6 +7974,7 @@ async def resolve_team_daily_activity_scope(
         exclude_team_ids=exclude_team_ids_list,
         team_alias_metadata=team_alias_metadata,
         api_key_filter=final_api_key_filter,
+        view_scope="own_keys" if user_api_keys is not None else "team",
     )
 
 
@@ -8041,7 +8043,10 @@ async def get_team_daily_activity(
         page=page,
         page_size=page_size,
     )
-    return with_ptu_consumption(activity, llm_router, single_team_id(scope.team_ids))
+    scoped_activity: Final = activity.model_copy(
+        update={"metadata": activity.metadata.model_copy(update={"scope": scope.view_scope})}
+    )
+    return with_ptu_consumption(scoped_activity, llm_router, single_team_id(scope.team_ids))
 
 
 _MAX_AGGREGATED_RANGE_DAYS: Final = 400
@@ -8147,9 +8152,9 @@ async def get_team_spend_by_user(
     )
     scoped_team_ids: Final = tuple(scope.team_ids or ())
     if not scoped_team_ids:
-        return TeamUserSpendResponse(start_date=start_date, end_date=end_date, results=())
+        return TeamUserSpendResponse(start_date=start_date, end_date=end_date, scope=scope.view_scope, results=())
 
-    own_user_only: Final = scope.api_key_filter is not None
+    own_user_only: Final = scope.view_scope == "own_keys"
     user_param: Final = (user_api_key_dict.user_id or "",) if own_user_only else ()
     scoped_api_keys: Final = await spend_log_api_keys_for_teams(
         prisma_client, scoped_team_ids, date.fromisoformat(start_date), date.fromisoformat(end_date)
@@ -8189,7 +8194,7 @@ async def get_team_spend_by_user(
         )
         for row in rows
     )
-    return TeamUserSpendResponse(start_date=start_date, end_date=end_date, results=results)
+    return TeamUserSpendResponse(start_date=start_date, end_date=end_date, scope=scope.view_scope, results=results)
 
 
 def _team_alias_or_none(metadata: Mapping[str, object] | None) -> str | None:
