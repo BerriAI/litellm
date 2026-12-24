@@ -1262,7 +1262,7 @@ async def test_a_keyed_repeat_on_an_opt_in_cache_reuses_the_safeguards_verdict_w
         model_list=[
             {
                 "model_name": "classifier",
-                "litellm_params": {"model": "openai/classifier", "api_key": "sk-classifier-test"},
+                "litellm_params": {"model": "openai/classifier", "api_key": "<API_KEY>"},
             }
         ],
         cache_responses=True,
