@@ -5938,7 +5938,7 @@ class TestResponsesWSFirstFrameModelAuth:
         routed: Final = AsyncMock(side_effect=route_stub)
         router: Final = litellm.Router(
             model_list=[
-                {"model_name": name, "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "sk-test"}}
+                {"model_name": name, "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"}}
                 for name in ("ws-named", "ws-target")
             ]
         )
@@ -6025,7 +6025,7 @@ class TestResponsesWSFirstFrameModelAuth:
                 **{
                     **data,
                     "model": "anthropic/claude-haiku-5-5",
-                    "api_key": "sk-test",
+                    "api_key": "<API_KEY>",
                     "litellm_metadata": {"model_group": data["model"]},
                 }
             )
@@ -6038,7 +6038,7 @@ class TestResponsesWSFirstFrameModelAuth:
         monkeypatch.setattr(litellm, "aresponses", aresponses)
         router: Final = litellm.Router(
             model_list=[
-                {"model_name": name, "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "sk-test"}}
+                {"model_name": name, "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "<API_KEY>"}}
                 for name in ("ws-named", "ws-target")
             ]
         )
