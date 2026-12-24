@@ -105066,6 +105066,30 @@
             "max"
         ]
     },
+    "oathbreaker/oathbreaker-glm-5.4": {
+        "cache_read_input_token_cost": 3e-07,
+        "input_cost_per_token": 3e-06,
+        "litellm_provider": "oathbreaker",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 32768,
+        "mode": "chat",
+        "output_cost_per_token": 4e-06,
+        "source": "https://oathbreaker.ai/models/glm-5-4-abliterated",
+        "supports_adaptive_thinking": true,
+        "supports_function_calling": true,
+        "supports_legacy_thinking": true,
+        "supports_output_config": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ]
+    },
     "oathbreaker/oathbreaker-glm-5.3-flash": {
         "cache_read_input_token_cost": 5e-08,
         "input_cost_per_token": 4e-07,
