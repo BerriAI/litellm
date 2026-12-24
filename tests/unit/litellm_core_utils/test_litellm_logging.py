@@ -8608,6 +8608,27 @@ def test_logged_messages_gain_no_extra_system_entry(
     assert result == messages
 
 
+@pytest.mark.parametrize("key", ["system", "instructions", "system_instructions"])
+@pytest.mark.parametrize(
+    "prompt",
+    ["Be brief.", [{"type": "text", "text": "Be brief."}]],
+    ids=["text", "blocks"],
+)
+def test_logged_messages_carry_the_system_prompt_of_every_provider(key: str, prompt: object) -> None:
+    result: Final = StandardLoggingPayloadSetup.append_system_prompt_messages(
+        kwargs={key: prompt}, messages=[dict(_USER_TURN)]
+    )
+    assert result == [{"role": "system", "content": prompt}, dict(_USER_TURN)]
+
+
+def test_logged_messages_skip_an_empty_system_prompt_for_the_next_key() -> None:
+    result: Final = StandardLoggingPayloadSetup.append_system_prompt_messages(
+        kwargs={"system_instructions": [], "instructions": None, "system": "Be brief."},
+        messages=[dict(_USER_TURN)],
+    )
+    assert result == [{"role": "system", "content": "Be brief."}, dict(_USER_TURN)]
+
+
 def test_claude_subscription_pricing_clears_on_api_key_retry() -> None:
     logger: Final = Logging(
         model="claude-sonnet-4-5",

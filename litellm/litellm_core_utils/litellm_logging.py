@@ -508,6 +508,8 @@ def _without_logging_owned_billing_fields(request_fields: Mapping[str, object]) 
     return {key: value for key, value in request_fields.items() if key not in _LOGGING_OWNED_BILLING_FIELDS}
 
 
+_SYSTEM_PROMPT_KWARGS: Final = ("system_instructions", "instructions", "system")
+
 _UNSERIALIZABLE_METADATA_KEYS: Final[frozenset[str]] = frozenset(
     ("user_api_key_auth", "user_api_key_budget_reservation")
 )
@@ -9382,10 +9384,22 @@ class StandardLoggingPayloadSetup:
         kwargs: Mapping[str, object] | None = None, messages: _LoggedMessages | None = None
     ) -> _LoggedMessages | list[object] | None:
         """
-        Prepend the request's top-level `system` prompt, text or content blocks, to the logged messages
+        Prepend the request's top-level system prompt, text or content blocks, to the logged messages
+
+        The prompt travels under `system_instructions` (Vertex AI Gemini), `instructions` (OpenAI Responses API)
+        or `system` (Anthropic Messages API), and the first of them that holds a usable prompt wins,
+        in the same order the OpenTelemetry logger reads them.
         """
-        system: Final = kwargs.get("system") if kwargs is not None else None
-        if not isinstance(system, str) and not (isinstance(system, list) and system):
+        candidates: Final = () if kwargs is None else tuple(kwargs.get(key) for key in _SYSTEM_PROMPT_KWARGS)
+        system: Final = next(
+            (
+                candidate
+                for candidate in candidates
+                if isinstance(candidate, str) or (isinstance(candidate, list) and candidate)
+            ),
+            None,
+        )
+        if system is None:
             return messages
         system_message: Final = ChatCompletionSystemMessage(role="system", content=system)
         if messages is None:
