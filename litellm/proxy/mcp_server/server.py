@@ -121,6 +121,7 @@ from litellm.types.mcp import (
     MCPGatewaySessionsResponse,
     MCPGatewaySessionsTerminateResponse,
     MCPSpecVersion,
+    has_header,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -2273,6 +2274,29 @@ if MCP_AVAILABLE:
                             )
                         },
                     )
+                _, listed_headers = operations._prepare_mcp_server_headers(
+                    server=server,
+                    mcp_server_auth_headers=None,
+                    mcp_auth_header=None,
+                    oauth2_headers=None,
+                    raw_headers=dict(raw_headers) if raw_headers is not None else None,
+                    user_api_key_auth=user_api_key_auth,
+                )
+                # a static header of the same name replaces the caller's value on real requests, and httpx
+                # can't send a non-ASCII one, so neither may decide the test
+                caller_headers = {
+                    name: value
+                    for name, value in (listed_headers or {}).items()
+                    if value.isascii() and not has_header(server.static_headers, name)
+                }
+                if caller_headers:
+                    status_with_headers, _ = await _probe_upstream_auth(
+                        server.url or "", "", caller_headers=caller_headers
+                    )
+                    # a refusal of the caller's headers must not turn away a caller the server lets connect without
+                    # them, and a 403 carries no sign-in challenge
+                    if status_with_headers not in (401, 403):
+                        continue
                 upstream_status, upstream_www_authenticate = await _probe_upstream_auth(server.url or "", "")
                 if upstream_status == 401 and upstream_www_authenticate:
                     raise HTTPException(
@@ -2309,11 +2333,19 @@ if MCP_AVAILABLE:
             return None
         return _get_authorization_header_from_scope(scope)
 
-    _probe_start_url: Final[contextvars.ContextVar[str]] = contextvars.ContextVar("_probe_start_url", default="")
+    _probe_origin: Final[contextvars.ContextVar[tuple[str, tuple[str, ...]]]] = contextvars.ContextVar(
+        "_probe_origin", default=("", ())
+    )
 
     async def _keep_probe_on_its_origin(request: httpx.Request) -> None:
-        if not redirect_keeps_origin(_probe_start_url.get(), str(request.url)):
+        start_url, caller_header_names = _probe_origin.get()
+        if redirect_keeps_origin(start_url, str(request.url)):
+            return
+        if not should_follow_mcp_oauth_redirects():
             raise SSRFError("MCP auth probe redirects must stay on the server's origin")
+        # httpx itself drops only Authorization when a redirect changes origin
+        for name in caller_header_names:
+            request.headers.pop(name, None)
 
     def _probe_result(response: httpx.Response) -> tuple[int, str | None]:
         if response.is_redirect:
@@ -2324,6 +2356,7 @@ if MCP_AVAILABLE:
         url: str,
         auth_header: str,
         timeout: float = 5.0,
+        caller_headers: Mapping[str, str] | None = None,
     ) -> tuple[int, str | None]:
         """JSON-RPC initialize-probe the upstream URL to check whether the token is accepted.
 
@@ -2339,7 +2372,9 @@ if MCP_AVAILABLE:
         # With URL checks on, redirects are followed only while they stay on the server's origin;
         # a refused hop falls through to the fail-open path below.
         origin_guard: Final = (
-            {} if should_follow_mcp_oauth_redirects() else {"event_hooks": {"request": [_keep_probe_on_its_origin]}}
+            {}
+            if should_follow_mcp_oauth_redirects() and not caller_headers
+            else {"event_hooks": {"request": [_keep_probe_on_its_origin]}}
         )
         client: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.MCP,
@@ -2361,15 +2396,25 @@ if MCP_AVAILABLE:
         probe_headers: Final = {
             "Accept": "application/json, text/event-stream",
             **({"Authorization": auth_header} if auth_header else {}),
+            **(caller_headers or {}),
         }
-        start_token: Final = _probe_start_url.set(url)
+        origin_token: Final = _probe_origin.set((url, tuple(caller_headers or ())))
         try:
             resp: Final = await client.post(
                 url=url,
                 headers=probe_headers,
                 json=probe_payload,
                 timeout=timeout,
+                # an upstream may hold an event stream open after answering
+                stream=bool(caller_headers),
             )
+            if caller_headers:
+                with contextlib.suppress(Exception):
+                    await resp.aclose()
+                    session_id: Final[str | None] = resp.headers.get("mcp-session-id")
+                    if session_id:
+                        close_headers: Final = {**probe_headers, "Mcp-Session-Id": session_id}
+                        await asyncio.wait_for(client.delete(str(resp.url), headers=close_headers, timeout=1.0), 1.0)
             return _probe_result(resp)
         except httpx.HTTPStatusError as exc:
             # AsyncHTTPHandler.post() calls raise_for_status(); a 401/403 from
@@ -2380,7 +2425,7 @@ if MCP_AVAILABLE:
             verbose_logger.debug("_probe_upstream_auth: probe to %s failed (%s), allowing request through", url, exc)
             return 200, None
         finally:
-            _probe_start_url.reset(start_token)
+            _probe_origin.reset(origin_token)
 
     async def _check_passthrough_upstream_auth(
         scope: Scope,
@@ -2683,7 +2728,7 @@ if MCP_AVAILABLE:
     ) -> tuple[str | None, float | None]:
         """The server a call or read addressed alone with the client's own token, and how long to hold its response."""
         from litellm.proxy.mcp_server.upstream import checks_forwarded_token
-        from litellm.types.mcp import MCPTransport, has_header
+        from litellm.types.mcp import MCPTransport
 
         no_challenge: Final = (None, None)
         if not scoped_server_endpoint or mcp_servers is None or len(mcp_servers) != 1:

@@ -605,6 +605,7 @@ class LiteLLMRoutes(enum.Enum):
         "/models/{model_name:path}:countTokens",
         "/models/{model_name:path}:generateContent",
         "/models/{model_name:path}:streamGenerateContent",
+        "/v1beta/decisions",
         # Google Interactions API
         "/interactions",
         "/v1beta/interactions",
@@ -3979,6 +3980,7 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     drop_params: bool | None = Field(default=None, validation_alias=AliasChoices("drop_params", "best_effort"))
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    allowed_openai_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
     reasoning_effort: JsonValue = None

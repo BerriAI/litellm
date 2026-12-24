@@ -5500,6 +5500,7 @@ def _internal_user_check(route: str, method: str, role: LitellmUserRoles = Litel
         ("GET", "/credentials/user_connections"),
         ("POST", "/credentials/x/user_connection/start"),
         ("POST", "/credentials/x/user_connection/poll"),
+        ("POST", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/x/user_connection"),
         ("DELETE", "/credentials/a/b/user_connection"),
     ],
@@ -5515,6 +5516,7 @@ def test_internal_user_credential_connection_routes_allowed(method: str, route: 
         ("GET", "/credentials/by_name/x/user_connection"),
         ("PATCH", "/credentials/x/user_connection/start"),
         ("GET", "/credentials/x/user_connection/poll"),
+        ("GET", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/user_connections"),
         ("PATCH", "/credentials/user_connections"),
     ],
@@ -5532,6 +5534,7 @@ def test_internal_user_credential_connection_route_collisions_denied(method: str
         ("GET", "/credentials/user_connections"),
         ("POST", "/credentials/x/user_connection/start"),
         ("POST", "/credentials/x/user_connection/poll"),
+        ("POST", "/credentials/x/user_connection/claude_code"),
         ("DELETE", "/credentials/x/user_connection"),
     ],
 )
@@ -5543,6 +5546,7 @@ def test_view_only_user_denied_credential_connection_routes(method: str, route: 
 _SELF_SCOPED_CREDENTIAL_WRITES = (
     ("POST", "/credentials/x/user_connection/start"),
     ("POST", "/credentials/x/user_connection/poll"),
+    ("POST", "/credentials/x/user_connection/claude_code"),
     ("DELETE", "/credentials/x/user_connection"),
     ("POST", "/v1/mcp/server/oauth/srv-1/register"),
     ("POST", "/v1/mcp/server/srv-1/oauth-user-credential"),
@@ -5597,6 +5601,7 @@ def test_user_connection_route_registration_order_wins_over_generic_credential_r
     for method, path, expected in (
         ("DELETE", "/credentials/foo/user_connection", credential_endpoints.delete_user_connection),
         ("POST", "/credentials/foo/user_connection/start", credential_endpoints.start_user_connection),
+        ("POST", "/credentials/foo/user_connection/claude_code", credential_endpoints.claude_code_connection),
     ):
         scope = {"type": "http", "method": method, "path": path}
         match = next(
