@@ -175,7 +175,7 @@ _BEDROCK_VERSION_SUFFIX_RE: Final = re.compile(r"-v\d+(?::\d+)?$")
 _INFERENCE_PROFILE_MINOR_RE: Final = re.compile(r":\d+$")
 _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
-_EFFORT_CAPABILITY_KEYS: Final = (
+EFFORT_CAPABILITY_KEYS: Final = (
     "supports_output_config",
     *(f"supports_{level}_reasoning_effort" for level in ("low", "minimal", "medium", "high", "xhigh", "max")),
 )
@@ -1399,14 +1399,14 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         deployment: Final = deployment_model_info(litellm_params) or {}
         names: Final = tuple(dict.fromkeys((model, f"{custom_llm_provider}/{model}")))
         return (
-            any(isinstance(deployment.get(key), bool) for key in _EFFORT_CAPABILITY_KEYS)
+            any(isinstance(deployment.get(key), bool) for key in EFFORT_CAPABILITY_KEYS)
             or any(
                 AnthropicModelInfo._get_model_capability(name, key) is not None
-                for name, key in product(names, _EFFORT_CAPABILITY_KEYS)
+                for name, key in product(names, EFFORT_CAPABILITY_KEYS)
             )
             or any(
                 AnthropicModelInfo._get_provider_resolved_capability(model, key, custom_llm_provider) is not None
-                for key in _EFFORT_CAPABILITY_KEYS
+                for key in EFFORT_CAPABILITY_KEYS
             )
         )
 

@@ -2795,6 +2795,29 @@ def test_anthropic_chat_request_keeps_max_effort_on_an_adaptive_name_over_an_old
     assert result.get("output_config") == {"effort": "max"}
 
 
+@pytest.mark.parametrize(
+    ("model_info", "effort"),
+    [
+        pytest.param({"supports_output_config": True}, "low", id="output_config"),
+        pytest.param({"supports_output_config": True, "supports_xhigh_reasoning_effort": True}, "xhigh", id="xhigh"),
+    ],
+)
+def test_anthropic_chat_request_drop_params_keeps_an_effort_the_deployment_model_info_enables(
+    model_info: dict[str, object], effort: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-house-enabled",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": effort}},
+        litellm_params={"drop_params": True, "base_model": "claude-sonnet-4-6", "model_info": model_info},
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": effort}
+
+
 def test_vertex_anthropic_request_strips_an_effort_the_deployment_disables_despite_a_capable_base_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

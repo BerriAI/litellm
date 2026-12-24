@@ -148,6 +148,7 @@ from litellm.utils import (
     Usage,
     add_dummy_tool,
     any_assistant_message_has_thinking_blocks,
+    deployment_model_info,
     get_max_tokens,
     has_tool_call_blocks,
     last_assistant_with_tool_calls_has_no_thinking_blocks,
@@ -158,6 +159,7 @@ from litellm.utils import (
 )
 
 from ..common_utils import (
+    EFFORT_CAPABILITY_KEYS,
     STOP_REASON_FIELDS,
     AnthropicError,
     AnthropicModelInfo,
@@ -3304,6 +3306,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             output_config=_OUTPUT_CONFIG_ADAPTER.validate_python(output_config),
             effort_model=capability_model or model,
             drops_unsupported=drop_params and (litellm.drop_params is True or capability_model is not None),
+            litellm_params=litellm_params,
         )
         if sent is None:
             optional_params.pop("output_config", None)
@@ -3328,15 +3331,44 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             return declared
         return model if AnthropicModelInfo.is_mapped_model(model) else None
 
-    def _drops_unsupported_output_config(self, model: str, output_config: Mapping[str, object]) -> bool:
-        return any(key != "format" for key in output_config) and not self._model_supports_effort_param(
-            model, self._resolved_provider
+    def _declared_effort_flag(self, model: str, key: str, litellm_params: Mapping[str, object]) -> bool:
+        provider: Final = self._resolved_provider
+        deployment_declared: Final = (deployment_model_info(litellm_params) or {}).get(key)
+        if isinstance(deployment_declared, bool):
+            return deployment_declared
+        provider_row: Final = AnthropicModelInfo._get_model_capability(f"{provider}/{model}", key)
+        if provider_row is not None:
+            return provider_row
+        return AnthropicModelInfo._supports_model_capability(model, key, provider)
+
+    def _drops_unsupported_output_config(
+        self, model: str, output_config: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> bool:
+        return any(key != "format" for key in output_config) and not any(
+            self._declared_effort_flag(model, key, litellm_params) for key in EFFORT_CAPABILITY_KEYS
         )
 
+    def _declared_effort_gate(self, model: str, effort: str | None, litellm_params: Mapping[str, object]) -> str | None:
+        if effort == "max" and not (
+            self._declared_effort_flag(model, "supports_adaptive_thinking", litellm_params)
+            or self._declared_effort_flag(model, "supports_max_reasoning_effort", litellm_params)
+        ):
+            return f"effort='max' is not supported by this model. Got model: {model}"
+        if effort == "xhigh" and not self._declared_effort_flag(
+            model, "supports_xhigh_reasoning_effort", litellm_params
+        ):
+            return f"effort='xhigh' is not supported by this model. Got model: {model}"
+        return None
+
     def _output_config_to_send(
-        self, model: str, output_config: Mapping[str, object], effort_model: str, drops_unsupported: bool
+        self,
+        model: str,
+        output_config: Mapping[str, object],
+        effort_model: str,
+        drops_unsupported: bool,
+        litellm_params: Mapping[str, object],
     ) -> Mapping[str, object] | None:
-        if drops_unsupported and self._drops_unsupported_output_config(effort_model, output_config):
+        if drops_unsupported and self._drops_unsupported_output_config(effort_model, output_config, litellm_params):
             litellm.verbose_logger.warning(DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING, effort_model)
             preserved_format: Final = output_config.get("format")
             return None if preserved_format is None else {"format": preserved_format}
@@ -3348,7 +3380,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 model=model,
                 llm_provider=self._resolved_provider,
             )
-        gate_error: Final = self._validate_effort_for_model(effort_model, valid_effort, self._resolved_provider)
+        gate_error: Final = self._declared_effort_gate(effort_model, valid_effort, litellm_params)
         if gate_error is None:
             return output_config
         if not drops_unsupported:
