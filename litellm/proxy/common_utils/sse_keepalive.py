@@ -111,7 +111,7 @@ async def _keepalive_ping_stream(
         pending.cancel()
         with anyio.CancelScope(shield=True):
             with contextlib.suppress(BaseException):
-                await pending
+                await asyncio.wait({pending})
             await stream.aclose()
 
 
@@ -192,7 +192,7 @@ async def _keepalive_ping_byte_stream(
         pending.cancel()
         with anyio.CancelScope(shield=True):
             with contextlib.suppress(BaseException):
-                await pending
+                await asyncio.wait({pending})
             await stream.aclose()
 
 
