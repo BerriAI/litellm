@@ -1296,6 +1296,40 @@ async def test_get_cache_settings_returns_config_yaml_values_over_db_row_when_ow
 
 
 @pytest.mark.asyncio
+async def test_get_cache_settings_omits_non_ui_config_yaml_keys_such_as_redis_url() -> None:
+    from litellm.proxy.config_resolvers.settings_store import SettingsStore
+    from litellm.proxy.management_endpoints.cache_settings_endpoints import get_cache_settings
+
+    semantic_url: Final = "".join(("redis", "://:", "test-secret", "@yaml-semantic-redis:6379/0"))
+    store: Final = SettingsStore("litellm_settings")
+    store.load_yaml(
+        {
+            "cache": True,
+            "cache_params": {
+                "type": "redis-semantic",
+                "host": "yaml-semantic-redis",
+                "port": 6379,
+                "redis_url": semantic_url,
+            },
+        }
+    )
+
+    proxy_config = MagicMock()
+    proxy_config.litellm_settings = store
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", None),
+        patch("litellm.proxy.proxy_server.proxy_config", proxy_config),
+        patch("litellm.proxy.management_endpoints.cache_settings_endpoints._redis_kwargs_from_environment", return_value={}),
+    ):
+        response = await get_cache_settings(user_api_key_dict=_admin_auth())
+
+    assert "redis_url" not in response.current_values
+    assert response.current_values["host"] == "yaml-semantic-redis"
+    assert response.current_values["port"] == 6379
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("yaml_litellm_settings", "expected_key"),
     [

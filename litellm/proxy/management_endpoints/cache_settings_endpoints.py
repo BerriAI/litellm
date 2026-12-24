@@ -476,7 +476,13 @@ async def _read_effective_cache_settings(
 ) -> Mapping[str, object]:
     if CacheSettingsManager.cache_settings_owned_by_config(proxy_config.litellm_settings):
         config_cache_params: Final = proxy_config.litellm_settings.config_value("cache_params")
-        return dict(config_cache_params) if isinstance(config_cache_params, Mapping) else {}
+        if not isinstance(config_cache_params, Mapping):
+            return {}
+        return {
+            key: value
+            for key, value in config_cache_params.items()
+            if key == "type" or key in _CACHE_SETTINGS_FIELD_NAMES
+        }
     if prisma_client is None:
         return {}
     cache_config: Final = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
