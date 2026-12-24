@@ -431,18 +431,22 @@ def test_config_field_update_happy_admin(client, auth_as, mock_prisma, monkeypat
     ],
 )
 def test_config_field_update_saves_a_supported_db_objects_list_naming_each_type_the_proxy_loads(
-    client, auth_as, mock_prisma, monkeypatch, object_type
-):
+    client: TestClient,
+    auth_as: Callable[..., contextlib.AbstractContextManager],
+    mock_prisma: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    object_type: str,
+) -> None:
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
 
-    table = _install_litellm_config(mock_prisma)
+    table: Final = _install_litellm_config(mock_prisma)
     table.find_first = AsyncMock(return_value=None)
     table.upsert = AsyncMock(return_value={"param_name": "general_settings", "id": "row-1"})
     monkeypatch.setattr(ps, "prisma_client", mock_prisma)
 
     with auth_as(LitellmUserRoles.PROXY_ADMIN):
-        response = client.post(
+        response: Final = client.post(
             "/config/field/update",
             json={
                 "field_name": "supported_db_objects",
@@ -452,7 +456,7 @@ def test_config_field_update_saves_a_supported_db_objects_list_naming_each_type_
         )
 
     assert response.status_code == 200, response.text
-    saved = json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"])
+    saved: Final = json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"])
     assert saved == {"supported_db_objects": ["models", object_type]}
     monkeypatch.setattr(ps, "general_settings", saved)
     assert ps.should_load_db_object(object_type=object_type) is True
