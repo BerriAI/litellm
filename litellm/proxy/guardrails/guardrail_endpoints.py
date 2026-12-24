@@ -470,6 +470,7 @@ def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) ->
 async def list_guardrails_v2(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     let_in_by_role: _LetInByRole = False,
+    usable_only: Annotated[str | None, Query(include_in_schema=False)] = None,
 ):
     """
     List the guardrails that are available in the database using GuardrailRegistry
@@ -507,7 +508,8 @@ async def list_guardrails_v2(
     from litellm.proxy.proxy_server import prisma_client
 
     is_admin: Final = user_api_key_has_admin_view(user_api_key_dict)
-    reads_all: Final = not is_admin and may(user_api_key_dict, Permission.GUARDRAIL_READ)
+    # A picker asks for "true": what a role adds can be read, but does not run for the caller.
+    reads_all: Final = not is_admin and may(user_api_key_dict, Permission.GUARDRAIL_READ) and usable_only != "true"
 
     try:
         other_teams: Final[list[GuardrailInfoResponse]] = []  # mutable-ok: filled beside main's two lists
@@ -2626,7 +2628,6 @@ class TestCustomCodeGuardrailResponse(LiteLLMBaseModel):
     tags=["Guardrails"],
     response_model=TestCustomCodeGuardrailResponse,
 )
-@role_route(Permission.GUARDRAIL_TEST)
 async def test_custom_code_guardrail(
     request: TestCustomCodeGuardrailRequest,
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -2704,7 +2705,7 @@ async def test_custom_code_guardrail(
     ```
     """
 
-    if not may(user_api_key_dict, Permission.GUARDRAIL_TEST):
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
         raise HTTPException(
             status_code=403,
             detail="Admin access required to test custom code guardrails",
