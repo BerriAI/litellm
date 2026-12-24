@@ -2,6 +2,7 @@
 
 PARITY pairs the streamed case with its plain twin where both bill the same row."""
 
+import json
 from typing import Final, cast
 
 from integration.cost_calculation.cost_tracking_case import (
@@ -6166,8 +6167,26 @@ def _azure_gpt_6_2_sol_case(base: CostTrackingTestCase, name: str, expected: Exa
     return _azure_case_from_gpt_6_1_sol(base, name, "azure/gpt-6.2-sol", "gpt-6.2-sol-2026-11-17", expected)
 
 
+def _without_latency_checkpoint(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    usage: Final = body.get("usage")
+    if not isinstance(usage, dict):
+        return body
+    return {**body, "usage": {key: value for key, value in usage.items() if key != "latency_checkpoint"}}
+
+
+def _frame_without_latency_checkpoint(frame: str) -> str:
+    prefix: Final = "data: "
+    if not frame.startswith(prefix + "{"):
+        return frame
+    return prefix + json.dumps(_without_latency_checkpoint(json.loads(frame[len(prefix) :])))
+
+
 def _azure_gpt_6_3_astra_case(base: CostTrackingTestCase, name: str, expected: ExactExpected) -> CostTrackingTestCase:
-    return _azure_case_from_gpt_6_1_sol(base, name, "azure/gpt-6.3-astra", "gpt-6.3-astra-2026-12-11", expected)
+    case: Final = _azure_case_from_gpt_6_1_sol(base, name, "azure/gpt-6.3-astra", "gpt-6.3-astra-2026-12-11", expected)
+    if not isinstance(case.response, SseResponse):
+        return case
+    frames: Final = tuple(_frame_without_latency_checkpoint(frame) for frame in case.response.frames)
+    return case.model_copy(update={"response": case.response.model_copy(update={"frames": frames})})
 
 
 def _azure_gpt_6_1_terra_case(base: CostTrackingTestCase, name: str, expected: ExactExpected) -> CostTrackingTestCase:

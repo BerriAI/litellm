@@ -3199,7 +3199,7 @@ VERTEX_AI_CLAUDE_SONNET_5_6_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
     "vertex_ai/claude-sonnet-5-6-cache_write_5m",
     "vertex_ai/claude-sonnet-5-6",
     _vertex_claude_usage(
-        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_5m_input_tokens=27011
+        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_5m_input_tokens=27011, speed="standard"
     ),
     ExactExpected(
         spend=0.1081848, input_cost=0.1080888, output_cost=9.6e-05, prompt_tokens=27025, completion_tokens=6
@@ -3221,7 +3221,7 @@ VERTEX_AI_CLAUDE_SONNET_5_6_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
     "vertex_ai/claude-sonnet-5-6-cache_write_1h",
     "vertex_ai/claude-sonnet-5-6",
     _vertex_claude_usage(
-        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_1h_input_tokens=27011
+        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_1h_input_tokens=27011, speed="standard"
     ),
     ExactExpected(
         spend=0.1730112, input_cost=0.1729152, output_cost=9.6e-05, prompt_tokens=27025, completion_tokens=6
@@ -3268,7 +3268,7 @@ VERTEX_AI_CLAUDE_SONNET_5_6_TOOL_CALL: Final = _vertex_claude_shape_case(
     CLAUDE_SONNET_5_6_TOOL_CALL,
     "vertex_ai/claude-sonnet-5-6-tool_call",
     "vertex_ai/claude-sonnet-5-6",
-    _vertex_claude_usage(input_tokens=385, output_tokens=50),
+    _vertex_claude_usage(input_tokens=385, output_tokens=50, speed="standard"),
     ExactExpected(
         spend=0.002032, input_cost=0.001232, output_cost=0.0008, prompt_tokens=385, completion_tokens=50
     ),
@@ -3307,7 +3307,7 @@ VERTEX_AI_CLAUDE_OPUS_5_6_CACHE_WRITE_5M: Final = _vertex_claude_shape_case(
     "vertex_ai/claude-opus-5-6-cache_write_5m",
     "vertex_ai/claude-opus-5-6",
     _vertex_claude_usage(
-        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_5m_input_tokens=27011
+        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_5m_input_tokens=27011, speed="standard"
     ),
     ExactExpected(
         spend=0.2028465, input_cost=0.2026665, output_cost=0.00018, prompt_tokens=27025, completion_tokens=6
@@ -3329,7 +3329,7 @@ VERTEX_AI_CLAUDE_OPUS_5_6_CACHE_WRITE_1H: Final = _vertex_claude_shape_case(
     "vertex_ai/claude-opus-5-6-cache_write_1h",
     "vertex_ai/claude-opus-5-6",
     _vertex_claude_usage(
-        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_1h_input_tokens=27011
+        input_tokens=14, output_tokens=6, cache_creation_input_tokens=27011, ephemeral_1h_input_tokens=27011, speed="standard"
     ),
     ExactExpected(
         spend=0.324396, input_cost=0.324216, output_cost=0.00018, prompt_tokens=27025, completion_tokens=6
@@ -3376,7 +3376,7 @@ VERTEX_AI_CLAUDE_OPUS_5_6_TOOL_CALL: Final = _vertex_claude_shape_case(
     CLAUDE_OPUS_5_6_TOOL_CALL,
     "vertex_ai/claude-opus-5-6-tool_call",
     "vertex_ai/claude-opus-5-6",
-    _vertex_claude_usage(input_tokens=385, output_tokens=50),
+    _vertex_claude_usage(input_tokens=385, output_tokens=50, speed="standard"),
     ExactExpected(
         spend=0.00381, input_cost=0.00231, output_cost=0.0015, prompt_tokens=385, completion_tokens=50
     ),
