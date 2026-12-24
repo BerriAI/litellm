@@ -349,6 +349,7 @@ class IBMWatsonXMixin:
         )
 
         call_token: Final = optional_str(call_params.get("token"))
+        call_zen_api_key: Final = optional_str(call_params.get("zen_api_key"))
         token: str | None = call_token
 
         if wx_credentials is not None:
@@ -360,7 +361,7 @@ class IBMWatsonXMixin:
                     "watsonx_token", call_token
                 ),  # follow format of {provider}_token, same as azure - e.g. 'azure_ad_token=..'
             )
-        if api_key is None or not isinstance(api_key, str):
+        if not isinstance(api_key, str) and not token and call_zen_api_key is None:
             raise WatsonXAIError(
                 status_code=401,
                 message="Error: Watsonx API key not set. Set WATSONX_API_KEY in environment variables or pass in as parameter - 'api_key='.",
@@ -370,7 +371,9 @@ class IBMWatsonXMixin:
                 status_code=401,
                 message="Error: Watsonx API base not set. Set WATSONX_API_BASE in environment variables or pass in as parameter - 'api_base='.",
             )
-        return WatsonXCredentials(api_key=api_key, api_base=api_base, token=cast(str | None, token))
+        return WatsonXCredentials(
+            api_key=api_key if isinstance(api_key, str) else None, api_base=api_base, token=cast(str | None, token)
+        )
 
     def _prepare_payload(self, model: str, api_params: WatsonXAPIParams) -> dict[str, object]:
         payload: Final[dict[str, object]] = {}

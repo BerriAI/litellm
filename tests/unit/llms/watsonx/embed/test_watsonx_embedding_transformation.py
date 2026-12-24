@@ -200,6 +200,7 @@ def _iam_token_for_apikey(request: httpx.Request) -> httpx.Response:
     ("env", "call_params", "expected_authorization"),
     (
         ({"WATSONX_APIKEY": "host-apikey"}, {"token": "caller-token"}, "Bearer caller-token"),
+        ({}, {"token": "caller-token"}, "Bearer caller-token"),
         (
             {"WATSONX_APIKEY": "host-apikey", "WATSONX_TOKEN": "env-token"},
             {"api_key": "caller-apikey"},
@@ -208,7 +209,13 @@ def _iam_token_for_apikey(request: httpx.Request) -> httpx.Response:
         ({"WATSONX_APIKEY": "host-apikey", "WATSONX_TOKEN": "env-token"}, {}, "Bearer env-token"),
         ({"WATSONX_APIKEY": "host-apikey"}, {}, "Bearer iam-for-host-apikey"),
     ),
-    ids=("own token", "own api key over env token", "env token fallback", "env api key fallback"),
+    ids=(
+        "own token",
+        "own token with no api key anywhere",
+        "own api key over env token",
+        "env token fallback",
+        "env api key fallback",
+    ),
 )
 def test_watsonx_embedding_authenticates_with_the_calls_own_credential(
     monkeypatch: pytest.MonkeyPatch,

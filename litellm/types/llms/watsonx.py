@@ -10,7 +10,7 @@ class WatsonXAPIParams(TypedDict):
 
 
 class WatsonXCredentials(TypedDict):
-    api_key: str
+    api_key: str | None
     api_base: str
     token: str | None
 
