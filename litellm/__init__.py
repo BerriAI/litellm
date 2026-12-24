@@ -2004,6 +2004,9 @@ if TYPE_CHECKING:
     from .llms.databricks.decisions.transformation import (
         DatabricksDecisionsConfig as DatabricksDecisionsConfig,
     )
+    from .llms.snowflake.decisions.transformation import (
+        SnowflakeDecisionsConfig as SnowflakeDecisionsConfig,
+    )
     from .llms.hosted_vllm.decisions.transformation import (
         HostedVLLMDecisionsConfig as HostedVLLMDecisionsConfig,
     )

@@ -211,6 +211,7 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                     "StrandsDeciderDecisionsConfig",
                 ),
                 "DatabricksDecisionsConfig": (".llms.databricks.decisions.transformation", "DatabricksDecisionsConfig"),
+                "SnowflakeDecisionsConfig": (".llms.snowflake.decisions.transformation", "SnowflakeDecisionsConfig"),
                 "HostedVLLMDecisionsConfig": (
                     ".llms.hosted_vllm.decisions.transformation",
                     "HostedVLLMDecisionsConfig",
