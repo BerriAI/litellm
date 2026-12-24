@@ -769,6 +769,68 @@ async def test_background_health_check_without_redis_reuses_the_verdict_another_
     assert proxy_server.health_check_results["unhealthy_endpoints"] == []
 
 
+class _RedisHoldingAnotherPodsHealthCheck:
+    """Redis as a pod sees it when another pod probed moments ago and cached its results."""
+
+    def __init__(self, healthy_endpoints: list[dict[str, object]]) -> None:
+        self.cached: Final = {"healthy_endpoints": healthy_endpoints, "unhealthy_endpoints": [], "timestamp": 2**40}
+
+    async def async_get_cache(self, key: str, **_kwargs: object) -> dict[str, object] | None:
+        return self.cached if key == "health_check_results" else None
+
+
+@pytest.mark.asyncio
+async def test_background_health_check_with_redis_probes_the_deployments_the_other_pod_did_not_cover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proxy_server, "health_check_interval", 60)
+    monkeypatch.setattr(proxy_server, "health_check_concurrency", 1)
+    monkeypatch.setattr(proxy_server, "health_check_details", True)
+    monkeypatch.setattr(proxy_server, "use_shared_health_check", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "redis_usage_cache",
+        _RedisHoldingAnotherPodsHealthCheck(
+            [{"model": "openai/chat", "model_id": "shared-1"}, {"model": "openai/chat", "model_id": "other-pod-1"}]
+        ),
+    )
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "background_health_check_loop_active", False)
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_model_list",
+        [
+            {"model_name": "chat", "litellm_params": {"model": "openai/chat"}, "model_info": {"id": "shared-1"}},
+            {"model_name": "chat", "litellm_params": {"model": "openai/chat"}, "model_info": {"id": "this-pod-1"}},
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "health_check_results", {"healthy_endpoints": [], "unhealthy_endpoints": []})
+    probed: Final[list[object]] = []
+
+    async def _probe(
+        model_list: list[dict[str, dict[str, object]]], **_kwargs: object
+    ) -> tuple[list[object], list[object], dict[str, object]]:
+        probed.extend(deployment["model_info"]["id"] for deployment in model_list)
+        return [], [{"model": "openai/chat", "model_id": "this-pod-1", "error": "down"}], {}
+
+    monkeypatch.setattr(proxy_server, "_run_direct_health_check_with_instrumentation", _probe)
+
+    async def _stop_sleep(_seconds: float) -> NoReturn:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(proxy_server.asyncio, "sleep", _stop_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert probed == ["this-pod-1"]
+    assert proxy_server.health_check_results["healthy_endpoints"] == [{"model": "openai/chat", "model_id": "shared-1"}]
+    assert proxy_server.health_check_results["unhealthy_endpoints"] == [
+        {"model": "openai/chat", "model_id": "this-pod-1", "error": "down"}
+    ]
+
+
 @pytest.mark.asyncio
 async def test_run_background_health_check_probes_only_listed_model_groups(monkeypatch):
     monkeypatch.setattr(proxy_server, "health_check_interval", 60)

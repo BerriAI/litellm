@@ -4583,7 +4583,7 @@ async def _save_shared_health_check(
     from litellm.proxy.health_endpoints._health_endpoints import save_background_health_checks_to_db
 
     return await save_background_health_checks_to_db(
-        db, list(model_list), healthy, unhealthy, time.time(), checked_by=checked_by
+        db, list(model_list), healthy, unhealthy, time.time(), checked_by=checked_by, refresh_unchanged=True
     )
 
 
@@ -4798,6 +4798,8 @@ async def _run_background_health_check():
             lock_ttl=DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
         )
         verbose_proxy_logger.info("Initialized shared health check manager")
+    from litellm.proxy.db.postgres_shared_health_check import with_own_deployments_covered
+
     postgres_shared_health_check: Final = (
         _postgres_shared_health_check()
         if shared_health_checks_enabled() and shared_health_manager is None and prisma_client is not None
@@ -4864,18 +4866,28 @@ async def _run_background_health_check():
         details_bool = health_check_details if health_check_details is not None else True
         _hc_filter = health_check_filter_kwargs_from_general_settings(general_settings)
 
+        direct_probe = partial(
+            _run_direct_health_check_with_instrumentation,
+            details=details_bool,
+            max_concurrency=health_check_concurrency,
+            instrumentation_context=instrumentation_context,
+        )
         if shared_health_manager is not None:
             try:
                 (
                     healthy_endpoints,
                     unhealthy_endpoints,
                     _exceptions_by_model_id,
-                ) = await shared_health_manager.perform_shared_health_check(
-                    model_list=_llm_model_list,
-                    details=details_bool,
-                    max_concurrency=health_check_concurrency,
-                    router=llm_router,
-                    **_hc_filter,
+                ) = await with_own_deployments_covered(
+                    _llm_model_list,
+                    await shared_health_manager.perform_shared_health_check(
+                        model_list=_llm_model_list,
+                        details=details_bool,
+                        max_concurrency=health_check_concurrency,
+                        router=llm_router,
+                        **_hc_filter,
+                    ),
+                    direct_probe,
                 )
             except Exception as e:
                 verbose_proxy_logger.error(
@@ -4897,12 +4909,7 @@ async def _run_background_health_check():
                 prisma_client,
                 _llm_model_list,
                 details=bool(details_bool),
-                probe=partial(
-                    _run_direct_health_check_with_instrumentation,
-                    details=details_bool,
-                    max_concurrency=health_check_concurrency,
-                    instrumentation_context=instrumentation_context,
-                ),
+                probe=direct_probe,
                 save=partial(_save_shared_health_check, prisma_client, _llm_model_list),
             )
             if shared_outcome is None:

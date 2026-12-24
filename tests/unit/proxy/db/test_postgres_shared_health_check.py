@@ -10,6 +10,7 @@ from litellm.proxy.db.postgres_shared_health_check import (
     HealthCheckOutcome,
     PostgresSharedHealthCheck,
     endpoints_from_latest_checks,
+    with_own_deployments_covered,
 )
 
 if TYPE_CHECKING:
@@ -157,6 +158,46 @@ async def test_a_pod_that_loses_the_interval_probes_only_the_deployments_nobody_
     assert outcome == (
         [{"model": "openai/chat-model", "model_id": "chat-1"}],
         [{"model": "gemini/image-model", "model_id": "image-1", "error": "quota", "exception_status": 429}],
+        {},
+    )
+
+
+async def test_a_pod_that_loses_the_interval_probes_a_deployment_whose_verdict_nobody_has_confirmed_lately() -> None:
+    now: Final = datetime.now(timezone.utc)
+    database: Final = _ScriptedDatabase(
+        wins_the_run=False,
+        saved_checks=(
+            _saved_check("chat-1", "healthy", checked_at=now - timedelta(minutes=20)),
+            _saved_check(
+                "image-1", "healthy", checked_at=now - timedelta(minutes=50), updated_at=now - timedelta(seconds=30)
+            ),
+        ),
+    )
+    pod: Final = _Pod()
+    outcome: Final = await pod.cycle(database)
+
+    assert pod.probed == ("chat",)
+    assert outcome == (
+        [{"model": "gemini/image-model", "model_id": "image-1"}, {"model": "openai/chat-model", "model_id": "chat-1"}],
+        [],
+        {},
+    )
+
+
+async def test_results_shared_by_a_pod_with_other_deployments_are_narrowed_to_this_pod_and_the_rest_probed() -> None:
+    pod: Final = _Pod()
+    other_pods_results: Final[HealthCheckOutcome] = (
+        [{"model": "gemini/image-model", "model_id": "image-1"}, {"model": "openai/chat-model", "model_id": "chat-9"}],
+        [{"model": "openai/other", "model_id": "other-9", "error": "down", "exception_status": 500}],
+        {},
+    )
+
+    outcome: Final = await with_own_deployments_covered(MODEL_LIST, other_pods_results, pod.probe)
+
+    assert pod.probed == ("chat",)
+    assert outcome == (
+        [{"model": "gemini/image-model", "model_id": "image-1"}, {"model": "openai/chat-model", "model_id": "chat-1"}],
+        [],
         {},
     )
 

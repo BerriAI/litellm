@@ -1017,9 +1017,15 @@ async def _save_health_check_results_if_changed(
     latest_checks_map: Mapping[_LatestCheckKey, LatestHealthCheckRow],
     start_time: float,
     checked_by: str | None = None,
+    *,
+    refresh_unchanged: bool = False,
 ) -> bool:
     """
     Save health check results to database, but only if status changed or >1 hour since last save.
+
+    With refresh_unchanged, a row whose verdict was confirmed again gets its updated_at moved to now instead of a
+    new row, which is how pods sharing results through Postgres tell a verdict that is still being probed from one
+    nobody probes any more.
 
     OPTIMIZATION: Only saves to database if the status has changed from the last saved check.
     This dramatically reduces database writes when health status remains stable.
@@ -1037,6 +1043,7 @@ async def _save_health_check_results_if_changed(
         latest_checks_map: Latest health check per (model_id, model_name), or per model_name for rows without an id
         start_time: Start time of health check for calculating response time
         checked_by: Identifier for who/what performed the check
+        refresh_unchanged: Move updated_at to now on rows whose verdict was confirmed again
 
     Returns:
         True when every row that needed writing was written (including when nothing needed
@@ -1045,6 +1052,16 @@ async def _save_health_check_results_if_changed(
     to_write: Final = tuple(
         result for result in model_results.values() if _should_persist_health_check_result(result, latest_checks_map)
     )
+    confirmed: Final = [
+        latest_checks_map[key].health_check_id
+        for result in model_results.values()
+        if (key := _latest_check_key(result["model_id"], result["model_name"])) in latest_checks_map
+        and not _should_persist_health_check_result(result, latest_checks_map)
+    ]
+    if refresh_unchanged and confirmed:
+        await prisma_client.db.litellm_healthchecktable.update_many(
+            where={"health_check_id": {"in": confirmed}}, data={"updated_at": datetime.now(timezone.utc)}
+        )
     writes: Final = tuple(
         prisma_client.save_health_check_result(
             model_name=result["model_name"],
@@ -1070,6 +1087,8 @@ async def save_background_health_checks_to_db(
     unhealthy_endpoints: Sequence[Mapping[str, object]],
     start_time: float,
     checked_by: str | None = None,
+    *,
+    refresh_unchanged: bool = False,
 ) -> bool:
     """
     Save background health check results to database for each model.
@@ -1113,6 +1132,7 @@ async def save_background_health_checks_to_db(
             latest_checks_map,
             start_time,
             checked_by,
+            refresh_unchanged=refresh_unchanged,
         )
     except Exception as db_error:
         verbose_proxy_logger.warning("Failed to save background health checks to database: %s", db_error)

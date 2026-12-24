@@ -13,7 +13,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 BACKGROUND_HEALTH_CHECK_JOB_NAME: Final = "background_health_check"
-_STABLE_STATUS_REWRITE_SECONDS: Final = 3600
 
 Endpoints: TypeAlias = list[Mapping[str, object]]
 HealthCheckOutcome: TypeAlias = tuple[Endpoints, Endpoints, dict[str, object]]
@@ -42,13 +41,13 @@ def endpoints_from_latest_checks(
     """
     Rebuild this pod's healthy and unhealthy endpoints from the newest saved check of each deployment.
 
-    A deployment whose newest check is older than not_before, or that was never checked, is left out of both lists,
-    so a pod never routes on a verdict the fleet has stopped refreshing.
+    A deployment whose newest check was last confirmed before not_before, or that was never checked, is left out of
+    both lists, so a pod never routes on a verdict the fleet has stopped refreshing.
     """
     newest: Final[Mapping[str, LatestHealthCheckRow]] = {
         row.model_id: row
         for row in sorted(rows, key=lambda row: row.checked_at)
-        if row.model_id and row.checked_at >= not_before
+        if row.model_id and row.updated_at >= not_before
     }
     healthy: Final[Endpoints] = []
     unhealthy: Final[Endpoints] = []
@@ -67,6 +66,27 @@ def endpoints_from_latest_checks(
         else:
             unhealthy.append({**endpoint, "error": row.error_message, "exception_status": _exception_status(row)})
     return healthy, unhealthy
+
+
+async def with_own_deployments_covered(
+    model_list: Sequence[Mapping[str, object]], shared: HealthCheckOutcome, probe: Probe
+) -> HealthCheckOutcome:
+    """
+    Another pod's results narrowed to this pod's deployments, with the ones that pod did not cover probed here.
+
+    Pods can resolve the same config to different deployments, for example a per-region api_base, and a deployment
+    only this pod has would otherwise never be health checked.
+    """
+    healthy, unhealthy, exceptions = shared
+    own_ids: Final = {_deployment_id(deployment) for deployment in model_list}
+    own_healthy: Final = [endpoint for endpoint in healthy if endpoint.get("model_id") in own_ids]
+    own_unhealthy: Final = [endpoint for endpoint in unhealthy if endpoint.get("model_id") in own_ids]
+    shared_ids: Final = {endpoint.get("model_id") for endpoint in (*own_healthy, *own_unhealthy)}
+    unshared: Final = [deployment for deployment in model_list if _deployment_id(deployment) not in shared_ids]
+    if not unshared:
+        return own_healthy, own_unhealthy, exceptions
+    probed_healthy, probed_unhealthy, probed_exceptions = await probe(unshared)
+    return [*own_healthy, *probed_healthy], [*own_unhealthy, *probed_unhealthy], {**exceptions, **probed_exceptions}
 
 
 class PostgresSharedHealthCheck:
@@ -89,10 +109,13 @@ class PostgresSharedHealthCheck:
                 name=BACKGROUND_HEALTH_CHECK_JOB_NAME,
                 lock_group=BACKGROUND_HEALTH_CHECK_JOB_NAME,
                 schedule=lambda: IntervalSchedule(seconds=self._interval_seconds()),
-                lease=lambda: timedelta(seconds=max(self._interval_seconds(), DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL)),
+                lease=self._lease,
                 run=self._probe_and_save,
             )
         )
+
+    def _lease(self) -> timedelta:
+        return timedelta(seconds=max(self._interval_seconds(), DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL))
 
     @property
     def worker_id(self) -> str:
@@ -118,8 +141,8 @@ class PostgresSharedHealthCheck:
         """
         This cycle's results: probed here when this pod claimed the occurrence, otherwise read from Postgres.
 
-        A deployment with no fresh saved verdict is probed here, which covers a pod whose deployments differ from the
-        claiming pod's, for example during a rolling config change.
+        A deployment with no verdict confirmed within one interval plus one lease is probed here, which covers a pod
+        whose deployments differ from the claiming pod's.
 
         None means the saved verdicts could not be read, and the caller keeps what it already has. It never probes
         in that case, since a database outage would otherwise make every pod probe at once.
@@ -136,13 +159,8 @@ class PostgresSharedHealthCheck:
         except Exception as e:  # noqa: BLE001 - the next cycle reads again
             verbose_proxy_logger.warning("Could not read shared health check results from Postgres: %s", e)
             return None
-        max_age: Final = timedelta(seconds=_STABLE_STATUS_REWRITE_SECONDS + 2 * self._interval_seconds())
+        max_age: Final = timedelta(seconds=self._interval_seconds()) + self._lease()
         healthy, unhealthy = endpoints_from_latest_checks(
             model_list, rows, details=details, not_before=datetime.now(timezone.utc) - max_age
         )
-        shared_ids: Final = {endpoint.get("model_id") for endpoint in (*healthy, *unhealthy)}
-        unshared: Final = [deployment for deployment in model_list if _deployment_id(deployment) not in shared_ids]
-        if not unshared:
-            return healthy, unhealthy, {}
-        own_healthy, own_unhealthy, exceptions = await probe(unshared)
-        return [*healthy, *own_healthy], [*unhealthy, *own_unhealthy], exceptions
+        return await with_own_deployments_covered(model_list, (healthy, unhealthy, {}), probe)

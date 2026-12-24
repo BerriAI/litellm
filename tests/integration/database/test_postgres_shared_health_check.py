@@ -63,3 +63,30 @@ async def test_a_pod_that_loses_the_interval_reports_the_unhealthy_verdict_and_s
         [{"model": "openai/image-model", "model_id": "image-1", "error": "rate limited", "exception_status": 429}],
         {},
     )
+
+
+async def test_a_verdict_confirmed_again_is_marked_fresh_without_adding_a_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    healthy, unhealthy, _ = await _rate_limited_image_and_healthy_chat()
+    with scratch_database("shared_health_check_refresh") as url:
+        monkeypatch.setenv("DATABASE_URL", url)
+        with psycopg.connect(url, autocommit=True) as setup:
+            setup.execute(next(_MIGRATIONS.glob("*_add_health_check_table/migration.sql")).read_text())
+        async with connected_proxy_prisma(url) as pod:
+            started: Final = datetime.now(timezone.utc).timestamp()
+            first: Final = await save_background_health_checks_to_db(
+                pod, _MODEL_LIST, healthy, unhealthy, started, refresh_unchanged=True
+            )
+            with psycopg.connect(url, autocommit=True) as age:
+                age.execute("""UPDATE "LiteLLM_HealthCheckTable" SET "updated_at" = "updated_at" - interval '10 minutes'""")
+            second: Final = await save_background_health_checks_to_db(
+                pod, _MODEL_LIST, healthy, unhealthy, started, refresh_unchanged=True
+            )
+        with psycopg.connect(url, autocommit=True) as read:
+            rows: Final = read.execute(
+                """SELECT "model_id", now() - "updated_at" < interval '1 minute' FROM "LiteLLM_HealthCheckTable" ORDER BY 1"""
+            ).fetchall()
+
+    assert (first, second) == (True, True)
+    assert rows == [("chat-1", True), ("image-1", True)]
