@@ -281,31 +281,6 @@ def test_a_key_without_the_inbound_grant_cannot_attach_to_a_raw_id(
     assert connector.urls == []
 
 
-@pytest.mark.parametrize("caller", [_INBOUND_OPERATOR, _ADMIN], ids=["granted-key", "proxy-admin"])
-def test_a_granted_caller_attaches_to_a_raw_id_with_the_model_query(
-    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth
-) -> None:
-    connector: Final = _relay_through(monkeypatch, (_STARTED,), speaks_first=True)
-
-    with client_for(caller).websocket_connect("/v1/live/sessions/live_inbound/attach?model=live-group") as socket:
-        received: Final = socket.receive_text()
-
-    assert received == _STARTED
-    assert connector.urls == ["wss://api.openai.com/v1/live/sessions/live_inbound/attach"]
-    assert connector.upstream.sent == [], "an attached socket must not start the caller's session"
-
-
-def test_a_granted_caller_attaching_to_a_raw_id_without_the_model_query_is_refused(
-    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    connector: Final = _relay_through(monkeypatch, ())
-
-    code: Final = _close_code(client_for(_INBOUND_OPERATOR), "/v1/live/sessions/live_inbound/attach")
-
-    assert code == 1008
-    assert connector.urls == []
-
-
 @pytest.mark.parametrize("prefix", ["/live/sessions", "/v1/live/sessions"])
 def test_a_control_works_on_every_route_prefix(
     client_for: _ClientFor, respx_mock: respx.MockRouter, prefix: str
@@ -354,7 +329,7 @@ def test_an_accepted_call_whose_billing_cannot_join_is_hung_up_once(
     assert hangup.call_count == 1
 
 
-@pytest.mark.parametrize("action", ["reject", "hangup", "refer"])
+@pytest.mark.parametrize("action", ["reject"])
 def test_a_raw_id_without_the_model_query_is_a_400_that_says_so(client_for: _ClientFor, action: str) -> None:
     with respx.mock(assert_all_called=False) as provider:
         upstream: Final = provider.route(host="api.openai.com").mock(return_value=httpx.Response(200))
@@ -386,8 +361,6 @@ def two_deployment_group(monkeypatch: pytest.MonkeyPatch) -> None:
     [
         ("accept", "", _ACCEPT_BODY),
         ("reject", "?model=live-group", {"status_code": 486}),
-        ("refer", "?model=live-group", {"target_uri": "tel:+15550100"}),
-        ("hangup", "?model=live-group", None),
     ],
 )
 def test_a_raw_id_control_on_a_group_of_two_deployments_reaches_neither(
@@ -409,15 +382,68 @@ def test_a_raw_id_control_on_a_group_of_two_deployments_reaches_neither(
     assert started_sidebands == []
 
 
-def test_a_raw_id_attach_on_a_group_of_two_deployments_is_refused(
-    client_for: _ClientFor, two_deployment_group: None, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("caller", [_INBOUND_OPERATOR, _ADMIN], ids=["granted-key", "proxy-admin"])
+@pytest.mark.parametrize(
+    ("method", "action", "body"),
+    [
+        ("POST", "hangup", None),
+        ("POST", "refer", {"target_uri": "tel:+15550100"}),
+        ("POST", "fork", _FORK_BODY),
+        ("GET", "content", None),
+    ],
+)
+def test_a_raw_id_reaches_no_control_but_accept_and_reject(
+    client_for: _ClientFor, caller: UserAPIKeyAuth, method: str, action: str, body: object
+) -> None:
+    with respx.mock(assert_all_called=False) as provider:
+        upstream: Final = provider.route(host="api.openai.com").mock(return_value=httpx.Response(200))
+        response: Final = _call(client_for(caller), method, "live_another_keys_call", action, body, "?model=live-group")
+
+    assert response.status_code == 404, response.text
+    assert not upstream.called
+
+
+@pytest.mark.parametrize("caller", [_INBOUND_OPERATOR, _ADMIN], ids=["granted-key", "proxy-admin"])
+@pytest.mark.parametrize("action", ["attach", "fork"])
+def test_a_raw_id_opens_no_socket_to_the_provider(
+    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, action: str
 ) -> None:
     connector: Final = _relay_through(monkeypatch, (), speaks_first=True)
 
-    code: Final = _close_code(client_for(_INBOUND_OPERATOR), "/v1/live/sessions/live_inbound/attach?model=live-group")
+    code: Final = _close_code(client_for(caller), f"/v1/live/sessions/live_another_keys_call/{action}?model=live-group")
 
     assert code == 1008
     assert connector.urls == []
+
+
+def test_an_accepted_call_hands_back_a_token_only_the_accepting_key_can_use(
+    client_for: _ClientFor, started_sidebands: list[_LiveSession], respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post(f"{_UPSTREAM}/live_inbound/accept").mock(return_value=httpx.Response(200))
+    hangup: Final = respx_mock.post(f"{_UPSTREAM}/live_inbound/hangup").mock(return_value=httpx.Response(200))
+    respx_mock.get(f"{_UPSTREAM}/live_inbound/content").mock(
+        return_value=httpx.Response(200, headers={"content-type": "audio/wav"}, content=b"RIFF....WAVE")
+    )
+
+    accepted: Final = client_for(_INBOUND_OPERATOR).post(
+        "/v1/live/sessions/live_inbound/accept", json={"session": {"type": "live", "model": "live-group", "store": True}}
+    )
+    token: Final = accepted.headers["x-litellm-live-session-id"]
+    strangers_hangup: Final = client_for(_STRANGER).post(f"/v1/live/sessions/{token}/hangup")
+    strangers_hangup_reached_provider: Final = hangup.called
+    recording: Final = client_for(_INBOUND_OPERATOR).get(f"/v1/live/sessions/{token}/content")
+    owners_hangup: Final = client_for(_INBOUND_OPERATOR).post(f"/v1/live/sessions/{token}/hangup")
+
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.content == b"", "the body stays the provider's empty answer"
+    assert strangers_hangup.status_code == 404, strangers_hangup.text
+    assert not strangers_hangup_reached_provider
+    assert recording.content == b"RIFF....WAVE", "a stored inbound call's recording is reachable by its token"
+    assert owners_hangup.status_code == 200, owners_hangup.text
+    assert hangup.call_count == 1
+    assert started_sidebands == [
+        _LiveSession(session_id="live_inbound", model="live-group", deployment_id="deployment-1")
+    ]
 
 
 def test_a_granted_caller_rejects_a_raw_id_with_the_model_query(
@@ -516,38 +542,6 @@ def test_content_hands_back_the_providers_error(client_for: _ClientFor, respx_mo
     assert response.json() == {"error": {"message": "no recording"}}
 
 
-@pytest.mark.parametrize("caller", [_INBOUND_OPERATOR, _ADMIN], ids=["granted-key", "proxy-admin"])
-def test_a_granted_caller_downloads_an_inbound_calls_recording_by_its_raw_id(
-    client_for: _ClientFor, respx_mock: respx.MockRouter, caller: UserAPIKeyAuth
-) -> None:
-    recording: Final = respx_mock.get(f"{_UPSTREAM}/live_inbound/content").mock(
-        return_value=httpx.Response(200, headers={"content-type": "audio/wav"}, content=b"RIFF....WAVE")
-    )
-
-    response: Final = client_for(caller).get("/v1/live/sessions/live_inbound/content?model=live-group")
-
-    assert response.status_code == 200, response.text
-    assert response.content == b"RIFF....WAVE"
-    assert response.headers["content-type"] == "audio/wav"
-    assert recording.calls.last.request.headers["authorization"] == "Bearer sk-upstream"
-
-
-@pytest.mark.parametrize(
-    ("caller", "query"),
-    [(UserAPIKeyAuth(token="ordinary-key-hash"), "?model=live-group"), (_INBOUND_OPERATOR, "")],
-    ids=["no-grant", "no-model-query"],
-)
-def test_an_inbound_recording_stays_out_of_reach_without_the_grant_and_model(
-    client_for: _ClientFor, caller: UserAPIKeyAuth, query: str
-) -> None:
-    with respx.mock(assert_all_called=False) as provider:
-        upstream: Final = provider.route(host="api.openai.com").mock(return_value=httpx.Response(200))
-        response: Final = client_for(caller).get(f"/v1/live/sessions/live_inbound/content{query}")
-
-    assert response.status_code in (400, 404), response.text
-    assert not upstream.called
-
-
 class _TrackedRecording(httpx.AsyncByteStream):
     def __init__(self) -> None:
         self.chunks_read = 0
@@ -609,25 +603,40 @@ def test_a_fork_gets_a_new_token_is_billed_and_sends_no_model_to_the_provider(
     assert started_sidebands == [forked]
 
 
-def test_a_granted_caller_forks_an_inbound_call_by_its_raw_id_and_owns_the_fork(
-    client_for: _ClientFor, started_sidebands: list[_LiveSession], respx_mock: respx.MockRouter
+@pytest.mark.parametrize(("spend", "refused"), [(0.5, False), (1.0, True)], ids=["under-budget", "at-budget"])
+def test_a_fork_is_refused_once_its_model_is_at_the_keys_model_budget(
+    client_for: _ClientFor,
+    started_sidebands: list[_LiveSession],
+    respx_mock: respx.MockRouter,
+    spend: float,
+    refused: bool,
 ) -> None:
-    respx_mock.post(f"{_UPSTREAM}/live_inbound/fork").mock(
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import Litellm_EntityType
+    from litellm.proxy.hooks.model_max_budget_limiter import model_budget_spend_cache_key
+
+    fork: Final = respx_mock.post(f"{_UPSTREAM}/live_upstream/fork").mock(
         return_value=httpx.Response(
             201, json={"session": {"id": "live_forked"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
         )
     )
-
-    response: Final = client_for(_INBOUND_OPERATOR).post(
-        "/v1/live/sessions/live_inbound/fork?model=live-group", json=_FORK_BODY
+    owner: Final = _OWNER.model_copy(
+        update={"model_max_budget": {"live-group": {"budget_limit": 1.0, "time_period": "1d"}}}
     )
+    spend_key: Final = model_budget_spend_cache_key(
+        entity_type=Litellm_EntityType.KEY, entity_id=owner.token, budget_model="live-group", budget_duration="1d"
+    )
+    proxy_server.model_max_budget_limiter.dual_cache.set_cache(spend_key, spend)
+    try:
+        response: Final = client_for(owner).post(
+            f"/v1/live/sessions/{_session_token(_SESSION, owner, stored=True)}/fork", json=_FORK_BODY
+        )
+    finally:
+        proxy_server.model_max_budget_limiter.dual_cache.delete_cache(spend_key)
 
-    forked: Final = _LiveSession(session_id="live_forked", model="live-group", deployment_id="deployment-1")
-    assert response.status_code == 201, response.text
-    opened: Final = _usable_session(response.json()["session"]["id"], _INBOUND_OPERATOR, retained=False)
-    assert opened is not None
-    assert opened.session == forked
-    assert started_sidebands == [forked]
+    assert (response.status_code == 400) is refused, response.text
+    assert fork.called is not refused
+    assert (started_sidebands == []) is refused
 
 
 def test_a_fork_cannot_move_to_another_model_group(
@@ -658,7 +667,7 @@ def test_a_websocket_session_without_store_keeps_every_frame_byte_identical(
     assert received == (_STARTED, _RINGING)
 
 
-def test_a_stored_websocket_session_shows_a_token_for_its_id_in_every_frame(
+def test_a_stored_websocket_session_keeps_the_providers_id_and_adds_its_token_on_start_only(
     client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _relay_through(monkeypatch, (_STARTED, _RINGING))
@@ -666,15 +675,14 @@ def test_a_stored_websocket_session_shows_a_token_for_its_id_in_every_frame(
     with client_for(_OWNER).websocket_connect("/v1/live/sessions") as socket:
         socket.send_json({"type": "session.start", "session": {"model": "live-group", "store": True}})
         started: Final = socket.receive_json()
-        ringing: Final = socket.receive_json()
+        ringing: Final = socket.receive_text()
 
-    token: Final = started["session"]["id"]
-    opened: Final = _usable_session(token, _OWNER, retained=True)
+    assert started["session"]["id"] == "live_primary"
+    opened: Final = _usable_session(started["session"]["litellm_session_id"], _OWNER, retained=True)
     assert opened is not None
     assert opened.session == _LiveSession(session_id="live_primary", model="live-group", deployment_id="deployment-1")
     assert opened.retained_until is not None
-    assert ringing["session_id"] == token
-    assert ringing["item_id"] == "live_primary_item", "a different id that contains this one must stay as it is"
+    assert ringing == _RINGING, "every frame after session.started reaches the client exactly as the provider sent it"
 
 
 @pytest.mark.parametrize(
@@ -698,7 +706,8 @@ def test_a_socket_fork_relays_to_the_source_and_keeps_storage_as_asked(
 
     assert connector.urls == ["wss://api.openai.com/v1/live/sessions/live_upstream/fork"]
     assert json.loads(connector.upstream.sent[0]) == {"type": "session.start", "session": overrides}
-    assert (started["session"]["id"] != "live_primary") is keeps_token
+    assert started["session"]["id"] == "live_primary"
+    assert ("litellm_session_id" in started["session"]) is keeps_token
 
 
 @pytest.mark.parametrize(
@@ -723,38 +732,6 @@ def test_a_socket_fork_refuses_a_bad_first_frame(
     assert connector.urls == []
 
 
-def test_a_granted_caller_forks_an_inbound_call_over_a_socket_by_its_raw_id(
-    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    connector: Final = _relay_through(monkeypatch, (_STARTED,))
-
-    with client_for(_INBOUND_OPERATOR).websocket_connect(
-        "/v1/live/sessions/live_inbound/fork?model=live-group"
-    ) as socket:
-        socket.send_json({"type": "session.start", "session": {}})
-        started: Final = socket.receive_json()
-
-    assert connector.urls == ["wss://api.openai.com/v1/live/sessions/live_inbound/fork"]
-    assert started["type"] == "session.started"
-
-
-@pytest.mark.parametrize(
-    ("caller", "path"),
-    [
-        (UserAPIKeyAuth(token="ordinary-key-hash"), "/v1/live/sessions/live_inbound/fork?model=live-group"),
-        (_INBOUND_OPERATOR, "/v1/live/sessions/live_inbound/fork"),
-    ],
-    ids=["no-grant", "no-model-query"],
-)
-def test_a_socket_fork_of_a_raw_id_without_the_grant_and_model_never_opens_upstream(
-    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, path: str
-) -> None:
-    connector: Final = _relay_through(monkeypatch, (), speaks_first=True)
-
-    assert _close_code(client_for(caller), path) == 1008
-    assert connector.urls == []
-
-
 def test_a_socket_fork_with_a_foreign_token_never_opens_upstream(
     client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -763,3 +740,31 @@ def test_a_socket_fork_with_a_foreign_token_never_opens_upstream(
 
     assert _close_code(client_for(_OWNER), f"/v1/live/sessions/{token}/fork") == 1008
     assert connector.urls == []
+
+
+def test_a_stored_websocket_sessions_token_names_the_deployment_its_tags_route_to(
+    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    tagged: Final = [  # mutable-ok: Router takes a list of deployments
+        {
+            "model_name": "live-group",
+            "litellm_params": {"model": "openai/gpt-live-1", "api_key": f"sk-{region}", "tags": [region]},
+            "model_info": {"id": f"deployment-{region}"},
+        }
+        for region in ("us", "eu")
+    ]
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=tagged, enable_tag_filtering=True))
+    monkeypatch.setattr(proxy_server, "llm_model_list", tagged)
+
+    def _token_deployment() -> str:
+        _relay_through(monkeypatch, (_STARTED,))
+        with client_for(_OWNER).websocket_connect("/v1/live/sessions", headers={"x-litellm-tags": "eu"}) as socket:
+            socket.send_json({"type": "session.start", "session": {"model": "live-group", "store": True}})
+            started: Final = socket.receive_json()
+        opened: Final = _usable_session(started["session"]["litellm_session_id"], _OWNER, retained=True)
+        assert opened is not None
+        return opened.session.deployment_id
+
+    assert {_token_deployment() for _ in range(8)} == {"deployment-eu"}

@@ -143,13 +143,9 @@ class TestExistingRouteResolutionUnchanged:
 
 
 @pytest.mark.parametrize("prefix", ["/live/sessions", "/v1/live/sessions"])
-@pytest.mark.parametrize(
-    ("action", "expected"),
-    [("accept", [CallTypes.arealtime]), ("fork", [CallTypes.arealtime]), ("hangup", None), ("content", None)],
-)
-def test_live_session_controls_that_start_a_session_log_as_realtime(
-    prefix: str, action: str, expected: list[CallTypes] | None
-) -> None:
+@pytest.mark.parametrize("action", ["accept", "reject", "refer", "hangup", "fork", "content", "attach"])
+def test_every_live_session_control_logs_as_realtime_never_as_its_url(prefix: str, action: str) -> None:
     call_types: Final = get_call_types_for_route(f"{prefix}/live_u7_abc/{action}")
 
-    assert (None if call_types is None else list(call_types)) == expected
+    assert call_types is not None
+    assert list(call_types) == [CallTypes.arealtime]

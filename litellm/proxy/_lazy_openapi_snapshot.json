@@ -26814,7 +26814,7 @@
     "paths": {
       "/v1/live/sessions/{session_id}/accept": {
         "post": {
-          "description": "Accept an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control.",
+          "description": "Accept an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control.\nThe `x-litellm-live-session-id` response header carries the session token the call's other controls take.",
           "operationId": "accept_live_session_v1_live_sessions__session_id__accept_post",
           "parameters": [
             {
@@ -26904,7 +26904,7 @@
       },
       "/v1/live/sessions/{session_id}/content": {
         "get": {
-          "description": "Stream a stored session's recording. Takes the session token, or a raw id with inbound control and `?model=`.",
+          "description": "Stream a stored session's recording by its proxy session token.",
           "operationId": "download_live_session_content_v1_live_sessions__session_id__content_get",
           "parameters": [
             {
@@ -27052,7 +27052,7 @@
       },
       "/v1/live/sessions/{session_id}/hangup": {
         "post": {
-          "description": "End a call. Takes the proxy session token, or a raw id with inbound control and `?model=`.",
+          "description": "End a call by its proxy session token.",
           "operationId": "hangup_live_session_v1_live_sessions__session_id__hangup_post",
           "parameters": [
             {
@@ -27111,7 +27111,7 @@
       },
       "/v1/live/sessions/{session_id}/refer": {
         "post": {
-          "description": "Transfer a SIP call. Takes the proxy session token, or a raw id with inbound control and `?model=`.",
+          "description": "Transfer a SIP call by its proxy session token.",
           "operationId": "refer_live_session_v1_live_sessions__session_id__refer_post",
           "parameters": [
             {
@@ -27182,7 +27182,7 @@
       },
       "/v1/live/sessions/{session_id}/reject": {
         "post": {
-          "description": "Reject an inbound call. A raw `live_...` id needs inbound control and a `?model=` query parameter.",
+          "description": "Reject an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control.",
           "operationId": "reject_live_session_v1_live_sessions__session_id__reject_post",
           "parameters": [
             {
@@ -27192,6 +27192,24 @@
               "schema": {
                 "title": "Session Id",
                 "type": "string"
+              }
+            },
+            {
+              "description": "The model group whose one deployment received the inbound call",
+              "in": "query",
+              "name": "model",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model group whose one deployment received the inbound call",
+                "title": "Model"
               }
             }
           ],
@@ -27389,7 +27407,7 @@
       },
       "/v1/live/sessions/{session_id}/accept": {
         "post": {
-          "description": "Accept an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control.",
+          "description": "Accept an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control.\nThe `x-litellm-live-session-id` response header carries the session token the call's other controls take.",
           "operationId": "accept_live_session_v1_live_sessions__session_id__accept_post_2",
           "parameters": [
             {
@@ -27479,7 +27497,7 @@
       },
       "/v1/live/sessions/{session_id}/content": {
         "get": {
-          "description": "Stream a stored session's recording. Takes the session token, or a raw id with inbound control and `?model=`.",
+          "description": "Stream a stored session's recording by its proxy session token.",
           "operationId": "download_live_session_content_v1_live_sessions__session_id__content_get_2",
           "parameters": [
             {
@@ -27627,7 +27645,7 @@
       },
       "/v1/live/sessions/{session_id}/hangup": {
         "post": {
-          "description": "End a call. Takes the proxy session token, or a raw id with inbound control and `?model=`.",
+          "description": "End a call by its proxy session token.",
           "operationId": "hangup_live_session_v1_live_sessions__session_id__hangup_post_2",
           "parameters": [
             {
@@ -27686,7 +27704,7 @@
       },
       "/v1/live/sessions/{session_id}/refer": {
         "post": {
-          "description": "Transfer a SIP call. Takes the proxy session token, or a raw id with inbound control and `?model=`.",
+          "description": "Transfer a SIP call by its proxy session token.",
           "operationId": "refer_live_session_v1_live_sessions__session_id__refer_post_2",
           "parameters": [
             {
@@ -27757,7 +27775,7 @@
       },
       "/v1/live/sessions/{session_id}/reject": {
         "post": {
-          "description": "Reject an inbound call. A raw `live_...` id needs inbound control and a `?model=` query parameter.",
+          "description": "Reject an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control.",
           "operationId": "reject_live_session_v1_live_sessions__session_id__reject_post_2",
           "parameters": [
             {
@@ -27767,6 +27785,24 @@
               "schema": {
                 "title": "Session Id",
                 "type": "string"
+              }
+            },
+            {
+              "description": "The model group whose one deployment received the inbound call",
+              "in": "query",
+              "name": "model",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The model group whose one deployment received the inbound call",
+                "title": "Model"
               }
             }
           ],

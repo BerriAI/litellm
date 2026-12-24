@@ -236,11 +236,14 @@ def _provider_content_type(headers: Mapping[str, str], default: str) -> str:
     return default if content_type is None else content_type
 
 
-def _provider_answer(response: httpx.Response, sent_body: Mapping[str, object] | None) -> Response:
+def _provider_answer(
+    response: httpx.Response, sent_body: Mapping[str, object] | None, headers: Mapping[str, str] | None = None
+) -> Response:
     return Response(
         content=_without_secret(response.content, _trunk_password(sent_body)),
         status_code=response.status_code,
         media_type=_provider_content_type(response.headers, "application/json"),
+        headers=None if headers is None else dict(headers),
     )
 
 

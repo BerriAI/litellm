@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Annotated, Final
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, WebSocket
 from fastapi import status as http_status
 from starlette.datastructures import URL, Headers
 from starlette.responses import StreamingResponse
@@ -25,6 +25,7 @@ from litellm.proxy.realtime_endpoints.live_delegation import (
     authorize_live_delegation,
     deployment_delegation,
     live_client_frame,
+    refuse_model_over_budget,
 )
 from litellm.proxy.realtime_endpoints.live_endpoints import (
     _admit_session,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
@@ -40,6 +41,7 @@ from litellm.proxy.realtime_endpoints.live_endpoints import (
     _requested_session,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _resolved_deployment,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _ResolvedDeployment,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
+    _routing_data,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _session_action_path,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _session_token,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
     _tokenized_answer,  # pyright: ignore[reportPrivateUsage]  # one Live feature split across two modules
@@ -64,6 +66,9 @@ _UNKNOWN_SESSION_DETAIL: Final = "Session not found"
 _UNKNOWN_SESSION_REASON: Final = "Unknown session"
 _RAW_ID_NEEDS_MODEL: Final = "A raw session id needs the model query parameter"
 _INBOUND_NEEDS_ONE_DEPLOYMENT: Final = "An inbound call needs a model group with exactly one OpenAI or Azure deployment"
+_INBOUND_MODEL_QUERY: Final = "The model group whose one deployment received the inbound call"
+LIVE_SESSION_ID_HEADER: Final = "x-litellm-live-session-id"
+LIVE_SESSION_ID_FIELD: Final = "litellm_session_id"
 _INVALID_FORK_START: Final = (
     "First message must be a session.start JSON object whose session.model, if set, is the source session's model"
 )
@@ -163,10 +168,9 @@ async def _resolved_inbound_deployment(model: str, caller: UserAPIKeyAuth) -> _R
     return resolved
 
 
-async def _inbound_target(request: Request, session_id: str, caller: UserAPIKeyAuth) -> _ControlTarget:
+async def _inbound_target(session_id: str, model: str | None, caller: UserAPIKeyAuth) -> _ControlTarget:
     if _RAW_SESSION_ID.fullmatch(session_id) is None or not _holds_inbound_grant(caller):
         raise _unknown_session()
-    model: Final = request.query_params.get("model")
     if not model:
         raise HTTPException(status_code=http_status.HTTP_400_BAD_REQUEST, detail=_RAW_ID_NEEDS_MODEL)
     await _authorize_session_model(model, caller)
@@ -178,14 +182,18 @@ async def _inbound_target(request: Request, session_id: str, caller: UserAPIKeyA
     )
 
 
-async def _call_target(request: Request, session_id: str, caller: UserAPIKeyAuth, action: str) -> _ControlTarget:
+async def _call_target(session_id: str, caller: UserAPIKeyAuth, action: str) -> _ControlTarget:
     owned: Final = await _owned_target(session_id, caller, retained=False, needs_model_access=action != "hangup")
-    return owned if owned is not None else await _inbound_target(request, session_id, caller)
+    if owned is None:
+        raise _unknown_session()
+    return owned
 
 
-async def _stored_target(request: Request, session_id: str, caller: UserAPIKeyAuth) -> _ControlTarget:
+async def _stored_target(session_id: str, caller: UserAPIKeyAuth) -> _ControlTarget:
     owned: Final = await _owned_target(session_id, caller, retained=True)
-    return owned if owned is not None else await _inbound_target(request, session_id, caller)
+    if owned is None:
+        raise _unknown_session()
+    return owned
 
 
 async def _optional_json_body(request: Request) -> Mapping[str, object] | None:
@@ -200,8 +208,7 @@ async def _optional_json_body(request: Request) -> Mapping[str, object] | None:
     return body
 
 
-async def _forward_call_control(request: Request, session_id: str, caller: UserAPIKeyAuth, action: str) -> Response:
-    target: Final = await _call_target(request, session_id, caller, action)
+async def _forward_call_control(request: Request, target: _ControlTarget, action: str) -> Response:
     body: Final = await _optional_json_body(request)
     answer: Final = await _post_session(
         target.deployment.upstream, body, _session_action_path(target.session.session_id, action)
@@ -239,20 +246,23 @@ class _UpstreamRecording(StreamingResponse):
             await self._upstream.aclose()
 
 
-def _started_session_id(frame: str) -> str | None:
+def _with_session_token(frame: str, mint_token: Callable[[str], str]) -> str | None:
+    """The `session.started` frame with the proxy's session token added beside the provider's own id, else None."""
     event: Final = loads_json_object(frame)
     if event is None or event.get("type") != "session.started":
         return None
     session: Final = as_str_mapping(event.get("session"))
     session_id: Final = None if session is None else session.get("id")
-    return session_id if isinstance(session_id, str) and session_id else None
+    if session is None or not isinstance(session_id, str) or not session_id:
+        return None
+    return json.dumps({**event, "session": {**session, LIVE_SESSION_ID_FIELD: mint_token(session_id)}})
 
 
 class _StoredSessionSocket:
     def __init__(self, client: WebSocket, mint_token: Callable[[str], str]) -> None:
         self._client: Final = client
         self._mint_token: Final = mint_token
-        self._id_and_token: tuple[str, str] | None = None
+        self._token_sent = False
 
     @property
     def scope(self) -> Scope:
@@ -270,19 +280,13 @@ class _StoredSessionSocket:
         return await self._client.receive_text()
 
     async def send_text(self, data: str) -> None:
-        await self._client.send_text(self._with_token(data))
+        tokened: Final = None if self._token_sent else _with_session_token(data, self._mint_token)
+        if tokened is not None:
+            self._token_sent = True
+        await self._client.send_text(data if tokened is None else tokened)
 
     async def close(self, code: int = 1000, reason: str | None = None) -> None:
         await self._client.close(code=code, reason=reason)
-
-    def _with_token(self, frame: str) -> str:
-        if self._id_and_token is None:
-            session_id: Final = _started_session_id(frame)
-            if session_id is None:
-                return frame
-            self._id_and_token = (session_id, self._mint_token(session_id))
-        provider_id, token = self._id_and_token
-        return frame.replace(json.dumps(provider_id), json.dumps(token))
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,9 +317,10 @@ async def stored_session_relay(
     session: Final = as_str_mapping(session_start.get("session"))
     if session is None or session.get("store") is not True:
         return None
-    deployment_id: Final = await _serving_deployment_id(
-        llm_router, model, {"litellm_metadata": {"user_api_key_team_id": caller.team_id}}
+    routing: Final = await _routing_data(
+        Request(scope={**websocket.scope, "type": "http", "method": "GET"}), caller, model
     )
+    deployment_id: Final = await _serving_deployment_id(llm_router, model, routing)
     if deployment_id is None:
         return None
     return StoredSessionRelay(
@@ -344,23 +349,9 @@ async def _accept_or_refuse(websocket: WebSocket, caller: UserAPIKeyAuth, refusa
     return False
 
 
-def _attach_target(websocket: WebSocket, session_id: str, caller: UserAPIKeyAuth) -> _LiveSession | str:
+def _attach_target(session_id: str, caller: UserAPIKeyAuth) -> _LiveSession | str:
     owned: Final = _attachable_session(session_id, caller)
-    return owned if owned is not None else _inbound_socket_target(websocket, session_id, caller)
-
-
-def _inbound_socket_target(websocket: WebSocket, session_id: str, caller: UserAPIKeyAuth) -> _LiveSession | str:
-    if _RAW_SESSION_ID.fullmatch(session_id) is None or not _holds_inbound_grant(caller):
-        return _UNKNOWN_SESSION_REASON
-    model: Final = websocket.query_params.get("model")
-    if not model:
-        return _RAW_ID_NEEDS_MODEL
-    deployment: Final = _inbound_deployment(model, caller)
-    model_info: Final = None if deployment is None else as_str_mapping(deployment.get("model_info"))
-    deployment_id: Final = None if model_info is None else model_info.get("id")
-    if not isinstance(deployment_id, str) or not deployment_id:
-        return _INBOUND_NEEDS_ONE_DEPLOYMENT
-    return _LiveSession(session_id=session_id, model=model, deployment_id=deployment_id)
+    return owned if owned is not None else _UNKNOWN_SESSION_REASON
 
 
 def _fork_session_start(first_message: str, source_model: str) -> Mapping[str, object] | None:
@@ -385,7 +376,8 @@ async def accept_live_session(
     request: Request,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> Response:
-    """Accept an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control."""
+    """Accept an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control.
+    The `x-litellm-live-session-id` response header carries the session token the call's other controls take."""
     if _RAW_SESSION_ID.fullmatch(session_id) is None or not _holds_inbound_grant(user_api_key_dict):
         raise _unknown_session()
     requested: Final = await _requested_session(request)
@@ -407,14 +399,16 @@ async def accept_live_session(
     )
     if not answer.is_success:
         return _provider_answer(answer, body)
+    accepted: Final = _LiveSession(session_id=session_id, model=model, deployment_id=deployment.deployment_id)
+    stored: Final = session.get("store") is True
     refusal: Final = await _refusal_unless_metered(
-        _LiveSession(session_id=session_id, model=model, deployment_id=deployment.deployment_id),
-        deployment.upstream,
-        user_api_key_dict,
-        call_is_live=True,
-        stored=session.get("store") is True,
+        accepted, deployment.upstream, user_api_key_dict, call_is_live=True, stored=stored
     )
-    return refusal if refusal is not None else _provider_answer(answer, body)
+    if refusal is not None:
+        return refusal
+    return _provider_answer(
+        answer, body, {LIVE_SESSION_ID_HEADER: _session_token(accepted, user_api_key_dict, stored=stored)}
+    )
 
 
 @router.post(
@@ -428,9 +422,10 @@ async def reject_live_session(
     session_id: str,
     request: Request,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    model: Annotated[str | None, Query(description=_INBOUND_MODEL_QUERY)] = None,
 ) -> Response:
-    """Reject an inbound call. A raw `live_...` id needs inbound control and a `?model=` query parameter."""
-    return await _forward_call_control(request, session_id, user_api_key_dict, "reject")
+    """Reject an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control."""
+    return await _forward_call_control(request, await _inbound_target(session_id, model, user_api_key_dict), "reject")
 
 
 @router.post(
@@ -445,8 +440,8 @@ async def refer_live_session(
     request: Request,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> Response:
-    """Transfer a SIP call. Takes the proxy session token, or a raw id with inbound control and `?model=`."""
-    return await _forward_call_control(request, session_id, user_api_key_dict, "refer")
+    """Transfer a SIP call by its proxy session token."""
+    return await _forward_call_control(request, await _call_target(session_id, user_api_key_dict, "refer"), "refer")
 
 
 @router.post(
@@ -461,8 +456,8 @@ async def hangup_live_session(
     request: Request,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> Response:
-    """End a call. Takes the proxy session token, or a raw id with inbound control and `?model=`."""
-    return await _forward_call_control(request, session_id, user_api_key_dict, "hangup")
+    """End a call by its proxy session token."""
+    return await _forward_call_control(request, await _call_target(session_id, user_api_key_dict, "hangup"), "hangup")
 
 
 @router.post(
@@ -479,7 +474,8 @@ async def fork_live_session(
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> Response:
     """Start a new session from a stored one over WebRTC. The answer carries a new session token and is metered."""
-    target: Final = await _stored_target(request, session_id, user_api_key_dict)
+    target: Final = await _stored_target(session_id, user_api_key_dict)
+    await refuse_model_over_budget(target.session.model, user_api_key_dict, purpose="fork it")
     body: Final = await _optional_json_body(request) or {}
     transport: Final = as_str_mapping(body.get("transport"))
     if transport is None:
@@ -517,11 +513,10 @@ async def fork_live_session(
 @router.get("/live/sessions/{session_id}/content", tags=["realtime"], include_in_schema=False)
 async def download_live_session_content(
     session_id: str,
-    request: Request,
     user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> Response:
-    """Stream a stored session's recording. Takes the session token, or a raw id with inbound control and `?model=`."""
-    target: Final = await _stored_target(request, session_id, user_api_key_dict)
+    """Stream a stored session's recording by its proxy session token."""
+    target: Final = await _stored_target(session_id, user_api_key_dict)
     upstream: Final = target.deployment.upstream
     http_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.PassThroughEndpoint)
     try:
@@ -557,9 +552,7 @@ async def fork_live_session_socket(
     usable: Final = (
         None if owned is None or _pinned_router_deployment(owned.session, user_api_key_dict) is None else owned
     )
-    source: Final = (
-        usable.session if usable is not None else _inbound_socket_target(websocket, session_id, user_api_key_dict)
-    )
+    source: Final = usable.session if usable is not None else _UNKNOWN_SESSION_REASON
     if not await _accept_or_refuse(websocket, user_api_key_dict, source if isinstance(source, str) else None):
         return
     if isinstance(source, str):
@@ -631,7 +624,7 @@ async def attach_live_session(
         live_session_model_authorizer,
     )
 
-    target: Final = _attach_target(websocket, session_id, user_api_key_dict)
+    target: Final = _attach_target(session_id, user_api_key_dict)
     if not await _accept_or_refuse(websocket, user_api_key_dict, target if isinstance(target, str) else None):
         return
     if isinstance(target, str):

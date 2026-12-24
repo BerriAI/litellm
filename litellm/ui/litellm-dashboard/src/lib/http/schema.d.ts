@@ -23503,6 +23503,7 @@ export interface paths {
         /**
          * Accept Live Session
          * @description Accept an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control.
+         *     The `x-litellm-live-session-id` response header carries the session token the call's other controls take.
          */
         post: operations["accept_live_session_v1_live_sessions__session_id__accept_post"];
         delete?: never;
@@ -23520,7 +23521,7 @@ export interface paths {
         };
         /**
          * Download Live Session Content
-         * @description Stream a stored session's recording. Takes the session token, or a raw id with inbound control and `?model=`.
+         * @description Stream a stored session's recording by its proxy session token.
          */
         get: operations["download_live_session_content_v1_live_sessions__session_id__content_get"];
         put?: never;
@@ -23562,7 +23563,7 @@ export interface paths {
         put?: never;
         /**
          * Hangup Live Session
-         * @description End a call. Takes the proxy session token, or a raw id with inbound control and `?model=`.
+         * @description End a call by its proxy session token.
          */
         post: operations["hangup_live_session_v1_live_sessions__session_id__hangup_post"];
         delete?: never;
@@ -23582,7 +23583,7 @@ export interface paths {
         put?: never;
         /**
          * Refer Live Session
-         * @description Transfer a SIP call. Takes the proxy session token, or a raw id with inbound control and `?model=`.
+         * @description Transfer a SIP call by its proxy session token.
          */
         post: operations["refer_live_session_v1_live_sessions__session_id__refer_post"];
         delete?: never;
@@ -23602,7 +23603,7 @@ export interface paths {
         put?: never;
         /**
          * Reject Live Session
-         * @description Reject an inbound call. A raw `live_...` id needs inbound control and a `?model=` query parameter.
+         * @description Reject an inbound call by its raw `live_...` id. Needs a proxy admin or a key granted inbound control.
          */
         post: operations["reject_live_session_v1_live_sessions__session_id__reject_post"];
         delete?: never;
@@ -35198,7 +35199,7 @@ export interface components {
             mcp_xff_num_trusted_hops?: number | null;
             /**
              * Meter Webrtc Calls
-             * @description Bill Realtime and GPT-Live WebRTC calls by joining each call from the proxy over a WebSocket to the provider, and answer 503 when the proxy cannot join. Set to false when the proxy cannot open that WebSocket. Calls then start without it and are not billed or counted against budgets.
+             * @description Bill Realtime and GPT-Live WebRTC calls, GPT-Live SIP calls, and accepted inbound GPT-Live calls by joining each call from the proxy over a WebSocket to the provider, and answer 503 when the proxy cannot join. Set to false when the proxy cannot open that WebSocket. Calls then start without it and are not billed or counted against budgets.
              * @default true
              */
             meter_webrtc_calls: boolean;
@@ -95641,7 +95642,10 @@ export interface operations {
     };
     reject_live_session_v1_live_sessions__session_id__reject_post: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The model group whose one deployment received the inbound call */
+                model?: string | null;
+            };
             header?: never;
             path: {
                 session_id: string;

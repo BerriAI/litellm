@@ -2792,7 +2792,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
 
     meter_webrtc_calls: bool = Field(
         True,
-        description="Bill Realtime and GPT-Live WebRTC calls by joining each call from the proxy over a WebSocket to the provider, and answer 503 when the proxy cannot join. Set to false when the proxy cannot open that WebSocket. Calls then start without it and are not billed or counted against budgets.",
+        description="Bill Realtime and GPT-Live WebRTC calls, GPT-Live SIP calls, and accepted inbound GPT-Live calls by joining each call from the proxy over a WebSocket to the provider, and answer 503 when the proxy cannot join. Set to false when the proxy cannot open that WebSocket. Calls then start without it and are not billed or counted against budgets.",
     )
 
     reject_unregistered_guardrails: bool = Field(
