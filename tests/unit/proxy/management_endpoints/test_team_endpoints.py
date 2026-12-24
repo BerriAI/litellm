@@ -21028,11 +21028,13 @@ async def test_team_update_is_refused_when_another_team_took_the_org_throughput_
     from litellm.proxy.management_endpoints.team_endpoints import _OrgAllocation, _write_team_update
 
     tx: Final = MagicMock()
-    tx.query_raw = AsyncMock(return_value=[{"locked": 1}])
-    tx.litellm_teamtable.find_many = AsyncMock(
-        return_value=[
-            LiteLLM_TeamTable(team_id="team-1", organization_id="org-1", tpm_limit=600),
-            LiteLLM_TeamTable(team_id="team-2", organization_id="org-1", tpm_limit=400),
+    tx.query_raw = AsyncMock(
+        side_effect=[
+            [{"locked": 1}],
+            [
+                {"team_id": "team-1", "tpm_limit": 600, "rpm_limit": None, "metadata": {}},
+                {"team_id": "team-2", "tpm_limit": 400, "rpm_limit": None, "metadata": {}},
+            ],
         ]
     )
     tx.litellm_teamtable.update = AsyncMock()
@@ -21066,8 +21068,65 @@ async def test_team_update_is_refused_when_another_team_took_the_org_throughput_
 
     tx.litellm_teamtable.update.assert_not_awaited()
     prisma_client.db.litellm_teamtable.update.assert_not_awaited()
-    lock_sql, lock_key = tx.query_raw.await_args.args
+    lock_sql, lock_key = tx.query_raw.await_args_list[0].args
     assert "pg_advisory_xact_lock" in lock_sql and lock_key == "org-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "refusal"),
+    [
+        (UpdateTeamRequest(team_id="team-1", tpm_limit=700, metadata={"tpm_limit_type": "guaranteed_throughput"}), None),
+        (
+            UpdateTeamRequest(team_id="team-1", tpm_limit=701, metadata={"tpm_limit_type": "guaranteed_throughput"}),
+            r"Allocated TPM limit=300 \+ Team TPM limit=701 is greater than organization TPM limit=1000",
+        ),
+        (
+            UpdateTeamRequest(
+                team_id="team-1",
+                metadata={"tpm_limit_type": "guaranteed_throughput", "model_tpm_limit": {"gpt-4o": 701}},
+            ),
+            r"Allocated TPM limit=300 \+ Team TPM limit=701 is greater than organization TPM limit=1000",
+        ),
+    ],
+    ids=["fills what is left", "plain limit over the org", "per-model limit over the org"],
+)
+async def test_locked_org_throughput_recheck_reads_only_the_allocation_columns(
+    request_data: UpdateTeamRequest, refusal: str | None
+) -> None:
+    """Saves of one organization queue on its allocation lock inside the 5 second transaction, so the read
+    under the lock must not load whole team rows (members, roles, spend): in a 500 team organization that
+    read made parallel saves outlive the transaction and return 500. It still counts every team's plain and
+    per-model limits, whether the driver returns the metadata as a mapping or as JSON text."""
+    from litellm.proxy.management_endpoints.team_endpoints import _recheck_org_guaranteed_throughput_locked
+
+    tx: Final = MagicMock()
+    tx.query_raw = AsyncMock(
+        side_effect=[
+            [{"locked": 1}],
+            [
+                {"team_id": "team-1", "tpm_limit": 600, "rpm_limit": 5, "metadata": {"model_tpm_limit": {"gpt-4o": 900}}},
+                {"team_id": "team-2", "tpm_limit": 300, "rpm_limit": None, "metadata": '{"model_tpm_limit": {"gpt-4o": 300}}'},
+                {"team_id": "team-3", "tpm_limit": None, "rpm_limit": None, "metadata": {}},
+            ],
+        ]
+    )
+    tx.litellm_teamtable.find_many = AsyncMock(side_effect=AssertionError("whole team rows read under the lock"))
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        litellm_budget_table=LiteLLM_BudgetTable(tpm_limit=1000),
+    )
+
+    with nullcontext() if refusal is None else pytest.raises(HTTPException, match=refusal):
+        await _recheck_org_guaranteed_throughput_locked(tx, org_table, request_data)
+
+    allocations_sql, organization_id = tx.query_raw.await_args_list[1].args
+    assert organization_id == "org-1"
+    assert "members" not in allocations_sql and "*" not in allocations_sql
 
 
 @pytest.mark.asyncio
