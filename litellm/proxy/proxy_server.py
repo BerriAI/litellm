@@ -259,6 +259,7 @@ from litellm.utils import (
     model_cost_registration_batch,
     names_unloaded_credential,
     native_structured_output_support,
+    unloaded_credential_error,
     with_named_credential,
 )
 
@@ -421,7 +422,7 @@ from litellm.constants import (
     WEEKLY_SPEND_REPORT_JOB_ID,
     XAI_API_BASE,
 )
-from litellm.exceptions import MissingResponsesMessageRoleError, RejectedRequestError
+from litellm.exceptions import MissingResponsesMessageRoleError, RejectedRequestError, UnloadedCredentialError
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.generic_api.generic_api_callback import GenericAPILogger
@@ -2979,6 +2980,13 @@ def _include_litellm_headers() -> bool:
 async def otel_unhandled_exception_handler(request: Request, exc: Exception):
     if isinstance(exc, (ProxyException, HTTPException, RequestValidationError)):
         raise exc
+    if isinstance(exc, UnloadedCredentialError):
+        return await openai_exception_handler(
+            request=request,
+            exc=ProxyException(
+                message=exc.message, type="invalid_request_error", param="litellm_credential_name", code=400
+            ),
+        )
     response: Final = await _unhandled_exception_response(request, exc)
     response.headers.update(trace_response_headers(getattr(request.state, "parent_otel_span", None)))
     litellm_call_id: Final = attribute_of(request.state, "litellm_call_id")
@@ -16362,6 +16370,16 @@ def _with_loaded_credential(litellm_params: Mapping[str, object]) -> Mapping[str
     return litellm_params if names_unloaded_credential(litellm_params) else with_named_credential(litellm_params)
 
 
+def _refuse_a_provider_count_on_an_unloaded_credential(
+    routed: Mapping[str, object] | None, call_endpoint: bool
+) -> None:
+    if routed is None or call_endpoint is not True:
+        return
+    litellm_params: Final = _LITELLM_PARAMS_COPY.validate_python(routed.get("litellm_params", {}))
+    if names_unloaded_credential(litellm_params):
+        raise unloaded_credential_error(litellm_params)
+
+
 async def _with_resolved_api_key(litellm_params: object) -> Mapping[str, object]:
     call_params: Final = _LITELLM_PARAMS_COPY.validate_python(litellm_params)
     try:
@@ -17698,9 +17716,7 @@ async def _count_request_tokens(
     tools: Final = request.tools
     system: Final = request.system
     routed: Final = count_route.deployment
-    credential_unloaded: Final = routed is not None and names_unloaded_credential(
-        _LITELLM_PARAMS_COPY.validate_python(routed.get("litellm_params", {}))
-    )
+    _refuse_a_provider_count_on_an_unloaded_credential(routed, call_endpoint)
 
     deployment: dict[str, object] | None = None if routed is None else dict(routed)
     litellm_model_name = None
@@ -17734,7 +17750,7 @@ async def _count_request_tokens(
     # Try provider-specific token counting first - only for non-direct requests (from provider endpoints)
     provider_counter: BaseTokenCounter | None = None
     custom_llm_provider: str | None = None
-    if call_endpoint is True and deployment is not None and not credential_unloaded:
+    if call_endpoint is True and deployment is not None:
         # Auto-route to the correct provider based on model
         routed_counter, _model, custom_llm_provider = _get_provider_token_counter(deployment, model_to_use)
         provider_counter = _counter_with_known_framing(

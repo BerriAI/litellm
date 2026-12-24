@@ -39,7 +39,7 @@ def clear_client_cache():
         cache.flush_cache()
 
 
-def test_get_credentials_for_vector_store():
+def test_get_credentials_for_vector_store(monkeypatch):
     """Test that get_credentials_for_vector_store returns correct credentials"""
     # Create test vector stores
     vector_store_1 = LiteLLM_ManagedVectorStore(
@@ -63,17 +63,19 @@ def test_get_credentials_for_vector_store():
     # Create registry with vector stores
     registry = VectorStoreRegistry([vector_store_1, vector_store_2])
 
-    # Mock CredentialAccessor.get_credential_values
-    with patch(
-        "litellm.litellm_core_utils.credential_accessor.CredentialAccessor.get_credential_values"
-    ) as mock_get_creds:
-        mock_get_creds.return_value = {"api_key": "test_key_1", "env": "test"}
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="test_creds_1",
+                credential_values={"api_key": "test_key_1", "env": "test"},
+                credential_info={},
+            )
+        ],
+    )
 
-        # Test getting credentials for existing vector store
-        result = registry.get_credentials_for_vector_store("test_id_1")
-
-        assert result == {"api_key": "test_key_1", "env": "test"}
-        mock_get_creds.assert_called_once_with("test_creds_1")
+    assert registry.get_credentials_for_vector_store("test_id_1") == {"api_key": "test_key_1", "env": "test"}
 
     # Test getting credentials for non-existent vector store
     result = registry.get_credentials_for_vector_store("non_existent_id")
@@ -310,6 +312,20 @@ def test_an_unresolvable_registry_credential_reference_never_reaches_the_provide
 
     with pytest.raises(litellm.AuthenticationError, match="oidc/env secret reference could not be resolved"):
         _sent_by(call)
+
+
+@pytest.mark.parametrize("call", [_search_vs1, _create_vs1_file], ids=["search", "file_create"])
+def test_a_store_naming_a_credential_that_is_not_loaded_sends_nothing_on_the_env_key(
+    registry_with_an_oidc_env_credential, monkeypatch, call
+):
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setenv("OPENAI_API_KEY", "env-key")
+
+    with respx.mock(assert_all_called=False) as provider:
+        provider.route().respond(200, json=_SEARCH_PAGE)
+        with pytest.raises(litellm.BadRequestError, match="No credential named 'openai-sa' is loaded"):
+            call()
+        assert provider.calls.call_count == 0
 
 
 def _config_registry(vector_store_id: str = "vs_from_config") -> VectorStoreRegistry:

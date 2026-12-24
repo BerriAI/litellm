@@ -44,6 +44,7 @@ from starlette.types import Message
 
 import litellm
 from litellm import Router
+from litellm.exceptions import UnloadedCredentialError
 from litellm._logging import JsonFormatter, verbose_logger, verbose_proxy_logger
 from litellm.litellm_core_utils.get_model_cost_map import (
     GetModelCostMap,
@@ -10975,32 +10976,50 @@ async def test_chat_count_sends_the_persistent_setup_only_when_chat_inference_se
     assert _sends_clock(counted) is _sends_clock(inference_sent)
 
 
-@pytest.mark.parametrize("call_endpoint", [False, True])
+def _router_naming_an_unloaded_anthropic_credential() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "litellm_credential_name": "gs-nocred"},
+            }
+        ]
+    )
+
+
 @pytest.mark.asyncio
-async def test_token_counter_counts_locally_for_a_deployment_naming_an_unloaded_credential(
-    monkeypatch: pytest.MonkeyPatch, call_endpoint: bool
+async def test_a_local_count_for_a_deployment_naming_an_unloaded_credential_still_counts(
+    monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(litellm, "credential_list", [])
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-the-proxy-own-key")
-    monkeypatch.setattr(
-        litellm.proxy.proxy_server,
-        "llm_router",
-        Router(
-            model_list=[
-                {
-                    "model_name": "claude",
-                    "litellm_params": {"model": "anthropic/claude-sonnet-5-5", "litellm_credential_name": "gs-nocred"},
-                }
-            ]
-        ),
-    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _router_naming_an_unloaded_anthropic_credential())
 
     with respx.mock(assert_all_mocked=False, assert_all_called=False) as upstream:
         upstream.route().respond(500)
         counted = await count_request_tokens(
             request=TokenCountRequest(model="claude", messages=[{"role": "user", "content": "hello"}]),
-            call_endpoint=call_endpoint,
+            call_endpoint=False,
         )
 
     assert counted.total_tokens > 0
+    assert upstream.calls.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_a_provider_count_for_a_deployment_naming_an_unloaded_credential_refuses_and_names_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-the-proxy-own-key")
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _router_naming_an_unloaded_anthropic_credential())
+
+    with respx.mock(assert_all_mocked=False, assert_all_called=False) as upstream:
+        upstream.route().respond(200, json={"input_tokens": 7})
+        with pytest.raises(UnloadedCredentialError, match="gs-nocred"):
+            await count_request_tokens(
+                request=TokenCountRequest(model="claude", messages=[{"role": "user", "content": "hello"}]),
+                call_endpoint=True,
+            )
+
     assert upstream.calls.call_count == 0

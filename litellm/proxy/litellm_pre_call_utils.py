@@ -5057,11 +5057,22 @@ def _apply_credential_overrides_from_model_config(
     if not credential_name:
         return
 
+    if CredentialAccessor.find_credential(credential_name) is None:
+        from litellm.utils import unloaded_credential_error
+
+        raise unloaded_credential_error(
+            MappingProxyType(
+                {
+                    "litellm_credential_name": credential_name,
+                    "model": model_name if isinstance(model_name, str) else None,
+                }
+            )
+        )
     credential_values: Final = CredentialAccessor.get_credential_values(credential_name)
     if not credential_values:
         _safe_cred = str(credential_name).replace("\n", "").replace("\r", "")
         verbose_proxy_logger.warning(
-            "model_config references credential '%s' but it was not found or has no values",
+            "model_config references credential '%s' but it has no values",
             _safe_cred,
         )
         return

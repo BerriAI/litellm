@@ -796,6 +796,20 @@ async def test_otel_unhandled_exception_handler_returns_500_generic_payload():
 
 
 @pytest.mark.asyncio
+async def test_otel_unhandled_exception_handler_answers_an_unloaded_credential_with_a_400_naming_it():
+    from litellm.utils import unloaded_credential_error
+
+    exc: Final = unloaded_credential_error({"litellm_credential_name": "gone-cred", "model": "openai/gpt-5.4-nano"})
+
+    response: Final = await otel_unhandled_exception_handler(request=_make_request(path="/v1/live/sessions"), exc=exc)
+    body: Final = json.loads(response.body)
+
+    assert response.status_code == 400
+    assert body["error"]["param"] == "litellm_credential_name"
+    assert "No credential named 'gone-cred' is loaded, so the request was not sent" in body["error"]["message"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("include", [True, False])
 async def test_otel_unhandled_exception_handler_honors_the_litellm_header_opt_out(
     include: bool, monkeypatch: pytest.MonkeyPatch

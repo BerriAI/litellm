@@ -586,6 +586,7 @@ from .exceptions import (
     RateLimitError,
     ServiceUnavailableError,
     Timeout,
+    UnloadedCredentialError,
     UnprocessableEntityError,
     UnsupportedParamsError,
 )
@@ -897,9 +898,9 @@ def _credential_provider(kwargs: Mapping[str, object]) -> str | None:
     return provider if isinstance(provider, str) else None
 
 
-def unloaded_credential_error(kwargs: Mapping[str, object]) -> BadRequestError:
+def unloaded_credential_error(kwargs: Mapping[str, object]) -> UnloadedCredentialError:
     model: Final = kwargs.get("model")
-    return BadRequestError(
+    return UnloadedCredentialError(
         message=(
             f"No credential named {kwargs.get('litellm_credential_name')!r} is loaded, so the request was not sent. "
             "Create that credential or change the litellm_credential_name that names it."

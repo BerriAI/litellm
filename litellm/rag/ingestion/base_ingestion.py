@@ -113,8 +113,11 @@ class BaseRAGIngestion(ABC):
         credential definition.
         """
         from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+        from litellm.utils import names_unloaded_credential, unloaded_credential_error
 
         credential_name: Final = self.vector_store_config.get("litellm_credential_name")
+        if names_unloaded_credential(self.vector_store_config):
+            raise unloaded_credential_error(self.vector_store_config)
         if isinstance(credential_name, str) and credential_name and litellm.credential_list:
             credential_values: Final = CredentialAccessor.get_credential_values(credential_name)
             if not credential_values:

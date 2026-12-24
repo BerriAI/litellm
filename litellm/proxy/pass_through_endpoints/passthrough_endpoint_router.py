@@ -9,6 +9,7 @@ from fastapi import HTTPException
 
 import litellm
 from litellm._logging import verbose_router_logger
+from litellm.exceptions import UnloadedCredentialError
 from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook import (
     LiteLLM_ManagedVectorStore,
 )
@@ -25,6 +26,7 @@ from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 from litellm.types.router import DeploymentTypedDict, LiteLLMParamsTypedDict
 from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CustomPricingLiteLLMParams
+from litellm.utils import names_unloaded_credential, unloaded_credential_error
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -50,6 +52,10 @@ def _is_team_deployment(deployment: Mapping[str, object]) -> bool:
 _DEPLOYMENT_PRICING_FIELDS: Final = (
     frozenset(CustomPricingLiteLLMParams.model_fields) | DEPLOYMENT_SCOPED_PRICING_FIELDS
 )
+
+
+def _param(litellm_params: Mapping[str, object], key: str) -> object:
+    return litellm_params.get(key)
 
 
 def _str_keyed(value: object) -> Mapping[str, object]:
@@ -143,6 +149,7 @@ class PassthroughEndpointRouter:
         )
         if deployment_credentials is not None:
             return _resolve_oidc_reference(deployment_credentials.api_key)
+        self._refuse_unloaded_credential(custom_llm_provider=custom_llm_provider, include_team_deployments=True)
         verbose_router_logger.debug(
             "No pass-through deployment credentials found for %s, looking for env variable", custom_llm_provider
         )
@@ -157,6 +164,8 @@ class PassthroughEndpointRouter:
             region_name=None,
             include_team_deployments=False,
         )
+        if deployment_credentials is None:
+            self._refuse_unloaded_credential(custom_llm_provider=custom_llm_provider, include_team_deployments=False)
         api_key: Final = _resolve_oidc_reference(
             deployment_credentials.api_key
             if deployment_credentials is not None
@@ -178,6 +187,7 @@ class PassthroughEndpointRouter:
             include_team_deployments=False,
         )
         if deployment_credentials is None:
+            self._refuse_unloaded_credential(custom_llm_provider=custom_llm_provider, include_team_deployments=False)
             return None
         api_key: Final = _resolve_oidc_reference(deployment_credentials.api_key)
         if not api_key:
@@ -197,22 +207,27 @@ class PassthroughEndpointRouter:
         )
         return bool(os.environ.get(env_variable_name))
 
+    def _pass_through_deployments(self, include_team_deployments: bool) -> tuple[DeploymentTypedDict, ...]:
+        llm_router: Final = self.llm_router_getter()
+        if llm_router is None:
+            return ()
+        return tuple(
+            deployment
+            for deployment in llm_router.registry().deployments() or ()
+            if include_team_deployments or not _is_team_deployment(deployment)
+        )
+
     def _get_deployment_credentials(
         self,
         custom_llm_provider: str,
         region_name: str | None,
         include_team_deployments: bool,
     ) -> _PassThroughCredentials | None:
-        llm_router: Final = self.llm_router_getter()
-        if llm_router is None:
-            return None
-        deployments: Final = llm_router.registry().deployments() or ()
         return next(
             (
                 credentials
-                for deployment in deployments
-                if (include_team_deployments or not _is_team_deployment(deployment))
-                and (
+                for deployment in self._pass_through_deployments(include_team_deployments)
+                if (
                     credentials := self._resolve_matching_deployment_credentials(
                         litellm_params=deployment["litellm_params"],
                         custom_llm_provider=custom_llm_provider,
@@ -224,13 +239,43 @@ class PassthroughEndpointRouter:
             None,
         )
 
+    def _refuse_unloaded_credential(self, custom_llm_provider: str, include_team_deployments: bool) -> None:
+        unloaded: Final = next(
+            (
+                deployment["litellm_params"]
+                for deployment in self._pass_through_deployments(include_team_deployments)
+                if self._names_unloaded_pass_through_credential(deployment["litellm_params"], custom_llm_provider)
+            ),
+            None,
+        )
+        if unloaded is not None:
+            raise unloaded_credential_error(unloaded)
+
+    def _names_unloaded_pass_through_credential(
+        self, litellm_params: LiteLLMParamsTypedDict, custom_llm_provider: str
+    ) -> bool:
+        return (
+            _param(litellm_params, "use_in_pass_through") is True
+            and names_unloaded_credential(litellm_params)
+            and self._get_deployment_provider(litellm_params) == custom_llm_provider
+        )
+
+    def _names_unloaded_vertex_target(
+        self, litellm_params: LiteLLMParamsTypedDict, project_id: str | None, location: str | None
+    ) -> bool:
+        return (
+            _param(litellm_params, "vertex_project") == project_id
+            and _param(litellm_params, "vertex_location") == location
+            and self._names_unloaded_pass_through_credential(litellm_params, "vertex_ai")
+        )
+
     def _resolve_matching_deployment_credentials(
         self,
         litellm_params: LiteLLMParamsTypedDict,
         custom_llm_provider: str,
         region_name: str | None,
     ) -> _PassThroughCredentials | None:
-        if litellm_params.get("use_in_pass_through") is not True:
+        if litellm_params.get("use_in_pass_through") is not True or names_unloaded_credential(litellm_params):
             return None
         if self._get_deployment_provider(litellm_params) != custom_llm_provider:
             return None
@@ -293,7 +338,7 @@ class PassthroughEndpointRouter:
     def _get_sent_api_key(self, custom_llm_provider: str) -> str | None:
         try:
             return self.get_credentials(custom_llm_provider=custom_llm_provider, region_name=None)
-        except HTTPException:
+        except (HTTPException, UnloadedCredentialError):
             return None
 
     @staticmethod
@@ -341,6 +386,17 @@ class PassthroughEndpointRouter:
         )
         if matched is not None:
             return matched
+        unloaded: Final = next(
+            (
+                deployment["litellm_params"]
+                for deployment in (llm_router.registry().deployments() or ())
+                if self._names_unloaded_pass_through_credential(deployment["litellm_params"], "vertex_ai")
+                and (not resolved if model is None else self._deployment_matches_model(deployment, model))
+            ),
+            None,
+        )
+        if unloaded is not None:
+            raise unloaded_credential_error(unloaded)
         targets: Final = frozenset(
             (
                 credentials.vertex_project,
@@ -356,7 +412,7 @@ class PassthroughEndpointRouter:
     def _resolve_vertex_deployment_credentials(
         self, litellm_params: LiteLLMParamsTypedDict
     ) -> VertexPassThroughCredentials | None:
-        if litellm_params.get("use_in_pass_through") is not True:
+        if litellm_params.get("use_in_pass_through") is not True or names_unloaded_credential(litellm_params):
             return None
         if self._get_deployment_provider(litellm_params) != "vertex_ai":
             return None
@@ -489,6 +545,16 @@ class PassthroughEndpointRouter:
 
         if deployment_key is None:
             return self.default_vertex_config
+        unloaded: Final = next(
+            (
+                deployment["litellm_params"]
+                for deployment in self._pass_through_deployments(include_team_deployments=True)
+                if self._names_unloaded_vertex_target(deployment["litellm_params"], project_id, location)
+            ),
+            None,
+        )
+        if unloaded is not None:
+            raise unloaded_credential_error(unloaded)
         if deployment_key in self.deployment_key_to_vertex_credentials:
             return self.deployment_key_to_vertex_credentials[deployment_key]
         else:

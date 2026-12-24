@@ -568,6 +568,8 @@ class VectorStoreRegistry:
         for vector_store in self.vector_stores:
             if vector_store.get("vector_store_id") == vector_store_id:
                 credentials = vector_store.get("litellm_credential_name")
+                if credentials and CredentialAccessor.find_credential(credentials) is None:
+                    return {"litellm_credential_name": credentials}
                 if credentials:
                     return CredentialAccessor.get_credential_values(credentials)
         return {}
