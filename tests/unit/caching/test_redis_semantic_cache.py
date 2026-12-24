@@ -1460,8 +1460,9 @@ async def test_redis_get_cache_charges_a_direct_embedding_to_the_proxy_stamped_k
 @pytest.mark.asyncio
 @pytest.mark.parametrize("embedding_path", ["router", "direct"])
 async def test_redis_cache_embedding_logs_with_the_requests_own_logging_settings(
-    monkeypatch, openai_embedding_calls: EmbeddingCallMetadata, embedding_path: str
+    monkeypatch, respx_mock, openai_embedding_calls: EmbeddingCallMetadata, embedding_path: str
 ):
+    import json
     import types
 
     import litellm
@@ -1489,6 +1490,7 @@ async def test_redis_cache_embedding_logs_with_the_requests_own_logging_settings
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", fake_proxy)
     request_kwargs: Final = {
         "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "metadata": {"braintrust_project": "caller-project"},
         "litellm_metadata": _proxy_stamp(),
         "turn_off_message_logging": True,
         "langfuse_public_key": "team-project-public-key",
@@ -1512,6 +1514,8 @@ async def test_redis_cache_embedding_logs_with_the_requests_own_logging_settings
     assert embedding_call.logging_params.get("turn_off_message_logging") is True
     assert embedding_call.logging_params.get("langfuse_public_key") == "team-project-public-key"
     assert embedding_call.metadata["user_api_key"] == "hashed-key-a"
+    upstream_body: Final = json.loads(respx_mock.calls.last.request.content)
+    assert set(upstream_body) <= {"model", "input", "encoding_format", "dimensions", "user"}
 
 
 def _token_count(model: str, text: str) -> int:

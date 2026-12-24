@@ -25,6 +25,7 @@ from litellm._logging import print_verbose, verbose_logger
 from litellm.caching.redis_batch import active_request_redis_batches
 from litellm.constants import (
     AUTH_OBJECTS_TARGET,
+    INTERNAL_CALL_ORIGIN_METADATA_KEY,
     LITELLM_LOGGING_NO_UPSTREAM_LLM_CALL,
     PROMETHEUS_OVERFLOW_SERIES_LABEL_VALUE,
     PROXY_LLM_PROVIDER_FALLBACK,
@@ -111,6 +112,7 @@ from litellm.types.proxy.carried_budget_state import (
 )
 from litellm.types.utils import (
     PROMPT_QUOTING_ROUTING_DECISION_FIELDS,
+    SEMANTIC_CACHE_EMBEDDING_CALL_ORIGIN,
     CallTypes,
     StandardLoggingGuardrailInformation,
     StandardLoggingPayload,
@@ -2138,6 +2140,10 @@ class PrometheusLogger(CustomLogger):
         logged_model: Final = kwargs.get("model", "")
         litellm_params: Final = require_attributes(kwargs.get("litellm_params", {}) or {}, dict[str, object], "get")
         _metadata: Final = litellm_params.get("metadata") or {}
+        counts_as_request: Final = (
+            _REQUEST_METADATA_ADAPTER.validate_python(_metadata).get(INTERNAL_CALL_ORIGIN_METADATA_KEY)
+            != SEMANTIC_CACHE_EMBEDDING_CALL_ORIGIN
+        )
         get_end_user_id_for_cost_tracking: Final = get_cached_end_user_id_for_cost_tracking()
 
         end_user_id: Final = get_end_user_id_for_cost_tracking(litellm_params, service_type="prometheus")
@@ -2222,6 +2228,7 @@ class PrometheusLogger(CustomLogger):
             response_cost=response_cost,
             enum_values=enum_values,
             label_context=label_context,
+            counts_as_request=counts_as_request,
         )
         self._increment_zero_cost_requests_metric(
             zero_cost_diagnostic=standard_logging_payload.get("zero_cost_diagnostic"),
@@ -2338,6 +2345,8 @@ class PrometheusLogger(CustomLogger):
         # increment litellm_proxy_total_requests_metric for all successful requests
         # (both streaming and non-streaming) in this single location to prevent
         # double-counting that occurs when async_post_call_success_hook also increments
+        if not counts_as_request:
+            return
         request_metadata: Final = {
             **_REQUEST_METADATA_ADAPTER.validate_python(get_litellm_metadata_from_kwargs(kwargs)),
             **_REQUEST_METADATA_ADAPTER.validate_python(_metadata),
@@ -2829,14 +2838,16 @@ class PrometheusLogger(CustomLogger):
         response_cost: float,
         enum_values: UserAPIKeyLabelValues,
         label_context: PrometheusLabelFactoryContext | None = None,
+        counts_as_request: bool = True,
     ):
-        PrometheusLogger._inc_labeled_counter(
-            self,
-            self.litellm_requests_metric,
-            "litellm_requests_metric",
-            enum_values,
-            label_context=label_context,
-        )
+        if counts_as_request:
+            PrometheusLogger._inc_labeled_counter(
+                self,
+                self.litellm_requests_metric,
+                "litellm_requests_metric",
+                enum_values,
+                label_context=label_context,
+            )
         PrometheusLogger._inc_labeled_counter(
             self,
             self.litellm_spend_metric,

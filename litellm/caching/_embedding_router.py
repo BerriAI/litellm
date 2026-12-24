@@ -15,6 +15,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
+from pydantic import TypeAdapter
+
 import litellm
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
@@ -38,6 +40,7 @@ from litellm.types.utils import SEMANTIC_CACHE_EMBEDDING_CALL_ORIGIN, StandardCa
 if TYPE_CHECKING:
     from litellm.router import Router
 
+_LOGGING_SETTINGS: Final = TypeAdapter(StandardCallbackDynamicParams)
 _PARENT_CALL_RESERVATION_KEYS: Final = IO_TOKEN_RESERVATION_KEYS | {
     SOCKET_TURN_TPM_RESERVATION_ID_KEY,
     SOCKET_TURN_CAPACITY_RESERVATION_ID_KEY,
@@ -46,6 +49,7 @@ _PARENT_DEPLOYMENT_KEYS: Final = frozenset(
     {
         "model_group",
         "model_group_alias",
+        "original_model_group",
         "deployment",
         "model_info",
         "api_base",
@@ -126,8 +130,9 @@ def build_router_embedding_metadata(request_kwargs: Mapping[str, object]) -> Map
 
 
 def build_embedding_logging_params(request_kwargs: Mapping[str, object]) -> StandardCallbackDynamicParams:
-    """The request's own logging settings, so the cache embedding logs where and how its request does."""
-    return initialize_standard_callback_dynamic_params(dict(request_kwargs))
+    """The request's own logging settings that litellm consumes, so the cache embedding logs where and how its
+    request does. Validation drops the supported settings litellm does not own, which would reach the provider."""
+    return _LOGGING_SETTINGS.validate_python(initialize_standard_callback_dynamic_params(dict(request_kwargs)))
 
 
 def resolve_embedding_max_input_tokens(

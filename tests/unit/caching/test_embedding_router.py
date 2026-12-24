@@ -258,6 +258,7 @@ async def test_build_metadata_leaves_the_parent_deployment_to_the_parent(path: s
         "api_base": "https://chat.example",
         "deployment_model_name": "chat-model",
         "model_group_alias": "chat-alias",
+        "original_model_group": "chat-model",
         "kubernetes_pod_routing": {"pod": "chat-pod"},
     }
     request_kwargs[stamped_bucket] = {**request_kwargs[stamped_bucket], **parent_deployment}
