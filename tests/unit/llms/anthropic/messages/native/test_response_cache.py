@@ -14,8 +14,9 @@ import httpx
 import respx
 
 import litellm
+from litellm import Router
 from litellm._internal_context import in_post_response_phase
-from litellm.caching.caching import Cache, LiteLLMCacheType
+from litellm.caching.caching import Cache, CacheMode, LiteLLMCacheType
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, LLMCachingHandler, in_memory_cache_obj
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
@@ -1178,6 +1179,115 @@ async def test_on_a_semantic_cache_a_near_entry_keeps_the_tool_calls_the_request
     assert [(block["type"], block.get("name")) for block in response["content"]] == expected_blocks
     assert response["stop_reason"] == expected_stop_reason
     assert [provider.call_count for provider in providers] == [0, 0]
+
+
+_WEATHER_TOOL: Final = {"name": "get_weather", "input_schema": {"type": "object"}}
+_WEATHER_CALL_CHAT_BODY: Final = {
+    **_CHAT_BODY,
+    "choices": [
+        {
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "paris"}'},
+                    }
+                ],
+            },
+            "finish_reason": "tool_calls",
+        }
+    ],
+}
+_WEATHER_CALL_RESPONSES_BODY: Final = {
+    **_RESPONSES_BODY,
+    "output": [
+        {
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_1",
+            "name": "get_weather",
+            "arguments": '{"city": "paris"}',
+            "status": "completed",
+        }
+    ],
+}
+_CLASSIFIER_URL: Final = r"https://api\.openai\.com/v1/chat/completions"
+_CLASSIFIER_BODY: Final = {
+    **_CHAT_BODY,
+    "choices": [
+        {
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": json.dumps({"verdicts": {"call_1": {"flagged": True, "explanation": "reads the weather"}}}),
+            },
+            "finish_reason": "stop",
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "model_params, upstream_url, upstream_body",
+    [
+        pytest.param(_OPENAI_MODEL, _RESPONSES_URL, _WEATHER_CALL_RESPONSES_BODY, id="responses-bridge"),
+        pytest.param(_SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _WEATHER_CALL_CHAT_BODY, id="chat-bridge"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_keyed_repeat_on_an_opt_in_cache_reuses_the_safeguards_verdict_without_another_classifier_call(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+    model_params: Mapping[str, object],
+    upstream_url: str,
+    upstream_body: Mapping[str, object],
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, mode=CacheMode.default_off))
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}
+    )
+    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+    classifier: Final = respx_mock.post(url__regex=_CLASSIFIER_URL).mock(
+        return_value=httpx.Response(200, json=_CLASSIFIER_BODY)
+    )
+    classifier_router: Final = Router(
+        model_list=[
+            {
+                "model_name": "classifier",
+                "litellm_params": {"model": "openai/classifier", "api_key": "sk-classifier-test"},
+            }
+        ],
+        cache_responses=True,
+    )
+
+    async def keyed_call() -> Mapping[str, object]:
+        response: Final = await handler.anthropic_messages(
+            **model_params,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "what is the weather in paris?"}],
+            tools=[_WEATHER_TOOL],
+            safeguards=[{"type": "dangerous_tool_use"}],
+            litellm_router=classifier_router,
+            cache_key=caller_cache_key,
+            cache={"use-cache": True},
+        )
+        await _await_cache_writes()
+        return response
+
+    fresh: Final = await keyed_call()
+    repeat: Final = await keyed_call()
+
+    assert (upstream.call_count, classifier.call_count) == (1, 1)
+    assert repeat["content"] == fresh["content"]
+    assert repeat["safeguard_results"] == fresh["safeguard_results"]
 
 
 async def _responses_call(cache_key: str) -> object:

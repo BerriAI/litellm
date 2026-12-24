@@ -387,6 +387,7 @@ class ProxySubCallLoggingKwargs(StandardCallbackDynamicParams, total=False):
     proxy_server_request: ReadOnly[Mapping[str, Mapping[str, str]]]
     litellm_session_id: ReadOnly[str]
     litellm_trace_id: ReadOnly[str]
+    cache: ReadOnly[Mapping[str, object]]
 
 
 def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxySubCallLoggingKwargs:
@@ -399,7 +400,8 @@ def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxyS
     the router reads per-request routing inputs from the rest, such as the Claude Code session that would pull a
     sub-call off its configured model, and redaction headers already ride in ``proxy_sub_call_metadata``. Beside it
     goes the Langfuse trace the parent logs to, as ``langfuse_existing_trace_id``, so the sub-call lands in that trace
-    without renaming it."""
+    without renaming it. When the parent's translated call owns a keyed cache entry, the parent's cache controls go
+    too, so a cache hit reuses the sub-call's earlier result instead of paying for it again."""
     parent_logging: Final = litellm_logging_obj_from_kwargs(parent_kwargs)
     session: Final = _parent_session(parent_kwargs)
     parent_params: Final[ProxySubCallLoggingKwargs] = (
@@ -414,9 +416,12 @@ def proxy_sub_call_logging_kwargs(parent_kwargs: Mapping[str, object]) -> ProxyS
         {**parent_params, "proxy_server_request": {"headers": sub_call_headers}} if sub_call_headers else parent_params
     )
     trusted_vars: Final = object_mapping(parent_kwargs.get(TRUSTED_CALLBACK_VARS_FIELD))
-    if trusted_vars is None:
-        return dynamic_params
-    return {**dynamic_params, "litellm_trusted_callback_vars": trusted_vars}
+    with_trusted_vars: Final[ProxySubCallLoggingKwargs] = (
+        dynamic_params if trusted_vars is None else {**dynamic_params, "litellm_trusted_callback_vars": trusted_vars}
+    )
+    caching_handler: Final = parent_logging.llm_caching_handler if parent_logging is not None else None
+    cache_options: Final = caching_handler.cache_options_for_sub_calls() if caching_handler is not None else None
+    return with_trusted_vars if cache_options is None else {**with_trusted_vars, "cache": cache_options}
 
 
 def proxy_sub_call_trace_id(parent_kwargs: Mapping[str, object]) -> str | None:

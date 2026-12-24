@@ -1874,6 +1874,9 @@ class LLMCachingHandler:
     def leave_store_to_bridged_call(self, bridged_call_type: str) -> None:
         self.bridged_call_stores_entry = _cache_supports_call_type(bridged_call_type)
 
+    def cache_options_for_sub_calls(self) -> Mapping[str, object] | None:
+        return as_str_mapping(self.request_kwargs.get("cache")) if self.bridged_call_stores_entry else None
+
     def holds_entry_for_bridged_call(self, bridged_call_type: str) -> bool:
         handed_over: Final = self.unserved_entry
         return (
