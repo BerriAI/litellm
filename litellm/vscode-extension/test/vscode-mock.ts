@@ -80,3 +80,46 @@ export class CancellationTokenSource {
     this.emitter.fire();
   }
 }
+
+export const StatusBarAlignment = { Left: 1, Right: 2 } as const;
+
+export interface MockStatusBarItem {
+  name: string | undefined;
+  text: string;
+  tooltip: string | undefined;
+  command: string | undefined;
+  shown: boolean;
+  show(): void;
+  dispose(): void;
+}
+
+export const createdStatusBarItems: MockStatusBarItem[] = [];
+
+export const window = {
+  createStatusBarItem: (): MockStatusBarItem => {
+    const item: MockStatusBarItem = {
+      name: undefined,
+      text: "",
+      tooltip: undefined,
+      command: undefined,
+      shown: false,
+      show() {
+        item.shown = true;
+      },
+      dispose() {
+        item.shown = false;
+      },
+    };
+    createdStatusBarItems.push(item);
+    return item;
+  },
+};
+
+export const executedCommands: unknown[][] = [];
+
+export const commands = {
+  executeCommand: async (...args: unknown[]): Promise<undefined> => {
+    executedCommands.push(args);
+    return undefined;
+  },
+};

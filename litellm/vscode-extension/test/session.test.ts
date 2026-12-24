@@ -7,6 +7,7 @@ import {
   sessionKey,
   type SecretStore,
   type SessionAccess,
+  type SessionChange,
   type TokenClient,
 } from "../src/session";
 import type { RefreshResult, SsoSession } from "../src/sso";
@@ -53,6 +54,7 @@ interface Harness {
   readonly revoked: SsoSession[];
   readonly warnings: string[];
   readonly changes: { count: number };
+  readonly changeKinds: SessionChange[];
 }
 
 const harness = (refresh: (session: SsoSession) => Promise<RefreshResult>, secrets = new MemorySecrets()): Harness => {
@@ -60,6 +62,7 @@ const harness = (refresh: (session: SsoSession) => Promise<RefreshResult>, secre
   const revoked: SsoSession[] = [];
   const warnings: string[] = [];
   const changes = { count: 0 };
+  const changeKinds: SessionChange[] = [];
   const tokens: TokenClient = {
     refresh: (session) => {
       refreshed.push(session);
@@ -74,11 +77,12 @@ const harness = (refresh: (session: SsoSession) => Promise<RefreshResult>, secre
     tokens,
     now: () => NOW,
     log: { info: () => undefined, warn: (message) => warnings.push(message), error: () => undefined },
-    onDidChange: () => {
+    onDidChange: (change) => {
       changes.count += 1;
+      changeKinds.push(change);
     },
   });
-  return { manager, secrets, refreshed, revoked, warnings, changes };
+  return { manager, secrets, refreshed, revoked, warnings, changes, changeKinds };
 };
 
 const stored = (secrets: MemorySecrets): unknown => JSON.parse(secrets.values.get(sessionKey(ROOT)) ?? "null");
@@ -192,6 +196,19 @@ describe("SessionManager.save and signOut", () => {
     await manager.signOut(ROOT);
     expect(revoked.map((session) => session.refreshToken)).toEqual(["refresh-1", "refresh-new"]);
     expect(secrets.values.size).toBe(0);
+  });
+});
+
+describe("SessionManager change kinds", () => {
+  it("tells a sign-in and a sign-out apart from a session the gateway ended", async () => {
+    const { manager, changeKinds } = harness(async () => ({ kind: "invalid_grant" }));
+    await manager.save(ROOT, { kind: "key", apiKey: "sk-1" });
+    await manager.endSession(ROOT, "sk-1");
+    await manager.save(ROOT, expiringSoon);
+    await manager.credential(ROOT);
+    await manager.save(ROOT, { kind: "key", apiKey: "sk-2" });
+    await manager.signOut(ROOT);
+    expect(changeKinds).toEqual(["signed_in", "session_ended", "signed_in", "session_ended", "signed_in", "signed_out"]);
   });
 });
 

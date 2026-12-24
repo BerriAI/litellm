@@ -164,6 +164,20 @@ export const lockRefusal = (
   return `${organizationName(settings)} only allows the LiteLLM gateway at ${settings.lockedGateway}. Point this provider group at that URL or remove it, and sign in with LiteLLM: Sign In instead`;
 };
 
+export const sessionRouteRefusal = (
+  settings: Pick<EffectiveSettings, "gatewayRoot" | "lockedGateway" | "organization">,
+  routeRoot: string,
+): string | undefined => {
+  const locked = lockRefusal(settings, routeRoot);
+  if (locked !== undefined) {
+    return locked;
+  }
+  if (settings.gatewayRoot !== undefined && sameGateway(settings.gatewayRoot, routeRoot)) {
+    return undefined;
+  }
+  return `This model comes from ${routeRoot}, but LiteLLM is now set to ${settings.gatewayRoot ?? "no gateway"}. Pick a model again`;
+};
+
 export const policyLogLines = (path: string, load: PolicyLoad): readonly string[] => {
   switch (load.kind) {
     case "absent":

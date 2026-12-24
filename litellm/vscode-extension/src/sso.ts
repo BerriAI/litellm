@@ -397,7 +397,19 @@ const awaitCallback = async (
   }
 };
 
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["127.0.0.1", "[::1]", "localhost"]);
+
+export const HTTPS_REQUIRED_REASON = "SSO sign-in needs an https gateway URL. Set litellm.gatewayUrl to the gateway's https address";
+
+export const allowsSsoTransport = (root: string): boolean => {
+  const url = new URL(root);
+  return url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname.toLowerCase()));
+};
+
 export const runSsoSignIn = async (deps: SsoDeps, root: string, cancel: AbortSignal): Promise<SignInResult> => {
+  if (!allowsSsoTransport(root)) {
+    return failed(HTTPS_REQUIRED_REASON);
+  }
   const contract = await discoverCliAuth(deps.fetch, root, cancel);
   if (contract.kind !== "ok") {
     return contract;

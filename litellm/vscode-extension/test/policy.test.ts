@@ -8,6 +8,7 @@ import {
   parsePolicy,
   policyFilePath,
   policyLogLines,
+  sessionRouteRefusal,
   type PolicyLoad,
   type UserSettings,
 } from "../src/policy";
@@ -192,5 +193,26 @@ describe("policyLogLines", () => {
       'Managed policy: litellm.signIn must be "sso" or "key", ignoring it',
     ]);
     expect(policyLogLines("/p", parsePolicy("nope"))).toEqual(["Ignoring the managed policy at /p: the policy file is not a JSON object"]);
+  });
+});
+
+describe("sessionRouteRefusal", () => {
+  const current = { gatewayRoot: "https://litellm.corp.example.com", lockedGateway: undefined, organization: undefined };
+
+  it("allows a session model from the current gateway however it is spelled", () => {
+    expect(sessionRouteRefusal(current, "https://LITELLM.corp.example.com/v1/")).toBeUndefined();
+  });
+
+  it("refuses a session model from a gateway LiteLLM no longer points at", () => {
+    expect(sessionRouteRefusal(current, "https://old.example.com")).toBe(
+      "This model comes from https://old.example.com, but LiteLLM is now set to https://litellm.corp.example.com. Pick a model again",
+    );
+    expect(sessionRouteRefusal({ ...current, gatewayRoot: undefined }, "https://old.example.com")).toMatch(/now set to no gateway/);
+  });
+
+  it("gives the lock's message when the policy locks LiteLLM to another gateway", () => {
+    expect(sessionRouteRefusal({ ...current, lockedGateway: "https://litellm.corp.example.com", organization: "Platform Engineering" }, "https://old.example.com")).toMatch(
+      /^Platform Engineering only allows the LiteLLM gateway at https:\/\/litellm.corp.example.com/,
+    );
   });
 });

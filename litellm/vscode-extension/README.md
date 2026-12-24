@@ -43,7 +43,7 @@ Without a policy file the same three user settings exist in VS Code's settings: 
 
 ## Sign-in
 
-With `sso`, `LiteLLM: Sign In` opens your gateway's sign-in page in the browser and gets the answer back on a local address on your own machine (`http://127.0.0.1`). The sign-in is kept in VS Code's secret storage and renewed in the background before it runs out, so a developer only signs in again after about two weeks without using VS Code, or when an admin revokes the session. `LiteLLM: Sign Out` revokes it on the gateway and forgets it
+With `sso`, `LiteLLM: Sign In` opens your gateway's sign-in page in the browser and gets the answer back on a local address on your own machine (`http://127.0.0.1`). The sign-in is kept in VS Code's secret storage and renewed in the background before it runs out, so a developer only signs in again after about two weeks without using VS Code, or when an admin revokes the session. `LiteLLM: Sign Out` revokes it on the gateway and forgets it. SSO sign-in needs an https gateway URL, and plain http is only accepted for a gateway on your own machine (`localhost`, `127.0.0.1`, or `::1`), so tokens never cross the network unencrypted
 
 With `key`, `LiteLLM: Sign In` asks for a LiteLLM virtual key and keeps it in VS Code's secret storage
 

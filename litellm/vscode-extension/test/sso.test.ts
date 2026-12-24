@@ -3,7 +3,9 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CLI_AUTH_DISCOVERY_PATH,
+  HTTPS_REQUIRED_REASON,
   STALE_PAGE,
+  allowsSsoTransport,
   refreshSession,
   revokeSession,
   runSsoSignIn,
@@ -257,6 +259,32 @@ describe("runSsoSignIn", () => {
       kind: "failed",
       reason: "the gateway does not support PKCE S256",
     });
+  });
+
+  it("refuses an http gateway that is not on this machine before it sends anything", async () => {
+    const calls: string[] = [];
+    const recording: SsoDeps = {
+      ...deps(approvingBrowser),
+      fetch: async (input) => {
+        calls.push(String(input));
+        return new Response("{}", { status: 404 });
+      },
+    };
+    expect(await runSsoSignIn(recording, "http://litellm.example.com", new AbortController().signal)).toEqual({
+      kind: "failed",
+      reason: HTTPS_REQUIRED_REASON,
+    });
+    expect(calls).toEqual([]);
+    expect(HTTPS_REQUIRED_REASON).toMatch(/needs an https gateway URL/);
+  });
+
+  it("accepts https anywhere and plain http only on a loopback address", () => {
+    ["https://litellm.example.com", "http://127.0.0.1:4000", "http://localhost:4000", "http://LOCALHOST", "http://[::1]:4000"].forEach((root) =>
+      expect(allowsSsoTransport(root)).toBe(true),
+    );
+    ["http://litellm.example.com", "http://10.0.0.5:4000", "http://localhost.example.com", "http://127.0.0.2"].forEach((root) =>
+      expect(allowsSsoTransport(root)).toBe(false),
+    );
   });
 
   it("explains that an older gateway without the discovery document needs a key or an upgrade", async () => {

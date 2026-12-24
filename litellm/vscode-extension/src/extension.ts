@@ -4,7 +4,7 @@ import { OneAtATime, createCopilotApi } from "./copilot";
 import { createGatewayClient } from "./gateway";
 import { VENDOR } from "./ids";
 import { policyFilePath } from "./policy";
-import { LiteLLMChatProvider } from "./provider";
+import { LiteLLMChatProvider, type InputChange } from "./provider";
 import { SESSION_KEY_PREFIX, SessionManager, fixedKeyAccess } from "./session";
 import { SettingsState } from "./settings";
 import { refreshSession, revokeSession } from "./sso";
@@ -15,10 +15,10 @@ const WALKTHROUGH_SHOWN_KEY = "litellm.walkthroughShown";
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const log = vscode.window.createOutputChannel("LiteLLM", { log: true });
   const settings = new SettingsState(policyFilePath(process.platform, process.env), log);
-  const inputsChanged = new vscode.EventEmitter<void>();
+  const inputsChanged = new vscode.EventEmitter<InputChange>();
   const refreshStatus = (): void => void status.refresh();
-  const inputsDidChange = (): void => {
-    inputsChanged.fire();
+  const inputsDidChange = (change: InputChange): void => {
+    inputsChanged.fire(change);
     refreshStatus();
   };
   const sessions = new SessionManager({
@@ -41,7 +41,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     settings,
     sessions,
     log,
-    onSignedInChanged: () => provider.refresh(),
+    onSignedIn: () => provider.refresh(),
   });
   const provider: LiteLLMChatProvider = new LiteLLMChatProvider({
     gateway: createGatewayClient(),
@@ -64,7 +64,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     provider,
     vscode.lm.registerLanguageModelChatProvider(VENDOR, provider),
     ...registerCommands({ fetch, log, settings, sessions, status, provider, seatFlow: new OneAtATime() }),
-    settings.onDidChange(inputsDidChange),
+    settings.onDidChange(() => inputsDidChange("settings")),
     context.secrets.onDidChange((event) => {
       if (event.key.startsWith(SESSION_KEY_PREFIX)) {
         refreshStatus();

@@ -12,12 +12,13 @@ import {
   LiteLLMChatProvider,
   TRUNCATED_MESSAGE,
   type ConnectionSettings,
+  type InputChange,
   type LiteLLMModel,
   type ModelRoute,
   type ProviderDeps,
   type RequestSummary,
 } from "../src/provider";
-import type { CredentialLookup, SessionAccess } from "../src/session";
+import { SessionManager, type CredentialLookup, type SessionAccess, type SecretStore } from "../src/session";
 import { CancellationTokenSource, LanguageModelTextPart, LanguageModelToolCallPart } from "./vscode-mock";
 
 interface StreamRequest {
@@ -155,9 +156,9 @@ const fakeCopilot = (connections: readonly CopilotConnection[]): FakeCopilot => 
 const seat = (connected: boolean): CopilotConnection => ({ credentialName: "copilot-seat", provider: "github_copilot", connected, githubLogin: undefined });
 
 class FakeInputs {
-  private listeners: (() => void)[] = [];
+  private listeners: ((change: InputChange) => void)[] = [];
 
-  readonly subscribe = (listener: () => void): { dispose(): void } => {
+  readonly subscribe = (listener: (change: InputChange) => void): { dispose(): void } => {
     this.listeners = [...this.listeners, listener];
     return {
       dispose: () => {
@@ -166,8 +167,8 @@ class FakeInputs {
     };
   };
 
-  fire(): void {
-    this.listeners.forEach((listener) => listener());
+  fire(change: InputChange): void {
+    this.listeners.forEach((listener) => listener(change));
   }
 }
 
@@ -769,12 +770,21 @@ describe("model list refresh on sign-in changes", () => {
     const { provider, inputs } = harness();
     const fired: number[] = [];
     provider.onDidChangeLanguageModelChatInformation(() => fired.push(1));
-    inputs.fire();
-    inputs.fire();
-    expect(fired).toHaveLength(2);
+    inputs.fire("signed_in");
+    inputs.fire("signed_out");
+    inputs.fire("settings");
+    expect(fired).toHaveLength(3);
     provider.dispose();
-    inputs.fire();
-    expect(fired).toHaveLength(2);
+    inputs.fire("signed_in");
+    expect(fired).toHaveLength(3);
+  });
+
+  it("keeps the model list when the gateway ended the session, so the chat keeps its model", () => {
+    const { provider, inputs } = harness();
+    const fired: number[] = [];
+    provider.onDidChangeLanguageModelChatInformation(() => fired.push(1));
+    inputs.fire("session_ended");
+    expect(fired).toEqual([]);
   });
 
   it("lists the new session's models right after a sign-in that follows a failed listing", async () => {
@@ -810,5 +820,106 @@ describe("the last request's cost after a fallback", () => {
     const { provider, finished } = harness({ gateway: fakeGateway(modelGroups, answering("bedrock/claude", 1)), sessions: new FakeSessions("sso") });
     await collect(provider, copilotModel()).run;
     expect(finished).toEqual([{ model: "copilot-gpt-5", answeredBy: "bedrock/claude", answered: true, cost: undefined }]);
+  });
+});
+
+class MemorySecrets implements SecretStore {
+  private values: ReadonlyMap<string, string> = new Map();
+
+  async get(key: string): Promise<string | undefined> {
+    return this.values.get(key);
+  }
+
+  async store(key: string, value: string): Promise<void> {
+    this.values = new Map([...this.values, [key, value]]);
+  }
+
+  async delete(key: string): Promise<void> {
+    this.values = new Map([...this.values].filter(([stored]) => stored !== key));
+  }
+}
+
+describe("a mid-chat rejection with the real session store", () => {
+  it("signs out without emptying the model list, fails later requests plainly, and lists again on the next sign-in", async () => {
+    const inputs = new FakeInputs();
+    const sessions = new SessionManager({
+      secrets: new MemorySecrets(),
+      tokens: { refresh: async () => ({ kind: "invalid_grant" }), revoke: async () => undefined },
+      now: () => 0,
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onDidChange: (change) => inputs.fire(change),
+    });
+    await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "sk-blocked" });
+    const client = fakeGateway(modelGroups, (config) =>
+      config.apiKey === "sk-blocked" ? gatewayError(401, "auth_error", "Authentication Error, Key is blocked.") : emptyStream(),
+    );
+    const errors: FailureNotice[] = [];
+    const provider = new LiteLLMChatProvider({
+      gateway: client,
+      sessions,
+      connection: () => ({ gatewayRoot: SESSION_ROOT, lockedGateway: undefined, organization: undefined }),
+      notifier: { error: (notice) => errors.push(notice), warning: () => undefined },
+      account: () => ({ teamName: undefined, budgetResetsAt: undefined }),
+      onRequestFinished: () => undefined,
+      copilotApi: fakeCopilot([]).api,
+      onDidChangeInputs: inputs.subscribe,
+    });
+    const fired: number[] = [];
+    provider.onDidChangeLanguageModelChatInformation(() => fired.push(1));
+    const target = model({ route: sessionRoute });
+
+    await expect(collect(provider, target).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
+    expect(await sessions.session(SESSION_ROOT)).toBeUndefined();
+    expect(fired).toEqual([]);
+
+    await expect(collect(provider, target).run).rejects.toThrow("You were signed out of LiteLLM. Your chat is kept");
+    expect(client.streamRequests).toHaveLength(1);
+    expect(errors).toEqual([SIGNED_OUT_NOTICE, SIGNED_OUT_NOTICE]);
+
+    await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "sk-new" });
+    expect(fired).toHaveLength(1);
+    await collect(provider, target).run;
+    expect(client.streamRequests.map((request) => request.config.apiKey)).toEqual(["sk-blocked", "sk-new"]);
+  });
+});
+
+describe("a session model after the gateway setting or policy changed", () => {
+  it("refuses to send to the gateway the model was listed from once LiteLLM points elsewhere", async () => {
+    const client = fakeGateway();
+    const sessions = new FakeSessions("sso");
+    const { provider } = harness({
+      gateway: client,
+      sessions,
+      connection: () => ({ gatewayRoot: "https://new.example.com", lockedGateway: undefined, organization: undefined }),
+    });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
+      `This model comes from ${SESSION_ROOT}, but LiteLLM is now set to https://new.example.com. Pick a model again`,
+    );
+    expect(client.streamRequests).toEqual([]);
+    expect(sessions.credentialCalls).toBe(0);
+  });
+
+  it("gives the lock's refusal when a new policy locks LiteLLM to another gateway", async () => {
+    const client = fakeGateway();
+    const { provider } = harness({
+      gateway: client,
+      sessions: new FakeSessions("sso"),
+      connection: () => ({ gatewayRoot: "https://locked.example.com", lockedGateway: "https://locked.example.com", organization: "Platform Engineering" }),
+    });
+    await expect(collect(provider, model({ route: sessionRoute })).run).rejects.toThrow(
+      "Platform Engineering only allows the LiteLLM gateway at https://locked.example.com",
+    );
+    expect(client.streamRequests).toEqual([]);
+  });
+
+  it("still sends when the current gateway is the same one spelled differently", async () => {
+    const client = fakeGateway();
+    const { provider } = harness({
+      gateway: client,
+      sessions: new FakeSessions("sso"),
+      connection: () => ({ gatewayRoot: `${SESSION_ROOT}/v1/`, lockedGateway: `${SESSION_ROOT}/`, organization: undefined }),
+    });
+    await collect(provider, model({ route: sessionRoute })).run;
+    expect(client.streamRequests).toHaveLength(1);
   });
 });

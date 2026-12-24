@@ -35,8 +35,8 @@ import {
   type ModelDescriptor,
   type ModelPrices,
 } from "./models";
-import { lockRefusal, type EffectiveSettings } from "./policy";
-import { callWithSession, type SessionAccess } from "./session";
+import { lockRefusal, sessionRouteRefusal, type EffectiveSettings } from "./policy";
+import { callWithSession, type SessionAccess, type SessionChange } from "./session";
 import { NO_STREAM_FACTS, observeChunk, observeChunks, responseParts, type ResponsePart, type StreamFacts } from "./stream";
 
 export type ModelRoute =
@@ -66,6 +66,8 @@ export interface Subscription {
   dispose(): void;
 }
 
+export type InputChange = SessionChange | "settings";
+
 export type ConnectionSettings = Pick<EffectiveSettings, "gatewayRoot" | "lockedGateway" | "organization">;
 
 export interface ProviderDeps {
@@ -76,7 +78,7 @@ export interface ProviderDeps {
   readonly account: () => AccountContext;
   readonly onRequestFinished: (summary: RequestSummary) => void;
   readonly copilotApi: (route: ModelRoute) => CopilotApi;
-  readonly onDidChangeInputs: (listener: () => void) => Subscription;
+  readonly onDidChangeInputs: (listener: (change: InputChange) => void) => Subscription;
 }
 
 type StreamOpening = { readonly kind: "opened"; readonly stream: ChatStream } | { readonly kind: "rejected"; readonly error: unknown };
@@ -193,7 +195,11 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
   readonly onDidChangeLanguageModelChatInformation = this.changeEmitter.event;
 
   constructor(private readonly deps: ProviderDeps) {
-    this.inputsSubscription = deps.onDidChangeInputs(() => this.refresh());
+    this.inputsSubscription = deps.onDidChangeInputs((change) => {
+      if (change !== "session_ended") {
+        this.refresh();
+      }
+    });
   }
 
   refresh(): void {
@@ -298,6 +304,10 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
         return { ...(await open(route.gateway)), sessionKey: undefined };
       }
       case "session": {
+        const refusal = sessionRouteRefusal(this.deps.connection(), route.gatewayRoot);
+        if (refusal !== undefined) {
+          return { kind: "refused", message: refusal };
+        }
         const sessionParams = { ...params, ...SESSION_REQUEST_EXTRAS };
         const called = await callWithSession(
           this.deps.sessions,

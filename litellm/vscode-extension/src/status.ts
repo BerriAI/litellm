@@ -4,18 +4,32 @@ import { createCopilotApi, seatReady } from "./copilot";
 import { Commands, ContextKeys, type Logger } from "./ids";
 import type { EffectiveSettings } from "./policy";
 import type { AccountContext, RequestSummary } from "./provider";
-import type { SessionManager } from "./session";
-import type { SettingsState } from "./settings";
+import type { SessionAccess, StoredSession } from "./session";
 
 export const REFRESH_DEBOUNCE_MS = 1500;
 
+export interface StatusSessions extends SessionAccess {
+  session(root: string): Promise<StoredSession | undefined>;
+}
+
 export interface StatusDeps {
   readonly fetch: typeof fetch;
-  readonly settings: SettingsState;
-  readonly sessions: SessionManager;
+  readonly settings: { current(): EffectiveSettings };
+  readonly sessions: StatusSessions;
   readonly log: Logger;
-  readonly onSignedInChanged: () => void;
+  readonly onSignedIn: () => void;
 }
+
+const sessionIdentity = (root: string, session: StoredSession | undefined): string | undefined => {
+  switch (session?.kind) {
+    case undefined:
+      return undefined;
+    case "key":
+      return `${root} key ${session.apiKey}`;
+    case "sso":
+      return `${root} sso ${session.clientId}`;
+  }
+};
 
 const setContext = (key: string, value: boolean): Thenable<unknown> => vscode.commands.executeCommand("setContext", key, value);
 
@@ -28,6 +42,7 @@ export class StatusController implements vscode.Disposable {
   private accountRoot: string | undefined;
   private lastRequest: LastRequest | undefined;
   private signedIn: boolean | undefined;
+  private identity: string | undefined;
   private pendingRefresh: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly deps: StatusDeps) {
@@ -61,6 +76,7 @@ export class StatusController implements vscode.Disposable {
     const settings = this.deps.settings.current();
     const root = settings.gatewayRoot;
     const session = root === undefined ? undefined : await this.deps.sessions.session(root);
+    this.trackSession(root === undefined ? undefined : sessionIdentity(root, session));
     await this.updateSignedIn(session !== undefined);
     if (root === undefined || session === undefined) {
       this.account = undefined;
@@ -88,12 +104,19 @@ export class StatusController implements vscode.Disposable {
     this.item.dispose();
   }
 
+  private trackSession(identity: string | undefined): void {
+    if (identity !== this.identity) {
+      this.lastRequest = undefined;
+    }
+    this.identity = identity;
+  }
+
   private async updateSignedIn(signedIn: boolean): Promise<void> {
-    const changed = this.signedIn !== undefined && this.signedIn !== signedIn;
+    const signedInNow = this.signedIn === false && signedIn;
     this.signedIn = signedIn;
     await setContext(ContextKeys.signedIn, signedIn);
-    if (changed) {
-      this.deps.onSignedInChanged();
+    if (signedInNow) {
+      this.deps.onSignedIn();
     }
   }
 

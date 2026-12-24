@@ -30,12 +30,14 @@ export interface SessionAccess {
   endSession(root: string, rejectedApiKey: string): Promise<void>;
 }
 
+export type SessionChange = "signed_in" | "signed_out" | "session_ended";
+
 export interface SessionDeps {
   readonly secrets: SecretStore;
   readonly tokens: TokenClient;
   readonly now: () => number;
   readonly log: Logger;
-  readonly onDidChange: () => void;
+  readonly onDidChange: (change: SessionChange) => void;
 }
 
 export const RENEW_BEFORE_EXPIRY_MS = 5 * 60 * 1000;
@@ -131,7 +133,7 @@ export class SessionManager implements SessionAccess {
     }
     await this.deps.secrets.delete(sessionKey(root));
     this.deps.log.warn(`The gateway at ${root} rejected your LiteLLM sign-in, so it was cleared. Sign in again`);
-    this.deps.onDidChange();
+    this.deps.onDidChange("session_ended");
   }
 
   async save(root: string, session: StoredSession): Promise<void> {
@@ -140,7 +142,7 @@ export class SessionManager implements SessionAccess {
     if (previous?.kind === "sso" && (session.kind !== "sso" || previous.refreshToken !== session.refreshToken)) {
       void this.deps.tokens.revoke(previous);
     }
-    this.deps.onDidChange();
+    this.deps.onDidChange("signed_in");
   }
 
   async signOut(root: string): Promise<void> {
@@ -149,7 +151,7 @@ export class SessionManager implements SessionAccess {
       await this.deps.tokens.revoke(session);
     }
     await this.deps.secrets.delete(sessionKey(root));
-    this.deps.onDidChange();
+    this.deps.onDidChange("signed_out");
   }
 
   private renewOnce(root: string): Promise<CredentialLookup> {
@@ -190,7 +192,7 @@ export class SessionManager implements SessionAccess {
     }
     await this.deps.secrets.delete(sessionKey(root));
     this.deps.log.warn(`The LiteLLM sign-in for ${root} ended and cannot be renewed. Sign in again`);
-    this.deps.onDidChange();
+    this.deps.onDidChange("session_ended");
     return SIGNED_OUT;
   }
 }
