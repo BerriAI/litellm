@@ -105265,6 +105265,48 @@
             "max"
         ]
     },
+    "antirefusal/deepseek-v4.1-flash-uncensored": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 7.5e-08,
+        "litellm_provider": "antirefusal",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 3.7e-07,
+        "source": "https://antirefusal.com/models.json",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ]
+    },
+    "antirefusal/deepseek-v4.1-flash-1214": {
+        "cache_read_input_token_cost": 7.5e-08,
+        "input_cost_per_token": 7.5e-08,
+        "litellm_provider": "antirefusal",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 3.7e-07,
+        "source": "https://antirefusal.com/models.json",
+        "supports_function_calling": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_tool_choice": true,
+        "supports_vision": false,
+        "reasoning_effort_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+        ]
+    },
     "refuseless/glm-5.3-abliterated": {
         "cache_read_input_token_cost": 1.5e-07,
         "input_cost_per_token": 1e-06,

@@ -54,7 +54,7 @@ def test_antirefusal_chat_prices_cached_input_once(
     assert body["reasoning_effort"] == "low"
     assert response.choices[0].message.content == "OK"
     rates: Final = litellm.model_cost[qualified]
-    # Both input categories share a rate: https://antirefusal.com/models.json (2026-12-21).
+    # Both input categories share a rate: https://antirefusal.com/models.json (2026-12-24).
     assert rates["cache_read_input_token_cost"] == rates["input_cost_per_token"] > 0
     expected: Final = 1000 * rates["input_cost_per_token"] + 100 * rates["output_cost_per_token"]
     assert litellm.completion_cost(completion_response=response) == pytest.approx(expected)
@@ -66,3 +66,26 @@ def test_antirefusal_override_keeps_the_undated_alias() -> None:
         api_key="override",
         api_base="https://proxy.example/v1",
     ) == ("deepseek-v4.1-flash-uncensored", "antirefusal", "override", "https://proxy.example/v1")
+
+
+def test_antirefusal_responses_does_not_forward_web_search(
+    monkeypatch: pytest.MonkeyPatch, local_model_cost_map: None
+) -> None:
+    install_model_cost_map(GetModelCostMap.read_local_model_cost_map_bytes())
+    monkeypatch.setenv("ANTI_REFUSAL_API_KEY", uuid4().hex)
+    function: Final = {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+    with respx.mock() as api:
+        chat: Final = api.post(f"{BASE}/chat/completions").respond(
+            200,
+            json={
+                "id": "chatcmpl-example",
+                "object": "chat.completion",
+                "created": 0,
+                "model": MODELS[0],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+            },
+        )
+        litellm.responses(model=f"antirefusal/{MODELS[0]}", input="Reply OK.", tools=[{"type": "web_search"}, function])
+    body: Final = json.loads(chat.calls.last.request.content)
+    assert "web_search_options" not in body
+    assert [tool["function"]["name"] for tool in body["tools"]] == ["lookup"]
