@@ -545,15 +545,17 @@ def _read_token_file() -> CliTokenRecord | None:
 
 def _resolve_secret(record: CliTokenRecord, vault: SecretVault) -> CliTokenRecord | None:
     match vault.read():
-        case SecretFound(blob=blob):
-            return _apply_vault_secret(record, blob, vault)
+        case SecretFound(blob=blob, staged=staged):
+            return _apply_vault_secret(record, blob, vault, staged=staged)
         case SecretMissing():
             return _migrate_file_secret(record, vault)
         case KeyringNotInstalled() | KeyringDisabled() | KeyringUnreachable():
             return record
 
 
-def _apply_vault_secret(record: CliTokenRecord, blob: str, vault: SecretVault) -> CliTokenRecord | None:
+def _apply_vault_secret(
+    record: CliTokenRecord, blob: str, vault: SecretVault, *, staged: bool = False
+) -> CliTokenRecord | None:
     """Resolve the credential when both stores hold one.
 
     The sign-in each secret came from decides it, because either store can be the stale one. A
@@ -581,7 +583,7 @@ def _apply_vault_secret(record: CliTokenRecord, blob: str, vault: SecretVault) -
     if secret is None or (_holds_a_secret(record) and secret.timestamp <= record.timestamp):
         return _migrate_file_secret(_rejoined(record, secret), vault, replacing=secret)
     _scrub_file_secret(record)
-    return record.model_copy(
+    resolved: Final = record.model_copy(
         update=MappingProxyType(
             {
                 "key": secret.key,
@@ -592,6 +594,24 @@ def _apply_vault_secret(record: CliTokenRecord, blob: str, vault: SecretVault) -
             }
         )
     )
+    if staged and secret.timestamp > record.timestamp:
+        _record_the_recovered_renewal(resolved)
+    return resolved
+
+
+def _record_the_recovered_renewal(resolved: CliTokenRecord) -> None:
+    """Bring the token file up to a renewal the keychain recovered from its staged copy.
+
+    A stopped renewal never rewrote the file, which still carries the stamp of the login it renewed, and a
+    logout that cannot reach the keychain turns the file into the note that pairs with the keychain entry by
+    that stamp, so the renewed refresh token would never be revoked. A file that refuses the update stays as
+    it was, which only leaves that pairing where it stood.
+    """
+    staged_file: Final = _stage_token_file(_without_secret(resolved))
+    if isinstance(staged_file, CredentialNotSaved):
+        return
+    if not _commit_token_file(staged_file):
+        discard_staged_json(staged_file)
 
 
 def _expiry_of_the_later_login(record: CliTokenRecord, secret: CliTokenSecret) -> float | None:

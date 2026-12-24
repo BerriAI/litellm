@@ -41,7 +41,6 @@ class FakeSecretVault:
         self.reads: int = 0
         self.writes: list[str] = []
         self.renewals: list[str] = []
-        self.preparations: int = 0
         self.erases: int = 0
 
     def read(self) -> SecretRead:
@@ -49,9 +48,6 @@ class FakeSecretVault:
         if not self.available:
             return self.failure
         return SecretMissing() if self.blob is None else SecretFound(self.blob)
-
-    def prepare_write(self) -> None:
-        self.preparations += 1
 
     def write(self, blob: str, *, renewal: bool = False) -> SecretWrite:
         self.writes.append(blob)

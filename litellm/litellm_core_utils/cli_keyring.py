@@ -17,13 +17,16 @@ throwaway value, because a keychain can answer neither way and block forever.
 A renewal parks the new secret in a staging entry before it replaces the live one,
 because keyring replaces an entry on macOS by deleting it and then adding the new
 one, and the proxy has already spent the refresh token that could mint another. A
-renewal also pre-flights the keychain before it spends that token, so its first
-keychain write after the proxy answers is the one that keeps the new secret.
+renewal skips the pre-flight, whose probe would otherwise be the first keychain
+write after the proxy answers, and runs its own keychain calls under the same
+timeout instead.
 """
 
 import hashlib
 import os
+import queue
 import threading
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Final, Protocol, TypeAlias
@@ -47,6 +50,7 @@ _PREFLIGHT_TIMEOUT_SECONDS: Final = 5.0
 @dataclass(frozen=True, slots=True)
 class SecretFound:
     blob: str
+    staged: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,8 +103,6 @@ class SecretVault(Protocol):
     """The single slot holding the CLI credential's secret material."""
 
     def read(self) -> SecretRead: ...
-
-    def prepare_write(self) -> None: ...
 
     def write(self, blob: str, *, renewal: bool = False) -> SecretWrite: ...
 
@@ -210,7 +212,7 @@ def _newest(live: str | None, staged: _StagedWrite | None) -> SecretFound | Secr
     the proxy has rotated the refresh token it is the only one left that the proxy still accepts.
     """
     if staged is not None and (live is None or _fingerprint(live) == staged.replaces):
-        return SecretFound(staged.secret)
+        return SecretFound(staged.secret, staged=True)
     return SecretMissing() if live is None else SecretFound(live)
 
 
@@ -259,8 +261,33 @@ def _renew(api: KeyringApi, blob: str) -> SecretWrite:
     if not isinstance(staged, SecretStored):
         return staged
     stored: Final = _store(api, KEYRING_ACCOUNT, blob)
-    _retire_the_staged_copy(api)
+    if isinstance(stored, SecretStored):
+        _retire_the_staged_copy(api)
     return stored
+
+
+def _within(timeout_seconds: float, call: Callable[[], SecretWrite]) -> SecretWrite | None:
+    """What `call` returned, or None when it has not answered within the timeout.
+
+    It runs on a thread of its own, the way the pre-flight probe does, so a keychain that blocks holds
+    only that thread, and a write that lands after the timeout still lands.
+    """
+    answers: Final[queue.SimpleQueue[SecretWrite | BaseException]] = queue.SimpleQueue()
+
+    def run() -> None:
+        try:
+            answers.put(call())
+        except BaseException as stopped:  # noqa: BLE001  # handed to the calling thread, which raises it again
+            answers.put(stopped)
+
+    threading.Thread(target=run, daemon=True, name="litellm-cli-keyring-renewal").start()
+    try:
+        answer: Final = answers.get(timeout=timeout_seconds)
+    except queue.Empty:
+        return None
+    if isinstance(answer, BaseException):
+        raise answer
+    return answer
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,7 +302,6 @@ class KeyringVault:
 
     preflight_timeout_seconds: float = _PREFLIGHT_TIMEOUT_SECONDS
     stopped_answering: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
-    prepared: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
 
     def read(self) -> SecretRead:
         if self.stopped_answering.is_set():
@@ -290,30 +316,6 @@ class KeyringVault:
             return KeyringUnreachable()
         return _newest(live, _parse_staged_write(staged))
 
-    def prepare_write(self) -> None:
-        """Pre-flight the keychain for the next write now, before a renewal spends its refresh token.
-
-        The probe and its cleanup are two keychain commits, and a process stopped after the proxy rotated
-        the refresh token but before the new secret lands in the keychain is signed out once the old key
-        expires. Running them first leaves the staged write as the first commit after the proxy answers.
-        Only a renewal's write may skip its pre-flight on the strength of this one, and every renewal runs
-        this again first, so a refresh that fails leaves no stale pre-flight for a later write to trust.
-        """
-        if self.stopped_answering.is_set():
-            return
-        api: Final = _keyring_api()
-        if isinstance(api, (KeyringNotInstalled, KeyringDisabled)):
-            return
-        if self._answers_the_preflight(api):
-            self.prepared.set()
-
-    def _answers_the_preflight(self, api: KeyringApi) -> bool:
-        if not _answers_a_write(api, self.preflight_timeout_seconds):
-            self.stopped_answering.set()
-            return False
-        _forget_the_preflight(api)
-        return True
-
     def write(self, blob: str, *, renewal: bool = False) -> SecretWrite:
         """Store the secret, reporting stored only once the keychain hands the same bytes back.
 
@@ -323,26 +325,37 @@ class KeyringVault:
         that really stored the credential, and the caller is about to drop its own copy on our word.
 
         A renewal's secret is staged and read back before the live entry is touched, so a process
-        stopped anywhere after that leaves it for the next read. A live write that fails while the
-        process is still running takes the staged copy back out, because the caller then keeps the
-        secret in the token file instead. A secret an earlier stopped renewal left only in staging
-        goes back into the live entry first, so replacing the staged copy never leaves it in neither.
-        Any other write, a fresh login among them, goes to the live entry alone, since its staged copy
-        would pair with a token file that still describes the login it replaces.
+        stopped anywhere after that leaves it for the next read. A live write that fails keeps the
+        staged copy, so a stop before the caller falls back to the token file still leaves the
+        renewal. A secret an earlier stopped renewal left only in staging goes back into the live
+        entry first, so replacing the staged copy never leaves it in neither. Any other write, a fresh
+        login among them, goes to the live entry alone, since its staged copy would pair with a token
+        file that still describes the login it replaces.
 
-        The keychain is pre-flighted first, unless `prepare_write` just did it, because one that blocks
-        rather than answering would otherwise hang `lite login` outright.
+        Any other write is pre-flighted first, because a keychain that blocks rather than answering
+        would otherwise hang `lite login` outright. A renewal runs its keychain calls under the same
+        timeout instead, since the probe would otherwise be the first keychain write after the proxy
+        rotated the refresh token, a moment where a stop signs the user out once the old key expires.
         """
         if self.stopped_answering.is_set():
             return KeyringUnreachable()
         api: Final = _keyring_api()
         if isinstance(api, (KeyringNotInstalled, KeyringDisabled)):
             return api
-        preflighted: Final = renewal and self.prepared.is_set()
-        self.prepared.clear()
-        if not preflighted and not self._answers_the_preflight(api):
+        if renewal:
+            return self._renew_within_the_timeout(api, blob)
+        if not _answers_a_write(api, self.preflight_timeout_seconds):
+            self.stopped_answering.set()
             return KeyringUnreachable()
-        return _renew(api, blob) if renewal else _replace(api, blob)
+        _forget_the_preflight(api)
+        return _replace(api, blob)
+
+    def _renew_within_the_timeout(self, api: KeyringApi, blob: str) -> SecretWrite:
+        renewed: Final = _within(self.preflight_timeout_seconds, lambda: _renew(api, blob))
+        if renewed is None:
+            self.stopped_answering.set()
+            return KeyringUnreachable()
+        return renewed
 
     def erase(self) -> SecretErase:
         """Remove our entries, reporting whether the keychain is guaranteed to be free of them.

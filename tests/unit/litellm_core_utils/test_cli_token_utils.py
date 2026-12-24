@@ -1334,20 +1334,6 @@ class TestKeyringVault:
         assert {call[1] for call in fake.calls} == {KEYRING_SERVICE}
         assert {call[2] for call in fake.calls} == {KEYRING_ACCOUNT, KEYRING_STAGING_ACCOUNT, KEYRING_PREFLIGHT_ACCOUNT}
 
-    def test_a_preflight_whose_refresh_failed_is_never_trusted_later(self, install_fake_keyring):
-        """A refresh can fail after the keychain was readied for it, and a keychain that answered then can stop
-        answering by the next write, whose own pre-flight is what keeps the CLI from hanging on it."""
-        fake = install_fake_keyring(_FakeKeyringModule())
-        vault = KeyringVault()
-        vault.prepare_write()
-        fake.calls.clear()
-
-        vault.prepare_write()
-        assert ("set", KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT) in fake.calls
-        fake.calls.clear()
-        vault.write("blob-1")
-        assert ("set", KEYRING_SERVICE, KEYRING_PREFLIGHT_ACCOUNT) in fake.calls
-
     def test_a_staged_copy_the_keychain_keeps_is_reported_and_goes_on_the_next_save(self, install_fake_keyring, caplog):
         """A litellm version that predates staging logs out by deleting the live entry alone, so a staged copy
         the keychain refused to delete would outlive that logout unless someone hears about it and it is retried."""
@@ -1558,19 +1544,17 @@ class TestARenewalStoppedMidSave:
 
         assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
 
-    def test_a_renewal_prepared_before_the_refresh_keeps_the_renewed_login_from_its_second_keychain_write(
+    def test_a_renewal_keeps_the_renewed_login_from_its_second_keychain_write(
         self, isolated_home, install_fake_keyring
     ):
         """The proxy has already spent the old refresh token when the renewed pair comes back, so a stop at any
         keychain write before that pair lands signs the user out once the old key expires."""
         fake = install_fake_keyring(_DeleteThenAddKeyringModule())
         save_cli_token(_about_to_expire(), vault=KeyringVault())
-        vault = KeyringVault()
-        vault.prepare_write()
         fake.writes_left = 2
 
         with pytest.raises(_ProcessKilled):
-            save_cli_token(_renewed(), vault=vault, renewal=True)
+            save_cli_token(_renewed(), vault=KeyringVault(), renewal=True)
         record = load_cli_token(vault=KeyringVault())
 
         assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
@@ -1649,6 +1633,37 @@ class TestARenewalStoppedMidSave:
 
         assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
 
+    def test_a_recovered_renewal_stays_revocable_after_a_logout_that_cannot_reach_the_keychain(
+        self, renewal_stopped_at
+    ):
+        """That logout turns the token file into the note it pairs with the keychain entry by stamp, and the
+        stopped renewal never rewrote the file, so the note would name the login the renewal replaced."""
+        renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
+        load_cli_token(vault=KeyringVault())
+        locked = KeyringVault()
+        locked.stopped_answering.set()
+
+        clear_cli_token(vault=locked)
+        left = load_cli_token_left_in_keychain(vault=KeyringVault())
+
+        assert (left.key, left.refresh_token) == ("sk-renewed", "rt-renewed")
+
+    @pytest.mark.timeout(30)
+    def test_a_renewal_waits_on_a_keychain_that_stops_answering_no_longer_than_the_preflight_would(
+        self, isolated_home, install_fake_keyring
+    ):
+        """A renewal skips the pre-flight, so its own keychain calls are what must give up on a keychain that
+        blocks, or `lite auth print-token` hangs after the proxy already spent the refresh token."""
+        answering = install_fake_keyring(_DeleteThenAddKeyringModule())
+        save_cli_token(_about_to_expire(), vault=KeyringVault())
+        blocking = install_fake_keyring(_NeverAnsweringKeyringModule())
+        blocking.entries = dict(answering.entries)
+
+        outcome = save_cli_token(_renewed(), vault=KeyringVault(preflight_timeout_seconds=0.2), renewal=True)
+
+        assert outcome == KeyringUnreachable()
+        assert load_cli_token(vault=KeyringVault(preflight_timeout_seconds=0.2)).key == "sk-renewed"
+
     def test_a_logout_afterwards_leaves_no_credential_behind(self, isolated_home, renewal_stopped_at):
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
 
@@ -1679,11 +1694,11 @@ class TestARenewalStoppedMidSave:
         assert outcome == KeyringUnreachable()
         assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
 
-    def test_a_live_entry_that_refuses_the_renewal_leaves_no_staged_copy_behind(
+    def test_a_live_entry_that_refuses_the_renewal_keeps_the_staged_copy_until_the_token_file_holds_it(
         self, isolated_home, install_fake_keyring
     ):
-        """The renewal then lives in the token file, so a staged copy left in the keychain would be a second
-        copy of the same secret."""
+        """The caller only falls back to the token file after the keychain answers, so a stop between the two
+        would otherwise lose the renewal the staged copy was holding."""
         fake = install_fake_keyring(_DeleteThenAddKeyringModule())
         save_cli_token(_about_to_expire(), vault=KeyringVault())
         fake.refused = frozenset((KEYRING_ACCOUNT,))
@@ -1692,7 +1707,7 @@ class TestARenewalStoppedMidSave:
 
         assert outcome == KeyringUnreachable()
         assert load_cli_token(vault=KeyringVault()).key == "sk-renewed"
-        assert KEYRING_STAGING_ACCOUNT not in fake.entries
+        assert "sk-renewed" in KeyringVault().read().blob
 
 
 class TestIsCliTokenFreshWithExpiresAt:
