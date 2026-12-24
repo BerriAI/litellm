@@ -27,8 +27,8 @@ use crate::{
 struct Authorized<R: Rows> {
     identity: JwtIdentity<R>,
     grants: Grants<R>,
-    /// A key registered now would carry a team its user was not let into, so the claim stays
-    /// unmapped until a request that joins the team registers it.
+    /// A key minted now would carry a team its user was not let into, so no key is minted
+    /// until a request that joins the team registers the claim.
     join_withheld: bool,
 }
 
@@ -50,7 +50,7 @@ pub(crate) async fn build<H: AuthHost>(
     jwt::custom_validate(host, &claims, settings).await?;
     let provisioning = Some(Provisioning::from(settings));
     let authorized = authorize(host, &claims, request, settings, policy, provisioning).await?;
-    match pending.filter(|_| !authorized.join_withheld) {
+    match pending {
         Some(pending) => register(host, authorized, &pending, settings).await,
         None => {
             commit::apply(host, authorized.grants).await?;
@@ -547,7 +547,9 @@ async fn register<H: AuthHost>(
     settings: &JwtSettings,
 ) -> Result<JwtOutcome<H::Rows>, Error> {
     let Authorized {
-        identity, grants, ..
+        identity,
+        grants,
+        join_withheld,
     } = authorized;
     if identity.is_proxy_admin {
         commit::apply(host, grants).await?;
@@ -555,6 +557,10 @@ async fn register<H: AuthHost>(
         return Ok(JwtOutcome::Jwt(identity));
     }
     let registration = mapping::plan_registration(host, pending, &identity, settings).await?;
+    if join_withheld && registration.mints_key() {
+        commit::apply(host, grants).await?;
+        return check_budget_and_finish(host, identity).await;
+    }
     let grants = grants.with(Grant::CreateKeyMapping(registration.clone()));
     let registered = match commit::apply(host, grants).await?.key_mapping {
         Some(write) => mapping::load_registered_key(host, &registration, write, settings).await?,
@@ -1843,41 +1849,89 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case::chat(CHAT, true)]
-    #[case::fine_tuning_job_read_by_provider_id(FINE_TUNING_JOB_BY_PROVIDER_ID, false)]
-    #[tokio::test]
-    async fn auto_register_maps_a_team_key_only_on_a_route_that_joins_the_team(
-        #[case] route: &'static str,
-        #[case] registers: bool,
-    ) {
-        let (registering, mapped) = auto_registering(None);
+    /// A new team user's first request under `behavior`, with the key they own to reuse, if any.
+    async fn first_request_of_a_new_team_user(
+        route: &'static str,
+        behavior: UnregisteredJwtClientBehavior,
+        reusable_key: Option<&'static str>,
+    ) -> (Result<JwtOutcome<Labels>, Error>, Vec<String>) {
+        let (registering, _) = auto_registering(None);
         let host = ScriptedHost {
             teams: HashMap::from([("t1", team("t1"))]),
             userinfo: Some(
                 json!({"client_id": "app", "sub": "u1", "email": "u1@corp.com", "groups": ["t1"]}),
             ),
+            reusable_key,
             ..registering
         };
+        let mapped = mapping(behavior);
         let settings = JwtSettings {
             config: JwtAuthSettings {
                 team_ids_jwt_field: Some("groups".into()),
+                virtual_key_claim_field: Some("sub".into()),
+                auto_register_map_existing_key: reusable_key.is_some(),
                 ..mapped.config.clone()
             },
             ..mapped
         };
-
         let outcome = build_with(&host, route, &settings).await;
+        (outcome, calls(&host))
+    }
 
-        let calls = calls(&host);
+    #[rstest]
+    #[case::chat(CHAT, true)]
+    #[case::fine_tuning_job_read_by_provider_id(FINE_TUNING_JOB_BY_PROVIDER_ID, false)]
+    #[tokio::test]
+    async fn auto_register_mints_a_team_key_only_on_a_route_that_joins_the_team(
+        #[case] route: &'static str,
+        #[case] registers: bool,
+    ) {
+        let (outcome, calls) = first_request_of_a_new_team_user(
+            route,
+            UnregisteredJwtClientBehavior::AutoRegister,
+            None,
+        )
+        .await;
+
         assert_eq!(
             (
                 matches!(outcome, Ok(JwtOutcome::AutoRegistered(_))),
                 calls.contains(&"add_member u1 t1".to_owned()),
-                calls.contains(&"create_mapping client_id=app existing=-".to_owned()),
+                calls.contains(&"create_mapping sub=u1 existing=-".to_owned()),
             ),
             (registers, registers, registers)
         );
+    }
+
+    #[tokio::test]
+    async fn a_withheld_join_still_maps_the_key_the_user_already_owns() {
+        let (outcome, calls) = first_request_of_a_new_team_user(
+            FINE_TUNING_JOB_BY_PROVIDER_ID,
+            UnregisteredJwtClientBehavior::AutoRegister,
+            Some("minted"),
+        )
+        .await;
+
+        assert_eq!(
+            (
+                matches!(outcome, Ok(JwtOutcome::MappedKey(..))),
+                calls.contains(&"add_member u1 t1".to_owned()),
+                calls.contains(&"create_mapping sub=u1 existing=minted".to_owned()),
+            ),
+            (true, false, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_withheld_join_still_refuses_link_only_without_a_key_to_reuse() {
+        let (outcome, _) = first_request_of_a_new_team_user(
+            FINE_TUNING_JOB_BY_PROVIDER_ID,
+            UnregisteredJwtClientBehavior::LinkOnly,
+            None,
+        )
+        .await;
+
+        assert!(matches!(outcome, Err(Error::Jwt(JwtDenial::NoEligibleKey))));
     }
 
     #[tokio::test]
