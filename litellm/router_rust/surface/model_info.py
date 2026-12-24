@@ -30,9 +30,9 @@ from functools import cache, lru_cache, partial
 from itertools import groupby
 from operator import itemgetter
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Union, cast  # noqa: TID251  # the core's own signatures, ported unchanged
+from typing import TYPE_CHECKING, Annotated, Any, Final, Union, cast  # noqa: TID251  # the core's own signatures
 
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Strict, TypeAdapter, ValidationError
 from typing_extensions import overload
 
 import litellm
@@ -159,7 +159,8 @@ def _without_unpriced_bedrock_base_model(entry: object) -> object:
 
 @cache
 def _group_field_adapter(field: str) -> TypeAdapter[object]:
-    return TypeAdapter(ModelGroupInfo.model_fields[field].annotation)
+    annotation: Final = ModelGroupInfo.model_fields[field].annotation
+    return TypeAdapter(Annotated[bool, Strict()] if annotation is bool else annotation)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -168,16 +169,15 @@ class _Readable:
 
 
 def _as_group_field(field: str, value: object) -> _Readable | None:
-    """``value`` as ``ModelGroupInfo`` validates ``field``, or ``None`` when it cannot. A value validation leaves
-    equal, without turning it into a boolean, is kept as given, so one that was already valid reaches router-core
-    unchanged."""
+    """``value`` as ``ModelGroupInfo`` validates ``field``, or ``None`` when it cannot. A boolean field reads only
+    a JSON boolean. A value validation leaves equal is kept as given, so one that was already valid reaches
+    router-core unchanged."""
     try:
         validated: Final = _group_field_adapter(field).validate_python(value)
     except ValidationError:
         return None
     readable: Final = list(validated) if isinstance(validated, tuple) else validated
-    unchanged: Final = readable == value and isinstance(readable, bool) == isinstance(value, bool)
-    return _Readable(value if unchanged else readable)
+    return _Readable(value if readable == value else readable)
 
 
 @lru_cache(maxsize=DEFAULT_MAX_LRU_CACHE_SIZE)

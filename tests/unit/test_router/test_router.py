@@ -2429,10 +2429,10 @@ def test_a_clean_deployment_sharing_a_base_model_with_an_unreadable_value_reads_
 @pytest.mark.parametrize("later_deployment", [False, True], ids=["first-deployment", "later-deployment"])
 @pytest.mark.parametrize(
     ("field", "lax", "read"),
-    [("supports_vision", "yes", True), ("max_output_tokens", "8192", 8192)],
-    ids=["supports_vision", "max_output_tokens"],
+    [("max_output_tokens", "8192", 8192), ("max_input_tokens", "16384", 16384)],
+    ids=["max_output_tokens", "max_input_tokens"],
 )
-def test_model_group_info_reads_a_value_its_validation_accepts_the_same_on_every_deployment(
+def test_model_group_info_reads_a_number_its_validation_accepts_the_same_on_every_deployment(
     field: str, lax: object, read: object, later_deployment: bool
 ) -> None:
     model_group: Final = _named_group("local-coder")
@@ -2445,6 +2445,39 @@ def test_model_group_info_reads_a_value_its_validation_accepts_the_same_on_every
     )
 
     assert getattr(_built_group(router, model_group), field) == read
+
+
+@pytest.mark.parametrize("later_deployment", [False, True], ids=["first-deployment", "later-deployment"])
+@pytest.mark.parametrize("lax", ["yes", 1], ids=["yes", "one"])
+@pytest.mark.parametrize(
+    "model",
+    ["openai/gpt-4-turbo", "openai/o3-mini", None],
+    ids=["catalog-true", "catalog-false", "no-catalog-row"],
+)
+def test_model_group_info_reads_only_a_json_boolean_for_a_boolean_field(
+    caplog: pytest.LogCaptureFixture, model: str | None, lax: object, later_deployment: bool
+) -> None:
+    model_group: Final = _named_group("vision-coder")
+    model_infos: Final = ({}, {"supports_vision": lax}) if later_deployment else ({"supports_vision": lax},)
+    router: Final = Router(
+        model_list=[
+            _group_deployment(model_group, model or f"hosted_vllm/{model_group}-{index}", model_info, index)
+            for index, model_info in enumerate(model_infos)
+        ]
+    )
+    catalog_row: Final = GetModelCostMap.loaded_model_cost_map().get(model.partition("/")[2]) if model else None
+    catalog_value: Final = None if catalog_row is None else catalog_row.get("supports_vision")
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        info: Final = _built_group(router, model_group)
+        _built_group(router, model_group)
+
+    assert info.supports_vision is (catalog_value is True)
+    assert _model_info_warnings(caplog) == [
+        f"A deployment of {model_group} has {'a string' if isinstance(lax, str) else 'an integer'} "
+        "for model_info.supports_vision, which the model group cannot read, so it "
+        + ("leaves it unset" if catalog_value is None else "uses the catalog's value")
+    ]
 
 
 def test_model_group_info_warns_once_per_unreadable_field_naming_what_it_reads_instead(
