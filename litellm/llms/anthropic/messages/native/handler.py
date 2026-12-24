@@ -297,9 +297,16 @@ def _with_one_cache_writer(kwargs: Mapping[str, object], bridged_call_type: str)
         return kwargs
     if cache.is_semantic_cache():
         return {**kwargs, "cache": {**(as_str_mapping(kwargs.get("cache")) or {}), "no-cache": True, "no-store": True}}
-    if messages_cache.request_kwargs.get("cache_key") is not None:
-        messages_cache.leave_store_to_bridged_call(bridged_call_type)
+    if messages_cache.request_kwargs.get("cache_key") is None:
+        return kwargs
+    if _messages_layer_adds_to_the_reply(kwargs):
+        return {**kwargs, "cache": {**(as_str_mapping(kwargs.get("cache")) or {}), "no-store": True}}
+    messages_cache.leave_store_to_bridged_call(bridged_call_type)
     return kwargs
+
+
+def _messages_layer_adds_to_the_reply(kwargs: Mapping[str, object]) -> bool:
+    return kwargs.get("safeguards") is not None or kwargs.get("context_management") is not None
 
 
 def _bridged_call_serves_handed_over_entry(kwargs: Mapping[str, object], bridged_call_type: str) -> bool:

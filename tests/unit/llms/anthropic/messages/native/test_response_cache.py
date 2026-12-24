@@ -1364,30 +1364,29 @@ async def test_a_cached_safeguards_verdict_stays_inside_the_callers_exact_cache_
         pytest.param(CacheMode.default_off, {"use-cache": True}, id="opt-in-cache"),
     ],
 )
-@pytest.mark.parametrize(
-    "model_params, upstream_url, upstream_body",
-    [
-        pytest.param(_OPENAI_MODEL, _RESPONSES_URL, _WEATHER_CALL_RESPONSES_BODY, id="responses-bridge"),
-        pytest.param(_SELF_HOSTED_MODEL, _VLLM_CHAT_URL, _WEATHER_CALL_CHAT_BODY, id="chat-bridge"),
-    ],
-)
 @pytest.mark.asyncio
-async def test_a_safeguards_verdict_is_reused_only_under_the_cache_key_its_reply_was_stored_under(
+async def test_a_keyed_repeat_keeps_its_verdict_when_the_cache_skips_chat_completions(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
-    model_params: Mapping[str, object],
-    upstream_url: str,
-    upstream_body: Mapping[str, object],
+    caller_cache_key: str,
     cache_mode: CacheMode,
     cache_controls: Mapping[str, object] | None,
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, mode=cache_mode))
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(
+            type=LiteLLMCacheType.LOCAL,
+            mode=cache_mode,
+            supported_call_types=["anthropic_messages", "aanthropic_messages", "aresponses", "responses"],
+        ),
+    )
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.general_settings", {"safeguards_classifier_model": "classifier"}
     )
-    upstream: Final = respx_mock.post(url__regex=upstream_url).mock(
-        return_value=httpx.Response(200, json=dict(upstream_body))
+    upstream: Final = respx_mock.post(url__regex=_RESPONSES_URL).mock(
+        return_value=httpx.Response(200, json=dict(_WEATHER_CALL_RESPONSES_BODY))
     )
     classifier: Final = respx_mock.post(url__regex=_CLASSIFIER_URL).mock(
         return_value=httpx.Response(200, json=_CLASSIFIER_BODY)
@@ -1402,25 +1401,101 @@ async def test_a_safeguards_verdict_is_reused_only_under_the_cache_key_its_reply
         cache_responses=True,
     )
 
-    async def keyed_call(cache_key: str) -> None:
-        await handler.anthropic_messages(
-            **model_params,
+    async def keyed_call() -> Mapping[str, object]:
+        response: Final = await handler.anthropic_messages(
+            **_OPENAI_MODEL,
             max_tokens=16,
             messages=[{"role": "user", "content": "what is the weather in paris?"}],
             tools=[_WEATHER_TOOL],
             safeguards=[{"type": "dangerous_tool_use"}],
             litellm_router=classifier_router,
-            cache_key=cache_key,
+            cache_key=caller_cache_key,
             **({} if cache_controls is None else {"cache": dict(cache_controls)}),
         )
         await _await_cache_writes()
+        return response
 
-    first_key: Final = f"first-{uuid.uuid4()}"
-    second_key: Final = f"second-{uuid.uuid4()}"
-    for cache_key in (first_key, second_key, second_key, first_key):
-        await keyed_call(cache_key)
+    fresh: Final = await keyed_call()
+    repeat: Final = await keyed_call()
 
-    assert (upstream.call_count, classifier.call_count) == (2, 2)
+    assert (upstream.call_count, classifier.call_count) == (1, 1)
+    assert repeat["safeguard_results"] == fresh["safeguard_results"]
+
+
+_SUMMARY_URL: Final = r"https://api\.openai\.com/v1/chat/completions"
+
+
+def _summary_body(summary: str) -> Mapping[str, object]:
+    return {
+        "id": "chatcmpl-summary",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "summary",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": f"<summary>{summary}</summary>"},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_repeat_keeps_its_compaction_summary_after_the_summary_entry_is_gone(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    caller_cache_key: str,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"context_management_summary_model": "summary"}
+    )
+    monkeypatch.setattr(litellm, "token_counter", lambda *args, **kwargs: 200_000)
+    upstream: Final = respx_mock.post(url__regex=_VLLM_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=dict(_WEATHER_CALL_CHAT_BODY))
+    )
+    summaries: Final = respx_mock.post(url__regex=_SUMMARY_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=dict(_summary_body("the user asked about paris"))),
+            httpx.Response(200, json=dict(_summary_body("a different summary"))),
+        ]
+    )
+    summary_router: Final = Router(
+        model_list=[
+            {"model_name": "summary", "litellm_params": {"model": "openai/summary", "api_key": "<API_KEY>"}}
+        ],
+        cache_responses=True,
+    )
+
+    async def keyed_call() -> Mapping[str, object]:
+        response: Final = await handler.anthropic_messages(
+            **_SELF_HOSTED_MODEL,
+            max_tokens=16,
+            messages=[
+                {"role": "user", "content": "what is the weather in paris?"},
+                {"role": "assistant", "content": "let me check"},
+                {"role": "user", "content": "go ahead"},
+            ],
+            tools=[_WEATHER_TOOL],
+            context_management={"edits": [{"type": "compact_20260112"}]},
+            litellm_router=summary_router,
+            cache_key=caller_cache_key,
+        )
+        await _await_cache_writes()
+        return response
+
+    fresh: Final = await keyed_call()
+    for key in [key for key in litellm.cache.cache.cache_dict if key != caller_cache_key]:
+        litellm.cache.cache.delete_cache(key)
+    repeat: Final = await keyed_call()
+
+    assert [block["type"] for block in fresh["content"]][:1] == ["compaction"]
+    assert (upstream.call_count, summaries.call_count) == (1, 1)
+    assert repeat["content"] == fresh["content"]
+    assert repeat.get("usage") == fresh.get("usage")
 
 
 async def _responses_call(cache_key: str) -> object:
