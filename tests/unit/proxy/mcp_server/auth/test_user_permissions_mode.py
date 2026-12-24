@@ -1105,7 +1105,7 @@ async def test_a_grant_source_has_no_sources_of_its_own(world: World) -> None:
     assert await MCPRequestHandler.additive_grant_sources(source) is None
 
 
-async def test_admitted_and_managed_admins_keep_the_ceiling(world: World) -> None:
+async def test_only_a_managed_admin_keeps_the_ceiling(world: World) -> None:
     world.user("alice", "servers")
     admin: Final = _key(user_role=LitellmUserRoles.PROXY_ADMIN)
     policy: Final = AgentResponse(agent_id="bot", agent_name="bot", agent_card_params={})
@@ -1113,7 +1113,7 @@ async def test_admitted_and_managed_admins_keep_the_ceiling(world: World) -> Non
     managed: Final = admin.model_copy(update=MappingProxyType({"managed_agent_policy": policy}))
 
     assert await MCPRequestHandler.admin_view_unscoped(admin) is True
-    assert await MCPRequestHandler.admin_view_unscoped(admitted) is False
+    assert await MCPRequestHandler.admin_view_unscoped(admitted) is True
     assert await MCPRequestHandler.admin_view_unscoped(managed) is False
 
 
@@ -1292,3 +1292,130 @@ async def test_a_team_tool_list_on_an_open_server_holds_for_a_personal_key(world
     world.user("alice", "servers", teams=["team"])
 
     assert await _tools("open", _key()) == {"t1"}
+
+
+def _session(grant: str, row: Mapping[str, object] | None = None, **fields: object) -> UserAPIKeyAuth:
+    """An OAuth sign-in session of ``alice``, carrying their row as admission loads it."""
+    permission: Final = USER_GRANTS[grant] if row is None else row
+    session: Final = UserAPIKeyAuth.model_validate(
+        {
+            "user_id": "alice",
+            "object_permission_id": None if permission is None else "perm-alice",
+            "object_permission": None
+            if permission is None or grant == "unreadable"
+            else _permission("perm-alice", **permission),
+        }
+    )
+    # Server-only fields are dropped on validation, so they are set afterwards, as admission does.
+    return session.model_copy(update=MappingProxyType({"mcp_admitted_user_subject": True, **fields}))
+
+
+async def _listed_reach(auth: UserAPIKeyAuth) -> Reach:
+    pairs: Final[set[tuple[str, str]]] = set()
+    for server in await _listed(auth):
+        pairs.update(itertools.product((server,), await _tools(server, auth)))
+    return frozenset(pairs)
+
+
+_REGISTRY: Final[Reach] = frozenset(itertools.product(SERVERS, ALL))
+
+
+@pytest.mark.parametrize(
+    ("mode", "grant", "expected"),
+    [
+        pytest.param("additive", "servers", _REGISTRY, id="servers"),
+        pytest.param("additive", "tools", _REGISTRY, id="tool-list"),
+        pytest.param("additive", "toolset", _REGISTRY, id="toolset"),
+        pytest.param("additive", "optout", frozenset(), id="opted-out"),
+        pytest.param("additive", "unreadable", frozenset(), id="unreadable"),
+        pytest.param("restrictive", "servers", frozenset(itertools.product(("a", "x"), ALL)), id="restrictive"),
+        pytest.param(None, "servers", frozenset(itertools.product(("a", "x"), ALL)), id="unset"),
+    ],
+)
+async def test_an_admitted_admin_keeps_the_registry(
+    world: World, mode: str | None, grant: str, expected: Reach
+) -> None:
+    world.user("alice", grant)
+    world.mode(mode)
+
+    assert await _listed_reach(_session(grant, user_role=LitellmUserRoles.PROXY_ADMIN)) == expected
+
+
+async def test_a_session_resource_scope_still_caps_an_admitted_admin(world: World) -> None:
+    world.user("alice", "servers")
+    auth: Final = _session("servers", user_role=LitellmUserRoles.PROXY_ADMIN, mcp_session_resource_server_ids=["b"])
+
+    assert await _listed(auth) == {"b"}
+
+
+@pytest.mark.parametrize("role", [None, LitellmUserRoles.PROXY_ADMIN], ids=["user", "admin"])
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        pytest.param("additive", ALL, id="additive"),
+        pytest.param("restrictive", {"t1"}, id="restrictive"),
+        pytest.param(None, {"t1"}, id="unset"),
+    ],
+)
+async def test_a_session_grant_does_not_narrow_an_open_server(
+    world: World, role: LitellmUserRoles | None, mode: str | None, expected: frozenset[str]
+) -> None:
+    _add_open_server(world)
+    row: Final = {"mcp_tool_permissions": {"open": ["t1"]}}
+    world.user("alice", "servers")
+    world.permission("perm-alice", **row)
+    world.mode(mode)
+
+    assert await _tools("open", _session("servers", row, user_role=role)) == expected
+
+
+async def test_the_org_still_narrows_a_session_on_an_open_server(world: World) -> None:
+    _add_open_server(world)
+    row: Final = {"mcp_tool_permissions": {"open": ["t1"]}}
+    world.user("alice", "servers")
+    world.permission("perm-alice", **row)
+    world.permission("perm-org", mcp_tool_permissions={"open": ["t2"]})
+
+    assert await _tools("open", _session("servers", row, org_id="org")) == {"t2"}
+
+
+async def test_a_toolset_route_still_narrows_a_session(world: World) -> None:
+    row: Final = {"mcp_tool_permissions": {"x": ["t2"]}}
+    world.user("alice", "servers")
+    world.permission("perm-alice", **row)
+    auth: Final = _session("servers", row, user_role=LitellmUserRoles.PROXY_ADMIN, mcp_toolset_id="toolset-x")
+
+    assert await _tools("x", auth) == {"t1"}
+    assert await _tools("a", auth) == set()
+
+
+async def test_an_opted_out_session_tool_list_still_narrows_an_open_server(world: World) -> None:
+    _add_open_server(world)
+    row: Final = {"mcp_servers": ["no-mcp-servers"], "mcp_tool_permissions": {"open": ["t1"]}}
+    world.user("alice", "servers")
+    world.permission("perm-alice", **row)
+
+    assert await _tools("open", _session("servers", row)) == {"t1"}
+
+
+@pytest.mark.parametrize("role", [None, LitellmUserRoles.PROXY_ADMIN], ids=["user", "admin"])
+@pytest.mark.parametrize("grant", [g for g in USER_GRANTS if g not in ("nogrant", "optout", "unreadable")])
+async def test_a_session_grant_never_takes_access_away(
+    world: World, grant: str, role: LitellmUserRoles | None
+) -> None:
+    for team in TEAMS:
+        world.team(f"team-{team}", team)
+        world.stores.team.rows[f"team-{team}"] |= {"members_with_roles": [{"user_id": "alice", "role": "user"}]}
+    shared: Final = global_mcp_server_manager.registry["x"]
+
+    async def reach(teams: Sequence[str], user_grant: str) -> Reach:
+        world.user("alice", user_grant, teams=teams)
+        world.fresh()
+        return await _listed_reach(_session(user_grant, user_role=role))
+
+    for is_open, teams in itertools.product((False, True), ((), *((f"team-{team}",) for team in TEAMS))):
+        world.monkeypatch.setitem(
+            global_mcp_server_manager.registry, "x", shared.model_copy(update={"allow_all_keys": is_open})
+        )
+        before, after = await reach(teams, "nogrant"), await reach(teams, grant)
+        assert after >= before, (is_open, teams, sorted(before - after))

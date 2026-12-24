@@ -457,9 +457,7 @@ def _user_grants_are_additive() -> bool:
 
 def _user_grants_only_add(auth: UserAPIKeyAuth | None) -> bool:
     """Whether the user's own grants can only add to or deny this caller's access, never narrow it."""
-    return _user_grants_are_additive() and not (
-        is_mcp_admitted_user_subject(auth) or managed_agent_policy(auth) is not None
-    )
+    return _user_grants_are_additive() and managed_agent_policy(auth) is None
 
 
 def is_mcp_admitted_user_subject(user_api_key_auth: UserAPIKeyAuth | None) -> bool:
@@ -2975,7 +2973,8 @@ class MCPRequestHandler:
         A source that does not grant the server contributes nothing, so its tool rules cannot leak
         onto a server reached through a different source. A source that grants the server with no
         tool restriction means the user can use every tool on it, so allow-all wins the union. When
-        no source grants the server the result is ``[]`` — deny all, fail closed."""
+        no source grants the server the result is ``[]`` — deny all, fail closed. Under ``additive`` an
+        open channel also counts without the user's grants, so they never narrow it."""
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,
         )
@@ -2983,18 +2982,33 @@ class MCPRequestHandler:
         # An OPEN channel (allow_all_keys, the user's own BYOM, an unscoped admin-view role) makes the
         # server REACHABLE through the user, though no grant source names it — without this the union
         # returns [], listable but uninvokable. Reachability is ALL it confers, NOT a ceiling waiver:
-        # the user's own mcp_tool_permissions and org tool ceiling still bind, exactly as a key's do
-        # on an allow_all server or an admin key's do on any server.
+        # the org tool ceiling still binds, and so do the user's own mcp_tool_permissions unless their
+        # grants only add.
         reachable_via_open_channel: Final = server_id in await global_mcp_server_manager.operator_open_server_ids(
             auth
         ) or await MCPRequestHandler.admin_view_unscoped(auth)
 
+        row: Final = auth.object_permission
+        ungranted: Final = (
+            (MCPRequestHandler._scoped_source_auth(auth, team_id=None, org_id=auth.org_id, carry_user_grants=False),)
+            if reachable_via_open_channel
+            and _user_grants_only_add(auth)
+            and row is not None
+            and SpecialMCPServerNames.no_mcp_servers.value not in (row.mcp_servers or [])
+            else ()
+        )
+        # The open channel is evaluated against the user's OWN source (team_id is None), so a team's
+        # rules never ride an open-channel server.
+        granting: Final = tuple(
+            source
+            for source, granted in await MCPRequestHandler.admitted_source_grants(
+                auth, allowed_team_ids=allowed_team_ids
+            )
+            if server_id in granted or (reachable_via_open_channel and source.team_id is None)
+        )
+
         allowed: Final[set[str]] = set()
-        for source, granted in await MCPRequestHandler.admitted_source_grants(auth, allowed_team_ids=allowed_team_ids):
-            # The open channel is evaluated against the user's OWN source (team_id is None), so that
-            # source's restrictions apply to it; a team's rules never ride an open-channel server.
-            if server_id not in granted and not (reachable_via_open_channel and source.team_id is None):
-                continue
+        for source in (*granting, *ungranted):
             tools = await MCPRequestHandler.get_allowed_tools_for_server(server_id, source, keyless_source=True)
             if tools is None:
                 return await MCPRequestHandler._narrow_tools_to_toolset(None, server_id, auth)
@@ -3058,7 +3072,9 @@ class MCPRequestHandler:
     async def additive_grant_sources(auth: UserAPIKeyAuth) -> AdditiveGrantSources | None:
         """The caller's grant sources under ``additive``, None to resolve as usual. Raises when the user's
         permission row cannot be loaded."""
-        if not _user_grants_only_add(auth) or auth.mcp_grant_source is not None or not auth.user_id:
+        if not _user_grants_only_add(auth) or is_mcp_admitted_user_subject(auth):
+            return None
+        if auth.mcp_grant_source is not None or not auth.user_id:
             return None
         permission: Final = await MCPRequestHandler._get_user_object_permission(auth)
         if permission is None or not restricts_mcp(permission):
@@ -4804,7 +4820,7 @@ class MCPRequestHandler:
         user's own row, whose ``mcp_servers`` column is [] by DB default, so for that shape the row binds
         through the entitlement ceiling instead (any non-empty entitlement, or an unresolved one,
         disqualifies), exactly as ``operator_open_server_ids`` reads the same row. Under ``additive`` the
-        user's grants disqualify a credential only when they opt out or cannot be read. The one owner of this
+        user's grants disqualify a principal only when they opt out or cannot be read. The one owner of this
         predicate: the server-axis registry resolution in ``get_allowed_mcp_servers`` and the tools-axis open
         channel in ``resolve_admitted_subject_tools`` both consult it, so the two axes cannot disagree."""
         if (
