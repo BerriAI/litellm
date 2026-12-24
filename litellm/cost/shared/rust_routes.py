@@ -3,7 +3,7 @@ resolved into the query document of its kind. ``None`` means Rust leaves the cal
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from litellm.constants import (
@@ -218,6 +218,25 @@ def rust_video_cost(
         },
     )
     return None if receipt is None else receipt.total
+
+
+def rust_session_meter_cost(
+    models: Sequence[str | None], custom_llm_provider: str, facts: Mapping[str, object]
+) -> float | None:
+    """The Rust cost core's price for one meter of a realtime session, read off the first of ``models`` that lists
+    its rate. None when Rust bills nothing, so the caller reads the rate through the Python lookup."""
+    named: Final = [model for model in models if model is not None]
+    if not named:
+        return None
+    receipt: Final = price_query(
+        "session",
+        {
+            **_header(named[0], custom_llm_provider),
+            "candidates": [{"model": model, "provider": custom_llm_provider} for model in named],
+        },
+        facts,
+    )
+    return receipt.total if receipt is not None and receipt.total > 0 else None
 
 
 def _rowless_header(reported_cost: float | None = None) -> Mapping[str, object]:

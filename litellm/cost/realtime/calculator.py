@@ -22,6 +22,7 @@ from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.response_usage import attribute_value as _attribute_value
 from litellm.cost.shared.response_usage import get_usage_object
+from litellm.cost.shared.rust_routes import rust_session_meter_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.transcription.calculator import ADDON_PRICING_MODELS as _ADDON_PRICING_MODELS
 from litellm.cost.transcription.pricing import first_declared_transcription_rate as _first_declared_transcription_rate
@@ -410,6 +411,35 @@ def _live_model_rate(
     return None
 
 
+def _session_meter_cost(
+    quantity: float,
+    potential_model_names: Sequence[str | None],
+    custom_llm_provider: str,
+    rate_field: Literal["input_cost_per_second", "input_cost_per_text_message", "input_cost_per_character"],
+    meter: Literal["voice", "audio", "text_messages", "characters"],
+) -> float:
+    """``quantity`` of one session meter at the first listed rate, from the Rust cost core where it prices it."""
+    if not quantity:
+        return 0.0
+    whole: Final = int(quantity)
+    nanos: Final = round((quantity - whole) * 1_000_000_000)
+    timed: Final = rate_field == "input_cost_per_second"
+    # a length the typed query cannot hold to the last bit is priced by the Python lookup
+    exact: Final = whole + nanos / 1_000_000_000 == quantity if timed else whole == quantity
+    rust_cost: Final = (
+        rust_session_meter_cost(
+            potential_model_names,
+            custom_llm_provider,
+            {meter: {"secs": whole, "nanos": nanos} if timed else whole},
+        )
+        if quantity > 0 and exact
+        else None
+    )
+    if rust_cost is not None:
+        return rust_cost
+    return quantity * _first_live_model_rate(potential_model_names, custom_llm_provider, rate_field)
+
+
 def _first_live_model_rate(
     potential_model_names: Sequence[str | None],
     custom_llm_provider: str,
@@ -671,10 +701,8 @@ def handle_realtime_stream_cost_calculation(
     live_model_names: Final = (
         (custom_pricing_model, base_pricing_model, received_model, litellm_model_name) if live_event_seen else ()
     )
-    live_voice_cost: Final = voice_seconds * _first_live_model_rate(
-        live_model_names,
-        custom_llm_provider,
-        "input_cost_per_second",
+    live_voice_cost: Final = _session_meter_cost(
+        voice_seconds, live_model_names, custom_llm_provider, "input_cost_per_second", "voice"
     )
     xai_metered: Final = (
         _xai_metered_usage(litellm_logging_obj) if custom_llm_provider == LlmProviders.XAI.value else None
@@ -686,27 +714,26 @@ def handle_realtime_stream_cost_calculation(
         if custom_llm_provider in _SESSION_TIME_BILLED_PROVIDERS
         else 0.0
     )
-    audio_duration_cost: Final = billed_audio_seconds * _first_live_model_rate(
+    audio_duration_cost: Final = _session_meter_cost(
+        billed_audio_seconds, potential_model_names, custom_llm_provider, "input_cost_per_second", "audio"
+    )
+    text_message_cost: Final = _session_meter_cost(
+        xai_metered.text_messages if xai_metered is not None else 0,
         potential_model_names,
         custom_llm_provider,
-        "input_cost_per_second",
-    )
-    text_message_cost: Final = (xai_metered.text_messages if xai_metered is not None else 0) * _first_live_model_rate(
-        potential_model_names, custom_llm_provider, "input_cost_per_text_message"
+        "input_cost_per_text_message",
+        "text_messages",
     )
     characters: Final = (
         sum(map(realtime_speech_characters, results)) if custom_llm_provider == LlmProviders.ELEVENLABS.value else 0
     )
     character_rate: Final = token_model_info.get("input_cost_per_character") if token_model_info is not None else None
     speech_cost: Final = (
-        characters
-        * (
-            character_rate
-            if character_rate is not None
-            else _first_live_model_rate(potential_model_names, custom_llm_provider, "input_cost_per_character")
+        characters * character_rate
+        if characters and character_rate is not None
+        else _session_meter_cost(
+            characters, potential_model_names, custom_llm_provider, "input_cost_per_character", "characters"
         )
-        if characters
-        else 0.0
     )
     live_response_costs: Final = tuple(
         _live_response_token_costs(
