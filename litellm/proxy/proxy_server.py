@@ -14274,6 +14274,31 @@ async def codex_catalog_rows_for_key(user_api_key_dict: UserAPIKeyAuth) -> tuple
     )
 
 
+async def _codex_model_list_response(
+    client_version: str,
+    rows: "Sequence[ModelInfoResponse]",
+    entries: Sequence[tuple[str, str]],
+    label_entries: Sequence[tuple[str, str]] | None,
+    team_id: str | None,
+    started: float,
+) -> Response:
+    catalog_rows, stock = await asyncio.gather(
+        asyncio.to_thread(codex_catalog_rows, rows, entries, llm_router, team_id, label_entries),
+        codex_catalog_source.listing_stock(client_version, llm_router, rows, entries, team_id, started=started),
+    )
+    return Response(
+        content=await asyncio.to_thread(
+            codex_model_list_body,
+            catalog_rows,
+            client_version=client_version,
+            stock=stock.models,
+            instructions=stock.instructions,
+            stock_by_id=stock.models_by_id,
+        ),
+        media_type="application/json",
+    )
+
+
 @router.get("/v1/models", dependencies=[Depends(user_api_key_auth)], tags=["model management"])
 @router.get(
     "/models", dependencies=[Depends(user_api_key_auth)], tags=["model management"]
@@ -14330,6 +14355,7 @@ async def model_list(
     """
     global llm_model_list, general_settings, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
 
+    listing_started: Final = asyncio.get_running_loop().time()
     settings: Final = cast(dict[str, object], general_settings)  # any-ok: legacy settings
     include_wildcard_routes: Final = (
         return_wildcard_routes if return_wildcard_routes is not None else settings.get("return_wildcard_routes") is True
@@ -14438,19 +14464,13 @@ async def model_list(
 
         admin_listing: Final = cast(Sequence[ModelInfoResponse], model_data)  # cast-ok: rows built above
         if client_version is not None:
-            admin_codex_stock: Final = await codex_catalog_source.stock(client_version)
-            return Response(
-                content=await asyncio.to_thread(
-                    codex_model_list_body,
-                    admin_listing,
-                    admin_entries,
-                    llm_router,
-                    team_id or user_api_key_dict.team_id,
-                    client_version=client_version,
-                    stock=admin_codex_stock.models,
-                    instructions=admin_codex_stock.instructions,
-                ),
-                media_type="application/json",
+            return await _codex_model_list_response(
+                client_version,
+                admin_listing,
+                admin_entries,
+                None,
+                team_id or user_api_key_dict.team_id,
+                listing_started,
             )
 
         if wants_anthropic_format:
@@ -14488,20 +14508,8 @@ async def model_list(
     entries: Final = key_listing.entries
     labels: Final = key_listing.labels
     if client_version is not None:
-        codex_stock: Final = await codex_catalog_source.stock(client_version)
-        return Response(
-            content=await asyncio.to_thread(
-                codex_model_list_body,
-                listing,
-                entries,
-                llm_router,
-                team_id or user_api_key_dict.team_id,
-                labels,
-                client_version=client_version,
-                stock=codex_stock.models,
-                instructions=codex_stock.instructions,
-            ),
-            media_type="application/json",
+        return await _codex_model_list_response(
+            client_version, listing, entries, labels, team_id or user_api_key_dict.team_id, listing_started
         )
 
     if wants_anthropic_format:

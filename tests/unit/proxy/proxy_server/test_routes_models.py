@@ -25,12 +25,20 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.proxy import proxy_server
 from litellm.proxy.auth.model_checks import AvailableModels
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.proxy.common_utils.codex_catalog_source import (
+    CODEX_OPENAI_CATALOG_URL,
+    CODEX_RELEASE_FILE_URL,
+    CodexCatalogSource,
+)
+from litellm.proxy.common_utils.codex_model_catalog import CODEX_BUNDLED_MODELS_PATH, bundled_codex_models
 from litellm.proxy import utils as proxy_utils
 from litellm.proxy.utils import create_model_info_response
 from litellm.types.router import DeploymentModelListingInfo
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 from .conftest import normalize, route_entry_points_to_stubs  # type: ignore[import-not-found]
 
@@ -642,6 +650,131 @@ def test_codex_defaults_an_unmapped_claude_5_and_later_group_to_a_level_it_can_s
         "high",
         "xhigh",
     ]
+
+
+def _codex_listing_with_openai_catalog(
+    client: TestClient,
+    auth_as: _AuthAs,
+    monkeypatch: pytest.MonkeyPatch,
+    params: Mapping[str, str],
+    secret_manager: CustomSecretManager | None = None,
+) -> tuple[dict[str, tuple[str, str | None]], list[str]]:
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "USE_LITELLM_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(litellm, "api_base", None)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-6.2-sol",
+                "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "key-listing-openai"},
+            },
+            {
+                "model_name": "foreign-sol",
+                "litellm_params": {
+                    "model": "openai/gpt-6.2-sol",
+                    "api_key": "key-foreign-server",
+                    "api_base": "https://inference.internal.example/v1",
+                },
+            },
+            {
+                "model_name": "embed-large",
+                "litellm_params": {"model": "openai/text-embedding-3-large", "api_key": "key-embedding"},
+                "model_info": {"mode": "embedding"},
+            },
+        ],
+        model_group_alias={"codex-sol": "gpt-6.2-sol"},
+    )
+    asked: Final[list[str]] = []
+    openai_entry: Final = {
+        **bundled_codex_models()["gpt-5.5"].model_dump(mode="json", exclude_unset=True),
+        "slug": "gpt-6.2-sol",
+        "display_name": "Sol from OpenAI",
+        "description": "Described by OpenAI",
+    }
+
+    release_files: Final = {
+        CODEX_RELEASE_FILE_URL.format(version="0.166.0", file="models.json"): CODEX_BUNDLED_MODELS_PATH.read_bytes(),
+        CODEX_RELEASE_FILE_URL.format(version="0.166.0", file="prompt.md"): b"prompt of 0.166.0",
+    }
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.host != httpx.URL(CODEX_OPENAI_CATALOG_URL).host:
+            body = release_files.get(str(request.url))
+            return httpx.Response(404) if body is None else httpx.Response(200, content=body)
+        asked.append(request.headers["authorization"])
+        return httpx.Response(200, json={"models": [openai_entry]})
+
+    upstream_client: Final = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+    monkeypatch.setattr(
+        proxy_server, "codex_catalog_source", CodexCatalogSource(lambda: upstream_client, offline=lambda: False)
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    if secret_manager is not None:
+        monkeypatch.setattr(litellm, "secret_manager_client", secret_manager)
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+
+    with auth_as():
+        response: Final = client.get("/v1/models", params={**params, "client_version": "0.166.0"})
+
+    return {model["slug"]: (model["display_name"], model["description"]) for model in response.json()["models"]}, asked
+
+
+_DESCRIBED_BY_OPENAI: Final = {
+    "gpt-6.2-sol": ("Sol from OpenAI", "Described by OpenAI"),
+    "codex-sol": ("codex-sol", "Described by OpenAI"),
+    "foreign-sol": ("foreign-sol", None),
+}
+
+
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
+def test_codex_listing_describes_a_model_the_way_openais_catalog_does_for_the_listed_deployments_key(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
+) -> None:
+    assert _codex_listing_with_openai_catalog(client, auth_as, monkeypatch, params) == (
+        _DESCRIBED_BY_OPENAI,
+        ["Bearer key-listing-openai"],
+    )
+
+
+class _SecretManagerAnsweringOnceTwoThreadsRead(CustomSecretManager):
+    def __init__(self) -> None:
+        super().__init__(secret_manager_name="two-threads")
+        self.readers: Final[set[int]] = set()
+        self._reading: Final = threading.Condition()
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: dict[str, object] | None = None, timeout: float | None = None
+    ) -> str | None:
+        return None
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: dict[str, object] | None = None, timeout: float | None = None
+    ) -> str | None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            with self._reading:
+                self.readers.add(threading.get_ident())
+                self._reading.notify_all()
+                self._reading.wait_for(lambda: len(self.readers) > 1, timeout=10)
+        return None
+
+
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
+def test_codex_listing_builds_its_rows_while_it_reads_the_keys_openais_catalog_is_asked_with(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
+) -> None:
+    assert _codex_listing_with_openai_catalog(
+        client, auth_as, monkeypatch, params, _SecretManagerAnsweringOnceTwoThreadsRead()
+    ) == (
+        _DESCRIBED_BY_OPENAI,
+        ["Bearer key-listing-openai"],
+    )
 
 
 @pytest.mark.parametrize("params", [{}, {"scope": "expand"}])
