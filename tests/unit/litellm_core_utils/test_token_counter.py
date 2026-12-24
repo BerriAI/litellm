@@ -3210,6 +3210,36 @@ def test_token_counter_counts_the_text_of_connector_text_and_mid_conversation_sy
     assert _count_content_list(len, [block], False, None) == len(expected)
 
 
+def test_token_counter_counts_a_browser_state_by_its_tabs_and_state_changes() -> None:
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    tool_result: Final = {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": [
+            {"type": "text", "text": "Clicked."},
+            {
+                "type": "browser_state",
+                "tabs": [{"tab_id": "t1", "title": "Docs", "url": "https://example.invalid/docs", "active": True}],
+                "state_changes": [
+                    {"type": "tab_opened", "tab_id": "t2"},
+                    {
+                        "type": "download_failed",
+                        "download_id": "opaque-download-id",
+                        "url": "https://example.invalid/a.csv",
+                        "error": "disk full",
+                    },
+                ],
+                "cache_control": {"type": "ephemeral"},
+            },
+        ],
+    }
+
+    assert _count_content_list(len, [tool_result], False, None) == len(
+        "Clicked.t1Docshttps://example.invalid/docst2https://example.invalid/a.csvdisk full"
+    )
+
+
 def test_token_counter_counts_an_mcp_tool_listing_as_the_tool_definitions_it_lists() -> None:
     from litellm.litellm_core_utils.token_counter import _count_content_list, _format_function_definitions
 

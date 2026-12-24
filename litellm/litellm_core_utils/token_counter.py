@@ -2498,6 +2498,7 @@ _ANTHROPIC_SERVER_TOOL_FIELDS: Final = MappingProxyType(
         "bash_code_execution_output": (),
         "container_upload": (),
         "mid_conv_system": ("content",),
+        "connector_text": ("connector_text",),
         "web_search_tool_result_error": ("error_code",),
         "web_fetch_tool_result_error": ("error_code",),
         "code_execution_tool_result_error": ("error_code",),
@@ -2646,7 +2647,6 @@ _TEXT_FIELD_BY_BLOCK_TYPE: Final = MappingProxyType(
         "redacted_thinking": "thinking",
         "compaction": "content",
         "fallback": "text",
-        "connector_text": "connector_text",
     }
 )
 
@@ -2669,6 +2669,20 @@ def _count_mcp_tool_listing(listing: Mapping[str, object], count_function: Token
     )
 
 
+_BROWSER_STATE_TEXT_FIELDS: Final = ("tab_id", "title", "url", "path", "error")
+
+
+def _browser_state_entry_texts(entry: object) -> Iterator[str]:
+    fields: Final = as_str_mapping(entry) or MappingProxyType({})
+    return (value for value in map(fields.get, _BROWSER_STATE_TEXT_FIELDS) if isinstance(value, str) and value)
+
+
+def _count_browser_state(state: Mapping[str, object], count_function: TokenCounterFunction) -> int:
+    """The open tabs and state changes Anthropic renders into text for the model, never their raw fields."""
+    entries: Final = (*(as_object_list(state.get("tabs")) or ()), *(as_object_list(state.get("state_changes")) or ()))
+    return sum(count_function(text) for text in chain.from_iterable(map(_browser_state_entry_texts, entries)))
+
+
 def _count_reasoning_item(item: Mapping[str, object], count_function: TokenCounterFunction) -> int:
     """Counts what the Responses bridge sends for the item, its ``text`` or else the whole item as a string."""
     return count_function(str(item.get("text", item)))
@@ -2680,6 +2694,7 @@ _TEXT_ONLY_BLOCK_COUNTERS: Final[Mapping[str, Callable[[Mapping[str, object], To
             "tool_reference": _count_tool_reference_block,
             "reasoning": _count_reasoning_item,
             "mcp_tool_listing": _count_mcp_tool_listing,
+            "browser_state": _count_browser_state,
         }
     )
 )
