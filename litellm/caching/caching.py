@@ -833,13 +833,15 @@ class Cache:
             for field in self._semantic_cache_scope_fields()
         )
         return "".join(
-            f"{field}: {self._semantic_cache_scope_value(value)}" for field, value in scope_values if value is not None
+            f"{field}: {self._semantic_cache_scope_value(field, value)}"
+            for field, value in scope_values
+            if value is not None
         )
 
     @staticmethod
-    def _semantic_cache_scope_value(value: object) -> object:
+    def _semantic_cache_scope_value(field: str, value: object) -> object:
         """A session key ends in a user id of any text, so it is quoted to keep it inside its own field."""
-        if isinstance(value, str) and value.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
+        if field == "user_api_key" and isinstance(value, str) and value.startswith(f"{JWT_SESSION_KEY_PREFIX}-"):
             return json.dumps(value)
         return value
 

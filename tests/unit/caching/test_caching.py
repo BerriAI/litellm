@@ -303,6 +303,24 @@ def test_semantic_cache_key_keeps_a_session_keys_user_id_inside_its_own_field(
     assert key("alice", "team-1") == key("alice", "team-1")
 
 
+def test_semantic_cache_key_separates_end_users_who_differ_only_by_quotes() -> None:
+    cache: Final = _semantic_cache(semantic_cache_scope="end_user")
+
+    def key(end_user_id: str) -> str:
+        return cache.get_cache_key(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "What color is the sky?"}],
+            metadata={
+                "user_api_key_hash": "hash-B",
+                "user_api_key": "hash-B",
+                "user_api_key_team_id": "team-1",
+                "user_api_key_end_user_id": end_user_id,
+            },
+        )
+
+    assert key("jwt-session-alice") != key('"jwt-session-alice"')
+
+
 _VIRTUAL_KEY_STAMP: Final = {"user_api_key_hash": "hash-B", "user_api_key": "hash-B", "user_api_key_team_id": "team-1"}
 _JWT_STAMP: Final = {
     "user_api_key_hash": None,
