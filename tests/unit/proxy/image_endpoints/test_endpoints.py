@@ -1218,6 +1218,52 @@ def test_multipart_image_edit_sends_back_an_edit_state_over_one_mebibyte_and_ret
     assert response.json()["data"][0]["encrypted_edit_state"] == "state-2"
 
 
+def test_multipart_image_edit_keeps_the_one_mebibyte_limit_on_every_other_text_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app: Final = _openai_image_proxy(monkeypatch)
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        upstream: Final = respx_mock.post(f"{_OPENAI_IMAGE_BASE}/images/edits").mock(
+            return_value=httpx.Response(200, json={"created": 1712697600, "data": [{"b64_json": "ZWRpdGVk"}]})
+        )
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response: Final = client.post(
+                "/v1/images/edits",
+                files={"image[]": ("fox.png", b"\x89PNG\r\n\x1a\nfox", "image/png")},
+                data={
+                    "model": "gpt-image-2.6-sunburst",
+                    "prompt": _EDIT_STATE_OVER_ONE_MEBIBYTE,
+                    "encrypted_edit_state": "state-1",
+                },
+            )
+
+    assert (response.status_code, response.json()) == (400, {"detail": "Part exceeded maximum size of 1024KB."})
+    assert not upstream.called
+
+
+def test_malformed_multipart_image_edit_answers_400(monkeypatch: pytest.MonkeyPatch) -> None:
+    app: Final = _openai_image_proxy(monkeypatch)
+    body: Final = (
+        b"--abc123\r\n"
+        b'Content-Disposition: form-data; name="model"\r\n\r\n'
+        b"gpt-image-2.6-sunburst\r\n"
+        b"--abc123\r\n"
+        b"Bad Header@Name: x\r\n\r\n"
+        b"value\r\n"
+        b"--abc123--\r\n"
+    )
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response: Final = client.post(
+            "/v1/images/edits",
+            headers={"Content-Type": "multipart/form-data; boundary=abc123"},
+            content=body,
+        )
+
+    assert (response.status_code, response.json()) == (400, {"detail": "There was an error parsing the body"})
+
+
 _STREAMED_IMAGE: Final = "RklOQUw="
 _STREAMED_USAGE: Final = {
     "total_tokens": 220,

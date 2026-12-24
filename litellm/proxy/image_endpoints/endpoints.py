@@ -12,6 +12,7 @@ import meteorjson
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, params
 from fastapi.routing import APIRoute
 from pydantic import TypeAdapter
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing_extensions import override
 
 import litellm
@@ -54,6 +55,22 @@ from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.utils import CallTypes, ImageResponse
 
 OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH: Final = 33_555_456
+_ENCRYPTED_EDIT_STATE_FIELD: Final = "encrypted_edit_state"
+_FORM_FIELD_MAX_BYTES: Final = 1024 * 1024
+
+
+async def _read_form_allowing_edit_state(request: Request) -> None:
+    try:
+        form: Final = await request.form(max_part_size=OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH)
+    except StarletteHTTPException:
+        raise
+    except Exception as error:  # noqa: BLE001  # FastAPI answers 400 for any body it cannot parse
+        raise HTTPException(status_code=400, detail="There was an error parsing the body") from error
+    if any(
+        name != _ENCRYPTED_EDIT_STATE_FIELD and isinstance(value, str) and len(value.encode()) > _FORM_FIELD_MAX_BYTES
+        for name, value in form.multi_items()
+    ):
+        raise HTTPException(status_code=400, detail=f"Part exceeded maximum size of {_FORM_FIELD_MAX_BYTES // 1024}KB.")
 
 
 class _ImageFormRoute(APIRoute):
@@ -65,7 +82,7 @@ class _ImageFormRoute(APIRoute):
 
         async def handle(request: Request) -> Response:
             if is_multipart_content_type(request.headers.get("content-type", "")):
-                await request.form(max_part_size=OPENAI_ENCRYPTED_EDIT_STATE_MAX_LENGTH)
+                await _read_form_allowing_edit_state(request)
             return await handler(request)
 
         return handle
