@@ -1,3 +1,4 @@
+import datetime
 import json
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, cast
@@ -6,6 +7,8 @@ import anthropic
 import httpx
 import pytest
 
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.llm_response_utils.response_metadata import update_response_metadata
 from litellm.llms.anthropic.messages.native.fake_stream_iterator import (
     FakeAnthropicMessagesStreamIterator,
 )
@@ -261,3 +264,48 @@ def test_unsigned_thinking_block_closes_with_an_empty_signature_delta(unsigned_b
         ("content_block_delta", {"type": "signature_delta", "signature": ""}),
         ("content_block_stop", None),
     )
+
+
+def test_a_faked_stream_keeps_the_cost_the_proxy_reports_for_the_call_behind_it():
+    start_time: Final = datetime.datetime(2026, 12, 21, 12, 0, 0)
+    logging_obj: Final = Logging(
+        model="claude-sonnet-4-6",
+        messages=[{"role": "user", "content": "What is the weather in Lima?"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=start_time,
+        litellm_call_id="faked-stream-cost",
+        function_id="f",
+    )
+    logging_obj.update_environment_variables(
+        model="claude-sonnet-4-6", litellm_params={}, optional_params={}, custom_llm_provider="anthropic"
+    )
+    logging_obj.set_cost_breakdown(
+        input_cost=2e-05,
+        output_cost=3.66e-05,
+        total_cost=5.66e-05,
+        cost_for_built_in_tools_cost_usd_dollar=None,
+        original_cost=5.66e-05,
+    )
+    priced: Final = dict(logging_obj.cost_breakdown or {})
+    reply: Final = {
+        "id": "msg_mcp",
+        "model": "claude-sonnet-4-6",
+        "role": "assistant",
+        "type": "message",
+        "content": [{"type": "text", "text": "It is 18 degrees in Lima."}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 40, "output_tokens": 9},
+    }
+
+    update_response_metadata(
+        result=FakeAnthropicMessagesStreamIterator(response=reply),
+        logging_obj=logging_obj,
+        model="anthropic/claude-sonnet-4-6",
+        kwargs={},
+        start_time=start_time,
+        end_time=start_time + datetime.timedelta(seconds=1),
+    )
+
+    assert logging_obj.cost_breakdown == priced

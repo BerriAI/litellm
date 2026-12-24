@@ -620,6 +620,18 @@ def anthropic_message_delta_fields(all_chunks: Sequence[object]) -> Mapping[str,
     )
 
 
+def anthropic_stream_usage(all_chunks: Sequence[object]) -> Mapping[str, object]:
+    sse_stream: Final = _joined_sse_stream(all_chunks)
+    if sse_stream is None:
+        return MappingProxyType({})
+    events: Final = _parsed_sse_events(sse_stream)
+    message_start: Final = _anthropic_message_start(events)
+    message_delta: Final = next((event for event in reversed(events) if event.get("type") == "message_delta"), None)
+    start_usage: Final = (as_str_mapping(message_start.get("usage")) if message_start is not None else None) or {}
+    delta_usage: Final = (as_str_mapping(message_delta.get("usage")) if message_delta is not None else None) or {}
+    return MappingProxyType({**start_usage, **{key: value for key, value in delta_usage.items() if value is not None}})
+
+
 def is_anthropic_sse_stream(all_chunks: Sequence[object]) -> bool:
     """Whether raw SSE frames are Anthropic Messages events.
 

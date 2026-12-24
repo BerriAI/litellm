@@ -137,6 +137,10 @@ def _target(request: NativeCall, model: str, provider: str | None) -> Target:
     )
 
 
+def messages_provider(model: str, custom_llm_provider: str | None) -> str | None:
+    return _resolved_model(model, custom_llm_provider)[1]
+
+
 def messages_target(
     model: str,
     custom_llm_provider: str | None,

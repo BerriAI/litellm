@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncIterable, Iterator, Mapping
 from typing import Final
 
 import pytest
@@ -10,7 +10,10 @@ import litellm
 from litellm.caching.caching import Cache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import AgenticAnthropicStreamingIterator
+from litellm.llms.anthropic.messages.native.agentic_streaming_iterator import (
+    AgenticAnthropicStreamingIterator,
+    anthropic_message_from_sse,
+)
 from litellm.llms.anthropic.messages.native.response_cache import (
     AnthropicMessagesStreamCacheWriter,
     CachedAnthropicMessagesStreamIterator,
@@ -19,7 +22,8 @@ from litellm.llms.anthropic.messages.native.streaming_iterator import AnthropicM
 from litellm.rust_bridge.messages.entrypoints import NATIVE_AMESSAGES
 from litellm.rust_bridge.public_call import NativeCall
 from litellm.types.caching import LiteLLMCacheType
-from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_EVENTS
+from litellm.types.utils import ModelResponse
+from tests.test_litellm_rust.messages.data import MESSAGES, MESSAGES_EVENTS, MESSAGES_RESPONSE
 from tests.test_litellm_rust.support.recording_server import RecordingServer, ResponseSpec, recording_service
 
 pytestmark = pytest.mark.usefixtures("local_model_cost_map")
@@ -34,7 +38,9 @@ def server() -> Iterator[RecordingServer]:
         yield recording
 
 
-def _azure_ai_call(server: RecordingServer, stream: object = True, call_id: str = "call") -> NativeCall:
+def _azure_ai_call(
+    server: RecordingServer, stream: object = True, call_id: str = "call", cache_key: str | None = None
+) -> NativeCall:
     supplied: Final[dict[str, object]] = {
         "litellm_call_id": call_id,
         "model": "azure_ai/claude-sonnet-4-5",
@@ -43,6 +49,7 @@ def _azure_ai_call(server: RecordingServer, stream: object = True, call_id: str 
         "stream": stream,
         "api_key": "test-key",
         "api_base": server.base_url,
+        **({} if cache_key is None else {"cache_key": cache_key}),
     }
     return NativeCall(args=(), kwargs=supplied, base={"custom_llm_provider": None, **supplied})
 
@@ -94,6 +101,52 @@ async def test_an_azure_ai_stream_is_cached_on_a_miss_and_replayed_on_a_hit_with
     assert isinstance(hit._hidden_params["cache_key"], str)  # pyright: ignore[reportPrivateUsage]  # the replay's own hidden params
     assert hit._hidden_params["litellm_call_id"] == "hit"  # pyright: ignore[reportPrivateUsage]  # the replay's own hidden params
     assert await _read(hit) == _SENT
+
+
+async def _cache_writes() -> None:
+    await asyncio.sleep(0)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+
+async def _keyed_chat_text(cache_key: str, mock_text: str) -> object:
+    reply: Final = await litellm.acompletion(
+        model="openai/gpt-5.4-mini",
+        messages=[dict(message) for message in MESSAGES],
+        cache_key=cache_key,
+        mock_response=mock_text,
+    )
+    assert isinstance(reply, ModelResponse)
+    await _cache_writes()
+    return reply.choices[0].message.content  # pyright: ignore[reportAttributeAccessIssue]  # a non-stream reply holds Choices
+
+
+async def _served_message(reply: object) -> Mapping[str, object] | None:
+    if isinstance(reply, AsyncIterable):
+        return anthropic_message_from_sse([b"".join([bytes(chunk) async for chunk in reply])])
+    return reply if isinstance(reply, Mapping) else None
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "streamed"])
+@pytest.mark.asyncio
+async def test_a_keyed_native_call_serves_the_chat_entry_under_its_cache_key_as_an_anthropic_message(
+    monkeypatch: pytest.MonkeyPatch, server: RecordingServer, stream: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=["acompletion", "anthropic_messages"]),
+    )
+    assert await _keyed_chat_text("caller-key", "first answer") == "first answer"
+    server.expected_requests = 0
+
+    message: Final = await _served_message(
+        await _amessages(_azure_ai_call(server, stream=stream, cache_key="caller-key"))
+    )
+    await _cache_writes()
+
+    assert message is not None
+    assert (message["type"], message["content"]) == ("message", [{"type": "text", "text": "first answer"}])
+    assert await _keyed_chat_text("caller-key", "second answer") == "first answer"
 
 
 class _AgenticHook(CustomLogger):

@@ -149,6 +149,15 @@ def fireworks_provider_headers_hidden_params(obj: object) -> Mapping[str, object
     return {"additional_headers": headers} if headers else {}
 
 
+_CACHE_HIT_HIDDEN_PARAMS: Final = ("cache_hit", "cache_key")
+
+
+def bridged_stream_hidden_params(stream: object) -> Mapping[str, object]:
+    hidden_params: Final = get_hidden_params(stream) or {}
+    cache_hit_params: Final = {name: hidden_params[name] for name in _CACHE_HIT_HIDDEN_PARAMS if name in hidden_params}
+    return {**fireworks_provider_headers_hidden_params(stream), **cache_hit_params}
+
+
 class PricedAtStreamEnd:
     """A translated stream whose cost and callback time are only known once it has been read."""
 

@@ -7,11 +7,12 @@
 
 import asyncio
 import contextvars
+import inspect
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Final, TypeVar, cast
+from typing import TYPE_CHECKING, Final, TypeVar, cast
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -55,6 +56,7 @@ from litellm.llms.anthropic.common_utils import (
     strip_provider_specific_fields_from_anthropic_messages,
     tools_marked_for_a_tool_config_point,
 )
+from litellm.llms.anthropic.messages.native.fake_stream_iterator import FakeAnthropicMessagesStreamIterator
 from litellm.llms.base_llm.anthropic_messages.transformation import (
     BaseAnthropicMessagesConfig,
 )
@@ -108,6 +110,9 @@ from .utils import (
     prepare_native_messages,
     provider_messages_config,
 )
+
+if TYPE_CHECKING:
+    from litellm.caching.caching_handler import LLMCachingHandler
 
 __all__ = ("anthropic_messages", "anthropic_messages_handler")
 
@@ -272,6 +277,61 @@ def _without_forced_native_tool_search(
             "API has no way to force a tool search. Remove tool_choice, or set drop_params to drop it"
         ),
     )
+
+
+def _messages_caching_handler(kwargs: Mapping[str, object]) -> "LLMCachingHandler | None":
+    logging_obj: Final = kwargs.get("litellm_logging_obj")
+    return logging_obj.llm_caching_handler if isinstance(logging_obj, LiteLLMLoggingObj) else None
+
+
+def _with_one_cache_writer(kwargs: Mapping[str, object], bridged_call_type: str) -> Mapping[str, object]:
+    cache: Final = litellm.cache
+    messages_cache: Final = _messages_caching_handler(kwargs)
+    if (
+        cache is None
+        or messages_cache is None
+        or not messages_cache.caches_call(
+            original_function=messages_cache.original_function, kwargs=messages_cache.request_kwargs
+        )
+    ):
+        return kwargs
+    if cache.is_semantic_cache():
+        return {**kwargs, "cache": {**(as_str_mapping(kwargs.get("cache")) or {}), "no-cache": True, "no-store": True}}
+    if messages_cache.request_kwargs.get("cache_key") is not None:
+        messages_cache.leave_store_to_bridged_call(bridged_call_type)
+    return kwargs
+
+
+def _bridged_call_serves_handed_over_entry(kwargs: Mapping[str, object], bridged_call_type: str) -> bool:
+    messages_cache: Final = _messages_caching_handler(kwargs)
+    return messages_cache is not None and messages_cache.holds_entry_for_bridged_call(bridged_call_type)
+
+
+def _cached_message_stream(message: object, logging_obj: LiteLLMLoggingObj) -> FakeAnthropicMessagesStreamIterator:
+    caching_details: Final = logging_obj.caching_details
+    served_from_cache: Final = caching_details is not None and caching_details.get("cache_hit") is True
+    return FakeAnthropicMessagesStreamIterator(
+        response=cast(  # cast-ok: a bridged call made without streaming returns the translated Anthropic message
+            AnthropicMessagesResponse, message
+        ),
+        hidden_params={"cache_hit": True, "cache_key": logging_obj.get_preset_cache_key()}
+        if served_from_cache
+        else None,
+    )
+
+
+async def _cached_message_stream_once_served(
+    message: Awaitable[object], logging_obj: LiteLLMLoggingObj
+) -> FakeAnthropicMessagesStreamIterator:
+    return _cached_message_stream(await message, logging_obj)
+
+
+def _streamed_as_one_message(
+    bridged_result: object, logging_obj: LiteLLMLoggingObj
+) -> FakeAnthropicMessagesStreamIterator | Coroutine[object, None, FakeAnthropicMessagesStreamIterator]:
+    if inspect.isawaitable(bridged_result):
+        return _cached_message_stream_once_served(bridged_result, logging_obj)
+    return _cached_message_stream(bridged_result, logging_obj)
 
 
 async def _with_native_safeguard_results(
@@ -992,21 +1052,32 @@ def anthropic_messages_handler(
             request_tools if emulation is None or request_tools is None else list(emulation.tools(request_tools))
         )
         bridged_tool_choice: Final = tool_choice if emulation is None else emulation.tool_choice(tool_choice)
-        if kwargs.get("compaction") is None and _should_route_to_responses_api(
+        routes_to_responses_api: Final = kwargs.get("compaction") is None and _should_route_to_responses_api(
             custom_llm_provider,
             original_model,
             model,
             deployment_model_info,
             stop_sequences=stop_sequences,
             native_deferred_tools=native_deferred_tools,
-        ):
+        )
+        bridged_call_type: Final = (
+            (CallTypes.aresponses if is_async else CallTypes.responses)
+            if routes_to_responses_api
+            else (CallTypes.acompletion if is_async else CallTypes.completion)
+        )
+        bridged_kwargs: Final = _with_one_cache_writer(kwargs, bridged_call_type.value)
+        streams_handed_over_entry: Final = stream is True and _bridged_call_serves_handed_over_entry(
+            kwargs, bridged_call_type.value
+        )
+        bridged_stream: Final = False if streams_handed_over_entry else stream
+        if routes_to_responses_api:
             responses_result: Final = LiteLLMMessagesToResponsesAPIHandler.anthropic_messages_handler(
                 max_tokens=max_tokens,
                 messages=bridged_messages,
                 model=bridge.model,
                 metadata=metadata,
                 stop_sequences=stop_sequences,
-                stream=stream,
+                stream=bridged_stream,
                 system=cast(  # cast-ok: anthropic accepts list system blocks; handler signature is narrower
                     "str | None", system
                 ),
@@ -1028,11 +1099,18 @@ def anthropic_messages_handler(
                 api_base=bridge.api_base,
                 client=client,
                 custom_llm_provider=custom_llm_provider,
-                **kwargs,
+                **bridged_kwargs,  # pyright: ignore[reportArgumentType]  # the handler's **kwargs is untyped
             )
-            return responses_result if emulation is None else emulation.restored(responses_result)
+            restored_responses_result: Final = (
+                responses_result if emulation is None else emulation.restored(responses_result)
+            )
+            return (
+                _streamed_as_one_message(restored_responses_result, litellm_logging_obj)
+                if streams_handed_over_entry
+                else restored_responses_result
+            )
 
-        chat_kwargs: Final = bridged_audio_output_request(kwargs, model, custom_llm_provider)
+        chat_kwargs: Final = bridged_audio_output_request(bridged_kwargs, model, custom_llm_provider)
         if isinstance(chat_kwargs, AudioOnlyModel | AudioRequested):
             raise_audio_output_refusal(chat_kwargs, "/v1/messages")
         # The in-gateway context_management polyfill runs inside
@@ -1045,7 +1123,7 @@ def anthropic_messages_handler(
             model=bridge.model,
             metadata=metadata,
             stop_sequences=stop_sequences,
-            stream=stream,
+            stream=bridged_stream,
             system=cast(  # cast-ok: anthropic accepts list system blocks; handler signature is narrower
                 "str | None", system
             ),
@@ -1062,7 +1140,12 @@ def anthropic_messages_handler(
             custom_llm_provider=custom_llm_provider,
             **chat_kwargs,  # pyright: ignore[reportArgumentType]  # output_format only arrives through untyped **kwargs
         )
-        return chat_result if emulation is None else emulation.restored(chat_result)
+        restored_chat_result: Final = chat_result if emulation is None else emulation.restored(chat_result)
+        return (
+            _streamed_as_one_message(restored_chat_result, litellm_logging_obj)
+            if streams_handed_over_entry
+            else restored_chat_result
+        )
 
     if custom_llm_provider is None:
         raise ValueError(

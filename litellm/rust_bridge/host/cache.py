@@ -40,6 +40,13 @@ def _python_entry(response: Mapping[str, object]) -> Mapping[str, object]:
     return {**entry, "_hidden_params": stored} if stored else entry
 
 
+def _keeps_another_endpoints_entry(kwargs: Mapping[str, object]) -> bool:
+    from litellm.caching.caching_handler import LLMCachingHandler
+
+    handler: Final = caching_handler(**kwargs)
+    return isinstance(handler, LLMCachingHandler) and handler.keeps_another_endpoints_entry()
+
+
 def store_response(
     cache: Cache,
     response: Mapping[str, object],
@@ -48,7 +55,7 @@ def store_response(
 ) -> None:
     from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
 
-    if is_response_without_output(response):
+    if is_response_without_output(response) or _keeps_another_endpoints_entry(kwargs):
         return
     create_cache_write_task(
         lambda: cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
@@ -66,7 +73,7 @@ def store_verbatim(
 ) -> None:
     from litellm.caching.caching_handler import create_cache_write_task, is_response_without_output
 
-    if is_response_without_output(response):
+    if is_response_without_output(response) or _keeps_another_endpoints_entry(kwargs):
         return
     create_cache_write_task(
         lambda: cache.async_add_cache(  # pyright: ignore[reportUnknownMemberType]  # Cache.async_add_cache leaves its result untyped
@@ -86,6 +93,8 @@ async def store_stream(
     from litellm.caching.caching_handler import LLMCachingHandler, create_cache_write_task
     from litellm.types.caching import CACHED_STREAM_EVENTS_KEY
 
+    if _keeps_another_endpoints_entry(kwargs):
+        return
     events: Final = entry.get(CACHED_STREAM_EVENTS_KEY)
     handler: Final = getattr(kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
     preset_cache_key: Final = handler.preset_cache_key if isinstance(handler, LLMCachingHandler) else None

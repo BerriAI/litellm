@@ -1019,6 +1019,10 @@ class BaseResponsesAPIStreamingIterator:
         if self._completed_response_cached:
             return
 
+        caching_handler: Final[LLMCachingHandler | None] = getattr(self.logging_obj, "llm_caching_handler", None)
+        if caching_handler is None:
+            return
+
         completed_response: Final = self.completed_response
         openai_types: Final = get_openai_response_types()
         cacheable_event_types: Final = (
@@ -1026,7 +1030,7 @@ class BaseResponsesAPIStreamingIterator:
                 openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
                 openai_types.ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE,
             )
-            if self._caches_incomplete_response
+            if self._caches_incomplete_response or attribute_or_none(caching_handler, "serves_messages_call") is True
             else (openai_types.ResponsesAPIStreamEvents.RESPONSE_COMPLETED,)
         )
         if getattr(completed_response, "type", None) not in cacheable_event_types:
@@ -1036,10 +1040,6 @@ class BaseResponsesAPIStreamingIterator:
 
         response_obj: Final = self._get_completed_response_object()
         if response_obj is None or is_response_without_output(response_obj):
-            return
-
-        caching_handler: Final[LLMCachingHandler | None] = getattr(self.logging_obj, "llm_caching_handler", None)
-        if caching_handler is None:
             return
 
         request_kwargs = getattr(caching_handler, "request_kwargs", None)

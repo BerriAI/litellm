@@ -28,7 +28,7 @@ from typing_extensions import TypedDict
 import litellm
 from litellm._internal_context import is_internal_call, post_response_phase
 from litellm._logging import print_verbose, verbose_logger
-from litellm.caching import InMemoryCache
+from litellm.caching import DualCache, InMemoryCache
 from litellm.caching.caching import (
     S3Cache,
     SerializedResponse,
@@ -42,6 +42,7 @@ from litellm.constants import (
     CACHE_ENTRY_PROMPT_FOLLOWS_KEY,
     CACHE_HIT_MAY_KEEP_PROMPT_FIELDS,
     CACHE_WRITE_SHUTDOWN_FLUSH_TIMEOUT_SECONDS,
+    EMPTY_MAPPING,
     LITELLM_MODEL_PREFIX_HIDDEN_PARAM,
     RESPONSE_CACHE_EXCLUDED_PROVIDERS,
 )
@@ -283,6 +284,201 @@ def is_response_without_output(result: object) -> bool:
     return False
 
 
+def _cache_supports_call_type(call_type: str) -> bool:
+    if litellm.cache is None or litellm.cache.supported_call_types is None:
+        return False
+    covering_call_types: Final = ("aresponses", "responses") if call_type == "aresponses" else (call_type,)
+    return any(name in litellm.cache.supported_call_types for name in covering_call_types)
+
+
+_MESSAGES_CALL_TYPES: Final = (CallTypes.anthropic_messages.value, CallTypes.aanthropic_messages.value)
+_CHAT_CALL_TYPES: Final = (CallTypes.completion.value, CallTypes.acompletion.value)
+
+
+def _is_messages_entry(cached: Mapping[str, object]) -> bool:
+    return (
+        CACHED_STREAM_EVENTS_KEY in cached
+        or cached.get("type") == "message"
+        or (cached.get("role") == "assistant" and isinstance(cached.get("content"), list))
+    )
+
+
+def _cached_entry_does_not_fit(call_type: str, cached_result: object) -> bool:
+    cached: Final = as_str_mapping(cached_result)
+    if cached is None:
+        return False
+    if call_type in _MESSAGES_CALL_TYPES:
+        return not _is_messages_entry(cached)
+    if call_type in _CHAT_CALL_TYPES:
+        return _is_messages_entry(cached) or cached.get("object") == "response"
+    return _is_messages_entry(cached)
+
+
+def _responses_reply_from_chat_entry(
+    chat_entry: Mapping[str, object], kwargs: Mapping[str, object]
+) -> ResponsesAPIResponse:
+    from litellm.responses.litellm_completion_transformation.transformation import (
+        LiteLLMCompletionResponsesConfig,
+    )
+    from litellm.responses.utils import ResponsesAPIRequestUtils, is_responses_input
+
+    request_input: Final = kwargs.get("input")
+    return LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input=request_input if is_responses_input(request_input) else "",
+        responses_api_request=ResponsesAPIRequestUtils.get_requested_response_api_optional_param(dict(kwargs)),
+        chat_completion_response=dict(chat_entry),
+    )
+
+
+def _messages_call_stays_native(kwargs: Mapping[str, object]) -> bool:
+    from litellm.messages.dispatch import messages_target
+    from litellm.rust_bridge.catalog import Target
+
+    model: Final = kwargs.get("model")
+    provider: Final = kwargs.get("custom_llm_provider")
+    api_base: Final = kwargs.get("api_base")
+    return isinstance(model, str) and messages_target(
+        model,
+        provider if isinstance(provider, str) else None,
+        kwargs.get("model_info"),
+        api_base if isinstance(api_base, str) else None,
+    ) in (Target.MESSAGES, Target.MESSAGES_PASSTHROUGH)
+
+
+def _request_tools(request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    tools: Final = (as_str_mapping(tool) for tool in as_object_list(request.get("tools")) or ())
+    return tuple(tool for tool in tools if tool is not None)
+
+
+def _request_provider(request: Mapping[str, object]) -> str | None:
+    from litellm.messages.dispatch import messages_provider
+
+    model: Final = request.get("model")
+    provider: Final = request.get("custom_llm_provider")
+    if not isinstance(model, str):
+        return None
+    return messages_provider(model, provider if isinstance(provider, str) else None)
+
+
+def _anthropic_message_from_entry(
+    entry: Mapping[str, object], request: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    try:
+        return _translated_anthropic_message(entry, request)
+    except ValueError:
+        return None
+
+
+def _translated_anthropic_message(
+    entry: Mapping[str, object], request: Mapping[str, object]
+) -> Mapping[str, object] | None:
+    tools: Final = _request_tools(request)
+    if entry.get("object") == "response":
+        from litellm.llms.anthropic.messages.deferred_tools import native_tool_search_name
+        from litellm.llms.anthropic.messages.responses_adapters.transformation import (
+            LiteLLMAnthropicToResponsesAPIAdapter,
+            requests_web_search,
+        )
+
+        return LiteLLMAnthropicToResponsesAPIAdapter().translate_response(
+            ResponsesAPIResponse.model_validate(entry),
+            native_tool_search_name(request.get("model_info"), _request_provider(request), tools),
+            requests_web_search(tools),
+        )
+    if not _is_chat_completion_cached_dict(entry):
+        return None
+    from litellm.llms.anthropic.messages.adapters.transformation import (
+        LiteLLMAnthropicMessagesAdapter,
+        create_tool_name_mapping,
+    )
+    from litellm.utils import convert_to_model_response_object
+
+    chat_response: Final = convert_to_model_response_object(
+        response_object=dict(entry), model_response_object=ModelResponse(), preserve_stored_finish_reason=True
+    )
+    if not isinstance(chat_response, ModelResponse):
+        return None
+    return LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(
+        chat_response, create_tool_name_mapping(tools)
+    )
+
+
+def _message_from_another_endpoints_entry(
+    call_type: str, kwargs: Mapping[str, object], cached_result: object
+) -> Mapping[str, object] | None:
+    cached: Final = as_str_mapping(cached_result)
+    cache: Final = litellm.cache
+    if cached is None or cache is None or call_type not in _MESSAGES_CALL_TYPES:
+        return None
+    if not cache.is_semantic_cache() and not _messages_call_stays_native(kwargs):
+        return None
+    message: Final = _anthropic_message_from_entry(
+        {key: value for key, value in cached.items() if key not in _STORED_ENTRY_FIELDS}, kwargs
+    )
+    stored: Final = {key: value for key, value in cached.items() if key in _STORED_ENTRY_FIELDS}
+    return None if message is None else {**message, **stored}
+
+
+def _cannot_become_an_anthropic_message(cached_result: object) -> bool:
+    entry: Final = as_str_mapping(_without_stored_entry_fields(cached_result))
+    return (
+        entry is not None
+        and (entry.get("object") == "response" or _is_chat_completion_cached_dict(entry))
+        and _anthropic_message_from_entry(entry, EMPTY_MAPPING) is None
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _UnservedEntry:
+    cache_key: object
+    entry: object
+
+
+@dataclass(frozen=True, slots=True)
+class _CallingContext:
+    entry: _UnservedEntry | None = None
+    serves_messages_call: bool = False
+    serves_chat_call: bool = False
+
+
+def _calling_handler(request_kwargs: Mapping[str, object]) -> "LLMCachingHandler | None":
+    calling_handler: Final[object] = getattr(request_kwargs.get("litellm_logging_obj"), "llm_caching_handler", None)
+    return calling_handler if isinstance(calling_handler, LLMCachingHandler) else None
+
+
+def _calling_context(request_kwargs: Mapping[str, object], original_function: Callable[..., object]) -> _CallingContext:
+    calling_handler: Final = _calling_handler(request_kwargs)
+    if calling_handler is None:
+        return _CallingContext()
+    calling_call_type: Final = str(calling_handler.original_function.__name__)
+    if calling_call_type == original_function.__name__:
+        return _CallingContext(
+            entry=calling_handler.entry_from_calling_handler,
+            serves_messages_call=calling_handler.serves_messages_call,
+            serves_chat_call=calling_handler.serves_chat_call,
+        )
+    return _CallingContext(
+        entry=calling_handler.unserved_entry,
+        serves_messages_call=calling_call_type in _MESSAGES_CALL_TYPES,
+        serves_chat_call=calling_call_type in _CHAT_CALL_TYPES,
+    )
+
+
+def _in_requested_stream_mode(call_type: str, kwargs: Mapping[str, object], cached_result: object) -> object:
+    cached: Final = as_str_mapping(cached_result)
+    streamed: Final = kwargs.get("stream") is True
+    if cached is None or call_type not in _MESSAGES_CALL_TYPES or (CACHED_STREAM_EVENTS_KEY in cached) == streamed:
+        return cached_result
+    from litellm.llms.anthropic.messages.native.response_cache import (
+        message_from_stream_entry,
+        stream_entry_from_message,
+    )
+
+    stored: Final = {key: value for key, value in cached.items() if key in _STORED_ENTRY_FIELDS}
+    replayed: Final = stream_entry_from_message(cached) if streamed else message_from_stream_entry(cached)
+    return None if replayed is None else {**replayed, **stored}
+
+
 def _text_choice_carries_output(choice: TextChoices) -> bool:
     text: Final[object] = choice.text
     return text != ""
@@ -510,12 +706,18 @@ class LLMCachingHandler:
         request_kwargs: dict[str, object],
         start_time: datetime.datetime,
     ):
-        from litellm.caching import DualCache, RedisCache
+        from litellm.caching import RedisCache
 
         self.async_streaming_chunks: list[object] = []
         self.sync_streaming_chunks: list[object] = []
         self.request_kwargs = _drop_logging_obj_from_kwargs(request_kwargs)
         self.preset_cache_key: object = None
+        self.bridged_call_stores_entry = False
+        self.unserved_entry: _UnservedEntry | None = None
+        calling_context: Final = _calling_context(request_kwargs, original_function)
+        self.entry_from_calling_handler = calling_context.entry
+        self.serves_messages_call = calling_context.serves_messages_call
+        self.serves_chat_call = calling_context.serves_chat_call
         self.original_function = original_function
         self.start_time = start_time
         if litellm.cache is not None and isinstance(litellm.cache.cache, RedisCache):
@@ -747,6 +949,14 @@ class LLMCachingHandler:
             if is_response_without_output(cached_result):
                 verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
                 return CachingHandlerResponse(cached_result=None)
+            if _cached_entry_does_not_fit(original_function.__name__, cached_result):
+                verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
+                return CachingHandlerResponse(cached_result=None)
+            requested_mode_result: Final = _in_requested_stream_mode(
+                original_function.__name__, new_kwargs, cached_result
+            )
+            if requested_mode_result is None and cached_result is not None:
+                return CachingHandlerResponse(cached_result=None)
             if cached_result is not None:
                 if json_contains(cached_result, "detail"):
                     # implies an error occurred
@@ -767,7 +977,9 @@ class LLMCachingHandler:
                         verbose_logger.debug("LiteLLM Cache: unusable per-input embedding entry, treating it as a miss")
                         return CachingHandlerResponse(cached_result=None)
                     stored_response: Final = (
-                        _without_stored_entry_fields(cached_result) if expanded_entry is None else expanded_entry
+                        _without_stored_entry_fields(requested_mode_result)
+                        if expanded_entry is None
+                        else expanded_entry
                     )
                     provider_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
                         model=model or "",
@@ -1253,31 +1465,66 @@ class LLMCachingHandler:
             request_kwargs: Final = new_kwargs.copy()
             request_cache_key: Final = _request_cache_key(request_kwargs)
             request_kwargs.pop("cache_key", None)
-            if litellm.cache.supports_async() is True:
-                ## check if dual cache is supported ##
-                self.preset_cache_key = request_cache_key or litellm.cache.get_cache_key(**request_kwargs)
-                with response_cache_phase("get"):
-                    cached_result = await litellm.cache.async_get_cache(
-                        dynamic_cache_object=self.dual_cache,
-                        cache_key=self.preset_cache_key,
-                        **request_kwargs,
-                    )
-            else:  # fallback for caches that don't support async
-                self.preset_cache_key = request_cache_key or litellm.cache.get_cache_key(**request_kwargs)
-                with response_cache_phase("get"):
-                    cached_result = litellm.cache.get_cache(
-                        dynamic_cache_object=self.dual_cache,
-                        cache_key=self.preset_cache_key,
-                        **request_kwargs,
-                    )
+            self.preset_cache_key = request_cache_key or litellm.cache.get_cache_key(**request_kwargs)
+            cached_result = await self._read_entry_that_fits(call_type, request_kwargs)
         if is_response_without_output(cached_result):
             verbose_logger.debug("LiteLLM Cache: cached response has no output, treating it as a miss")
             self._forget_worker_copy()
             return None
-        return cached_result
+        if self.serves_messages_call and _cannot_become_an_anthropic_message(cached_result):
+            verbose_logger.debug(
+                "LiteLLM Cache: cached entry cannot become an Anthropic message, treating it as a miss"
+            )
+            self._forget_worker_copy()
+            return None
+        if not _cached_entry_does_not_fit(call_type, cached_result):
+            return _in_requested_stream_mode(call_type, new_kwargs, cached_result)
+        message: Final = _message_from_another_endpoints_entry(call_type, new_kwargs, cached_result)
+        if message is not None:
+            return _in_requested_stream_mode(call_type, new_kwargs, message)
+        verbose_logger.debug("LiteLLM Cache: cached entry does not fit this call, treating it as a miss")
+        self._leave_unserved_entry(call_type, cached_result)
+        return None
+
+    async def _read_entry_that_fits(self, call_type: str, request_kwargs: Mapping[str, object]) -> object:
+        handed_over: Final = self.entry_from_calling_handler
+        worker_entry: Final = (
+            handed_over.entry
+            if handed_over is not None and handed_over.cache_key == self.preset_cache_key
+            else await self._read_cache_entry(request_kwargs, self.dual_cache)
+        )
+        if self.dual_cache is None or not self._cannot_serve(call_type, worker_entry):
+            return worker_entry
+        shared_entry: Final = await self._read_cache_entry(request_kwargs, None)
+        if shared_entry is None or self._cannot_serve(call_type, shared_entry):
+            return worker_entry
+        self._forget_worker_copy()
+        return shared_entry
+
+    def _cannot_serve(self, call_type: str, entry: object) -> bool:
+        return _cached_entry_does_not_fit(call_type, entry) or (
+            self.serves_messages_call and _cannot_become_an_anthropic_message(entry)
+        )
+
+    def _leave_unserved_entry(self, call_type: str, entry: object) -> None:
+        if call_type in _MESSAGES_CALL_TYPES:
+            self.unserved_entry = _UnservedEntry(cache_key=self.preset_cache_key, entry=entry)
+            return
+        self._forget_worker_copy()
+
+    async def _read_cache_entry(self, request_kwargs: Mapping[str, object], through: DualCache | None) -> object:
+        cache: Final = litellm.cache
+        if cache is None:
+            return None
+        with response_cache_phase("get"):
+            if cache.supports_async() is True:
+                return await cache.async_get_cache(
+                    dynamic_cache_object=through, cache_key=self.preset_cache_key, **request_kwargs
+                )
+            return cache.get_cache(dynamic_cache_object=through, cache_key=self.preset_cache_key, **request_kwargs)
 
     def _forget_worker_copy(self) -> None:
-        """Drop this worker's memory copy of a stored response without output, so the next read reaches Redis,
+        """Drop this worker's memory copy of a stored response it cannot serve, so the next read reaches Redis,
         where the refill lands: the text completion and messages writers skip the memory tier."""
         if self.dual_cache is None or self.preset_cache_key is None:
             return
@@ -1390,7 +1637,7 @@ class LLMCachingHandler:
             )
         elif (call_type == "aresponses" or call_type == "responses") and isinstance(cached_result, dict):
             use_chat_completion_cache: Final = _is_chat_completion_cached_dict(cached_result)
-            if use_chat_completion_cache:
+            if use_chat_completion_cache and self.serves_chat_call:
                 if _stream_replay_requested(kwargs):
                     bridge_call_type: Final = (
                         CallTypes.acompletion.value if call_type == "aresponses" else CallTypes.completion.value
@@ -1413,7 +1660,11 @@ class LLMCachingHandler:
                     CachedResponsesAPIStreamingIterator,
                 )
 
-                response_obj: Final = ResponsesAPIResponse(**cached_result)
+                response_obj: Final = (
+                    _responses_reply_from_chat_entry(cached_result, kwargs)
+                    if use_chat_completion_cache
+                    else ResponsesAPIResponse(**cached_result)
+                )
                 _set_cached_hidden_param(response_obj, "cache_hit", True)
                 if stored_model_prefix is not None:
                     _set_cached_hidden_param(response_obj, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, stored_model_prefix)
@@ -1595,6 +1846,13 @@ class LLMCachingHandler:
         Returns:
             bool: True if the result should be stored in the cache, False otherwise.
         """
+        return (
+            self.caches_call(original_function=original_function, kwargs=kwargs)
+            and not self.bridged_call_stores_entry
+            and not self.keeps_another_endpoints_entry()
+        )
+
+    def caches_call(self, original_function: Callable[..., object], kwargs: Mapping[str, object]) -> bool:
         model_value: Final = kwargs.get("model")
         model: Final = model_value if isinstance(model_value, str) else None
         cache_options_value: Final = kwargs.get("cache")
@@ -1608,6 +1866,24 @@ class LLMCachingHandler:
             not _is_response_cache_excluded(model=model, kwargs=kwargs)
             and self._is_call_type_supported_by_cache(original_function=original_function)
             and no_store is not True
+        )
+
+    def keeps_another_endpoints_entry(self) -> bool:
+        return self.unserved_entry is not None and litellm.cache is not None and not litellm.cache.is_semantic_cache()
+
+    def leave_store_to_bridged_call(self, bridged_call_type: str) -> None:
+        self.bridged_call_stores_entry = _cache_supports_call_type(bridged_call_type)
+
+    def cache_options_for_sub_calls(self) -> Mapping[str, object] | None:
+        return as_str_mapping(self.request_kwargs.get("cache")) if self.bridged_call_stores_entry else None
+
+    def holds_entry_for_bridged_call(self, bridged_call_type: str) -> bool:
+        handed_over: Final = self.unserved_entry
+        return (
+            self.bridged_call_stores_entry
+            and handed_over is not None
+            and not _cached_entry_does_not_fit(bridged_call_type, handed_over.entry)
+            and not _cannot_become_an_anthropic_message(handed_over.entry)
         )
 
     _should_store_result_in_cache = should_store_result_in_cache
@@ -1646,11 +1922,7 @@ class LLMCachingHandler:
         Returns:
             bool: True if the call type is supported by the cache, False otherwise.
         """
-        if litellm.cache is None or litellm.cache.supported_call_types is None:
-            return False
-        call_type: Final = str(original_function.__name__)
-        covering_call_types: Final = ("aresponses", "responses") if call_type == "aresponses" else (call_type,)
-        return any(name in litellm.cache.supported_call_types for name in covering_call_types)
+        return _cache_supports_call_type(str(original_function.__name__))
 
     async def add_streaming_response_to_cache(self, processed_chunk: ModelResponse) -> None:
         """
