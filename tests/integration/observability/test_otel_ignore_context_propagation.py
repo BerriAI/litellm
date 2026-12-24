@@ -365,10 +365,11 @@ def _a2a_agent_card(url: str, name: str) -> dict[str, JsonValue]:
     }
 
 
-def _a2a_agent(card: Mapping[str, JsonValue]) -> Callable[[Request], Reply]:
+def _a2a_agent(name: str) -> Callable[[Request], Reply]:
     def respond(request: Request) -> Reply:
         if request.method == "GET":
-            return Reply(body=json.dumps(card).encode())
+            host: Final = next(value for key, value in request.headers.items() if key.lower() == "host")
+            return Reply(body=json.dumps(_a2a_agent_card(f"http://{host}", name)).encode())
         rpc: Final = json.loads(request.body)
         message: Final = {
             "kind": "message",
@@ -391,11 +392,11 @@ def test_an_a2a_agent_call_continues_the_proxys_own_trace_while_ignoring_propaga
         if source == "forwarded"
         else {"static_headers": dict(_caller_trace_headers(configured_trace_id))}
     )
-    card: Final[dict[str, JsonValue]] = {}
-    with wire_server(_a2a_agent(card)) as agent, rig.proxy.scenario() as scenario:
-        card.update(_a2a_agent_card(agent.url, name))
+    with wire_server(_a2a_agent(name)) as agent, rig.proxy.scenario() as scenario:
         created: Final = rig.proxy.request(
-            "POST", "/v1/agents", {"agent_name": name, "agent_card_params": card, **route_headers}
+            "POST",
+            "/v1/agents",
+            {"agent_name": name, "agent_card_params": _a2a_agent_card(agent.url, name), **route_headers},
         )
         assert created.status_code == 200, created.text
         identity: Final = created.json()["agent_id"]
