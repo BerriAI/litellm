@@ -3619,7 +3619,12 @@ class Logging(LiteLLMLoggingBaseClass):
         cost_custom_llm_provider: Final[str | None] = cast(  # cast-ok: callback metadata is caller-provided
             str | None, provider_value
         )
-        base_model: Final = get_base_model_from_metadata(model_call_details=self.model_call_details)
+        base_model: Final = billed_base_model(
+            model_value,
+            get_base_model_from_metadata(model_call_details=self.model_call_details),
+            cost_custom_llm_provider,
+            custom_pricing,
+        )
 
         try:
             response_cost_calculator_kwargs: Final = {

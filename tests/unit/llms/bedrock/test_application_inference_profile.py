@@ -534,31 +534,34 @@ def _control_plane_listing(*regions: str) -> Callable[[httpx.Request], httpx.Res
 
 
 @pytest.mark.parametrize(
-    ("regions", "priced_as"),
+    ("profile_region", "regions", "copied_from"),
     [
-        pytest.param(("us-east-1",), (HAIKU_5_5,), id="copy_of_the_model"),
-        pytest.param(("", "us-east-1"), (f"global.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_global"),
-        pytest.param(("us-east-1", "us-east-2", "us-west-2"), (f"us.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_us"),
-        pytest.param(("eu-central-1", "eu-west-1", "eu-west-3"), (f"eu.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_eu"),
-        pytest.param(("ca-central-1", "ca-west-1"), (f"ca.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_ca"),
-        pytest.param(("us-gov-east-1", "us-gov-west-1"), (f"us-gov.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_us_gov"),
-        pytest.param(("ap-northeast-1", "ap-northeast-3"), (f"jp.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_jp"),
-        pytest.param(("ap-southeast-2", "ap-southeast-4"), (f"au.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_au"),
-        pytest.param(("ap-south-1", "ap-south-2"), (f"in.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_in"),
-        pytest.param(
-            ("ap-northeast-1", "ap-south-1", "ap-southeast-1"), (f"apac.{HAIKU_5_5}", HAIKU_5_5), id="copy_of_apac"
-        ),
-        pytest.param(("us-east-1", "eu-west-1"), (HAIKU_5_5,), id="regions_in_two_geographies"),
+        pytest.param("us-east-1", ("us-east-1",), None, id="copy_of_the_model"),
+        pytest.param("us-east-1", ("", "us-east-1"), "global", id="copy_of_global"),
+        pytest.param("us-east-1", ("us-east-1", "us-east-2", "us-west-2"), "us", id="copy_of_us"),
+        pytest.param("ca-central-1", ("ca-central-1", "us-east-1", "us-east-2", "us-west-2"), "us", id="us_copy_in_ca"),
+        pytest.param("eu-west-1", ("eu-central-1", "eu-west-1", "eu-west-3"), "eu", id="copy_of_eu"),
+        pytest.param("ca-central-1", ("ca-central-1", "ca-west-1"), "ca", id="copy_of_ca"),
+        pytest.param("us-gov-west-1", ("us-gov-east-1", "us-gov-west-1"), "us-gov", id="copy_of_us_gov"),
+        pytest.param("ap-northeast-1", ("ap-northeast-1", "ap-northeast-3"), "jp", id="copy_of_jp"),
+        pytest.param("ap-southeast-2", ("ap-southeast-2", "ap-southeast-4"), "au", id="copy_of_au"),
+        pytest.param("ap-south-1", ("ap-south-1", "ap-south-2"), "in", id="copy_of_in"),
+        pytest.param("ap-northeast-1", ("ap-northeast-1", "ap-south-1", "ap-southeast-1"), "apac", id="copy_of_apac"),
+        pytest.param("us-east-1", ("us-east-1", "eu-west-1", "us-west-2"), None, id="regions_in_two_geographies"),
     ],
 )
 def test_found_profile_is_priced_as_the_profile_its_listed_regions_show_it_was_copied_from(
-    regions: tuple[str, ...], priced_as: tuple[str, ...]
+    profile_region: str, regions: tuple[str, ...], copied_from: str | None
 ) -> None:
+    partition: Final = "aws-us-gov" if profile_region.startswith("us-gov-") else "aws"
+    profile_arn: Final = f"arn:{partition}:bedrock:{profile_region}:{ACCOUNT}:application-inference-profile/geo0test001"
     worker: Final = _worker(_control_plane_listing(*regions))
 
-    worker.resolve()
+    worker.resolve(profile_arn=profile_arn)
 
-    assert found_profile_pricing_models(f"bedrock/converse/{HAIKU_PROFILE_ARN}", worker.found_models) == priced_as
+    assert found_profile_pricing_models(f"bedrock/converse/{profile_arn}", worker.found_models) == (
+        (HAIKU_5_5,) if copied_from is None else (f"{copied_from}.{HAIKU_5_5}", HAIKU_5_5)
+    )
 
 
 @pytest.mark.parametrize("route", ["", "converse/", "bedrock/", "bedrock/converse/"])

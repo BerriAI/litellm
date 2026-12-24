@@ -5420,7 +5420,7 @@ def test_an_azure_deployment_is_priced_at_its_base_model_like_the_success_path()
     assert lifted["response_cost"] == pytest.approx(expected_cost)
 
 
-def test_a_bedrock_profile_with_no_base_model_is_estimated_at_the_profile_its_lookup_found_like_the_success_path():
+def test_a_bedrock_profile_with_no_base_model_is_estimated_at_the_profile_its_lookup_found():
     from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
     from litellm.llms.bedrock.application_inference_profile import FOUND_PROFILE_MODELS, FoundationModelFound
     from litellm.proxy.utils import _failure_fields_to_lift
@@ -5438,16 +5438,13 @@ def test_a_bedrock_profile_with_no_base_model_is_estimated_at_the_profile_its_lo
 
     lifted = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
 
-    prompt_tokens = lifted["combined_usage_object"].prompt_tokens
-    success_cost = litellm.completion_cost(
-        completion_response=ModelResponse(
-            model=f"converse/{profile}", usage=Usage(prompt_tokens=prompt_tokens, completion_tokens=0)
-        ),
-        model=f"converse/{profile}",
+    copied_profile_cost, _ = litellm.cost_per_token(
+        model="us.anthropic.claude-haiku-5-5",
         custom_llm_provider="bedrock",
+        prompt_tokens=lifted["combined_usage_object"].prompt_tokens,
     )
-    assert success_cost > 0
-    assert lifted["response_cost"] == pytest.approx(success_cost)
+    assert copied_profile_cost > 0
+    assert lifted["response_cost"] == pytest.approx(copied_profile_cost)
 
 
 def test_an_unmapped_base_model_falls_back_to_the_deployment_model_like_the_success_path():

@@ -48,7 +48,6 @@ from litellm.cost.shared.model_resolution import (
     base_model_for_pricing,
     base_model_pricing_provider,
     bedrock_pricing_info,
-    billed_base_model,
     deployment_rates_by_origin,
     foreign_deployment_model_info,
     get_provider_for_cost_calc,
@@ -226,10 +225,7 @@ def _cost_request(
         )
     )
 
-    billed: Final = billed_base_model(
-        model or get_response_model(completion_response), base_model, custom_llm_provider, custom_pricing
-    )
-    priced_base_model: Final = base_model_for_pricing(billed) or (
+    priced_base_model: Final = base_model_for_pricing(base_model) or (
         subscription_api_rate_model(model, custom_llm_provider) if custom_pricing is not True else None
     )
     explicit_pricing: Final = custom_pricing is True or priced_base_model is not None
@@ -248,7 +244,7 @@ def _cost_request(
     )
     pricing_provider_override: Final = base_model_provider or (
         routed_model_pricing_provider(model, get_response_model(completion_response), custom_llm_provider)
-        if billed is None and custom_pricing is not True
+        if base_model is None and custom_pricing is not True
         else None
     )
     invoked_model_id: Final = invoked_model_id_for_cost(
@@ -349,7 +345,7 @@ def _cost_request(
         data_residency=data_residency,
         vertex_location=vertex_location,
         response_api_base=response_api_base,
-        base_model=billed,
+        base_model=base_model,
         invoked_model_id=invoked_model_id,
         pricing_provider_override=pricing_provider_override,
     )

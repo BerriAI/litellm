@@ -283,19 +283,21 @@ def found_claude_profile_model(model: str, found_models: ProfileLookupCache = FO
 def found_profile_pricing_models(
     model: str, found_models: ProfileLookupCache = FOUND_PROFILE_MODELS
 ) -> tuple[str, ...]:
-    found: Final = _found_model(found_models, strip_bedrock_routing_prefix(model))
-    if found is None:
+    arn_match: Final = _application_profile_arn(model)
+    found: Final = None if arn_match is None else _found_model(found_models, arn_match.group(0))
+    if arn_match is None or found is None:
         return ()
-    geography: Final = _copied_geography(found.regions)
+    geography: Final = _copied_geography(found.regions, arn_match.group("region"))
     return (found.model_id,) if geography is None else (f"{geography}.{found.model_id}", found.model_id)
 
 
-def _copied_geography(regions: frozenset[str]) -> str | None:
+def _copied_geography(regions: frozenset[str], profile_region: str) -> str | None:
     if "" in regions:
         return _GLOBAL_PROFILE_PREFIX
-    if len(regions) < 2:
+    routed_elsewhere: Final = regions - {profile_region}
+    if len(regions) < 2 or not routed_elsewhere:
         return None
-    geographies: Final = frozenset(_region_geography(region) for region in regions)
+    geographies: Final = frozenset(_region_geography(region) for region in routed_elsewhere)
     if len(geographies) != 1 or None in geographies:
         return None
     geography: Final = next(iter(geographies))

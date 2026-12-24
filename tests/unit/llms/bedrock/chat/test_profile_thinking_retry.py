@@ -786,6 +786,33 @@ def test_profile_lookup_never_outprices_a_price_registered_for_the_profile(
     assert registered_price == pytest.approx(0.5 + 0.25)
 
 
+def test_a_direct_cost_estimate_for_a_profile_ignores_the_model_a_served_call_looked_up(
+    router: respx.MockRouter,
+) -> None:
+    from litellm.exceptions import ModelNotMappedError
+    from litellm.types.utils import ModelResponse, Usage
+
+    _bedrock(router)
+    profile: Final = f"bedrock/converse/{HAIKU_PROFILE_ARN}"
+
+    def estimate() -> float:
+        return litellm.completion_cost(
+            completion_response=ModelResponse(
+                model=profile, usage=Usage(prompt_tokens=1000, completion_tokens=1000, total_tokens=2000)
+            ),
+            model=profile,
+            custom_llm_provider="bedrock",
+        )
+
+    with pytest.raises(ModelNotMappedError) as before_the_lookup:
+        estimate()
+    served: Final = _cost(profile, BUDGET_THINKING)
+
+    assert served > 0
+    with pytest.raises(type(before_the_lookup.value)):
+        estimate()
+
+
 def test_profile_lookup_never_outprices_the_deployment_price_or_base_model_or_the_profile_row(
     router: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
