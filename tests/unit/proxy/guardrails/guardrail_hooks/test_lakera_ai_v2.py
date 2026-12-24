@@ -30,6 +30,7 @@ from litellm.responses.litellm_completion_transformation.reasoning_items import 
     encode_thinking_blocks,
     thinking_block_texts,
 )
+from litellm.router_rust.core import retry_after_seconds
 from litellm.types.guardrails import LitellmParams, Mode
 from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import EmbeddingResponse, ModelResponse, TextCompletionResponse
@@ -2490,7 +2491,10 @@ async def test_lakera_error_response_names_the_guardrail_and_the_reason(
 ) -> None:
     request: Final = httpx.Request("POST", "https://api.lakera.ai/v2/guard")
     response: Final = httpx.Response(
-        lakera_status, text="project-stub", headers={"x-request-id": "lakera-request-id"}, request=request
+        lakera_status,
+        text="project-stub",
+        headers={"x-request-id": "lakera-request-id", "retry-after": "7"},
+        request=request,
     )
     guardrail: Final = LakeraAIGuardrail(api_key="test_key", guardrail_name="lakera-guard")
     guardrail.async_handler = MagicMock(
@@ -2508,6 +2512,8 @@ async def test_lakera_error_response_names_the_guardrail_and_the_reason(
     assert str(lakera_status) in raised.value.message
     assert "project-stub" in raised.value.message
     assert not raised.value.headers
+    assert dict(raised.value.response.headers) == {"retry-after": "7"}
+    assert retry_after_seconds(raised.value) == 7.0
     logged: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
     assert logged["guardrail_status"] == "guardrail_failed_to_respond"
 

@@ -509,7 +509,11 @@ def test_lakera_v2_backend_error_is_a_guardrail_failure(
     with (
         wire_server(_provider_reply) as provider,
         wire_server(
-            lambda _: Reply(status=lakera_status, body=lakera_error, headers={"x-request-id": "lakera-request-id"})
+            lambda _: Reply(
+                status=lakera_status,
+                body=lakera_error,
+                headers={"x-request-id": "lakera-request-id", "retry-after": "7"},
+            )
         ) as lakera,
         gateway.scenario() as scenario,
     ):
@@ -524,6 +528,7 @@ def test_lakera_v2_backend_error_is_a_guardrail_failure(
         assert guardrail in str(error["message"]), response.text
         assert "project-stub" in str(error["message"]), response.text
         assert "lakera-request-id" not in response.headers.values(), response.headers
+        assert response.headers["llm_provider-retry-after"] == "7"
         assert mode != "pre_call" or provider.drain() == ()
 
 
