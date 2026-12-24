@@ -69,6 +69,11 @@ def _text_blocks_streamed_before_first_tool_use(response: object) -> tuple[Mappi
     return tuple({"type": "text", "text": text} for text in texts if isinstance(text, str) and text)
 
 
+# The local token count reads up to about a quarter below Claude's own tokenizer, so a request whose local count
+# passes three quarters of the window can already be over it.
+_COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.75
+
+
 def _streams_thinking(model: str, kwargs: Mapping[str, object]) -> bool:
     # TODO(#57426): offer the retrieval tool on these requests too once a streamed read-back hands the client one
     # response's thinking, since today the client's replay of the merged message answers 400 on the next turn.
@@ -86,7 +91,7 @@ def _streams_thinking(model: str, kwargs: Mapping[str, object]) -> bool:
 def _fits_context_window(compressed: CompressedResult, model: str, model_info: Mapping[str, object]) -> bool:
     deployment_limit: Final = model_info.get("max_input_tokens")
     limit: Final = deployment_limit if isinstance(deployment_limit, int) else max_input_tokens(model)
-    return limit is None or compressed["compressed_tokens"] <= limit
+    return limit is None or compressed["compressed_tokens"] <= limit * _COUNTED_SHARE_OF_CONTEXT_WINDOW
 
 
 def _compression_savings_from_counts(

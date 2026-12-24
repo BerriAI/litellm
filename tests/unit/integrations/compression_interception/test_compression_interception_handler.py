@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import TypeAdapter
 
+from litellm.compression import compress
 from litellm.integrations.compression_interception.handler import (
     CompressionInterceptionLogger,
 )
@@ -941,6 +942,26 @@ async def test_a_streamed_request_reads_stubs_back_unless_its_model_thinks_by_de
 async def test_a_bridged_request_whole_exchanges_would_overflow_falls_back_to_stubs() -> None:
     sent_result, offers_retrieval = await _left_out_weather_result(
         {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": 1200}}
+    )
+
+    assert offers_retrieval is True
+    assert sent_result != _WEATHER_REPORT
+
+
+@pytest.mark.asyncio
+async def test_a_bridged_request_within_a_quarter_of_its_window_falls_back_to_stubs() -> None:
+    whole: Final = compress(
+        list(_LONG_SESSION),
+        model="openai/gpt-5.5",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+        retrieval_available=False,
+    )
+    window_the_local_count_fills_85_percent_of: Final = int(whole["compressed_tokens"] / 0.85)
+
+    sent_result, offers_retrieval = await _left_out_weather_result(
+        {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": window_the_local_count_fills_85_percent_of}}
     )
 
     assert offers_retrieval is True
