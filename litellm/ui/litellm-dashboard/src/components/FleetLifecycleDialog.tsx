@@ -12,7 +12,10 @@ import {
 import type { ControlPlaneApi } from "@/lib/http/controlPlane";
 import { ErrorNotice } from "./ControlPlaneShared";
 
-export type FleetLifecycle = { action: "delete" | "release"; resource: { id: string; name: string } };
+export type FleetLifecycle = {
+  action: "delete" | "release";
+  resource: { id: string; name: string; deleted?: boolean };
+};
 
 type Props = {
   kind: "model" | "key";
@@ -49,7 +52,13 @@ export function FleetLifecycleDialog({ kind, lifecycle, api, onClose, onDone }: 
           <DialogTitle>
             {t(isDelete ? "fleetManagement.deleteTitle" : "fleetManagement.releaseTitle", { name: resource.name })}
           </DialogTitle>
-          <DialogDescription>{t(`fleetManagement.${action}Description.${kind}`)}</DialogDescription>
+          <DialogDescription>
+            {t(
+              !isDelete && resource.deleted
+                ? "fleetManagement.releaseDeletedDescription"
+                : `fleetManagement.${action}Description.${kind}`,
+            )}
+          </DialogDescription>
         </DialogHeader>
         <ErrorNotice error={run.error} />
         <DialogFooter>

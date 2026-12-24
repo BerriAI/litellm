@@ -1491,6 +1491,8 @@ describe("control plane dashboard mode", () => {
     });
     await signIn("fleet-models");
     const row = within(await screen.findByRole("row", { name: /Fleet chat/ }));
+    const inventoryReads = () => fetcher.mock.calls.filter(([url]) => url.endsWith("/fleet/models")).length;
+    const readsBeforeDelete = inventoryReads();
     fireEvent.click(row.getByRole("button", { name: "Delete" }));
     const dialog = within(screen.getByRole("dialog", { name: "Delete Fleet chat" }));
     expect(dialog.getByText(/deletes this deployment on every target dataplane/)).toBeInTheDocument();
@@ -1502,10 +1504,15 @@ describe("control plane dashboard mode", () => {
       expect.objectContaining({ method: "DELETE" }),
     );
     const deletedRow = within(screen.getByRole("row", { name: /^Fleet chat/ }));
-    expect(await deletedRow.findByText("Deleted")).toBeInTheDocument();
+    expect(await deletedRow.findByText("Deletion requested")).toBeInTheDocument();
+    await waitFor(() => expect(inventoryReads()).toBeGreaterThan(readsBeforeDelete));
     expect(deletedRow.getByRole("button", { name: "Delete" })).toBeDisabled();
     expect(deletedRow.getByRole("button", { name: "Edit model" })).toBeDisabled();
     expect(deletedRow.getByRole("button", { name: "Release" })).toBeEnabled();
+    fireEvent.click(deletedRow.getByRole("button", { name: "Release" }));
+    const releaseDialog = within(screen.getByRole("dialog", { name: "Release Fleet chat" }));
+    expect(releaseDialog.getByText(/cancels any regional deletion still pending/)).toBeInTheDocument();
+    fireEvent.click(releaseDialog.getByRole("button", { name: "Cancel" }));
     const [inventorySearch] = screen.getAllByPlaceholderText("Search");
     fireEvent.change(inventorySearch, { target: { value: "fleet chat" } });
     expect(screen.getByRole("row", { name: /^Fleet chat/ })).toBeInTheDocument();

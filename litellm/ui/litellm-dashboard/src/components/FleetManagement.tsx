@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
@@ -67,6 +67,10 @@ function useFleetResources({ kind, api, principal, planes }: Props) {
     refetchInterval: 5_000,
   };
   const status = useQuery(statusOptions);
+  const removedEverywhere = Boolean(status.data?.length) && status.data?.every((target) => target.state === "deleted");
+  useEffect(() => {
+    if (removedEverywhere) void queryClient.invalidateQueries({ queryKey: ["fleet"] });
+  }, [removedEverywhere, queryClient]);
   let draft: FleetDraft | undefined;
   if (!reason) {
     if (editor?.mode === "adopt") draft = { mode: "adopt", kind };
@@ -195,7 +199,7 @@ export function FleetManagement(props: Props) {
             row.name,
             row.deleted ? (
               <Badge key={row.id} variant="outline">
-                {t("fleetManagement.status.deleted")}
+                {t("fleetManagement.deleteRequested")}
               </Badge>
             ) : (
               row.dataplanes.join(", ")
@@ -208,7 +212,9 @@ export function FleetManagement(props: Props) {
               reason={reason}
               onStatus={() => setSelected({ id: row.id, name: row.name })}
               onEdit={() => setEditor({ mode: "edit", id: row.id })}
-              onLifecycle={(action) => setLifecycle({ action, resource: { id: row.id, name: row.name } })}
+              onLifecycle={(action) =>
+                setLifecycle({ action, resource: { id: row.id, name: row.name, deleted: row.deleted } })
+              }
             />,
           ])}
           onRefresh={() => void resources.refetch()}

@@ -251,6 +251,7 @@
       "attemptedRevision": "Attempted revision",
       "lastError": "Last error",
       "release": "Release",
+      "deleteRequested": "Deletion requested",
       "alreadyDeleted": "Already deleted. Release it to remove it from the fleet.",
       "deleteTitle": "Delete {{name}}",
       "releaseTitle": "Release {{name}}",
@@ -262,6 +263,7 @@
         "model": "The control plane stops managing this model. Deployments on the dataplanes stay as they are.",
         "key": "The control plane stops managing this key. The key keeps working on each dataplane with its current limits."
       },
+      "releaseDeletedDescription": "The control plane stops managing this deleted resource and cancels any regional deletion still pending. Copies that were already removed stay removed.",
       "confirmDelete": "Delete everywhere",
       "confirmRelease": "Release",
       "status": {
