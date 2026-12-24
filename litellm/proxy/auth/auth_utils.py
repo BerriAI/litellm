@@ -1536,10 +1536,19 @@ def require_proxy_allowed_route(route: str) -> None:
 _PUBLIC_ROUTES: Final = TypeAdapter(tuple[str, ...])
 
 
+@cache
+def _warn_public_routes_ignored(configured: str) -> None:
+    verbose_proxy_logger.warning(
+        "general_settings.public_routes must be a list of route strings, so %s makes no route public",
+        configured,
+    )
+
+
 def _configured_public_routes(configured: object) -> tuple[str, ...]:
     try:
         return _PUBLIC_ROUTES.validate_python(configured or ())
     except ValidationError:
+        _warn_public_routes_ignored(repr(configured))
         return ()
 
 

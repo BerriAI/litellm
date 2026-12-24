@@ -3272,6 +3272,25 @@ def test_route_in_additional_public_routes_malformed_value_grants_nothing(
         assert route_in_additonal_public_routes(route) is False
 
 
+def test_route_in_additional_public_routes_warns_once_about_a_malformed_value(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm.proxy.auth.auth_utils import route_in_additonal_public_routes
+
+    malformed: Final = "/only-in-the-warning-test*"
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"public_routes": malformed}),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        caplog.at_level("WARNING", logger="LiteLLM Proxy"),
+    ):
+        for route in ("/models", "/key/generate", "/models"):
+            route_in_additonal_public_routes(route)
+
+    warnings: Final = [record for record in caplog.records if repr(malformed) in record.getMessage()]
+    assert len(warnings) == 1
+    assert "must be a list of route strings" in warnings[0].getMessage()
+
+
 def test_internal_user_can_access_key_reset_spend_route():
     """
     Regression test: team admins (role=internal_user) should pass the route-level
