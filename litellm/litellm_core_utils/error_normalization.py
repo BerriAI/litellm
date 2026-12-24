@@ -123,7 +123,7 @@ _PROXY_ERROR_TYPE_MAP: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
-_RELAYED_EXCEPTION_PREFIX: Final = re.compile(r"(?:litellm\.\w+: )+\w+Exception - (?=\{)")
+_RELAYED_EXCEPTION_PREFIX: Final = re.compile(r"(?:(?:litellm\.\w+: )+\w+Exception - )+(?=\{)")
 _JSON_DECODER: Final = json.JSONDecoder()
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
@@ -132,6 +132,12 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 def is_proxy_model_access_denial(text: str) -> bool:
     body: Final = text if text.startswith("{") else _relayed_body(text)
     return body is not None and _carries_model_access_denial(body, DEFAULT_MAX_RECURSE_DEPTH)
+
+
+def proxy_denial_readable_text(error: BaseException) -> str:
+    body: Final = _json_object(getattr(error, "body", None))
+    message: Final = None if body is None else body.get("message")
+    return message if isinstance(message, str) and is_proxy_model_access_denial(message) else str(error)
 
 
 def _relayed_body(message: str) -> str | None:

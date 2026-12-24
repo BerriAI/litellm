@@ -49,7 +49,6 @@ import {
   credentialCreateCall,
   credentialGetCall,
   credentialListCall,
-  getGuardrailsList,
   modelDeleteCall,
   modelPatchUpdateCall,
   tagListCall,
@@ -65,6 +64,7 @@ import { getDisplayModelName } from "./view_model/model_name_display";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import KubernetesPodsCard from "./model_info/KubernetesPodsCard";
 import { modelKeys } from "@/app/(dashboard)/hooks/models/useModels";
+import { useGuardrailList } from "@/app/(dashboard)/hooks/guardrails/useGuardrailList";
 
 interface ModelInfoViewProps {
   modelId: string;
@@ -105,7 +105,7 @@ export default function ModelInfoView({
   const [isAutoRouterTestModalOpen, setIsAutoRouterTestModalOpen] = useState(false);
   const [autoRouterTestId, setAutoRouterTestId] = useState(0);
   const [autoRouterTestTargets, setAutoRouterTestTargets] = useState<AutoRouterTestTarget[]>([]);
-  const [guardrailsList, setGuardrailsList] = useState<string[]>([]);
+  const guardrailsList = useGuardrailList(accessToken).names;
   const [tagsList, setTagsList] = useState<Record<string, Tag>>({});
   const [credentialsList, setCredentialsList] = useState<CredentialItem[]>([]);
 
@@ -219,17 +219,6 @@ export default function ModelInfoView({
       });
     };
 
-    const fetchGuardrails = async () => {
-      if (!accessToken) return;
-      try {
-        const response = await getGuardrailsList(accessToken);
-        const guardrailNames = response.guardrails.map((g: { guardrail_name: string }) => g.guardrail_name);
-        setGuardrailsList(guardrailNames);
-      } catch (error) {
-        console.error("Failed to fetch guardrails:", error);
-      }
-    };
-
     const fetchTags = async () => {
       if (!accessToken) return;
       try {
@@ -251,7 +240,6 @@ export default function ModelInfoView({
     };
 
     getExistingCredential();
-    fetchGuardrails();
     fetchTags();
     fetchCredentials();
   }, [accessToken, modelId]);

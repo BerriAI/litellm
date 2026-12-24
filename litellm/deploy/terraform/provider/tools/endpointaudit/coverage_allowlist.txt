@@ -137,9 +137,9 @@ PATCH /prompts/{prompt_id}
 POST /team/model/add
 POST /team/model/delete
 
-# Per-user OAuth connections managed by the calling user through the dashboard
-# device flow; caller-scoped tokens, not Terraform-managed state
+# Users manage their own connections in the dashboard or CLI. Terraform cannot sign in for them
 GET /credentials/user_connections
+POST /credentials/{credential_name}/user_connection/claude_code
 POST /credentials/{credential_name}/user_connection/start
 POST /credentials/{credential_name}/user_connection/poll
 DELETE /credentials/{credential_name}/user_connection

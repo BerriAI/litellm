@@ -476,6 +476,49 @@ async def test_router_order_fallback_does_not_reselect_order_1_when_order_2_is_f
         litellm.callbacks.remove(drop_order_2)
 
 
+@pytest.mark.asyncio
+async def test_router_order_fallback_keeps_the_provider_error_when_the_next_order_has_no_matching_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(401, json={"error": {"message": "bad credential", "type": "invalid_request_error"}})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "gpt-4o", "api_key": "key", "order": 1, "tags": ["provider:first"]},
+                "model_info": {"id": "first"},
+            },
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "gpt-4o",
+                    "api_key": "key",
+                    "mock_response": "never reached",
+                    "order": 2,
+                    "tags": ["provider:second"],
+                },
+                "model_info": {"id": "second"},
+            },
+        ],
+        enable_tag_filtering=True,
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+
+    with pytest.raises(litellm.AuthenticationError) as exc_info:
+        await router.acompletion(
+            model="test-model",
+            messages=[{"role": "user", "content": "hi"}],
+            metadata={"tags": ["&provider:first"]},
+        )
+
+    assert exc_info.value.status_code == 401
+    assert provider_route.call_count == 1
+
+
 def _capacity_refusal() -> Exception:
     return HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
 

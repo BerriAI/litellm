@@ -344,7 +344,7 @@ impl<'a> Lookup<'a> {
                         other => other,
                     }))
                 }
-                None => rows.extend(self.all(&alias.target, None, Some(&alias.alias))),
+                None => rows.extend(self.all(&alias.target, team_id, Some(&alias.alias))),
             }
         }
         match (model_name, only) {
@@ -407,9 +407,10 @@ impl<'a> Lookup<'a> {
         rows
     }
 
-    /// `_get_wildcard_deployments`: the global router's routes for the requests, then the team's.
+    /// `_get_wildcard_deployments`: the global router's routes for the requests the team may
+    /// use (every route without a team), then the team's own.
     fn wildcard(&self, name: &str, team_id: Option<&str>, requests: &[String]) -> Vec<Row> {
-        let route = |router: &crate::host_index::PatternRouter| -> Vec<Value> {
+        let route = |router: &crate::host_index::PatternRouter| -> Vec<Row> {
             requests
                 .iter()
                 .find_map(|request| {
@@ -418,20 +419,24 @@ impl<'a> Lookup<'a> {
                         .filter(|routed| !routed.is_empty())
                 })
                 .unwrap_or_default()
+                .into_iter()
+                .map(|entry| Row::Pattern {
+                    entry,
+                    name: name.to_owned(),
+                })
+                .collect()
         };
-        let mut routed = route(&self.host.patterns);
-        if let Some(team) = team_id
-            && let Some((_, router)) = self.host.team_patterns.iter().find(|(t, _)| t == team)
-        {
-            routed.extend(route(router));
-        }
-        routed
-            .into_iter()
-            .map(|entry| Row::Pattern {
-                entry,
-                name: name.to_owned(),
-            })
-            .collect()
+        let global = route(&self.host.patterns).into_iter().filter(|row| {
+            team_id.is_none()
+                || self
+                    .row_view(row)
+                    .is_some_and(|view| usable_by_team(&view, team_id))
+        });
+        let team_owned = team_id
+            .and_then(|team| self.host.team_patterns.iter().find(|(t, _)| t == team))
+            .map(|(_, router)| route(router))
+            .unwrap_or_default();
+        global.chain(team_owned).collect()
     }
 
     pub fn has_team_wildcards(&self, team_id: &str) -> bool {
@@ -740,20 +745,18 @@ impl<'a> Lookup<'a> {
 /// `_core_should_include_deployment`: the team's deployment under its public name, or a
 /// deployment of the group the team may use.
 fn should_include(model_name: &str, view: &View<'_>, team_id: Option<&str>) -> bool {
-    let team_value = team_id.map(|team| Value::String(team.to_owned()));
     let model_team = view.info.get("team_id");
-    if let Some(team) = &team_value
-        && model_team == Some(team)
-        && view.info.get("team_public_model_name") == Some(&Value::String(model_name.to_owned()))
-    {
-        return true;
-    }
+    let owned_by_caller =
+        team_id.is_some_and(|team| model_team.and_then(Value::as_str) == Some(team));
     if view.name == model_name {
-        return team_value.is_none()
-            || model_team.is_none_or(Value::is_null)
-            || model_team == team_value.as_ref();
+        return team_id.is_none() || owned_by_caller || model_team.is_none_or(Value::is_null);
     }
-    false
+    owned_by_caller
+        && view
+            .info
+            .get("team_public_model_name")
+            .and_then(Value::as_str)
+            == Some(model_name)
 }
 
 /// `deployment_usable_by_team`: a deployment no team owns, or one the team owns.
@@ -771,6 +774,9 @@ fn empty() -> &'static Map<String, Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use rstest::{fixture, rstest};
     use serde_json::json;
 
     use super::*;
@@ -835,6 +841,39 @@ mod tests {
     }
 
     #[test]
+    fn a_team_scan_of_an_unindexed_name_keeps_shared_deployments_and_the_teams_own() {
+        let registry = registry(json!([
+            entry("gpt", "a", json!({})),
+            entry(
+                "team-gpt",
+                "t",
+                json!({"team_id": "T", "team_public_model_name": "gpt"})
+            ),
+            entry("gpt", "b", json!({"team_id": "U"})),
+            entry("gpt", "c", json!({"team_id": null})),
+        ]));
+        let changes = crate::registry::ChangeSet {
+            host_index: Some(crate::host_index::IndexWrite {
+                model_name: Some(serde_json::Map::new()),
+                team_model: Some(Vec::new()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let registry = registry.apply(&changes, None).unwrap();
+        let lookup = Lookup::new(&registry);
+        assert_eq!(
+            lookup.all("gpt", Some("T"), None),
+            vec![at(0), at(1), at(3)]
+        );
+        assert_eq!(
+            lookup.all("gpt", Some("U"), None),
+            vec![at(0), at(2), at(3)]
+        );
+        assert_eq!(lookup.all("gpt", Some("V"), None), vec![at(0), at(3)]);
+    }
+
+    #[test]
     fn a_junk_position_is_handed_back_to_raise() {
         let mut registry = registry(json!([entry("gpt", "a", json!({}))]));
         let mut model_name = registry.host_indexes().model_name.clone();
@@ -887,6 +926,54 @@ mod tests {
         assert_eq!(
             lookup.access_groups(None, None, None, &scope).unwrap(),
             vec![("g1".to_owned(), vec!["fast".to_owned(), "gpt".to_owned()])]
+        );
+    }
+
+    #[fixture]
+    fn config_wildcards() -> Registry {
+        let wildcard = |id: &str, info: Value| {
+            let mut info = info.as_object().cloned().unwrap_or_default();
+            info.insert("id".to_owned(), json!(id));
+            json!({"model_name": "vendor/*", "litellm_params": {"model": "openai/*"}, "model_info": info})
+        };
+        registry(json!([
+            wildcard(
+                "x",
+                json!({"team_id": "team-x", "access_groups": ["x-tag"]})
+            ),
+            wildcard(
+                "y",
+                json!({"team_id": "team-y", "access_groups": ["y-tag"]})
+            ),
+            wildcard("open", json!({"access_groups": ["open-tag"]})),
+        ]))
+    }
+
+    #[rstest]
+    #[case::owning_team(Some("team-x"), &["x-tag", "open-tag"])]
+    #[case::team_owning_none(Some("team-z"), &["open-tag"])]
+    #[case::no_team(None, &["x-tag", "y-tag", "open-tag"])]
+    fn a_teams_access_groups_read_only_the_config_wildcards_the_team_may_use(
+        config_wildcards: Registry,
+        #[case] team: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let lookup = Lookup::new(&config_wildcards);
+        let scope = ListScope {
+            aliases: Vec::new(),
+            groups: Vec::new(),
+            wildcard: vec!["vendor/m".to_owned()],
+            only: None,
+        };
+        let groups: BTreeSet<String> = lookup
+            .access_groups(Some("vendor/m"), None, team, &scope)
+            .unwrap()
+            .into_iter()
+            .map(|(group, _)| group)
+            .collect();
+        assert_eq!(
+            groups,
+            expected.iter().map(|group| (*group).to_owned()).collect()
         );
     }
 }

@@ -12,12 +12,20 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import (
+    RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS,
     RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS,
     RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS,
 )
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
-from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry, FailedLookup, VersionCached, published
+from litellm.litellm_core_utils.model_cost_table import (
+    AliasedCostEntry,
+    AnsweredLate,
+    FailedLookup,
+    LookupUnanswered,
+    VersionCached,
+    published,
+)
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -28,7 +36,25 @@ _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
 _THINK_OFF_REASON: Final = "Ollama takes think only as on or off, and litellm maps this level to off."
 _DECODED_JSON: Final = TypeAdapter(object)
 _MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
-    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS, connect=RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS
+    RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS, connect=RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS
+)
+
+
+def _unknown_model_info(model: str) -> Mapping[str, object]:
+    return {
+        "key": model,
+        "litellm_provider": "ollama",
+        "mode": "chat",
+        "input_cost_per_token": 0.0,
+        "output_cost_per_token": 0.0,
+        "max_tokens": None,
+        "max_input_tokens": None,
+        "max_output_tokens": None,
+    }
+
+
+_MODEL_INFO_ANSWERS: Final = AnsweredLate[Mapping[str, object] | FailedLookup[Mapping[str, object]]](
+    RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS
 )
 
 
@@ -322,18 +348,29 @@ class OllamaModelInfo(BaseLLMModelInfo):
         api_base: str | None,
         api_key: str | None,
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
-        from litellm import module_level_client
-
         route: Final = (
             model.partition("/")[0] if model.startswith(("ollama/", "ollama_chat/")) else self.custom_llm_provider
         )
         model = self._strip_ollama_model_prefix(model)
         server, lookup_key = self._lookup_server_and_key(route, api_base, api_key)
-        headers: Final = {"Authorization": f"Bearer {lookup_key}"} if lookup_key else {}
+        try:
+            return _MODEL_INFO_ANSWERS.result(
+                (model, server, lookup_key), lambda: self._ask_server_for_model_info(model, server, lookup_key)
+            )
+        except LookupUnanswered:
+            verbose_logger.debug("OllamaError: Model info is still being looked up.")
+            return FailedLookup(_unknown_model_info(model))
+
+    def _ask_server_for_model_info(
+        self, model: str, api_base: str, api_key: str | None
+    ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
+        from litellm import module_level_client
+
+        headers: Final = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
         try:
             response: Final = module_level_client.post(
-                url=join_api_base(server, "api/show"),
+                url=join_api_base(api_base, "api/show"),
                 json={"name": model},
                 headers=headers,
                 timeout=_MODEL_INFO_LOOKUP_TIMEOUT,
@@ -341,18 +378,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
             response.raise_for_status()
         except Exception:
             verbose_logger.debug("OllamaError: Could not get model info.")
-            return FailedLookup(
-                {
-                    "key": model,
-                    "litellm_provider": "ollama",
-                    "mode": "chat",
-                    "input_cost_per_token": 0.0,
-                    "output_cost_per_token": 0.0,
-                    "max_tokens": None,
-                    "max_input_tokens": None,
-                    "max_output_tokens": None,
-                }
-            )
+            return FailedLookup(_unknown_model_info(model))
 
         model_info: Final = _DECODED_JSON.validate_python(response.json())
         max_tokens: Final = self._get_max_tokens(model_info)
