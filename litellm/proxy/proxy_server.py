@@ -9613,22 +9613,16 @@ class ProxyConfig:
         if location is None or not self._bucket_config_accepted or db_environment == self._bucket_config_db_environment:
             return
         self._bucket_config_db_environment = db_environment
-        await self._reload_bucket_config_content(
-            self._bucket_config_accepted, location=location, db_environment_changed=True
-        )
+        await self._reload_bucket_config_content(self._bucket_config_accepted, location=location)
 
-    async def _reload_bucket_config_content(
-        self, content: Mapping[str, object], *, location: str, db_environment_changed: bool = False
-    ) -> None:
+    async def _reload_bucket_config_content(self, content: Mapping[str, object], *, location: str) -> None:
         environment_before: Final = MappingProxyType(dict(os.environ))
         environment_before_db: Final = self._environment_before_db
         db_environment_keys: Final = self._db_environment_keys
         license_before: Final = (_license_check.license_str, _license_check.airgapped_license_data)
         premium_before: Final = premium_user
         upload: Final = self._prepared_bucket_config(content, location=location)
-        if upload is not None and await self._apply_bucket_config(
-            upload, db_environment_changed=db_environment_changed
-        ):
+        if upload is not None and await self._apply_bucket_config(upload):
             self._bucket_config_db_environment = self._db_environment_values()
             return
         _restore_environment(_changed_keys(environment_before, os.environ), environment_before)
@@ -9875,7 +9869,7 @@ class ProxyConfig:
         self._bucket_config_accepted = MappingProxyType(copy.deepcopy(dict(content)))
         self._bucket_config_refusal_logged = None
 
-    async def _apply_bucket_config(self, upload: _BucketConfigUpload, *, db_environment_changed: bool = False) -> bool:
+    async def _apply_bucket_config(self, upload: _BucketConfigUpload) -> bool:
         global llm_model_list  # noqa: PLW0603  # other modules import this global at call time to see the models
         if llm_router is None:
             return False
@@ -9972,7 +9966,7 @@ class ProxyConfig:
         if upsert_ids:
             ProxyStartupEvent.schedule_model_info_refresh()
         self._remove_credentials_dropped_by(upload, llm_router)
-        await self._reload_bucket_settings(upload, llm_router, db_environment_changed=db_environment_changed)
+        await self._reload_bucket_settings(upload, llm_router)
         self._accept_bucket_config(upload.content, location=upload.location)
         self._bucket_config_unresolved = upload.unresolved
         if upsert_ids or delete_ids or credential_moved_ids:
@@ -10046,18 +10040,14 @@ class ProxyConfig:
                 sorted(still_used),
             )
 
-    async def _reload_bucket_settings(
-        self, upload: _BucketConfigUpload, llm_router: Router, *, db_environment_changed: bool = False
-    ) -> None:
+    async def _reload_bucket_settings(self, upload: _BucketConfigUpload, llm_router: Router) -> None:
         environment_changed: Final = upload.content.get("environment_variables") != self._bucket_config_accepted.get(
             "environment_variables"
         )
         changed: Final = frozenset(
             section
             for section in self._settings_stores
-            if environment_changed
-            or db_environment_changed
-            or upload.content.get(section) != self._bucket_config_accepted.get(section)
+            if environment_changed or upload.content.get(section) != self._bucket_config_accepted.get(section)
         )
         if "litellm_settings" in changed:
             self._reload_litellm_settings(upload)

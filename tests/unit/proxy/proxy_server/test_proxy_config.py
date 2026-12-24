@@ -2841,21 +2841,13 @@ async def _boot_from_the_file_key_upload(
 def _db_sync_with_a_row_setting_the_luna_keys(
     monkeypatch: pytest.MonkeyPatch, proxy_config: ProxyConfig, db_key: str = "luna-db-key"
 ) -> Callable[[], Awaitable[object]]:
-    return _db_sync_with_an_environment_row(
-        monkeypatch, proxy_config, {"LUNA_FILE_KEY": db_key, "LUNA_DB_ONLY_KEY": db_key}
-    )
-
-
-def _db_sync_with_an_environment_row(
-    monkeypatch: pytest.MonkeyPatch, proxy_config: ProxyConfig, row: Mapping[str, str]
-) -> Callable[[], Awaitable[object]]:
     from litellm.proxy import proxy_server
 
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-proxy-config-test-salt")
     sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
     db_environment: Final = SimpleNamespace(
         param_name="environment_variables",
-        param_value={key: encrypt_value_helper(value) for key, value in row.items()},
+        param_value={key: encrypt_value_helper(db_key) for key in ("LUNA_FILE_KEY", "LUNA_DB_ONLY_KEY")},
     )
     db: Final = MagicMock()
     db.db.litellm_config.find_first = AsyncMock(return_value=None)
@@ -2988,24 +2980,6 @@ async def test_bucket_config_models_send_the_db_key_from_the_boot_db_sync_when_o
     assert _reload_summaries(caplog) == (
         "Bucket config reload: added=[] changed=['luna-direct', 'luna-vault'] removed=[]",
     )
-
-
-@pytest.mark.asyncio
-async def test_bucket_config_general_setting_reads_a_variable_only_a_db_row_sets_from_the_boot_db_sync(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy import proxy_server
-
-    monkeypatch.setenv("LUNA_DB_ONLY_LIMIT", "unset")
-    monkeypatch.delenv("LUNA_DB_ONLY_LIMIT")
-    proxy_config, _ = await _boot_from_bucket(
-        monkeypatch,
-        _FakeBucket({**_LUNA_V1, "general_settings": {"max_request_size_mb": "os.environ/LUNA_DB_ONLY_LIMIT"}}),
-    )
-
-    await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_LIMIT": "7"})()
-
-    assert proxy_server.configured_max_request_size_mb() == 7
 
 
 @pytest.mark.asyncio
