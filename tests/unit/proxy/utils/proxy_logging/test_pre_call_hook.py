@@ -1065,3 +1065,102 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
     expected: Final = [{"role": "system", "content": "Answer in one short sentence"}, *client_input]
     assert data["input"] == expected
     assert logging_obj.model_call_details["messages"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "front_matter, body_fields, is_allowed",
+    [
+        ("model: pinned-bedrock", {"aws_region_name": "us-west-2"}, False),
+        (
+            "model: pinned-bedrock",
+            {"aws_access_key_id": None, "aws_secret_access_key": None, "aws_session_token": None},
+            False,
+        ),
+        ("model: region-optin", {"aws_region_name": "us-west-2"}, True),
+        ("model: pinned-bedrock\naws_region_name: us-west-2", {}, True),
+    ],
+    ids=[
+        "template_swaps_in_pinned_group_with_body_region",
+        "template_swaps_in_pinned_group_with_null_body_keys",
+        "template_swaps_in_opted_in_group",
+        "template_sets_its_own_region",
+    ],
+)
+async def test_body_aws_fields_are_judged_against_the_model_a_prompt_template_swaps_in(
+    proxy_logging: ProxyLogging,
+    make_user_api_key_auth,
+    monkeypatch: pytest.MonkeyPatch,
+    front_matter: str,
+    body_fields: dict[str, object],
+    is_allowed: bool,
+) -> None:
+    from datetime import datetime
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.proxy._types import ProxyException
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    bedrock_params: Final = {
+        "model": "bedrock/us.anthropic.claude-haiku-5-5",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", {})
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "region-optin",
+                    "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
+                },
+                {"model_name": "openai-chat", "litellm_params": {"model": "openai/gpt-6-luna"}},
+            ]
+        ),
+    )
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="swap_prompt",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="swap_prompt",
+                prompt_integration="dotprompt",
+                dotprompt_content=f"---\n{front_matter}\n---\nSystem: Answer in one short sentence",
+            ),
+        )
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+    data: Final = {
+        "model": "openai-chat",
+        "messages": list(messages),
+        "prompt_id": "swap_prompt",
+        "litellm_logging_obj": Logging(
+            model="openai-chat",
+            messages=list(messages),
+            stream=False,
+            call_type="acompletion",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id="call-id",
+            function_id="function-id",
+        ),
+        **body_fields,
+    }
+
+    if is_allowed:
+        result: Final = await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(), data=data, call_type="acompletion"
+        )
+        assert result is not None and result["model"] != "openai-chat"
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await proxy_logging.pre_call_hook(user_api_key_dict=make_user_api_key_auth(), data=data, call_type="acompletion")
+    assert int(rejection.value.code) == 401
+    assert next(iter(body_fields)) in str(rejection.value)

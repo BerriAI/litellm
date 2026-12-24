@@ -9,6 +9,7 @@ Returns a UserAPIKeyAuth object if the API key is valid
 
 import asyncio
 import base64
+import itertools
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
@@ -180,7 +181,8 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
 from litellm.proxy.common_utils.cache_coordinator import EventDrivenCacheCoordinator
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
-    HandlerUrlModel,
+    HandlerDispatch,
+    InferenceModelKind,
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_headers,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _safe_get_request_query_params,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -189,7 +191,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     can_rewrite_request_model,
     dispatched_url_model,
     get_tags_from_request_body,
-    handler_url_model_dispatch,
+    handler_dispatch,
     is_form_served_from_parsed_body,
     is_opaque_pass_through_request,
     populate_request_with_path_params,
@@ -451,19 +453,46 @@ class BodyCheckServedModels:
     fallback_models: tuple[str, ...]
 
 
-def _served_url_model(url_model: HandlerUrlModel, valid_token: UserAPIKeyAuth, group_alias: object) -> str:
-    match url_model.group_alias:
+_IMAGE_DEFAULT_MODEL_KINDS: Final[frozenset[InferenceModelKind]] = frozenset(("image_generation", "image_edit"))
+
+
+def _dispatch_served_models(
+    name: str, dispatch: HandlerDispatch, valid_token: UserAPIKeyAuth, group_alias: object
+) -> tuple[str, ...]:
+    match dispatch.group_alias:
         case "applied":
-            return pre_call_served_model(url_model.name, valid_token, group_alias)
+            return (pre_call_served_model(name, valid_token, group_alias),)
+        case "ignored" if dispatch.kind == "image_generation":
+            global_target: Final = litellm.model_alias_map.get(name, name)
+            return (global_target, resolve_model_group_alias(group_alias, global_target) or global_target)
         case "ignored":
-            return url_model.name
+            return (name,)
+
+
+def _handler_served_models(
+    dispatch: HandlerDispatch | None,
+    settings: Mapping[str, object],
+    valid_token: UserAPIKeyAuth,
+    group_alias: object,
+) -> tuple[str, ...]:
+    if dispatch is None:
+        return ()
+    kind_default: Final = (
+        settings.get("image_generation_model") if dispatch.kind in _IMAGE_DEFAULT_MODEL_KINDS else None
+    )
+    names: Final = (name for name in (dispatch.url_model, kind_default) if isinstance(name, str) and name)
+    return tuple(
+        itertools.chain.from_iterable(
+            _dispatch_served_models(name, dispatch, valid_token, group_alias) for name in names
+        )
+    )
 
 
 async def body_check_served_models(
     request_data: Mapping[str, object],
     valid_token: UserAPIKeyAuth,
     llm_router: litellm.Router | None,
-    url_model: HandlerUrlModel | None = None,
+    dispatch: HandlerDispatch | None = None,
 ) -> BodyCheckServedModels:
     from litellm.proxy import proxy_server as proxy
 
@@ -471,10 +500,11 @@ async def body_check_served_models(
         user_api_key_dict=valid_token, prisma_client=proxy.prisma_client, proxy_logging_obj=proxy.proxy_logging_obj
     )
     router_settings: Final[Mapping[str, object]] = settings if isinstance(settings, Mapping) else MappingProxyType({})
+    general_settings: Final = proxy.general_settings_view()
     selected: Final = (
         request_data.get("model"),
         proxy.user_model_view(),
-        proxy.general_settings_view().get("completion_model"),
+        general_settings.get("completion_model"),
     )
     group_alias: Final = router_settings.get("model_group_alias")
     served: Final = (
@@ -482,9 +512,9 @@ async def body_check_served_models(
         for name in selected
         if isinstance(name, str) and name
     )
-    served_url: Final = (_served_url_model(url_model, valid_token, group_alias),) if url_model is not None else ()
+    served_by_handler: Final = _handler_served_models(dispatch, general_settings, valid_token, group_alias)
     return BodyCheckServedModels(
-        models=tuple(dict.fromkeys((*served, *served_url))),
+        models=tuple(dict.fromkeys((*served, *served_by_handler))),
         fallback_models=tuple(
             dict.fromkeys(
                 (
@@ -3074,9 +3104,9 @@ async def _recheck_request_body_after_key_lookup(
     if not carries_aws and getattr(request.state, "deferred_model_body_check", False) is not True:
         return
     body_model: Final = request_data.get("model")
-    url_model: Final = handler_url_model_dispatch(request)
+    dispatch: Final = handler_dispatch(request)
     served: Final = (
-        await body_check_served_models(request_data, user_api_key_auth_obj, llm_router, url_model)
+        await body_check_served_models(request_data, user_api_key_auth_obj, llm_router, dispatch)
         if carries_aws
         else None
     )
@@ -3091,7 +3121,7 @@ async def _recheck_request_body_after_key_lookup(
         served_models=served.models if served is not None else None,
         served_fallback_models=served.fallback_models if served is not None else (),
         body_skips_batch=parsed_body_skips_comma_batch(request),
-        url_model=url_model.name if url_model is not None else None,
+        url_model=dispatch.url_model if dispatch is not None else None,
     )
 
 

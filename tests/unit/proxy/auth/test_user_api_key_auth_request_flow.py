@@ -3974,6 +3974,104 @@ async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "route_path, image_generation_model, model_alias_map, is_allowed",
+    [
+        ("/v1/images/generations", "pinned-bedrock", {}, False),
+        ("/v1/images/generations", "region-optin", {}, True),
+        ("/v1/images/generations", "region-optin", {"region-optin": "pinned-bedrock"}, False),
+        ("/v1/images/edits", "pinned-bedrock", {}, False),
+        ("/v1/chat/completions", "pinned-bedrock", {}, True),
+    ],
+    ids=[
+        "generation_default_pinned",
+        "generation_default_opted_in",
+        "generation_default_global_alias_to_pinned",
+        "edit_default_pinned",
+        "chat_does_not_serve_the_image_default",
+    ],
+)
+async def test_body_aws_fields_are_judged_against_the_image_generation_model_the_handler_serves(
+    monkeypatch: pytest.MonkeyPatch,
+    route_path: str,
+    image_generation_model: str,
+    model_alias_map: Mapping[str, str],
+    is_allowed: bool,
+) -> None:
+    from litellm.proxy.proxy_server import app
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    bedrock_params: Final = {
+        "model": "bedrock/stability.stable-image-core-v1:1",
+        "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+        "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+        "aws_region_name": "us-east-1",
+    }
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "general_settings": {"image_generation_model": image_generation_model},
+        "llm_router": litellm.Router(
+            model_list=[
+                {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
+                {
+                    "model_name": "region-optin",
+                    "litellm_params": {**bedrock_params, "configurable_clientside_auth_params": ["aws_region_name"]},
+                },
+                {"model_name": "openai-images", "litellm_params": {"model": "openai/gpt-image-1"}},
+            ]
+        ),
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, attribute in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
+    monkeypatch.setattr(litellm, "model_alias_map", dict(model_alias_map))
+    route: Final = next(
+        candidate
+        for candidate in app.routes
+        if getattr(candidate, "path", None) == route_path and "POST" in getattr(candidate, "methods", ())
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route_path,
+            "headers": [],
+            "query_string": b"",
+            "route": route,
+            "endpoint": getattr(route, "endpoint"),
+            "path_params": {},
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps(
+                    {
+                        "model": "openai-images",
+                        "prompt": "hi",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "aws_region_name": "us-west-2",
+                    }
+                ).encode(),
+            }
+        ),
+    )
+    if is_allowed:
+        assert (await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")).api_key is not None
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer <API_KEY>")
+    assert int(rejection.value.code) == 401
+    assert "aws_region_name" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "path,dispatched_to_pass_through,is_allowed",
     [("/MS_Office/upstream/authorize", True, True), ("/v1/chat/completions", False, False)],
 )

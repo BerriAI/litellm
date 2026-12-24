@@ -182,31 +182,43 @@ def dispatches_url_model(
     return mark
 
 
-def _url_model_dispatch(request: object) -> tuple[_UrlModelDispatch, str] | None:
+def _endpoint_dispatch(request: object) -> _UrlModelDispatch | None:
     scope: Final[Mapping[str, object]] = getattr(request, "scope", {})
     dispatch: Final = getattr(scope.get("endpoint"), _URL_MODEL_DISPATCH_MARKER, None)
-    if not isinstance(dispatch, _UrlModelDispatch):
-        return None
+    return dispatch if isinstance(dispatch, _UrlModelDispatch) else None
+
+
+def _dispatch_url_model(request: object, dispatch: _UrlModelDispatch) -> str | None:
+    scope: Final[Mapping[str, object]] = getattr(request, "scope", {})
     in_path: Final = dispatch.param in getattr(scope.get("route"), "param_convertors", ())
     params: Final[Mapping[str, object]] = getattr(request, "path_params" if in_path else "query_params", {})
     url_model: Final = params.get(dispatch.param)
-    return (dispatch, url_model) if isinstance(url_model, str) and url_model else None
+    return url_model if isinstance(url_model, str) and url_model else None
+
+
+def _url_model_dispatch(request: object) -> tuple[_UrlModelDispatch, str] | None:
+    dispatch: Final = _endpoint_dispatch(request)
+    url_model: Final = _dispatch_url_model(request, dispatch) if dispatch is not None else None
+    return (dispatch, url_model) if dispatch is not None and url_model is not None else None
 
 
 @dataclass(frozen=True, slots=True)
-class HandlerUrlModel:
-    name: str
+class HandlerDispatch:
+    kind: InferenceModelKind
     group_alias: GroupAliasAtDispatch
+    url_model: str | None
 
 
-def handler_url_model_dispatch(request: object) -> HandlerUrlModel | None:
-    dispatched: Final = _url_model_dispatch(request)
-    return HandlerUrlModel(dispatched[1], dispatched[0].group_alias) if dispatched is not None else None
+def handler_dispatch(request: object) -> HandlerDispatch | None:
+    dispatch: Final = _endpoint_dispatch(request)
+    if dispatch is None:
+        return None
+    return HandlerDispatch(dispatch.kind, dispatch.group_alias, _dispatch_url_model(request, dispatch))
 
 
 def handler_url_model(request: object) -> str | None:
-    dispatched: Final = handler_url_model_dispatch(request)
-    return dispatched.name if dispatched is not None else None
+    dispatched: Final = handler_dispatch(request)
+    return dispatched.url_model if dispatched is not None else None
 
 
 def dispatched_url_model(request: object, body_model: object) -> DispatchedUrlModel | None:

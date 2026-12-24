@@ -1473,6 +1473,41 @@ def carries_aws_credential_or_region(request_body: Mapping[str, object]) -> bool
     return any(not _AWS_CREDENTIAL_AND_REGION_FIELDS.isdisjoint(body) for body in bodies)
 
 
+def _iter_carried_aws_fields(request_body: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    for body in (request_body, *_nested_configs(request_body)):
+        for param in AWS_CREDENTIAL_AND_REGION_PARAMS:
+            if param in body:
+                yield param, body[param]
+
+
+def carried_aws_fields(request_body: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
+    return tuple(_iter_carried_aws_fields(request_body))
+
+
+def unopted_aws_field_error(
+    fields: tuple[tuple[str, object], ...],
+    served_model: str,
+    general_settings: Mapping[str, object],
+    llm_router: Router | None,
+    team_id: str | None,
+) -> ValueError | None:
+    if not fields or general_settings.get("allow_client_side_credentials") is True:
+        return None
+    aws_groups: Final = _resolve_opt_in_groups((served_model,), (), llm_router, team_id, runs_as_batch=False).aws
+    unopted: Final = next(
+        (
+            param
+            for param, value in fields
+            if not all(
+                _allow_model_level_clientside_configurable_parameters(group, param, value, llm_router, team_id)
+                for group in aws_groups
+            )
+        ),
+        None,
+    )
+    return _banned_param_error(unopted) if unopted is not None else None
+
+
 def deployment_reads_aws_fields(deployment: Deployment | None) -> bool:
     if deployment is None:
         return True
