@@ -20316,15 +20316,11 @@ def test_a_route_error_keeps_the_fallback_status_when_a_cut_short_aws_echo_comes
 
 @pytest.mark.asyncio
 async def test_a_failed_request_keeps_the_fallback_status_when_a_cut_short_aws_echo_comes_first() -> None:
-    proxy_logging_obj: Final = MagicMock()
-    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
-    proxy_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
-
     with pytest.raises(ProxyException) as raised:
-        await ProxyBaseLLMRequestProcessing(data={})._handle_llm_api_exception(
+        await ProxyBaseLLMRequestProcessing(data={}).handle_llm_api_exception(
             e=_cut_short_echo_then_failed_fallback(),
             user_api_key_dict=ProxyUserAPIKeyAuth(api_key="sk-test"),
-            proxy_logging_obj=proxy_logging_obj,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
         )
 
     assert raised.value.code == "429"
