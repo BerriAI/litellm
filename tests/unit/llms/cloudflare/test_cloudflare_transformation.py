@@ -225,7 +225,7 @@ def test_transform_request_flattens_content_part_arrays_to_string():
         headers={},
     )
 
-    assert body["messages"][0]["content"] == "HelloMore text"
+    assert body["messages"][0]["content"] == "Hello\nMore text"
 
 
 def test_transform_request_leaves_string_content_untouched():
@@ -246,12 +246,18 @@ def test_transform_request_leaves_string_content_untouched():
     assert [m["content"] for m in body["messages"]] == ["you are terse", "weather in nyc?"]
 
 
-def test_transform_request_does_not_flatten_when_a_part_is_not_text():
-    config = CloudflareChatConfig()
-    parts = [
-        {"type": "text", "text": "What is in this picture?"},
+@pytest.mark.parametrize(
+    "part",
+    [
         {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
-    ]
+        {"type": "video_url", "video_url": {"url": "https://example.com/cat.mp4"}},
+        {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0=", "filename": "a.pdf"}},
+    ],
+    ids=lambda part: part["type"],
+)
+def test_transform_request_does_not_flatten_when_a_part_is_not_text(part: dict[str, object]):
+    config = CloudflareChatConfig()
+    parts = [{"type": "text", "text": "What is in this?"}, part]
 
     body = config.transform_request(
         model="@cf/meta/llama-3.2-11b-vision-instruct",
@@ -286,7 +292,7 @@ def test_async_transform_request_flattens_content_part_arrays_to_string():
         )
     )
 
-    assert body["messages"][0]["content"] == "HelloMore text"
+    assert body["messages"][0]["content"] == "Hello\nMore text"
 
 
 def _chat_response() -> dict[str, object]:
