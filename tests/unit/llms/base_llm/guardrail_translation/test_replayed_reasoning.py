@@ -91,9 +91,24 @@ class CanaryBlockingGuardrail(CustomGuardrail):
         return inputs
 
 
+APPLICATION_PROFILE: Final = "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+MORE_DEPLOYMENTS: Final = (
+    {
+        "model_name": "bedrock-claude-profile",
+        "litellm_params": {"model": APPLICATION_PROFILE, "aws_region_name": "us-east-1"},
+        "model_info": {"base_model": "bedrock/anthropic.claude-haiku-5-5"},
+    },
+    {"model_name": "claude-or-kimi", "litellm_params": dict(DEPLOYMENTS["claude"])},
+    {"model_name": "claude-or-kimi", "litellm_params": dict(DEPLOYMENTS["kimi-anthropic"])},
+)
+
+
 def _router(**fallback_settings: object) -> litellm.Router:
     return litellm.Router(
-        model_list=[{"model_name": name, "litellm_params": dict(params)} for name, params in DEPLOYMENTS.items()],
+        model_list=[
+            *({"model_name": name, "litellm_params": dict(params)} for name, params in DEPLOYMENTS.items()),
+            *deepcopy(MORE_DEPLOYMENTS),
+        ],
         **fallback_settings,
     )
 
@@ -431,16 +446,64 @@ async def test_signed_thinking_a_guardrail_leaves_alone_goes_through_unchanged(t
 
 
 @pytest.mark.asyncio
-async def test_a_masking_guardrail_rejects_rather_than_rewrites_signed_thinking(targets: litellm.Router) -> None:
+async def test_a_masking_guardrail_rewrites_signed_thinking_no_target_verifies(targets: litellm.Router) -> None:
     signed_turn: Final = {
         "role": "assistant",
         "content": [{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}, {"type": "text", "text": "ok"}],
     }
     data: Final = _chat_request("kimi-anthropic", deepcopy(signed_turn))
 
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(signed_turn)
+
+
+@pytest.mark.asyncio
+async def test_a_masking_guardrail_rejects_a_rewrite_of_signed_thinking_some_target_verifies(
+    targets: litellm.Router,
+) -> None:
+    signed_turn: Final = {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}, {"type": "text", "text": "ok"}],
+    }
+    data: Final = _chat_request("claude-or-kimi", deepcopy(signed_turn))
+
     with pytest.raises(UnappliableRequestRewrite):
         await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
     assert data["messages"][1] == signed_turn
+
+
+REPLAYED_REASONING_FIELDS: Final = _turn(
+    reasoning=f"Reasoning {CANARY}",
+    thinking=f"Thinking {CANARY}",
+    reasoning_details=[
+        {"type": "reasoning.text", "text": f"Detail {CANARY}"},
+        {"type": "reasoning.summary", "summary": f"Summary {CANARY}"},
+        {"type": "reasoning.encrypted", "data": "b3BhcXVl"},
+    ],
+)
+
+
+@pytest.mark.asyncio
+async def test_chat_masks_reasoning_details_and_reasoning_fields_a_passthrough_target_sends(
+    targets: litellm.Router,
+) -> None:
+    data: Final = _chat_request("openai", deepcopy(REPLAYED_REASONING_FIELDS))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(REPLAYED_REASONING_FIELDS)
+
+
+@pytest.mark.asyncio
+async def test_chat_leaves_reasoning_details_alone_for_a_target_that_drops_them(targets: litellm.Router) -> None:
+    guardrail: Final = CanaryMaskingGuardrail()
+    data: Final = _chat_request("claude", deepcopy(REPLAYED_REASONING_FIELDS))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert data["messages"][1] == REPLAYED_REASONING_FIELDS
+    assert not guardrail.saw_canary()
 
 
 def _messages_request(model_group: str, thinking_block: dict[str, object]) -> dict[str, object]:
@@ -522,14 +585,38 @@ async def test_messages_scans_thinking_in_a_conversation_with_images_and_tool_us
 
 
 @pytest.mark.asyncio
-async def test_messages_rejects_rather_than_rewrites_a_signed_thinking_block_bound_for_kimi(
-    targets: litellm.Router,
+@pytest.mark.parametrize("model_group", ["kimi-anthropic", "deepseek", "openai"])
+async def test_messages_masks_signed_thinking_for_a_target_that_never_checks_the_signature(
+    model_group: str, targets: litellm.Router
 ) -> None:
     signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
-    data: Final = _messages_request("kimi-anthropic", dict(signed_block))
+    data: Final = _messages_request(model_group, dict(signed_block))
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1]["content"][0] == {**signed_block, "thinking": f"Plan {MASKED}"}
+
+
+@pytest.mark.asyncio
+async def test_messages_rejects_a_rewrite_of_signed_thinking_some_target_verifies(targets: litellm.Router) -> None:
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    data: Final = _messages_request("claude-or-kimi", dict(signed_block))
 
     with pytest.raises(UnappliableRequestRewrite):
         await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+    assert data["messages"][1]["content"][0] == signed_block
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("guardrail_factory", [CanaryBlockingGuardrail, CanaryMaskingGuardrail])
+async def test_messages_leaves_claudes_signed_thinking_alone_on_a_bedrock_application_profile(
+    guardrail_factory: type[CustomGuardrail], targets: litellm.Router
+) -> None:
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    data: Final = _messages_request("bedrock-claude-profile", dict(signed_block))
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail_factory())
+
     assert data["messages"][1]["content"][0] == signed_block
 
 
@@ -554,7 +641,9 @@ def _minted_item(thinking: str) -> dict[str, object]:
         "type": "reasoning",
         "id": "rs_1",
         "summary": [],
-        "encrypted_content": json.dumps([{"type": "thinking", "thinking": thinking, "signature": SIGNATURE}]),
+        "encrypted_content": json.dumps(
+            [{"type": "thinking", "thinking": thinking, "signature": SIGNATURE}], separators=(",", ":")
+        ),
     }
 
 
@@ -612,8 +701,19 @@ async def test_responses_blocks_minted_thinking_replayed_to_a_host_that_ignores_
 
 
 @pytest.mark.asyncio
-async def test_responses_rejects_rather_than_rewrites_minted_thinking(targets: litellm.Router) -> None:
+async def test_responses_masks_minted_thinking_for_a_target_that_never_checks_the_signature(
+    targets: litellm.Router,
+) -> None:
     data: Final = _responses_request("kimi-anthropic", _minted_item(f"Plan {CANARY}"))
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["input"][1] == _minted_item(f"Plan {MASKED}")
+
+
+@pytest.mark.asyncio
+async def test_responses_rejects_a_rewrite_of_minted_thinking_some_target_verifies(targets: litellm.Router) -> None:
+    data: Final = _responses_request("claude-or-kimi", _minted_item(f"Plan {CANARY}"))
 
     with pytest.raises(UnappliableRequestRewrite):
         await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())

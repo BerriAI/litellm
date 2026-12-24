@@ -1,7 +1,7 @@
 import json
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import reduce
 from itertools import chain
 from types import MappingProxyType
@@ -86,6 +86,7 @@ class ReplayedReasoningText:
     field: str
     text: str
     signed: bool = False
+    signature_checked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,11 +94,20 @@ class _Target:
     model: str
     provider: str
     api_base: str | None
+    base_model: str | None
     litellm_params: Mapping[str, object]
     model_info: Mapping[str, object]
 
+    @property
+    def verifies_signatures(self) -> bool:
+        return any(
+            verifies_claude_thinking_signatures(self.provider, name, self.api_base)
+            for name in (self.model, self.base_model)
+            if name
+        )
+
     def keeps_signed(self, item: ReplayedReasoningText) -> bool:
-        return item.signed and verifies_claude_thinking_signatures(self.provider, self.model, self.api_base)
+        return item.signed and self.verifies_signatures
 
 
 def _optional_str(value: object) -> str | None:
@@ -154,11 +164,20 @@ def _target(litellm_params: Mapping[str, object], model_info: Mapping[str, objec
         )
     except litellm.BadRequestError:
         return None
+    base_model: Final = _optional_str(litellm_params.get("base_model")) or _optional_str(model_info.get("base_model"))
     return _Target(
         model=target_model,
         provider=provider,
         api_base=api_base,
-        litellm_params=MappingProxyType({**litellm_params, "custom_llm_provider": provider, "api_base": api_base}),
+        base_model=base_model,
+        litellm_params=MappingProxyType(
+            {
+                **litellm_params,
+                "custom_llm_provider": provider,
+                "api_base": api_base,
+                **({"base_model": base_model} if base_model else {}),
+            }
+        ),
         model_info=model_info,
     )
 
@@ -217,12 +236,26 @@ def _think_chunk_texts(msg_idx: int, content: object) -> Iterator[ReplayedReason
                 pass
 
 
+def _detail_texts(msg_idx: int, detail_idx: int, detail: object) -> Iterator[ReplayedReasoningText]:
+    fields: Final = as_str_mapping(detail) or _NO_FIELDS
+    signed: Final = _optional_str(fields.get("signature")) is not None
+    for key in ("text", "summary"):
+        if (text := _optional_str(fields.get(key))) is not None:
+            yield ReplayedReasoningText(msg_idx, ("reasoning_details", detail_idx), key, text, signed=signed)
+
+
+def _reasoning_detail_texts(msg_idx: int, details: object) -> Iterator[ReplayedReasoningText]:
+    for detail_idx, detail in enumerate(as_object_list(details) or ()):
+        yield from _detail_texts(msg_idx, detail_idx, detail)
+
+
 def _chat_message_texts(msg_idx: int, message: Mapping[str, object]) -> Iterator[ReplayedReasoningText]:
     if message.get("role") != "assistant":
         return
-    reasoning_content: Final = _optional_str(message.get("reasoning_content"))
-    if reasoning_content is not None:
-        yield ReplayedReasoningText(msg_idx, (), "reasoning_content", reasoning_content)
+    for field in ("reasoning_content", "reasoning", "thinking"):
+        if (top_level := _optional_str(message.get(field))) is not None:
+            yield ReplayedReasoningText(msg_idx, (), field, top_level)
+    yield from _reasoning_detail_texts(msg_idx, message.get("reasoning_details"))
     stored: Final = _optional_str(
         (as_str_mapping(message.get("provider_specific_fields")) or _NO_FIELDS).get("reasoning_content")
     )
@@ -359,7 +392,7 @@ async def _chat_body(
     config: Final = ProviderConfigManager.get_provider_chat_config(
         model=target.model,
         provider=LlmProviders(target.provider),
-        base_model=_optional_str(target.litellm_params.get("base_model")),
+        base_model=target.base_model,
     )
     if config is None:
         return None
@@ -391,9 +424,13 @@ async def _sent_texts(
 ) -> tuple[ReplayedReasoningText, ...]:
     if not texts:
         return ()
-    probes: Final = [await _probe(target, texts, build) for target in _targets(request, lookups)]
+    targets: Final = _targets(request, lookups)
+    probes: Final = [await _probe(target, texts, build) for target in targets]
     sent: Final = frozenset[int]().union(*probes)
-    return tuple(item for index, item in enumerate(texts) if index in sent)
+    checked: Final = any(target.verifies_signatures for target in targets)
+    return tuple(
+        replace(item, signature_checked=item.signed and checked) for index, item in enumerate(texts) if index in sent
+    )
 
 
 async def sent_chat_reasoning(
@@ -529,6 +566,16 @@ def _child(container: object, key: str | int) -> object:
 
 
 def _write_text(message: object, item: ReplayedReasoningText, text: str) -> bool:
+    match item.path:
+        case ("encrypted_content", int(block_idx)):
+            encrypted: Final = (as_str_mapping(message) or _NO_FIELDS).get("encrypted_content")
+            if not isinstance(encrypted, str) or not isinstance(message, _ItemAssignable):
+                return False
+            rewritten: Final = with_thinking_text(encrypted, block_idx, text)
+            message["encrypted_content"] = rewritten  # rebind-ok: the provider is sent this request
+            return True
+        case _:
+            pass
     parent: Final = reduce(_child, item.path, message)
     if as_str_mapping(parent) is None or not isinstance(parent, _ItemAssignable):
         return False
@@ -545,5 +592,5 @@ def write_back_reasoning_texts(
     for item, response in zip(scanned, responses, strict=True):
         if response == item.text:
             continue
-        if item.signed or not _write_text(messages[item.msg_idx], item, response):
+        if item.signature_checked or not _write_text(messages[item.msg_idx], item, response):
             raise unappliable_request_rewrite(guardrail_name)
