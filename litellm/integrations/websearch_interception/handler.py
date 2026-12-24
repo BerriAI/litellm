@@ -1016,15 +1016,13 @@ class WebSearchInterceptionLogger(CustomLogger):
         return tool.get("name")
 
     @classmethod
-    def _gateway_search_calls(
+    def _client_tool_names(
         cls,
-        detected_tool_calls: Sequence[dict],
         tools: Sequence[Mapping[str, object]] | None,
         is_search_tool: Callable[[Mapping[str, object]], bool],
-    ) -> list[dict]:
-        """Drop detected calls to a tool the client declared and runs itself."""
-        client_tool_names: Final = {cls._tool_name(tool) for tool in (tools or []) if not is_search_tool(tool)}
-        return [call for call in detected_tool_calls if call.get("name") not in client_tool_names]
+    ) -> frozenset[object]:
+        """Names of the tools the client declared and runs itself."""
+        return frozenset(cls._tool_name(tool) for tool in (tools or []) if not is_search_tool(tool))
 
     @classmethod
     def _sync_forced_tool_choice(cls, tool_choice: object, converted_tools: Sequence[Mapping[str, object]]) -> object:
@@ -1198,7 +1196,8 @@ class WebSearchInterceptionLogger(CustomLogger):
             stream=stream,
             response_format="anthropic",
         )
-        tool_calls: Final = self._gateway_search_calls(detected_tool_calls, tools, is_web_search_tool)
+        client_tool_names: Final = self._client_tool_names(tools, is_web_search_tool)
+        tool_calls: Final = [call for call in detected_tool_calls if call.get("name") not in client_tool_names]
 
         if not tool_calls:
             verbose_logger.debug("WebSearchInterception: No WebSearch tool_use detected in response")
@@ -1297,7 +1296,8 @@ class WebSearchInterceptionLogger(CustomLogger):
             stream=stream,
             response_format="openai",
         )
-        tool_calls: Final = self._gateway_search_calls(detected_tool_calls, tools, is_web_search_tool_chat_completion)
+        client_tool_names: Final = self._client_tool_names(tools, is_web_search_tool_chat_completion)
+        tool_calls: Final = [call for call in detected_tool_calls if call.get("name") not in client_tool_names]
 
         if not tool_calls:
             verbose_logger.debug("WebSearchInterception: No WebSearch tool_calls detected in response")
