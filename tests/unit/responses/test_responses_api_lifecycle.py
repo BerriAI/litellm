@@ -3,9 +3,9 @@ import json
 import queue
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, get_args
 from unittest.mock import Mock
 
 import httpx
@@ -899,19 +899,22 @@ def _mock_response_lifecycle(mock_router: respx.MockRouter, endpoint: _ProviderE
     mock_router.get(url__startswith=stored_url).mock(return_value=httpx.Response(200, json=stored))
 
 
-def _encoded_response_id(endpoint: _ProviderEndpoint) -> str:
+def _encoded_response_id(endpoint: _ProviderEndpoint, host: Mapping[str, str] | None = None) -> str:
     created: Final = litellm.responses(
         model=endpoint.model,
         input="hello",
         api_key=_SYNTHETIC_API_KEY,
-        api_base=endpoint.api_base,
         api_version=endpoint.api_version,
+        **(host or {"api_base": endpoint.api_base}),
     )
     assert isinstance(created, ResponsesAPIResponse)
     return created.id
 
 
-def _run_logged_operation(operation: LoggedOperation, endpoint: _ProviderEndpoint, encoded_id: str) -> None:
+def _run_logged_operation(
+    operation: LoggedOperation, endpoint: _ProviderEndpoint, encoded_id: str, host: Mapping[str, str] | None = None
+) -> None:
+    host_kwargs: Final = host or {"api_base": endpoint.api_base}
     match operation:
         case "create":
             litellm.responses(
@@ -919,8 +922,8 @@ def _run_logged_operation(operation: LoggedOperation, endpoint: _ProviderEndpoin
                 input="hello",
                 litellm_call_id=_LOGGED_CALL_ID,
                 api_key=_SYNTHETIC_API_KEY,
-                api_base=endpoint.api_base,
                 api_version=endpoint.api_version,
+                **host_kwargs,
             )
         case "compact":
             litellm.compact_responses(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
@@ -928,40 +931,40 @@ def _run_logged_operation(operation: LoggedOperation, endpoint: _ProviderEndpoin
                 input="hello",
                 litellm_call_id=_LOGGED_CALL_ID,
                 api_key=_SYNTHETIC_API_KEY,
-                api_base=endpoint.api_base,
                 api_version=endpoint.api_version,
+                **host_kwargs,
             )
         case "get":
             litellm.get_responses(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
                 response_id=encoded_id,
                 litellm_call_id=_LOGGED_CALL_ID,
                 api_key=_SYNTHETIC_API_KEY,
-                api_base=endpoint.api_base,
                 api_version=endpoint.api_version,
+                **host_kwargs,
             )
         case "delete":
             litellm.delete_responses(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
                 response_id=encoded_id,
                 litellm_call_id=_LOGGED_CALL_ID,
                 api_key=_SYNTHETIC_API_KEY,
-                api_base=endpoint.api_base,
                 api_version=endpoint.api_version,
+                **host_kwargs,
             )
         case "list_input_items":
             litellm.list_input_items(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
                 response_id=encoded_id,
                 litellm_call_id=_LOGGED_CALL_ID,
                 api_key=_SYNTHETIC_API_KEY,
-                api_base=endpoint.api_base,
                 api_version=endpoint.api_version,
+                **host_kwargs,
             )
         case "cancel":
             litellm.cancel_responses(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs are untyped
                 response_id=encoded_id,
                 litellm_call_id=_LOGGED_CALL_ID,
                 api_key=_SYNTHETIC_API_KEY,
-                api_base=endpoint.api_base,
                 api_version=endpoint.api_version,
+                **host_kwargs,
             )
 
 
@@ -981,6 +984,41 @@ def test_a_response_operation_logs_the_provider_it_inferred_or_decoded(
         _run_logged_operation(operation, endpoint, encoded_id)
 
     assert provider_log.logged_provider() == endpoint.provider
+
+
+_GATEWAY_ENDPOINT: Final = _ProviderEndpoint(
+    provider="openai",
+    api_base="https://gateway.invalid/v1",
+    responses_url="https://gateway.invalid/v1/responses",
+    compact_url="https://gateway.invalid/v1/responses/compact",
+)
+_GATEWAY_HOSTS: Final[tuple[Mapping[str, str], ...]] = (
+    {"base_url": _GATEWAY_ENDPOINT.api_base},
+    {"api_base": _GATEWAY_ENDPOINT.api_base, "base_url": "https://elsewhere.invalid/v1"},
+)
+_GATEWAY_CASES: Final = tuple(
+    (operation, host) for operation in get_args(LoggedOperation) for host in _GATEWAY_HOSTS
+)
+
+
+@pytest.mark.parametrize(
+    ("operation", "host"),
+    _GATEWAY_CASES,
+    ids=tuple(f"{operation}-{'-'.join(host)}" for operation, host in _GATEWAY_CASES),
+)
+def test_a_response_operation_goes_to_the_deployment_host_whichever_key_names_it(
+    monkeypatch: pytest.MonkeyPatch, operation: LoggedOperation, host: Mapping[str, str]
+) -> None:
+    for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    with respx.mock(assert_all_called=False) as mock_router:
+        _mock_response_lifecycle(mock_router, _GATEWAY_ENDPOINT)
+        encoded_id: Final = _encoded_response_id(_GATEWAY_ENDPOINT, host)
+        _run_logged_operation(operation, _GATEWAY_ENDPOINT, encoded_id, host)
+        sent: Final = tuple((call.request.url.host, call.request.headers["Authorization"]) for call in mock_router.calls)
+
+    assert sent[-1] == ("gateway.invalid", f"Bearer {_SYNTHETIC_API_KEY}")
+    assert {sent_host for sent_host, _ in sent} == {"gateway.invalid"}
 
 
 def test_a_stale_explicit_provider_logs_the_provider_decoded_from_the_response_id(

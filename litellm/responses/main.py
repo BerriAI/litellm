@@ -1157,8 +1157,12 @@ def _stored_response_provider_config(
 
 
 def _api_base_kwarg(kwargs: Mapping[str, object]) -> str | None:
-    api_base: Final = kwargs.get("api_base")
+    api_base: Final = kwargs.get("api_base") or kwargs.get("base_url")
     return api_base if isinstance(api_base, str) else None
+
+
+def _responses_litellm_params(kwargs: Mapping[str, object]) -> GenericLiteLLMParams:
+    return GenericLiteLLMParams(**{**kwargs, "api_base": _api_base_kwarg(kwargs)})
 
 
 def _dispatched_model_name(model: str, custom_llm_provider: str) -> str:
@@ -1235,7 +1239,7 @@ def provider_stores_the_conversation(model: str, custom_llm_provider: str | None
     first MCP round runs as an internal call that writes no spend log at all.
     """
     api_base: Final = _api_base_kwarg(kwargs)
-    litellm_params: Final = GenericLiteLLMParams(**kwargs)
+    litellm_params: Final = _responses_litellm_params(kwargs)
     provider: Final = (
         custom_llm_provider
         or declared_authenticating_provider(model)
@@ -1396,11 +1400,8 @@ async def aresponses(
         if custom_llm_provider is None:
             _, custom_llm_provider, _, _ = litellm.get_llm_provider(
                 model=model,
-                api_base=local_vars.get("base_url", None),
-                litellm_params=GenericLiteLLMParams(
-                    extra_headers=extra_headers,
-                    **kwargs,
-                ),
+                api_base=_api_base_kwarg(kwargs),
+                litellm_params=_responses_litellm_params({**kwargs, "extra_headers": extra_headers}),
             )
             # Update local_vars with detected provider (fixes #19782)
             local_vars["custom_llm_provider"] = custom_llm_provider
@@ -1564,9 +1565,9 @@ def _resolve_prompt_swapped_provider(
     kwargs: Mapping[str, object],
     prompt_id: str | None,
 ) -> str:
-    litellm_params: Final = GenericLiteLLMParams(**kwargs)
+    litellm_params: Final = _responses_litellm_params(kwargs)
     swapped_provider: Final = litellm.get_llm_provider(model=swapped_model, litellm_params=litellm_params)[1]
-    if kwargs.get("api_key") is None and kwargs.get("api_base") is None:
+    if kwargs.get("api_key") is None and _api_base_kwarg(kwargs) is None:
         return swapped_provider
     try:
         original_provider: Final = (
@@ -2045,11 +2046,8 @@ def responses(
         if custom_llm_provider is None:
             _, custom_llm_provider, _, _ = litellm.get_llm_provider(
                 model=model,
-                api_base=local_vars.get("base_url", None),
-                litellm_params=GenericLiteLLMParams(
-                    extra_headers=extra_headers,
-                    **kwargs,
-                ),
+                api_base=_api_base_kwarg(kwargs),
+                litellm_params=_responses_litellm_params({**kwargs, "extra_headers": extra_headers}),
             )
             local_vars["custom_llm_provider"] = custom_llm_provider
 
@@ -2078,7 +2076,7 @@ def responses(
 
         from litellm.litellm_core_utils.core_helpers import attribute_or_none
 
-        litellm_params: Final = GenericLiteLLMParams(extra_headers=extra_headers, **kwargs)
+        litellm_params: Final = _responses_litellm_params({**kwargs, "extra_headers": extra_headers})
         provider_headers: Final = ResponsesAPIRequestUtils.merge_provider_specific_headers(
             extra_headers=extra_headers,
             provider_specific_header=attribute_or_none(litellm_params, "provider_specific_header"),
@@ -2537,7 +2535,7 @@ def delete_responses(
         _is_async: Final = kwargs.pop("adelete_responses", False) is True
 
         # get llm provider logic
-        litellm_params: Final = GenericLiteLLMParams(**kwargs)
+        litellm_params: Final = _responses_litellm_params(kwargs)
 
         # get custom llm provider from response_id
         decoded_response_id: Final[DecodedResponseId] = ResponsesAPIRequestUtils.decode_responses_api_response_id(
@@ -2767,7 +2765,7 @@ def get_responses(
         _is_async: Final = kwargs.pop("aget_responses", False) is True
 
         # get llm provider logic
-        litellm_params: Final = GenericLiteLLMParams(**kwargs)
+        litellm_params: Final = _responses_litellm_params(kwargs)
 
         # get custom llm provider from response_id
         decoded_response_id: Final[DecodedResponseId] = ResponsesAPIRequestUtils.decode_responses_api_response_id(
@@ -2962,7 +2960,7 @@ def list_input_items(
         litellm_call_id: Final = str_param(kwargs, "litellm_call_id")
         _is_async: Final = kwargs.pop("alist_input_items", False) is True
 
-        litellm_params: Final = GenericLiteLLMParams(**kwargs)
+        litellm_params: Final = _responses_litellm_params(kwargs)
 
         decoded_response_id: Final = ResponsesAPIRequestUtils.decode_responses_api_response_id(response_id=response_id)
         response_id = decoded_response_id.get("response_id") or response_id
@@ -3125,7 +3123,7 @@ def cancel_responses(
         _is_async: Final = kwargs.pop("acancel_responses", False) is True
 
         # get llm provider logic
-        litellm_params: Final = GenericLiteLLMParams(**kwargs)
+        litellm_params: Final = _responses_litellm_params(kwargs)
 
         # get custom llm provider from response_id
         decoded_response_id: Final[DecodedResponseId] = ResponsesAPIRequestUtils.decode_responses_api_response_id(
@@ -3227,10 +3225,8 @@ async def acompact_responses(
         if custom_llm_provider is None:
             _, custom_llm_provider, _, _ = litellm.get_llm_provider(
                 model=model,
-                api_base=local_vars.get("base_url", None),
-                litellm_params=GenericLiteLLMParams(
-                    **kwargs,
-                ),
+                api_base=_api_base_kwarg(kwargs),
+                litellm_params=_responses_litellm_params(kwargs),
             )
             # Update local_vars with detected provider (fixes #19782)
             local_vars["custom_llm_provider"] = custom_llm_provider
@@ -3308,7 +3304,7 @@ def compact_responses(
         _is_async: Final = kwargs.pop("acompact_responses", False) is True
 
         # get llm provider logic
-        litellm_params: Final = GenericLiteLLMParams(**kwargs)
+        litellm_params: Final = _responses_litellm_params(kwargs)
 
         model, custom_llm_provider = _resolve_model_provider_for_responses(
             model=model,
@@ -3521,8 +3517,9 @@ async def _aresponses_websocket(
     """
     litellm_logging_obj: Final = logging_obj_of(kwargs.get("litellm_logging_obj"))
     user: Final = kwargs.get("user", None)
-    litellm_params: Final = GenericLiteLLMParams(**kwargs)
+    litellm_params: Final = _responses_litellm_params(kwargs)
     litellm_params_dict: Final = {**get_litellm_params(**kwargs), CallTypes.aresponses_websocket.value: True}
+    deployment_api_base: Final = api_base or litellm_params.api_base
 
     (
         provider_model,
@@ -3531,8 +3528,8 @@ async def _aresponses_websocket(
         dynamic_api_base,
     ) = litellm.get_llm_provider(
         model=model,
-        custom_llm_provider=_websocket_custom_llm_provider(litellm_params.custom_llm_provider, api_base),
-        api_base=api_base,
+        custom_llm_provider=_websocket_custom_llm_provider(litellm_params.custom_llm_provider, deployment_api_base),
+        api_base=deployment_api_base,
         api_key=api_key,
         litellm_params=litellm_params,
     )

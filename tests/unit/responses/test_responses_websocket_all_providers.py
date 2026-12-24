@@ -7492,24 +7492,24 @@ class TestWebSocketChunkTypes:
 
 class TestResponsesWebSocketCredentials:
     @staticmethod
-    async def _upstream_handshake_headers(**call_kwargs: object) -> Mapping[str, str]:
+    async def _upstream_handshake(**call_kwargs: object) -> tuple[str, Mapping[str, str]]:
         from asyncio import Future, get_running_loop
         from types import TracebackType
         from unittest.mock import AsyncMock, patch
 
         from litellm.responses import main as responses_main
 
-        captured_headers: Final[Future[Mapping[str, str]]] = get_running_loop().create_future()
+        captured_handshake: Final[Future[tuple[str, Mapping[str, str]]]] = get_running_loop().create_future()
 
         class FakeConnect:
             def __init__(
                 self,
-                _url: str,
+                url: str,
                 *,
                 additional_headers: Mapping[str, str],
                 **_kwargs: object,
             ) -> None:
-                captured_headers.set_result(dict(additional_headers))
+                captured_handshake.set_result((url, dict(additional_headers)))
 
             async def __aenter__(self) -> None:
                 raise RuntimeError("stop at upstream handshake")
@@ -7531,8 +7531,28 @@ class TestResponsesWebSocketCredentials:
                 **call_kwargs,
             )
 
-        assert captured_headers.done(), "the request never reached the native upstream websocket"
-        return captured_headers.result()
+        assert captured_handshake.done(), "the request never reached the native upstream websocket"
+        return captured_handshake.result()
+
+    @classmethod
+    async def _upstream_handshake_headers(cls, **call_kwargs: object) -> Mapping[str, str]:
+        _, headers = await cls._upstream_handshake(**call_kwargs)
+        return headers
+
+    @pytest.mark.asyncio
+    async def test_a_deployment_set_with_base_url_only_opens_its_websocket_on_that_host(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        for name in ("OPENAI_BASE_URL", "OPENAI_API_BASE"):
+            monkeypatch.delenv(name, raising=False)
+
+        url, headers = await self._upstream_handshake(
+            model="openai/gpt-6-astra", api_key="gateway-key", base_url="https://gateway.invalid/v1"
+        )
+
+        assert (httpx.URL(url).host, httpx.URL(url).path) == ("gateway.invalid", "/v1/responses")
+        assert headers["Authorization"] == "Bearer gateway-key"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
