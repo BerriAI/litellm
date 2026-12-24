@@ -17,7 +17,6 @@ from litellm.proxy.db.model_usage_rollup import (
     flush_model_usage_transactions,
     model_usage_task_type,
 )
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
 from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
 
 
@@ -287,5 +286,5 @@ async def test_rollup_transaction_sets_the_lock_timeout_before_its_first_upsert(
         ],
     )
 
-    assert batcher.execute_raw.call_args_list == [((ROLLUP_LOCK_TIMEOUT_SQL, "250ms"),)]
+    assert batcher.execute_raw.call_args_list == [(("SET LOCAL lock_timeout = 250",),)]
     assert order == ["lock_timeout", "upsert", "upsert"]

@@ -408,7 +408,7 @@ class GitLabPromptManager(CustomPromptManagement):
                 "frequency_penalty",
                 "presence_penalty",
             ]:
-                if param in prompt_metadata:
+                if prompt_metadata.get(param) is not None:
                     litellm_params[param] = prompt_metadata[param]
 
             return final_messages, litellm_params
@@ -542,7 +542,7 @@ class GitLabPromptManager(CustomPromptManagement):
                 "frequency_penalty",
                 "presence_penalty",
             ]:
-                if param in prompt_metadata:
+                if prompt_metadata.get(param) is not None:
                     optional_params[param] = prompt_metadata[param]
 
             return PromptManagementClient(

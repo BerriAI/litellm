@@ -63,6 +63,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator, MockResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.custom_httpx.http_handler import normalize_keepalive_timeout
+from litellm.llms.openai.embedding_response import embedding_response_dict
 from litellm.types.utils import (
     EmbeddingResponse,
     ImageResponse,
@@ -82,7 +83,11 @@ from litellm.utils import (
 
 from ...types.llms.openai import *
 from ..base import BaseLLM
-from .chat.gpt_reasoning_transformation import OpenAIGPT5Config, is_chat_latest_name
+from .chat.gpt_reasoning_transformation import (
+    OpenAIGPT5Config,
+    is_chat_latest_name,
+    refuses_tool_choice_without_the_flag,
+)
 from .chat.gpt_transformation import (
     OpenAIGPTConfig,
     OpenAIUnknownModelConfig,
@@ -253,10 +258,13 @@ class OpenAIConfig(BaseConfig):
         Returns:
             list: List of supported openai parameters
         """
+        return list(self.supported_openai_params(model, gpt_5_refuses_tool_choice=refuses_tool_choice_without_the_flag))
+
+    def supported_openai_params(self, model: str, gpt_5_refuses_tool_choice: Callable[[str], bool]) -> Sequence[str]:
         if openaiOSeriesConfig.is_model_o_series_model(model=model):
             return openaiOSeriesConfig.get_supported_openai_params(model=model)
         elif self._routes_to_gpt_5_config(model):
-            return openAIGPT5Config.get_supported_openai_params(model=model)
+            return openAIGPT5Config.supported_openai_params(model, refuses_tool_choice=gpt_5_refuses_tool_choice)
         elif litellm.openAIGPTAudioConfig.is_model_gpt_audio_model(model=model):
             return litellm.openAIGPTAudioConfig.get_supported_openai_params(model=model)
         else:
@@ -451,6 +459,21 @@ _EXTRA_HEADERS_ADAPTER: Final = TypeAdapter[dict[str, str | InstanceOf[Omit]] | 
 _EXTRA_QUERY_ADAPTER: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
 _NO_EXTRA_HEADERS: Final[Mapping[str, str | Omit]] = types.MappingProxyType({})
 _SDK_OPTION_KEYS: Final = frozenset(("extra_headers", "extra_query", "extra_body"))
+
+
+def _non_ascii_api_key_error(error: UnicodeEncodeError, api_key: str | None) -> OpenAIError | None:
+    if not api_key or api_key.isascii() or api_key not in error.object:
+        return None
+    position: Final = next(index for index, char in enumerate(api_key) if not char.isascii())
+    return OpenAIError(
+        status_code=401,
+        message=(
+            f"api_key contains a non-ASCII character at position {position}, so it cannot be sent in the "
+            "Authorization header. Check the configured key for text that is not part of it."
+        ),
+    )
+
+
 _CLIENT_API_KEY_ONLY_AUTH: Final[Mapping[str, Mapping[str, bool]]] = (
     types.MappingProxyType({"security": types.MappingProxyType({"bearer_auth": True})})
     if "security" in inspect.signature(make_request_options).parameters
@@ -727,6 +750,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 is_async=True,
                 base_model=get_base_model_from_metadata(logging_obj.model_call_details),
             )
+        except UnicodeEncodeError as e:
+            api_key_error: Final = _non_ascii_api_key_error(e, openai_aclient.api_key)
+            if api_key_error is None:
+                raise
+            raise api_key_error from e
         except Exception as e:
             raise e
 
@@ -779,6 +807,11 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 is_async=False,
                 base_model=get_base_model_from_metadata(logging_obj.model_call_details),
             )
+        except UnicodeEncodeError as e:
+            api_key_error: Final = _non_ascii_api_key_error(e, openai_client.api_key)
+            if api_key_error is None:
+                raise
+            raise api_key_error from e
         except Exception as e:
             if raw_response is not None:
                 raise Exception(
@@ -1631,7 +1664,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
             )
             headers: Final = dict(raw_response.headers)
             logging_obj.model_call_details["response_headers"] = headers
-            stringified_response: Final = raw_response.parse().model_dump()
+            stringified_response: Final = embedding_response_dict(raw_response.content)
             ## LOGGING
             logging_obj.post_call(
                 input=input,
@@ -1738,7 +1771,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 logging_obj=logging_obj,
             )
             headers: Final = dict(raw_response.headers)
-            sync_embedding_response: Final = raw_response.parse()
+            sync_embedding_response: Final = embedding_response_dict(raw_response.content)
 
             ## LOGGING
             logging_obj.model_call_details["response_headers"] = headers
@@ -1749,7 +1782,7 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 original_response=sync_embedding_response,
             )
             response: Final[EmbeddingResponse] = convert_to_model_response_object(
-                response_object=sync_embedding_response.model_dump(),
+                response_object=sync_embedding_response,
                 model_response_object=model_response,
                 _response_headers=headers,
                 response_type="embedding",

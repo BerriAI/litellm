@@ -1781,16 +1781,26 @@ def bedrock_service_tier_name(requested_tier: str) -> str:
     return _BEDROCK_SERVICE_TIER_ALIASES.get(tier, tier)
 
 
-def resolve_bedrock_service_tier(value: object, model: str, drop_params: bool) -> str | None:
+def bedrock_runtime_chat_completions_service_tiers(model: str) -> tuple[str, ...]:
+    priced_ultrafast: Final = any(
+        entry is not None and entry.get("input_cost_per_token_ultrafast") is not None
+        for entry in _bedrock_price_map_entries(model)
+    )
+    return (*BEDROCK_SERVICE_TIERS, "ultrafast") if priced_ultrafast else BEDROCK_SERVICE_TIERS
+
+
+def resolve_bedrock_service_tier(
+    value: object, model: str, drop_params: bool, tiers: Sequence[str] = BEDROCK_SERVICE_TIERS
+) -> str | None:
     tier: Final = bedrock_service_tier_name(value) if isinstance(value, str) else None
     if value is None or tier == "auto":
         return None
-    if tier is not None and tier in BEDROCK_SERVICE_TIERS:
+    if tier is not None and tier in tiers:
         return tier
     if not (litellm.drop_params or drop_params):
         raise litellm.utils.UnsupportedParamsError(
             message=f"{model} does not support service_tier={value!r} on this Bedrock route, which takes "
-            f"auto, standard, or one of {', '.join(BEDROCK_SERVICE_TIERS)}. {DROP_UNSUPPORTED_PARAMS_HINT}",
+            f"auto, standard, or one of {', '.join(tiers)}. {DROP_UNSUPPORTED_PARAMS_HINT}",
             status_code=400,
         )
     verbose_logger.warning("Dropping service_tier=%r for %s, since this Bedrock route does not serve it.", value, model)
@@ -1942,8 +1952,12 @@ def bedrock_converse_accepts_redacted_thinking(model: str, base_model: str | Non
     return _is_claude(_converse_target_model(model, base_model))
 
 
+def bedrock_converse_target_unidentified(model: str, base_model: str | None) -> bool:
+    return base_model is None and "." not in get_bedrock_base_model(model)
+
+
 def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None) -> bool:
-    if base_model is None and "." not in get_bedrock_base_model(model):
+    if bedrock_converse_target_unidentified(model, base_model):
         return False
     return not _is_claude_behind_any_region_prefix(_converse_target_model(model, base_model))
 
@@ -3165,39 +3179,6 @@ class CommonBatchFilesUtils:
             raise ValueError(f"Invalid S3 URI format: {s3_uri}")
 
         return s3_parts[0], s3_parts[1]  # bucket, key
-
-    def extract_model_from_s3_file_path(self, s3_uri: str, optional_params: dict) -> str:
-        """
-        Extract model ID from S3 file path.
-
-        The Bedrock file transformation creates S3 objects with the model name embedded:
-        Format: s3://bucket/litellm-bedrock-files-{model}-{uuid}.jsonl
-        """
-        # Check if model is provided in optional_params first
-        if "model" in optional_params and optional_params["model"]:
-            return self.get_bedrock_model_id_from_litellm_model(optional_params["model"])
-
-        # Extract model from S3 URI path
-        # Expected format: s3://bucket/litellm-bedrock-files-{model}-{uuid}.jsonl
-        try:
-            bucket, object_key = self.parse_s3_uri(s3_uri)
-
-            # Extract model from object key if it follows our naming pattern
-            if object_key.startswith("litellm-bedrock-files-"):
-                # Remove prefix and suffix to get model part
-                model_part: Final = object_key[22:]  # Remove "litellm-bedrock-files-"
-                # Find the last dash before the UUID
-                parts: Final = model_part.split("-")
-                if len(parts) > 1:
-                    # Reconstruct model name (everything except the last UUID part and .jsonl)
-                    model_name = "-".join(parts[:-1])
-                    model_name = model_name.removesuffix(".jsonl")  # Remove .jsonl
-                    return model_name
-        except Exception:
-            pass
-
-        # Fallback to default model
-        return "anthropic.claude-3-5-sonnet-20240620-v1:0"
 
     def sign_aws_request(
         self,

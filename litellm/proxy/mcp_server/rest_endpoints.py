@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -44,6 +45,7 @@ from litellm.proxy.mcp_server.auth_profile_selection import (
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.exceptions import (
+    MCPOAuthEndpointRefused,
     MCPServerListError,
     MCPServerURLCredentialsError,
     MCPUpstreamAuthError,
@@ -62,6 +64,7 @@ from litellm.proxy.mcp_server.oauth_utils import (  # noqa: F401  # legacy modul
     redact_mcp_resource_url,
 )
 from litellm.proxy.mcp_server.result_conversion import WireCompat, complete_call_tool_result
+from litellm.proxy.mcp_server.role_view import info_for_role, name_for_role, upstream_reason
 from litellm.proxy.mcp_server.ui_session_utils import (
     acting_user_auth,
     build_effective_auth_contexts,
@@ -104,6 +107,7 @@ def _stamp_mcp_tool_metadata(logging_obj: "LiteLLMLoggingObj | None", server_id:
     metadata: Final[StandardLoggingMCPToolCall] = {
         "name": tool_name,
         "mcp_server_name": server.name if server is not None else server_id,
+        "mcp_server_id": server.server_id if server is not None else None,
     }
     logging_obj.model_call_details["mcp_tool_call_metadata"] = metadata
 
@@ -417,48 +421,53 @@ if MCP_AVAILABLE:
         # execution is spend-logged and guardrail-checked.
         virtual_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
         _request_start_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the tool start time below
-        try:
-            (virtual_data, virtual_logging_obj) = await virtual_processor.common_processing_pre_call_logic(
-                request=request,
-                user_api_key_dict=user_api_key_dict,
-                proxy_config=proxy_config,
-                route_type=CallTypes.call_mcp_tool.value,
-                proxy_logging_obj=proxy_logging_obj,
-                general_settings=general_settings,
+        async with proxy_logging_obj.alert_if_tool_call_hangs(
+            f"MCP: {tool_arguments.get('tool_name', '')}", user_api_key_dict
+        ):
+            try:
+                (virtual_data, virtual_logging_obj) = await virtual_processor.common_processing_pre_call_logic(
+                    request=request,
+                    user_api_key_dict=user_api_key_dict,
+                    proxy_config=proxy_config,
+                    route_type=CallTypes.call_mcp_tool.value,
+                    proxy_logging_obj=proxy_logging_obj,
+                    general_settings=general_settings,
+                )
+                _tool_start_time: Final = datetime.now()
+                result: Final = await handle_mcp_tool_call(
+                    tool_name=tool_arguments.get("tool_name", ""),
+                    arguments=tool_arguments.get("arguments") or {},
+                    user_api_key_dict=user_api_key_dict,
+                    client_ip=rest_client_ip,
+                    mcp_auth_header=virtual_mcp_auth_header,
+                    mcp_server_auth_headers=virtual_mcp_server_auth_headers,
+                    oauth2_headers=virtual_oauth2_headers,
+                    raw_headers=virtual_raw_headers,
+                    litellm_logging_obj=virtual_logging_obj,
+                    guardrail_context=MCPRequestContext.resolve_guardrail_context(virtual_data),
+                    incoming_bearer_token=MCPRequestHandler.get_guardrail_bearer_token(
+                        request.headers, user_api_key_dict
+                    ),
+                    flatten_url_elicitation=True,
+                )
+            except Exception as e:
+                virtual_request_data: Final = virtual_processor.data
+                await _safe_fire_mcp_tool_call_failure_logging(
+                    virtual_request_data.get("litellm_logging_obj"),
+                    e,
+                    _request_start_time,
+                    user_api_key_dict,
+                    virtual_request_data,
+                )
+                raise
+            return await _safe_fire_mcp_tool_call_logging(
+                virtual_logging_obj,
+                result,
+                _tool_start_time,
+                datetime.now(),
+                user_api_key_auth=user_api_key_dict,
+                request_data=data,
             )
-            _tool_start_time: Final = datetime.now()
-            result: Final = await handle_mcp_tool_call(
-                tool_name=tool_arguments.get("tool_name", ""),
-                arguments=tool_arguments.get("arguments") or {},
-                user_api_key_dict=user_api_key_dict,
-                client_ip=rest_client_ip,
-                mcp_auth_header=virtual_mcp_auth_header,
-                mcp_server_auth_headers=virtual_mcp_server_auth_headers,
-                oauth2_headers=virtual_oauth2_headers,
-                raw_headers=virtual_raw_headers,
-                litellm_logging_obj=virtual_logging_obj,
-                guardrail_context=MCPRequestContext.resolve_guardrail_context(virtual_data),
-                incoming_bearer_token=MCPRequestHandler.get_guardrail_bearer_token(request.headers, user_api_key_dict),
-                flatten_url_elicitation=True,
-            )
-        except Exception as e:
-            virtual_request_data: Final = virtual_processor.data
-            await _safe_fire_mcp_tool_call_failure_logging(
-                virtual_request_data.get("litellm_logging_obj"),
-                e,
-                _request_start_time,
-                user_api_key_dict,
-                virtual_request_data,
-            )
-            raise
-        return await _safe_fire_mcp_tool_call_logging(
-            virtual_logging_obj,
-            result,
-            _tool_start_time,
-            datetime.now(),
-            user_api_key_auth=user_api_key_dict,
-            request_data=data,
-        )
 
     def _get_server_auth_header(
         server: MCPServer,
@@ -790,6 +799,7 @@ if MCP_AVAILABLE:
         *,
         record_listing: bool,
         use_tool_list_cache: bool,
+        register_tool_names: bool = True,
     ) -> list[MCPTool]:
         mcp_auth_header: Final = (
             server_auth_header
@@ -808,6 +818,7 @@ if MCP_AVAILABLE:
                 proxy_logging_obj=proxy_logging_obj,
                 record_listing=record_listing,
                 use_tool_list_cache=use_tool_list_cache,
+                register_tool_names=register_tool_names,
             )
         )
 
@@ -878,6 +889,57 @@ if MCP_AVAILABLE:
             )
 
         return _create_tool_response_objects(served_tools, server)
+
+    async def list_server_tools_for_management(
+        registered: MCPServer, request: Request, user_api_key_dict: UserAPIKeyAuth, include_disabled_tools: bool
+    ) -> Sequence[object]:
+        """The tools a server serves, whatever the caller's own grants, for someone who manages servers.
+
+        Built-in servers narrow their definitions to a caller's grants, so they are asked for no caller. Looking at a
+        server leaves tool routing as it was.
+        """
+        from litellm.proxy.proxy_server import proxy_logging_obj
+        from litellm.types.mcp_server.mcp_server_manager import BuiltinToolServer
+
+        server: Final = await resolve_usable_server(registered, user_api_key_dict)
+        mcp_auth_header, mcp_server_auth_headers, raw_headers, caller_oauth2_headers = (
+            _extract_mcp_headers_from_request(request, user_api_key_dict)
+        )
+        try:
+            with anyio.fail_after(MCP_TOOL_LISTING_TIMEOUT):
+                tools: Final = await _list_server_tools(
+                    server,
+                    _get_server_auth_header(server, mcp_server_auth_headers, mcp_auth_header),
+                    raw_headers,
+                    None if isinstance(server, BuiltinToolServer) else user_api_key_dict,
+                    await _get_user_oauth_extra_headers(server, user_api_key_dict)
+                    or _checked_caller_headers(server, caller_oauth2_headers, raw_headers, user_api_key_dict),
+                    IPAddressUtils.get_mcp_client_ip(request),
+                    proxy_logging_obj,
+                    record_listing=False,
+                    use_tool_list_cache=False,
+                    register_tool_names=False,
+                )
+        except MCPUpstreamAuthError as e:
+            raise HTTPException(
+                status_code=e.status_code, detail={"error": "The MCP server did not authorize the tool listing."}
+            ) from e
+        except Exception as e:
+            verbose_logger.exception("Could not list tools of MCP server %s for management", server.server_id)
+            said: Final = ("The MCP server did not list its tools.", upstream_reason(str(e)))
+            raise HTTPException(
+                status_code=list_fault_http_status(classify_list_exception(e)),
+                detail={"error": " ".join(filter(None, said))},
+            ) from e
+        shown: Final = tools if include_disabled_tools else filter_tools_by_allowed_tools(tools, server)
+        visible: Final = (
+            server
+            if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+            else server.model_copy(
+                update={"mcp_info": info_for_role(server), "alias": name_for_role(server.alias, server)}
+            )
+        )
+        return _create_tool_response_objects(shown, visible)
 
     async def fetch_pinnable_tool_catalog(
         server: MCPServer, request: Request, user_api_key_dict: UserAPIKeyAuth
@@ -996,6 +1058,19 @@ if MCP_AVAILABLE:
         except ProfileUnavailable:
             raise
         except MCPServerListError as e:
+            refusal: Final = next(
+                (cause for cause in iter_exception_tree(e) if isinstance(cause, MCPOAuthEndpointRefused)), None
+            )
+            if refusal is not None:
+                detail: Final = (
+                    f"OAuth {refusal.field} was refused. "
+                    "Ask an admin to verify the saved URL and, if its host is trusted, add it to user_url_allowed_hosts."
+                )
+                raise HTTPException(
+                    status_code=401,
+                    detail=detail,
+                    headers={"WWW-Authenticate": f"Bearer error_description={json.dumps(detail)}"},
+                ) from e
             fault: Final = classify_list_exception(e)
             verbose_logger.info("Listing tools from %s failed with a %s fault", server.name, fault.tag)
             raise HTTPException(
@@ -1445,106 +1520,109 @@ if MCP_AVAILABLE:
             data["metadata"] = model_metadata
             proxy_base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
             _request_start_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the tool start time below
-            try:
-                (
+            async with proxy_logging_obj.alert_if_tool_call_hangs(f"MCP: {tool_name}", user_api_key_dict):
+                try:
+                    (
+                        allowed_mcp_servers,
+                        canonical_server_id,
+                    ) = await _resolve_allowed_mcp_servers_with_ip_filter(request, user_api_key_dict, server_id)
+                except Exception as access_error:
+                    try:
+                        failure_pre_call_result: Final = (
+                            await proxy_base_llm_response_processor.common_processing_pre_call_logic(
+                                request=request,
+                                user_api_key_dict=user_api_key_dict,
+                                proxy_config=proxy_config,
+                                route_type=CallTypes.call_mcp_tool.value,
+                                proxy_logging_obj=proxy_logging_obj,
+                                general_settings=general_settings,
+                                skip_guardrails=True,
+                                logging_auth=user_api_key_dict,
+                            )
+                        )
+                        failure_data, failure_logging_candidate = TypeAdapter(
+                            tuple[dict[str, object], object]
+                        ).validate_python(failure_pre_call_result)
+                        if isinstance(failure_logging_candidate, LiteLLMLoggingObj):
+                            _stamp_mcp_tool_metadata(failure_logging_candidate, server_id, tool_name)
+                            await _safe_fire_mcp_tool_call_failure_logging(
+                                failure_logging_candidate,
+                                access_error,
+                                _request_start_time,
+                                user_api_key_dict,
+                                failure_data,
+                            )
+                        else:
+                            verbose_logger.warning("MCP request processing did not return a logging object")
+                    except Exception as logging_error:  # noqa: BLE001  # logging failures must not mask the access error
+                        verbose_logger.warning("MCP tool call access-failure logging failed: %s", logging_error)
+                    raise
+                target_server, guardrail_auth = await _rest_tool_call_server_and_auth(
+                    user_api_key_dict,
                     allowed_mcp_servers,
                     canonical_server_id,
-                ) = await _resolve_allowed_mcp_servers_with_ip_filter(request, user_api_key_dict, server_id)
-            except Exception as access_error:
+                    tool_name,
+                )
                 try:
-                    failure_pre_call_result: Final = (
-                        await proxy_base_llm_response_processor.common_processing_pre_call_logic(
-                            request=request,
-                            user_api_key_dict=user_api_key_dict,
-                            proxy_config=proxy_config,
-                            route_type=CallTypes.call_mcp_tool.value,
-                            proxy_logging_obj=proxy_logging_obj,
-                            general_settings=general_settings,
-                            skip_guardrails=True,
-                            logging_auth=user_api_key_dict,
-                        )
+                    pre_call_result: Final = await proxy_base_llm_response_processor.common_processing_pre_call_logic(
+                        request=request,
+                        user_api_key_dict=user_api_key_dict,
+                        proxy_config=proxy_config,
+                        route_type=CallTypes.call_mcp_tool.value,
+                        proxy_logging_obj=proxy_logging_obj,
+                        general_settings=general_settings,
+                        skip_guardrails=True,
+                        logging_auth=guardrail_auth,
                     )
-                    failure_data, failure_logging_candidate = TypeAdapter(
-                        tuple[dict[str, object], object]
-                    ).validate_python(failure_pre_call_result)
-                    if isinstance(failure_logging_candidate, LiteLLMLoggingObj):
-                        _stamp_mcp_tool_metadata(failure_logging_candidate, server_id, tool_name)
-                        await _safe_fire_mcp_tool_call_failure_logging(
-                            failure_logging_candidate,
-                            access_error,
-                            _request_start_time,
-                            user_api_key_dict,
-                            failure_data,
-                        )
-                    else:
+                    data, logging_candidate = TypeAdapter(tuple[dict[str, object], object]).validate_python(
+                        pre_call_result
+                    )
+                    logging_obj: Final[LiteLLMLoggingObj | None] = (
+                        logging_candidate if isinstance(logging_candidate, LiteLLMLoggingObj) else None
+                    )
+                    if logging_obj is None:
                         verbose_logger.warning("MCP request processing did not return a logging object")
-                except Exception as logging_error:  # noqa: BLE001  # logging failures must not mask the access error
-                    verbose_logger.warning("MCP tool call access-failure logging failed: %s", logging_error)
-                raise
-            target_server, guardrail_auth = await _rest_tool_call_server_and_auth(
-                user_api_key_dict,
-                allowed_mcp_servers,
-                canonical_server_id,
-                tool_name,
-            )
-            try:
-                pre_call_result: Final = await proxy_base_llm_response_processor.common_processing_pre_call_logic(
-                    request=request,
-                    user_api_key_dict=user_api_key_dict,
-                    proxy_config=proxy_config,
-                    route_type=CallTypes.call_mcp_tool.value,
-                    proxy_logging_obj=proxy_logging_obj,
-                    general_settings=general_settings,
-                    skip_guardrails=True,
-                    logging_auth=guardrail_auth,
-                )
-                data, logging_candidate = TypeAdapter(tuple[dict[str, object], object]).validate_python(pre_call_result)
-                logging_obj: Final[LiteLLMLoggingObj | None] = (
-                    logging_candidate if isinstance(logging_candidate, LiteLLMLoggingObj) else None
-                )
-                if logging_obj is None:
-                    verbose_logger.warning("MCP request processing did not return a logging object")
 
-                executed, _tool_start_time = await _execute_rest_mcp_tool(
-                    request=request,
-                    tool_name=tool_name,
-                    tool_arguments=tool_arguments,
-                    allowed_mcp_servers=allowed_mcp_servers,
-                    canonical_server_id=canonical_server_id,
-                    target_server=target_server,
-                    user_api_key_dict=user_api_key_dict,
-                    data=data,
-                    logging_obj=logging_obj,
-                    guardrail_auth=guardrail_auth,
+                    executed, _tool_start_time = await _execute_rest_mcp_tool(
+                        request=request,
+                        tool_name=tool_name,
+                        tool_arguments=tool_arguments,
+                        allowed_mcp_servers=allowed_mcp_servers,
+                        canonical_server_id=canonical_server_id,
+                        target_server=target_server,
+                        user_api_key_dict=user_api_key_dict,
+                        data=data,
+                        logging_obj=logging_obj,
+                        guardrail_auth=guardrail_auth,
+                    )
+                    result: Final = complete_call_tool_result(executed, WireCompat.LEGACY)
+                finally:
+                    failure: Final = sys.exc_info()[1]
+                    if isinstance(failure, Exception):
+                        request_data: Final[Mapping[str, object]] = TypeAdapter(Mapping[str, object]).validate_python(
+                            proxy_base_llm_response_processor.data
+                        )
+                        request_logging_obj_candidate: Final = request_data.get("litellm_logging_obj")
+                        request_logging_obj: Final[LiteLLMLoggingObj | None] = (
+                            request_logging_obj_candidate
+                            if isinstance(request_logging_obj_candidate, LiteLLMLoggingObj)
+                            else None
+                        )
+                        await _safe_fire_mcp_tool_call_failure_logging(
+                            request_logging_obj,
+                            failure,
+                            _request_start_time,
+                            guardrail_auth,
+                            request_data,
+                        )
+                return await _safe_fire_mcp_tool_call_logging(
+                    logging_obj,
+                    result,
+                    _tool_start_time,
+                    datetime.now(),
+                    user_api_key_auth=guardrail_auth,
+                    request_data=data,
                 )
-                result: Final = complete_call_tool_result(executed, WireCompat.LEGACY)
-            finally:
-                failure: Final = sys.exc_info()[1]
-                if isinstance(failure, Exception):
-                    request_data: Final[Mapping[str, object]] = TypeAdapter(Mapping[str, object]).validate_python(
-                        proxy_base_llm_response_processor.data
-                    )
-                    request_logging_obj_candidate: Final = request_data.get("litellm_logging_obj")
-                    request_logging_obj: Final[LiteLLMLoggingObj | None] = (
-                        request_logging_obj_candidate
-                        if isinstance(request_logging_obj_candidate, LiteLLMLoggingObj)
-                        else None
-                    )
-                    await _safe_fire_mcp_tool_call_failure_logging(
-                        request_logging_obj,
-                        failure,
-                        _request_start_time,
-                        guardrail_auth,
-                        request_data,
-                    )
-            return await _safe_fire_mcp_tool_call_logging(
-                logging_obj,
-                result,
-                _tool_start_time,
-                datetime.now(),
-                user_api_key_auth=guardrail_auth,
-                request_data=data,
-            )
         except MCPMissingUserEnvVarsError as e:
             verbose_logger.info(
                 "MCP tool call missing per-user env vars: server_id=%s missing=%s",

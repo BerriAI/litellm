@@ -1,5 +1,5 @@
 vi.mock("@/app/(dashboard)/hooks/models/useModelCostMap", () => ({
-  useModelCostMap: () => ({ data: { "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" } } }),
+  useModelCostMap: () => ({ data: { "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" } } }),
 }));
 
 import {
@@ -1635,7 +1635,7 @@ describe("EditAutoRouterModal availability checks", () => {
 });
 
 describe("EditAutoRouterModal deployed decision classifier", () => {
-  it.each(["evaluation", undefined])(
+  it.each(["decisions", undefined])(
     "shows and changes the saved deployment without ignored legacy model controls (mode=%s)",
     async (mode) => {
       vi.mocked(fetchAvailableModels).mockResolvedValueOnce([

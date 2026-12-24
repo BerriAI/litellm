@@ -8,7 +8,7 @@ import re
 import time
 import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from itertools import chain, takewhile
+from itertools import accumulate, chain, takewhile
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
 import httpx
@@ -35,6 +35,7 @@ from litellm.integrations.anthropic_cache_control_hook import (
 )
 from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     drops_unsupported_params,
     filter_exceptions_from_params,
@@ -42,6 +43,7 @@ from litellm.litellm_core_utils.core_helpers import (
     map_finish_reason,
     safe_deep_copy,
 )
+from litellm.litellm_core_utils.get_litellm_params import stored_control_options
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -72,6 +74,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     reasoning_effort_from_thinking_silently,
     warn_dropped_reasoning,
 )
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING,
@@ -120,6 +123,7 @@ from litellm.llms.bedrock.request_metadata import (
     merge_bedrock_invoke_headers,
     resolve_bedrock_request_metadata,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.anthropic import ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
@@ -150,6 +154,7 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     PromptTokensDetailsWrapper,
+    ServerToolUse,
     Usage,
 )
 from litellm.utils import (
@@ -163,6 +168,7 @@ from litellm.utils import (
     token_counter,
 )
 
+from ..application_inference_profile import found_claude_profile_model, rejects_budget_thinking
 from ..common_utils import (
     DROP_DISABLED_REASONING_EFFORT_WARNING,
     BedrockError,
@@ -186,6 +192,10 @@ from ..common_utils import (
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
+
+_LITELLM_ONLY_REQUEST_PARAMS: Final = frozenset(
+    (*AWS_AUTH_PARAM_KEYS, "aws_region_name", "aws_bedrock_runtime_endpoint", "stream")
+)
 
 UNRESOLVED_ARN_BASE_MODEL_EXAMPLE: Final = "us.anthropic.claude-fable-5-2"
 UNRESOLVED_ARN_BASE_MODEL_TARGET: Final = (
@@ -212,6 +222,12 @@ BEDROCK_COMPUTER_USE_TOOLS: Final = [
     "text_editor_",
 ]
 BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS: Final = 16
+NOVA_GROUNDING_TOOL_NAME: Final = "nova_grounding"
+
+
+def is_nova_grounding_tool_use(tool_use: ToolUseBlock | ToolUseBlockStartEvent) -> bool:
+    return tool_use["name"] == NOVA_GROUNDING_TOOL_NAME and "type" in tool_use
+
 
 # Beta header patterns that are not supported by Bedrock Converse API
 # These will be filtered out to prevent errors
@@ -613,6 +629,70 @@ def _cache_mark_kept(block: Mapping[str, object], keeps_cache_marks: bool) -> Ma
     return {"cache_control": cache_control} if keeps_cache_marks and cache_control is not None else {}
 
 
+def _normalize_search_result_content(raw_content: object) -> object:
+    items: Final = as_object_list(raw_content)
+    if items is None:
+        return raw_content
+    return [
+        {"type": "text", **parsed}
+        if (parsed := as_str_mapping(block)) is not None and "text" in parsed and "type" not in parsed
+        else block
+        for block in items
+    ]
+
+
+def _has_search_result_text(raw_content: object) -> bool:
+    items: Final = as_object_list(raw_content)
+    if items is None:
+        return False
+    return any((parsed := as_str_mapping(block)) is not None and bool(parsed.get("text")) for block in items)
+
+
+def _search_result_parts(message: AllMessageValues) -> tuple[Mapping[str, object], ...]:
+    search_results: Final = as_object_list(message_field(message, "search_results"))
+    if search_results is None:
+        return ()
+    raw_parts: Final[tuple[Mapping[str, object], ...]] = tuple(
+        {
+            **parsed,
+            "type": "search_result",
+            **({"content": _normalize_search_result_content(parsed["content"])} if "content" in parsed else {}),
+        }
+        for result in search_results
+        if (parsed := as_str_mapping(result)) is not None and _has_search_result_text(parsed.get("content"))
+    )
+    cache_control: Final[object] = message_field(message, "cache_control")
+    if raw_parts and cache_control is not None and "cache_control" not in raw_parts[-1]:
+        last_with_cache: Final[Mapping[str, object]] = {**raw_parts[-1], "cache_control": cache_control}
+        return (*raw_parts[:-1], last_with_cache)
+    return raw_parts
+
+
+def _search_result_part_texts(part: Mapping[str, object]) -> tuple[str, ...]:
+    source_part: Final = (str(part["source"]),) if part.get("source") else ()
+    title_part: Final = (str(part["title"]),) if part.get("title") else ()
+    blocks: Final = as_object_list(part.get("content")) or ()
+    content_parts: Final = tuple(
+        str(parsed["text"]) for block in blocks if (parsed := as_str_mapping(block)) is not None and parsed.get("text")
+    )
+    return (*source_part, *title_part, *content_parts)
+
+
+def _supports_user_search_result_blocks(model: str) -> bool:
+    return "claude" in model.lower()
+
+
+def _search_result_guard_text(parts: Sequence[Mapping[str, object]]) -> str:
+    return "\n".join(chain.from_iterable(map(_search_result_part_texts, parts)))
+
+
+def _has_guardrail_config(chat_params: Mapping[str, object]) -> bool:
+    if chat_params.get("guardrailConfig") is not None:
+        return True
+    extra_body: Final = as_str_mapping(chat_params.get("extra_body"))
+    return extra_body is not None and extra_body.get("guardrailConfig") is not None
+
+
 class AmazonConverseConfig(BaseConfig):
     """
     Reference - https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
@@ -641,6 +721,108 @@ class AmazonConverseConfig(BaseConfig):
     @property
     def custom_llm_provider(self) -> str | None:
         return "bedrock_converse"
+
+    @property
+    def supports_stream_param_in_request_body(self) -> bool:
+        return False
+
+    @property
+    def has_custom_stream_wrapper(self) -> bool:
+        return True
+
+    def get_complete_url(
+        self,
+        api_base: str | None,
+        api_key: str | None,
+        model: str,
+        optional_params: dict[str, object],  # mutable-ok: BaseConfig.get_complete_url takes dict
+        litellm_params: dict[str, object],  # mutable-ok: BaseConfig.get_complete_url takes dict
+        stream: bool | None = None,
+    ) -> str:
+        if api_base is None:
+            raise ValueError("api_base is required")
+        base, _, action = api_base.rstrip("/").rpartition("/")
+        if stream and action == "converse":
+            return f"{base}/converse-stream"
+        return api_base
+
+    async def get_async_custom_stream_wrapper(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        logging_obj: Logging,
+        api_base: str,
+        headers: dict[str, object],  # mutable-ok: mirrors override contract
+        data: dict[str, object],  # mutable-ok: mirrors override contract
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        client: AsyncHTTPHandler | None = None,
+        json_mode: bool | None = None,
+        signed_json_body: bytes | None = None,
+        *,
+        litellm_params: Mapping[str, object],
+        timeout: float | httpx.Timeout | None = None,
+    ) -> CustomStreamWrapper:
+        from litellm.llms.bedrock.chat.invoke_handler import make_call
+
+        completion_stream, response_headers = await make_call(
+            client=client,
+            api_base=api_base,
+            headers=headers,
+            data=json.dumps(data),
+            signed_json_body=signed_json_body,
+            model=model,
+            messages=messages,
+            logging_obj=logging_obj,
+            json_mode=json_mode,
+            stream_chunk_size=stored_control_options(litellm_params).stream_chunk_size,
+            timeout=timeout,
+        )
+        return CustomStreamWrapper(
+            completion_stream=completion_stream,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            logging_obj=logging_obj,
+            _response_headers=response_headers,
+        )
+
+    def get_sync_custom_stream_wrapper(
+        self,
+        model: str,
+        custom_llm_provider: str,
+        logging_obj: Logging,
+        api_base: str,
+        headers: dict[str, object],  # mutable-ok: mirrors override contract
+        data: dict[str, object],  # mutable-ok: mirrors override contract
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        client: HTTPHandler | AsyncHTTPHandler | None = None,
+        json_mode: bool | None = None,
+        signed_json_body: bytes | None = None,
+        *,
+        litellm_params: Mapping[str, object],
+        timeout: float | httpx.Timeout | None = None,
+    ) -> CustomStreamWrapper:
+        from litellm.llms.bedrock.chat.invoke_handler import make_sync_call
+
+        completion_stream, response_headers = make_sync_call(
+            client=client if isinstance(client, HTTPHandler) else None,
+            api_base=api_base,
+            headers=headers,
+            data=json.dumps(data),
+            signed_json_body=signed_json_body,
+            model=model,
+            messages=messages,
+            logging_obj=logging_obj,
+            json_mode=json_mode,
+            stream_chunk_size=stored_control_options(litellm_params).stream_chunk_size,
+            timeout=timeout,
+        )
+        return CustomStreamWrapper(
+            completion_stream=completion_stream,
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            logging_obj=logging_obj,
+            _response_headers=response_headers,
+        )
 
     @classmethod
     def get_config_blocks(
@@ -729,7 +911,11 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _neutralize_orphaned_tool_blocks(
-        messages: list[AllMessageValues], optional_params: dict[str, object], *, guards_tool_results: bool
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        *,
+        guards_tool_results: bool,
+        preserves_search_results: bool = False,
     ) -> list[AllMessageValues]:
         if optional_params.get("tools") or not AmazonConverseConfig._has_orphaned_tool_blocks(messages):
             return messages
@@ -739,11 +925,22 @@ class AmazonConverseConfig(BaseConfig):
             "accepts the request without a toolConfig. Non-text tool-result "
             "payloads are dropped. Pass `tools=` to preserve structured tool calling."
         )
-        return list(AmazonConverseConfig._orphaned_tool_blocks_as_text(messages, guards_tool_results))
+        return list(
+            AmazonConverseConfig._orphaned_tool_blocks_as_text(
+                messages,
+                guards_tool_results,
+                has_guardrail="guardrailConfig" in optional_params,
+                preserves_search_results=preserves_search_results,
+            )
+        )
 
     @staticmethod
     def _orphaned_tool_blocks_as_text(
-        messages: Sequence[AllMessageValues], guards_tool_results: bool
+        messages: Sequence[AllMessageValues],
+        guards_tool_results: bool,
+        *,
+        has_guardrail: bool = False,
+        preserves_search_results: bool = False,
     ) -> tuple[AllMessageValues, ...]:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             convert_content_list_to_str,
@@ -776,6 +973,21 @@ class AmazonConverseConfig(BaseConfig):
                 text: Final = "\n".join(part for part in (base_text, *call_texts) if part)
                 return ChatCompletionAssistantMessage(role="assistant", content=text)
             if role in ("tool", "function"):
+                search_result_parts: Final = _search_result_parts(message) if preserves_search_results else ()
+                if search_result_parts:
+                    guard_part_type: Final[str | None] = (
+                        "guarded_text" if guards_tool_results else ("text" if has_guardrail else None)
+                    )
+                    guarded_parts: Final[tuple[Mapping[str, object], ...]] = (
+                        (*search_result_parts, {"type": guard_part_type, "text": guarded_text})
+                        if guard_part_type is not None
+                        and (guarded_text := _search_result_guard_text(search_result_parts))
+                        else search_result_parts
+                    )
+                    return cast(  # cast-ok: Bedrock user turns carry search_result parts, which OpenAI content omits
+                        AllMessageValues,
+                        {"role": "user", "content": list(guarded_parts)},
+                    )
                 tool_call_id = message.get("tool_call_id")
                 name = message.get("name")
                 label = f"tool result for {tool_call_id or name or 'unknown'}"
@@ -833,7 +1045,14 @@ class AmazonConverseConfig(BaseConfig):
             if not litellm.bedrock_neutralize_orphaned_tool_blocks
             or tools
             or self._response_format_adds_tools(chat_params, model, model_info)
-            else self._orphaned_tool_blocks_as_text(system_placed, guards_tool_results=False)
+            else self._orphaned_tool_blocks_as_text(
+                system_placed,
+                guards_tool_results=False,
+                has_guardrail=_has_guardrail_config(chat_params),
+                preserves_search_results=_supports_user_search_result_blocks(
+                    self._deployment_base_model(litellm_params) or model
+                ),
+            )
         )
         user_continue_message: Final = _deployment_user_continue_message(litellm_params)
         return user_turns_as_converse_sends_them(
@@ -844,11 +1063,18 @@ class AmazonConverseConfig(BaseConfig):
 
     @staticmethod
     def _handle_orphaned_tool_blocks(
-        messages: list[AllMessageValues], optional_params: dict[str, object], *, guards_tool_results: bool
+        messages: list[AllMessageValues],
+        optional_params: dict[str, object],
+        *,
+        guards_tool_results: bool,
+        preserves_search_results: bool = False,
     ) -> list[AllMessageValues]:
         if litellm.bedrock_neutralize_orphaned_tool_blocks:
             return AmazonConverseConfig._neutralize_orphaned_tool_blocks(
-                messages, optional_params, guards_tool_results=guards_tool_results
+                messages,
+                optional_params,
+                guards_tool_results=guards_tool_results,
+                preserves_search_results=preserves_search_results,
             )
 
         if optional_params.get("tools") is not None or not has_tool_call_blocks(messages):
@@ -994,7 +1220,7 @@ class AmazonConverseConfig(BaseConfig):
 
         # Nova doesn't support search_context_size or user_location params
         # (unlike Anthropic), so we just enable grounding with no options
-        return BedrockToolBlock(systemTool={"name": "nova_grounding"})
+        return BedrockToolBlock(systemTool={"name": NOVA_GROUNDING_TOOL_NAME})
 
     def _transform_reasoning_effort_to_reasoning_config(self, reasoning_effort: str) -> dict[str, object]:
         """
@@ -1232,7 +1458,8 @@ class AmazonConverseConfig(BaseConfig):
                 )
             ) is not None:
                 return flag
-        return True
+        routed_model: Final = model.removeprefix("converse_like/")
+        return routed_model == model or cls._supports_sampling_params(routed_model)
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         from litellm.utils import supports_function_calling
@@ -1973,8 +2200,8 @@ class AmazonConverseConfig(BaseConfig):
                 model=model, custom_llm_provider=self.custom_llm_provider
             ) and AnthropicModelInfo.response_format_tool_can_be_forced(model, "bedrock", request_params)
             schema_description: Final = description if isinstance(description, str) else None
-            instructs_unforced_tool: Final = not tool_is_forced and BedrockModelInfo.get_base_model(model).startswith(
-                "anthropic"
+            instructs_unforced_tool: Final = not tool_is_forced and (
+                BedrockModelInfo.get_base_model(model).startswith("anthropic") or rejects_budget_thinking(model)
             )
             _tool: Final = self._create_json_tool_call_for_response_format(
                 json_schema=json_schema,
@@ -2028,7 +2255,7 @@ class AmazonConverseConfig(BaseConfig):
         self, model: str, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
     ) -> bool:
         return bedrock_native_output_retry_requested(
-            bedrock_capability_model(model, litellm_params.get("base_model")),
+            bedrock_capability_model(model, litellm_params.get("base_model") or found_claude_profile_model(model)),
             optional_params,
             self.custom_llm_provider or "bedrock_converse",
             deployment_model_info(litellm_params),
@@ -2584,7 +2811,11 @@ class AmazonConverseConfig(BaseConfig):
             )
 
         # keep supported params in 'inference_params', and set all model-specific params in 'additional_request_params'
-        additional_request_params = {k: v for k, v in inference_params.items() if k not in total_supported_params}
+        additional_request_params = {
+            k: v
+            for k, v in inference_params.items()
+            if k not in total_supported_params and k not in _LITELLM_ONLY_REQUEST_PARAMS
+        }
         inference_params = {k: v for k, v in inference_params.items() if k in total_supported_params}
 
         # Handle parallel_tool_calls configuration
@@ -2691,10 +2922,9 @@ class AmazonConverseConfig(BaseConfig):
         thinking_betas: Final = AnthropicModelInfo().thinking_betas(
             additional_request_params.get("thinking"),  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
         )
+        fronts_claude: Final = base_model.startswith("anthropic") or rejects_budget_thinking(model)
         missing_thinking_betas: Final = (
-            tuple(beta for beta in thinking_betas if beta not in client_beta_list)
-            if base_model.startswith("anthropic")
-            else ()
+            tuple(beta for beta in thinking_betas if beta not in client_beta_list) if fronts_claude else ()
         )
         anthropic_beta_list: Final = [*client_beta_list, *eager_beta, *missing_thinking_betas]
 
@@ -2807,7 +3037,8 @@ class AmazonConverseConfig(BaseConfig):
 
         # Set anthropic_beta in additional_request_params if we have any beta features
         # ONLY apply to Anthropic/Claude models - other models (e.g., Qwen, Llama) don't support this field
-        if anthropic_beta_list and base_model.startswith("anthropic"):
+        sends_betas: Final = base_model.startswith("anthropic") or (fronts_claude and bool(thinking_betas))
+        if anthropic_beta_list and sends_betas:
             additional_request_params["anthropic_beta"] = anthropic_beta_list
 
         return bedrock_tools, anthropic_beta_list
@@ -3052,7 +3283,10 @@ class AmazonConverseConfig(BaseConfig):
         )
 
         guard_input: Final = self._handle_orphaned_tool_blocks(
-            messages, request_params, guards_tool_results=guards_user_input
+            messages,
+            request_params,
+            guards_tool_results=guards_user_input,
+            preserves_search_results=_supports_user_search_result_blocks(capability_model),
         )
         messages = (
             guard_input
@@ -3217,7 +3451,10 @@ class AmazonConverseConfig(BaseConfig):
         )
 
         guard_input: Final = self._handle_orphaned_tool_blocks(
-            messages, request_params, guards_tool_results=guards_user_input
+            messages,
+            request_params,
+            guards_tool_results=guards_user_input,
+            preserves_search_results=_supports_user_search_result_blocks(capability_model),
         )
         messages = (
             guard_input
@@ -3348,6 +3585,76 @@ class AmazonConverseConfig(BaseConfig):
                 )
                 thinking_blocks_list.append(_redacted_block)
         return thinking_blocks_list
+
+    @staticmethod
+    def _text_length(content: ContentBlock) -> int:
+        if "text" not in content:
+            return 0
+        return len(parse_content_for_reasoning(content["text"])[1] or "")
+
+    @staticmethod
+    def _citation_text_length(content: ContentBlock) -> int:
+        if "citationsContent" not in content:
+            return 0
+        return sum(
+            len(text)
+            for part in content["citationsContent"].get("content") or ()
+            if isinstance(text := part.get("text"), str)
+        )
+
+    @staticmethod
+    def _text_written_before_reasoning(content_blocks: Sequence[ContentBlock]) -> tuple[int, ...]:
+        """
+        For each ``reasoningContent`` block, the length of the response text written before it.
+        """
+        written_before: Final = tuple(
+            accumulate(
+                (
+                    AmazonConverseConfig._text_length(content) + AmazonConverseConfig._citation_text_length(content)
+                    for content in content_blocks
+                ),
+                initial=0,
+            )
+        )
+        return tuple(
+            before + AmazonConverseConfig._text_length(content)
+            for content, before in zip(content_blocks, written_before)
+            if "reasoningContent" in content
+        )
+
+    @staticmethod
+    def _at_text_offset(
+        block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, text_offset: int
+    ) -> ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock:
+        if not text_offset:
+            return block
+        if block["type"] == "thinking":
+            return {**block, "text_offset": text_offset}
+        return {**block, "text_offset": text_offset}
+
+    @staticmethod
+    def _written_after_text(
+        thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+        content_blocks: Sequence[ContentBlock],
+    ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+        """
+        A thinking block is signed over the text written before it, so a block
+        that follows text carries the length of that text as ``text_offset``.
+        """
+        signed_positions: Final = tuple(
+            index
+            for index, block in enumerate(
+                content["reasoningContent"] for content in content_blocks if "reasoningContent" in content
+            )
+            if "reasoningText" in block or "redactedContent" in block
+        )
+        offsets: Final = AmazonConverseConfig._text_written_before_reasoning(content_blocks)
+        if len(signed_positions) != len(thinking_blocks):
+            return tuple(thinking_blocks)
+        return tuple(
+            AmazonConverseConfig._at_text_offset(block, offsets[position])
+            for block, position in zip(thinking_blocks, signed_positions)
+        )
 
     @staticmethod
     def _parse_cache_details(usage: ConverseTokenUsageBlock) -> "CacheCreationTokenDetails | None":
@@ -3548,24 +3855,29 @@ class AmazonConverseConfig(BaseConfig):
         list[ChatCompletionToolCallChunk],
         list[BedrockConverseReasoningContentBlock] | None,
         list[CitationsContentBlock] | None,
+        tuple[ChatCompletionAnnotation, ...],
     ]:
         """
         Translate the message content to a string and a list of tool calls, reasoning content blocks, and citations.
 
         Returns:
-            content_str: str
+            content_str: str, including the cited text of citationsContent blocks in response order
             tools: List[ChatCompletionToolCallChunk]
             reasoningContentBlocks: Optional[List[BedrockConverseReasoningContentBlock]]
-            citationsContentBlocks: Optional[List[CitationsContentBlock]] - Citations from Nova grounding
+            citationsContentBlocks: Optional[List[CitationsContentBlock]]
+            annotations: url_citation annotations spanning each cited block's text within content_str
         """
         content_str = ""
         tools: Final[list[ChatCompletionToolCallChunk]] = []
         reasoningContentBlocks: list[BedrockConverseReasoningContentBlock] | None = None
         citationsContentBlocks: list[CitationsContentBlock] | None = None
+        annotations: tuple[ChatCompletionAnnotation, ...] = ()
+        last_text_span = (0, 0)
         for idx, content in enumerate(content_blocks):
             """
             - Content is either a tool response or text
             """
+            block_start = len(content_str)
             extracted_reasoning_content_str: str | None = None
             if "text" in content:
                 (
@@ -3604,82 +3916,48 @@ class AmazonConverseConfig(BaseConfig):
                 if reasoningContentBlocks is None:
                     reasoningContentBlocks = []
                 reasoningContentBlocks.append(content["reasoningContent"])
-            # Handle Nova grounding citations content
             if "citationsContent" in content:
+                citations_block = content["citationsContent"]
                 if citationsContentBlocks is None:
                     citationsContentBlocks = []
-                citationsContentBlocks.append(content["citationsContent"])
+                citationsContentBlocks.append(citations_block)
+                content_str += "".join(
+                    text for part in citations_block.get("content") or () if isinstance(text := part.get("text"), str)
+                )
+                if len(content_str) > block_start:
+                    last_text_span = (block_start, len(content_str))
+                annotations += tuple(
+                    self.citation_to_annotation(citation, start_index=last_text_span[0], end_index=last_text_span[1])
+                    for citation in citations_block.get("citations") or ()
+                )
+            elif len(content_str) > block_start:
+                last_text_span = (block_start, len(content_str))
 
-        return content_str, tools, reasoningContentBlocks, citationsContentBlocks
+        return content_str, tools, reasoningContentBlocks, citationsContentBlocks, annotations
 
     @staticmethod
-    def _transform_citations_to_annotations(
-        citations_content_blocks: list[CitationsContentBlock] | None,
-    ) -> tuple[str | None, list[ChatCompletionAnnotation] | None]:
+    def citation_to_annotation(
+        citation: CitationReferenceBlock, start_index: int, end_index: int
+    ) -> ChatCompletionAnnotation:
         """
-        Convert Bedrock citationsContent blocks into OpenAI-style annotations.
+        Map one Bedrock citation onto the span of generated text it supports.
 
-        Returns:
-            citations_text: concatenated text from citationsContent.content
-            annotations: OpenAI URL citation annotations
+        The citation's own searchResultLocation start/end index the cited source's content
+        array, so the span comes from where the cited block's text sits in the answer, or from the
+        text just before it when the block has none (Nova web grounding).
         """
-        if not citations_content_blocks:
-            return None, None
-
-        annotations: Final[list[ChatCompletionAnnotation]] = []
-        citations_text_parts: Final[list[str]] = []
-        content_offset = 0
-
-        for citations_block in citations_content_blocks:
-            block_text = ""
-            raw_content = citations_block.get("content")
-            if isinstance(raw_content, list):
-                for content_part in raw_content:
-                    if isinstance(content_part, dict):
-                        _text = content_part.get("text")
-                        if isinstance(_text, str):
-                            block_text += _text
-
-            block_offset = content_offset
-            if block_text:
-                citations_text_parts.append(block_text)
-                content_offset += len(block_text)
-
-            raw_citations = citations_block.get("citations")
-            if not isinstance(raw_citations, list):
-                continue
-
-            for citation in raw_citations:
-                if not isinstance(citation, dict):
-                    continue
-
-                location = citation.get("location")
-                if not isinstance(location, dict):
-                    continue
-
-                search_location = location.get("searchResultLocation")
-                if not isinstance(search_location, dict):
-                    continue
-
-                start = search_location.get("start")
-                end = search_location.get("end")
-                if not isinstance(start, int) or not isinstance(end, int):
-                    continue
-
-                annotations.append(
-                    ChatCompletionAnnotation(
-                        type="url_citation",
-                        url_citation={
-                            "start_index": block_offset + start,
-                            "end_index": block_offset + end,
-                            "title": str(citation.get("title") or ""),
-                            "url": str(citation.get("source") or ""),
-                        },
-                    )
-                )
-
-        citations_text: Final = "".join(citations_text_parts) if citations_text_parts else None
-        return citations_text, annotations or None
+        location: Final = citation.get("location") or CitationLocationBlock()
+        web_location: Final = location.get("web") or CitationWebLocationBlock()
+        url: Final = citation.get("source") or web_location.get("url")
+        return ChatCompletionAnnotation(
+            type="url_citation",
+            url_citation={
+                "start_index": start_index,
+                "end_index": end_index,
+                "title": str(citation.get("title") or ""),
+                "url": str(url or ""),
+            },
+        )
 
     @staticmethod
     def _unwrap_bedrock_properties(json_str: str, response_format_schema: ResponseFormatSchema | None) -> str:
@@ -3752,6 +4030,8 @@ class AmazonConverseConfig(BaseConfig):
                         **existing_provider_fields,
                         JSON_MODE_PREAMBLE_TEXT_KEY: existing_content,
                     }
+                if "annotations" in chat_completion_message:
+                    del chat_completion_message["annotations"]  # rebind-ok: response is built in place
                 chat_completion_message["content"] = json_mode_content_str
             return None
 
@@ -3846,6 +4126,7 @@ class AmazonConverseConfig(BaseConfig):
         tools: list[ChatCompletionToolCallChunk] = []
         reasoningContentBlocks: list[BedrockConverseReasoningContentBlock] | None = None
         citationsContentBlocks: list[CitationsContentBlock] | None = None
+        annotations: tuple[ChatCompletionAnnotation, ...] = ()
 
         if message is not None:
             (
@@ -3853,6 +4134,7 @@ class AmazonConverseConfig(BaseConfig):
                 tools,
                 reasoningContentBlocks,
                 citationsContentBlocks,
+                annotations,
             ) = self._translate_message_content(message["content"])
 
         # Initialize provider_specific_fields if we have any special content blocks
@@ -3865,25 +4147,16 @@ class AmazonConverseConfig(BaseConfig):
         if provider_specific_fields:
             chat_completion_message["provider_specific_fields"] = provider_specific_fields
 
-        citations_text, annotations = self._transform_citations_to_annotations(citationsContentBlocks)
-        citations_included_in_content = False
-        if citations_text:
-            stripped_content: Final = content_str.strip()
-            if not stripped_content:
-                content_str = citations_text
-                citations_included_in_content = True
-            elif not any(char.isalnum() for char in stripped_content):
-                # Bedrock may emit the cited sentence in citationsContent and only
-                # punctuation in the text blocks; stitch citations_text in front so
-                # its annotation span indices stay aligned with the final content.
-                content_str = citations_text + content_str
-                citations_included_in_content = True
-        if annotations and citations_included_in_content:
-            chat_completion_message["annotations"] = annotations
+        if annotations:
+            chat_completion_message["annotations"] = list(annotations)
 
         if reasoningContentBlocks is not None:
             chat_completion_message["reasoning_content"] = self._transform_reasoning_content(reasoningContentBlocks)
-            chat_completion_message["thinking_blocks"] = self._transform_thinking_blocks(reasoningContentBlocks)
+            chat_completion_message["thinking_blocks"] = list(
+                self._written_after_text(
+                    self._transform_thinking_blocks(reasoningContentBlocks), message["content"] if message else ()
+                )
+            )
         chat_completion_message["content"] = content_str
         sent_tools: Final = _with_extra_body_fields(optional_params, True).get("tools")
         tools_as_sent: Final = None if sent_tools is None else _TOOLS_AS_SENT.validate_python(sent_tools)
@@ -3905,6 +4178,11 @@ class AmazonConverseConfig(BaseConfig):
                 completion_response.get("additionalModelResponseFields")
             ),
         )
+
+        if message is not None and any(
+            "toolUse" in block and is_nova_grounding_tool_use(block["toolUse"]) for block in message["content"]
+        ):
+            usage.server_tool_use = ServerToolUse(web_search_requests=1)
 
         ## HANDLE TOOL CALLS
         _message: Final = Message(**chat_completion_message)

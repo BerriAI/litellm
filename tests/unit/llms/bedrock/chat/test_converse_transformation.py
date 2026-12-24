@@ -1,10 +1,12 @@
 import asyncio
 import base64
+import binascii
 import copy
 import json
 import logging
 import os
 import re
+import struct
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from typing import Final, Literal, TypeAlias, cast
@@ -37,12 +39,13 @@ from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConf
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES,
     BedrockError,
+    BedrockModelInfo,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.types.llms.bedrock import ContentBlock, ConverseTokenUsageBlock, RequestObject
+from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponseStream
-from tests.unit.conftest import NativeStructuredOutputKey
+from tests.unit.conftest import NativeStructuredOutputKey, remove_cost_map_field, write_cost_map_field
 
 
 @pytest.mark.parametrize(
@@ -1757,6 +1760,249 @@ def test_bedrock_converse_like_proxy_uses_bearer_api_key(respx_mock: respx.Route
     assert response.choices[0].message.content == "ok"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.respx(assert_all_called=True)
+def test_bedrock_converse_like_request_body_has_no_aws_auth_settings(respx_mock: respx.Router, stream: bool) -> None:
+    route: Final = respx_mock.post("https://some-api-url/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+    aws_settings: Final = {
+        key: f"{key}-value" for key in (*AWS_AUTH_PARAM_KEYS, "aws_region_name", "aws_bedrock_runtime_endpoint")
+    } | {"aws_session_tags": [{"Key": "team", "Value": "genai"}]}
+    litellm.completion(
+        model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "Tell me a joke"}],
+        api_base="https://some-api-url/models",
+        stream=stream,
+        top_k=5,
+        client=HTTPHandler(),
+        **aws_settings,
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "messages": [{"role": "user", "content": [{"text": "Tell me a joke"}]}],
+        "inferenceConfig": {},
+        "additionalModelRequestFields": {"inferenceConfig": {"topK": 5}},
+    }, f"{sorted(aws_settings)} are LiteLLM auth settings and must not reach the Converse body"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.respx(assert_all_called=True)
+def test_bedrock_converse_like_request_body_has_no_stream_field(respx_mock: respx.Router, stream: bool) -> None:
+    route: Final = respx_mock.post("https://some-api-url/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+    litellm.completion(
+        model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "Tell me a joke"}],
+        api_key="Token",
+        api_base="https://some-api-url/models",
+        stream=stream,
+        top_k=5,
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "messages": [{"role": "user", "content": [{"text": "Tell me a joke"}]}],
+        "inferenceConfig": {},
+        "additionalModelRequestFields": {"inferenceConfig": {"topK": 5}},
+    }, f"stream={stream} must not reach the Converse body"
+
+
+def _converse_event_frame(event_type: str, body: Mapping[str, object]) -> bytes:
+    def header(name: str, value: str) -> bytes:
+        return bytes([len(name)]) + name.encode() + bytes([7]) + struct.pack(">H", len(value)) + value.encode()
+
+    payload: Final = json.dumps(body).encode()
+    headers: Final = b"".join(
+        header(name, value)
+        for name, value in {
+            ":event-type": event_type,
+            ":content-type": "application/json",
+            ":message-type": "event",
+        }.items()
+    )
+    prelude: Final = struct.pack(">II", 12 + len(headers) + len(payload) + 4, len(headers))
+    frame: Final = prelude + struct.pack(">I", binascii.crc32(prelude)) + headers + payload
+    return frame + struct.pack(">I", binascii.crc32(frame))
+
+
+def _converse_event_stream_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "application/vnd.amazon.eventstream"},
+        content=b"".join(
+            (
+                _converse_event_frame("messageStart", {"role": "assistant"}),
+                _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "Hello"}}),
+                _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": " there"}}),
+                _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+                _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+                _converse_event_frame(
+                    "metadata",
+                    {"usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5}, "metrics": {"latencyMs": 10}},
+                ),
+            )
+        ),
+    )
+
+
+_CONVERSE_LIKE_STREAM_URL: Final = "https://some-api-url/model/nova/converse-stream"
+
+
+def _streamed_text_finish_reasons_and_token_counts(
+    chunks: Sequence[ModelResponse],
+) -> tuple[str, list[str], list[tuple[int, int, int]]]:
+    choices: Final = [chunk.choices[0] for chunk in chunks if chunk.choices]
+    usages: Final = [usage for chunk in chunks if (usage := getattr(chunk, "usage", None)) is not None]
+    return (
+        "".join(choice.delta.content or "" for choice in choices),
+        [choice.finish_reason for choice in choices if choice.finish_reason],
+        [(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) for usage in usages],
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_bedrock_converse_like_stream_decodes_the_aws_event_stream(respx_mock: respx.Router) -> None:
+    respx_mock.post(_CONVERSE_LIKE_STREAM_URL).mock(return_value=_converse_event_stream_response())
+
+    chunks: Final = list(
+        litellm.completion(
+            model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+            messages=[{"role": "user", "content": "Say hi"}],
+            api_key="Token",
+            api_base=_CONVERSE_LIKE_STREAM_URL,
+            stream=True,
+            stream_options={"include_usage": True},
+            client=HTTPHandler(),
+        )
+    )
+
+    assert _streamed_text_finish_reasons_and_token_counts(chunks) == ("Hello there", ["stop"], [(3, 2, 5)])
+
+
+@pytest.mark.asyncio
+async def test_bedrock_converse_like_async_stream_decodes_the_aws_event_stream() -> None:
+    stream: Final = await litellm.acompletion(
+        model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_key="Token",
+        api_base=_CONVERSE_LIKE_STREAM_URL,
+        stream=True,
+        stream_options={"include_usage": True},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(lambda _: _converse_event_stream_response())),
+    )
+    chunks: Final = [chunk async for chunk in stream]
+
+    assert _streamed_text_finish_reasons_and_token_counts(chunks) == ("Hello there", ["stop"], [(3, 2, 5)])
+
+
+_CONVERSE_LIKE_CONVERSE_URL: Final = "https://some-api-url/model/nova/converse"
+
+
+@pytest.mark.parametrize(
+    "api_base", [_CONVERSE_LIKE_CONVERSE_URL, _CONVERSE_LIKE_STREAM_URL, f"{_CONVERSE_LIKE_CONVERSE_URL}/"]
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_bedrock_converse_like_stream_calls_converse_stream_for_either_bedrock_url(
+    respx_mock: respx.Router, api_base: str
+) -> None:
+    respx_mock.post(_CONVERSE_LIKE_STREAM_URL).mock(return_value=_converse_event_stream_response())
+
+    chunks: Final = list(
+        litellm.completion(
+            model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+            messages=[{"role": "user", "content": "Say hi"}],
+            api_key="Token",
+            api_base=api_base,
+            stream=True,
+            client=HTTPHandler(),
+        )
+    )
+
+    assert _streamed_text_finish_reasons_and_token_counts(chunks)[0] == "Hello there"
+
+
+@pytest.mark.parametrize(
+    "api_base", [_CONVERSE_LIKE_CONVERSE_URL, _CONVERSE_LIKE_STREAM_URL, f"{_CONVERSE_LIKE_CONVERSE_URL}/"]
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_bedrock_converse_like_non_stream_posts_to_the_api_base_as_given(
+    respx_mock: respx.Router, api_base: str
+) -> None:
+    respx_mock.post(api_base).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/converse_like/us.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "Say hi"}],
+        api_key="Token",
+        api_base=api_base,
+        client=HTTPHandler(),
+    )
+
+    assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.parametrize("model", ["us.openai.gpt-5.6-terra", "us.xai.grok-4.6"])
+@pytest.mark.respx(assert_all_called=True)
+def test_converse_like_sends_a_converse_body_for_models_that_default_to_native_chat_completions(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    assert BedrockModelInfo.get_bedrock_route(model) == "chat_completions", (
+        f"{model} no longer defaults to native Chat Completions, so it does not cover this regression"
+    )
+    route: Final = respx_mock.post("https://some-api-url/models").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/converse_like/{model}",
+        messages=[{"role": "user", "content": "Tell me a joke"}],
+        max_tokens=16,
+        api_key="Token",
+        api_base="https://some-api-url/models",
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls[0].request.content) == {
+        "messages": [{"role": "user", "content": [{"text": "Tell me a joke"}]}],
+        "inferenceConfig": {"maxTokens": 16},
+    }
+    assert response.choices[0].message.content == "ok"
+
+
 def test_transform_thinking_blocks_unwraps_redacted_content_to_claude_native_data():
     """Converse returns Claude's redacted data base64-wrapped. Handing it out as is made the Anthropic API and
     Bedrock Invoke 400 with "Invalid `data` in `redacted_thinking` block" when the history was replayed there."""
@@ -1925,6 +2171,9 @@ def test_map_openai_params_enforces_minimum_max_tokens_for_openai_compat_models(
         "bedrock/converse/us.openai.gpt-5.6-luna",
         "us.openai.gpt-6-astra",
         "bedrock/converse/global.openai.gpt-6-astra",
+        "global.openai.gpt-daybreak-blue-6-sol",
+        "bedrock/converse/us.openai.gpt-daybreak-blue-6-luna",
+        "us.openai.gpt-daybreak-blue-5.6-sol",
     ],
 )
 def test_reasoning_effort_maps_to_reasoning_effort_for_openai_gpt5_converse(model, local_model_cost_map):
@@ -2023,6 +2272,57 @@ def test_openai_gpt5_converse_never_forwards_thinking(model, local_model_cost_ma
         _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
         assert additional_request_params["reasoning"] == {"effort": "high"}
         assert "thinking" not in additional_request_params
+
+
+@pytest.mark.parametrize(
+    "model", ["global.openai.gpt-daybreak-blue-6-sol", "bedrock/converse/us.openai.gpt-daybreak-blue-6-luna"]
+)
+def test_daybreak_blue_converse_effort_adds_no_thinking_budget(model: str, local_model_cost_map: None) -> None:
+    """Daybreak Blue's ``reasoning_effort`` used to leave as an Anthropic ``thinking`` budget (Bedrock 400
+    "Unknown parameter: 'thinking'"), with a ``maxTokens`` bump and a thinking-usage response path riding along."""
+    config: Final = AmazonConverseConfig()
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "high", "max_tokens": 1024},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+    assert optional_params["maxTokens"] == 1024
+
+    request: Final = config._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["additionalModelRequestFields"] == {"reasoning": {"effort": "high"}}
+    assert request["inferenceConfig"]["maxTokens"] == 1024
+    assert "additionalModelResponseFieldPaths" not in request
+
+
+@pytest.mark.parametrize(
+    "non_default_params, effort",
+    [
+        ({"reasoning_effort": "high", "thinking": {"type": "enabled", "budget_tokens": 2048}}, "high"),
+        ({"thinking": {"type": "enabled", "budget_tokens": 2048}, "reasoning_effort": "low"}, "low"),
+    ],
+)
+def test_daybreak_blue_converse_never_forwards_thinking(
+    non_default_params: dict[str, object], effort: str, local_model_cost_map: None
+) -> None:
+    """An Anthropic ``thinking`` block sent next to ``reasoning_effort`` never reaches Bedrock for Daybreak Blue."""
+    model: Final = "global.openai.gpt-daybreak-blue-6-sol"
+    config: Final = AmazonConverseConfig()
+
+    optional_params: Final = config.map_openai_params(
+        non_default_params=dict(non_default_params), optional_params={}, model=model, drop_params=False
+    )
+    _, additional_request_params, _, _ = config._prepare_request_params(optional_params, model)
+
+    assert additional_request_params == {"reasoning": {"effort": effort}}
 
 
 _AMAZON_ERGO_ROUTES: Final = (
@@ -4711,7 +5011,7 @@ async def test_tool_message_empty_search_results_falls_back_to_content():
     assert tool_result["content"][0]["text"] == "fallback tool text"
 
 
-def test_transform_response_omits_annotations_when_citations_not_stitched():
+def test_transform_response_keeps_cited_block_text_ahead_of_later_text():
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
     from litellm.types.utils import ModelResponse
 
@@ -4777,8 +5077,19 @@ def test_transform_response_omits_annotations_when_citations_not_stitched():
     )
 
     message = result.choices[0].message
-    assert message.content == "separate assistant answer"
-    assert message.model_dump().get("annotations") is None
+    cited = "cited sentence only in citations"
+    assert message.content == cited + "separate assistant answer"
+    assert message.annotations == [
+        {
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 0,
+                "end_index": len(cited),
+                "title": "Example",
+                "url": "https://example.com",
+            },
+        }
+    ]
 
 
 def test_extract_search_results_text_counts_hidden_tool_payload():
@@ -7147,10 +7458,10 @@ def test_a_model_that_cannot_force_the_json_tool_gets_native_output_without_thin
     tool_choice: Mapping[str, object] | None,
 ) -> None:
     model: Final = "us.anthropic.claude-haiku-5-5"
-    monkeypatch.setitem(litellm.model_cost[model], "supports_forced_tool_use", forced_tool_use)
+    write_cost_map_field(monkeypatch, model, "supports_forced_tool_use", forced_tool_use)
     set_native_structured_output(model, "bedrock" if map_flag else None)
     if map_flag is None:
-        monkeypatch.delitem(litellm.model_cost[model], "supports_bedrock_native_structured_output")
+        remove_cost_map_field(monkeypatch, model, "supports_bedrock_native_structured_output")
 
     _, request = _converse_request_for_json_schema(model, False, thinking_params, model_info=model_info)
 
@@ -9540,9 +9851,7 @@ def test_bedrock_json_mode_omits_whitespace_only_preamble():
 
 
 def test_bedrock_json_mode_preamble_preserves_reasoning_content_fields():
-    reasoning_content: Final = {
-        "reasoningText": {"text": "The answer is 42.", "signature": "signature-1"}
-    }
+    reasoning_content: Final = {"reasoningText": {"text": "The answer is 42.", "signature": "signature-1"}}
     preamble: Final = "Here is the result. "
     result: Final = _transform_json_mode_content_blocks(
         [
@@ -9639,7 +9948,7 @@ def test_transform_response_citations_content_maps_to_annotations():
                         "citationsContent": {
                             "content": [
                                 {
-                                    "text": "Apptio is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+                                    "text": "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
                                 }
                             ],
                             "citations": [
@@ -9651,8 +9960,8 @@ def test_transform_response_citations_content_maps_to_annotations():
                                             "searchResultIndex": 0,
                                         }
                                     },
-                                    "source": "https://www.apptio.com/about",
-                                    "title": "About Apptio",
+                                    "source": "https://www.example.com/about",
+                                    "title": "About Example Corp",
                                 }
                             ],
                         }
@@ -9698,15 +10007,227 @@ def test_transform_response_citations_content_maps_to_annotations():
     )
 
     message = result.choices[0].message
-    assert message.content.startswith("Apptio is a company")
+    cited = "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+    assert message.content == cited + "."
     assert message.annotations is not None
     assert len(message.annotations) == 1
     annotation = message.annotations[0]
     assert annotation["type"] == "url_citation"
     assert annotation["url_citation"]["start_index"] == 0
-    assert annotation["url_citation"]["end_index"] == 42
-    assert annotation["url_citation"]["title"] == "About Apptio"
-    assert annotation["url_citation"]["url"] == "https://www.apptio.com/about"
+    assert annotation["url_citation"]["end_index"] == len(cited)
+    assert annotation["url_citation"]["title"] == "About Example Corp"
+    assert annotation["url_citation"]["url"] == "https://www.example.com/about"
+
+
+def _converse_response_with_content(content: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "metrics": {"latencyMs": 100},
+        "output": {"message": {"role": "assistant", "content": content}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+    }
+
+
+def _transform_converse_response(response_json: dict[str, object]) -> ModelResponse:
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+
+    return AmazonConverseConfig()._transform_response(
+        model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        response=httpx.Response(200, json=response_json),
+        model_response=ModelResponse(),
+        stream=False,
+        logging_obj=None,
+        optional_params={},
+        api_key=None,
+        data=None,
+        messages=[],
+        encoding=None,
+    )
+
+
+def _search_result_citation(source_text: str, search_result_index: int, start: int, end: int) -> dict[str, object]:
+    return {
+        "title": f"Source {search_result_index}",
+        "source": f"https://docs.example.com/{search_result_index}",
+        "sourceContent": [{"text": source_text}],
+        "location": {"searchResultLocation": {"searchResultIndex": search_result_index, "start": start, "end": end}},
+    }
+
+
+def test_transform_response_interleaved_citations_keep_cited_text_and_span_each_phrase():
+    """Regression LIT-11832 / LIT-11833: text and citationsContent blocks interleave, the cited
+    phrases are part of the answer, and each annotation spans its cited phrase in the final content."""
+    first_cited: Final = "XX makes calls to Bedrock via LiteLLM"
+    second_cited: Final = "it uses passthrough APIs"
+    first_citation: Final = _search_result_citation("XX makes calls to Bedrock via LiteLLM.", 0, 0, 1)
+    second_citations: Final = [
+        _search_result_citation("It uses passthrough APIs.", 0, 1, 2),
+        _search_result_citation("Passthrough APIs are used.", 1, 0, 1),
+    ]
+    content_blocks: Final = [
+        {"text": "Based on the documentation: "},
+        {"citationsContent": {"content": [{"text": first_cited}], "citations": [first_citation]}},
+        {"text": ", and "},
+        {"citationsContent": {"content": [{"text": second_cited}], "citations": second_citations}},
+        {"text": "."},
+    ]
+
+    message: Final = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
+
+    assert message.content == (
+        "Based on the documentation: XX makes calls to Bedrock via LiteLLM, and it uses passthrough APIs."
+    )
+    first_start: Final = message.content.index(first_cited)
+    second_start: Final = message.content.index(second_cited)
+    assert message.annotations == [
+        {
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": start,
+                "end_index": start + len(cited),
+                "title": citation["title"],
+                "url": citation["source"],
+            },
+        }
+        for start, cited, citation in [
+            (first_start, first_cited, first_citation),
+            (second_start, second_cited, second_citations[0]),
+            (second_start, second_cited, second_citations[1]),
+        ]
+    ]
+    assert [
+        message.content[a["url_citation"]["start_index"] : a["url_citation"]["end_index"]] for a in message.annotations
+    ] == [first_cited, second_cited, second_cited]
+    assert message.provider_specific_fields["citationsContent"] == [
+        content_blocks[1]["citationsContent"],
+        content_blocks[3]["citationsContent"],
+    ]
+
+
+def test_bedrock_json_mode_drops_annotations_of_the_cited_preamble():
+    """Regression LIT-11832: when json_mode replaces content with the JSON tool arguments, the cited preamble
+    moves to provider_specific_fields, so annotations spanning it must not index into the JSON content."""
+    cited: Final = "The answer is documented"
+    citation: Final = _search_result_citation("The answer is documented.", 0, 0, 1)
+
+    message: Final = (
+        _transform_json_mode_content_blocks(
+            [
+                {"citationsContent": {"content": [{"text": cited}], "citations": [citation]}},
+                {"toolUse": {"toolUseId": "tooluse_json_002", "name": "json_tool_call", "input": {"answer": 42}}},
+            ]
+        )
+        .choices[0]
+        .message
+    )
+
+    assert message.content == '{"answer": 42}'
+    assert getattr(message, "annotations", None) is None
+    assert message.provider_specific_fields["json_mode_preamble_text"] == cited
+    assert message.provider_specific_fields["citationsContent"] == [
+        {"content": [{"text": cited}], "citations": [citation]}
+    ]
+
+
+def _url_annotation(start: int, end: int, url: str) -> dict[str, object]:
+    return {"type": "url_citation", "url_citation": {"start_index": start, "end_index": end, "title": "", "url": url}}
+
+
+@pytest.mark.parametrize(
+    ("citations_block", "expected_content", "expected_annotations"),
+    [
+        (
+            {"content": None, "citations": [{"source": "https://docs.example.com/0"}]},
+            "Answer. ",
+            [_url_annotation(0, 8, "https://docs.example.com/0")],
+        ),
+        ({"content": [{"text": "cited"}], "citations": None}, "Answer. cited", None),
+        (
+            {"content": [{"text": "cited"}], "citations": [{"location": None}]},
+            "Answer. cited",
+            [_url_annotation(8, 13, "")],
+        ),
+        (
+            {"content": [{"text": "cited"}], "citations": [{"location": {"web": None}}]},
+            "Answer. cited",
+            [_url_annotation(8, 13, "")],
+        ),
+    ],
+    ids=["null_content", "null_citations", "null_location", "null_web_location"],
+)
+def test_transform_response_tolerates_null_citation_fields(
+    citations_block: dict[str, object], expected_content: str, expected_annotations: list[dict[str, object]] | None
+):
+    """Regression LIT-11832: Bedrock JSON null inside a citationsContent block must not crash the translation."""
+    message: Final = (
+        _transform_converse_response(
+            _converse_response_with_content([{"text": "Answer. "}, {"citationsContent": citations_block}])
+        )
+        .choices[0]
+        .message
+    )
+
+    assert message.content == expected_content
+    assert getattr(message, "annotations", None) == expected_annotations
+
+
+def test_transform_response_web_citation_without_source_uses_location_url():
+    cited: Final = "The grounded answer"
+    content_blocks: Final = [
+        {
+            "citationsContent": {
+                "content": [{"text": cited}],
+                "citations": [
+                    {"location": {"web": {"url": "https://news.example.com/a", "domain": "news.example.com"}}}
+                ],
+            }
+        }
+    ]
+
+    message: Final = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
+
+    assert message.content == cited
+    assert message.annotations == [
+        {
+            "type": "url_citation",
+            "url_citation": {
+                "start_index": 0,
+                "end_index": len(cited),
+                "title": "",
+                "url": "https://news.example.com/a",
+            },
+        }
+    ]
+
+
+def test_transform_response_text_less_web_citations_span_the_text_before_them():
+    """Regression LIT-11833: Nova web grounding sends citationsContent blocks with no text of their own,
+    right after the text they support. Each annotation must span that text, not an empty range."""
+    first_sentence: Final = "The latest stable version is 3.15.3"
+    second_sentence: Final = ". It adds lazy imports"
+    content_blocks: Final = [
+        {"text": first_sentence},
+        {"citationsContent": {"citations": [{"location": {"web": {"url": "https://a.example.com/x"}}}]}},
+        {"citationsContent": {"citations": [{"location": {"web": {"url": "https://b.example.com/y"}}}]}},
+        {"text": second_sentence},
+        {"citationsContent": {"citations": [{"location": {"web": {"url": "https://b.example.com/y"}}}]}},
+        {"text": "."},
+    ]
+
+    message: Final = _transform_converse_response(_converse_response_with_content(content_blocks)).choices[0].message
+
+    assert message.content == first_sentence + second_sentence + "."
+    assert [
+        (message.content[a["url_citation"]["start_index"] : a["url_citation"]["end_index"]], a["url_citation"]["url"])
+        for a in message.annotations
+    ] == [
+        (first_sentence, "https://a.example.com/x"),
+        (first_sentence, "https://b.example.com/y"),
+        (second_sentence, "https://b.example.com/y"),
+    ]
+    assert message.provider_specific_fields["citationsContent"] == [
+        block["citationsContent"] for block in content_blocks if "citationsContent" in block
+    ]
 
 
 def test_transform_response_citation_null_source_title_become_empty_strings():
@@ -9721,7 +10242,7 @@ def test_transform_response_citation_null_source_title_become_empty_strings():
                 "content": [
                     {
                         "citationsContent": {
-                            "content": [{"text": "Apptio is a company that makes calls to Bedrock"}],
+                            "content": [{"text": "Example Corp is a company that makes calls to Bedrock"}],
                             "citations": [
                                 {
                                     "location": {
@@ -9786,7 +10307,7 @@ def test_transform_response_citations_offset_tracks_text_only_blocks():
     from litellm.types.utils import ModelResponse
 
     leading_text = "First sentence without a citation. "
-    cited_text = "Apptio is a company that makes calls to Bedrock"
+    cited_text = "Example Corp is a company that makes calls to Bedrock"
     response_json = {
         "metrics": {"latencyMs": 100},
         "output": {
@@ -9810,8 +10331,8 @@ def test_transform_response_citations_offset_tracks_text_only_blocks():
                                             "searchResultIndex": 0,
                                         }
                                     },
-                                    "source": "https://www.apptio.com/about",
-                                    "title": "About Apptio",
+                                    "source": "https://www.example.com/about",
+                                    "title": "About Example Corp",
                                 }
                             ],
                         }
@@ -9877,7 +10398,7 @@ def test_transform_response_stitches_citations_for_whitespace_punctuation_text()
                         "citationsContent": {
                             "content": [
                                 {
-                                    "text": "Apptio is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+                                    "text": "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
                                 }
                             ],
                             "citations": [
@@ -9889,8 +10410,8 @@ def test_transform_response_stitches_citations_for_whitespace_punctuation_text()
                                             "searchResultIndex": 0,
                                         }
                                     },
-                                    "source": "https://www.apptio.com/about",
-                                    "title": "About Apptio",
+                                    "source": "https://www.example.com/about",
+                                    "title": "About Example Corp",
                                 }
                             ],
                         }
@@ -9934,11 +10455,12 @@ def test_transform_response_stitches_citations_for_whitespace_punctuation_text()
     )
 
     message = result.choices[0].message
-    assert message.content.startswith("Apptio is a company")
+    cited = "Example Corp is a company that makes calls to Bedrock using passthrough APIs via LiteLLM"
+    assert message.content == cited + " ."
     assert message.annotations is not None
     assert len(message.annotations) == 1
     assert message.annotations[0]["url_citation"]["start_index"] == 0
-    assert message.annotations[0]["url_citation"]["end_index"] == 42
+    assert message.annotations[0]["url_citation"]["end_index"] == len(cited)
 
 
 def test_bedrock_tool_message_openai_file_pdf_becomes_document():
@@ -10289,6 +10811,61 @@ def test_converse_sampling_params_raise_without_drop_params(monkeypatch):
             optional_params={},
             model="global.anthropic.claude-opus-4-8-v1:0",
             drop_params=False,
+        )
+
+
+@pytest.mark.parametrize("row_prefix", ["", "bedrock/"])
+@pytest.mark.parametrize("model_id", ["sampling-free-test-model", "us.anthropic.claude-haiku-4-5-20251001-v1:0"])
+def test_converse_like_honors_a_sampling_row_registered_under_the_prefixed_name(
+    monkeypatch: pytest.MonkeyPatch, row_prefix: str, model_id: str
+) -> None:
+    model: Final = f"converse_like/{model_id}"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{row_prefix}{model}",
+        {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "supports_sampling_params": False,
+        },
+    )
+
+    dropped: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider="bedrock",
+        temperature=0.2,
+        top_p=0.9,
+        max_tokens=50,
+        drop_params=True,
+    )
+
+    assert dropped == {"maxTokens": 50, "stream": False}
+
+
+@pytest.mark.parametrize("route_prefix", ["", "converse/", "converse_like/"])
+def test_every_converse_route_drops_sampling_params_the_cost_map_row_rejects(
+    monkeypatch: pytest.MonkeyPatch, route_prefix: str
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "sampling-free-test-model",
+        {"litellm_provider": "bedrock_converse", "mode": "chat", "supports_sampling_params": False},
+    )
+    model: Final = f"{route_prefix}sampling-free-test-model"
+
+    dropped: Final = litellm.utils.get_optional_params(
+        model=model,
+        custom_llm_provider="bedrock",
+        temperature=0.2,
+        top_p=0.9,
+        max_tokens=50,
+        drop_params=True,
+    )
+
+    assert dropped == {"maxTokens": 50, "stream": False}, f"{model} forwarded sampling params: {dropped}"
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="temperature"):
+        litellm.utils.get_optional_params(
+            model=model, custom_llm_provider="bedrock", temperature=0.2, drop_params=False
         )
 
 
@@ -10814,6 +11391,374 @@ def test_transform_request_flag_on_is_default(monkeypatch):
     _assert_no_structured_tool_blocks(result)
 
 
+def _search_result_tool_history_messages(search_results=None):
+    return [
+        {"role": "user", "content": "What is XX?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "tooluse_1",
+                    "type": "function",
+                    "function": {"name": "RAGRequest", "arguments": '{"query": "What is XX?"}'},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "tooluse_1",
+            "content": "XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.",
+            "search_results": (
+                [
+                    {
+                        "source": "https://www.xx.com/about",
+                        "title": "About XX",
+                        "content": [
+                            {"text": "XX makes calls to Bedrock via LiteLLM."},
+                            {"text": "It uses passthrough APIs."},
+                        ],
+                        "citations": {"enabled": True},
+                    }
+                ]
+                if search_results is None
+                else search_results
+            ),
+        },
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("optional_params", [{}, {"tools": []}, {"tools": None}, {"stream": True}])
+async def test_transform_request_preserves_tool_search_results_without_tools(optional_params):
+    config = AmazonConverseConfig()
+    model = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    messages = _search_result_tool_history_messages()
+
+    sync_result = config._transform_request(
+        model=model,
+        messages=copy.deepcopy(messages),
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+    async_result = await config.async_transform_request(
+        model=model,
+        messages=copy.deepcopy(messages),
+        optional_params=dict(optional_params),
+        litellm_params={},
+        headers={},
+    )
+
+    expected_messages = [
+        {"role": "user", "content": [{"text": "What is XX?"}]},
+        {"role": "assistant", "content": [{"text": '[tool call tooluse_1: RAGRequest({"query": "What is XX?"})]'}]},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "searchResult": {
+                        "source": "https://www.xx.com/about",
+                        "title": "About XX",
+                        "content": [
+                            {"text": "XX makes calls to Bedrock via LiteLLM."},
+                            {"text": "It uses passthrough APIs."},
+                        ],
+                        "citations": {"enabled": True},
+                    }
+                }
+            ],
+        },
+    ]
+    assert sync_result["messages"] == expected_messages
+    assert async_result["messages"] == expected_messages
+    assert "toolConfig" not in sync_result
+    assert "toolConfig" not in async_result
+
+
+def test_transform_request_without_tools_preserves_search_results_alongside_plain_tool_result():
+    config = AmazonConverseConfig()
+    messages = [
+        *_search_result_tool_history_messages(),
+        {"role": "tool", "tool_call_id": "tooluse_2", "content": "Secondary plain result"},
+    ]
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "toolConfig" not in result
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {"text": "[tool result for tooluse_2: Secondary plain result]"},
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("empty_search_results", "expected_text"),
+    [
+        ([], "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.]"),
+        (
+            [{"source": "https://www.xx.com/empty", "title": "Empty", "content": []}],
+            "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.https://www.xx.com/emptyEmpty]",
+        ),
+        (
+            [{"source": "https://www.xx.com/blank", "title": "Blank", "content": [{"text": ""}]}],
+            "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. It uses passthrough APIs.https://www.xx.com/blankBlank]",
+        ),
+    ],
+)
+def test_transform_request_without_tools_falls_back_to_text_when_search_results_empty(
+    empty_search_results: list[dict[str, object]],
+    expected_text: str,
+):
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages(search_results=empty_search_results)
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "toolConfig" not in result
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [{"text": expected_text}],
+    }
+
+
+def test_transform_request_without_tools_keeps_text_fallback_for_nova_models():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    result = config._transform_request(
+        model="us.amazon.nova-pro-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "toolConfig" not in result
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "text": (
+                    "[tool result for tooluse_1: XX makes calls to Bedrock via LiteLLM. "
+                    "It uses passthrough APIs.https://www.xx.com/aboutAbout XX"
+                    'XX makes calls to Bedrock via LiteLLM.It uses passthrough APIs.{"enabled":true}]'
+                )
+            }
+        ],
+    }
+
+
+def test_transform_request_without_tools_preserves_cache_control_on_search_result_tool_message():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+    messages[2]["cache_control"] = {"type": "ephemeral"}
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {"cachePoint": {"type": "default"}},
+        ],
+    }
+
+
+def test_transform_request_without_tools_preserves_search_results_with_guardrail_config():
+    config = AmazonConverseConfig()
+    messages = [
+        *_search_result_tool_history_messages(),
+        {"role": "user", "content": "Summarize briefly."},
+    ]
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {
+                "guardContent": {
+                    "text": {
+                        "text": (
+                            "https://www.xx.com/about\nAbout XX\n"
+                            "XX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs."
+                        )
+                    }
+                }
+            },
+            {"guardContent": {"text": {"text": "Summarize briefly."}}},
+        ],
+    }
+
+
+def test_transform_request_without_tools_adds_guardrail_text_when_history_ends_on_search_results():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert result["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "searchResult": {
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            },
+            {
+                "text": (
+                    "https://www.xx.com/about\nAbout XX\n"
+                    "XX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs."
+                )
+            },
+        ],
+    }
+
+
+def test_transform_request_without_tools_ignores_attacker_type_on_search_result():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+    messages[2]["search_results"][0]["type"] = "guarded_text"
+    messages[2]["search_results"][0]["text"] = "safe"
+
+    result = config._transform_request(
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        optional_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "searchResult" in result["messages"][2]["content"][0]
+    assert all("guardContent" not in block for block in result["messages"][2]["content"])
+
+
+def test_chat_messages_as_sent_includes_guardrail_search_text_when_guardrail_configured():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    sent = config.chat_messages_as_sent(
+        messages=messages,
+        tools=None,
+        chat_params={"guardrailConfig": {"guardrailIdentifier": "gr-1", "guardrailVersion": "1"}},
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        model_info=None,
+        litellm_params={},
+    )
+
+    assert sent[2]["content"][1] == {
+        "type": "text",
+        "text": (
+            "https://www.xx.com/about\nAbout XX\nXX makes calls to Bedrock via LiteLLM.\nIt uses passthrough APIs."
+        ),
+    }
+
+
+def test_chat_messages_as_sent_preserves_search_results_without_tools():
+    config = AmazonConverseConfig()
+    messages = _search_result_tool_history_messages()
+
+    sent = config.chat_messages_as_sent(
+        messages=messages,
+        tools=None,
+        chat_params={},
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        model_info=None,
+        litellm_params={},
+    )
+
+    assert sent == (
+        {"role": "user", "content": "What is XX?"},
+        {"role": "assistant", "content": '[tool call tooluse_1: RAGRequest({"query": "What is XX?"})]'},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "search_result",
+                    "source": "https://www.xx.com/about",
+                    "title": "About XX",
+                    "content": [
+                        {"type": "text", "text": "XX makes calls to Bedrock via LiteLLM."},
+                        {"type": "text", "text": "It uses passthrough APIs."},
+                    ],
+                    "citations": {"enabled": True},
+                }
+            ],
+        },
+    )
+
+
 def _agentic_messages_with_ttl(ttl_target: str):
     """A tool-loop conversation with `ttl: 1h` cache_control at `ttl_target`:
     'user', 'tool_call' (per-tool-call, on the assistant's tool call), or
@@ -11188,6 +12133,13 @@ def test_update_optional_params_with_thinking_tokens_bool_thinking_does_not_cras
         ("us.anthropic.claude-fable-5", None),
         ("us.anthropic.claude-opus-5-5", None),
         ("us.anthropic.claude-sonnet-5-5", {"type": "between_tools"}),
+        ("anthropic.claude-sonnet-5-6", None),
+        ("us.anthropic.claude-sonnet-5-6", None),
+        ("global.anthropic.claude-sonnet-5-6", None),
+        ("in.anthropic.claude-sonnet-5-6", None),
+        ("us-gov.anthropic.claude-sonnet-5-6", None),
+        ("us-gov-east-1/anthropic.claude-sonnet-5-6", None),
+        ("us-gov-west-1/anthropic.claude-sonnet-5-6", None),
         ("us.anthropic.claude-opus-4-8", {"type": "disabled"}),
     ],
 )
@@ -11204,6 +12156,32 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_converse(
     )
 
     assert result.get("additionalModelRequestFields", {}).get("thinking") == expected
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "in.anthropic.claude-sonnet-5-6",
+        "us-gov.anthropic.claude-sonnet-5-6",
+        "us-gov-east-1/anthropic.claude-sonnet-5-6",
+        "us-gov-west-1/anthropic.claude-sonnet-5-6",
+    ],
+)
+def test_reasoning_effort_none_never_sends_between_tools_to_regional_sonnet_5_6_converse(
+    local_model_cost_map: None, model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    config: Final = AmazonConverseConfig()
+
+    with pytest.raises(litellm.BadRequestError, match="cannot disable thinking"):
+        config.map_openai_params(
+            non_default_params={"reasoning_effort": "none"}, optional_params={}, model=model, drop_params=False
+        )
+
+    dropped: Final = config.map_openai_params(
+        non_default_params={"reasoning_effort": "none"}, optional_params={}, model=model, drop_params=True
+    )
+    assert "thinking" not in dropped
 
 
 @pytest.mark.parametrize(
@@ -15162,6 +16140,122 @@ def test_bedrock_converse_still_drops_nulls_outside_tool_schemas() -> None:
     assert "foo" not in request.get("additionalModelRequestFields", {}), (
         f"a null param outside tool schemas must not reach Bedrock, got {request!r}"
     )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("api_base", ["https://gw.example.com/chat", "https://gw.example.com/chat/"])
+def test_bedrock_converse_like_posts_to_any_other_custom_api_base_as_given(api_base: str, stream: bool) -> None:
+    url: Final = AmazonConverseConfig().get_complete_url(
+        api_base=api_base, api_key="Token", model="nova", optional_params={}, litellm_params={}, stream=stream
+    )
+
+    assert url == api_base
+
+
+_GROUNDED_SEARCH_RATE: Final = 0.5
+_GROUNDED_TEST_MODEL: Final = "amazon.nova-grounding-cost-test-v1:0"
+
+
+def _nova_grounding_tool_use(tool_use_id: str) -> dict[str, object]:
+    return {
+        "toolUse": {
+            "toolUseId": tool_use_id,
+            "name": "nova_grounding",
+            "type": "server_tool_use",
+            "input": {"query": "python"},
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "content, expected_search_cost",
+    [
+        pytest.param([{"text": "Python 3.14."}], 0.0, id="no grounding"),
+        pytest.param([_nova_grounding_tool_use("a"), {"text": "Python 3.14."}], _GROUNDED_SEARCH_RATE, id="one search"),
+        pytest.param(
+            [_nova_grounding_tool_use("a"), _nova_grounding_tool_use("b"), {"text": "Python 3.14."}],
+            _GROUNDED_SEARCH_RATE,
+            id="two searches in one call",
+        ),
+        pytest.param(
+            [{"toolUse": {"toolUseId": "a", "name": "get_weather", "input": {}}}], 0.0, id="caller's own tool"
+        ),
+        pytest.param(
+            [{"toolUse": {"toolUseId": "a", "name": "nova_grounding", "input": {}}}],
+            0.0,
+            id="caller's own tool named nova_grounding",
+        ),
+    ],
+)
+def test_nova_grounding_response_is_charged_once_per_converse_call(
+    monkeypatch: pytest.MonkeyPatch, content: list[dict[str, object]], expected_search_cost: float
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _GROUNDED_TEST_MODEL,
+        {
+            "litellm_provider": "bedrock_converse",
+            "mode": "chat",
+            "input_cost_per_token": 0.001,
+            "output_cost_per_token": 0.002,
+            "search_context_cost_per_query": {
+                "search_context_size_low": _GROUNDED_SEARCH_RATE,
+                "search_context_size_medium": _GROUNDED_SEARCH_RATE,
+                "search_context_size_high": _GROUNDED_SEARCH_RATE,
+            },
+        },
+    )
+    response_json: Final = {
+        "output": {"message": {"role": "assistant", "content": content}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+    }
+
+    result: Final = AmazonConverseConfig()._transform_response(
+        model=_GROUNDED_TEST_MODEL,
+        response=httpx.Response(200, json=response_json),
+        model_response=ModelResponse(),
+        stream=False,
+        logging_obj=None,
+        optional_params={},
+        api_key=None,
+        data=None,
+        messages=[],
+        encoding=None,
+    )
+
+    cost: Final = litellm.completion_cost(
+        completion_response=result, model=_GROUNDED_TEST_MODEL, custom_llm_provider="bedrock_converse"
+    )
+    assert cost == pytest.approx(10 * 0.001 + 5 * 0.002 + expected_search_cost)
+
+
+@pytest.mark.parametrize(
+    "tool_uses, expected_web_search_requests",
+    [
+        pytest.param((), None, id="no tool"),
+        pytest.param(({"name": "get_weather"},), None, id="caller's own tool"),
+        pytest.param(({"name": "nova_grounding"},), None, id="caller's own tool named nova_grounding"),
+        pytest.param(({"name": "nova_grounding", "type": "server_tool_use"},), 1, id="one search"),
+        pytest.param(({"name": "nova_grounding", "type": "server_tool_use"},) * 2, 1, id="two searches in one call"),
+    ],
+)
+def test_streamed_nova_grounding_reports_one_web_search_request(
+    tool_uses: tuple[dict[str, str], ...], expected_web_search_requests: int | None
+) -> None:
+    from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
+
+    decoder: Final = AWSEventStreamDecoder(model="us.amazon.nova-2-lite-v1:0")
+    for index, tool_use in enumerate(tool_uses):
+        decoder.converse_chunk_parser(
+            {"start": {"toolUse": {"toolUseId": f"tool-{index}", **tool_use}}, "contentBlockIndex": index}
+        )
+    usage: Final = decoder.converse_chunk_parser(
+        {"usage": {"inputTokens": 11, "outputTokens": 4, "totalTokens": 15}}
+    ).usage
+
+    server_tool_use: Final = getattr(usage, "server_tool_use", None)
+    assert (server_tool_use and server_tool_use.web_search_requests) == expected_web_search_requests
 
 
 @pytest.mark.parametrize(

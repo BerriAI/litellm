@@ -34,6 +34,7 @@ from pydantic import BaseModel, model_serializer
 import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM, RETURN_RAW_MODEL_NAME_METADATA_KEY
+from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
@@ -1256,6 +1257,33 @@ async def test_async_data_generator_yields_sse_chunks_and_done(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_async_data_generator_runs_a_per_chunk_hook_assigned_mid_stream_on_the_rest_of_that_stream(monkeypatch):
+    guardrail = CustomGuardrail(guardrail_name="starts-checking-late", default_on=True, event_hook="post_call")
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    ps.ProxyLogging._callback_capabilities_cache.clear()
+    seen: list[str] = []
+
+    async def record_text_so_far(user_api_key_dict: UserAPIKeyAuth, response: str) -> None:
+        seen.append(response)
+
+    async def provider_stream() -> AsyncIterator[ModelResponseStream]:
+        yield _simple_chunk(content="one")
+        setattr(guardrail, "async_post_call_streaming_hook", record_text_so_far)
+        yield _simple_chunk(content="two")
+        yield _simple_chunk(content="three")
+
+    sent = [
+        frame
+        async for frame in async_data_generator(
+            response=provider_stream(), user_api_key_dict=_user_auth(), request_data={"model": "gpt-4"}
+        )
+    ]
+    ps.ProxyLogging._callback_capabilities_cache.clear()
+
+    assert (seen, len(sent)) == (["onetwo", "onetwothree"], 4)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider_chunks", [0, 1], ids=["before_output", "after_output"])
 async def test_async_data_generator_refunds_the_reservation_when_the_client_leaves_and_nothing_bills_the_stream(
     monkeypatch: pytest.MonkeyPatch, provider_chunks: int
@@ -2425,6 +2453,37 @@ async def test_responses_stream_keeps_tool_deltas_and_only_emits_a_valid_termina
 
 
 @pytest.mark.asyncio
+async def test_responses_stream_refused_after_completed_sends_the_refusal_as_an_error_event() -> None:
+    refusal_message: Final = "Violated content safety policy"
+    response: Final = ResponsesAPIResponse(id="resp_refused", created_at=1, model="gpt-6-astra", output=[])
+    created: Final = ResponseCreatedEvent.model_validate(
+        {"type": "response.created", "sequence_number": 0, "response": response}
+    )
+    completed: Final = ResponseCompletedEvent.model_validate(
+        {"type": "response.completed", "sequence_number": 1, "response": response}
+    )
+
+    async def upstream() -> AsyncIterator[BaseModel]:
+        yield created
+        yield completed
+        raise HTTPException(status_code=400, detail={"error": refusal_message})
+
+    frames: Final = [
+        frame.decode() if isinstance(frame, bytes) else frame
+        async for frame in select_data_generator(
+            response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+        )
+    ]
+
+    assert [frame.split("\n", 1)[0] for frame in frames[-2:]] == ["event: response.completed", "event: error"]
+    error_event: Final = json.loads(frames[-1].split("data: ", 1)[1])
+    assert error_event["type"] == "error"
+    assert error_event["message"] == refusal_message
+    assert error_event["code"] == "invalid_request_error"
+    assert error_event["sequence_number"] == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("raw_sse_stream", [False, True])
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
 @pytest.mark.parametrize(
@@ -3510,3 +3569,61 @@ async def test_async_data_generator_lets_other_tasks_run_during_a_stream_that_ne
 
     assert "other" in order[:-1], order
     assert order.index("other") >= 3, order
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_raised_before_a_responses_stream_sends_a_frame_streams_the_replacement_text() -> (
+    None
+):
+    async def upstream() -> AsyncIterator[object]:
+        raise ModifyResponseException(
+            message="blocked by policy", model="local-model", request_data={"stream": True}, guardrail_name="g"
+        )
+        yield
+
+    frames: Final = tuple(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in select_data_generator(
+                response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+            )
+        ]
+    )
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in "".join(frames).splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events][-1] == "response.completed"
+    assert "response.failed" not in [event["type"] for event in events]
+    assert [event["delta"] for event in events if event["type"] == "response.output_text.delta"] == [
+        "blocked by policy"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_the_failure_hook_replaced_fails_a_responses_stream_with_the_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_ReplacesClientErrors()])
+
+    async def upstream() -> AsyncIterator[object]:
+        raise ModifyResponseException(
+            message="blocked by policy", model="local-model", request_data={"stream": True}, guardrail_name="g"
+        )
+        yield
+
+    frames: Final = "".join(
+        [
+            frame.decode() if isinstance(frame, bytes) else frame
+            async for frame in select_data_generator(
+                response=upstream(), user_api_key_dict=_user_auth(), request_data={}, responses_stream_errors=True
+            )
+        ]
+    )
+    events: Final = [
+        json.loads(line.removeprefix("data: ")) for line in frames.splitlines() if line.startswith("data: {")
+    ]
+
+    assert [event["type"] for event in events] == ["response.failed"], frames
+    assert "Request blocked by policy" in events[0]["response"]["error"]["message"], frames
+    assert "blocked by policy" not in frames.replace("Request blocked by policy", ""), frames
