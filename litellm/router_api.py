@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     from litellm.caching.caching import DualCache, RedisCache
     from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+    from litellm.litellm_core_utils.model_cost_table import ModelCostVersion
     from litellm.litellm_core_utils.pattern_match_deployments import PatternMatchRouter
     from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -179,7 +180,9 @@ GroupField: TypeAlias = Literal[
     "service_tiers",
     "pinned_reasoning_efforts",
     "max_input_tokens",
+    "codex_priority",
     "deployment_model_info",
+    "supported_endpoints",
     "token_limits",
     "listing_info",
 ]
@@ -382,6 +385,9 @@ class _RegistryHost(Protocol):
     def _registry_version(self) -> int: ...
 
     @property
+    def _deployment_prices_version(self) -> "ModelCostVersion": ...
+
+    @property
     def _core_model_list(self) -> "HostedModelList": ...
 
     @property
@@ -556,9 +562,17 @@ class _RegistryHost(Protocol):
         self, model_name: str, team_id: str | None = None
     ) -> tuple[int | None, ...]: ...
 
+    def _core_get_configured_codex_priorities(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[int | None, ...]: ...
+
     def _core_get_routable_deployment_model_info(
         self, model_name: str, team_id: str | None = None
     ) -> "tuple[ModelMapInfo | None, ...]": ...
+
+    def _core_get_routable_supported_endpoints(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[tuple[str, ...] | None, ...]: ...
 
     def _core_get_configured_token_limits(self, model_name: str) -> tuple[int | None, int | None]: ...
 
@@ -607,6 +621,10 @@ class RouterRegistry:
     @property
     def version(self) -> int:
         return self._router._registry_version
+
+    @property
+    def prices_version(self) -> "ModelCostVersion":
+        return self._router._deployment_prices_version
 
     # -- one deployment -------------------------------------------------------------------------
 
@@ -1210,7 +1228,7 @@ class RouterRegistry:
         self,
         name: str,
         *,
-        field: Literal["max_input_tokens"],
+        field: Literal["max_input_tokens", "codex_priority"],
         include_hidden: bool = False,
         team_id: str | None = None,
     ) -> tuple[int | None, ...]: ...
@@ -1224,6 +1242,16 @@ class RouterRegistry:
         include_hidden: bool = False,
         team_id: str | None = None,
     ) -> "tuple[ModelMapInfo | None, ...]": ...
+
+    @overload
+    def group(
+        self,
+        name: str,
+        *,
+        field: Literal["supported_endpoints"],
+        include_hidden: bool = False,
+        team_id: str | None = None,
+    ) -> tuple[tuple[str, ...] | None, ...]: ...
 
     @overload
     def group(
@@ -1264,7 +1292,11 @@ class RouterRegistry:
         - ``service_tiers``: (was ``get_configured_service_tiers``)
         - ``pinned_reasoning_efforts``: the ``reasoning_effort`` each routable deployment pins
         - ``max_input_tokens``: each routable deployment's own ``model_info.max_input_tokens``
+        - ``codex_priority``: each routable deployment's own ``model_info.codex_priority``, the
+          wildcard routes' for a name only a wildcard serves
         - ``deployment_model_info``: each routable deployment's model info, merged with the pricing map
+        - ``supported_endpoints``: each routable deployment's own ``model_info.supported_endpoints``, else its
+          underlying model's catalog list, never one another deployment of that model declared
         """
         r: Final = self._router
         if field == "info":
@@ -1281,8 +1313,12 @@ class RouterRegistry:
             return r._core_get_pinned_reasoning_efforts(name, team_id=team_id)
         if field == "max_input_tokens":
             return r._core_get_configured_max_input_tokens(name, team_id=team_id)
+        if field == "codex_priority":
+            return r._core_get_configured_codex_priorities(name, team_id=team_id)
         if field == "deployment_model_info":
             return r._core_get_routable_deployment_model_info(name, team_id=team_id)
+        if field == "supported_endpoints":
+            return r._core_get_routable_supported_endpoints(name, team_id=team_id)
         if field == "token_limits":
             return r._core_get_configured_token_limits(name)
         if field == "listing_info":

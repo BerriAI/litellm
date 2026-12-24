@@ -2237,6 +2237,11 @@ class _FailedTrackingAlerts:
         ("_aresponses_websocket", True),
         ("acreate_interaction", True),
         ("_arealtime", False),
+        ("acreate_realtime_client_secret", False),
+        ("acreate_realtime_transcription_session", False),
+        ("arealtime_calls", False),
+        ("acreate_realtime_translation_client_secret", False),
+        ("arealtime_translation_calls", False),
         ("aget_interaction", False),
         ("adelete_interaction", False),
         ("acancel_interaction", False),
@@ -2883,6 +2888,26 @@ async def test_enrich_remembers_as_many_missing_keys_as_the_auth_cache_holds_and
             assert await aliases_of_every_caller() == {None}
             load_key.return_value = UserAPIKeyAuth(token="created-later-hash", key_alias="created-later")
             assert await aliases_of_every_caller() == {"created-later"}
+
+
+@pytest.mark.asyncio
+async def test_enrich_failure_metadata_reads_no_key_row_for_a_jwt_session_but_still_names_its_team():
+    load_key: Final = AsyncMock(return_value=UserAPIKeyAuth(token="jwt-session-alice", key_alias="not-a-jwt-key"))
+    team: Final = MagicMock(team_alias="jwt-team-alias")
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+        patch("litellm.proxy.auth.auth_checks.load_key_object", load_key),
+        patch("litellm.proxy.hooks.proxy_track_cost_callback.get_team_object", AsyncMock(return_value=team)),
+    ):
+        result: Final = await ProxyDBLogger._enrich_failure_metadata_with_key_info(
+            {"user_api_key": "jwt-session-alice", "user_api_key_user_id": "alice", "user_api_key_team_id": "team-1"}
+        )
+
+    assert result.get("user_api_key_alias") is None
+    assert result["user_api_key_team_alias"] == "jwt-team-alias"
+    assert load_key.await_count == 0
 
 
 @pytest.mark.asyncio

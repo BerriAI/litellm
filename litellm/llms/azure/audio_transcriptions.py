@@ -35,7 +35,7 @@ class AzureAudioTranscription(AzureChatCompletion):
         logging_obj: "LiteLLMLoggingObj",
         model_response: TranscriptionResponse,
         timeout: float,
-        max_retries: int,
+        max_retries: int | None,
         api_key: str | None = None,
         api_base: str | None = None,
         api_version: str | None = None,
@@ -81,7 +81,7 @@ class AzureAudioTranscription(AzureChatCompletion):
             model=model,
             _is_async=False,
             client=client,
-            litellm_params=litellm_params,
+            litellm_params={**(litellm_params or {}), "max_retries": max_retries},
         )
         if not isinstance(azure_client, AzureOpenAI):
             raise AzureOpenAIError(
@@ -151,7 +151,7 @@ class AzureAudioTranscription(AzureChatCompletion):
                 model=model,
                 _is_async=True,
                 client=client,
-                litellm_params=litellm_params,
+                litellm_params={**(litellm_params or {}), "max_retries": max_retries},
             )
             if not isinstance(async_azure_client, AsyncAzureOpenAI):
                 raise AzureOpenAIError(

@@ -62,6 +62,8 @@ struct ScriptedHost {
     /// Every callback filter run raises this, as a filter refusing the group does.
     callback_filter_refusal: Option<AttemptError>,
     text_only_ids: &'static [&'static str],
+    /// The deployments the tag stage drops, as ones without the request's tags.
+    untagged_ids: &'static [&'static str],
 }
 
 impl ScriptedHost {
@@ -301,7 +303,10 @@ impl RouterHost for ScriptedHost {
         }
         match self.pick_failures.lock().pop_front() {
             Some(failure) => Err(failure.into()),
-            None => Ok(candidates),
+            None => Ok(candidates
+                .into_iter()
+                .filter(|deployment| !self.untagged_ids.contains(&deployment.id.as_str()))
+                .collect()),
         }
     }
 
@@ -551,6 +556,17 @@ fn a_responses_message_without_a_role() -> AttemptError {
     failed.classes = std::iter::once("MissingResponsesMessageRoleError".into())
         .chain(failed.classes.iter().cloned())
         .collect();
+    failed
+}
+
+fn thinking_bound_to_another_conversation() -> AttemptError {
+    let mut failed = failure(FailureKind::BadRequest, 400);
+    failed.classes = ["BadRequestError".into()].into();
+    failed.names_provider = true;
+    failed.detail = Some(
+        "litellm.BadRequestError: AnthropicException - messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
+            .into(),
+    );
     failed
 }
 
@@ -2083,6 +2099,218 @@ async fn an_order_chain_ending_on_an_empty_tier_raises_by_whether_a_deployment_w
     }));
 }
 
+/// A routing filter leaves order 2 of `primary` nothing to try, and none of it is cooling down.
+/// The deployment's 401 stays the error only when the chain ends on that order tier.
+#[rstest]
+#[case::ending_on_the_order_tier_keeps_the_deployment_failure(&[], json!({"num_retries": 0}), Some(401))]
+#[case::ending_on_a_fallback_group_keeps_its_empty_answer(
+    &[],
+    json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+    None
+)]
+#[case::ending_on_a_fallback_groups_own_order_tier_keeps_its_empty_answer(
+    &[
+        json!({"model_name": "spare", "litellm_params": {"model": "anthropic/s1", "order": 1}, "model_info": {"id": "s1"}}),
+        json!({"model_name": "spare", "litellm_params": {"model": "anthropic/s2", "order": 2}, "model_info": {"id": "s2"}}),
+    ],
+    json!({"num_retries": 0, "fallbacks": [{"primary": ["spare"]}]}),
+    None
+)]
+#[case::a_fallback_group_the_walk_skips_leaves_the_order_tier_last(
+    &[],
+    json!({"num_retries": 0, "fallbacks": [{"primary": ["primary"]}]}),
+    Some(401)
+)]
+#[tokio::test]
+async fn an_order_chain_past_a_filtered_out_tier_raises_by_where_it_ends(
+    #[case] more_deployments: &[serde_json::Value],
+    #[case] dynamic: serde_json::Value,
+    #[case] kept_status: Option<u16>,
+) {
+    let host = Arc::new(ScriptedHost {
+        untagged_ids: &["p2", "b1", "s1", "s2"],
+        ..ScriptedHost::failing("primary", vec![failure(FailureKind::Authentication, 401)])
+    });
+    let mut config = tiers(true);
+    config.model_list.extend(
+        more_deployments
+            .iter()
+            .cloned()
+            .map(|d| serde_json::from_value(d).unwrap()),
+    );
+    let router = router(config, dynamic, host.clone());
+
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                filter_tags: true,
+                ..request()
+            },
+        )
+        .await;
+
+    let raised_status = match &refused {
+        Err(Error::Attempt {
+            failure: failed, ..
+        }) => failed.status,
+        Err(Error::NoHealthyDeployments { .. }) => None,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(raised_status, kept_status, "{refused:?}");
+    assert_eq!(host.selected(), ["p1"]);
+    assert!(host.events.lock().contains(&RouterEvent::OrderChainFailed {
+        level: 0,
+        last_hop: kept_status.is_none()
+    }));
+}
+
+/// The last order of `primary` is ruled out by the request's tags: a deployment's own answer
+/// stays only when no deployment of the chain failed with a status a retry is due for.
+#[rstest]
+#[case::a_bad_request_stays(
+    vec![failure(FailureKind::BadRequest, 400)],
+    &["p2", "p3"],
+    Some(400),
+    0,
+    &["p1"]
+)]
+#[case::a_server_error_gives_way_to_the_empty_tier(vec![server_error()], &["p2", "p3"], None, 0, &["p1"])]
+#[case::a_timeout_gives_way_to_the_empty_tier(
+    vec![failure(FailureKind::Timeout, 408)],
+    &["p2", "p3"],
+    None,
+    0,
+    &["p1"]
+)]
+#[case::a_rate_limit_gives_way_to_the_empty_tier(
+    vec![failure(FailureKind::RateLimit, 429)],
+    &["p2", "p3"],
+    None,
+    0,
+    &["p1"]
+)]
+#[case::a_later_tiers_server_error_gives_way_to_the_empty_tier(
+    vec![failure(FailureKind::Authentication, 401), server_error()],
+    &["p3"],
+    None,
+    0,
+    &["p1", "p2"]
+)]
+#[case::an_earlier_tiers_server_error_gives_way_to_the_empty_tier(
+    vec![server_error(), failure(FailureKind::Authentication, 401)],
+    &["p3"],
+    None,
+    0,
+    &["p1", "p2"]
+)]
+#[case::a_server_error_the_retry_followed_gives_way_to_the_empty_tier(
+    vec![server_error(), failure(FailureKind::Authentication, 401)],
+    &["p2", "p3"],
+    None,
+    1,
+    &["p1", "p1"]
+)]
+#[tokio::test]
+async fn an_order_chain_past_a_filtered_out_tier_raises_by_whether_a_retry_is_due(
+    #[case] deployment_failures: Vec<AttemptError>,
+    #[case] untagged_ids: &'static [&'static str],
+    #[case] kept_status: Option<u16>,
+    #[case] num_retries: u32,
+    #[case] selected: &[&str],
+) {
+    let host = Arc::new(ScriptedHost {
+        untagged_ids,
+        ..ScriptedHost::failing("primary", deployment_failures)
+    });
+    let mut config = tiers(true);
+    config.model_list.push(
+        serde_json::from_value(json!({"model_name": "primary", "litellm_params": {"model": "openai/p3", "order": 3}, "model_info": {"id": "p3"}}))
+            .unwrap(),
+    );
+    let router = router(config, json!({"num_retries": num_retries}), host.clone());
+
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                filter_tags: true,
+                ..request()
+            },
+        )
+        .await;
+
+    let raised_status = match &refused {
+        Err(Error::Attempt {
+            failure: failed, ..
+        }) => failed.status,
+        Err(Error::NoHealthyDeployments { .. }) => None,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(raised_status, kept_status, "{refused:?}");
+    assert_eq!(host.selected(), selected);
+}
+
+/// The health checks last failed order 2 of `primary`: a wait helps only while that failure is
+/// fresh enough to still keep the deployment out.
+#[rstest]
+#[case::a_tier_the_health_checks_keep_out_stays_retryable("p2", 0.0, None)]
+#[case::a_tier_whose_failed_check_went_stale_keeps_the_deployment_failure("p2", 3600.0, Some(401))]
+#[case::a_batch_only_deployment_a_chat_call_never_picks_keeps_the_deployment_failure(
+    "pb",
+    0.0,
+    Some(401)
+)]
+#[tokio::test]
+async fn an_order_chain_ending_on_an_unhealthy_tier_raises_by_whether_the_check_still_holds(
+    #[case] unhealthy_id: &str,
+    #[case] check_age: f64,
+    #[case] kept_status: Option<u16>,
+) {
+    let host = Arc::new(ScriptedHost {
+        untagged_ids: &["p2", "pb"],
+        ..ScriptedHost::failing("primary", vec![failure(FailureKind::Authentication, 401)])
+    });
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    host.cache.inner.set_health_states(HashMap::from([(
+        unhealthy_id.to_owned(),
+        HealthState {
+            is_healthy: false,
+            timestamp: now - check_age,
+        },
+    )]));
+    let mut config = tiers(true);
+    config.enable_health_check_routing = true;
+    config.model_list.push(
+        serde_json::from_value(json!({"model_name": "primary", "litellm_params": {"model": "azure/batch", "order": 2}, "model_info": {"id": "pb", "mode": "batch"}}))
+            .unwrap(),
+    );
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                filter_tags: true,
+                ..request()
+            },
+        )
+        .await;
+
+    let raised_status = match &refused {
+        Err(Error::Attempt {
+            failure: failed, ..
+        }) => failed.status,
+        Err(Error::NoHealthyDeployments { .. }) => None,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(raised_status, kept_status, "{refused:?}");
+    assert_eq!(host.selected(), ["p1"]);
+}
+
 #[rstest]
 #[case::context_window_skips_it(context_window(), "backup")]
 #[case::a_rate_limit_takes_it(failure(FailureKind::RateLimit, 429), "primary")]
@@ -2618,6 +2846,29 @@ async fn a_retry_that_fails_after_a_context_window_error_falls_back_on_that_erro
 
 #[rstest]
 #[tokio::test]
+async fn thinking_bound_to_another_conversation_on_a_retry_after_a_context_window_error_is_raised(
+    config: RouterConfig,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![context_window(), thinking_bound_to_another_conversation()],
+    ));
+    let router = router(
+        pre_call_checked(config),
+        json!({"num_retries": 2, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let refused = router
+        .call(Op::from("aanthropic_messages"), request())
+        .await;
+    assert!(
+        matches!(refused, Err(Error::Attempt { failure, .. }) if failure.invalid_as_sent() && failure.status == Some(400))
+    );
+    assert_eq!(host.selected().len(), 2);
+}
+
+#[rstest]
+#[tokio::test]
 async fn a_guardrail_block_on_a_retry_after_a_context_window_error_ends_the_call(
     config: RouterConfig,
 ) {
@@ -2799,6 +3050,50 @@ async fn a_responses_message_without_a_role_is_neither_retried_nor_falls_back(
 }
 
 #[rstest]
+#[case::fallbacks(json!({"num_retries": 3, "fallbacks": [{"primary": ["backup"]}]}))]
+#[case::default_fallbacks(json!({"num_retries": 3, "default_fallbacks": ["backup"]}))]
+#[tokio::test]
+async fn thinking_bound_to_another_conversation_is_neither_retried_nor_falls_back(
+    config: RouterConfig,
+    #[case] dynamic: Value,
+) {
+    let mut config = config;
+    config.retry_policy = serde_json::from_value(json!({"BadRequestErrorRetries": 2})).unwrap();
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![thinking_bound_to_another_conversation()],
+    ));
+    let router = router(config, dynamic, host.clone());
+    let refused = router
+        .call(Op::from("aanthropic_messages"), request())
+        .await;
+    assert!(
+        matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.status == Some(400))
+    );
+    assert_eq!((host.retries(), host.selected().len()), (0, 1));
+}
+
+#[rstest]
+#[tokio::test]
+async fn thinking_bound_to_another_conversation_on_a_fallback_moves_on_to_the_next_target() {
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", vec![server_error()]),
+        ("backup", vec![thinking_bound_to_another_conversation()]),
+    ]));
+    let router = router(
+        tiers(false),
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup", "context"]}]}),
+        host.clone(),
+    );
+    let answered = router
+        .call(Op::from("aanthropic_messages"), request())
+        .await
+        .map(|response| (response.deployment_id, response.attempted_fallbacks));
+    assert_eq!(answered.ok(), Some(("c1".to_owned(), 2)));
+    assert_eq!(host.selected(), ["p1", "b1", "c1"]);
+}
+
+#[rstest]
 #[tokio::test]
 async fn a_chat_message_without_a_role_still_falls_back(config: RouterConfig) {
     let host = Arc::new(ScriptedHost::failing(
@@ -2904,6 +3199,70 @@ async fn a_retry_that_fails_beyond_any_retry_ends_the_retries(
     let refused = router.call(Op::from("acompletion"), request()).await;
     assert!(
         matches!(refused, Err(Error::Attempt { failure: failed, .. }) if failed.ends_retries())
+    );
+    assert_eq!((host.retries(), host.selected().len()), (1, 2));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_guardrail_block_on_a_retry_is_raised_to_the_caller(
+    mut config: RouterConfig,
+    #[values(
+        AttemptError::new(FailureKind::GuardrailIntervention, None),
+        guardrail_block()
+    )]
+    block: AttemptError,
+    #[values(json!({"InternalServerErrorRetries": 3}), json!({}))] retry_policy: serde_json::Value,
+) {
+    config.retry_policy = serde_json::from_value(retry_policy).unwrap();
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![server_error(), block],
+    ));
+    let router = router(config, json!({"num_retries": 3}), host.clone());
+    let blocked = router.call(Op::from("acompletion"), request()).await;
+    assert!(
+        matches!(blocked, Err(Error::Attempt { failure, .. }) if failure.kind == FailureKind::GuardrailIntervention)
+    );
+    assert_eq!((host.retries(), host.selected().len()), (1, 2));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_guardrail_block_on_a_fallback_retry_is_raised_to_the_caller(mut config: RouterConfig) {
+    config.retry_policy = serde_json::from_value(json!({"InternalServerErrorRetries": 3})).unwrap();
+    let host = Arc::new(ScriptedHost::scripted(vec![
+        ("primary", vec![server_error(); 4]),
+        ("backup", vec![server_error(), guardrail_block()]),
+    ]));
+    let router = router(
+        config,
+        json!({"num_retries": 3, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let blocked = router.call(Op::from("acompletion"), request()).await;
+    assert!(
+        matches!(blocked, Err(Error::Attempt { failure, .. }) if failure.kind == FailureKind::GuardrailIntervention)
+    );
+    assert_eq!(host.selected().last().map(String::as_str), Some("b1"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_sensitive_data_reroute_on_a_retry_ends_the_call(mut config: RouterConfig) {
+    config.retry_policy = serde_json::from_value(json!({"InternalServerErrorRetries": 3})).unwrap();
+    let reroute = AttemptError {
+        kind: FailureKind::GuardrailIntervention,
+        ..AttemptError::host_raised(&["SensitiveDataRouteException", "Exception"])
+    };
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![server_error(), reroute],
+    ));
+    let router = router(config, json!({"num_retries": 3}), host.clone());
+    let rerouted = router.call(Op::from("acompletion"), request()).await;
+    assert!(
+        matches!(rerouted, Err(Error::Attempt { failure, .. }) if failure.is_a("SensitiveDataRouteException"))
     );
     assert_eq!((host.retries(), host.selected().len()), (1, 2));
 }
@@ -3033,6 +3392,11 @@ async fn a_stream_that_failed_its_agentic_followup_is_not_retried(config: Router
 #[rstest]
 #[case::agentic_followup(agentic_followup())]
 #[case::over_every_tpm_limit(over_every_tpm_limit())]
+#[case::guardrail_block_without_a_status(AttemptError::new(
+    FailureKind::GuardrailIntervention,
+    None
+))]
+#[case::guardrail_block_with_a_status(guardrail_block())]
 #[tokio::test]
 async fn a_stream_retry_that_fails_beyond_any_retry_ends_the_retries(
     config: RouterConfig,
@@ -3637,6 +4001,227 @@ fn a_context_window_list_for_the_group_can_take_over_a_stream_apart_from_the_reg
 }
 
 #[rstest]
+#[case::a_context_window_list_for_the_group(json!({"context_window_fallbacks": [{"primary": ["backup"]}]}), false, true)]
+#[case::regular_fallbacks_only(json!({"fallbacks": [{"primary": ["backup"]}]}), false, true)]
+#[case::default_fallbacks_only(json!({"default_fallbacks": ["backup"]}), false, true)]
+#[case::a_context_window_list_for_another_group_beside_regular_fallbacks(
+    json!({"context_window_fallbacks": [{"other": ["backup"]}], "fallbacks": [{"primary": ["backup"]}]}),
+    false,
+    true
+)]
+#[case::a_content_policy_list_only(json!({"content_policy_fallbacks": [{"primary": ["backup"]}]}), false, false)]
+#[case::a_context_window_list_naming_only_the_group_itself(json!({"context_window_fallbacks": [{"primary": ["primary"]}]}), false, false)]
+#[case::an_empty_context_window_list_beside_regular_fallbacks(
+    json!({"context_window_fallbacks": [{"primary": []}], "fallbacks": [{"primary": ["backup"]}]}),
+    false,
+    false
+)]
+#[case::a_context_window_dict_target_for_another_order_of_the_group(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    false,
+    true
+)]
+#[case::a_context_window_dict_target_carrying_only_the_group_itself(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary"}]}]}),
+    false,
+    false
+)]
+#[case::a_regular_dict_target_for_another_order_of_the_group(
+    json!({"fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    false,
+    true
+)]
+#[case::regular_fallbacks_naming_only_the_group_itself(json!({"fallbacks": [{"primary": ["primary"]}]}), false, false)]
+#[case::max_fallbacks_of_zero(json!({"context_window_fallbacks": [{"primary": ["backup"]}], "max_fallbacks": 0}), false, false)]
+#[case::weighted_failover_only(json!({"enable_weighted_failover": true}), false, false)]
+#[case::no_fallbacks(json!({}), false, false)]
+#[case::fallbacks_disabled(json!({"fallbacks": [{"primary": ["backup"]}]}), true, false)]
+fn a_stream_can_be_taken_over_on_a_context_window_error_only_by_a_fallback_the_walk_runs_for_it(
+    config: RouterConfig,
+    #[case] settings: serde_json::Value,
+    #[case] disable_fallbacks: bool,
+    #[case] context_window_takeover: bool,
+) {
+    let router = router(config, settings, Arc::new(ScriptedHost::default()));
+    let request = RouterRequest {
+        disable_fallbacks,
+        ..request()
+    };
+    let policy = router.stream_policy(&request, &stream_origin(), None);
+    assert_eq!(policy.context_window_takeover, context_window_takeover);
+}
+
+#[rstest]
+#[case::a_context_window_dict_target_for_the_order_the_hop_ran(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "_target_order": 2}]}]}),
+    json!({"group": "primary", "order": 2, "depth": 1, "level": 1, "attempted_targets": ["primary", {"model": "primary", "_target_order": 2}]}),
+    false
+)]
+#[case::a_regular_dict_target_with_params_for_the_group_the_hop_ran(
+    json!({"fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}]}]}),
+    json!({"group": "primary", "depth": 1, "level": 1, "attempted_targets": ["primary", {"model": "primary", "max_tokens": 16}]}),
+    false
+)]
+#[case::a_dict_target_for_another_group(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "backup", "max_tokens": 16}]}]}),
+    json!({"group": "primary", "depth": 1, "level": 1}),
+    true
+)]
+#[case::a_dict_target_for_the_group_the_hop_ran_ahead_of_another_group(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}, "backup"]}]}),
+    json!({"group": "primary", "depth": 1, "level": 1, "attempted_targets": ["primary", {"model": "primary", "max_tokens": 16}]}),
+    true
+)]
+#[case::a_chain_whose_every_group_was_tried(
+    json!({"context_window_fallbacks": [{"primary": ["backup", "other"]}]}),
+    json!({"group": "other", "depth": 2, "level": 2, "attempted_targets": ["primary", "backup", "other"]}),
+    false
+)]
+#[case::another_group_after_the_bare_name_of_the_group_the_hop_ran(
+    json!({"context_window_fallbacks": [{"primary": ["primary", "backup"]}]}),
+    json!({"group": "primary", "depth": 1, "level": 1}),
+    true
+)]
+fn a_fallback_hop_stream_is_taken_over_only_by_a_target_its_chain_has_not_tried(
+    config: RouterConfig,
+    #[case] settings: serde_json::Value,
+    #[case] hop: serde_json::Value,
+    #[case] context_window_takeover: bool,
+) {
+    let router = router(config, settings, Arc::new(ScriptedHost::default()));
+    let policy = router.stream_policy(&request(), &origin(hop), None);
+    assert_eq!(policy.context_window_takeover, context_window_takeover);
+}
+
+#[rstest]
+#[case::past_a_dict_target_of_the_failed_group(
+    json!({"context_window_fallbacks": [{"primary": [{"model": "primary", "max_tokens": 16}, "backup"]}]}),
+    &["primary", "backup"]
+)]
+#[case::once_through_groups_that_are_all_too_small(
+    json!({"context_window_fallbacks": [{"primary": ["backup", "other"]}]}),
+    &["backup", "other"]
+)]
+#[case::once_around_groups_that_point_at_each_other(
+    json!({"context_window_fallbacks": [{"primary": ["backup"]}, {"backup": ["other"]}, {"other": ["backup"]}]}),
+    &["backup", "other"]
+)]
+#[tokio::test]
+async fn streams_that_all_overflow_try_each_target_of_the_chain_once(
+    config: RouterConfig,
+    #[case] settings: serde_json::Value,
+    #[case] expected: &[&str],
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let hosted = router(with_other_group(config), settings, host.clone());
+    let served = overflow_until_nothing_takes_over(&hosted, &host, stream_origin(), Vec::new());
+    assert_eq!(served.await, expected);
+}
+
+#[rstest]
+#[case::the_params_the_stream_was_served_with(json!({"max_tokens": 16}), Some(json!({"max_tokens": 16})))]
+#[case::no_params_of_a_dict_target_tried_on_another_branch(json!(null), None)]
+#[tokio::test]
+async fn a_fallback_after_an_overflowed_stream_sends(
+    config: RouterConfig,
+    #[case] served_with: serde_json::Value,
+    #[case] expected: Option<serde_json::Value>,
+) {
+    let host = Arc::new(ScriptedHost::default());
+    let settings = json!({"context_window_fallbacks": [
+        {"primary": [{"model": "backup", "max_tokens": 16}, "other"]}
+    ]});
+    let hosted = router(with_other_group(config), settings, host.clone());
+    let hop = origin(json!({
+        "group": "backup", "depth": 1, "level": 1, "params": served_with,
+        "attempted_targets": ["primary", {"model": "backup", "max_tokens": 16}]
+    }));
+
+    let served = overflow_until_nothing_takes_over(&hosted, &host, hop, Vec::new()).await;
+
+    assert_eq!(served, ["other"]);
+    assert_eq!(*host.params_sent.lock(), [expected]);
+}
+
+fn with_other_group(config: RouterConfig) -> RouterConfig {
+    let other = serde_json::from_value(json!({
+        "model_name": "other", "litellm_params": {"model": "openai/d"}, "model_info": {"id": "o1"}
+    }))
+    .unwrap();
+    RouterConfig {
+        model_list: config.model_list.into_iter().chain([other]).collect(),
+        ..config
+    }
+}
+
+fn overflow_until_nothing_takes_over<'a>(
+    hosted: &'a Hosted,
+    host: &'a ScriptedHost,
+    origin: StreamOrigin,
+    served: Vec<String>,
+) -> std::pin::Pin<Box<dyn Future<Output = Vec<String>> + 'a>> {
+    Box::pin(async move {
+        let policy = hosted.router.stream_policy(&request(), &origin, None);
+        if !policy.context_window_takeover {
+            return served;
+        }
+        let response = hosted
+            .router
+            .fallback_stream(
+                host,
+                Op::ANTHROPIC_MESSAGES,
+                request(),
+                origin,
+                context_window(),
+            )
+            .await
+            .unwrap();
+        let served = served.into_iter().chain([response.name]).collect();
+        overflow_until_nothing_takes_over(hosted, host, response.origin, served).await
+    })
+}
+
+/// The stream that answers in place of one from `origin` that failed with `failure`.
+async fn stream_after(
+    hosted: &Hosted,
+    host: &ScriptedHost,
+    origin: StreamOrigin,
+    failure: AttemptError,
+) -> Option<RouterResponse<String>> {
+    hosted
+        .router
+        .fallback_stream(host, Op::from("aresponses"), request(), origin, failure)
+        .await
+        .ok()
+}
+
+#[rstest]
+#[case::a_fallback_list(json!({"fallbacks": [{"primary": ["backup", "other"]}]}))]
+#[case::a_context_window_list_too(json!({
+    "context_window_fallbacks": [{"primary": ["backup", "other"]}],
+    "fallbacks": [{"primary": ["backup", "other"]}],
+}))]
+#[case::groups_chained(json!({"fallbacks": [{"primary": ["backup"]}, {"backup": ["other"]}]}))]
+#[tokio::test]
+async fn a_fallback_whose_stream_broke_with_a_server_error_is_tried_again_after_an_overflow(
+    config: RouterConfig,
+    #[case] mut settings: serde_json::Value,
+) {
+    settings["num_retries"] = json!(0);
+    let host = Arc::new(ScriptedHost::default());
+    let hosted = router(with_other_group(config), settings, host.clone());
+    let backup = stream_after(&hosted, &host, stream_origin(), context_window()).await;
+    let other = stream_after(&hosted, &host, backup.unwrap().origin, context_window()).await;
+    let backup = stream_after(&hosted, &host, other.unwrap().origin, server_error()).await;
+    let other = stream_after(&hosted, &host, backup.unwrap().origin, context_window()).await;
+    assert_eq!(
+        other.map(|response| response.name).as_deref(),
+        Some("other")
+    );
+    assert_eq!(host.selected(), ["b1", "o1", "b1", "o1"]);
+}
+
+#[rstest]
 #[case::cleared(None)]
 #[case::another_group(Some(json!([{"other": ["backup"]}])))]
 fn a_request_fallback_list_replaces_the_router_list_for_a_stream(
@@ -3854,7 +4439,9 @@ async fn spent_stream_retries_hand_the_stream_over_to_the_fallbacks() {
         (
             "b1",
             1,
-            origin(json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1"})),
+            origin(
+                json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1", "attempted_targets": ["primary", "backup"]})
+            ),
             1,
         )
     );
@@ -3984,7 +4571,9 @@ async fn a_response_says_where_its_stream_came_from() {
 
     assert_eq!(
         response.origin,
-        origin(json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1"}))
+        origin(
+            json!({"group": "backup", "depth": 1, "level": 1, "deployment_id": "b1", "attempted_targets": ["primary", "backup"]})
+        )
     );
 }
 

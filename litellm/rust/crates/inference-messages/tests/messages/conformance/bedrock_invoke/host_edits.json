@@ -17,7 +17,7 @@
           "AWS4-HMAC-SHA256 Credential=<aws-access-key-id>/<date>/us-west-2/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=<signature>"
         ],
         "content-length": [
-          "286"
+          "220"
         ],
         "content-type": [
           "application/json"
@@ -47,10 +47,6 @@
         ],
         "max_tokens": 16,
         "system": [
-          {
-            "type": "text",
-            "text": "x-anthropic-billing-header: cc_version=1"
-          },
           {
             "type": "text",
             "text": "be terse"

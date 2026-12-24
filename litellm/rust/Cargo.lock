@@ -4088,6 +4088,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "serde_yaml_ng",
+ "spiffe",
  "struct-field-names-as-array",
  "strum",
  "thiserror 2.0.21",
@@ -4387,6 +4388,7 @@ dependencies = [
  "litellm-starlette",
  "rstest",
  "serde_json",
+ "spiffe",
  "strum",
  "subtle",
  "thiserror 2.0.21",
@@ -5202,12 +5204,14 @@ name = "litellm-router-core"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "criterion",
  "jiff",
  "litellm-cache",
  "litellm-core-utils",
  "litellm-llms-types",
  "litellm-python-compat",
  "litellm-router-types",
+ "litellm-standard-logging",
  "parking_lot",
  "rand 0.8.7",
  "rstest",
@@ -5219,6 +5223,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "veil",
 ]
 
 [[package]]
@@ -7764,6 +7769,15 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spiffe"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb3330f98f1b0c56c42e8d25f4793b242ffd2df57cb21d0cfdd8dfc24cc444b8"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
