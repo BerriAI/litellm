@@ -88,7 +88,7 @@ from litellm.google_genai.streaming_iterator import (
     BaseGoogleGenAIGenerateContentStreamingIterator,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail, ModifyResponseException
-from litellm.integrations.custom_logger import subclass_overrides_hook
+from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.integrations.custom_logger_v2.enums import Field, Hook
 from litellm.integrations.custom_logger_v2.legacy import hook_subscribers
 from litellm.integrations.otel.runtime import phase_event
@@ -3577,6 +3577,49 @@ def _streamed_dict_text(proxy_logging_obj: ProxyLogging, fields: Mapping[str, ob
     return _content_text(fields)
 
 
+@dataclass(slots=True)
+class _StreamChunkHooks:
+    """The callbacks whose per-chunk hook runs on one stream, picked at the start and picked again from
+    the next chunk when ``litellm.callbacks`` changes."""
+
+    request_data: dict[str, object]  # mutable-ok: the proxy request dict streaming_chunk_callbacks takes
+    user_api_key_dict: UserAPIKeyAuth
+    capabilities: object
+    watching: bool
+    callbacks: tuple[CustomLogger, ...]
+
+    @classmethod
+    def start(
+        cls,
+        request_data: dict[str, object],  # mutable-ok: the proxy request dict streaming_chunk_callbacks takes
+        user_api_key_dict: UserAPIKeyAuth,
+    ) -> "_StreamChunkHooks":
+        capabilities: Final = ProxyLogging.callback_capabilities()
+        return cls(
+            request_data,
+            user_api_key_dict,
+            capabilities,
+            capabilities.has_guardrail or capabilities.has_streaming_chunk_override,
+            ProxyLogging.streaming_chunk_callbacks(request_data, user_api_key_dict),
+        )
+
+    def for_chunk(self) -> tuple[CustomLogger, ...]:
+        if self.watching and (capabilities := ProxyLogging.callback_capabilities()) is not self.capabilities:
+            self.capabilities = capabilities
+            self.callbacks = ProxyLogging.streaming_chunk_callbacks(self.request_data, self.user_api_key_dict)
+        return self.callbacks
+
+    def watched_text(self, proxy_logging_obj: ProxyLogging, chunk: object) -> str:
+        """The text a per-chunk hook reads from ``chunk``, while the stream watches for a hook to start."""
+        if not self.watching:
+            return ""
+        if isinstance(chunk, (ModelResponse, ModelResponseStream)):
+            return litellm.get_response_string(response_obj=chunk)
+        if is_str_keyed_dict(chunk):
+            return _streamed_dict_text(proxy_logging_obj, chunk)
+        return ""
+
+
 def _hold_stream_failures(logging_obj: LiteLLMLoggingObj | None) -> None:
     if logging_obj is not None:
         logging_obj.hold_stream_failures()
@@ -6490,20 +6533,20 @@ class ProxyBaseLLMRequestProcessing:
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         _hold_stream_failures(timing_sink)
         try:
-            chunk_callbacks: Final = ProxyLogging.streaming_chunk_callbacks(
+            stream_hooks: Final = _StreamChunkHooks.start(
                 request_data,  # pyright: ignore[reportUnknownArgumentType]  # request_data is the untyped proxy request dict
                 user_api_key_dict,
             )
-            fast_path: Final = not chunk_callbacks and not cost_injection_enabled
             str_so_far = ""
             async for chunk in guarded_stream:
                 chunk_received_at = time.perf_counter()
+                chunk_callbacks = stream_hooks.for_chunk()
                 # ``.format(chunk)`` was previously evaluated for every chunk
                 # regardless of log level; gate it behind the level check.
                 if debug_enabled:
                     verbose_proxy_logger.debug("async_data_generator: received streaming chunk - %s", chunk)
 
-                if not fast_path:
+                if chunk_callbacks or cost_injection_enabled:
                     chunk = await proxy_logging_obj.async_post_call_streaming_hook(
                         user_api_key_dict=user_api_key_dict,
                         response=chunk,
@@ -6529,6 +6572,8 @@ class ProxyBaseLLMRequestProcessing:
                     chunk = process_chunk_with_cost_injection(
                         chunk, model_name, request_data.get("litellm_logging_obj"), request_headers=request_headers
                     )
+                else:
+                    str_so_far += stream_hooks.watched_text(proxy_logging_obj, chunk)
 
                 # Set before the yield: an async generator suspends at the yield,
                 # so a GeneratorExit on client disconnect is raised there and any

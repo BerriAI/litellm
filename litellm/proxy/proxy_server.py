@@ -10912,7 +10912,11 @@ async def async_data_generator(
         # ``apply_guardrail``; the per-chunk hook (which builds ``str_so_far``
         # and calls ``async_post_call_streaming_hook``) is only needed when a
         # callback overriding it runs for this request.
-        chunk_callbacks: Final = proxy_logging_obj.needs_per_chunk_streaming_hook(request_data, user_api_key_dict)
+        stream_caps = proxy_logging_obj.callback_capabilities()  # rebind-ok: replaced when litellm.callbacks changes
+        watch_callbacks: Final = stream_caps.has_guardrail or stream_caps.has_streaming_chunk_override
+        chunk_callbacks = proxy_logging_obj.needs_per_chunk_streaming_hook(  # rebind-ok: re-picked on a callback change
+            request_data, user_api_key_dict
+        )
         stream_logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed below
         timing_sink: Final = stream_logging_obj if isinstance(stream_logging_obj, LiteLLMLoggingObj) else None
         is_raw_sse_stream: Final = bool(request_data.get("_litellm_raw_sse_stream"))
@@ -10952,6 +10956,9 @@ async def async_data_generator(
             chunk = item
             provider_answered = True
             chunk_received_at = time.perf_counter()
+            if watch_callbacks and (caps := proxy_logging_obj.callback_capabilities()) is not stream_caps:
+                stream_caps = caps
+                chunk_callbacks = proxy_logging_obj.needs_per_chunk_streaming_hook(request_data, user_api_key_dict)
             if chunk_callbacks:
                 ### CALL HOOKS ### - modify outgoing data
                 chunk, _str_so_far = await _apply_streaming_chunk_hooks(
@@ -10961,6 +10968,8 @@ async def async_data_generator(
                     str_so_far=_str_so_far,
                     chunk_callbacks=chunk_callbacks,
                 )
+            elif watch_callbacks and isinstance(chunk, (ModelResponse, ModelResponseStream)):
+                _str_so_far += litellm.get_response_string(response_obj=chunk)
             stream_started = True
 
             # Mid-stream fallbacks surface metadata on individual chunks rather than

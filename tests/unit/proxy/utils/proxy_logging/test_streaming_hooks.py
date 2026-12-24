@@ -1175,12 +1175,15 @@ async def _words() -> AsyncIterator[object]:
 
 
 async def _serve_messages(
-    metadata: dict[str, object], proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+    metadata: dict[str, object],
+    proxy_logging: ProxyLogging,
+    monkeypatch: pytest.MonkeyPatch,
+    words: AsyncIterator[object] | None = None,
 ) -> list[object]:
     return [
         frame
         async for frame in ProxyBaseLLMRequestProcessing.async_streaming_data_generator(
-            response=_words(),
+            response=_words() if words is None else words,
             user_api_key_dict=_KEY,
             request_data={"model": "gpt-4o-mini", "stream": True, "metadata": metadata},
             proxy_logging_obj=proxy_logging,
@@ -1191,14 +1194,17 @@ async def _serve_messages(
 
 
 async def _serve_chat(
-    metadata: dict[str, object], proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch
+    metadata: dict[str, object],
+    proxy_logging: ProxyLogging,
+    monkeypatch: pytest.MonkeyPatch,
+    words: AsyncIterator[object] | None = None,
 ) -> list[object]:
     monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
     request_data: Final[dict[str, object]] = {"model": "gpt-4o-mini", "stream": True, "metadata": metadata}
-    return [frame async for frame in async_data_generator(_words(), _KEY, request_data)]
+    return [frame async for frame in async_data_generator(_words() if words is None else words, _KEY, request_data)]
 
 
-_Server = Callable[[dict[str, object], ProxyLogging, pytest.MonkeyPatch], Awaitable[list[object]]]
+_Server = Callable[..., Awaitable[list[object]]]
 _SERVERS: Final = pytest.mark.parametrize("serve", [_serve_chat, _serve_messages], ids=["chat", "messages"])
 
 
@@ -1314,3 +1320,48 @@ async def test_stream_keeps_fast_path_when_only_an_instance_set_hook_is_register
     await serve({}, proxy_logging, monkeypatch)
 
     assert (proxy_logging.per_chunk_calls, logger.seen) == (0, [])
+
+
+async def _words_changing_callbacks_after_first(change: Callable[[], None]) -> AsyncIterator[object]:
+    words: Final = _words()
+    yield await anext(words)
+    change()
+    async for chunk in words:
+        yield chunk
+
+
+def _replace(old: CustomLogger, new: CustomLogger | None) -> Callable[[], None]:
+    def change() -> None:
+        litellm.callbacks.remove(old)
+        if new is not None:
+            litellm.callbacks.append(new)
+
+    return change
+
+
+@_SERVERS
+@pytest.mark.parametrize(
+    "default_on_before, default_on_after, seen_before, seen_after",
+    [(False, True, [], ["ab", "abc"]), (True, False, ["a"], []), (True, None, ["a"], [])],
+    ids=["turned_on", "turned_off", "deleted"],
+)
+@pytest.mark.asyncio
+async def test_guardrail_changed_mid_stream_applies_from_the_next_chunk(
+    serve: _Server,
+    default_on_before: bool,
+    default_on_after: bool | None,
+    seen_before: list[str],
+    seen_after: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old: Final = _ChunkGuardrail("chunk-post", GuardrailEventHooks.post_call, default_on=default_on_before)
+    new: Final = (
+        None
+        if default_on_after is None
+        else _ChunkGuardrail("chunk-post", GuardrailEventHooks.post_call, default_on=default_on_after)
+    )
+    monkeypatch.setattr(litellm, "callbacks", [old])
+
+    await serve({}, _CountingProxyLogging(), monkeypatch, _words_changing_callbacks_after_first(_replace(old, new)))
+
+    assert (old.seen, [] if new is None else new.seen) == (seen_before, seen_after)
