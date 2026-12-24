@@ -133,4 +133,59 @@ async def test_a_redis_that_refuses_scripts_still_gets_the_workers_map(
     await _succeed(worker, "first", 1.0, sync_mode)
     await _succeed(worker, "second", 2.0, sync_mode)
 
-    assert await _shared_samples(redis_server, "latency_normalized") == {"first": [1.0], "second": [2.0]}
+    await _succeed(_worker(redis_server), "third", 3.0, sync_mode)
+
+    assert await _shared_samples(redis_server, "latency_normalized") == {
+        "first": [1.0],
+        "second": [2.0],
+        "third": [3.0],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_samples_saved_by_an_older_version_survive_the_first_merge(
+    redis_server: OwnedRedis, sync_mode: bool
+) -> None:
+    with Redis(host=redis_server.host, port=redis_server.port) as client:
+        client.set(_LATENCY_KEY, str({"saved": {"latency_normalized": [3.0]}}))
+    worker: Final = _worker(redis_server)
+    await _succeed(worker, "new", 1.0, sync_mode)
+    await _succeed(worker, "new", 2.0, sync_mode)
+
+    assert await _shared_samples(redis_server, "latency_normalized") == {"saved": [3.0], "new": [1.0, 2.0]}
+
+
+@pytest.mark.asyncio
+async def test_a_late_reply_does_not_hide_a_newer_sample(
+    redis_server: OwnedRedis, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker: Final = _worker(redis_server)
+    redis_cache: Final = worker.router_cache.redis_cache
+    assert redis_cache is not None
+    merge: Final = redis_cache.async_register_script
+    first_merged: Final = asyncio.Event()
+    second_adopted: Final = asyncio.Event()
+    calls: Final = iter((True, False))
+
+    def held_back(script: str):
+        run: Final = merge(script)
+
+        async def merged(keys, args):
+            reply: Final = await run(keys, args)
+            if next(calls):
+                first_merged.set()
+                await second_adopted.wait()
+            return reply
+
+        return merged
+
+    monkeypatch.setattr(redis_cache, "async_register_script", held_back)
+    first: Final = asyncio.create_task(_succeed(worker, "both", 1.0))
+    await first_merged.wait()
+    await _succeed(worker, "both", 2.0)
+    second_adopted.set()
+    await first
+
+    local: Final = await worker.router_cache.async_get_cache(_LATENCY_KEY, local_only=True)
+    assert local["both"]["latency_normalized"] == [1.0, 2.0]
