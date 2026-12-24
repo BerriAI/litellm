@@ -756,6 +756,22 @@ async def test_a_retry_after_a_live_message_start_drops_its_own_in_any_valid_sse
     assert host.deployments_called() == ["a", "a"]
 
 
+async def test_a_retry_after_a_live_message_start_drops_its_data_only_one_when_its_type_is_json_escaped(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    escaped_message_start: Final = (
+        b'data: {"type": "message\\u005fstart", "message": {"id": "msg_2", "type": "message", "content": []}}\n\n'
+    )
+    host.answer(
+        "openai/a",
+        anthropic_stream(MESSAGE_START, error_frame()),
+        anthropic_stream(escaped_message_start, text_delta("A"), MESSAGE_STOP),
+    )
+    core: Final = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames: Final = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, text_delta("A"), MESSAGE_STOP]
+
+
 @pytest.mark.parametrize(
     "retry_keepalive",
     [

@@ -1550,7 +1550,7 @@ _RETRY_OUTPUT_FRAME_TYPE_NAMES: Final = tuple(frame_type.encode() for frame_type
 
 
 def _names_no_retry_output(frame: bytes) -> bool:
-    return not any(name in frame for name in _RETRY_OUTPUT_FRAME_TYPE_NAMES)
+    return b"\\u" not in frame and not any(name in frame for name in _RETRY_OUTPUT_FRAME_TYPE_NAMES)
 
 
 def _dispatches_no_sse_event(frame: bytes) -> bool:
