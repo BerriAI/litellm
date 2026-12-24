@@ -227,6 +227,12 @@ def nested_failure_spares_request_span() -> bool:
     return _nested_tool_call_failure.get() == "spares_request_span"
 
 
+def is_tool_error_answered_to_model(error: object) -> bool:
+    """A model's tool answered isError: no LLM alert, no incident, still counted as a tool call."""
+    answered: Final[object] = getattr(error, "answered_to_model", False)
+    return answered is True
+
+
 def set_request_parent_otel_span(span: Span) -> None:
     """Anchor the proxy request's OTEL span for datastore service spans that no call site passes a parent to.
     Never reset: it dies with the request task and rides the tasks it spawns, like ``request.state``."""

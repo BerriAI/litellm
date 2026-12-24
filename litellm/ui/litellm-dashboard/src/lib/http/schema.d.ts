@@ -41230,6 +41230,8 @@ export interface components {
             aws_batch_role_arn?: string | null;
             /** Aws Bedrock Control Plane Endpoint */
             aws_bedrock_control_plane_endpoint?: string | null;
+            /** Aws Bedrock Control Plane Regional Fallback */
+            aws_bedrock_control_plane_regional_fallback?: boolean | null;
             /** Aws Bedrock Project Id */
             aws_bedrock_project_id?: string | null;
             /** Aws Bedrock Runtime Endpoint */
@@ -59356,6 +59358,8 @@ export interface components {
         litellm__proxy___types__ModelInfo: {
             /** Base Model */
             base_model: ("gpt-4-1106-preview" | "gpt-4-32k" | "gpt-4" | "gpt-3.5-turbo-16k" | "gpt-3.5-turbo" | "text-embedding-ada-002") | null;
+            /** Codex Priority */
+            codex_priority?: number | null;
             /** Discoverable */
             discoverable?: boolean | null;
             /** Id */
@@ -59431,6 +59435,8 @@ export interface components {
             cache_creation_input_token_cost_above_1hr_batches?: number | null;
             /** Cache Read Input Token Cost */
             cache_read_input_token_cost?: number | null;
+            /** Codex Priority */
+            codex_priority?: number | null;
             /** Cost Per Ptu Per Hour */
             cost_per_ptu_per_hour?: number | null;
             /** Created At */
@@ -59673,6 +59679,8 @@ export interface components {
             aws_batch_role_arn?: string | null;
             /** Aws Bedrock Control Plane Endpoint */
             aws_bedrock_control_plane_endpoint?: string | null;
+            /** Aws Bedrock Control Plane Regional Fallback */
+            aws_bedrock_control_plane_regional_fallback?: boolean | null;
             /** Aws Bedrock Project Id */
             aws_bedrock_project_id?: string | null;
             /** Aws Bedrock Runtime Endpoint */

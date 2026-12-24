@@ -244,6 +244,64 @@ def _caching_usage(read: int, written: int, text: int = 10, out: int = 100) -> d
 
 
 @pytest.mark.parametrize(
+    "model,provider,deployment_model,cache_price,usage",
+    [
+        pytest.param(
+            "gpt-5.4",
+            "openai",
+            "openai/gpt-5.4",
+            {"cache_read_input_token_cost": 3e-8},
+            _caching_usage(read=290_000, written=0, text=5_000),
+            id="read-above-272k",
+        ),
+        pytest.param(
+            "claude-haiku-5-5",
+            "anthropic",
+            "anthropic/claude-haiku-5-5",
+            {"cache_creation_input_token_cost": 4e-7},
+            _caching_usage(read=0, written=150_000, text=5_000),
+            id="write-above-100k",
+        ),
+        pytest.param(
+            "gpt-5.4",
+            "openai",
+            "openai/*",
+            {"cache_read_input_token_cost": 3e-9},
+            _caching_usage(read=290_000, written=0, text=5_000),
+            id="wildcard-read-above-272k",
+        ),
+    ],
+)
+def test_caching_savings_match_the_bill_on_a_long_prompt_for_a_deployment_cache_price(
+    model: str, provider: str, deployment_model: str, cache_price: dict[str, float], usage: dict
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": deployment_model,
+                "litellm_params": {"model": deployment_model, **cache_price},
+                "model_info": {"id": "own-cache-price"},
+            }
+        ]
+    )
+
+    def billed(arm: dict) -> float:
+        response: Final = router.completion(
+            model=f"{provider}/{model}",
+            messages=[{"role": "user", "content": "hi"}],
+            mock_response=litellm.ModelResponse(model=model, usage=Usage(**arm)),
+        )
+        return response._hidden_params["response_cost"]
+
+    uncached: Final = _caching_usage(read=0, written=0, text=usage["prompt_tokens"])
+    savings: Final = prompt_caching_savings_for_request(
+        model, provider, usage, model_id="own-cache-price", llm_router=lambda: router
+    )
+
+    assert savings == pytest.approx(billed(uncached) - billed(usage))
+
+
+@pytest.mark.parametrize(
     "model,provider,prompt,reads,writes_5m,writes_1h,tier,region,location",
     [
         pytest.param("claude-sonnet-4-5", "anthropic", 50000, 20000, 20000, 0, None, None, None, id="5m"),
