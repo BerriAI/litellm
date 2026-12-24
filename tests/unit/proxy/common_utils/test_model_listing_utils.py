@@ -4,6 +4,8 @@ import pytest
 
 import litellm
 from litellm import Router
+from litellm.router_api import ChangeSet
+from litellm.types.router import Deployment
 from litellm.proxy.common_utils.model_listing_utils import (
     CallerAliases,
     ClaudeCodeRoutingNames,
@@ -240,3 +242,118 @@ def test_team_public_name_uses_the_same_scope_at_list_and_request():
     )["shared"]
     assert claude_code_requested_group(shown, router, "team-a") == "shared"
     assert claude_code_requested_group(shown, router, "team-b") is None
+
+
+SONNET_EU = "Claude Sonnet 5.6 – EU"
+CLAUDE_CODE = {"user-agent": "claude-code/2.1.358"}
+
+
+def _deployment(name, anthropic_name=None, model="openai/gpt-4o", **model_info):
+    named = {} if anthropic_name is None else {"anthropic_model_name": anthropic_name}
+    return {
+        "model_name": name,
+        "litellm_params": {"model": model, "api_key": "sk-fake"},
+        "model_info": {**named, **model_info},
+    }
+
+
+@pytest.mark.parametrize(
+    "anthropic_name,shown",
+    [("claude-sonnet-5-6-eu", "claude-sonnet-5-6-eu[1m]"), ("sonnet-eu", _marked("sonnet-eu"))],
+    ids=["claude_named", "other_name"],
+)
+def test_claude_code_lists_the_anthropic_name_and_every_spelling_reads_back_to_its_group(anthropic_name, shown):
+    router = Router(model_list=[_deployment(SONNET_EU, anthropic_name), _deployment("gpt-plain")])
+    names = ClaudeCodeRoutingNames(router)
+    entries = ((SONNET_EU, SONNET_EU), ("gpt-plain", "gpt-plain"))
+    anthropic_names = names.listed_anthropic_names(entries)
+    view = claude_code_view_ids(tuple(_row(name) for name, _ in entries), CLAUDE_CODE, names, anthropic_names)
+
+    assert dict(anthropic_names) == {SONNET_EU: anthropic_name}
+    assert dict(view) == {SONNET_EU: shown, "gpt-plain": _marked("gpt-plain")}
+    assert [claude_code_requested_group(spelling, router, None) for spelling in (anthropic_name, shown)] == [
+        SONNET_EU,
+        SONNET_EU,
+    ]
+    assert claude_code_requested_group(view["gpt-plain"], router, None) == "gpt-plain"
+
+
+def test_a_team_anthropic_name_resolves_only_for_that_team():
+    router = Router(
+        model_list=[
+            _deployment(
+                "model_name_team-a_sonnet", "claude-team-sonnet", team_id="team-a", team_public_model_name="team-sonnet"
+            )
+        ]
+    )
+    entries = (("team-sonnet", "model_name_team-a_sonnet"),)
+
+    assert dict(ClaudeCodeRoutingNames(router, "team-a").listed_anthropic_names(entries)) == {
+        "team-sonnet": "claude-team-sonnet"
+    }
+    assert claude_code_requested_group("claude-team-sonnet", router, "team-a") == "team-sonnet"
+    assert claude_code_requested_group("claude-team-sonnet", router, "team-b") is None
+    assert claude_code_requested_group("claude-team-sonnet", router, None) is None
+
+
+@pytest.mark.parametrize(
+    "owner", ["deployment", "deployment_id", "router_alias", "hidden_router_alias", "key_alias", "global", "wildcard"]
+)
+def test_a_name_another_route_owns_is_never_reinterpreted_and_the_row_keeps_its_public_id(monkeypatch, owner):
+    taken = "claude-sonnet-5-6-eu"
+    alias = {taken: "other"}
+    monkeypatch.setattr(litellm, "model_alias_map", alias if owner == "global" else {})
+    owners = {
+        "deployment": (_deployment(taken),),
+        "deployment_id": (_deployment("other-id-owner", id=taken),),
+        "wildcard": (_deployment("*", model="openai/*"),),
+    }
+    router_aliases = {"router_alias": alias, "hidden_router_alias": {taken: {"model": "other", "hidden": True}}}
+    router = Router(
+        model_list=[_deployment(SONNET_EU, taken), _deployment("other"), *owners.get(owner, ())],
+        model_group_alias=router_aliases.get(owner),
+    )
+    maps = (alias,) if owner == "key_alias" else ()
+
+    assert claude_code_requested_group(taken, router, None, maps) is None
+    assert ClaudeCodeRoutingNames(router, None, maps).listed_anthropic_names(((SONNET_EU, SONNET_EU),)) == {}
+
+
+@pytest.mark.parametrize("target", [SONNET_EU, {"model": SONNET_EU, "hidden": True}], ids=["visible", "hidden"])
+def test_a_same_named_alias_to_the_same_group_keeps_the_anthropic_listing(target):
+    router = Router(
+        model_list=[_deployment(SONNET_EU, "claude-sonnet-5-6-eu")],
+        model_group_alias={"claude-sonnet-5-6-eu": target},
+    )
+    names = ClaudeCodeRoutingNames(router)
+    anthropic_names = names.listed_anthropic_names(((SONNET_EU, SONNET_EU),))
+    view = claude_code_view_ids((_row(SONNET_EU),), CLAUDE_CODE, names, anthropic_names)
+
+    assert dict(anthropic_names) == {SONNET_EU: "claude-sonnet-5-6-eu"}
+    assert view[SONNET_EU] == "claude-sonnet-5-6-eu[1m]"
+    assert claude_code_requested_group(view[SONNET_EU], router, None) == "claude-sonnet-5-6-eu"
+
+
+def test_two_groups_sharing_an_anthropic_name_resolve_to_the_first_deployment_at_list_and_request():
+    router = Router(model_list=[_deployment("first", "claude-shared"), _deployment("second", "claude-shared")])
+    entries = (("second", "second"), ("first", "first"))
+
+    assert dict(ClaudeCodeRoutingNames(router).listed_anthropic_names(entries)) == {"first": "claude-shared"}
+    assert claude_code_requested_group("claude-shared", router, None) == "first"
+
+
+@pytest.mark.parametrize("configured", [None, "", 5, ["claude-x"]])
+def test_an_anthropic_name_that_is_not_a_non_empty_string_is_ignored(configured):
+    router = Router(model_list=[_deployment("gpt-plain", configured)])
+
+    assert ClaudeCodeRoutingNames(router).listed_anthropic_names((("gpt-plain", "gpt-plain"),)) == {}
+
+
+def test_an_anthropic_name_added_after_a_lookup_resolves():
+    router = Router(model_list=[_deployment("first", "claude-first")])
+    assert claude_code_requested_group("claude-later", router, None) is None
+
+    router.apply(ChangeSet(upsert=[Deployment(**_deployment("later", "claude-later"))]))
+
+    assert claude_code_requested_group("claude-later", router, None) == "later"
+    assert claude_code_requested_group("claude-first", router, None) == "first"

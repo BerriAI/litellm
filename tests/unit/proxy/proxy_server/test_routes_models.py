@@ -397,6 +397,86 @@ def test_anthropic_description_uses_team_eligible_deployment(client: TestClient,
     assert (row["id"], row.get("description")) == ("shared", "A shared description")
 
 
+SONNET_EU: Final = "Claude Sonnet 5.6 – EU"
+
+
+def _anthropic_named_router(monkeypatch: pytest.MonkeyPatch, aliases: Mapping[str, str] | None = None) -> Router:
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": SONNET_EU,
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"},
+                "model_info": {"anthropic_model_name": "claude-sonnet-5-6-eu", "display_name": "Sonnet 5.6 (EU)"},
+            },
+            {
+                "model_name": "Fast EU",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-test"},
+                "model_info": {"anthropic_model_name": "fast-eu"},
+            },
+            {"model_name": "gpt-plain", "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-test"}},
+        ],
+        model_group_alias=aliases,
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    return router
+
+
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}], ids=["default", "expanded"])
+def test_only_the_anthropic_shape_lists_groups_under_their_anthropic_model_name(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
+) -> None:
+    _anthropic_named_router(monkeypatch)
+    with auth_as():
+        openai_shape = client.get("/v1/models", params=params)
+        anthropic_shape = client.get("/v1/models", params=params, headers={"anthropic-version": "2023-06-01"})
+
+    assert sorted(row["id"] for row in openai_shape.json()["data"]) == sorted(["Fast EU", SONNET_EU, "gpt-plain"])
+    rows = {row["id"]: (row["display_name"], row.get("source_model")) for row in anthropic_shape.json()["data"]}
+    assert rows == {
+        "claude-sonnet-5-6-eu": ("Sonnet 5.6 (EU)", SONNET_EU),
+        "fast-eu": ("Fast EU", "Fast EU"),
+        "gpt-plain": ("gpt-plain", None),
+    }
+
+
+@pytest.mark.parametrize("params", [{}, {"scope": "expand"}], ids=["default", "expanded"])
+def test_claude_code_lists_anthropic_model_names_in_its_own_view(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch, params: Mapping[str, str]
+) -> None:
+    _anthropic_named_router(monkeypatch)
+    with auth_as():
+        response = client.get(
+            "/v1/models",
+            params=params,
+            headers={"anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.358 (external, cli)"},
+        )
+
+    rows = {row["id"]: row["source_model"] for row in response.json()["data"]}
+    assert rows == {
+        "claude-sonnet-5-6-eu": SONNET_EU,
+        "claude-router-" + "fast-eu".encode().hex(): "Fast EU",
+        "claude-router-" + "gpt-plain".encode().hex(): "gpt-plain",
+    }
+
+
+def test_anthropic_shape_lists_a_visible_alias_named_like_an_anthropic_model_name_once(
+    client: TestClient, auth_as: _AuthAs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _anthropic_named_router(monkeypatch, aliases={"claude-sonnet-5-6-eu": SONNET_EU})
+    with auth_as():
+        openai_shape = client.get("/v1/models")
+        anthropic_shape = client.get("/v1/models", headers={"anthropic-version": "2023-06-01"})
+
+    assert {SONNET_EU, "claude-sonnet-5-6-eu"} <= {row["id"] for row in openai_shape.json()["data"]}
+    body = anthropic_shape.json()
+    ids = [row["id"] for row in body["data"]]
+    assert sorted(ids) == sorted(["claude-sonnet-5-6-eu", "fast-eu", "gpt-plain"])
+    assert (body["first_id"], body["last_id"]) == (ids[0], ids[-1])
+
+
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
 def test_get_models_invalid_scope_returns_400(client, auth_as, patched_models, path):
     """Pins: ``GET /v1/models``, ``GET /models`` (error path: invalid scope)."""

@@ -14649,6 +14649,7 @@ async def model_list(
                     admin_listing,
                     client_headers,
                     routing_names,
+                    routing_names.listed_anthropic_names(admin_entries),
                 ),
             )
 
@@ -14703,6 +14704,7 @@ async def model_list(
                 listing,
                 client_headers,
                 routing_names,
+                routing_names.listed_anthropic_names(labels),
             ),
         )
 

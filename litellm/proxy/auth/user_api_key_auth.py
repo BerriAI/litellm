@@ -199,7 +199,11 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_set_request_parsed_body,
 )
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_versioned_models
-from litellm.proxy.common_utils.model_listing_utils import claude_code_looks_listed, claude_code_requested_group
+from litellm.proxy.common_utils.model_listing_utils import (
+    claude_code_looks_listed,
+    claude_code_requested_group,
+    is_configured_anthropic_name,
+)
 from litellm.proxy.common_utils.realtime_utils import (  # noqa: F401  # legacy module exports
     _realtime_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     realtime_request_body,
@@ -351,7 +355,7 @@ async def _normalize_claude_model(
     body_model: Final = next((name for name in candidates if name == sent_model), None)
     if not isinstance(body_model, str):
         return
-    if not claude_code_looks_listed(body_model):
+    if not claude_code_looks_listed(body_model) and not is_configured_anthropic_name(llm_router, body_model):
         return
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
