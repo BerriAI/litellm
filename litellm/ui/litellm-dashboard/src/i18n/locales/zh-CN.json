@@ -1004,7 +1004,8 @@
       "toasts": {
         "loadFailed": "加载智能体信息失败",
         "updated": "智能体已更新",
-        "updateFailed": "更新智能体失败"
+        "updateFailed": "更新智能体失败",
+        "updateFailedWithError": "更新智能体失败：{{error}}"
       },
       "notFound": "未找到智能体",
       "backToList": "返回智能体列表",
@@ -14039,9 +14040,9 @@
       }
     },
     "serverEdit": {
+      "roleNotice": "你的角色允许修改其中部分设置，其他设置为只读。",
       "toasts": {
         "conflict": "你编辑的设置已被其他人更改。请重新打开服务器，查看最新设置后再保存。",
-        "hiddenValue": "{{names}} 的值已隐藏，此次编辑无法保留该值。请重新输入后再保存。",
         "noChanges": "没有需要保存的更改",
         "browserTokenHeld": "令牌仅保留在当前浏览器会话中，现可加载和配置工具，不会保存到 LiteLLM。",
         "oauthAuthorized": "OAuth 授权成功！请点击“更新 MCP 服务器”以保存凭据。",
@@ -22356,6 +22357,16 @@
         "memberRole": "成员角色",
         "submit": "添加到团队",
         "submitting": "正在添加..."
+      },
+      "roles": {
+        "title": "角色",
+        "none": "未分配角色",
+        "add": "添加角色",
+        "remove": "移除 {{name}}",
+        "unknown": "不可用",
+        "licenseNeeded": "添加角色需要企业许可证。",
+        "unsupportedId": "无法为此用户 ID 管理角色。",
+        "name": "角色名称"
       }
     },
     "editView": {
@@ -22400,6 +22411,10 @@
         "cancel": "取消",
         "save": "保存更改"
       }
+    },
+    "roles": {
+      "gone": "此角色已不存在。",
+      "loading": "正在加载角色"
     }
   },
   "deploymentPricing": {

@@ -977,7 +977,6 @@
         "issuer": {
           "label": "Trusted Okta Authorization Server",
           "required": "Select a trusted authorization server",
-          "autonomousRequiresCustom": "Choose a custom authorization server for autonomous execution.",
           "placeholder": "Select the gateway's trusted authorization server",
           "noneAvailable": "Add a trusted Okta issuer with an audience, agent_identity_provider: okta and okta_org to the gateway JWT settings.",
           "description": "Choose a custom authorization server for agent access tokens. An org authorization server is for delegated ID-JAG redemption."
@@ -1252,7 +1251,8 @@
       "toasts": {
         "loadFailed": "Failed to load agent information",
         "updated": "Agent updated successfully",
-        "updateFailed": "Failed to update agent"
+        "updateFailed": "Failed to update agent",
+        "updateFailedWithError": "Failed to update agent: {{error}}"
       },
       "notFound": "Agent not found",
       "backToList": "Back to Agents List",
@@ -14346,9 +14346,9 @@
       }
     },
     "serverEdit": {
+      "roleNotice": "Your roles let you change some of these settings. The others are read only.",
       "toasts": {
         "conflict": "Someone changed a setting you edited. Reopen the server to review the latest settings before saving.",
-        "hiddenValue": "The value of {{names}} is hidden, so this edit cannot keep it. Type the value again before saving.",
         "noChanges": "Nothing to save",
         "browserTokenHeld": "Token held for this browser session. Tools can now be loaded and configured; the token is not saved to LiteLLM.",
         "oauthAuthorized": "OAuth authorization successful! Please click 'Update MCP Server' to save the credentials.",
@@ -22769,6 +22769,16 @@
         "memberRole": "Member Role",
         "submit": "Add to Team",
         "submitting": "Adding..."
+      },
+      "roles": {
+        "title": "Roles",
+        "none": "No roles assigned",
+        "add": "Add Role",
+        "remove": "Remove {{name}}",
+        "unknown": "Not available",
+        "licenseNeeded": "Adding a role needs an enterprise license.",
+        "unsupportedId": "Roles cannot be managed for this user ID.",
+        "name": "Role Name"
       }
     },
     "editView": {
@@ -22813,6 +22823,10 @@
         "cancel": "Cancel",
         "save": "Save Changes"
       }
+    },
+    "roles": {
+      "gone": "This role no longer exists.",
+      "loading": "Loading roles"
     }
   },
   "deploymentPricing": {
