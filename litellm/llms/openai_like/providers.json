@@ -472,6 +472,8 @@
     "model_supported_endpoints": {
       "claude-fable-5.2": ["/v1/messages"],
       "claude-fable-5.1": ["/v1/messages"],
+      "claude-opus-5.6": ["/v1/messages"],
+      "claude-sonnet-5.6": ["/v1/messages"],
       "claude-opus-5.5": ["/v1/messages"],
       "claude-sonnet-5.5": ["/v1/messages"],
       "claude-haiku-5.5": ["/v1/messages"]

@@ -15,6 +15,8 @@ _MESSAGES_URL: Final = f"{_DEFAULT_API_BASE}/messages"
 _NATIVE_MESSAGES_MODELS: Final = (
     "claude-fable-5.2",
     "claude-fable-5.1",
+    "claude-opus-5.6",
+    "claude-sonnet-5.6",
     "claude-opus-5.5",
     "claude-sonnet-5.5",
     "claude-haiku-5.5",
@@ -27,6 +29,7 @@ _BRIDGED_MESSAGES_MODELS: Final = (
     "gemini-4-argon",
     "gemini-4-carbon",
     "gemini-helium",
+    "glm-5.4",
     "grok-4.7",
     "minimax-m4",
     "qwen4-max",
