@@ -2073,7 +2073,7 @@ def _deployment_output_count(key: str, deployment: _ServingDeployment) -> int | 
 
 
 def _is_decisions_route(route: str) -> bool:
-    return bool(
+    return RouteChecks.is_builtin_eu_jev_decision_route(route=route) or bool(
         DECISIONS_CALL_TYPES.intersection(call_type.value for call_type in get_call_types_for_route(route) or ())
     )
 

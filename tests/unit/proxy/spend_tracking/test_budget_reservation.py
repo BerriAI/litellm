@@ -3340,6 +3340,32 @@ async def test_a_decisions_route_counts_its_judged_text_whatever_else_the_body_c
     )
 
 
+def test_the_built_in_eu_jev_systemone_route_reserves_for_the_state_and_questions_it_sends() -> None:
+    body: Final = {"model": "eu-jeff-latest", **dict(DECISIONS_ROUTE_BODIES)["/v1/systemone"]}
+    billed_model: Final = "eu_jev/eu-jeff-latest"
+    sent_tokens: Final = count_input_tokens_for_model(request_body=body, model=billed_model, decisions=True)
+    assert sent_tokens is not None
+
+    hold: Final = estimate_request_max_cost(
+        request_body=body, route="/eu_jev/v1/systemone", llm_router=None, input_token_counts=None
+    )
+
+    assert hold == pytest.approx(
+        estimate_request_max_cost(
+            request_body=body,
+            route="/eu_jev/v1/systemone",
+            llm_router=None,
+            input_token_counts={billed_model: sent_tokens},
+        )
+    )
+    assert hold < estimate_request_max_cost(
+        request_body=body,
+        route="/eu_jev/v1/systemone",
+        llm_router=None,
+        input_token_counts={billed_model: sent_tokens * 2},
+    )
+
+
 def test_a_chat_route_on_a_decisions_priced_model_still_reserves_at_the_plain_rates(
     decisions_priced_model: str,
 ) -> None:
