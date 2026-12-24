@@ -96,3 +96,74 @@ declare module "./schema" {
     };
   }
 }
+
+interface RoleBase {
+  role_id: string;
+  name: string;
+  description: string;
+  permissions: string[];
+  unknown_permissions: string[];
+}
+
+interface BuiltInRole extends RoleBase {
+  built_in: true;
+  // Always null. Typed with number because openapi-fetch drops a property that can only be null.
+  version: number | null;
+}
+
+export interface CustomRole extends RoleBase {
+  built_in: false;
+  version: number;
+}
+
+export type Role = BuiltInRole | CustomRole;
+
+export interface PermissionOption {
+  name: string;
+  description: string;
+  trusted: boolean;
+}
+
+export interface RoleFields {
+  name: string;
+  description: string;
+  permissions: string[];
+}
+
+export interface AssignedRole {
+  role_id: string;
+  name: string | null;
+  known: boolean;
+  assigned_by: string;
+  created_at: string;
+}
+
+export interface RoleList {
+  roles: Role[];
+  permissions: PermissionOption[];
+}
+
+interface Call<Path, Status extends number, Body> {
+  parameters: { query?: never; header?: never; cookie?: never } & Path;
+  requestBody?: never;
+  responses: Record<Status, { headers: { [name: string]: unknown }; content: Body }>;
+}
+
+type Read<Path, Body> = Call<Path, 200, { "application/json": Body }>;
+type Save<Path, Fields, Status extends number> = Omit<
+  Call<Path, Status, { "application/json": Role }>,
+  "requestBody"
+> & { requestBody: { content: { "application/json": Fields } } };
+type Write = Call<{ path: { user_id: string; role_id: string } }, 204, never>;
+
+declare module "./schema" {
+  interface paths {
+    "/management/v1/roles": { get: Read<{ path?: never }, RoleList>; post: Save<{ path?: never }, RoleFields, 201> };
+    "/management/v1/roles/{role_id}": {
+      put: Save<{ path: { role_id: string } }, RoleFields & { version: number }, 200>;
+      delete: Call<{ path: { role_id: string } }, 204, never>;
+    };
+    "/management/v1/users/{user_id}/roles": { get: Read<{ path: { user_id: string } }, { roles: AssignedRole[] }> };
+    "/management/v1/users/{user_id}/roles/{role_id}": { put: Write; delete: Write };
+  }
+}

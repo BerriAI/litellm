@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
     resolve_model_and_provider_for_metadata,
 )
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+from litellm.llms.fireworks_ai.common_utils import resolve_fireworks_resource_name
 from litellm.types.utils import LlmProvidersSet, ModelInfo, ModelInfoBase, is_server_derived_pricing_key
 from litellm.utils import (
     ModelInfoLookupMiss,
@@ -206,6 +207,10 @@ def base_model_pricing_provider(base_model: str, custom_llm_provider: str | None
     no rates for it (e.g. chatgpt/ subscription rows) but the base model's own row does"""
     if custom_llm_provider is None or _declares_rates(cost_map_model_info(base_model, custom_llm_provider)):
         return None
+    return base_model_own_pricing_provider(base_model)
+
+
+def base_model_own_pricing_provider(base_model: str) -> str | None:
     own_model_info: Final = cost_map_model_info(base_model, None)
     if own_model_info is None or not _declares_rates(own_model_info):
         return None
@@ -452,7 +457,9 @@ def _served_or_priced_requested_model(
 
 
 def _is_fireworks_router(requested_model: str, custom_llm_provider: str | None) -> bool:
-    return custom_llm_provider == "fireworks_ai" and "/routers/" in f"/{requested_model}"
+    return (
+        custom_llm_provider == "fireworks_ai" and "/routers/" in f"/{resolve_fireworks_resource_name(requested_model)}"
+    )
 
 
 def _is_bedrock_cross_region_profile_of(profile: str, served_model: str, custom_llm_provider: str | None) -> bool:

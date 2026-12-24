@@ -1255,14 +1255,23 @@ def _without_managed_background_marker(request_data: Mapping[str, object]) -> Ma
 def _with_requested_background_options(
     response: ResponsesAPIResponse, data: Mapping[str, object]
 ) -> ResponsesAPIResponse:
-    """The response as it is stored for billing. The provider does not report the completion window back, and it
-    picks the rate the finished response is billed at. Only the window is kept, so nothing else the client put in
-    `background_options` can stop the row from being stored."""
+    """The response as it is stored for billing. The request's `background_options` replace the provider's, and
+    its completion window picks the rate the finished response is billed at. Only the scalar values of the options
+    the API defines are kept, so a nested value the client sent cannot stop the row from being stored and no other
+    key can be stored as the window."""
     background_options: Final = requested_background_options(data)
-    completion_window: Final = background_options.get("completion_window") if background_options else None
-    if not isinstance(completion_window, str):
+    if background_options is None:
         return response
-    return response.model_copy(update={"background_options": {"completion_window": completion_window}})
+    return response.model_copy(
+        update={
+            "background_options": {
+                key: value
+                for key, value in background_options.items()
+                if key in ("completion_window", "continuation_id")
+                and (value is None or isinstance(value, (str, int, float, bool)))
+            }
+        }
+    )
 
 
 def _streamed_background_data_generator(

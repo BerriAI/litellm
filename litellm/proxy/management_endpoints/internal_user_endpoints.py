@@ -47,6 +47,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_budget_throttle_metadata_is_admin_only,
     enforce_vector_store_index_grants_are_admin_only,
 )
+from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.auth.password_policy import (
     validate_password_not_breached,
     validate_password_policy,
@@ -572,6 +573,13 @@ def enforce_user_semantic_cache_admin(caller: UserAPIKeyAuth, requested: object,
     validate_semantic_cache_metadata(requested, stored)
 
 
+async def _license_blocks_new_user(license_check: LicenseCheck, prisma_client: "PrismaClient") -> bool:
+    if license_check.user_seat_limit() is None:
+        return False
+    billable_users: Final = await UserRepository(prisma_client).count_billable_users()
+    return billable_users > 0 and license_check.is_over_limit(total_users=billable_users)
+
+
 @router.post(
     "/user/new",
     tags=["Internal User management"],
@@ -665,9 +673,7 @@ async def new_user(
         await _check_duplicate_user_email(data.user_email, prisma_client)
 
         # Check if license is over limit
-        if _license_check.user_seat_limit() is not None and _license_check.is_over_limit(
-            total_users=await UserRepository(prisma_client).count_billable_users()
-        ):
+        if await _license_blocks_new_user(_license_check, prisma_client):
             raise HTTPException(
                 status_code=403,
                 detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
