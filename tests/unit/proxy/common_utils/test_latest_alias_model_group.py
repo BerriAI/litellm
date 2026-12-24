@@ -1271,3 +1271,32 @@ def test_every_cost_map_alias_served_by_its_own_model_counts_against_its_version
         )
     )
     assert uncounted == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("granted", "authorized"), [("allowed", False), (VERSIONED, True)])
+async def test_an_agent_team_alias_to_a_latest_name_is_checked_on_the_model_dispatch_serves(
+    granted: str, authorized: bool
+) -> None:
+    key: Final = UserAPIKeyAuth(
+        token="t", team_id="team-1", team_model_aliases={"entry": ALIAS}, aliases={VERSIONED: "allowed"}, agent_id="agent-1"
+    ).model_copy(
+        update={
+            "managed_agent_policy": AgentResponse(
+                agent_id="agent-1", agent_name="agent", agent_card_params={}, object_permission={"models": [granted]}
+            )
+        }
+    )
+    check: Final = can_agent_call_model(
+        model="entry",
+        valid_token=key,
+        llm_router=_router(("allowed", ELSEWHERE), ("pinned", VERSIONED)),
+        prisma_client=None,
+        user_api_key_cache=UserApiKeyCache(),
+        proxy_logging_obj=MagicMock(),
+    )
+    if authorized:
+        await check
+        return
+    with pytest.raises(ProxyException):
+        await check

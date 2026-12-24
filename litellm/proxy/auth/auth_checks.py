@@ -5464,8 +5464,12 @@ def _live_team_alias_target(
     )
     if deleted_team_deployment:
         return model
-    realiased: Final = target in litellm.model_alias_map or target in (key_model_aliases or {})
-    return target if realiased else alias_target_model(target, llm_router, team_id)
+    if target in litellm.model_alias_map or target in (key_model_aliases or {}):
+        return target
+    from litellm.proxy.common_utils.http_parsing_utils import ResolvedModelTarget
+
+    served: Final = alias_target_model(target, llm_router, team_id)
+    return target if served == target else ResolvedModelTarget(served)
 
 
 async def can_agent_call_model(
