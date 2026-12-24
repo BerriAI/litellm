@@ -27,9 +27,12 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     ModelCostMapReloaded,
     ModelCostMapReloadUnavailable,
     fetch_registration_document,
+    get_model_cost_map,
     get_model_cost_map_provenance,
+    get_model_cost_map_source_info,
     git_blob_id,
     install_model_cost_map,
+    load_model_cost_map_for_import,
     refetch_model_cost_map,
     registration_rows,
 )
@@ -173,6 +176,111 @@ def test_shipped_backup_marks_claude_4_6_plus_adaptive_not_4_0():
 def test_integrity_limits_out_of_range_name_the_limit_and_value(limits: dict[str, float], message: str):
     with pytest.raises(ValueError, match=re.escape(message)):
         ModelCostMap.from_bundled(**limits)
+
+
+# ---------------------------------------------------------------------------
+# The backup file an operator replaced
+# ---------------------------------------------------------------------------
+
+_CUSTOM_ROW: Final = {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.25}
+_UNREACHABLE_URL: Final = "http://127.0.0.1:9/unused.json"
+
+
+def _missing_file() -> bytes:
+    raise FileNotFoundError("no backup file")
+
+
+def _malformed_file() -> bytes:
+    return b'{"gpt-4o": '
+
+
+@pytest.fixture
+def replace_backup_file(monkeypatch: pytest.MonkeyPatch) -> Callable[[Callable[[], bytes]], None]:
+    def replace(read: Callable[[], bytes]) -> None:
+        monkeypatch.setattr(GetModelCostMap, "read_local_model_cost_map_bytes", staticmethod(read))
+
+    return replace
+
+
+@pytest.mark.parametrize("local_only", ["True", "False"])
+@pytest.mark.parametrize(
+    "load",
+    [
+        lambda: get_model_cost_map(_UNREACHABLE_URL, max_attempts=1),
+        lambda: load_model_cost_map_for_import(_UNREACHABLE_URL),
+    ],
+    ids=["call", "import"],
+)
+@pytest.mark.parametrize(
+    "body",
+    [_document_with(**{"gpt-4o": _CUSTOM_ROW}), json.dumps({"gpt-4o": _CUSTOM_ROW}).encode()],
+    ids=["edited", "trimmed"],
+)
+def test_startup_serves_the_replaced_backup_file(
+    body: bytes,
+    load: Callable[[], dict[str, dict[str, object]]],
+    local_only: str,
+    monkeypatch: pytest.MonkeyPatch,
+    replace_backup_file: Callable[[Callable[[], bytes]], None],
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", local_only)
+    replace_backup_file(lambda: body)
+
+    assert load()["gpt-4o"]["input_cost_per_token"] == 0.25
+    assert get_model_cost_map_provenance()["source_revision"] == git_blob_id(body)
+
+
+@pytest.mark.parametrize("read", [_missing_file, _malformed_file])
+def test_startup_with_an_unusable_backup_file_serves_the_built_in_prices_and_says_why(
+    read: Callable[[], bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    replace_backup_file: Callable[[Callable[[], bytes]], None],
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    replace_backup_file(read)
+
+    rows: Final = get_model_cost_map(_UNREACHABLE_URL)
+
+    assert rows["gpt-4o"] == json.loads(_BUNDLED)["gpt-4o"]
+    assert "local model cost map file" in (get_model_cost_map_source_info()["fallback_reason"] or "")
+
+
+@pytest.mark.usefixtures("own_model_cost")
+def test_a_local_reload_serves_the_file_as_it_is_now(
+    monkeypatch: pytest.MonkeyPatch, replace_backup_file: Callable[[Callable[[], bytes]], None]
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    replace_backup_file(lambda: _document_with(**{"gpt-4o": _CUSTOM_ROW}))
+
+    result: Final = asyncio.run(refetch_model_cost_map(_UNREACHABLE_URL))
+
+    assert isinstance(result, ModelCostMapReloaded)
+    assert result.source == "local"
+    assert litellm.model_cost["gpt-4o"]["input_cost_per_token"] == 0.25
+
+
+@pytest.mark.parametrize("read", [_missing_file, _malformed_file])
+@pytest.mark.usefixtures("own_model_cost")
+def test_a_failed_local_reload_reports_it_and_keeps_the_last_valid_prices(
+    read: Callable[[], bytes],
+    monkeypatch: pytest.MonkeyPatch,
+    replace_backup_file: Callable[[Callable[[], bytes]], None],
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    replace_backup_file(lambda: _document_with(**{"gpt-4o": _CUSTOM_ROW}))
+    asyncio.run(refetch_model_cost_map(_UNREACHABLE_URL))
+    serving: Final = litellm.model_cost
+    source_info: Final = get_model_cost_map_source_info()
+    replace_backup_file(read)
+
+    result: Final = asyncio.run(refetch_model_cost_map(_UNREACHABLE_URL))
+
+    assert isinstance(result, ModelCostMapReloadUnavailable)
+    assert "local model cost map file" in result.reason
+    assert litellm.model_cost is serving
+    assert litellm.model_cost["gpt-4o"]["input_cost_per_token"] == 0.25
+    assert GetModelCostMap.loaded_model_cost_map()["gpt-4o"]["input_cost_per_token"] == 0.25
+    assert get_model_cost_map_source_info() == source_info
 
 
 # ---------------------------------------------------------------------------
