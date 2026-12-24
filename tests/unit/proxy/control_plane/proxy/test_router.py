@@ -243,12 +243,14 @@ _SWITCHED_CALLS: Final = (
 @pytest.mark.parametrize(
     "settings",
     (
-        response(200, {"enable_change_requests": False}),
+        response(200, {"change_requests_own_route_only": False}),
         # A dataplane from before the switch was reported leaves the field out.
         response(200, {"values": {}}),
-        response(200, {"enable_change_requests": "true"}),
-        response(200, ["enable_change_requests"]),
-        response(404, {"enable_change_requests": True}),
+        # One that has the feature on but would hand a call to a pass-through once it is off reports only this.
+        response(200, {"enable_change_requests": True}),
+        response(200, {"change_requests_own_route_only": "true"}),
+        response(200, ["change_requests_own_route_only"]),
+        response(404, {"change_requests_own_route_only": True}),
         httpx.ConnectError("down"),
     ),
 )
@@ -273,7 +275,7 @@ def test_a_change_request_call_is_403_and_never_reaches_a_dataplane_that_does_no
 def test_a_change_request_call_is_forwarded_to_a_dataplane_that_reports_the_switch_on(method: str, path: str) -> None:
     client, transport, minter = rig(
         {
-            f"{EU}/get/ui_settings": [response(200, {"enable_change_requests": True})],
+            f"{EU}/get/ui_settings": [response(200, {"change_requests_own_route_only": True})],
             f"{EU}{path}": [response(200, {"items": []})],
         }
     )

@@ -317,7 +317,7 @@ def test_a_change_request_path_is_allowed_only_with_the_switch_the_dataplane_mus
     method: str, path: str
 ) -> None:
     # While the switch is off these paths belong to a customer's pass-through, so the caller must ask first.
-    assert decide(method, path) == Allowed(path, frozenset({"enable_change_requests"}))
+    assert decide(method, path) == Allowed(path, frozenset({"change_requests_own_route_only"}))
 
 
 def test_a_route_without_a_switch_is_allowed_without_asking_the_dataplane() -> None:
