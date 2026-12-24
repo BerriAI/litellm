@@ -219,7 +219,9 @@ from litellm.litellm_core_utils.provider_error_fields import relayed_provider_sp
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     DEEPCOPY_REFUSALS,
+    call_details_for_callbacks,
     fully_redacted_response_obj_for_custom_logger,
+    keeps_mcp_tool_arguments,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
     opted_out_of_message_logging,
@@ -2807,10 +2809,11 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def _breadcrumb_details(self) -> dict[str, object]:  # mutable-ok: the breadcrumb pops message keys from it
+        details: Final = call_details_for_callbacks(self.model_call_details)
         try:
-            return logged_call_details(copy.deepcopy(self.model_call_details))
+            return logged_call_details(copy.deepcopy(details))
         except Exception:
-            return logged_call_details(self.model_call_details)
+            return logged_call_details(details)
 
     def _log_provider_request_sent(self, callback: object, _kwargs: object) -> None:
         try:
@@ -3010,7 +3013,7 @@ class Logging(LiteLLMLoggingBaseClass):
             _run_callbacks_sync(
                 Hook.provider_response_received,
                 self._input_callbacks(),
-                self.model_call_details,
+                call_details_for_callbacks(self.model_call_details),
                 self._log_provider_response_received,
             )
         except Exception as e:
@@ -3061,7 +3064,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             elif isinstance(callback, CustomLogger):  # custom logger class
                 callback.log_post_api_call(
-                    kwargs=self.model_call_details,
+                    kwargs=call_details_for_callbacks(self.model_call_details),
                     response_obj=None,
                     start_time=self.start_time,
                     end_time=None,
@@ -6367,6 +6370,7 @@ class Logging(LiteLLMLoggingBaseClass):
             ),
         )
         result = prepared.result  # rebind-ok: logging hooks may replace the result
+        self.model_call_details = call_details_for_callbacks(self.model_call_details)
 
         self.mark_logging_complete(event_type="async_success")
         self.release_held_sync_success()
@@ -6735,10 +6739,13 @@ class Logging(LiteLLMLoggingBaseClass):
             standard_built_in_tools_params=self.standard_built_in_tools_params,
         )
         self.model_call_details["standard_logging_object"] = (
-            redacted_standard_logging_payload(failure_payload)
+            redacted_standard_logging_payload(
+                failure_payload, keep_mcp_tool_call=keeps_mcp_tool_arguments(self.standard_callback_dynamic_params)
+            )
             if failure_payload is not None and should_redact_message_logging(self.model_call_details)
             else failure_payload
         )
+        self.model_call_details = call_details_for_callbacks(self.model_call_details)
         return start_time, end_time
 
     def _failure_details_for_custom_logger(
@@ -7026,10 +7033,10 @@ class Logging(LiteLLMLoggingBaseClass):
                     start_time=start_time,
                     end_time=end_time,
                     response_obj=result,
-                    # A failure that carries a response is redacted for this logger, as the async run does it
-                    kwargs=self.model_call_details
-                    if self.failed_call_response is None
-                    else self._failure_details_for_custom_logger(callback),
+                    # An MCP tool's arguments and response are redacted for this logger, as in the async run
+                    kwargs=self._failure_details_for_custom_logger(callback)
+                    if self.call_type == CallTypes.call_mcp_tool.value
+                    else self.model_call_details,
                 )
             if callback == "langfuse":
                 global langFuseLogger
@@ -9846,16 +9853,20 @@ class StandardLoggingPayloadSetup:
         # httpx.HTTPStatusError exposes status only as .response.status_code.
         # ContextWindowExceededError's .code is the "context_length_exceeded" clients
         # read, not a status, so it logs its HTTP status like it did before it had one.
+        # An overflow with no status, like a mid-stream error after HTTP 200, keeps the code.
         # Stringified for Prisma JSON compatibility.
         error_code_attr: Final[object] = getattr(original_exception, "code", None)
-        if error_code_attr is not None and str(error_code_attr) not in ("", "None", CONTEXT_LENGTH_EXCEEDED_CODE):
-            error_status: str = str(error_code_attr)
+        carried_code: Final[str] = (
+            "" if error_code_attr is None or str(error_code_attr) == "None" else str(error_code_attr)
+        )
+        if carried_code not in ("", CONTEXT_LENGTH_EXCEEDED_CODE):
+            error_status: str = carried_code
         else:
             status_code_attr: object = getattr(original_exception, "status_code", None)
             if status_code_attr is None:
                 response_attr: Final[object] = getattr(original_exception, "response", None)
                 status_code_attr = getattr(response_attr, "status_code", None)
-            error_status = str(status_code_attr) if status_code_attr is not None else ""
+            error_status = str(status_code_attr) if status_code_attr is not None else carried_code
         error_class: Final[str] = logged_class_name(original_exception) if original_exception else ""
         _llm_provider_in_exception: Final = getattr(original_exception, "llm_provider", "")
 

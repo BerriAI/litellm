@@ -206,6 +206,10 @@ def base_model_pricing_provider(base_model: str, custom_llm_provider: str | None
     no rates for it (e.g. chatgpt/ subscription rows) but the base model's own row does"""
     if custom_llm_provider is None or _declares_rates(cost_map_model_info(base_model, custom_llm_provider)):
         return None
+    return base_model_own_pricing_provider(base_model)
+
+
+def base_model_own_pricing_provider(base_model: str) -> str | None:
     own_model_info: Final = cost_map_model_info(base_model, None)
     if own_model_info is None or not _declares_rates(own_model_info):
         return None

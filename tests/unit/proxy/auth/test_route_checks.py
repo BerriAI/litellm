@@ -5904,3 +5904,18 @@ def test_a_pass_through_configured_on_the_live_path_keeps_the_route_checks_its_s
         _check_non_admin_route(covered, ordinary)
     assert RouteChecks.is_llm_api_route(route=covered) is False
     assert route_skips_budget_checks(covered) is False
+
+
+@pytest.mark.parametrize(
+    ("allowed", "reachable"), [("llm_api_routes", False), ("agent_routes", False), ("management_routes", True)]
+)
+@pytest.mark.parametrize("route", ["inventory", "stop", "sources", "sources/123", "sources/123/sync"])
+def test_only_management_keys_reach_agent_discovery(route: str, allowed: str, reachable: bool) -> None:
+    valid_token: Final = UserAPIKeyAuth(user_id="admin", allowed_routes=[allowed])
+    path: Final = "/v1/agents/discovery/" + route
+    if reachable:
+        assert RouteChecks.is_virtual_key_allowed_to_call_route(path, valid_token, _mock_request("POST"))
+        return
+    with pytest.raises(HTTPException) as refused:
+        RouteChecks.is_virtual_key_allowed_to_call_route(path, valid_token, _mock_request("POST"))
+    assert refused.value.status_code == 403
