@@ -36,7 +36,7 @@ from litellm.llms.openai_like.dynamic_config import create_config_class
 from litellm.llms.openai_like.json_loader import SimpleProviderConfig
 from litellm.llms.sambanova.chat import SambanovaConfig
 from litellm.llms.vertex_ai.vertex_gemma_models.transformation import VertexGemmaConfig
-from tests.thinking_after_text import FORWARDED_TURN, assistant_turn_sent_upstream
+from tests.thinking_after_text import FIRST, FORWARDED_TURN, SECOND, TURN, assistant_turn_sent_upstream
 
 
 class TestOpenAIGPTConfig:
@@ -3327,3 +3327,9 @@ def test_openai_discover_models_asks_the_gateway_set_in_the_env(
 @pytest.mark.parametrize("model", ["openai/claude", "custom_openai/claude"])
 def test_custom_openai_endpoint_gets_the_thinking_order_outside_the_blocks(model: str) -> None:
     assert assistant_turn_sent_upstream(model) == FORWARDED_TURN
+
+
+def test_openai_compatible_provider_gets_replayed_thinking_blocks_without_text_offset() -> None:
+    sent: Final = assistant_turn_sent_upstream("deepinfra/claude")
+
+    assert sent == {**TURN, "thinking_blocks": [FIRST, SECOND]}
