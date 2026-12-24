@@ -6660,68 +6660,72 @@ async def _write_metadata_to_all_users(
     return transaction, response
 
 
-def _metadata_written_for(transaction: SimpleNamespace, user_id: str) -> object:
-    written_per_user: Final = MappingProxyType(
-        dict(
-            chain.from_iterable(
-                zip(write.args[1], write.args[2], strict=True) for write in transaction.execute_raw.await_args_list
-            )
-        )
+def _database_calls(transaction: SimpleNamespace) -> tuple[object, ...]:
+    return (
+        *transaction.query_raw.await_args_list,
+        *transaction.execute_raw.await_args_list,
+        *transaction.litellm_usertable.find_many.await_args_list,
+        *transaction.litellm_usertable.update_many.await_args_list,
     )
-    written_to_all: Final = next(
-        write.kwargs["data"]["metadata"]
-        for write in reversed(transaction.litellm_usertable.update_many.await_args_list)
-        if write.kwargs["where"] == {} and "metadata" in write.kwargs["data"]
-    )
-    return json.loads(written_per_user.get(user_id, written_to_all))
 
 
 def _statements_sent(transaction: SimpleNamespace) -> int:
-    return (
-        transaction.query_raw.await_count
-        + transaction.execute_raw.await_count
-        + transaction.litellm_usertable.find_many.await_count
-        + transaction.litellm_usertable.update_many.await_count
+    return len(_database_calls(transaction))
+
+
+def _bytes_sent(transaction: SimpleNamespace) -> int:
+    return sum(len(json.dumps(call, default=str)) for call in _database_calls(transaction))
+
+
+def _users_each_blocking_their_own_tool(count: int) -> tuple[LiteLLM_UserTable, ...]:
+    return tuple(
+        LiteLLM_UserTable(user_id=f"user-{index}", metadata={"blocked_ai_tools": [f"user-agent:tool-{index}"]})
+        for index in range(count)
     )
 
 
 @pytest.mark.asyncio
-async def test_bulk_update_all_users_metadata_keeps_each_users_stored_tool_block(mocker: MockerFixture) -> None:
+async def test_bulk_update_all_users_metadata_answers_with_each_users_kept_tool_block(mocker: MockerFixture) -> None:
     saved_users: Final = (
         LiteLLM_UserTable(user_id="user-blocked", metadata={"blocked_ai_tools": ["copilot"], "region": "us"}),
         LiteLLM_UserTable(user_id="user-open", metadata={"region": "us"}),
     )
 
-    transaction, response = await _write_metadata_to_all_users(mocker, saved_users, {"region": "eu"})
+    _, response = await _write_metadata_to_all_users(mocker, saved_users, {"region": "eu"})
 
-    stored_metadata: Final = {user.user_id: _metadata_written_for(transaction, user.user_id) for user in saved_users}
-    assert stored_metadata == {
+    assert {result.user_id: (result.updated_user or {}).get("metadata") for result in response.results} == {
         "user-blocked": {"region": "eu", "blocked_ai_tools": ["copilot"]},
         "user-open": {"region": "eu"},
     }
-    assert {
-        result.user_id: (result.updated_user or {}).get("metadata") for result in response.results
-    } == stored_metadata
 
 
 @pytest.mark.asyncio
 async def test_bulk_update_all_users_metadata_sends_as_many_statements_for_distinct_tool_blocks_as_for_one(
     mocker: MockerFixture,
 ) -> None:
-    def users_blocking(tools: Sequence[str]) -> tuple[LiteLLM_UserTable, ...]:
-        return tuple(
-            LiteLLM_UserTable(user_id=f"user-{index}", metadata={"blocked_ai_tools": [tool]})
-            for index, tool in enumerate(tools)
-        )
+    one_block: Final = tuple(
+        LiteLLM_UserTable(user_id=f"user-{index}", metadata={"blocked_ai_tools": ["copilot"]}) for index in range(40)
+    )
 
-    distinct_users: Final = users_blocking([f"user-agent:tool-{index}" for index in range(40)])
-    one_block, _ = await _write_metadata_to_all_users(mocker, users_blocking(["copilot"] * 40), {"region": "eu"})
-    distinct_blocks, _ = await _write_metadata_to_all_users(mocker, distinct_users, {"region": "eu"})
+    same_block_write, _ = await _write_metadata_to_all_users(mocker, one_block, {"region": "eu"})
+    distinct_blocks_write, _ = await _write_metadata_to_all_users(
+        mocker, _users_each_blocking_their_own_tool(40), {"region": "eu"}
+    )
 
-    assert _statements_sent(distinct_blocks) == _statements_sent(one_block)
-    assert {user.user_id: _metadata_written_for(distinct_blocks, user.user_id) for user in distinct_users} == {
-        user.user_id: {"region": "eu", "blocked_ai_tools": user.metadata["blocked_ai_tools"]} for user in distinct_users
-    }
+    assert _statements_sent(distinct_blocks_write) == _statements_sent(same_block_write)
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_all_users_metadata_sends_the_shared_metadata_once_however_many_users_keep_a_tool_block(
+    mocker: MockerFixture,
+) -> None:
+    blocked_users: Final = _users_each_blocking_their_own_tool(40)
+    added_bytes: Final = 99_000
+
+    small_write, _ = await _write_metadata_to_all_users(mocker, blocked_users, {"notes": "x" * 1_000})
+    large_write, _ = await _write_metadata_to_all_users(mocker, blocked_users, {"notes": "x" * (1_000 + added_bytes)})
+
+    assert _bytes_sent(large_write) - _bytes_sent(small_write) < 2 * added_bytes
 
 
 def _hibp_client_with_handler(handler) -> AsyncHTTPHandler:

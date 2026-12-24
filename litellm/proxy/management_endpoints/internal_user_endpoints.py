@@ -53,7 +53,7 @@ from litellm.proxy.auth.password_policy import (
     validate_passwords_bulk,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_utils.ai_tool_identity import blocked_ai_tools
+from litellm.proxy.common_utils.ai_tool_identity import BLOCKED_AI_TOOLS_METADATA_KEY, blocked_ai_tools
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.callback_utils import strip_callback_config
 from litellm.proxy.common_utils.openai_error_payload import openai_shaped_proxy_exception, proxy_exception_for
@@ -91,6 +91,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     validate_finite_spend,
     validate_rollover_budget_patch,
     validate_semantic_cache_metadata,
+    with_blocked_ai_tools,
 )
 from litellm.proxy.management_endpoints.key_management_endpoints import (  # noqa: F401  # legacy module exports
     _check_permissions_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -178,9 +179,11 @@ _JSON_VALUE_ADAPTER: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _LOCK_ALL_USERS_SQL: Final = (
     'SELECT 1 AS locked FROM "LiteLLM_UserTable" WHERE TRUE ORDER BY user_id COLLATE "C" FOR UPDATE'
 )
-_WRITE_EACH_USER_METADATA_SQL: Final = (
-    'UPDATE "LiteLLM_UserTable" AS stored SET metadata = sent.metadata::jsonb'
-    " FROM unnest($1::text[], $2::text[]) AS sent(user_id, metadata) WHERE stored.user_id = sent.user_id"
+_KEEP_EACH_USER_TOOL_BLOCK_SQL: Final = (
+    'UPDATE "LiteLLM_UserTable" AS stored SET metadata ='
+    " (CASE WHEN jsonb_typeof(stored.metadata) = 'object' THEN stored.metadata ELSE '{}'::jsonb END)"
+    " || jsonb_build_object($1::text, kept.tools::jsonb)"
+    " FROM unnest($2::text[], $3::text[]) AS kept(user_id, tools) WHERE stored.user_id = kept.user_id"
 )
 _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
 
@@ -1593,16 +1596,9 @@ def _windows_by_user(
     )
 
 
-def _metadata_keeping_blocks_by_user(
-    users: Sequence["prisma_models.LiteLLM_UserTable"], sent_metadata: object
-) -> MappingProxyType[str, str]:
-    return MappingProxyType(
-        {
-            user.user_id: safe_dumps(metadata_keeping_blocked_ai_tools(sent_metadata, None, user.metadata))
-            for user in users
-            if blocked_ai_tools(user.metadata)
-        }
-    )
+def _tool_blocks_by_user(users: Sequence["prisma_models.LiteLLM_UserTable"]) -> MappingProxyType[str, tuple[str, ...]]:
+    blocks: Final = ((user.user_id, blocked_ai_tools(user.metadata)) for user in users)
+    return MappingProxyType({user_id: block for user_id, block in blocks if block})
 
 
 def _validate_new_user_rollover(data_json: object, cap: float | None) -> None:
@@ -2516,10 +2512,8 @@ async def bulk_user_update(
                     if "budget_limits" in non_default_values
                     else MappingProxyType({})
                 )
-                metadata_by_user: Final[Mapping[str, str]] = (
-                    _metadata_keeping_blocks_by_user(locked_users, shared_values["metadata"])
-                    if "metadata" in shared_values
-                    else MappingProxyType({})
+                tool_blocks_by_user: Final[Mapping[str, tuple[str, ...]]] = (
+                    _tool_blocks_by_user(locked_users) if "metadata" in shared_values else MappingProxyType({})
                 )
                 if shared_values:
                     _ = await user_tx_db(transaction).update_many(
@@ -2542,9 +2536,12 @@ async def bulk_user_update(
                         data={"budget_limits": windows_json},
                         atomicity="caller_transaction",
                     )
-                if metadata_by_user:
+                if tool_blocks_by_user:
                     _ = await transaction.execute_raw(
-                        _WRITE_EACH_USER_METADATA_SQL, list(metadata_by_user), list(metadata_by_user.values())
+                        _KEEP_EACH_USER_TOOL_BLOCK_SQL,
+                        BLOCKED_AI_TOOLS_METADATA_KEY,
+                        list(tool_blocks_by_user),
+                        [safe_dumps(block) for block in tool_blocks_by_user.values()],
                     )
 
             for start in range(0, len(locked_users), _USER_CACHE_INVALIDATION_BATCH_SIZE):
@@ -2584,8 +2581,12 @@ async def bulk_user_update(
                                 else {}
                             ),
                             **(
-                                {"metadata": _JSON_VALUE_ADAPTER.validate_json(metadata_by_user[user.user_id])}
-                                if user.user_id in metadata_by_user
+                                {
+                                    "metadata": with_blocked_ai_tools(
+                                        shared_values["metadata"], tool_blocks_by_user[user.user_id]
+                                    )
+                                }
+                                if user.user_id in tool_blocks_by_user
                                 else {}
                             ),
                         },
