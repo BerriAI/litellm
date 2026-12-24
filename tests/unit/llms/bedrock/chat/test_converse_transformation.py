@@ -16355,3 +16355,37 @@ def test_mid_conversation_system_text_is_separated_from_the_user_text_that_follo
     merged_turn_text: Final = "".join(block.get("text", "") for block in request["messages"][-1]["content"])
     pieces: Final = (CONVERTED_SYSTEM_NOTE, "Last failed code: ZX81", "QWERTY")
     assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "in.anthropic.claude-sonnet-5-6",
+        "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "in.anthropic.claude-opus-5-6",
+        "in.anthropic.claude-sonnet-5-6[1m]",
+        "ap-south-1/in.anthropic.claude-sonnet-5-6",
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.anthropic.claude-sonnet-5-6",
+    ],
+)
+def test_india_claude_profile_not_listed_as_converse_stays_on_invoke_model(model: str) -> None:
+    assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "invoke"
+    assert BedrockModelInfo.get_bedrock_route(model) == "invoke"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "in.anthropic.claude-sonnet-5",
+        "in.anthropic.claude-opus-5",
+        "in.anthropic.claude-haiku-5-5",
+        "in.moonshotai.kimi-k3",
+        "in.anthropic.claude-sonnet-5[1m]",
+        "ap-south-1/in.anthropic.claude-sonnet-5",
+        "converse/in.anthropic.claude-sonnet-5-6",
+        "us.anthropic.claude-sonnet-5-6",
+        "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    ],
+)
+def test_profile_listed_as_converse_or_outside_india_keeps_the_converse_route(model: str) -> None:
+    assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"
