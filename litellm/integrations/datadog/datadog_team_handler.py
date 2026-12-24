@@ -100,18 +100,3 @@ class DataDogHandler:
             dd_agent_host=standard_callback_dynamic_params.get("dd_agent_host"),
             dd_agent_port=standard_callback_dynamic_params.get("dd_agent_port"),
         )
-
-    @staticmethod
-    def _dynamic_datadog_credentials_are_passed(
-        standard_callback_dynamic_params: StandardCallbackDynamicParams,
-    ) -> bool:
-        """
-        Check if dynamic Datadog credentials are passed in standard_callback_dynamic_params.
-        """
-        if (
-            standard_callback_dynamic_params.get("dd_api_key") is not None
-            or standard_callback_dynamic_params.get("dd_site") is not None
-            or standard_callback_dynamic_params.get("dd_agent_host") is not None
-        ):
-            return True
-        return False

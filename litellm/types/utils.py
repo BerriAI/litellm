@@ -571,6 +571,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
     bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
+    bedrock_supports_converse_unsigned_reasoning_replay: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
     supports_bedrock_invoke_prompt: ReadOnly[bool | None]
     supports_bedrock_runtime_chat_completions_inline_reasoning: ReadOnly[bool | None]
@@ -729,6 +730,9 @@ class CallTypes(str, Enum):
     #########################################################
     create_interaction = "create_interaction"
     acreate_interaction = "acreate_interaction"
+    aget_interaction = "aget_interaction"
+    adelete_interaction = "adelete_interaction"
+    acancel_interaction = "acancel_interaction"
 
     #########################################################
     # Container Call Types
@@ -877,6 +881,10 @@ CallTypesLiteral = Literal[
     "compact_responses",
     "acompact_responses",
     "acreate_skill",
+    "acreate_interaction",
+    "aget_interaction",
+    "adelete_interaction",
+    "acancel_interaction",
     "acreate_realtime_client_secret",
     "arealtime_calls",
     "acreate_realtime_transcription_session",
@@ -3168,11 +3176,6 @@ class GenericImageParsingChunk(TypedDict):
     type: str
     media_type: str
     data: str
-
-
-class ResponseFormatChunk(TypedDict, total=False):
-    type: Required[Literal["json_object", "text"]]
-    response_schema: dict
 
 
 class LoggedLiteLLMParams(TypedDict, total=False):

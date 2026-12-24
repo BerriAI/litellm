@@ -2647,20 +2647,6 @@ def test_json_line_of_a_logger_outside_every_facility_keeps_its_own_facility_fie
     assert _json_line("httpx", msg='{"facility": "edge", "status": 200}')["facility"] == "edge"
 
 
-def test_disable_debugging_silences_the_database_and_access_loggers(caplog):
-    from litellm._logging import _disable_debugging, _enable_debugging, verbose_access_logger, verbose_db_logger
-
-    caplog.set_level(logging.DEBUG)
-    _disable_debugging()
-    try:
-        verbose_db_logger.error("db while disabled")
-        verbose_access_logger.error("access while disabled")
-    finally:
-        _enable_debugging()
-    verbose_db_logger.error("db after enabling")
-    assert [record.getMessage() for record in caplog.records] == ["db after enabling"]
-
-
 def test_each_litellm_logger_lands_in_its_own_facility():
     from litellm._logging import verbose_access_logger, verbose_db_logger
     from litellm._logging_facilities import facility_of

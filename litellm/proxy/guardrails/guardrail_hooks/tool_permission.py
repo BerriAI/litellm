@@ -21,6 +21,7 @@ from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
+    record_web_search_denied,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, keyword_arguments
@@ -1360,6 +1361,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
         targets: Final = chain.from_iterable(map(self._unqualified_member_targets, members))
         return tuple((qualified_member_name(namespace, name), name) for name, _ in targets if name is not None)
 
+    def _denies_web_search(self) -> bool:
+        targets: Final = self._get_request_tool_targets({"type": ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value})
+        return any(not self._check_tool_permission(name, tool_type)[0] for name, tool_type in targets)
+
     def _get_request_tool_targets(self, tool: object) -> tuple[_ToolTarget, ...]:
         group: Final = _member_group(tool, self._namespace_member_targets)
         member_targets: Final = (
@@ -1771,6 +1776,9 @@ class ToolPermissionGuardrail(CustomGuardrail):
         event_type: Final[GuardrailEventHooks] = GuardrailEventHooks.pre_call
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
+
+        if data.get("web_search_options") is not None and self._denies_web_search():
+            record_web_search_denied(data)
 
         new_tools: Final = self._collect_request_tools(data)
         if not new_tools:

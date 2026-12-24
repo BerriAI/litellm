@@ -23,6 +23,7 @@ from litellm._internal_context import billed_separately
 from litellm._logging import verbose_logger
 from litellm.anthropic_interface import messages as anthropic_messages
 from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+from litellm.integrations.custom_guardrail import web_search_was_denied
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.tools import (
     get_litellm_web_search_tool,
@@ -65,6 +66,8 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
 )
 from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
+from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import AmazonAnthropicClaudeConfig
+from litellm.llms.bedrock.common_utils import get_bedrock_chat_config
 from litellm.responses.bridge_check import (
     bridge_reasoning_effort,
     chat_completion_ends_in_responses_api,
@@ -426,6 +429,18 @@ def _responses_tool_choice_naming_litellm_web_search(kwargs: Mapping[str, object
     return _tool_choice_naming_litellm_web_search(kwargs, is_web_search_tool_responses)
 
 
+def _chat_tool_choice_naming_litellm_web_search(
+    kwargs: Mapping[str, object], custom_llm_provider: str
+) -> Mapping[str, object]:
+    if _forces_responses_web_search(kwargs.get("tool_choice")):
+        if not _model_accepts_param("tool_choice", kwargs, str(kwargs.get("model")), custom_llm_provider):
+            return MappingProxyType({})
+        return MappingProxyType(
+            {"tool_choice": {"type": "function", "function": {"name": LITELLM_WEB_SEARCH_TOOL_NAME}}}
+        )
+    return _tool_choice_naming_litellm_web_search(kwargs, is_chat_completion_request_web_search_tool)
+
+
 def _kept_allowed_tools_tool_choice(optional_params: Mapping[str, object]) -> Mapping[str, object]:
     return allowed_tools_tool_choice_kept_on_follow_up(optional_params.get("tool_choice"))
 
@@ -485,14 +500,15 @@ def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _web_search_options_pass_the_param_check(
-    kwargs: Mapping[str, object], model: str, custom_llm_provider: str, model_info: Mapping[str, object] | None
-) -> bool:
+def _deployment_drops_web_search_options(kwargs: Mapping[str, object]) -> bool:
     additional_drop_params: Final = kwargs.get("additional_drop_params")
-    if isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params:
-        return False
-    if "web_search_options" in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
+    return isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params
+
+
+def _model_accepts_param(param: str, kwargs: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    if param in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
         return True
+    model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
     resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
     deployment_base_model: Final = model_info.get("base_model") if model_info is not None else None
     supported: Final = _PARAM_NAMES.validate_python(
@@ -503,7 +519,15 @@ def _web_search_options_pass_the_param_check(
         )
         or []
     )
-    return "web_search_options" in supported
+    return param in supported
+
+
+def _web_search_options_pass_the_param_check(
+    kwargs: Mapping[str, object], model: str, custom_llm_provider: str
+) -> bool:
+    return not _deployment_drops_web_search_options(kwargs) and _model_accepts_param(
+        "web_search_options", kwargs, model, custom_llm_provider
+    )
 
 
 def _hands_the_request_to_another_model(kwargs: Mapping[str, object]) -> bool:
@@ -539,7 +563,50 @@ def _searches_through_web_search_options_on_the_responses_api(
         reasoning_summary=peek_reasoning_summary_aliases(kwargs),
         api_base=api_base,
         base_model=_optional_str(kwargs.get("base_model")),
-    ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider, model_info)
+    ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider)
+
+
+def _bedrock_rejects_hosted_web_search(model: str, custom_llm_provider: str) -> bool:
+    resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+    return provider == LlmProviders.BEDROCK.value and isinstance(
+        get_bedrock_chat_config(resolved_model), AmazonAnthropicClaudeConfig
+    )
+
+
+def _tool_choice_leaves_room_for_a_search(tool_choice: object) -> bool:
+    return tool_choice in (None, "auto") or _forces_responses_web_search(tool_choice)
+
+
+def _request_rules_out_an_added_search(kwargs: Mapping[str, object]) -> bool:
+    drops_the_options: Final = drops_unsupported_params(
+        kwargs.get("drop_params")
+    ) or _deployment_drops_web_search_options(kwargs)
+    return (
+        bool(kwargs.get("stream"))
+        or drops_the_options
+        or not _tool_choice_leaves_room_for_a_search(kwargs.get("tool_choice"))
+    )
+
+
+def _needs_interception_to_search_through_web_search_options(
+    kwargs: Mapping[str, object], custom_llm_provider: str
+) -> bool:
+    if (
+        _request_rules_out_an_added_search(kwargs)
+        or _hands_the_request_to_another_model(kwargs)
+        or web_search_was_denied(kwargs)
+    ):
+        return False
+    model: Final = _optional_str(kwargs.get("model"))
+    if (
+        kwargs.get("web_search_options") is None
+        or model is None
+        or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
+    ):
+        return False
+    return _bedrock_rejects_hosted_web_search(model, custom_llm_provider) or not _model_accepts_param(
+        "web_search_options", kwargs, model, custom_llm_provider
+    )
 
 
 def _requested_thinking(thinking: object) -> AnthropicThinkingParam | None:
@@ -880,8 +947,9 @@ class WebSearchInterceptionLogger(CustomLogger):
             return None
 
         tools: Final[Sequence[dict[str, object]] | None] = kwargs.get("tools")
-        if call_type == CallTypes.acompletion and _searches_through_web_search_options_on_the_responses_api(
-            kwargs, tools or (), custom_llm_provider
+        if call_type == CallTypes.acompletion and (
+            _searches_through_web_search_options_on_the_responses_api(kwargs, tools or (), custom_llm_provider)
+            or _needs_interception_to_search_through_web_search_options(kwargs, custom_llm_provider)
         ):
             return await self.async_pre_call_deployment_hook(
                 dict(_with_web_search_options_as_a_web_search_tool(kwargs, tools or ())), call_type
@@ -923,7 +991,11 @@ class WebSearchInterceptionLogger(CustomLogger):
         converted_request: Final = {
             **kwargs,
             "tools": converted_tools,
-            **_tool_choice_naming_litellm_web_search(kwargs, lambda tool: is_search_tool(dict(tool))),
+            **(
+                _chat_tool_choice_naming_litellm_web_search(kwargs, custom_llm_provider)
+                if call_type == CallTypes.acompletion
+                else _tool_choice_naming_litellm_web_search(kwargs, lambda tool: is_search_tool(dict(tool)))
+            ),
         }
         converted_kwargs: Final = (
             converted_request if call_type == CallTypes.acompletion else self._with_max_agentic_loops(converted_request)

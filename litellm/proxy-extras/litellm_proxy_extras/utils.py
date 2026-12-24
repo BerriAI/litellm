@@ -368,15 +368,6 @@ class ProxyExtrasDBManager:
         )
 
     @staticmethod
-    def _roll_back_migration_best_effort(migration_name: str) -> None:
-        """Mark a migration rolled back, tolerating a concurrent resolver
-        having already done it."""
-        try:
-            ProxyExtrasDBManager._roll_back_migration(migration_name)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass
-
-    @staticmethod
     def _read_migration_ledger(query: str, params: tuple[str, ...]) -> "tuple[object, ...] | None":
         database_url: Final = os.getenv("DATABASE_URL")
         if not database_url:
@@ -1436,29 +1427,6 @@ class ProxyExtrasDBManager:
             )
 
     @staticmethod
-    def _mark_migration_applied(name: str) -> None:
-        """Roll a failed ledger row back if it is still there, then mark it applied."""
-        try:
-            ProxyExtrasDBManager._roll_back_migration(name)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            pass  # may already be rolled-back
-        try:
-            ProxyExtrasDBManager._resolve_specific_migration(name)
-        except (
-            subprocess.CalledProcessError,
-            subprocess.TimeoutExpired,
-        ) as resolve_err:
-            # We're called from inside an `except CalledProcessError` handler —
-            # re-raising CalledProcessError from here would escape as itself,
-            # bypassing proxy_cli.py's `except RuntimeError`.
-            raise RuntimeError(
-                f"Failed to mark migration {name} as applied "
-                f"after idempotent recovery. Manual "
-                f"intervention may be required.\n\n"
-                f"Detail: {resolve_err}"
-            ) from resolve_err
-
-    @staticmethod
     def apply_replica_identity_full_if_requested() -> bool:
         """
         Re-assert REPLICA IDENTITY FULL on LiteLLM's tables when the operator
@@ -1498,7 +1466,10 @@ class ProxyExtrasDBManager:
         False fails the database setup, since without the triggers a recreated
         owner with the same ID can read the deleted owner's notes."""
         migration: Final = (
-            Path(ProxyExtrasDBManager._get_prisma_dir()) / "migrations" / MEMORY_OWNER_DELETION_MIGRATION / "migration.sql"
+            Path(ProxyExtrasDBManager._get_prisma_dir())
+            / "migrations"
+            / MEMORY_OWNER_DELETION_MIGRATION
+            / "migration.sql"
         )
         if not migration.is_file():
             logger.error(

@@ -1437,27 +1437,6 @@ def turn_on_debug() -> None:
 _turn_on_debug = turn_on_debug
 
 
-_VERBOSE_LOGGERS: Final = (
-    verbose_logger,
-    verbose_router_logger,
-    verbose_proxy_logger,
-    verbose_proxy_stdout_logger,
-    verbose_db_logger,
-    verbose_access_logger,
-)
-
-
-def _disable_debugging():
-    """Disable the package, router, and proxy verbose loggers."""
-    for logger in _VERBOSE_LOGGERS:
-        logger.disabled = True
-
-
-def _enable_debugging():
-    for logger in _VERBOSE_LOGGERS:
-        logger.disabled = False
-
-
 def print_verbose(print_statement: object, *args: object) -> None:
     try:
         if not set_verbose:

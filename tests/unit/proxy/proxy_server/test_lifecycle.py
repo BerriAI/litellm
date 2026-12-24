@@ -40,8 +40,6 @@ import litellm.proxy.proxy_server as ps
 from litellm.proxy.management_helpers.audit_logs import track_audit_task
 from litellm.proxy.proxy_server import (
     ProxyStartupEvent,
-    _resolve_pydantic_type,
-    _resolve_typed_dict_type,
     cleanup_router_config_variables,
     cost_tracking,
     get_litellm_model_info,
@@ -806,26 +804,8 @@ class _SampleTD(TypedDict):
     b: str
 
 
-def test_resolve_typed_dict_type_finds_class_in_optional():
-    typ = _SampleTD | None
-    result = _resolve_typed_dict_type(typ)
-
-    observed = {
-        "input_repr": "_SampleTD | None",
-        "result_is_sample_td": result is _SampleTD,
-        "result_is_class": isinstance(result, type),
-    }
-    assert normalize(observed) == {
-        "input_repr": "_SampleTD | None",
-        "result_is_sample_td": True,
-        "result_is_class": True,
-    }
 
 
-def test_resolve_typed_dict_type_invalid_plain_type_returns_none():
-    """A non-TypedDict, non-Union input returns None — not an error."""
-    assert _resolve_typed_dict_type(int) is None
-    assert _resolve_typed_dict_type(str) is None
 
 
 # ---------------------------------------------------------------------------
@@ -841,30 +821,8 @@ class _SampleModelB(BaseModel):
     y: str
 
 
-def test_resolve_pydantic_type_extracts_non_none_args_from_union():
-    typ = _SampleModelA | _SampleModelB | None
-    result = _resolve_pydantic_type(typ)
-
-    observed = {
-        "result_type": type(result).__name__,
-        "result_len": len(result),
-        "contains_a": _SampleModelA in result,
-        "contains_b": _SampleModelB in result,
-    }
-    assert normalize(observed) == {
-        "result_type": "list",
-        "result_len": 2,
-        "contains_a": True,
-        "contains_b": True,
-    }
 
 
-def test_resolve_pydantic_type_invalid_non_union_non_model_returns_empty():
-    """When given a non-Union and non-BaseModel input the function returns [].
-
-    This is the silent-empty fallback path — error-ish by behavior."""
-    result = _resolve_pydantic_type(int)
-    assert result == []
 
 
 # ---------------------------------------------------------------------------
