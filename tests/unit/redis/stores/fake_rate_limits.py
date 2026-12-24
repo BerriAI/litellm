@@ -29,7 +29,7 @@ from litellm.redis.stores.rate_limits import (
     RateLimitStore,
     WindowCount,
 )
-from litellm.rust_bridge._native import NativeRateLimits
+from litellm.rust_bridge._rust import RateLimits
 
 _T = TypeVar("_T")
 RawScript = Callable[..., Awaitable[object]]
@@ -52,7 +52,7 @@ def window_key(counter: RateLimitCounter) -> str:
 
 class Resolved(Generic[_T]):
     """A script call; declared with a send that logs ``events`` (a ``FakeNativeRequest`` standing in for the
-    request's ``NativeSend``), it notes the declaration there and refuses to answer before that request's pre-call
+    request's ``RustSend``), it notes the declaration there and refuses to answer before that request's pre-call
     batch was flushed."""
 
     def __init__(self, reply: Callable[[], Awaitable[_T]], send: object, name: str) -> None:
@@ -114,7 +114,7 @@ class FakeRateLimits:
     token_increment_script: RawScript | None = None
     redis_increments: list[tuple[str, float, int | None]] = field(default_factory=list)
     post_call: list[str] = field(default_factory=list)
-    memory: NativeRateLimits = field(default_factory=lambda: NativeRateLimits(None))
+    memory: RateLimits = field(default_factory=lambda: RateLimits(None))
     deferred: list[asyncio.Future[None]] = field(default_factory=list)
 
     def store(self) -> RateLimitStore:
@@ -133,6 +133,9 @@ class FakeRateLimits:
 
     def slot_groups(self, scopes: Sequence[RateLimitScope], force: bool) -> list[list[int]]:
         return self.memory.slot_groups(scopes, force)
+
+    def flush_local(self) -> None:
+        self.memory.flush_local()
 
     def get_local(self, entry: RateLimitEntry) -> LocalValue | None:
         return self.memory.get_local(entry)

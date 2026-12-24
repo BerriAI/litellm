@@ -44,8 +44,10 @@ from litellm.litellm_core_utils.batch_utils import (
     pays_only_its_guardrail,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
     as_str_mapping,
     get_litellm_metadata_from_kwargs,
+    loads_json_object,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 from litellm.litellm_core_utils.internal_call_metadata import (
@@ -69,6 +71,7 @@ from litellm.proxy._types import (
     SpendLogsPayload,
     SpendLogsRouterMetadata,
 )
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.route_llm_request import GENERATE_CONTENT_SPEND_ENDPOINTS, ProxyModelNotFoundError
 from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust, uses_spend_logs_ledger
 from litellm.proxy.utils import PrismaClient, hash_token, query_raw_within_statement_timeout
@@ -77,6 +80,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     with_compaction_summary,
 )
 from litellm.secret_managers.main import str_to_bool
+from litellm.types.proxy.auth.user_api_key_auth import is_own_jwt_session_key
 from litellm.types.router import DeploymentTypedDict, LiteLLM_Params, SilentExperimentFlag
 from litellm.types.utils import (
     PROMPT_CARRYING_GUARDRAIL_FIELDS,
@@ -95,7 +99,11 @@ from litellm.types.utils import (
     VectorStoreSearchResponse,
 )
 from litellm.types.vector_stores import VectorStoreResultContent, VectorStoreSearchResult
-from litellm.types.videos.utils import VIDEO_COST_REQUEST_ID_SUFFIX
+from litellm.types.videos.utils import (
+    VIDEO_COST_REQUEST_ID_SUFFIX,
+    VIDEO_STATUS_CALL_TYPES,
+    VIDEO_STATUS_REQUEST_ID_SUFFIX,
+)
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -148,22 +156,25 @@ def _is_cli_session_alias(value: str, key_alias: object) -> bool:
     return value.startswith(f"{CLI_SESSION_KEY_PREFIX}-") and value == key_alias
 
 
-def _is_non_secret_key_value(value: str, *, key_alias: object = None) -> bool:
+def _is_non_secret_key_value(value: str, *, key_alias: object = None, user_id: object = None) -> bool:
     return (
         value in _NON_SECRET_KEY_ALIASES
         or is_valid_sha256_hash(value)
         or _HASHED_JWT_RE.fullmatch(value) is not None
         or _is_cli_session_alias(value, key_alias)
+        or is_own_jwt_session_key(value, user_id)
     )
 
 
-def redact_logged_api_key(value: str | None, *, already_redacted: bool = False, key_alias: object = None) -> str | None:
+def redact_logged_api_key(
+    value: str | None, *, already_redacted: bool = False, key_alias: object = None, user_id: object = None
+) -> str | None:
     if not isinstance(value, str) or not value:
         return None
     stripped: Final = re.sub(r"(?i)^bearer ", "", value)
     if not stripped:
         return None
-    if already_redacted and _is_non_secret_key_value(stripped, key_alias=key_alias):
+    if already_redacted and _is_non_secret_key_value(stripped, key_alias=key_alias, user_id=user_id):
         return stripped
     return hash_token(stripped)
 
@@ -193,6 +204,7 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "user_api_key_customer_team_alias",
         "user_api_key_customer_member_id",
         "user_api_key_customer_member_alias",
+        "agent_actor_chain",
     )
 )
 
@@ -228,6 +240,11 @@ def _adapter_route_call_type(  # pyright: ignore[reportUnusedFunction]  # shared
 def _stored_user_email(metadata: Mapping[str, object]) -> str | None:
     email: Final = metadata.get("user_api_key_user_email")
     return email if isinstance(email, str) and email.strip() else None
+
+
+def _stored_actor_chain(metadata: Mapping[object, object]) -> str | None:
+    chain: Final = metadata.get("agent_actor_chain")
+    return chain if isinstance(chain, str) else None
 
 
 _CUSTOMER_METADATA_ADAPTER: Final[TypeAdapter[Mapping[object, object]]] = TypeAdapter(Mapping[object, object])
@@ -352,6 +369,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         **MappingProxyType(
             {key: metadata.get(key) for key in SpendLogsMetadata.__annotations__ if key not in _STAMPED_METADATA_KEYS}
         ),
+        agent_actor_chain=_stored_actor_chain(customer_metadata),
         **_stored_customer_identity(customer_metadata),
         **upstream_provider_metadata,
         **route_call_type_metadata,
@@ -370,14 +388,15 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     )
     _raw_key: Final = clean_metadata.get("user_api_key")
     _trusted_hash: Final = metadata.get("user_api_key_hash")
-    _key_alias: Final = metadata.get("user_api_key_alias")
+    _key_alias: Final = clean_metadata["user_api_key_alias"]
+    _user_id: Final = clean_metadata["user_api_key_user_id"]
     _already_redacted: Final = (
         isinstance(_trusted_hash, str)
-        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias)
+        and _is_non_secret_key_value(_trusted_hash, key_alias=_key_alias, user_id=_user_id)
         and _trusted_hash == _raw_key
     )
     clean_metadata["user_api_key"] = redact_logged_api_key(
-        _raw_key, already_redacted=_already_redacted, key_alias=_key_alias
+        _raw_key, already_redacted=_already_redacted, key_alias=_key_alias, user_id=_user_id
     )
     clean_metadata["applied_guardrails"] = applied_guardrails
     clean_metadata["batch_models"] = batch_models
@@ -412,6 +431,8 @@ def _cost_row_request_id_suffix(call_type: str, metadata: Mapping[str, object], 
         return BATCH_COST_REQUEST_ID_SUFFIX
     if settles_background_response(call_type, metadata, kwargs):
         return BACKGROUND_RESPONSE_COST_REQUEST_ID_SUFFIX
+    if call_type in VIDEO_STATUS_CALL_TYPES:
+        return VIDEO_STATUS_REQUEST_ID_SUFFIX
     return ""
 
 
@@ -644,6 +665,38 @@ def _snapshotless_cost_breakdown(  # pyright: ignore[reportUnusedFunction]  # sh
         return None
 
 
+def _prefix_hashes_match_stored_prompt(hashes: Mapping[str, object], prompt_tokens: object) -> bool:
+    if isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, int) or prompt_tokens < 1:
+        return False
+    block_size: Final = hashes.get("block_size")
+    if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size < 1:
+        return False
+    hash_ids: Final = as_object_list(hashes.get("hash_ids"))
+    if hash_ids is None:
+        return False
+    return len(hash_ids) == 1 + (prompt_tokens - 1) // block_size and all(isinstance(value, str) for value in hash_ids)
+
+
+def _without_incoherent_prefix_block_hashes(payload: SpendLogsPayload) -> SpendLogsPayload:
+    metadata_text: Final = payload["metadata"]
+    if "prefix_block_hashes" not in metadata_text:
+        return payload
+    metadata: Final = loads_json_object(metadata_text)
+    spend_logs_metadata: Final = None if metadata is None else as_str_mapping(metadata.get("spend_logs_metadata"))
+    if metadata is None or spend_logs_metadata is None or "prefix_block_hashes" not in spend_logs_metadata:
+        return payload
+    hashes: Final = as_str_mapping(spend_logs_metadata.get("prefix_block_hashes"))
+    if hashes is not None and (
+        hashes.get("tokenizer_source") != "model"
+        or _prefix_hashes_match_stored_prompt(hashes, payload["prompt_tokens"])
+    ):
+        return payload
+    retained_spend: Final = {key: value for key, value in spend_logs_metadata.items() if key != "prefix_block_hashes"}
+    status: Final = {"prefix_block_hashes_status": "token_count_mismatch"} if hashes is not None else {}
+    retained: Final = {**metadata, "spend_logs_metadata": {**retained_spend, **status}}
+    return {**payload, "metadata": safe_dumps(retained, non_finite_as_null=True)}
+
+
 def get_logging_payload(
     kwargs: dict[str, object] | None,
     response_obj: object,
@@ -651,15 +704,19 @@ def get_logging_payload(
     end_time: datetime,
     llm_router: "Router | None" = None,
 ) -> SpendLogsPayload:
-    if kwargs is None:
-        kwargs = {}
+    call_kwargs: Final = kwargs if kwargs is not None else {}
 
     if uses_spend_logs_ledger():
-        return spendlogs_payload_rust(kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
+        return spendlogs_payload_rust(call_kwargs, response_obj, start_time, end_time, llm_router)  # pyright: ignore[reportUnknownArgumentType]  # the logging kwargs dict is untyped upstream
 
     from litellm.proxy.spend_tracking import legacy_spend_log_rows
 
-    return legacy_spend_log_rows.logging_payload(kwargs, response_obj, start_time, end_time, llm_router)
+    payload: Final = _without_incoherent_prefix_block_hashes(
+        legacy_spend_log_rows.logging_payload(call_kwargs, response_obj, start_time, end_time, llm_router)
+    )
+    return cast(  # cast-ok: the conformed copy has the payload's keys
+        SpendLogsPayload, conform_spend_log_columns(payload, containers_only=True)
+    )
 
 
 def caller_session_for_accounting(kwargs: Mapping[str, object]) -> str | None:
@@ -740,6 +797,7 @@ async def get_spend_by_team(
     end_date: dt,
     team_id: str | None,
     prisma_client: PrismaClient,
+    customer_id: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
     sql_query: Final = """
     WITH SpendByModelApiKey AS (
@@ -760,6 +818,7 @@ async def get_spend_by_team(
             sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
             AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
             AND ($3::text IS NULL OR sl.team_id = $3)
+            AND ($4::text IS NULL OR sl.end_user = $4)
         GROUP BY
             date_trunc('day', sl."startTime"),
             tt.team_alias,
@@ -796,7 +855,7 @@ async def get_spend_by_team(
             group_by_day;
     """
 
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id)
+    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id, customer_id)
     if db_response is None:
         return []
 
@@ -1297,6 +1356,15 @@ def sanitize_error_information_for_spend_logs(
             value = sanitized.get(field)
             if isinstance(value, str):
                 sanitized[field] = _redact_prompt_leaks_in_error_string(value)
+        provider_fields: Final[object] = _OBJECT_MAPPING.validate_python(sanitized).get("provider_specific_fields")
+        if isinstance(provider_fields, Mapping):
+            from litellm.litellm_core_utils.provider_error_fields import PROMPT_BEARING_PROVIDER_ERROR_KEYS
+
+            sanitized["provider_specific_fields"] = _map_nested_error_strings(
+                _OBJECT_MAPPING.validate_python(provider_fields),
+                _redact_prompt_leaks_in_error_string,
+                redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+            )
 
     sanitized = _sanitize_request_body_for_spend_logs_payload(sanitized)
     return cast(
@@ -1374,10 +1442,67 @@ def _masked_ip_text(text: str) -> str:
     )
 
 
+def _map_nested_error_strings(
+    value: object,
+    transform: Callable[[str], str],
+    *,
+    redacted_keys: frozenset[str] = frozenset(),
+) -> object:
+    if isinstance(value, str):
+        return transform(value)
+    if not isinstance(value, (Mapping, list)):
+        return value
+    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: iterative tree copy avoids recursion limit
+        {} if isinstance(value, Mapping) else []
+    )
+    stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
+        (value, root)
+    ]
+    while stack:
+        current, target = stack.pop()
+        if isinstance(current, Mapping) and isinstance(target, dict):
+            for key, item in _OBJECT_MAPPING.validate_python(current).items():
+                if isinstance(key, str) and key.lower() in redacted_keys:
+                    target[key] = REDACTED_BY_LITELM_STRING
+                elif isinstance(item, str):
+                    target[key] = transform(item)
+                elif isinstance(item, Mapping):
+                    child_dict: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
+                    target[key] = child_dict
+                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict))
+                elif isinstance(item, list):
+                    child_list: list[object] = []  # mutable-ok: populated iteratively from work stack
+                    target[key] = child_list
+                    stack.append((_OBJECT_LIST.validate_python(item), child_list))
+                else:
+                    target[key] = item
+        elif isinstance(current, list) and isinstance(target, list):
+            for item in _OBJECT_LIST.validate_python(current):
+                if isinstance(item, str):
+                    target.append(transform(item))
+                elif isinstance(item, Mapping):
+                    child_dict_item: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
+                    target.append(child_dict_item)
+                    stack.append((_OBJECT_MAPPING.validate_python(item), child_dict_item))
+                elif isinstance(item, list):
+                    child_list_item: list[object] = []  # mutable-ok: populated iteratively from work stack
+                    target.append(child_list_item)
+                    stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
+                else:
+                    target.append(item)
+    return root
+
+
 def _error_information_without_ip_addresses(error_information: Mapping[object, object]) -> Mapping[object, object]:
-    """The error information with every IP address in its error message and traceback masked."""
+    """The error information with every IP address in its error message, traceback, and provider fields masked."""
     return {
-        key: _masked_ip_text(value) if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str) else value
+        key: (
+            _masked_ip_text(value)
+            if key in _SCRUBBED_ERROR_TEXT_FIELDS and isinstance(value, str)
+            else _map_nested_error_strings(_OBJECT_MAPPING.validate_python(value), _masked_ip_text)
+            if key == "provider_specific_fields" and isinstance(value, Mapping)
+            else value
+        )
         for key, value in error_information.items()
     }
 

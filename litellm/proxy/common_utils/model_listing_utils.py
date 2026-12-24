@@ -20,18 +20,18 @@ from typing import TYPE_CHECKING, Final, cast
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
-from litellm.constants import CLAUDE_CODE_CLIENT, CLAUDE_CODE_PICKER_PATTERN, GATEWAY_CLIENT_HEADER
+from litellm.constants import CLAUDE_CODE_CLIENT, GATEWAY_CLIENT_HEADER
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.rust_bridge import _rust
 
 if TYPE_CHECKING:
     from litellm.router import Router
     from litellm.types.proxy.model_listing import ModelInfoResponse
 
-_CLAUDE_CODE_ALIAS_PREFIX: Final = "claude-router-"
-_ONE_MILLION_SUFFIX: Final = "[1m]"
-_ONE_MILLION_TOKENS: Final = 1_000_000
 _ALIAS_ENTRIES: Final = TypeAdapter(Mapping[object, object])
 _NO_ALIASES: Final[Mapping[str, str]] = MappingProxyType({})
+claude_code_looks_listed: Final = _rust.claude_code_looks_listed
+claude_code_picker_accepts: Final = _rust.claude_code_picker_accepts
 
 
 def configured_display_names(
@@ -98,59 +98,6 @@ def configured_descriptions(
     )
 
 
-def _unmarked(name: str) -> str:
-    return name[: -len(_ONE_MILLION_SUFFIX)] if name.lower().endswith(_ONE_MILLION_SUFFIX) else name
-
-
-def _compatibility_id(model_id: str) -> str:
-    return f"{_CLAUDE_CODE_ALIAS_PREFIX}{model_id.encode().hex()}"
-
-
-def _decoded_compatibility_id(view_id: str) -> str | None:
-    encoded: Final = _unmarked(view_id).removeprefix(_CLAUDE_CODE_ALIAS_PREFIX)
-    if encoded == _unmarked(view_id):
-        return None
-    try:
-        model_id: Final = bytes.fromhex(encoded).decode()
-    except (ValueError, UnicodeDecodeError):
-        return None
-    return model_id if _compatibility_id(model_id) == _unmarked(view_id) else None
-
-
-def claude_code_model_id(
-    model_id: str,
-    max_input_tokens: float | None,
-    routing_names: Container[str],
-) -> str:
-    """The collision-free id Claude Code's picker lists a model under."""
-    if "*" in model_id:
-        return model_id
-    shaped: Final = model_id if CLAUDE_CODE_PICKER_PATTERN.search(model_id) else _compatibility_id(model_id)
-    one_million: Final = max_input_tokens is not None and max_input_tokens >= _ONE_MILLION_TOKENS
-    marked: Final = (
-        f"{shaped}{_ONE_MILLION_SUFFIX}" if one_million and not shaped.lower().endswith(_ONE_MILLION_SUFFIX) else shaped
-    )
-    return next(
-        (
-            name
-            for name in (marked, shaped)
-            if name == model_id or claude_code_group_name(name, routing_names) == model_id
-        ),
-        model_id,
-    )
-
-
-def claude_code_group_name(view_id: str, routing_names: Container[str]) -> str | None:
-    """Decode a canonical compatibility id only when no configured route claims it."""
-    if view_id in routing_names:
-        return None
-    unmarked: Final = _unmarked(view_id)
-    if unmarked != view_id and unmarked in routing_names:
-        return unmarked
-    model_id: Final = _decoded_compatibility_id(view_id)
-    return model_id if model_id and model_id in routing_names else None
-
-
 def is_claude_code_client(headers: Mapping[str, str]) -> bool:
     """Claude Code itself, or a client asking for its view of the listing the way Ramp Router's does"""
     from litellm.llms.anthropic.common_utils import is_claude_code_user_agent
@@ -170,7 +117,7 @@ def claude_code_view_ids(
     if not is_claude_code_client(headers):
         return MappingProxyType({})
     return MappingProxyType(
-        {row["id"]: claude_code_model_id(row["id"], row.get("max_input_tokens"), routing_names) for row in rows}
+        {row["id"]: _rust.claude_code_listed_id(row["id"], row.get("max_input_tokens"), routing_names) for row in rows}
     )
 
 
@@ -329,9 +276,18 @@ def _dispatch(model_id: str, layers: Sequence[_AliasLayer]) -> tuple[str, bool]:
     return reduce(_through_layer, layers, (model_id, False))
 
 
+def dispatch(model_id: str, aliases: CallerAliases) -> tuple[str, bool]:
+    return _dispatch(model_id, _alias_layers(aliases))
+
+
 def dispatched_model(model_id: str, aliases: CallerAliases) -> str:
-    target, _ = _dispatch(model_id, _alias_layers(aliases))
+    target, _ = dispatch(model_id, aliases)
     return target
+
+
+def team_alias_lookup_id(alias: str, aliases: CallerAliases, entries: Sequence[tuple[str, str]]) -> str:
+    served: Final = dispatched_model(alias, aliases)
+    return MappingProxyType(dict(entries)).get(served, served)
 
 
 def requestable_alias_names(aliases: CallerAliases) -> frozenset[str]:
@@ -384,13 +340,24 @@ def alias_listing_entries(
         (response_id, _listed_lookup_id(response_id, lookup_id, layers, lookup_by_response, lookup_ids, deployed))
         for response_id, lookup_id in entries
     )
-    added: Final = tuple(
+    return (*retargeted, *_added_alias_entries(entries, aliases, layers))
+
+
+def _added_alias_entries(
+    entries: Sequence[tuple[str, str]], aliases: CallerAliases, layers: Sequence[_AliasLayer]
+) -> tuple[tuple[str, str], ...]:
+    lookup_by_response: Final = MappingProxyType(dict(entries))
+    lookup_ids: Final = frozenset(lookup_by_response.values())
+    return tuple(
         (alias, lookup_id)
         for alias in _alias_names(tuple(alias_map(raw) for raw in aliases.own))
         if alias not in lookup_by_response
         and (lookup_id := _added_lookup_id(alias, layers, lookup_by_response, lookup_ids)) is not None
     )
-    return (*retargeted, *added)
+
+
+def added_alias_names(entries: Sequence[tuple[str, str]], aliases: CallerAliases) -> tuple[str, ...]:
+    return tuple(alias for alias, _ in _added_alias_entries(entries, aliases, _alias_layers(aliases)))
 
 
 def unlisted_alias_targets(entries: Sequence[tuple[str, str]], aliases: CallerAliases) -> tuple[str, ...]:
@@ -440,7 +407,7 @@ def claude_code_requested_group(
     team_id: str | None,
     alias_maps: tuple[object, ...] = (),
 ) -> str | None:
-    return claude_code_group_name(requested, ClaudeCodeRoutingNames(llm_router, team_id, alias_maps))
+    return _rust.claude_code_read_back(requested, ClaudeCodeRoutingNames(llm_router, team_id, alias_maps))
 
 
 class TeamModelNameTranslator:

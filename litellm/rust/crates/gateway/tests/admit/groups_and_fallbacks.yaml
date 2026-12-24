@@ -1,5 +1,5 @@
 # A request names a model group, and the router picks the deployment after the request is admitted.
-# So one deployment the native app does not serve sends its whole group to Python, and so does a
+# So one deployment the Rust app does not serve sends its whole group to Python, and so does a
 # fallback to such a group, even while the group that falls back never fails.
 config:
   model_list:

@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import random
+import threading
+import time
 import types
 from collections.abc import Mapping, Sequence
 from typing import Final, Protocol
@@ -26,6 +28,16 @@ from litellm.types.integrations.argilla import (
     SUPPORTED_PAYLOAD_FIELDS,
     ArgillaCredentialsObject,
     ArgillaItem,
+)
+from litellm.types.logged_response import (
+    LoggedChatResponse,
+    LoggedEmbeddingResponse,
+    LoggedImageResponse,
+    LoggedItemsResponse,
+    LoggedOtherResponse,
+    LoggedRerankResponse,
+    LoggedTextResponse,
+    parse_logged_response,
 )
 from litellm.types.utils import StandardLoggingPayload
 
@@ -60,12 +72,42 @@ def is_serializable(value: object):
     return not isinstance(value, non_serializable_types)
 
 
+def _resolve_sampling_rate(env_value: str | None) -> float:
+    if env_value is None or not env_value.strip():
+        return 1.0
+    try:
+        rate: Final = float(env_value)
+        if 0.0 <= rate <= 1.0:
+            return rate
+    except ValueError:
+        pass
+    verbose_logger.warning(
+        "Ignoring invalid ARGILLA_SAMPLING_RATE=%r, it must be a number from 0 to 1. Logging every request", env_value
+    )
+    return 1.0
+
+
+def _resolve_batch_size(argument: int | None) -> int | None:
+    setting: Final = os.getenv("ARGILLA_BATCH_SIZE") or litellm.argilla_batch_size
+    configured: Final = setting if argument is None else argument
+    if configured is None:
+        return None
+    batch_size: Final = int(configured)
+    if batch_size > 0:
+        return batch_size
+    verbose_logger.warning(
+        "Ignoring invalid Argilla batch size %r, it must be 1 or more. Using the default", configured
+    )
+    return None
+
+
 class ArgillaLogger(CustomBatchLogger):
     def __init__(
         self,
         argilla_api_key: str | None = None,
         argilla_dataset_name: str | None = None,
         argilla_base_url: str | None = None,
+        batch_size: int | None = None,
         **kwargs,
     ):
         if litellm.argilla_transformation_object is None:
@@ -77,20 +119,18 @@ class ArgillaLogger(CustomBatchLogger):
             argilla_dataset_name=argilla_dataset_name,
             argilla_base_url=argilla_base_url,
         )
-        self.sampling_rate: float = (
-            float(os.getenv("ARGILLA_SAMPLING_RATE"))
-            if os.getenv("ARGILLA_SAMPLING_RATE") is not None and os.getenv("ARGILLA_SAMPLING_RATE").strip().isdigit()
-            else 1.0
-        )
+        self.sampling_rate: float = _resolve_sampling_rate(os.getenv("ARGILLA_SAMPLING_RATE"))
 
         self.async_httpx_client = get_async_httpx_client(llm_provider=httpxSpecialProvider.LoggingCallback)
-        _batch_size: Final = os.getenv("ARGILLA_BATCH_SIZE", None) or litellm.argilla_batch_size
-        if _batch_size:
-            self.batch_size = int(_batch_size)
         asyncio.create_task(self.periodic_flush())
         self.flush_lock = asyncio.Lock()
+        self._queue_lock = threading.Lock()
         self.log_queue: list[object]  # mutable-ok: the batch logger appends to this queue
-        super().__init__(**kwargs, flush_lock=self.flush_lock)
+        super().__init__(
+            **kwargs,
+            flush_lock=self.flush_lock,
+            batch_size=_resolve_batch_size(batch_size),
+        )
 
     def validate_argilla_transformation_object(self, argilla_transformation_object: Mapping[str, object]):
         if not isinstance(argilla_transformation_object, dict):
@@ -138,7 +178,7 @@ class ArgillaLogger(CustomBatchLogger):
             ARGILLA_DATASET_NAME=_credentials_dataset_name,
         )
 
-    def get_chat_messages(self, payload: StandardLoggingPayload) -> list[dict[str, object]]:
+    def get_chat_messages(self, payload: StandardLoggingPayload) -> list[object]:
         payload_messages: Final = payload.get("messages", None)
 
         if payload_messages is None:
@@ -151,18 +191,23 @@ class ArgillaLogger(CustomBatchLogger):
         else:
             raise Exception(f"Invalid chat messages format: {payload_messages}")
 
-    def get_str_response(self, payload: StandardLoggingPayload) -> str:
+    def get_str_response(self, payload: StandardLoggingPayload) -> object:
         response: Final = payload["response"]
 
         if response is None:
             raise Exception("No response found in payload.")
 
-        if isinstance(response, str):
-            return response
-        elif isinstance(response, dict):
-            return response.get("choices", [{}])[0].get("message", {}).get("content", "")
-        else:
-            raise Exception(f"Invalid response format: {response}")
+        match parse_logged_response(response):
+            case LoggedTextResponse(text=text):
+                return text
+            case LoggedOtherResponse(extra=extra) if "choices" not in extra:
+                return ""
+            case LoggedEmbeddingResponse() | LoggedImageResponse() | LoggedRerankResponse():
+                return ""
+            case LoggedChatResponse(choices=(first_choice, *_)) if "message" not in first_choice.extra:
+                return first_choice.message.get("content", "") if first_choice.message is not None else ""
+            case LoggedChatResponse() | LoggedOtherResponse() | LoggedItemsResponse() | None:
+                raise Exception(f"Invalid response format: {response}")
 
     def _prepare_log_data(
         self, kwargs: _ArgillaLoggingKwargs, response_obj: object, start_time: object, end_time: object
@@ -189,8 +234,25 @@ class ArgillaLogger(CustomBatchLogger):
         except Exception:
             raise
 
+    def _take_records(self) -> tuple[object, ...]:
+        with self._queue_lock:
+            taken: Final = tuple(self.log_queue)
+            del self.log_queue[: len(taken)]
+            return taken
+
+    def _put_back(self, records: Sequence[object]) -> None:
+        with self._queue_lock:
+            self.log_queue[:0] = records
+
+    async def flush_queue(self) -> None:
+        async with self.flush_lock:
+            if self.log_queue:
+                await self.async_send_batch()
+            self.last_flush_time = time.time()
+
     def _send_batch(self):
-        if not self.log_queue:
+        records: Final = self._take_records()
+        if not records:
             return
 
         argilla_api_base: Final = self.default_credentials["ARGILLA_BASE_URL"]
@@ -205,29 +267,23 @@ class ArgillaLogger(CustomBatchLogger):
         try:
             response: Final = litellm.module_level_client.post(
                 url=url,
-                json=self.log_queue,
+                json={"items": records},
                 headers=headers,
             )
 
             if response.status_code >= 300:
                 verbose_logger.error("Argilla Error: %s - %s", response.status_code, response.text)
             else:
-                verbose_logger.debug("Batch of %s runs successfully created", len(self.log_queue))
-
-            self.log_queue.clear()
+                verbose_logger.debug("Batch of %s runs successfully created", len(records))
         except Exception:
+            self._put_back(records)
             verbose_logger.exception("Argilla Layer Error - Error sending batch.")
 
     def log_success_event(
         self, kwargs: _ArgillaLoggingKwargs, response_obj: object, start_time: object, end_time: object
     ):
         try:
-            sampling_rate: Final = (
-                float(os.getenv("LANGSMITH_SAMPLING_RATE"))
-                if os.getenv("LANGSMITH_SAMPLING_RATE") is not None
-                and os.getenv("LANGSMITH_SAMPLING_RATE").strip().isdigit()
-                else 1.0
-            )
+            sampling_rate: Final = self.sampling_rate
             random_sample: Final = random.random()
             if random_sample > sampling_rate:
                 verbose_logger.info(
@@ -322,15 +378,16 @@ class ArgillaLogger(CustomBatchLogger):
 
     async def async_send_batch(self):
         """
-        sends runs to /batch endpoint
+        sends records to the /records/bulk endpoint
 
-        Sends runs from self.log_queue
+        Takes the records out of self.log_queue, so records queued during the upload wait for the next one
 
         Returns: None
 
         Raises: Does not raise an exception, will only verbose_logger.exception()
         """
-        if not self.log_queue:
+        records: Final = self._take_records()
+        if not records:
             return
 
         argilla_api_base: Final = self.default_credentials["ARGILLA_BASE_URL"]
@@ -340,14 +397,14 @@ class ArgillaLogger(CustomBatchLogger):
 
         argilla_api_key: Final = self.default_credentials["ARGILLA_API_KEY"]
 
-        headers: Final = {"X-Argilla-Api-Key": argilla_api_key}
+        headers: Final = {"X-Argilla-Api-Key": argilla_api_key, "Content-Type": "application/json"}
 
         try:
             response: Final = await self.async_httpx_client.put(
                 url=url,
                 data=json.dumps(
                     {
-                        "items": self.log_queue,
+                        "items": records,
                     }
                 ),
                 headers=headers,
@@ -358,7 +415,10 @@ class ArgillaLogger(CustomBatchLogger):
             if response.status_code >= 300:
                 verbose_logger.error("Argilla Error: %s - %s", response.status_code, response.text)
             else:
-                verbose_logger.debug("Batch of %s runs successfully created", len(self.log_queue))
+                verbose_logger.debug("Batch of %s runs successfully created", len(records))
+        except asyncio.CancelledError:
+            self._put_back(records)
+            raise
         except httpx.HTTPStatusError:
             verbose_logger.exception("Argilla HTTP Error")
         except Exception:

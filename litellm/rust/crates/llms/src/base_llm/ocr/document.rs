@@ -214,7 +214,7 @@ mod tests {
     )]
     #[tokio::test]
     async fn a_document_that_cannot_be_fetched_is_a_client_error(
-        #[case] answer: Option<&'static str>,
+        #[case] reply: Option<&'static str>,
         #[case] status: Option<u16>,
         #[case] unreachable: bool,
     ) {
@@ -225,12 +225,12 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = answer.map(|answer| {
+        let server = reply.map(|reply| {
             tokio::spawn(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = [0_u8; 1024];
                 assert!(socket.read(&mut request).await.unwrap() > 0);
-                socket.write_all(answer.as_bytes()).await.unwrap();
+                socket.write_all(reply.as_bytes()).await.unwrap();
             })
         });
         let error = inline_remote_document(

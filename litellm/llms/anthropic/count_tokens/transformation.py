@@ -21,6 +21,7 @@ from typing import (
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+from litellm._internal_context import unsent_transform
 from litellm.constants import ANTHROPIC_TOKEN_COUNTING_BETA_VERSION, DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
@@ -44,12 +45,24 @@ from litellm.llms.anthropic.common_utils import (
 )
 from litellm.llms.anthropic.wif import resolve_anthropic_base
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
-from litellm.types.llms.openai import AllMessageValues, ChatCompletionImageObject, ValidUserMessageContentTypes
+from litellm.types.llms.openai import AllMessageValues, ValidUserMessageContentTypes
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import TokenCountMessagesFormat, TokenCountResponse
 
 if TYPE_CHECKING:
     from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
+
+
+@with_config(ConfigDict(extra="ignore"))
+class _CountedImageUrl(TypedDict):
+    url: ReadOnly[str]
+    format: NotRequired[ReadOnly[str]]
+
+
+@with_config(ConfigDict(extra="ignore"))
+class _CountedImage(TypedDict):
+    image_url: ReadOnly[str | _CountedImageUrl]
+
 
 _COUNT_REQUEST: Final = TypeAdapter(dict[str, JsonValue])
 _COUNT_OPTION: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
@@ -57,7 +70,7 @@ _COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, JsonValue]])
 _TRANSFORMED_REQUEST: Final = TypeAdapter(dict[str, object])
 _DROPPED_PATHS: Final = TypeAdapter(tuple[object, ...])
 _SYSTEM_BLOCKS: Final = TypeAdapter(list[JsonValue])
-_IMAGE_BLOCK: Final = TypeAdapter(ChatCompletionImageObject)
+_IMAGE_BLOCK: Final = TypeAdapter(_CountedImage)
 COUNT_TOKEN_OPTION_NAMES: Final = ("thinking", "tool_choice", "output_config")
 _PLAIN_MESSAGE_KEYS: Final = frozenset({"role", "content"})
 _CHAT_ROLES_WITHOUT_CONTENT: Final = frozenset({"user", "assistant"})
@@ -205,12 +218,17 @@ def _is_chat_tool(tool: Mapping[str, object]) -> bool:
     return is_flat_responses_tool(tool) or (tool.get("type") == "function" and "function" in tool)
 
 
-def _has_non_chat_user_block(message: Mapping[str, object]) -> bool:
+def _has_non_chat_user_block(message: Mapping[str, object], *, allow_search_result: bool = False) -> bool:
     content: Final = message.get("content")
     if message.get("role") != "user" or not isinstance(content, list):
         return False
     blocks: Final = _SYSTEM_BLOCKS.validate_python(content)
-    return any(isinstance(block, dict) and block.get("type") not in ValidUserMessageContentTypes for block in blocks)
+    return any(
+        isinstance(block, dict)
+        and block.get("type") not in ValidUserMessageContentTypes
+        and not (allow_search_result and block.get("type") == "search_result")
+        for block in blocks
+    )
 
 
 _OPENAI_RESPONSES_BUILT_IN_TOOL_TYPES: Final = frozenset(
@@ -268,10 +286,18 @@ def _chat_tools_for(tool: Mapping[str, object]) -> tuple[Mapping[str, object], .
 
 
 def _untranslatable_input(
-    messages: Sequence[Mapping[str, object]], tools: Sequence[Mapping[str, object]]
+    messages: Sequence[Mapping[str, object]],
+    tools: Sequence[Mapping[str, object]],
+    *,
+    allow_search_result: bool = False,
 ) -> ChatCountTranslationError | None:
     invalid_index: Final = next(
-        (index for index, message in enumerate(messages) if _has_non_chat_user_block(message)), None
+        (
+            index
+            for index, message in enumerate(messages)
+            if _has_non_chat_user_block(message, allow_search_result=allow_search_result)
+        ),
+        None,
     )
     if invalid_index is not None:
         return ChatCountTranslationError(
@@ -408,7 +434,9 @@ def anthropic_fields_for_chat_tool_use(
     )
     if counts_untranslated:
         return _fields_with_system_lifted(messages, system, tools) if lifts_system else None
-    untranslatable: Final = _untranslatable_input(messages, counted_tools)
+    untranslatable: Final = _untranslatable_input(
+        messages, counted_tools, allow_search_result=messages_are_converse_turns
+    )
     if untranslatable is not None:
         return untranslatable
     from litellm.exceptions import BadRequestError
@@ -423,10 +451,11 @@ def anthropic_fields_for_chat_tool_use(
             message=f"Invalid request for token counting: {e}"
         )
     translated: Final = _ANTHROPIC_CHAT_REQUEST.validate_python(request)
-    if messages and not translated["messages"]:
+    counted_messages: Final = tuple(strip_unsigned_thinking_from_anthropic_messages(translated["messages"]))
+    if messages and not counted_messages:
         return ChatCountTranslationError(message="At least one non-system message with content is required")
     return AnthropicCountFields(
-        messages=translated["messages"],
+        messages=counted_messages,
         system=translated.get("system"),
         tools=translated.get("tools"),
         options=_count_options(translated),
@@ -490,18 +519,21 @@ def messages_count_options(
     kept_options: Final = without_dropped_paths(options, litellm_params.get("additional_drop_params"))
     thinking_betas: Final = AnthropicModelInfo().thinking_betas(kept_options.get("thinking"))
     try:
-        request: Final = _TRANSFORMED_REQUEST.validate_python(
-            translator.transform_anthropic_messages_request(
-                model=model,
-                messages=_COUNTED_MESSAGES.validate_python(messages),
-                anthropic_messages_optional_request_params={
-                    **kept_options,
-                    "max_tokens": _max_output_tokens(model, translator.custom_llm_provider),
-                },
-                litellm_params=GenericLiteLLMParams.model_validate({"drop_params": litellm_params.get("drop_params")}),
-                headers={"anthropic-beta": ",".join(thinking_betas)} if thinking_betas else {},
+        with unsent_transform():
+            request: Final = _TRANSFORMED_REQUEST.validate_python(
+                translator.transform_anthropic_messages_request(
+                    model=model,
+                    messages=_COUNTED_MESSAGES.validate_python(messages),
+                    anthropic_messages_optional_request_params={
+                        **kept_options,
+                        "max_tokens": _max_output_tokens(model, translator.custom_llm_provider),
+                    },
+                    litellm_params=GenericLiteLLMParams.model_validate(
+                        {"drop_params": litellm_params.get("drop_params")}
+                    ),
+                    headers={"anthropic-beta": ",".join(thinking_betas)} if thinking_betas else {},
+                )
             )
-        )
     except (AnthropicError, BadRequestError) as e:
         return ChatCountTranslationError(message=str(e.message))
     return _COUNT_REQUEST.validate_python(

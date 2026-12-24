@@ -2,6 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::base_llm::messages::context::MessagesModelCapabilities;
+use crate::base_llm::messages::final_turn::{
+    is_raw_thinking_block, is_raw_unsigned_thinking_block, is_unsigned_thinking_block,
+    raw_final_turn_opens_with,
+};
 use fancy_regex::Regex;
 use litellm_auth::CredentialPlacement;
 use litellm_secret_value::SecretValue;
@@ -487,7 +491,7 @@ pub fn drop_non_string_system_texts(
                 .into_iter()
                 .filter(|block| !is_non_string_raw_text(block))
                 .collect();
-            (!kept.is_empty()).then_some(Recognized::Unrecognized(Value::Array(kept)))
+            (!kept.is_empty()).then(|| reparsed(Value::Array(kept)))
         }
         system => Some(system),
     }
@@ -639,20 +643,81 @@ pub fn is_encrypted_reasoning_block(block: &ContentBlock) -> bool {
 
 const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 
-fn is_billing_header_block(block: &ContentBlock) -> bool {
-    block.is_type(ContentBlockType::Text)
-        && block
-            .text
-            .as_deref()
-            .is_some_and(|text| text.starts_with(BILLING_HEADER_PREFIX))
+/// Whether a Claude host reads `text` as Claude Code's attribution: its first line holds only
+/// `key=value` fields, `cc_version` and `cc_entrypoint` among them. Vertex AI and Bedrock answer
+/// 400 to a system prompt that leads with the prefix and lacks them.
+fn is_claude_code_billing_header(text: &str) -> bool {
+    let fields: Option<Vec<(&str, &str)>> = text
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix(BILLING_HEADER_PREFIX))
+        .map(|fields| fields.split(';').map(str::trim))
+        .and_then(|fields| {
+            fields
+                .filter(|field| !field.is_empty())
+                .map(|field| {
+                    field
+                        .split_once('=')
+                        .map(|(key, value)| (key.trim(), value.trim()))
+                        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+                })
+                .collect()
+        });
+    fields.is_some_and(|fields| {
+        ["cc_version", "cc_entrypoint"]
+            .iter()
+            .all(|required| fields.iter().any(|(key, _)| key == required))
+    })
 }
 
-fn is_raw_billing_header_block(block: &Value) -> bool {
-    raw_block_type(block) == Some("text")
-        && block
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.starts_with(BILLING_HEADER_PREFIX))
+fn is_billing_header(text: &str) -> bool {
+    text.starts_with(BILLING_HEADER_PREFIX)
+}
+
+fn is_malformed_billing_header(text: &str) -> bool {
+    is_billing_header(text) && !is_claude_code_billing_header(text)
+}
+
+/// Which system blocks a billing strip looks at.
+#[derive(Clone, Copy)]
+enum BillingStrip {
+    /// Every block, for hosts that reject the prefix wherever it sits.
+    AnyBlock,
+    /// Only the blocks ahead of the first kept one. Vertex AI and Bedrock only mind the prefix
+    /// at the start of the system prompt, so a later block that starts with it is the caller's
+    /// own text and stays.
+    LeadingBlocks,
+}
+
+fn without_dropped<T>(blocks: Vec<T>, strip: BillingStrip, drops: impl Fn(&T) -> bool) -> Vec<T> {
+    match strip {
+        BillingStrip::AnyBlock => blocks.into_iter().filter(|block| !drops(block)).collect(),
+        BillingStrip::LeadingBlocks => blocks.into_iter().skip_while(drops).collect(),
+    }
+}
+
+fn without_system_text(
+    system: Recognized<SystemPrompt>,
+    strip: BillingStrip,
+    drops: fn(&str) -> bool,
+) -> Option<Recognized<SystemPrompt>> {
+    match system {
+        Recognized::Known(SystemPrompt::Text(text)) if drops(&text) => None,
+        Recognized::Known(SystemPrompt::Blocks(blocks)) => {
+            let kept = without_dropped(blocks, strip, |block: &ContentBlock| {
+                block.is_type(ContentBlockType::Text) && block.text.as_deref().is_some_and(drops)
+            });
+            (!kept.is_empty()).then_some(Recognized::Known(SystemPrompt::Blocks(kept)))
+        }
+        Recognized::Unrecognized(Value::Array(blocks)) => {
+            let kept = without_dropped(blocks, strip, |block: &Value| {
+                raw_block_type(block) == Some("text")
+                    && block.get("text").and_then(Value::as_str).is_some_and(drops)
+            });
+            (!kept.is_empty()).then_some(Recognized::Unrecognized(Value::Array(kept)))
+        }
+        system => Some(system),
+    }
 }
 
 /// Python's `AnthropicMessagesConfig._filter_billing_headers_from_system`: the Claude Code
@@ -662,26 +727,7 @@ fn is_raw_billing_header_block(block: &Value) -> bool {
 pub fn filter_billing_headers_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    match system {
-        Recognized::Known(SystemPrompt::Text(text)) if text.starts_with(BILLING_HEADER_PREFIX) => {
-            None
-        }
-        Recognized::Known(SystemPrompt::Blocks(blocks)) => {
-            let kept: Vec<ContentBlock> = blocks
-                .into_iter()
-                .filter(|block| !is_billing_header_block(block))
-                .collect();
-            (!kept.is_empty()).then_some(Recognized::Known(SystemPrompt::Blocks(kept)))
-        }
-        Recognized::Unrecognized(Value::Array(blocks)) => {
-            let kept: Vec<Value> = blocks
-                .into_iter()
-                .filter(|block| !is_raw_billing_header_block(block))
-                .collect();
-            (!kept.is_empty()).then_some(Recognized::Unrecognized(Value::Array(kept)))
-        }
-        system => Some(system),
-    }
+    without_system_text(system, BillingStrip::AnyBlock, is_billing_header)
 }
 
 /// The billing strip of Python's `AnthropicMessagesConfig.transform_anthropic_messages_request`,
@@ -689,22 +735,45 @@ pub fn filter_billing_headers_from_system(
 pub fn strip_billing_metadata_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    filter_billing_headers_from_system(system).filter(|kept| match kept {
-        Recognized::Known(SystemPrompt::Text(text)) => !text.is_empty(),
-        Recognized::Unrecognized(Value::Object(fields)) => !fields.is_empty(),
-        _ => true,
-    })
+    filter_billing_headers_from_system(system).and_then(non_empty_system)
+}
+
+/// The billing strip for a host that only minds the prefix at the start of the system prompt:
+/// the billing blocks that lead it are dropped and any later one stays.
+pub fn strip_leading_billing_metadata_from_system(
+    system: Recognized<SystemPrompt>,
+) -> Option<Recognized<SystemPrompt>> {
+    without_system_text(system, BillingStrip::LeadingBlocks, is_billing_header)
+        .and_then(non_empty_system)
+}
+
+/// For a host that keeps Claude Code's attribution block: text with the billing prefix that
+/// leads the system prompt and is not that attribution is dropped, since the host would refuse
+/// the request over it.
+pub fn strip_malformed_billing_metadata_from_system(
+    system: Recognized<SystemPrompt>,
+) -> Option<Recognized<SystemPrompt>> {
+    without_system_text(
+        system,
+        BillingStrip::LeadingBlocks,
+        is_malformed_billing_header,
+    )
+    .and_then(non_empty_system)
+}
+
+/// The system prompt Python pops instead of sending: an empty string or an empty object.
+pub fn non_empty_system(system: Recognized<SystemPrompt>) -> Option<Recognized<SystemPrompt>> {
+    match &system {
+        Recognized::Known(SystemPrompt::Text(text)) if text.is_empty() => None,
+        Recognized::Unrecognized(Value::Object(fields)) if fields.is_empty() => None,
+        _ => Some(system),
+    }
 }
 
 /// Blocks carrying another provider's encrypted reasoning go, and a message left with no blocks
-/// goes with them, as main's native route strips them.
+/// goes with them, as Python's native route strips them.
 pub fn strip_encrypted_reasoning_blocks(messages: Vec<Message>) -> Vec<Message> {
     retain_blocks(messages, |_, block| !is_encrypted_reasoning_block(block))
-}
-
-fn is_unsigned_thinking_block(block: &ContentBlock) -> bool {
-    block.is_type(ContentBlockType::Thinking)
-        && block.signature.as_deref().is_none_or(str::is_empty)
 }
 
 /// Python's `strip_unsignable_thinking_blocks_for_claude` once the encrypted strip has run: Claude
@@ -815,7 +884,52 @@ fn is_advisor_block(block: &ContentBlock) -> bool {
         || block.is_type(ContentBlockType::AdvisorToolResult)
 }
 
-pub fn drop_advisor_blocks(messages: Vec<Message>) -> Vec<Message> {
+pub fn drop_unpaired_advisor_blocks(
+    messages: Vec<Recognized<Message>>,
+    model: &str,
+) -> Vec<Recognized<Message>> {
+    let stripped = map_messages(messages, strip_advisor_blocks, strip_raw_advisor_blocks);
+    let unpaired = count_advisor_blocks(&stripped);
+    if unpaired == 0 {
+        return stripped;
+    }
+    tracing::warn!(
+        "Dropping {unpaired} advisor block(s) from the message history for model={model} (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them."
+    );
+    map_messages(stripped, drop_advisor_blocks, drop_raw_advisor_blocks)
+}
+
+fn count_advisor_blocks(messages: &[Recognized<Message>]) -> usize {
+    messages
+        .iter()
+        .map(|message| match message {
+            Recognized::Known(Message {
+                role,
+                content: MessageContent::Blocks(blocks),
+                ..
+            }) if role == "assistant" => blocks
+                .iter()
+                .filter(|block| is_advisor_block(block))
+                .count(),
+            Recognized::Unrecognized(message)
+                if message.get("role").and_then(Value::as_str) == Some("assistant") =>
+            {
+                message
+                    .get(CONTENT)
+                    .and_then(Value::as_array)
+                    .map_or(0, |blocks| {
+                        blocks
+                            .iter()
+                            .filter(|block| is_raw_advisor_block(block))
+                            .count()
+                    })
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+fn drop_advisor_blocks(messages: Vec<Message>) -> Vec<Message> {
     messages
         .into_iter()
         .map(|message| {
@@ -1038,10 +1152,11 @@ pub fn map_messages_rejecting_emptied(
     Ok(kept)
 }
 
-fn reparsed(message: Value) -> Recognized<Message> {
-    match Message::deserialize(&message) {
+/// A value a raw rewrite cleaned, typed again when it now parses.
+fn reparsed<T: serde::de::DeserializeOwned>(value: Value) -> Recognized<T> {
+    match T::deserialize(&value) {
         Ok(parsed) => Recognized::Known(parsed),
-        Err(_) => Recognized::Unrecognized(message),
+        Err(_) => Recognized::Unrecognized(value),
     }
 }
 
@@ -1295,16 +1410,16 @@ pub fn strip_raw_advisor_blocks(message: Value) -> Option<Value> {
             .filter_map(|block| block.get("id").and_then(Value::as_str))
             .filter(|id| !id.is_empty())
             .collect();
-        let answers_advisor = |id: Option<&Value>| {
+        let matches_advisor = |id: Option<&Value>| {
             id.and_then(Value::as_str)
                 .is_some_and(|id| advisor_ids.contains(id))
         };
         let kept = blocks
             .iter()
             .filter(|block| {
-                let advisor_use = is_raw_advisor_use(block) && answers_advisor(block.get("id"));
+                let advisor_use = is_raw_advisor_use(block) && matches_advisor(block.get("id"));
                 let advisor_result = raw_block_type(block) == Some("advisor_tool_result")
-                    && answers_advisor(block.get("tool_use_id"));
+                    && matches_advisor(block.get("tool_use_id"));
                 !advisor_use && !advisor_result
             })
             .cloned()
@@ -1317,7 +1432,7 @@ fn is_raw_advisor_block(block: &Value) -> bool {
     is_raw_advisor_use(block) || raw_block_type(block) == Some("advisor_tool_result")
 }
 
-pub fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
+fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
     if message.get("role").and_then(Value::as_str) != Some("assistant") {
         return Some(message);
     }
@@ -1331,7 +1446,16 @@ pub fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
     })
 }
 
-fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
+fn opens_with_raw_claude_thinking(block: &Value) -> bool {
+    is_raw_thinking_block(block) && !is_raw_encrypted_reasoning_block(block)
+}
+
+pub fn raw_final_turn_opens_with_claude_thinking(messages: Option<&Value>) -> bool {
+    raw_final_turn_opens_with(messages, opens_with_raw_claude_thinking)
+}
+
+/// Whether [`strip_raw_encrypted_reasoning_blocks`] takes `block` out.
+pub fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
     let field = match raw_block_type(block) {
         Some("thinking") => block.get("signature"),
         Some("redacted_thinking") => block.get("data"),
@@ -1372,14 +1496,6 @@ pub fn strip_raw_encrypted_reasoning_blocks(message: Value) -> Option<Value> {
     })
 }
 
-fn is_raw_unsigned_thinking_block(block: &Value) -> bool {
-    raw_block_type(block) == Some("thinking")
-        && block
-            .get("signature")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-}
-
 pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
     with_raw_blocks(message, |blocks| {
         let kept: Vec<Value> = blocks
@@ -1389,6 +1505,10 @@ pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
             .collect();
         (kept == blocks || !kept.is_empty()).then_some(kept)
     })
+}
+
+pub fn is_anthropic_missing_leading_thinking_error(error_text: &str) -> bool {
+    error_text.contains("must start with a thinking block")
 }
 
 pub fn is_anthropic_invalid_thinking_block_error(error_text: &str) -> bool {
@@ -1429,11 +1549,9 @@ pub fn is_anthropic_thinking_binding_mismatch_error(error_text: &str) -> bool {
         .contains("bound to a different conversation")
 }
 
-pub fn anthropic_request_errors_on_thinking_binding_mismatch(request_body: &Value) -> bool {
-    request_body
-        .pointer("/thinking/block_binding/prefix_mismatch_behavior")
-        .and_then(Value::as_str)
-        == Some("error")
+pub fn is_anthropic_thinking_strip_error(error_text: &str) -> bool {
+    is_anthropic_invalid_thinking_block_error(error_text)
+        && !is_anthropic_thinking_binding_mismatch_error(error_text)
 }
 
 fn is_thinking_value_block(block: &Value) -> bool {
@@ -1466,7 +1584,132 @@ pub fn strip_thinking_blocks_from_anthropic_messages_request(request_body: Value
             .filter_map(without_thinking_value_blocks)
             .collect();
     }
-    body.shift_remove("thinking");
+    if !has_clear_thinking_edit(&body) {
+        body.shift_remove("thinking");
+    }
+    Value::Object(body)
+}
+
+fn named_thinking_block_locations(error_text: &str) -> HashSet<(usize, usize)> {
+    error_text
+        .match_indices("messages.")
+        .filter_map(|(start, _)| {
+            let rest = &error_text[start + "messages.".len()..];
+            let (message_index, rest) = rest.split_once(".content.")?;
+            let block_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            Some((message_index.parse().ok()?, block_digits.parse().ok()?))
+        })
+        .collect()
+}
+
+fn holds_thinking_block(messages: &[Value], (message_index, block_index): (usize, usize)) -> bool {
+    messages
+        .get(message_index)
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|content| content.get(block_index))
+        .is_some_and(is_thinking_value_block)
+}
+
+fn without_thinking_value_blocks_through(
+    message_index: usize,
+    message: Value,
+    cutoff: (usize, usize),
+) -> Option<Value> {
+    let Value::Object(mut message) = message else {
+        return Some(message);
+    };
+    if let Some(Value::Array(content)) = message.get_mut("content") {
+        let before = content.len();
+        let mut block_index = 0;
+        content.retain(|block| {
+            let removed = (message_index, block_index) <= cutoff && is_thinking_value_block(block);
+            block_index += 1;
+            !removed
+        });
+        if content.is_empty() && before > 0 {
+            return None;
+        }
+    }
+    Some(Value::Object(message))
+}
+
+/// Removes the thinking block the error names and every thinking block before it, since Anthropic only
+/// accepts an unbroken run of a conversation's thinking blocks, and keeps `thinking`. An error naming no
+/// block, or `every_block`, removes every thinking block, and one naming a block the request does not hold
+/// changes nothing.
+pub fn strip_invalid_thinking_blocks_from_anthropic_messages_request(
+    request_body: Value,
+    error_text: &str,
+    every_block: bool,
+) -> Value {
+    let locations = if every_block {
+        HashSet::new()
+    } else {
+        named_thinking_block_locations(error_text)
+    };
+    let Value::Object(mut body) = request_body else {
+        return request_body;
+    };
+    if let Some(Value::Array(messages)) = body.get_mut("messages") {
+        if locations.is_empty() {
+            *messages = std::mem::take(messages)
+                .into_iter()
+                .filter_map(without_thinking_value_blocks)
+                .collect();
+        } else if let Some(cutoff) = locations
+            .into_iter()
+            .filter(|&location| holds_thinking_block(messages, location))
+            .max()
+        {
+            *messages = std::mem::take(messages)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(message_index, message)| {
+                    without_thinking_value_blocks_through(message_index, message, cutoff)
+                })
+                .collect();
+        }
+    }
+    Value::Object(body)
+}
+
+fn is_clear_thinking_edit(edit: &Value) -> bool {
+    edit.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|edit_type| edit_type.starts_with("clear_thinking_"))
+}
+
+fn has_clear_thinking_edit(body: &serde_json::Map<String, Value>) -> bool {
+    body.get("context_management")
+        .and_then(|context_management| context_management.get("edits"))
+        .and_then(Value::as_array)
+        .is_some_and(|edits| edits.iter().any(is_clear_thinking_edit))
+}
+
+pub fn without_clear_thinking_edits(request_body: Value) -> Value {
+    let Value::Object(mut body) = request_body else {
+        return request_body;
+    };
+    if !has_clear_thinking_edit(&body) {
+        return Value::Object(body);
+    }
+    let left_nothing_to_manage = match body.get_mut("context_management") {
+        Some(Value::Object(context_management)) => {
+            if let Some(Value::Array(edits)) = context_management.get_mut("edits") {
+                edits.retain(|edit| !is_clear_thinking_edit(edit));
+            }
+            context_management.len() == 1
+                && context_management
+                    .get("edits")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+        }
+        _ => false,
+    };
+    if left_nothing_to_manage {
+        body.shift_remove("context_management");
+    }
     Value::Object(body)
 }
 
@@ -2665,6 +2908,76 @@ mod tests {
     }
 
     #[rstest]
+    #[case::leading_block(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::every_leading_block(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}, {"type": "text", "text": "x-anthropic-billing-header: private"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::later_block_stays(
+        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: reply in French"}]),
+        Some(json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: reply in French"}]))
+    )]
+    #[case::only_billing_blocks(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}]), None)]
+    #[case::billing_text(json!("x-anthropic-billing-header: cc_version=1"), None)]
+    fn strip_leading_billing_metadata_keeps_a_later_block(
+        #[case] sent: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        assert_eq!(
+            strip_leading_billing_metadata_from_system(system(sent)),
+            expected.map(system)
+        );
+    }
+
+    #[rstest]
+    #[case::claude_code_block_stays(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]))
+    )]
+    #[case::claude_code_text_stays(
+        json!("x-anthropic-billing-header: cc_version=2.1.350; cc_entrypoint=cli\nbe terse"),
+        Some(json!("x-anthropic-billing-header: cc_version=2.1.350; cc_entrypoint=cli\nbe terse"))
+    )]
+    #[case::block_without_fields(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: private"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::block_with_other_fields(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: team=qa"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::block_missing_the_entrypoint(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::unparsed_list(
+        json!([{"type": "text", "text": "x-anthropic-billing-header:"}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::later_block_stays(
+        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: private"}]),
+        Some(json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: private"}]))
+    )]
+    #[case::later_block_stays_in_an_unparsed_list(
+        json!([unparsed_block(), {"type": "text", "text": "x-anthropic-billing-header: private"}]),
+        Some(json!([unparsed_block(), {"type": "text", "text": "x-anthropic-billing-header: private"}]))
+    )]
+    #[case::only_a_malformed_block(json!([{"type": "text", "text": "x-anthropic-billing-header: private"}]), None)]
+    #[case::malformed_text(json!("x-anthropic-billing-header: private\nbe terse"), None)]
+    fn strip_malformed_billing_metadata_keeps_only_claude_code_attribution(
+        #[case] sent: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        assert_eq!(
+            strip_malformed_billing_metadata_from_system(system(sent)),
+            expected.map(system)
+        );
+    }
+
+    #[rstest]
     #[case::advisor_exchange_between_texts(
         json!([
             {"role": "user", "content": "Build a worker pool."},
@@ -3509,14 +3822,17 @@ mod tests {
             unmapped,
             MessagesModelCapabilities {
                 supports_reasoning: false,
+                known_non_reasoning: false,
                 supports_adaptive_thinking: false,
                 thinking_always_on: false,
+                supports_between_tools_thinking: false,
                 thinking_on_by_default: false,
                 supports_legacy_thinking: false,
                 supports_output_config: false,
                 supports_sampling_params: true,
                 supports_speed: false,
                 supports_mid_conversation_system: false,
+                supports_per_turn_effort: false,
                 effort_tiers: tiers(false, false, false, false, false, false),
                 bedrock: Default::default(),
             }
@@ -3603,6 +3919,10 @@ mod tests {
         "thinking_binding_mismatch_error",
         is_anthropic_thinking_binding_mismatch_error
     )]
+    #[case::missing_leading_thinking(
+        "missing_leading_thinking_error",
+        is_anthropic_missing_leading_thinking_error
+    )]
     fn error_texts_match_the_cases_shared_with_python(
         #[case] table: &str,
         #[case] recognizes: fn(&str) -> bool,
@@ -3615,22 +3935,6 @@ mod tests {
             .map(|(name, _, _)| name)
             .collect();
         assert_eq!(mismatched, Vec::<&String>::new());
-    }
-
-    #[rstest]
-    #[case::pinned(json!({"thinking": {"block_binding": {"prefix_mismatch_behavior": "error"}}}), true)]
-    #[case::other_behavior(json!({"thinking": {"block_binding": {"prefix_mismatch_behavior": "drop"}}}), false)]
-    #[case::string_binding(json!({"thinking": {"block_binding": "strict"}}), false)]
-    #[case::no_thinking(json!({"messages": []}), false)]
-    #[case::not_an_object(json!(["thinking"]), false)]
-    fn a_pinned_binding_is_the_caller_asking_for_the_error(
-        #[case] body: Value,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(
-            anthropic_request_errors_on_thinking_binding_mismatch(&body),
-            expected
-        );
     }
 
     #[rstest]

@@ -7,7 +7,7 @@ import pytest
 from litellm.proxy.hooks.priority_class_share import MEMBER_SEPARATOR, team_member
 from litellm.redis.stores.active_teams import ActiveTeamStore
 from litellm.redis.stores.active_teams.handle import ActiveMemberRecord
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +50,7 @@ class _DownRedis:
     async def touch(
         self, model: str, member: str, priority_class: str, window_seconds: int
     ) -> Sequence[ActiveMemberRecord]:
-        raise NativeRedisStoreError("transport", "redis is down")
+        raise RedisStoreError("transport", "redis is down")
 
     def touch_local(
         self, model: str, member: str, priority_class: str, window_seconds: int
@@ -59,5 +59,5 @@ class _DownRedis:
 
 
 async def test_a_touch_fails_while_redis_is_down_and_never_answers_from_memory() -> None:
-    with pytest.raises(NativeRedisStoreError):
+    with pytest.raises(RedisStoreError):
         await ActiveTeamStore(_DownRedis()).touch("chat", _WIRE_TOUCH.team, "interactive", _WIRE_TOUCH.window)

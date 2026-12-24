@@ -3,7 +3,8 @@ import threading
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Final
+from dataclasses import dataclass
+from typing import Final, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from tests.integration._support.async_server import LoopbackServer, close_writer
@@ -13,11 +14,14 @@ OUTAGE_SECONDS: Final = 10.0
 
 
 class DatabaseRelay:
-    def __init__(self, upstream_host: str, upstream_port: int, trigger: bytes) -> None:
+    def __init__(
+        self, upstream_host: str, upstream_port: int, trigger: bytes, *, outage_seconds: float | None = OUTAGE_SECONDS
+    ) -> None:
         self.port: Final = allocate_port()
         self._upstream_host: Final = upstream_host
         self._upstream_port: Final = upstream_port
         self._trigger: Final = trigger
+        self._outage_seconds: Final = outage_seconds
         self._server: Final = LoopbackServer(self.port, self._serve)
         self._loop: Final = self._server.loop
         self._armed: Final = threading.Event()
@@ -42,7 +46,9 @@ class DatabaseRelay:
         self._writers = ()
 
     async def _serve(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
-        if self.tripped.is_set() and time.monotonic() - self._tripped_at < OUTAGE_SECONDS:
+        if self.tripped.is_set() and (
+            self._outage_seconds is None or time.monotonic() - self._tripped_at < self._outage_seconds
+        ):
             self.refused += 1
             client_writer.close()
             return
@@ -198,6 +204,10 @@ class TriggerScanner:
         return self._trigger in window
 
 
+class ChunkScanner(Protocol):
+    def feed(self, chunk: bytes) -> bool: ...
+
+
 class DroppedConnectionRelay:
     def __init__(self, upstream_host: str, upstream_port: int, trigger: bytes) -> None:
         self.port: Final = allocate_port()
@@ -227,11 +237,14 @@ class DroppedConnectionRelay:
     def stop(self) -> None:
         self._server.stop()
 
+    def _scanner(self, from_client: bool) -> ChunkScanner:
+        return TriggerScanner(self._trigger)
+
     async def _serve(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
         server_reader, server_writer = await asyncio.open_connection(self._upstream_host, self._upstream_port)
 
         async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, inspect: bool) -> None:
-            scanner: Final = TriggerScanner(self._trigger)
+            scanner: Final = self._scanner(inspect)
             try:
                 while chunk := await reader.read(65536):
                     matched: Final = scanner.feed(chunk)
@@ -340,6 +353,107 @@ class StatementCountingRelay:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class StatementFault:
+    """Waits for statements carrying each of ``steps`` in order, on any connection, and acts on the last one."""
+
+    steps: tuple[bytes, ...]
+    hold: bool = False
+
+
+class StatementFaultRelay:
+    """Holds one chosen statement, or makes Postgres reject it, while every other statement passes unchanged.
+    Prisma must reparse each statement for its text to be visible here, so the relayed URL turns its cache off."""
+
+    def __init__(self, upstream_host: str, upstream_port: int) -> None:
+        self.port: Final = allocate_port()
+        self._upstream_host: Final = upstream_host
+        self._upstream_port: Final = upstream_port
+        self._server: Final = LoopbackServer(self.port, self._serve)
+        self._lock: Final = threading.Lock()
+        self._faults: tuple[StatementFault, ...] = ()
+        self._seen = 0
+        self._gate: asyncio.Event | None = None
+        self.fired = threading.Semaphore(0)
+
+    def start(self) -> None:
+        self._server.start()
+
+    def stop(self) -> None:
+        self.release()
+        self._server.stop()
+
+    def arm(self, *faults: StatementFault) -> None:
+        with self._lock:
+            self._faults = faults
+            self._seen = 0
+            self.fired = threading.Semaphore(0)
+
+    def wait(self, seconds: float = 10) -> None:
+        assert self.fired.acquire(timeout=seconds), "The proxy never sent the awaited statement"
+
+    def release(self) -> None:
+        gate: Final = self._gate
+        if gate is not None and not self._server.loop.is_closed():
+            self._gate = None
+            self._server.loop.call_soon_threadsafe(gate.set)
+
+    async def _apply(self, message: bytes) -> bytes:
+        if message[:1] == b"P":
+            start: Final = message.index(b"\x00", 5) + 1
+        elif message[:1] == b"Q":
+            start = 5
+        else:
+            return message
+        query: Final = message[start : message.index(b"\x00", start)]
+        with self._lock:
+            if not self._faults or self._faults[0].steps[self._seen] not in query:
+                return message
+            fault: Final = self._faults[0]
+            self._seen += 1
+            if self._seen < len(fault.steps):
+                return message
+            self._faults = self._faults[1:]
+            self._seen = 0
+            if not fault.hold:
+                self.fired.release()
+                return message[:start] + b"~" + message[start + 1 :]
+            gate: Final = asyncio.Event()
+            self._gate = gate
+            self.fired.release()
+        await gate.wait()
+        return message
+
+    async def _serve(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
+        server_reader, server_writer = await asyncio.open_connection(self._upstream_host, self._upstream_port)
+
+        async def requests() -> None:
+            try:
+                startup: Final = await client_reader.readexactly(4)
+                server_writer.write(startup + await client_reader.readexactly(int.from_bytes(startup, "big") - 4))
+                while True:
+                    await server_writer.drain()
+                    head = await client_reader.readexactly(5)
+                    body = await client_reader.readexactly(int.from_bytes(head[1:], "big") - 4)
+                    server_writer.write(await self._apply(head + body))
+            except (ConnectionError, asyncio.IncompleteReadError):
+                return
+            finally:
+                await close_writer(server_writer)
+
+        async def replies() -> None:
+            try:
+                while chunk := await server_reader.read(65536):
+                    client_writer.write(chunk)
+                    await client_writer.drain()
+            except ConnectionError:
+                return
+            finally:
+                await close_writer(client_writer)
+
+        await asyncio.gather(requests(), replies())
+
+
 def plaintext_database_url(database_url: str) -> str:
     parts: Final = urlsplit(database_url)
     parameters: Final = tuple(
@@ -355,10 +469,12 @@ def _relayed_url(database_url: str, port: int) -> str:
 
 
 @contextmanager
-def database_relay(database_url: str, trigger: bytes) -> Generator[tuple[DatabaseRelay, str]]:
+def database_relay(
+    database_url: str, trigger: bytes, *, outage_seconds: float | None = OUTAGE_SECONDS
+) -> Generator[tuple[DatabaseRelay, str]]:
     parts: Final = urlsplit(database_url)
     assert parts.hostname is not None and parts.port is not None, database_url
-    relay: Final = DatabaseRelay(parts.hostname, parts.port, trigger)
+    relay: Final = DatabaseRelay(parts.hostname, parts.port, trigger, outage_seconds=outage_seconds)
     try:
         relay.start()
         yield relay, _relayed_url(database_url, relay.port)
@@ -393,6 +509,19 @@ def dropped_connection_relay(database_url: str, trigger: bytes) -> Generator[tup
 
 
 @contextmanager
+def statement_fault_relay(database_url: str) -> Generator[tuple[StatementFaultRelay, str]]:
+    parts: Final = urlsplit(database_url)
+    assert parts.hostname is not None and parts.port is not None, database_url
+    relay: Final = StatementFaultRelay(parts.hostname, parts.port)
+    relay.start()
+    try:
+        relayed: Final = plaintext_database_url(_relayed_url(database_url, relay.port))
+        yield relay, f"{relayed}&statement_cache_size=0"
+    finally:
+        relay.stop()
+
+
+@contextmanager
 def statement_counting_relay(database_url: str) -> Generator[tuple[StatementCountingRelay, str]]:
     parts: Final = urlsplit(database_url)
     assert parts.hostname is not None and parts.port is not None, database_url
@@ -402,3 +531,42 @@ def statement_counting_relay(database_url: str) -> Generator[tuple[StatementCoun
         yield relay, plaintext_database_url(_relayed_url(database_url, relay.port))
     finally:
         relay.stop()
+
+
+class NthStatementDropRelay(DroppedConnectionRelay):
+    """Drops the connection in place of forwarding the Nth statement a client sends after ``arm_at``."""
+
+    def __init__(self, upstream_host: str, upstream_port: int) -> None:
+        super().__init__(upstream_host, upstream_port, b"")
+        self._left = 0
+
+    def arm_at(self, statement: int) -> None:
+        self._left = statement  # rebind-ok: the countdown restarts at every arming
+        self.dropped.clear()
+        self.arm_once()
+
+    def _scanner(self, from_client: bool) -> ChunkScanner:
+        return _Countdown(self) if from_client else _NEVER
+
+    def count(self, statements: int) -> bool:
+        if not self._armed.is_set() or not statements:
+            return False
+        self._left -= statements  # rebind-ok: statements still to let through
+        return self._left <= 0
+
+
+class _Countdown:
+    def __init__(self, relay: NthStatementDropRelay) -> None:
+        self._relay: Final = relay
+        self._statements: Final = FrontendStatementScanner()
+
+    def feed(self, chunk: bytes) -> bool:
+        return self._relay.count(self._statements.feed(chunk))
+
+
+class _Never:
+    def feed(self, chunk: bytes) -> bool:
+        return False
+
+
+_NEVER: Final = _Never()

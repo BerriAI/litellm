@@ -114,6 +114,8 @@ pub enum AnthropicBeta {
     TextEditor20250124,
     #[strum(serialize = "thinking-binding-controls-2026-08-01")]
     ThinkingBindingControls20260801,
+    #[strum(serialize = "thinking-display-titles-2026-12-01")]
+    ThinkingDisplayTitles20261201,
     #[strum(serialize = "thinking-display-updates-2026-08-18")]
     ThinkingDisplayUpdates20260818,
     #[strum(serialize = "token-efficient-tools-2025-02-19")]
@@ -156,6 +158,8 @@ pub enum AnthropicBeta {
     ManagedAgents20260401,
     #[strum(serialize = "mcp-client-2026-09-15")]
     McpClient20260915,
+    #[strum(serialize = "mcp-client-2026-11-21")]
+    McpClient20261121,
     #[strum(serialize = "mcp-tunnels-2026-06-22")]
     McpTunnels20260622,
     #[strum(serialize = "message-batches-2024-09-24")]
@@ -174,6 +178,8 @@ pub enum AnthropicBeta {
     PromptCaching20240731,
     #[strum(serialize = "redact-thinking-2026-02-12")]
     RedactThinking20260212,
+    #[strum(serialize = "resumption-2026-10-08")]
+    Resumption20261008,
     #[strum(serialize = "server-side-fallback-2026-06-01")]
     ServerSideFallback20260601,
     #[strum(serialize = "server-side-fallback-2026-07-01")]
@@ -203,7 +209,7 @@ pub enum AnthropicBeta {
 }
 
 impl AnthropicBeta {
-    pub const KNOWN: [Self; 77] = [
+    pub const KNOWN: [Self; 80] = [
         Self::Oauth20250420,
         Self::WebFetch20250910,
         Self::WebSearch20250305,
@@ -239,6 +245,7 @@ impl AnthropicBeta {
         Self::TextEditor20241022,
         Self::TextEditor20250124,
         Self::ThinkingBindingControls20260801,
+        Self::ThinkingDisplayTitles20261201,
         Self::ThinkingDisplayUpdates20260818,
         Self::TokenEfficientTools20250219,
         Self::ToolExamples20251029,
@@ -260,6 +267,7 @@ impl AnthropicBeta {
         Self::FallbackCredit20260701,
         Self::ManagedAgents20260401,
         Self::McpClient20260915,
+        Self::McpClient20261121,
         Self::McpTunnels20260622,
         Self::MessageBatches20240924,
         Self::MessageThreads20260812,
@@ -269,6 +277,7 @@ impl AnthropicBeta {
         Self::Pdfs20240925,
         Self::PromptCaching20240731,
         Self::RedactThinking20260212,
+        Self::Resumption20261008,
         Self::ServerSideFallback20260601,
         Self::ServerSideFallback20260701,
         Self::SpendLimitReads20260926,
@@ -309,7 +318,7 @@ impl AnthropicBeta {
             Self::AdvancedToolUse20251120 | Self::ToolSearchTool20251019 => {
                 &[BetaProvider::BedrockConverse, BetaProvider::Databricks]
             }
-            Self::AdvisorTool20260301 => &[
+            Self::AdvisorTool20260301 | Self::Resumption20261008 => &[
                 BetaProvider::AzureAi,
                 BetaProvider::BedrockConverse,
                 BetaProvider::Bedrock,
@@ -325,7 +334,6 @@ impl AnthropicBeta {
             | Self::ExtendedCacheTtl20250411
             | Self::FallbackCredit20260601
             | Self::FallbackCredit20260701
-            | Self::InlineTools20260915
             | Self::ManagedAgents20260401
             | Self::McpTunnels20260622
             | Self::MidConversationSystemClearAt20260821
@@ -367,6 +375,7 @@ impl AnthropicBeta {
             | Self::McpClient20250404
             | Self::McpClient20251120
             | Self::McpClient20260915
+            | Self::McpClient20261121
             | Self::MessageBatches20240924
             | Self::MessageThreads20260812
             | Self::Output300k20260324
@@ -397,12 +406,14 @@ impl AnthropicBeta {
             | Self::Effort20251124
             | Self::FineGrainedToolStreaming20250514
             | Self::ThinkingBindingControls20260801
+            | Self::ThinkingDisplayTitles20261201
             | Self::ThinkingDisplayUpdates20260818 => &[],
             Self::InterleavedThinking20250514
             | Self::Output128k20250219
             | Self::TokenEfficientTools20250219
             | Self::WebSearch20250305 => &[BetaProvider::BedrockConverse, BetaProvider::Bedrock],
             Self::Compact20260904
+            | Self::InlineTools20260915
             | Self::MidConversationOutputConfig20260701
             | Self::MidConversationToolChanges20260701 => &[
                 BetaProvider::BedrockConverse,
@@ -558,6 +569,7 @@ mod tests {
             AnthropicBeta::TextEditor20241022,
             AnthropicBeta::TextEditor20250124,
             AnthropicBeta::ThinkingBindingControls20260801,
+            AnthropicBeta::ThinkingDisplayTitles20261201,
             AnthropicBeta::ThinkingDisplayUpdates20260818,
             AnthropicBeta::TokenEfficientTools20250219,
             AnthropicBeta::ToolExamples20251029,
@@ -579,6 +591,7 @@ mod tests {
             AnthropicBeta::FallbackCredit20260701,
             AnthropicBeta::ManagedAgents20260401,
             AnthropicBeta::McpClient20260915,
+            AnthropicBeta::McpClient20261121,
             AnthropicBeta::McpTunnels20260622,
             AnthropicBeta::MessageBatches20240924,
             AnthropicBeta::MessageThreads20260812,
@@ -588,6 +601,7 @@ mod tests {
             AnthropicBeta::Pdfs20240925,
             AnthropicBeta::PromptCaching20240731,
             AnthropicBeta::RedactThinking20260212,
+            AnthropicBeta::Resumption20261008,
             AnthropicBeta::ServerSideFallback20260601,
             AnthropicBeta::ServerSideFallback20260701,
             AnthropicBeta::SpendLimitReads20260926,

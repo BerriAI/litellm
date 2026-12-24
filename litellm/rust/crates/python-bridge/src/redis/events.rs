@@ -12,7 +12,7 @@ use pyo3::{prelude::*, types::PyModule};
 use tokio::runtime::Handle;
 
 /// The asyncio loop a Python caller ran on. `RedisCache` scheduled its service events there with
-/// `asyncio.create_task`, so the native events go there too instead of a new loop per event.
+/// `asyncio.create_task`, so the Rust events go there too instead of a new loop per event.
 #[derive(Clone)]
 pub(crate) struct EventLoop(Arc<Py<PyAny>>);
 
@@ -41,7 +41,7 @@ impl ReportContext {
         let context = py
             .import(ServiceLoggingEvents::MODULE)?
             .call_method0("deadline_flush_context")?;
-        Ok(Self(PythonContext::built(context)))
+        Ok(Self(PythonContext::from_context(context)))
     }
 
     /// Nobody's, for breaker transitions and calls no store op scoped.
@@ -56,17 +56,25 @@ impl ReportContext {
 pub(crate) struct RedisCall {
     pub(crate) context: ReportContext,
     pub(crate) event_loop: Option<EventLoop>,
-    pub(crate) call_type: &'static str,
+    pub(crate) call_type: Option<&'static str>,
 }
 
 impl RedisCall {
+    pub(crate) fn caller(py: Python<'_>, call_type: Option<&'static str>) -> PyResult<Self> {
+        Ok(Self {
+            context: ReportContext::of_caller(py)?,
+            event_loop: EventLoop::running(py),
+            call_type,
+        })
+    }
+
     /// The deadline's flush of a request's post-call batch. Built when a post-call declaration
     /// arms the deadline, so it is the declaring caller's request the flush is reported under.
     pub(crate) fn deadline_flush(py: Python<'_>) -> PyResult<Self> {
         Ok(Self {
             context: ReportContext::of_deadline_flush(py)?,
             event_loop: EventLoop::running(py),
-            call_type: "post_call_redis_batch",
+            call_type: Some("post_call_redis_batch"),
         })
     }
 
@@ -79,7 +87,7 @@ impl RedisCall {
     }
 }
 
-/// Reports every native Redis call and breaker transition to `ServiceLogging`.
+/// Reports every Rust Redis call and breaker transition to `ServiceLogging`.
 pub(crate) struct ServiceLoggingEvents {
     record_call: Arc<Py<PyAny>>,
     record_breaker: Arc<Py<PyAny>>,
@@ -206,7 +214,8 @@ impl RedisEvents for ServiceLoggingEvents {
             Some(call) => (
                 call.context.clone(),
                 call.event_loop.clone().or_else(|| self.event_loop.clone()),
-                call.call_type,
+                call.call_type
+                    .unwrap_or_else(|| operation_call_type(event.operation)),
             ),
             None => (
                 self.context.clone(),
@@ -309,7 +318,7 @@ def record_redis_breaker(state):
             RedisCall {
                 context: ReportContext::of_caller(py).unwrap(),
                 event_loop: caller_loop.map(|caller_loop| stand_in_loop(py, caller_loop)),
-                call_type: "async_increment",
+                call_type: Some("async_increment"),
             }
         })
     }

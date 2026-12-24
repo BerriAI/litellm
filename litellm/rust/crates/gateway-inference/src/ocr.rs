@@ -13,9 +13,8 @@ use litellm_router_core::{Attempt, Op};
 use serde_json::{Map, Value};
 
 use crate::{
-    Checked, Error,
+    CallType, Checked, Error,
     error::ErrorFormat,
-    hooks::CallType,
     model_restamp::ReportedModel,
     record::Recorder,
     request::{InferenceBody, Upload},
@@ -98,12 +97,7 @@ impl Endpoint for OcrAttempt<'_> {
         output.get("id").and_then(Value::as_str).map(str::to_owned)
     }
 
-    /// OCR never streams.
-    fn stream_response_id(_data: &str) -> Option<String> {
-        None
-    }
-
-    fn streamed(_: &Map<String, Value>) -> bool {
+    fn is_streaming(_: &Map<String, Value>) -> bool {
         false
     }
 
@@ -140,7 +134,7 @@ impl RouteAttempt for OcrAttempt<'_> {
                 timeout: routing::timeout(
                     deployment,
                     attempt.timeout,
-                    <Self as Endpoint>::streamed(&self.options),
+                    <Self as Endpoint>::is_streaming(&self.options),
                     None,
                 ),
                 ..Default::default()
@@ -171,6 +165,6 @@ mod tests {
     #[case::a_stream_flag(json!({"model": "ocr", "stream": true}))]
     fn an_ocr_call_always_runs_under_the_unary_timeout(#[case] body: Value) {
         let body: Map<String, Value> = serde_json::from_value(body).unwrap();
-        assert!(!<OcrAttempt<'_> as Endpoint>::streamed(&body));
+        assert!(!<OcrAttempt<'_> as Endpoint>::is_streaming(&body));
     }
 }

@@ -85,7 +85,7 @@ fn panic_error(payload: Box<dyn Any + Send>) -> PyErr {
     PyRuntimeError::new_err(format!("the rust callback panicked: {message}"))
 }
 
-fn contained<T>(run: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
+fn catch_panic<T>(run: impl FnOnce() -> PyResult<T>) -> PyResult<T> {
     std::panic::catch_unwind(AssertUnwindSafe(run))
         .unwrap_or_else(|payload| Err(panic_error(payload)))
 }
@@ -102,7 +102,7 @@ impl RustCallback {
     }
 
     fn request_state(&self) -> PyResult<Option<RustRequestState>> {
-        contained(|| Ok(self.callback.request_state().map(RustRequestState)))
+        catch_panic(|| Ok(self.callback.request_state().map(RustRequestState)))
     }
 
     #[pyo3(signature = (hook, fields, call, state, /))]
@@ -114,7 +114,7 @@ impl RustCallback {
         call: Option<&Bound<'py, PyAny>>,
         state: Option<PyRef<'py, RustRequestState>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let input = contained(|| self.input(hook, fields, call))?;
+        let input = catch_panic(|| self.input(hook, fields, call))?;
         let state = state.map(|state| Arc::clone(&state.0));
         let render_loop = matches!(input.fields.payload(), Ok(Some(_)))
             .then(|| payload::running_loop(py))
@@ -158,7 +158,7 @@ impl RustCallback {
         state: Option<PyRef<'py, RustRequestState>>,
         host: Py<PyAny>,
     ) -> PyResult<Execution> {
-        let input = contained(|| self.input(hook, fields, call))?;
+        let input = catch_panic(|| self.input(hook, fields, call))?;
         let state = state.map(|state| Arc::clone(&state.0));
         let render_loop = matches!(input.fields.payload(), Ok(Some(_)))
             .then(|| payload::running_loop(py))

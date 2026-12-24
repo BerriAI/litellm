@@ -488,6 +488,7 @@ var sensitiveLogFields = map[string]bool{
 	"model_api_key":                 true,
 	"aws_access_key_id":             true,
 	"aws_secret_access_key":         true,
+	"aws_session_token":             true,
 	"vertex_credentials":            true,
 	"x-api-key":                     true,
 	"credential_values":             true,
@@ -531,7 +532,7 @@ func redactJSONValue(value interface{}) interface{} {
 }
 
 var sensitiveLogPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)"(api_key|key|token|password|secret|credential|auth|aws_access_key_id|aws_secret_access_key|vertex_credentials|x-api-key|credential_values|client_private_key|callback_vars|logging|callback_settings|[^"\\]*(?:_secret_key|_secret|_api_key))"\s*:\s*"(?:\\.|[^"\\])*"`),
+	regexp.MustCompile(`(?i)"(api_key|key|token|password|secret|credential|auth|aws_access_key_id|aws_secret_access_key|aws_session_token|vertex_credentials|x-api-key|credential_values|client_private_key|callback_vars|logging|callback_settings|[^"\\]*(?:_secret_key|_secret|_api_key))"\s*:\s*"(?:\\.|[^"\\])*"`),
 }
 
 func redactWithPatterns(data string) string {

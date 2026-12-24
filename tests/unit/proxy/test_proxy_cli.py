@@ -46,6 +46,7 @@ from litellm.proxy.control_plane.settings import ControlPlaneSettings
 from litellm.proxy.db.connection_budget import RUST_READER_CONNECTIONS_ENV_VAR, RUST_WRITER_CONNECTIONS_ENV_VAR
 from litellm.proxy.db.db_url_settings import PRISMA_APPLICATION_NAME
 from litellm.proxy.proxy_cli import CliDependencies, ProxyInitializationHelpers, run_server
+from litellm.proxy.rust_forward.mode import Supervised, supervised_environment
 from litellm.proxy.rust_forward.server import Listener, Server
 from litellm.proxy.server_listener import AssignedPort, InheritedFd
 from litellm.proxy.shutdown.graceful_shutdown_manager import DEFAULT_GRACEFUL_SHUTDOWN_TIMEOUT, GracefulShutdownManager
@@ -202,9 +203,7 @@ def _mock_cli_test_completions(proxy: str = _CLI_TEST_PROXY) -> Sequence[respx.m
 
 
 def _mock_cli_test_model_list(models_response: httpx.Response, proxy: str = _CLI_TEST_PROXY) -> respx.Route:
-    return respx.get(f"{proxy}/v1/models", params={"return_wildcard_routes": "true"}).mock(
-        return_value=models_response
-    )
+    return respx.get(f"{proxy}/v1/models", params={"return_wildcard_routes": "true"}).mock(return_value=models_response)
 
 
 def _rejecting_proxy(request_lines: "queue.SimpleQueue[tuple[str, str]]") -> ThreadingHTTPServer:
@@ -385,6 +384,70 @@ class TestProxyInitializationHelpers:
         assert models.called
         assert [json.loads(call.request.content)["model"] for call in completions] == [expected_model] * 3
         assert {call.request.headers["Authorization"] for call in respx.calls} == {"Bearer sk-cli-master"}
+
+    @respx.mock
+    def test_test_flag_moves_past_a_listed_model_that_answers_streaming_requests_only(self) -> None:
+        _mock_cli_test_model_list(
+            httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "streaming-only-model", "mode": "chat"},
+                        {"id": "served-chat-model", "mode": "chat"},
+                    ]
+                },
+            )
+        )
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            body: Final = json.loads(request.content)
+            if body["model"] == "streaming-only-model" and not body.get("stream"):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": 'This model only supports streaming. Set "stream": true.',
+                            "type": "invalid_request_error",
+                            "param": "stream",
+                            "code": "400",
+                        }
+                    },
+                )
+            return _cli_test_completion_reply(request)
+
+        completions: Final = (
+            respx.post(url__regex=rf"^{re.escape(_CLI_TEST_PROXY)}/(chat/)?completions$").mock(side_effect=reply).calls
+        )
+
+        run_server.main(["--test", *_CLI_TEST_PROXY_ARGS], standalone_mode=False)
+
+        assert [json.loads(call.request.content)["model"] for call in completions] == [
+            "streaming-only-model",
+            "served-chat-model",
+            "served-chat-model",
+            "served-chat-model",
+        ]
+
+    @pytest.mark.parametrize(
+        ("flags", "listed_models"),
+        [
+            pytest.param(("--model", "streaming-only-model"), [], id="the-model-the-user-passed"),
+            pytest.param((), [{"id": "streaming-only-model", "mode": "chat"}], id="the-only-listed-model"),
+        ],
+    )
+    @respx.mock
+    def test_test_flag_fails_on_a_streaming_only_model_with_no_other_model_to_try(
+        self, flags: tuple[str, ...], listed_models: list[dict[str, str]]
+    ) -> None:
+        _mock_cli_test_model_list(httpx.Response(200, json={"data": listed_models}))
+        respx.post(f"{_CLI_TEST_PROXY}/chat/completions").mock(
+            return_value=httpx.Response(400, json={"error": {"message": "streaming only", "param": "stream"}})
+        )
+
+        with pytest.raises(click.ClickException) as raised:
+            run_server.main(["--test", *flags, *_CLI_TEST_PROXY_ARGS], standalone_mode=False)
+
+        assert "answered 400" in raised.value.message
 
     @respx.mock
     def test_test_flag_with_a_model_skips_the_model_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3560,6 +3623,10 @@ def _failing_hook():
     raise RuntimeError("Hook failed on purpose")
 
 
+def _exiting_hook():
+    sys.exit(3)
+
+
 class TestWorkerStartupHooks:
     """Tests for the LITELLM_WORKER_STARTUP_HOOKS mechanism in proxy_startup_event."""
 
@@ -3611,6 +3678,26 @@ class TestWorkerStartupHooks:
         assert _dummy_async_hook_called is True, "Async startup hook was not called"
 
     @pytest.mark.asyncio
+    async def test_a_hook_that_calls_sys_exit_stops_granian_replacing_workers(self):
+        from litellm.proxy.granian_respawn import report_worker_started, respawn_after_startup
+        from litellm.proxy.proxy_server import proxy_startup_event
+
+        on, off = threading.Event(), threading.Event()
+        clean_env: Final = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")}
+        hook_env: Final = {"LITELLM_WORKER_STARTUP_HOOKS": "tests.unit.proxy.test_proxy_cli:_exiting_hook"}
+
+        with (
+            patch.dict(os.environ, {**clean_env, **hook_env}, clear=True),
+            respawn_after_startup(lambda enabled: (on if enabled else off).set(), lambda: False, lambda: False),
+        ):
+            report_worker_started()
+            assert on.wait(timeout=10)
+            with pytest.raises(SystemExit):
+                async with proxy_startup_event(app=None) as _:
+                    pass
+            assert off.wait(timeout=10)
+
+    @pytest.mark.asyncio
     async def test_should_raise_on_failing_worker_startup_hook(self):
         """A failing worker startup hook propagates the error."""
         from litellm.proxy.proxy_server import proxy_startup_event
@@ -3625,18 +3712,6 @@ class TestWorkerStartupHooks:
             with pytest.raises(RuntimeError, match="Hook failed on purpose"):
                 async with proxy_startup_event(app=None) as _:
                     pass
-
-    def test_should_skip_when_no_hooks_set(self):
-        """When LITELLM_WORKER_STARTUP_HOOKS is not set, no hooks are executed."""
-        global _dummy_hook_called
-        _dummy_hook_called = False
-
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("LITELLM_WORKER_STARTUP_HOOKS", None)
-            # The hook block should be skipped entirely when env var is absent
-            assert "LITELLM_WORKER_STARTUP_HOOKS" not in os.environ
-            # Verify that an empty env var value also results in no hook execution
-            assert os.environ.get("LITELLM_WORKER_STARTUP_HOOKS", "") == ""
 
     @pytest.mark.asyncio
     async def test_should_run_multiple_hooks(self):
@@ -3999,11 +4074,19 @@ def test_a_writer_limit_with_no_room_for_the_rust_pool_refuses_to_start(
     [
         pytest.param(
             {},
+            "8",
+            "2",
+            "1 worker(s) x (writer connection_limit 8 + rust writer pool 2 + reader connection_limit 48"
+            " + rust reader pool 2) = up to 60 connections",
+            id="ledger_off_by_default",
+        ),
+        pytest.param(
+            {"use_spend_logs_ledger": True},
             "6",
             "4",
             "1 worker(s) x (writer connection_limit 6 + rust writer pool 4 + reader connection_limit 48"
             " + rust reader pool 2) = up to 60 connections",
-            id="ledger_on_by_default",
+            id="ledger_on",
         ),
         pytest.param(
             {"database_connection_pool_limit": 30, "use_spend_logs_ledger": True},
@@ -5167,6 +5250,76 @@ class TestRustForwardServer:
             server.graceful_timeout_seconds,
             server.trusted_proxies,
         ) == self._served_by_python(params)
+
+    @patch("uvicorn.run")
+    @patch("atexit.register")
+    @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
+    @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=False)
+    @pytest.mark.parametrize(
+        ("supervised", "keeps_samples"),
+        [
+            (None, False),
+            (Supervised(AssignedPort(45999), "127.0.0.1"), False),
+            (Supervised(AssignedPort(45999), "127.0.0.1", "prepared"), True),
+        ],
+    )
+    def test_a_single_worker_keeps_the_multiproc_dir_only_the_supervisor_prepared(
+        self,
+        mock_should_update,
+        mock_setup_db,
+        mock_atexit_register,
+        mock_uvicorn_run,
+        supervised: Supervised | None,
+        keeps_samples: bool,
+        tmp_path: Path,
+    ) -> None:
+        multiproc_dir: Final = tmp_path / "prepared"
+        multiproc_dir.mkdir()
+        samples: Final = multiproc_dir / "counter_123.db"
+        samples.write_bytes(b"samples Rust already wrote")
+        proxy_module: Final = MagicMock(
+            app=MagicMock(),
+            ProxyConfig=MagicMock(),
+            KeyManagementSettings=MagicMock(),
+            save_worker_config=MagicMock(),
+        )
+        handed: Final = (
+            {}
+            if supervised is None
+            else supervised_environment(
+                Supervised(
+                    supervised.listener,
+                    supervised.trusted_proxies,
+                    None if supervised.prometheus_multiproc_dir is None else str(multiproc_dir),
+                )
+            )
+        )
+        environ: Final = {
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in (
+                    "DATABASE_URL",
+                    "DIRECT_URL",
+                    "LITELLM_RUST_FIRST",
+                    "_LITELLM_GATEWAY_SUPERVISED",
+                    "prometheus_multiproc_dir",
+                )
+            },
+            "PROMETHEUS_MULTIPROC_DIR": str(multiproc_dir),
+            **handed,
+        }
+        with (
+            patch.dict(os.environ, environ, clear=True),
+            patch.dict("sys.modules", {"proxy_server": proxy_module, "litellm.proxy.proxy_server": proxy_module}),
+            patch("litellm.proxy.rust_forward.mode.stop_with_supervisor"),
+        ):
+            result: Final = CliRunner().invoke(run_server, ["--port", "45999", "--num_workers", "1"])
+            served_with: Final = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+        assert result.exit_code == 0, result.output
+        mock_uvicorn_run.assert_called_once()
+        assert (samples.exists(), served_with) == (keeps_samples, str(multiproc_dir))
 
 
 def test_control_plane_rejects_multiple_workers() -> None:

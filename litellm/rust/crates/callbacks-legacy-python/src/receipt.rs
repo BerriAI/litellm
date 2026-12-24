@@ -1,17 +1,17 @@
-//! A Rust-priced receipt as Python's logging reads it: the totals and the token-type breakdown main stores on the
-//! logging object, in main's field names. Both the pricing bridge and the route hand-off give Python this one object
+//! A Rust-priced receipt as Python's logging reads it: the totals and the token-type breakdown Python stores on the
+//! logging object, in Python's field names. Both the pricing bridge and the route hand-off give Python this one object
 
 use litellm_cost::receipt::{BilledRates, Receipt};
 use pyo3::prelude::*;
 
-/// The per-meter amounts and rates of a priced call, in the fields main stores in its cost breakdown
+/// The per-meter amounts and rates of a priced call, in the fields Python stores in its cost breakdown
 #[pyclass(
     frozen,
     get_all,
-    name = "NativeReceipt",
-    module = "litellm.rust_bridge._native"
+    name = "RustReceipt",
+    module = "litellm.rust_bridge._rust"
 )]
-pub struct NativeReceipt {
+pub struct RustReceipt {
     /// The candidate model that priced
     model: Option<String>,
     prompt_cost: f64,
@@ -26,7 +26,7 @@ pub struct NativeReceipt {
     cache_read_cost: f64,
     cache_creation_cost: f64,
     reasoning_cost: f64,
-    rates: Option<Py<NativeBilledRates>>,
+    rates: Option<Py<PyBilledRates>>,
     cache_savings: Option<f64>,
     total: f64,
 }
@@ -35,10 +35,10 @@ pub struct NativeReceipt {
 #[pyclass(
     frozen,
     get_all,
-    name = "NativeBilledRates",
-    module = "litellm.rust_bridge._native"
+    name = "BilledRates",
+    module = "litellm.rust_bridge._rust"
 )]
-pub struct NativeBilledRates {
+pub struct PyBilledRates {
     input: f64,
     output: f64,
     cache_read: f64,
@@ -50,11 +50,11 @@ pub struct NativeBilledRates {
     reasoning: f64,
 }
 
-impl NativeReceipt {
+impl RustReceipt {
     pub fn new(py: Python<'_>, receipt: &Receipt) -> PyResult<Self> {
         let rates = receipt
             .rates
-            .map(|rates| Py::new(py, NativeBilledRates::from(rates)))
+            .map(|rates| Py::new(py, PyBilledRates::from(rates)))
             .transpose()?;
         Ok(Self {
             original_cost: receipt.original(),
@@ -80,7 +80,7 @@ impl NativeReceipt {
     }
 }
 
-impl From<BilledRates> for NativeBilledRates {
+impl From<BilledRates> for PyBilledRates {
     fn from(rates: BilledRates) -> Self {
         Self {
             input: rates.input,

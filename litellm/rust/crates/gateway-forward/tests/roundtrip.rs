@@ -11,7 +11,7 @@ use axum::{
     response::Response,
 };
 use http_body_util::BodyExt;
-use litellm_gateway_forward::{ANSWERED_BY_HEADER, PEER_HEADER};
+use litellm_gateway_forward::{PEER_HEADER, SERVED_BY_HEADER};
 use proptest::{prelude::*, test_runner::TestRunner};
 use support::{Gateway, client, recording, within};
 
@@ -212,7 +212,7 @@ fn every_exchange_crosses_the_forwarder_unchanged() {
                         "date",
                         "content-length",
                         "transfer-encoding",
-                        ANSWERED_BY_HEADER,
+                        SERVED_BY_HEADER,
                     ],
                 );
                 let body = support::within(response.into_body().collect())

@@ -44,7 +44,7 @@ vi.mock("@/components/networking", () => ({
   teamMemberAddCall: vi.fn(),
   teamMemberUpdateCall: vi.fn(),
   teamUpdateCall: vi.fn(),
-  getGuardrailsList: vi.fn(),
+  getUsableGuardrailsList: vi.fn(),
   getPoliciesList: vi.fn(),
   getPolicyInfoWithGuardrails: vi.fn(),
   fetchMCPAccessGroups: vi.fn(),
@@ -87,6 +87,10 @@ vi.mock("@/app/(dashboard)/hooks/uiSettings/useUISettings", () => ({
 vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({
   useAllProxyModels: vi.fn(),
   useModelAccessGroupNames: vi.fn(() => new Set<string>()),
+  useModelAccessGroupMembers: vi.fn(() => ({
+    data: { membersByGroup: new Map<string, ReadonlySet<string>>(), deployedModelNames: new Set<string>() },
+    isLoading: false,
+  })),
 }));
 
 vi.mock("@/app/(dashboard)/hooks/teams/useTeams", async (importOriginal) => ({
@@ -139,10 +143,12 @@ vi.mock("@/components/mcp_server_management/MCPServerSelector", () => ({
 vi.mock("@/components/team/TeamMemberTab", () => ({
   default: vi.fn(
     ({
+      canCreateMemberKeys,
       setIsAddMemberModalVisible,
       setSelectedEditMember,
       setIsEditMemberModalVisible,
     }: {
+      canCreateMemberKeys: boolean;
       setIsAddMemberModalVisible: (visible: boolean) => void;
       setSelectedEditMember: (member: Member) => void;
       setIsEditMemberModalVisible: (visible: boolean) => void;
@@ -157,6 +163,7 @@ vi.mock("@/components/team/TeamMemberTab", () => ({
         >
           Edit Member
         </button>
+        {canCreateMemberKeys && <button>Create keys for members</button>}
       </div>
     ),
   ),
@@ -356,7 +363,7 @@ const seedDefaultMocks = () => {
   vi.mocked(useTeamMetadataSchema).mockReturnValue({ data: [], isLoading: false } as any);
 
   can.mockReturnValue(true);
-  vi.mocked(networking.getGuardrailsList).mockResolvedValue({ guardrails: [] });
+  vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({ guardrails: [] });
   vi.mocked(networking.getPoliciesList).mockResolvedValue({ policies: [] });
   vi.mocked(networking.fetchMCPAccessGroups).mockResolvedValue([]);
   vi.mocked(networking.getTeamPermissionsCall).mockResolvedValue({
@@ -1143,6 +1150,35 @@ describe("TeamInfoView", () => {
       });
     });
 
+    it("offers bulk key creation to a proxy admin but not to a view-only admin the route would refuse", async () => {
+      const user = userEvent.setup({ delay: null });
+      vi.mocked(networking.teamInfoCall).mockResolvedValue(createMockTeamData());
+
+      const { unmount } = renderWithProviders(<TeamInfoView {...defaultProps} is_team_admin={false} />);
+      await user.click(await screen.findByRole("tab", { name: "Members" }));
+      expect(await screen.findByRole("button", { name: "Create keys for members" })).toBeInTheDocument();
+      unmount();
+
+      authState.isViewOnly = true;
+      renderWithProviders(<TeamInfoView {...defaultProps} is_team_admin={false} />);
+      await user.click(await screen.findByRole("tab", { name: "Members" }));
+      await screen.findByRole("button", { name: "Edit Member" });
+      expect(screen.queryByRole("button", { name: "Create keys for members" })).not.toBeInTheDocument();
+    });
+
+    it("offers bulk key creation to a team admin the server reports, even when the page did not pass the team in", async () => {
+      const user = userEvent.setup({ delay: null });
+      authState.userRole = "Internal User";
+      vi.mocked(networking.teamInfoCall).mockResolvedValue(
+        createMockTeamData({ caller_edit_access: { kind: "team_admin_disabled" } }),
+      );
+
+      renderWithProviders(<TeamInfoView {...defaultProps} is_team_admin={false} is_proxy_admin={false} />);
+      await user.click(await screen.findByRole("tab", { name: "Members" }));
+
+      expect(await screen.findByRole("button", { name: "Create keys for members" })).toBeInTheDocument();
+    });
+
     it("invalidates the member budget query after a successful member update", async () => {
       const user = userEvent.setup({ delay: null });
       const teamData = createMockTeamData();
@@ -1918,7 +1954,7 @@ describe("TeamInfoView", () => {
 
     it("should not render the Global or Other group headers when no global guardrails exist", async () => {
       const user = userEvent.setup({ delay: null });
-      vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+      vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({
         guardrails: [guardrail("dwacxzcz", false), guardrail("dwadsa", false)],
       });
 
@@ -1934,7 +1970,7 @@ describe("TeamInfoView", () => {
 
     it("should not render the Global or Other group headers when every guardrail is global", async () => {
       const user = userEvent.setup({ delay: null });
-      vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+      vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({
         guardrails: [guardrail("always-on", true)],
       });
 
@@ -1949,7 +1985,7 @@ describe("TeamInfoView", () => {
 
     it("should render both group headers when global and non-global guardrails exist", async () => {
       const user = userEvent.setup({ delay: null });
-      vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+      vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({
         guardrails: [guardrail("always-on", true), guardrail("opt-in", false)],
       });
 
@@ -3048,7 +3084,7 @@ describe("TeamInfoView - the exact bytes the update call sends", () => {
   it("puts the global guardrails back on the team when the kill switch is turned off again", async () => {
     const user = userEvent.setup({ delay: null });
     testQueryClient.clear();
-    vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+    vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({
       guardrails: [
         { guardrail_name: "always-on", litellm_params: { default_on: true } },
         { guardrail_name: "opt-in", litellm_params: { default_on: false } },

@@ -22,7 +22,7 @@ impl TeamMembershipDatabase {
     }
 
     /// `user_id`'s membership of `team_id`, or `None` when the user is not a member.
-    pub async fn team_membership(
+    pub async fn find_team_membership(
         &self,
         user_id: &str,
         team_id: &str,
@@ -71,7 +71,7 @@ impl TeamMembershipDatabase {
             self.memberships
                 .add_member_as(user_id, team_id, role, budget, &accepts)
                 .await?
-                .map_err(refused)?,
+                .map_err(into_row_error)?,
         )
     }
 
@@ -91,7 +91,7 @@ impl TeamMembershipDatabase {
                 .memberships
                 .remove_member(user_id, team_id, &accepts)
                 .await?
-                .map_err(refused)?
+                .map_err(into_row_error)?
             {
                 MemberRemove::Removed(removed) => MemberRemoved::Removed {
                     roster_before: roster(removed.roster_before.0.get())?,
@@ -112,7 +112,7 @@ fn accepts(stored: &RawJson) -> bool {
 }
 
 /// The column the model refuses a roster `accepts` refused for.
-fn refused(RefusedRoster(stored): RefusedRoster) -> Error {
+fn into_row_error(RefusedRoster(stored): RefusedRoster) -> Error {
     roster(stored.0.get())
         .err()
         .unwrap_or(Error::row("members_with_roles"))

@@ -47,6 +47,114 @@ def test_arize_space_key_overrides_space_id():
     assert headers == {"arize-space-id": "SK"}
 
 
+@pytest.mark.parametrize(
+    ("callback", "params", "expected"),
+    [
+        ("arize", {"arize_space_key": 789, "arize_api_key": 456}, {"arize-space-id": "789", "api_key": "456"}),
+        ("newrelic", {"newrelic_api_key": 456}, {"api-key": "456"}),
+        ("signoz", {"signoz_ingestion_key": 456}, {"signoz-ingestion-key": "456"}),
+    ],
+)
+def test_non_text_dynamic_credentials_are_sent_as_their_text(callback, params, expected):
+    assert dynamic_otlp_headers(callback, params) == expected
+
+
+@pytest.mark.parametrize(
+    ("callback", "params"),
+    [
+        ("mixpanel", {"mixpanel_project_token": 456}),
+        ("mixpanel", {"mixpanel_project_token": "tok", "mixpanel_region": 1}),
+        ("newrelic", {"newrelic_api_key": "k", "newrelic_region": 1}),
+        ("signoz", {"signoz_ingestion_endpoint": 456, "signoz_ingestion_key": "k"}),
+    ],
+)
+def test_non_text_routing_params_refuse_to_route_instead_of_falling_back(callback, params):
+    with pytest.raises(TypeError):
+        dynamic_otlp_endpoint(callback, params)
+
+
+@pytest.mark.parametrize(
+    ("callback", "params"),
+    [
+        ("arize", {"arize_api_key": [1]}),
+        ("arize", {"arize_space_key": {"a": 1}}),
+        ("newrelic", {"newrelic_api_key": [1]}),
+        ("signoz", {"signoz_ingestion_key": [1]}),
+        ("weave_otel", {"wandb_api_key": "w", "weave_project_id": [1]}),
+    ],
+)
+def test_list_or_dict_dynamic_credentials_build_no_tenant_tracer(callback, params):
+    with pytest.raises(TypeError):
+        _cache(callback).route_for(NoOpTracer(), params)
+
+
+@pytest.mark.parametrize(
+    ("callback", "params", "expected_auth_text"),
+    [
+        ("langfuse_otel", {"langfuse_public_key": {"a": 1}, "langfuse_secret_key": "sk"}, b"{'a': 1}:sk"),
+        ("langfuse_otel", {"langfuse_public_key": "pk", "langfuse_secret_key": [1]}, b"pk:[1]"),
+        ("weave_otel", {"wandb_api_key": [1]}, b"api:[1]"),
+    ],
+)
+def test_langfuse_and_weave_send_list_or_dict_keys_as_their_text(callback, params, expected_auth_text):
+    headers = dynamic_otlp_headers(callback, params)
+    assert headers is not None
+    assert headers["Authorization"] == "Basic " + base64.b64encode(expected_auth_text).decode()
+    _cache(callback).route_for(NoOpTracer(), params)
+
+
+@pytest.mark.parametrize(
+    ("callback", "params"),
+    [
+        ("arize", {"arize_api_key": [1]}),
+        ("arize", {"arize_space_key": {"a": 1}}),
+        ("newrelic", {"newrelic_api_key": {"a": 1}}),
+        ("weave_otel", {"wandb_api_key": "w", "weave_project_id": [1]}),
+    ],
+)
+def test_list_or_dict_credentials_without_an_owned_otlp_exporter_stay_on_the_default_tracer(
+    callback, params, caplog
+):
+    cache = _cache(callback, exporters=[ExporterSpec(kind="in_memory")])
+    default = NoOpTracer()
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        routed = cache.route_for(default, params)
+    assert routed.tracer is default
+    assert routed.detached is False
+    assert "request carries dynamic credentials" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("callback", "params", "expected_header"),
+    [
+        ("arize", {"arize_api_key": b"K"}, "api_key=b'K'"),
+        ("arize", {"arize_space_key": b"S"}, "arize-space-id=b'S'"),
+        ("newrelic", {"newrelic_api_key": b"K"}, "api-key=b'K'"),
+        ("signoz", {"signoz_ingestion_key": b"K"}, "signoz-ingestion-key=b'K'"),
+        ("weave_otel", {"wandb_api_key": "w", "weave_project_id": b"P"}, "project_id=b'P'"),
+    ],
+)
+def test_bytes_dynamic_credentials_reach_the_exporter_as_their_text(callback, params, expected_header):
+    cache = _cache(callback)
+    routed = cache.route_for(NoOpTracer(), params)
+    assert routed.detached is True
+    owned = next(e for e in cache._routed_config(dynamic_otlp_headers(callback, params), {}).exporters if e.owner)
+    assert expected_header in owned.headers.split(",")
+    cache.release(routed.provider)
+
+
+def test_signoz_off_allowlist_endpoint_drops_a_list_key_and_keeps_the_default_tracer(monkeypatch):
+    import litellm
+
+    monkeypatch.setattr(litellm, "provider_url_destination_allowed_hosts", [])
+    params = {"signoz_ingestion_endpoint": "http://169.254.169.254/v1/traces", "signoz_ingestion_key": [1]}
+    assert dynamic_otlp_headers("signoz", params) is None
+    default = NoOpTracer()
+    routed = _cache("signoz").route_for(default, params)
+    assert routed.tracer is default
+    assert routed.detached is False
+
+
 def test_langfuse_dynamic_headers_need_both_keys():
     assert dynamic_otlp_headers("langfuse_otel", {"langfuse_public_key": "pk"}) is None
     headers = dynamic_otlp_headers("langfuse_otel", {"langfuse_public_key": "pk", "langfuse_secret_key": "sk"})

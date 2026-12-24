@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import sys
 from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -39,7 +40,11 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_exception_handler import UserAPIKeyAuthExceptionHandler, _as_proxy_exception
+from litellm.proxy.auth.auth_exception_handler import (
+    DB_UNAVAILABLE_FALLBACK_USER_ID,
+    UserAPIKeyAuthExceptionHandler,
+    _as_proxy_exception,
+)
 from litellm.proxy.auth.auth_utils import is_invalid_virtual_key_error
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
@@ -226,22 +231,12 @@ async def test_handle_authentication_error_transient_outage_503_keeps_retry_word
     "prisma_error",
     [
         DataError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
-        UniqueViolationError(
-            data={"user_facing_error": {"meta": {"table": "test_table"}}}
-        ),
-        ForeignKeyViolationError(
-            data={"user_facing_error": {"meta": {"table": "test_table"}}}
-        ),
-        MissingRequiredValueError(
-            data={"user_facing_error": {"meta": {"table": "test_table"}}}
-        ),
+        UniqueViolationError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
+        ForeignKeyViolationError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
+        MissingRequiredValueError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
         RawQueryError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
-        TableNotFoundError(
-            data={"user_facing_error": {"meta": {"table": "test_table"}}}
-        ),
-        RecordNotFoundError(
-            data={"user_facing_error": {"meta": {"table": "test_table"}}}
-        ),
+        TableNotFoundError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
+        RecordNotFoundError(data={"user_facing_error": {"meta": {"table": "test_table"}}}),
     ],
 )
 async def test_handle_authentication_error_data_layer_errors_do_not_fall_back(
@@ -433,6 +428,59 @@ async def test_handle_authentication_error_genuine_auth_failure_stays_401(auth_e
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("allow_requests_on_db_unavailable", [True, False])
+@pytest.mark.parametrize(
+    "auth_error",
+    [
+        ProxyException(
+            message="Authentication Error, No api key passed in.",
+            type=ProxyErrorTypes.auth_error,
+            param=None,
+            code=status.HTTP_401_UNAUTHORIZED,
+        ),
+        Exception("No api key passed in."),
+    ],
+)
+async def test_auth_failure_stays_401_when_prisma_is_not_installed(
+    auth_error: Exception, allow_requests_on_db_unavailable: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "prisma", None)
+
+    with (
+        patch(
+            "litellm.proxy.proxy_server.proxy_logging_obj.post_call_failure_hook",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch("litellm.proxy.auth.auth_exception_handler.seed_request_identity"),
+        patch(
+            "litellm.proxy.proxy_server.general_settings",
+            {"allow_requests_on_db_unavailable": allow_requests_on_db_unavailable},
+        ),
+        pytest.raises(ProxyException) as exc_info,
+    ):
+        await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+            auth_error, MagicMock(), {}, "/v1/models", None, ""
+        )
+
+    assert int(exc_info.value.code) == status.HTTP_401_UNAUTHORIZED, exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_database_outage_still_gets_fallback_identity_when_prisma_is_not_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "prisma", None)
+
+    with patch("litellm.proxy.proxy_server.general_settings", {"allow_requests_on_db_unavailable": True}):
+        identity: Final = await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
+            httpx.ConnectError("connection refused"), MagicMock(), {}, "/v1/models", None, ""
+        )
+
+    assert identity.user_id == DB_UNAVAILABLE_FALLBACK_USER_ID
+
+
+@pytest.mark.asyncio
 async def test_handle_authentication_error_budget_exceeded():
     handler = UserAPIKeyAuthExceptionHandler()
 
@@ -446,9 +494,7 @@ async def test_handle_authentication_error_budget_exceeded():
     # Test with budget exceeded error
     from litellm.exceptions import BudgetExceededError
 
-    budget_error = BudgetExceededError(
-        message="Budget exceeded", current_cost=100, max_budget=100
-    )
+    budget_error = BudgetExceededError(message="Budget exceeded", current_cost=100, max_budget=100)
 
     with pytest.raises(ProxyException) as exc_info:
         await handler.handle_authentication_error(
@@ -955,9 +1001,10 @@ async def test_auth_failure_logs_requester_ip_address(
 
 
 @pytest.mark.asyncio
-async def test_auth_failure_keeps_existing_requester_ip_address():
-    """An IP already recorded upstream (e.g. a trusted-proxy resolved value) wins over
-    the socket peer."""
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+async def test_auth_failure_replaces_a_client_supplied_requester_ip_address(metadata_key):
+    """Auth rejections run before the proxy records the caller, so an IP or User-Agent in the
+    body's metadata came from the client and is replaced by the request's own."""
     with (
         patch("litellm.proxy.auth.auth_exception_handler.seed_request_identity"),
         patch(
@@ -979,14 +1026,15 @@ async def test_auth_failure_keeps_existing_requester_ip_address():
                     code=status.HTTP_401_UNAUTHORIZED,
                 ),
                 _http_request(),
-                {"metadata": {"requester_ip_address": "198.51.100.4"}},
+                {metadata_key: {"requester_ip_address": "198.51.100.4", "user_agent": "forged/1"}},
                 "/v1/chat/completions",
                 None,
                 "sk-bad-key",
             )
 
-    logged_request_data = mock_hook.call_args[1]["request_data"]
-    assert logged_request_data["metadata"]["requester_ip_address"] == "198.51.100.4"
+    logged_metadata = mock_hook.call_args[1]["request_data"][metadata_key]
+    assert logged_metadata["requester_ip_address"] == "10.1.2.3"
+    assert "user_agent" not in logged_metadata
 
 
 @pytest.mark.asyncio
@@ -1104,6 +1152,62 @@ async def test_auth_failure_logs_user_agent(request_data: dict[str, object], met
     logged_metadata = mock_hook.call_args[1]["request_data"][metadata_key]
     assert logged_metadata["user_agent"] == "abusive-client/9.9"
     assert logged_metadata["requester_ip_address"] == "10.1.2.3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, body",
+    [
+        pytest.param("/v1/responses", {"input": "hi", "metadata": {"native": "keep-me"}}, id="responses"),
+        pytest.param("/v1/messages", {"messages": [], "metadata": {"native": "keep-me"}}, id="messages"),
+    ],
+)
+async def test_auth_failure_client_context_survives_spend_logs_header_on_litellm_metadata_routes(
+    route: str, body: dict[str, object]
+) -> None:
+    """Callbacks on these routes read `litellm_metadata`, which the spend-logs header creates,
+    so the caller's IP and User-Agent must land there and not only in `metadata`."""
+    with (
+        patch(  # test-quality-ok: handler reads proxy_server globals at call time
+            "litellm.proxy.auth.auth_exception_handler.seed_request_identity"
+        ),
+        patch(  # test-quality-ok: handler reads proxy_server globals at call time
+            "litellm.proxy.proxy_server.proxy_logging_obj.post_call_failure_hook",
+            new_callable=AsyncMock,
+            return_value=None,
+        ) as mock_hook,
+        patch(  # test-quality-ok: handler reads proxy_server globals at call time
+            "litellm.proxy.proxy_server.general_settings",
+            {"allow_requests_on_db_unavailable": False},
+        ),
+    ):
+        with pytest.raises(ProxyException):
+            await UserAPIKeyAuthExceptionHandler._handle_authentication_error(
+                ProxyException(
+                    message="Invalid API key",
+                    type=ProxyErrorTypes.auth_error,
+                    param=None,
+                    code=status.HTTP_401_UNAUTHORIZED,
+                ),
+                _http_request(
+                    headers={
+                        "user-agent": "abusive-client/9.9",
+                        "x-litellm-spend-logs-metadata": '{"marker": "routed"}',
+                    }
+                ),
+                {"model": "gpt-4o", **body},
+                route,
+                None,
+                "sk-bad-key",
+            )
+
+    logged: Final = mock_hook.call_args[1]["request_data"]
+    assert logged["litellm_metadata"] == {
+        "requester_ip_address": "10.1.2.3",
+        "user_agent": "abusive-client/9.9",
+        "spend_logs_metadata": {"marker": "routed"},
+    }
+    assert logged["metadata"]["native"] == "keep-me"
 
 
 @pytest.mark.asyncio
@@ -1362,9 +1466,7 @@ async def test_auth_failure_row_keeps_spend_logs_metadata_header_on_litellm_meta
     "auth_error,expect_traceback,expect_level",
     [
         pytest.param(
-            ProxyException(
-                message="Authentication Error", type=ProxyErrorTypes.auth_error, param=None, code=401
-            ),
+            ProxyException(message="Authentication Error", type=ProxyErrorTypes.auth_error, param=None, code=401),
             False,
             "WARNING",
             id="proxy_exception_401_warning_no_traceback",
@@ -1396,7 +1498,9 @@ async def test_auth_failure_row_keeps_spend_logs_metadata_header_on_litellm_meta
         ),
     ],
 )
-async def test_handle_authentication_error_traceback_only_for_unexpected_errors(auth_error, expect_traceback, expect_level, caplog):
+async def test_handle_authentication_error_traceback_only_for_unexpected_errors(
+    auth_error, expect_traceback, expect_level, caplog
+):
     """Regression for LIT-6043: expected 4xx auth rejections must not format a
     traceback via logger.exception; malformed virtual keys log at WARNING."""
     handler = UserAPIKeyAuthExceptionHandler()
@@ -1420,7 +1524,10 @@ async def test_handle_authentication_error_traceback_only_for_unexpected_errors(
             try:
                 raise auth_error
             except Exception as caught:
-                with caplog.at_level(expect_level, logger="LiteLLM Proxy"), pytest.raises((ProxyException, HTTPException)):
+                with (
+                    caplog.at_level(expect_level, logger="LiteLLM Proxy"),
+                    pytest.raises((ProxyException, HTTPException)),
+                ):
                     await handler.handle_authentication_error(
                         caught,
                         MagicMock(),
@@ -1463,6 +1570,7 @@ def _denied_jwt_exception() -> ModelAccessDeniedHTTPException:
         "Allowed models=['internal-models']",
         status_code=status.HTTP_403_FORBIDDEN,
         detail=_DENIED_CLIENT_MESSAGE,
+        error_type=ProxyErrorTypes.key_model_access_denied,
     )
 
 
@@ -1502,18 +1610,19 @@ async def test_handle_authentication_error_keeps_internal_message_on_model_acces
     assert [r for r in caplog.records if r.levelname == "WARNING" and "internal-models" in r.getMessage()] == []
 
 
-def test_as_proxy_exception_keeps_jwt_scope_denial_message_shape():
+def test_as_proxy_exception_keeps_jwt_scope_denial_message_shape_and_types_it_as_a_model_denial():
     detail = {"error": _DENIED_CLIENT_MESSAGE}
     denial = ModelAccessDeniedHTTPException(
         internal_message="model=gpt-5.6 not allowed. Allowed_models=['internal-models']",
         status_code=status.HTTP_403_FORBIDDEN,
         detail=detail,
+        error_type=ProxyErrorTypes.key_model_access_denied,
     )
     plain = _as_proxy_exception(HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail))
 
     converted = _as_proxy_exception(denial)
 
-    assert converted.to_dict() == plain.to_dict()
+    assert converted.to_dict() == {**plain.to_dict(), "type": ProxyErrorTypes.key_model_access_denied}
     assert converted.internal_message == denial.internal_message
 
 

@@ -11,7 +11,7 @@ use litellm_repositories::{
 use crate::{
     Error,
     budget_limit::windows,
-    column::{instant, nullable, required, time},
+    column::{instant, nullable, require_column, time},
     error::within,
 };
 
@@ -30,7 +30,7 @@ impl UserDatabase {
     /// sign-in that carries only the id, which `get_user_object` makes for a plain lookup: with no
     /// SSO id or email there is nothing to fall back to or link, so it only reads. The object
     /// permission the user points at is not read.
-    pub async fn user(&self, user_id: &str, side: Side) -> Result<Option<UserEntry>, Error> {
+    pub async fn find_by_id(&self, user_id: &str, side: Side) -> Result<Option<UserEntry>, Error> {
         self.users
             .resolve(&SignIn::by_id(user_id), side)
             .await?
@@ -58,7 +58,11 @@ impl UserDatabase {
     /// The user `sign_in` would resolve to, read without linking anything, or `None` when no row
     /// matches. A host that must know the user before it lets a sign-in write reads this first,
     /// and makes the sign-in with [`Self::sign_in`] once it will.
-    pub async fn found(&self, sign_in: &SignIn, side: Side) -> Result<Option<UserEntry>, Error> {
+    pub async fn find_by_sign_in(
+        &self,
+        sign_in: &SignIn,
+        side: Side,
+    ) -> Result<Option<UserEntry>, Error> {
         self.users
             .find(sign_in, side)
             .await?
@@ -137,10 +141,10 @@ fn organization_membership_entry(
         user_id,
         organization_id,
         user_role,
-        spend: required("spend", spend)?,
+        spend: require_column("spend", spend)?,
         budget_id,
-        created_at: instant("created_at", required("created_at", created_at)?)?,
-        updated_at: instant("updated_at", required("updated_at", updated_at)?)?,
+        created_at: instant("created_at", require_column("created_at", created_at)?)?,
+        updated_at: instant("updated_at", require_column("updated_at", updated_at)?)?,
         user: None,
         litellm_budget_table: None,
         user_email: None,
