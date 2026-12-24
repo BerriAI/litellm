@@ -31,3 +31,20 @@ def test_image_calculator_uses_deployment_prices_for_every_generated_image(image
         None,
         None,
     )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["qwencloud", "qwen_ai_platform"])
+def test_qwen_image_edit_bills_every_returned_image_and_each_billed_input_image(custom_llm_provider: str) -> None:
+    response: Final = ImageResponse(data=[ImageObject(url="https://example.com/image")] * 3)
+    response._hidden_params["billable_input_image_count"] = 2
+    request: Final = ImageGenerationCostRequest(
+        model="test-image-edit",
+        custom_llm_provider=custom_llm_provider,
+        completion_response=response,
+        model_info={"output_cost_per_image": 0.07, "input_cost_per_image": 0.02},
+        call_type="image_edit",
+    )
+
+    cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
+
+    assert cost.total_cost == pytest.approx(3 * 0.07 + 2 * 0.02)

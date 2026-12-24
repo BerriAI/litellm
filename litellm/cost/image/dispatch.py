@@ -161,6 +161,9 @@ def _unpriced_returned_image_cost(
     raise ValueError(f"No image price found for {custom_llm_provider}/{model}, {len(image_response.data or ())} images")
 
 
+_QWEN_EDIT_IMAGE_PROVIDERS: Final = frozenset(
+    {litellm.LlmProviders.QWENCLOUD.value, litellm.LlmProviders.QWEN_AI_PLATFORM.value}
+)
 _RETURNED_IMAGE_PROVIDERS: Final = frozenset(
     {
         litellm.LlmProviders.RECRAFT.value,
@@ -171,19 +174,30 @@ _RETURNED_IMAGE_PROVIDERS: Final = frozenset(
 )
 
 
+def _beyond_the_typed_count(count: object) -> bool:
+    """A count the Python calculator multiplies and the typed query cannot hold: a bool or a negative number."""
+    return isinstance(count, int) and (type(count) is not int or count < 0)
+
+
 def _rust_returned_image_cost(
-    model: str, custom_llm_provider: str | None, image_response: ImageResponse, pricing: ModelInfo | None
+    model: str,
+    custom_llm_provider: str | None,
+    image_response: ImageResponse,
+    pricing: ModelInfo | None,
+    call_type: str | None = None,
 ) -> float | None:
-    """The Rust cost core's price for a provider billed per returned image. None when the deployment sets its own
-    prices, which the typed query does not carry yet."""
-    if custom_llm_provider not in _RETURNED_IMAGE_PROVIDERS:
+    """The Rust cost core's price for a provider billed per returned image, which the Qwen providers are on an image
+    edit. None for any other provider, and for a deployment price table the DashScope rule does not bill by."""
+    qwen_edit: Final = custom_llm_provider in _QWEN_EDIT_IMAGE_PROVIDERS and call_type in _IMAGE_EDIT_CALL_TYPES
+    if custom_llm_provider is None or (custom_llm_provider not in _RETURNED_IMAGE_PROVIDERS and not qwen_edit):
         return None
-    if custom_llm_provider == litellm.LlmProviders.DASHSCOPE.value and (
-        _deployment_prices_images_without_an_output_price(pricing)
-    ):
+    bills_input_images: Final = custom_llm_provider == litellm.LlmProviders.DASHSCOPE.value or qwen_edit
+    if bills_input_images and _deployment_prices_images_without_an_output_price(pricing):
         return None
     row: Final = None if pricing is None else dict(resolve_image_model_info(model, custom_llm_provider, pricing))
     input_images: Final = image_response.hidden_params.get("billable_input_image_count")
+    if bills_input_images and _beyond_the_typed_count(input_images):
+        return None
     return rust_returned_image_cost(
         model,
         custom_llm_provider,
@@ -533,7 +547,7 @@ def _model_priced_image_cost(
     rust_cost: Final = (
         _rust_volcengine_image_cost(model, image_response, pricing)
         if custom_llm_provider == litellm.LlmProviders.VOLCENGINE.value
-        else _rust_returned_image_cost(model, custom_llm_provider, image_response, pricing)
+        else _rust_returned_image_cost(model, custom_llm_provider, image_response, pricing, call_type)
     )
     if rust_cost is not None:
         return rust_cost

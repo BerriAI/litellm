@@ -223,7 +223,7 @@ fn rule(header: &Header) -> Rule {
     {
         Some(Provider::Other(name)) => match name.as_str() {
             "aiml" | "cometapi" | "recraft" => Rule::ReturnedImages,
-            "dashscope" => Rule::ReturnedAndInputImages,
+            "dashscope" | "qwencloud" | "qwen_ai_platform" => Rule::ReturnedAndInputImages,
             "tencent" => Rule::TokensOrReturnedImages,
             "runwayml" => Rule::ResolutionTier,
             "volcengine" => Rule::SizeTierPerImage,
@@ -531,6 +531,11 @@ mod tests {
     #[case::dashscope_adds_billed_input_images(
         &[(INPUT_IMAGE, 0.25), (OUTPUT_IMAGE, 0.5)],
         returned("dashscope", 2, 3),
+        Some(1.75)
+    )]
+    #[case::qwencloud_bills_every_returned_image(
+        &[(OUTPUT_IMAGE, 0.5), (INPUT_IMAGE, 0.25)],
+        returned("qwencloud", 2, 3),
         Some(1.75)
     )]
     #[case::dashscope_without_an_input_price(&[(OUTPUT_IMAGE, 0.5)], returned("dashscope", 2, 3), Some(1.0))]
