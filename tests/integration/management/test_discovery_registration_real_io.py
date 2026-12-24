@@ -203,9 +203,7 @@ async def test_params_and_credentials_that_can_reach_a_foundry_agent(
 
 
 @pytest.mark.parametrize("key", ["base_url", "api_base"])
-async def test_a_credential_holding_the_project_address(
-    store: Store, monkeypatch: pytest.MonkeyPatch, key: str
-) -> None:
+async def test_a_credential_holding_the_project_address(store: Store, monkeypatch: pytest.MonkeyPatch, key: str) -> None:
     from litellm.proxy.agent_endpoints.agent_registry import global_agent_registry
 
     # Neither agent has an api_base or a card URL of its own, so the call takes the credential's address under either name.
