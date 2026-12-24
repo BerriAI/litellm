@@ -7257,7 +7257,7 @@ def get_optional_params(
             status_code=400,
             llm_provider=custom_llm_provider,
             model=model,
-            message=_extra_body_request_fields_error(extra_body_request_fields),
+            message=extra_body_request_fields_error(extra_body_request_fields),
         )
     if extra_body_request_fields:
         verbose_logger.warning(
@@ -7390,7 +7390,7 @@ _EXTRA_BODY_FIELD_FIXES: Final = MappingProxyType(
 )
 
 
-def _extra_body_request_fields_error(fields: tuple[str, ...]) -> str:
+def extra_body_request_fields_error(fields: tuple[str, ...]) -> str:
     pronoun: Final = "it" if len(fields) == 1 else "them"
     fixes: Final = " and ".join(
         _EXTRA_BODY_FIELD_FIXES.get(field, f"send {field} as a request field") for field in fields
@@ -7409,6 +7409,16 @@ def _request_fields_in_extra_body(
         return ()
     dropped_by_admin: Final = frozenset(param.removeprefix("extra_body.") for param in additional_drop_params or ())
     return tuple(sorted(request_fields.intersection(extra_body_fields) - dropped_by_admin))
+
+
+def extra_body_request_fields(
+    extra_body: object, custom_api: bool, additional_drop_params: Sequence[str] | None
+) -> tuple[str, ...]:
+    return _request_fields_in_extra_body(
+        extra_body,
+        CUSTOM_API_EXTRA_BODY_REQUEST_FIELDS if custom_api else CHAT_EXTRA_BODY_REQUEST_FIELDS,
+        additional_drop_params,
+    )
 
 
 def _without_request_fields(extra_body: object, request_fields: frozenset[str]) -> object:
