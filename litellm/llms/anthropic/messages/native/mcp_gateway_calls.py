@@ -5,7 +5,7 @@ from typing import Final, NamedTuple
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicResponseMCPToolResultBlock,
     AnthropicResponseMCPToolUseBlock,
@@ -196,3 +196,10 @@ def with_gateway_calls_replayed(messages: Sequence[object]) -> Sequence[object]:
             _after_results(carried[-1], ()),
         )
     )
+
+
+def with_request_gateway_calls_replayed(request: Mapping[str, object]) -> Mapping[str, object]:
+    messages: Final = as_object_list(request.get("messages"))
+    if messages is None:
+        return request
+    return {**request, "messages": list(with_gateway_calls_replayed(messages))}

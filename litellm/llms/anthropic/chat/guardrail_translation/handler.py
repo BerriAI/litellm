@@ -56,7 +56,10 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     tool_result_text_part,
 )
 from litellm.llms.anthropic.messages.deferred_tools import client_tool_search_name
-from litellm.llms.anthropic.messages.native.mcp_gateway_calls import is_surfaced_result, with_gateway_calls_replayed
+from litellm.llms.anthropic.messages.native.mcp_gateway_calls import (
+    is_surfaced_result,
+    with_request_gateway_calls_replayed,
+)
 from litellm.llms.anthropic.messages.native.utils import filtered_safeguard_results, redacted_stop_details
 from litellm.llms.anthropic.messages.stream_assembly import (
     build_complete_streaming_response,
@@ -1054,13 +1057,6 @@ def _mapping_type(value: object) -> object:
     return mapping.get("type") if mapping is not None else None
 
 
-def _with_gateway_calls_replayed(request: Mapping[str, object]) -> Mapping[str, object]:
-    messages: Final = as_object_list(request.get("messages"))
-    if messages is None:
-        return request
-    return {**request, "messages": list(with_gateway_calls_replayed(messages))}
-
-
 def _with_valid_roles_only(request: Mapping[str, object]) -> Mapping[str, object]:
     messages: Final = request.get("messages")
     if not isinstance(messages, list):
@@ -1367,7 +1363,7 @@ class AnthropicMessagesHandler(BaseTranslation):
         ).translate_anthropic_to_openai(
             anthropic_message_request=cast(
                 AnthropicMessagesRequest,
-                scannable_tool_result_request(_with_valid_roles_only(_with_gateway_calls_replayed(data))),
+                scannable_tool_result_request(_with_valid_roles_only(with_request_gateway_calls_replayed(data))),
             ),
             preserve_midturn_system=True,
         )
@@ -1809,7 +1805,7 @@ class AnthropicMessagesHandler(BaseTranslation):
             cast(Sequence[object], converted),  # cast-ok: Anthropic message payload
             original_tool_names,
         )
-        replayed: Final = _with_gateway_calls_replayed(data)
+        replayed: Final = with_request_gateway_calls_replayed(data)
         data["messages"] = list(
             _with_messages_without_valid_role_restored(
                 keep_original_fields(converted, _with_valid_roles_only(replayed).get("messages")),
