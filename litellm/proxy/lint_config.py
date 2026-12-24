@@ -390,14 +390,14 @@ def _model_info_value_findings(key: str, value: object, seen: frozenset[type], p
         yield Finding("warning", path, f"unexpected value: must not be negative, got {value!r}")
 
 
-def _mapped_model(model: str) -> Mapping[str, object] | None:
+def _mapped_model(model: str, cost_map: Mapping[str, object]) -> Mapping[str, object] | None:
     from litellm.utils import get_model_info_helper
 
     try:
         key: Final = get_model_info_helper(model=model, catalog_only=True)["key"]
     except Exception:  # noqa: BLE001  # get_model_info_helper raises a bare Exception for unmapped models
         return None
-    return _mapping(_cost_map().get(key))
+    return _mapping(cost_map.get(key))
 
 
 def _model_info_findings(
@@ -406,6 +406,7 @@ def _model_info_findings(
     model_info: Mapping[str, object],
     path: PathKey,
     *,
+    cost_map: Mapping[str, object],
     require_explicit_prices: bool,
 ) -> Iterator[Finding]:
     from litellm.types.router import ModelInfo as RouterModelInfo
@@ -421,7 +422,7 @@ def _model_info_findings(
     lookup: Final = base_model if isinstance(base_model, str) and base_model else model
     if "*" in lookup:
         return
-    mapped: Final = _mapped_model(lookup)
+    mapped: Final = _mapped_model(lookup, cost_map)
     if mapped is None:
         missing: Final = [
             key
@@ -549,6 +550,7 @@ def _model_list_findings(
     if entries is None:
         yield Finding("error", ("model_list",), "must be a list of model entries")
         return
+    cost_map: Final = _cost_map()
     param_keys: Final = (
         frozenset(GenericLiteLLMParams.model_fields)
         | frozenset(inspect.signature(litellm.completion).parameters)
@@ -583,7 +585,7 @@ def _model_list_findings(
         else:
             model_info = parsed_info
         yield from _model_info_findings(
-            provider_model, params, model_info, path, require_explicit_prices=require_explicit_prices
+            provider_model, params, model_info, path, cost_map=cost_map, require_explicit_prices=require_explicit_prices
         )
 
 
@@ -723,9 +725,9 @@ def _include_problem(error: OSError | ValueError | yaml.YAMLError) -> str:
             return str(error)
 
 
-def _capped_events(location: str) -> tuple[tuple[PathKey, int] | Finding, ...]:
+def _located_events(location: str) -> Iterator[tuple[str, tuple[PathKey, int] | Finding]]:
     node: Final = _compose(Path(location).read_text(encoding="utf-8"))
-    return tuple(itertools.islice(_node_events(node, ()), _MAX_NODE_EVENTS + 1)) if node is not None else ()
+    return ((location, event) for event in (_node_events(node, ()) if node is not None else ()))
 
 
 def _included_files(pending: tuple[tuple[str, str], ...], seen: frozenset[str], root: str) -> tuple[str, ...]:
@@ -742,14 +744,10 @@ def _included_files(pending: tuple[tuple[str, str], ...], seen: frozenset[str], 
     return (location, *_included_files((*pending[1:], *nested), seen | {location}, root))
 
 
-def _included_node_findings(
-    location: str, events: Sequence[tuple[PathKey, int] | Finding], line: int | None
-) -> Iterator[Finding]:
-    for event in events:
-        if isinstance(event, Finding):
-            yield Finding(
-                event.severity, ("include",), f"{location}:{event.line}: {_dotted(event.path)}: {event.message}", line
-            )
+def _included_node_finding(location: str, event: Finding, line: int | None) -> Finding:
+    return Finding(
+        event.severity, ("include",), f"{location}:{event.line}: {_dotted(event.path)}: {event.message}", line
+    )
 
 
 def lint_file(
@@ -794,8 +792,10 @@ def _lint_file(config_path: Path, environ: Mapping[str, str], *, require_explici
     root: Final = str(config_path.resolve())
     entries: Final = tuple((entry, root) for entry in _sequence(config.get("include")) or () if isinstance(entry, str))
     locations: Final = _included_files(entries, frozenset(), root)
-    included_events: Final = tuple((location, _capped_events(location)) for location in locations)
-    if len(events) + sum(len(found) for _, found in included_events) > _MAX_NODE_EVENTS:
+    budget: Final = _MAX_NODE_EVENTS - len(events)
+    every_included_event: Final = itertools.chain.from_iterable(_located_events(location) for location in locations)
+    included_events: Final = tuple(itertools.islice(every_included_event, budget + 1))
+    if len(included_events) > budget:
         return (*node_findings, Finding("error", ("include",), _EXPANDS_TOO_FAR, lines.get(("include",))))
     included_items: Final = itertools.chain.from_iterable(_included_items(location) for location in locations)
     replaced: Final = frozenset(
@@ -805,8 +805,10 @@ def _lint_file(config_path: Path, environ: Mapping[str, str], *, require_explici
         _located(found, lines, replaced, "include" in config)
         for found in lint_config(merged, environ, require_explicit_prices=require_explicit_prices)
     )
-    included_node_findings: Final = itertools.chain.from_iterable(
-        _included_node_findings(location, found, lines.get(("include",))) for location, found in included_events
+    included_node_findings: Final = (
+        _included_node_finding(location, event, lines.get(("include",)))
+        for location, event in included_events
+        if isinstance(event, Finding)
     )
     return tuple(
         sorted((*node_findings, *included_node_findings, *located), key=lambda found: (found.line or 0, found.severity))

@@ -166,6 +166,15 @@ def test_alias_expansion_past_the_cap_in_an_included_file_is_an_error_at_the_inc
     ]
 
 
+def test_includes_under_the_cap_one_by_one_but_over_it_together_are_an_error(tmp_path: Path) -> None:
+    names: Final = tuple(f"settings{index}.yaml" for index in range(10))
+    for name in names:
+        (tmp_path / name).write_text(_alias_bomb(6), encoding="utf-8")
+    assert _lint(tmp_path, VALID + "include:\n" + "".join(f"  - {name}\n" for name in names)) == [
+        "config.yaml:20: error: include: YAML aliases expand the config past 1,000,000 entries, so it is not checked"
+    ]
+
+
 @pytest.mark.parametrize(
     ("included_text", "problem"),
     [
