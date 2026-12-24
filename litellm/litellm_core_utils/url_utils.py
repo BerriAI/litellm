@@ -26,7 +26,7 @@ from collections.abc import Collection, Mapping, Sequence
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
-from urllib.parse import quote, unquote_plus, urlparse, urlsplit, urlunparse, urlunsplit
+from urllib.parse import quote, unquote_plus, urlparse, urlsplit, urlunparse
 
 import httpx
 from typing_extensions import ReadOnly, TypedDict, Unpack
@@ -128,11 +128,12 @@ def redact_key_query(query: str) -> str:
 
 
 def redact_key_query_param(url: str) -> str:
-    parts: Final = urlsplit(url)
-    masked: Final = redact_key_query(parts.query)
-    if masked == parts.query:
+    before_fragment, hash_mark, fragment = url.partition("#")
+    base, question_mark, query = before_fragment.partition("?")
+    masked: Final = redact_key_query(query)
+    if not question_mark or masked == query:
         return url
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, masked, parts.fragment))
+    return f"{base}?{masked}{hash_mark}{fragment}"
 
 
 def is_https_url_with_host(url: str) -> bool:

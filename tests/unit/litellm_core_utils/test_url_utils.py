@@ -1374,6 +1374,18 @@ _QUERY_KEY: Final = "query-key-of-the-caller"
             "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",
             "http://localhost:4000/v1beta/models/m:generateContent?alt=sse&apikey=kept&q=a%20b",
         ),
+        (
+            f"http://[x/v1beta/models/m:generateContent?key={_QUERY_KEY}",
+            f"http://[x/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models?key={_QUERY_KEY}#frag",
+            f"http://localhost:4000/v1beta/models?key={REDACTED_HEADER_VALUE}#frag",
+        ),
+        (
+            f"http://localhost:4000/v1beta/models#key={_QUERY_KEY}",
+            f"http://localhost:4000/v1beta/models#key={_QUERY_KEY}",
+        ),
     ],
 )
 def test_redact_key_query_param_masks_every_key_value_and_leaves_urls_without_one_untouched(

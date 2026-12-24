@@ -788,10 +788,13 @@ def test_url_exclusions_cover_unhandled_error_handlers_after_repeated_mount(
     )
 
 
-def test_server_span_urls_mask_a_key_query_value(monkeypatch):
+@pytest.mark.parametrize("host", ["testserver", "[x"])
+def test_server_span_urls_mask_a_key_query_value(monkeypatch, host):
     provider, exporter = _exporting_provider()
 
-    TestClient(_traced_app(monkeypatch, provider)).get("/success?alt=sse&key=query-key-of-the-caller")
+    TestClient(_traced_app(monkeypatch, provider)).get(
+        "/success?alt=sse&key=query-key-of-the-caller", headers={"host": host}
+    )
 
     attributes = _server_spans_by_route(exporter)["/success"].attributes or {}
     logged = tuple(str(attributes[key]) for key in ("http.url", "http.target", "url.full", "url.query") if key in attributes)
