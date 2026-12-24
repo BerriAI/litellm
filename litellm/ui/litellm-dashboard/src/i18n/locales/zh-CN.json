@@ -513,6 +513,14 @@
       "cannotEdit": "该团队无法编辑此智能体。请选择其他团队。"
     },
     "discovery": {
+      "title": "已发现",
+      "registered": "已注册",
+      "search": "搜索智能体或账户",
+      "views": {
+        "all": "全部",
+        "unmatched": "未匹配",
+        "removed": "已移除"
+      },
       "accounts": "账户",
       "accountsFailed_one": "账户，{{count}} 个失败",
       "accountsFailed_other": "账户，{{count}} 个失败",
@@ -521,6 +529,26 @@
       "pause": "暂停",
       "resume": "恢复",
       "scanning": "扫描",
+      "off": "扫描已关闭",
+      "turnOn": "开启",
+      "columns": {
+        "agent": "智能体",
+        "account": "账户",
+        "litellmAgent": "LiteLLM 智能体",
+        "lastSeen": "上次发现",
+        "actions": "操作"
+      },
+      "noneFound": "未找到",
+      "possible": "可能",
+      "unchecked": "无法检查",
+      "versioned": "{{name}}（版本 {{version}}）",
+      "listSeparator": "、",
+      "add": "添加",
+      "addAgent": "添加 {{name}}",
+      "actionsFor": "{{name}} 的操作",
+      "copyId": "复制 ID",
+      "copied": "ID 已复制",
+      "openAgent": "打开智能体",
       "ago": {
         "now": "刚刚",
         "minutes": "{{count}} 分钟前",
@@ -560,6 +588,18 @@
         "unknown_source": "此账户已不存在",
         "inventory_changed": "列表已变更，请重试。",
         "unavailable": "无法连接网关"
+      },
+      "revoked": "你已没有访问权限",
+      "empty": {
+        "noAccounts": "还没有云账户",
+        "noAccountsHint": "通过 API 连接一个账户。",
+        "docs": "查看文档",
+        "noAgents": "未发现智能体",
+        "allMatched": "所有智能体均已匹配",
+        "noRemoved": "没有已移除的智能体",
+        "noMatch": "没有匹配的智能体",
+        "scanning": "正在扫描你的账户",
+        "scanFailed": "无法扫描你的账户"
       }
     },
     "killSwitchConfig": {

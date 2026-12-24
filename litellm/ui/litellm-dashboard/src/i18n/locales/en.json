@@ -731,6 +731,14 @@
       "cannotEdit": "This team cannot edit this agent. Pick another team."
     },
     "discovery": {
+      "title": "Discovered",
+      "registered": "Registered",
+      "search": "Search agents or accounts",
+      "views": {
+        "all": "All",
+        "unmatched": "Unmatched",
+        "removed": "Removed"
+      },
       "accounts": "Accounts",
       "accountsFailed_one": "Accounts, {{count}} failed",
       "accountsFailed_other": "Accounts, {{count}} failed",
@@ -739,6 +747,26 @@
       "pause": "Pause",
       "resume": "Resume",
       "scanning": "Scanning",
+      "off": "Scanning is off",
+      "turnOn": "Turn on",
+      "columns": {
+        "agent": "Agent",
+        "account": "Account",
+        "litellmAgent": "LiteLLM agent",
+        "lastSeen": "Last seen",
+        "actions": "Actions"
+      },
+      "noneFound": "None found",
+      "possible": "Possible",
+      "unchecked": "Couldn't check",
+      "versioned": "{{name}} (version {{version}})",
+      "listSeparator": ", ",
+      "add": "Add",
+      "addAgent": "Add {{name}}",
+      "actionsFor": "Actions for {{name}}",
+      "copyId": "Copy ID",
+      "copied": "ID copied",
+      "openAgent": "Open agent",
       "ago": {
         "now": "just now",
         "minutes": "{{count}} min ago",
@@ -778,6 +806,18 @@
         "unknown_source": "This account no longer exists",
         "inventory_changed": "The list changed. Try again.",
         "unavailable": "Can't reach the gateway"
+      },
+      "revoked": "You no longer have access",
+      "empty": {
+        "noAccounts": "No cloud accounts yet",
+        "noAccountsHint": "Connect one with the API.",
+        "docs": "Read the docs",
+        "noAgents": "No agents found",
+        "allMatched": "Every agent is matched",
+        "noRemoved": "No removed agents",
+        "noMatch": "No matching agents",
+        "scanning": "Scanning your accounts",
+        "scanFailed": "Couldn't scan your accounts"
       }
     },
     "killSwitchConfig": {
