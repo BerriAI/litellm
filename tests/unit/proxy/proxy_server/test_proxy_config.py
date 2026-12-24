@@ -3344,6 +3344,7 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         {"general_settings": ["enforce_user_param"]},
         {"litellm_settings": "drop_params"},
         {"router_settings": ["num_retries"]},
+        {"general_settings": {"strip_user_id_affixes": [{"suffix": "os.environ/LPR_AFFIX_SUFFIX"}]}},
     ],
     ids=[
         "responses-ttl",
@@ -3352,11 +3353,13 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         "general-settings-not-a-mapping",
         "litellm-settings-not-a-mapping",
         "router-settings-not-a-mapping",
+        "general-strip-rule-env-reference",
     ],
 )
 async def test_bucket_config_reload_refuses_an_upload_with_a_bad_setting_before_changing_anything(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, bad_setting: Mapping[str, object]
 ) -> None:
+    monkeypatch.setenv("LPR_AFFIX_SUFFIX", "_example")
     bucket: Final = _FakeBucket(_LUNA_V1)
     proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
     bucket.config = {**_LUNA_V2, **bad_setting}
@@ -3759,10 +3762,9 @@ async def test_bucket_config_reload_switches_the_skills_hub_refresh_token(monkey
     ("reloaded_rules", "expected"),
     [
         ([{"suffix": "_example"}, {"prefix": "ext-"}], ("a1", "a1")),
-        ([{"suffix": "os.environ/LPR_AFFIX_SUFFIX"}, {"prefix": "os.environ/LPR_AFFIX_PREFIX"}], ("a1", "a1")),
         (None, ("a1_example", "ext-a1")),
     ],
-    ids=["rule_added", "env_reference_rules_added", "rules_removed"],
+    ids=["rule_added", "rules_removed"],
 )
 @pytest.mark.asyncio
 async def test_bucket_config_reload_maps_user_ids_with_the_reloaded_strip_user_id_affixes(
@@ -3770,8 +3772,6 @@ async def test_bucket_config_reload_maps_user_ids_with_the_reloaded_strip_user_i
     reloaded_rules: list[dict[str, str]] | None,
     expected: tuple[str, str],
 ) -> None:
-    monkeypatch.setenv("LPR_AFFIX_SUFFIX", "_example")
-    monkeypatch.setenv("LPR_AFFIX_PREFIX", "ext-")
     bucket: Final = _FakeBucket({**_LUNA_V1, "general_settings": {"strip_user_id_affixes": [{"suffix": "_example"}]}})
     proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
     bucket.config = {
@@ -5091,12 +5091,19 @@ async def test_load_config_rejects_non_boolean_deny_by_default(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "rules",
-    ["[{suffix: ''}]", "[{suffix: _example, prefix: ext-}]", "[{infix: _example}]", "[_example]"],
-    ids=["empty_affix", "two_keys_in_one_rule", "unknown_key", "bare_text"],
+    [
+        "[{suffix: ''}]",
+        "[{suffix: _example, prefix: ext-}]",
+        "[{infix: _example}]",
+        "[_example]",
+        "[{suffix: os.environ/LPR_AFFIX_SUFFIX}]",
+    ],
+    ids=["empty_affix", "two_keys_in_one_rule", "unknown_key", "bare_text", "env_reference"],
 )
 async def test_load_config_refuses_a_user_id_affix_rule_it_cannot_apply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rules: str
 ):
+    monkeypatch.setenv("LPR_AFFIX_SUFFIX", "_example")
     config_file: Final = tmp_path / "affixes.yaml"
     config_file.write_text(
         f"model_list: []\nlitellm_settings: {{}}\ngeneral_settings:\n  strip_user_id_affixes: {rules}\n"
@@ -5110,20 +5117,11 @@ async def test_load_config_refuses_a_user_id_affix_rule_it_cannot_apply(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("suffix", "prefix"),
-    [("_example", "ext-"), ("os.environ/LPR_AFFIX_SUFFIX", "os.environ/LPR_AFFIX_PREFIX")],
-    ids=["written_out", "env_references"],
-)
-async def test_load_config_strips_the_user_id_affixes_it_loaded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str, prefix: str
-):
-    monkeypatch.setenv("LPR_AFFIX_SUFFIX", "_example")
-    monkeypatch.setenv("LPR_AFFIX_PREFIX", "ext-")
+async def test_load_config_strips_the_user_id_affixes_it_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     config_file: Final = tmp_path / "affixes.yaml"
     config_file.write_text(
         "model_list: []\nlitellm_settings: {}\ngeneral_settings:\n"
-        f"  strip_user_id_affixes:\n    - suffix: {suffix}\n    - prefix: {prefix}\n"
+        "  strip_user_id_affixes:\n    - suffix: _example\n    - prefix: ext-\n"
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)

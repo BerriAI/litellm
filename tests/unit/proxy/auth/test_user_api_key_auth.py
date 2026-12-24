@@ -1545,6 +1545,53 @@ async def test_a_rate_limited_key_owned_by_an_affixed_user_id_is_refused_as_the_
 
 
 @pytest.mark.asyncio
+async def test_a_key_owned_by_an_affixed_user_id_is_not_refused_before_the_body_on_its_stored_owners_team_member_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.caching import DualCache
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.rust_bridge._rust import RustUserIdAffixes
+    from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
+
+    key: Final = "sk-affixed-owner-team-member-limit"
+    stored: Final = UserAPIKeyAuth(
+        token=hash_token(key),
+        api_key=hash_token(key),
+        last_refreshed_at=time.time(),
+        user_id="a1_example",
+        team_id="t1",
+        team_member_rpm_limit=1,
+    )
+    cache: Final = UserApiKeyCache()
+    cache.set_cache(key=AuthObject.virtual_key(hash_token(key)), value=stored)
+    usage: Final = DualCache()
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(usage))
+    mapped_users_call: Final = UserAPIKeyAuth(
+        api_key=hash_token("sk-mapped-user"), user_id="a1", team_id="t1", team_member_rpm_limit=1
+    )
+    await limiter.async_pre_call_hook(mapped_users_call, usage, {"model": "gpt-5.6", "messages": []}, "acompletion")
+    install_rust_auth_stores(monkeypatch)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(proxy_server, "prisma_client", _NoMembershipRowPrisma())
+    monkeypatch.setattr(proxy_server, "general_settings", {"strip_user_id_affixes": [{"suffix": "_example"}]})
+    monkeypatch.setattr(proxy_server.proxy_config, "user_id_affixes", RustUserIdAffixes([{"suffix": "_example"}]))
+    monkeypatch.setattr(
+        proxy_server.proxy_logging_obj,
+        "get_proxy_hook",
+        lambda name: limiter if name == "parallel_request_limiter" else None,
+    )
+    request: Final = StarletteRequest(
+        scope={"type": "http", "method": "POST", "path": "/chat/completions", "headers": []}
+    )
+
+    outcome: Final = await _key_auth_outcome(request, f"Bearer {key}")
+
+    assert not (isinstance(outcome, ProxyException) and outcome.code == "429"), outcome
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "headers"),
     [

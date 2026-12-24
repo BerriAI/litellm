@@ -2583,16 +2583,25 @@ class UserHeaderMapping(LiteLLMPydanticObjectBase):
     }
 
 
+def _written_out_affix(affix: str) -> str:
+    if affix.startswith("os.environ/"):
+        raise ValueError("write each strip_user_id_affixes prefix or suffix out, an os.environ/ reference is not read")
+    return affix
+
+
+UserIdAffixText: TypeAlias = Annotated[str, Field(min_length=1), AfterValidator(_written_out_affix)]
+
+
 class UserIdPrefixRule(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    prefix: Annotated[str, Field(min_length=1)]
+    prefix: UserIdAffixText
 
 
 class UserIdSuffixRule(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    suffix: Annotated[str, Field(min_length=1)]
+    suffix: UserIdAffixText
 
 
 UserMCPManagementMode = Literal["restricted", "view_all"]
@@ -3206,6 +3215,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "id with no user row is still served with its spend charged to that id. A key created for, or a JWT or "
             "assertion sent with, an id SCIM deactivated is still refused, and so is a token exchanged or refreshed "
             "from one, while a key or MCP connection it created as the mapped user keeps working. "
+            "Each prefix or suffix is written out, and an os.environ/ reference in one stops the config from loading. "
             "YAML only, and a value stored in the database is ignored."
         ),
     )
