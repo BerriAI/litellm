@@ -169,8 +169,9 @@ def is_configured_anthropic_name(llm_router: Router, name: str) -> bool:
 @dataclass(frozen=True, slots=True)
 class ClaudeCodeRoutingNames:
     """Existing routes always own their names, including aliases and wildcard routes. A
-    `model_info.anthropic_model_name` the caller's team may use and no route owns stands for the
-    public id of the first deployment in model_list order that sets it."""
+    `model_info.anthropic_model_name` the caller's team may use stands for the public id of the first
+    deployment in model_list order that sets it, unless a model, deployment id, or alias is named the
+    same, since those win over it the way an exact name wins over a wildcard route."""
 
     llm_router: Router | None
     team_id: str | None = None
@@ -182,6 +183,12 @@ class ClaudeCodeRoutingNames:
         return self._routes(name) or self._anthropic_target(name) is not None
 
     def _routes(self, name: str) -> bool:
+        return self._names_exactly(name) or (
+            self.llm_router is not None
+            and bool(self.llm_router.registry().names(name, kind="route_candidates", team_id=self.team_id))
+        )
+
+    def _names_exactly(self, name: str) -> bool:
         if name in litellm.model_alias_map or any(
             isinstance(aliases, Mapping) and name in aliases for aliases in self.alias_maps
         ):
@@ -192,7 +199,8 @@ class ClaudeCodeRoutingNames:
         return (
             name in registry.aliases()  # pyright: ignore[reportUnknownMemberType]  # registry().aliases() is the untyped model_group_alias dict
             or registry.has_deployment(name)
-            or bool(registry.names(name, kind="route_candidates", team_id=self.team_id))
+            or name in registry.names(kind="group_set")
+            or name in registry.names(kind="team_public", team_id=self.team_id)
         )
 
     def _anthropic_target(self, name: str) -> str | None:
@@ -206,7 +214,7 @@ class ClaudeCodeRoutingNames:
 
     def anthropic_group(self, name: str) -> str | None:
         target: Final = self._anthropic_target(name)
-        return None if target is None or self._routes(name) else target
+        return None if target is None or self._names_exactly(name) else target
 
     def _alias_targets(self, name: str) -> tuple[str, ...]:
         router_aliases: Final[object] = None if self.llm_router is None else self.llm_router.registry().aliases()
@@ -215,7 +223,7 @@ class ClaudeCodeRoutingNames:
         return tuple(target for target in targets if target is not None)
 
     def _reaches(self, name: str, group: str) -> bool:
-        if not self._routes(name):
+        if not self._names_exactly(name):
             return self._anthropic_target(name) == group
         targets: Final = self._alias_targets(name)
         return bool(targets) and all(target == group for target in targets)

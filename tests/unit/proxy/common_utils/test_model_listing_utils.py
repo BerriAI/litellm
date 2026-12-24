@@ -296,9 +296,7 @@ def test_a_team_anthropic_name_resolves_only_for_that_team():
     assert claude_code_requested_group("claude-team-sonnet", router, None) is None
 
 
-@pytest.mark.parametrize(
-    "owner", ["deployment", "deployment_id", "router_alias", "hidden_router_alias", "key_alias", "global", "wildcard"]
-)
+@pytest.mark.parametrize("owner", ["deployment", "deployment_id", "router_alias", "hidden_router_alias", "key_alias", "global"])
 def test_a_name_another_route_owns_is_never_reinterpreted_and_the_row_keeps_its_public_id(monkeypatch, owner):
     taken = "claude-sonnet-5-6-eu"
     alias = {taken: "other"}
@@ -306,7 +304,6 @@ def test_a_name_another_route_owns_is_never_reinterpreted_and_the_row_keeps_its_
     owners = {
         "deployment": (_deployment(taken),),
         "deployment_id": (_deployment("other-id-owner", id=taken),),
-        "wildcard": (_deployment("*", model="openai/*"),),
     }
     router_aliases = {"router_alias": alias, "hidden_router_alias": {taken: {"model": "other", "hidden": True}}}
     router = Router(
@@ -317,6 +314,18 @@ def test_a_name_another_route_owns_is_never_reinterpreted_and_the_row_keeps_its_
 
     assert claude_code_requested_group(taken, router, None, maps) is None
     assert ClaudeCodeRoutingNames(router, None, maps).listed_anthropic_names(((SONNET_EU, SONNET_EU),)) == {}
+
+
+@pytest.mark.parametrize("pattern", ["*", "claude-*"])
+def test_a_wildcard_route_that_matches_an_anthropic_name_does_not_take_it(pattern):
+    router = Router(model_list=[_deployment(SONNET_EU, "claude-sonnet-5-6-eu"), _deployment(pattern, model="anthropic/*")])
+    names = ClaudeCodeRoutingNames(router)
+    anthropic_names = names.listed_anthropic_names(((SONNET_EU, SONNET_EU),))
+    view = claude_code_view_ids((_row(SONNET_EU),), CLAUDE_CODE, names, anthropic_names)
+
+    assert dict(anthropic_names) == {SONNET_EU: "claude-sonnet-5-6-eu"}
+    assert claude_code_requested_group("claude-sonnet-5-6-eu", router, None) == SONNET_EU
+    assert claude_code_requested_group(view[SONNET_EU], router, None) == SONNET_EU
 
 
 @pytest.mark.parametrize("target", [SONNET_EU, {"model": SONNET_EU, "hidden": True}], ids=["visible", "hidden"])
