@@ -6417,8 +6417,7 @@ def embedding(
                 litellm_params=litellm_params_dict,
             )
         elif custom_llm_provider in ("github_copilot", "opencode", "opencode_go"):
-            is_github_copilot: Final = custom_llm_provider == "github_copilot"
-            api_key = (api_key or litellm.api_key) if is_github_copilot else api_key
+            api_key = (api_key or litellm.api_key) if custom_llm_provider == "github_copilot" else api_key
             response = base_llm_http_handler.embedding(
                 model=model,
                 input=input,
@@ -6432,7 +6431,7 @@ def embedding(
                 client=client,
                 aembedding=aembedding,
                 litellm_params=litellm_params_dict,
-                headers=None if is_github_copilot else headers or {},
+                headers=None if custom_llm_provider == "github_copilot" else headers or {},
             )
         elif (
             custom_llm_provider == "openai"
