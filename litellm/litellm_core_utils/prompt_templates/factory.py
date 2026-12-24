@@ -5134,7 +5134,14 @@ class BedrockImageProcessor:
     @staticmethod
     def _parse_base64_image(image_url: str) -> tuple[str, str, str]:
         """Parse base64 encoded image data."""
-        image_metadata, img_without_base_64 = image_url.split(",")
+        image_metadata, separator, img_without_base_64 = image_url.partition(",")
+        if not separator or "," in img_without_base_64:
+            raise litellm.BadRequestError(
+                message="Bedrock Converse cannot read this base64 data URL. "
+                "Send it as `data:<media type>;base64,<data>` with no other comma.",
+                model="",
+                llm_provider="bedrock",
+            )
 
         # Extract MIME type using regular expression
         mime_type_match: Final = re.match(r"data:(.*?);base64", image_metadata)

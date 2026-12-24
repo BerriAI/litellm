@@ -5,7 +5,7 @@ from bisect import bisect_left
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import accumulate, chain, repeat
+from itertools import accumulate, chain, repeat, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -653,6 +653,30 @@ def _is_redacted_request(proxy_server_request: Mapping[str, object] | None) -> b
     )
 
 
+def _nested_values(value: object) -> tuple[object, ...]:
+    fields: Final = as_str_mapping(value)
+    if fields is not None:
+        return tuple(fields.values())
+    items: Final = as_object_list(value)
+    return () if items is None else tuple(items)
+
+
+def _is_cut_data_url(value: object) -> bool:
+    return isinstance(value, str) and value.startswith("data:") and LITELLM_TRUNCATED_PAYLOAD_FIELD in value
+
+
+def _holds_cut_data_url(proxy_server_request: Mapping[str, object] | None) -> bool:
+    """Whether a file or image this turn sent was stored cut, so resending it would send broken data."""
+    if proxy_server_request is None:
+        return False
+    levels: Final = accumulate(
+        repeat(None, DEFAULT_MAX_RECURSE_DEPTH),
+        lambda level, _: tuple(chain.from_iterable(map(_nested_values, level))),
+        initial=(_stored_input(proxy_server_request),),
+    )
+    return any(map(_is_cut_data_url, chain.from_iterable(takewhile(bool, levels))))
+
+
 _STORED_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_IDS_ADAPTER: Final = TypeAdapter(list[str])
 
@@ -808,12 +832,13 @@ class ResponsesSessionHandler:
         earlier_instructions: Final = _instruction_items_before(proxy_server_requests, start)
         names_by_turn: Final = _tool_names_by_turn(proxy_server_requests)
         custom_names_by_turn: Final = _custom_tool_names_by_turn(proxy_server_requests)
+        replayed_requests: Final = [
+            _replayed_request(index, proxy_server_requests[index], start, earlier_instructions)
+            for index in range(start.index, replayed_turns)
+        ]
         replayed_history: Final = ResponsesSessionHandler._history_of_turns(
             all_spend_logs[start.index : replayed_turns],
-            [
-                _replayed_request(index, proxy_server_requests[index], start, earlier_instructions)
-                for index in range(start.index, replayed_turns)
-            ],
+            replayed_requests,
             names_by_turn[start.index : replayed_turns],
             item_cache_control,
             tool_call_provider_fields,
@@ -846,6 +871,7 @@ class ResponsesSessionHandler:
             litellm_session_id=None if referenced_turn is None else referenced_turn.get("session_id"),
             instructions=_latest_replayable_instructions(proxy_server_requests),
             replays_redacted_turns=any(map(_is_redacted_request, proxy_server_requests[start.index : replayed_turns])),
+            replays_cut_data_urls=any(map(_holds_cut_data_url, replayed_requests)),
             replayed_replies=_replies_through(start, replayed_turns),
             previous_response_ids=(
                 tuple(

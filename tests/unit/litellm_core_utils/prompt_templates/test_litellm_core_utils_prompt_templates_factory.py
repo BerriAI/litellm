@@ -2530,6 +2530,41 @@ async def test_bedrock_process_image_async_factory():
     assert content_block["document"]["source"] == {"bytes": image_url.partition("base64,")[2]}
 
 
+@pytest.mark.parametrize(
+    "image_url",
+    [
+        "data:text/plain;base64,TGluZSAx... (litellm_truncated skipped 9 chars. Full, untruncated data) ...IGVuZA==",
+        "data:image/png;base64",
+    ],
+    ids=["comma_inside_the_data", "no_comma"],
+)
+def test_bedrock_converse_answers_400_for_a_base64_data_url_it_cannot_split(image_url: str):
+    with respx.mock(assert_all_called=False) as router:
+        bedrock: Final = router.post(url__regex=r"https://bedrock-runtime\..*").mock(
+            return_value=httpx.Response(200, json={})
+        )
+        with pytest.raises(litellm.BadRequestError, match="cannot read this base64 data URL") as refusal:
+            litellm.completion(
+                model="bedrock/converse/us.anthropic.claude-sonnet-5-6",
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "What does this say?"},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                        ],
+                    }
+                ],
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="test-secret-access-key",
+                aws_region_name="us-east-1",
+                num_retries=0,
+            )
+
+    assert refusal.value.status_code == 400
+    assert not bedrock.called
+
+
 def test_unpack_defs_resolves_nested_ref_inside_anyof_items():
     """Ensure unpack_defs correctly resolves $ref inside items within anyOf (Issue #11372)."""
     from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
