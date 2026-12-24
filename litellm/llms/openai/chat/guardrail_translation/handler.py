@@ -302,7 +302,8 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                             message_items,
                             reasoning_texts,
                             guardrailed_texts[len(text_task_mappings) :],
-                            guardrail_to_apply.guardrail_name,
+                            guardrail_to_apply,
+                            cast("dict[str, object]", data),  # cast-ok: the hook's request dict arrives untyped
                         )
 
                 # Step 4: Apply guardrailed tool calls back to messages

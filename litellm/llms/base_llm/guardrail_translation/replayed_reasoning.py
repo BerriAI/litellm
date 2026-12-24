@@ -27,6 +27,7 @@ from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
     from litellm.llms.base_llm.chat.transformation import BaseConfig
     from litellm.types.llms.anthropic import AnthropicMessagesRequest
     from litellm.types.llms.openai import AllMessageValues, ResponseInputParam, ResponsesAPIOptionalRequestParams
@@ -583,14 +584,23 @@ def _write_text(message: object, item: ReplayedReasoningText, text: str) -> bool
     return True
 
 
+UNMASKED_SIGNED_THINKING_NOTE: Final = "mask not applied to signed thinking whose signature a target verifies"
+
+
 def write_back_reasoning_texts(
     messages: Sequence[object],
     scanned: Sequence[ReplayedReasoningText],
     responses: Sequence[str],
-    guardrail_name: str | None,
+    guardrail: "CustomGuardrail",
+    request_data: dict[str, object],  # mutable-ok: guardrail logging information is recorded on the request
 ) -> None:
-    for item, response in zip(scanned, responses, strict=True):
-        if response == item.text:
-            continue
-        if item.signature_checked or not _write_text(messages[item.msg_idx], item, response):
-            raise unappliable_request_rewrite(guardrail_name)
+    rewrites: Final = tuple(
+        (item, response) for item, response in zip(scanned, responses, strict=True) if response != item.text
+    )
+    if any(item.signature_checked for item, _ in rewrites):
+        guardrail.add_standard_logging_guardrail_information_to_request_data(  # pyright: ignore[reportUnknownMemberType]  # it takes the untyped request dict
+            guardrail_json_response=UNMASKED_SIGNED_THINKING_NOTE, request_data=request_data, guardrail_status="success"
+        )
+    for item, response in rewrites:
+        if not item.signature_checked and not _write_text(messages[item.msg_idx], item, response):
+            raise unappliable_request_rewrite(guardrail.guardrail_name)

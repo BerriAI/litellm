@@ -1422,7 +1422,8 @@ class AnthropicMessagesHandler(BaseTranslation):
                         message_items,
                         reasoning_texts,
                         guardrailed_texts[len(scanned) :],
-                        guardrail_to_apply.guardrail_name,
+                        guardrail_to_apply,
+                        request_data or cast("dict[str, object]", data),  # cast-ok: the request dict arrives untyped
                     )
 
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)

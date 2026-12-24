@@ -1872,7 +1872,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         )
         if extracted.reasoning_texts:
             write_back_reasoning_texts(
-                input_data, extracted.reasoning_texts, input_texts[expected:], guardrail_to_apply.guardrail_name
+                input_data, extracted.reasoning_texts, input_texts[expected:], guardrail_to_apply, data
             )
 
     def _extract_guardrail_inputs(

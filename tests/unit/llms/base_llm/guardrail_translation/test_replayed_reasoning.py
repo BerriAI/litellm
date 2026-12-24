@@ -6,9 +6,10 @@ import pytest
 
 import litellm
 from litellm.exceptions import GuardrailRaisedException
-from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import UNMASKED_SIGNED_THINKING_NOTE
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
@@ -128,6 +129,12 @@ def _messages_handler(router: litellm.Router) -> AnthropicMessagesHandler:
 
 def _responses_handler(router: litellm.Router) -> OpenAIResponsesHandler:
     return OpenAIResponsesHandler(deployment_lookup=router.registry, router_settings=router.settings)
+
+
+def _notes_unmasked_signed_thinking(data: dict[str, object]) -> bool:
+    return any(
+        entry.get("guardrail_response") == UNMASKED_SIGNED_THINKING_NOTE for entry in guardrail_log_entries(data)
+    )
 
 
 def _with_canary_masked(value: dict[str, object]) -> dict[str, object]:
@@ -459,18 +466,47 @@ async def test_a_masking_guardrail_rewrites_signed_thinking_no_target_verifies(t
 
 
 @pytest.mark.asyncio
-async def test_a_masking_guardrail_rejects_a_rewrite_of_signed_thinking_some_target_verifies(
-    targets: litellm.Router,
+@pytest.mark.parametrize(
+    ("model_group", "router_settings", "request_params"),
+    [
+        ("claude-or-kimi", {}, {}),
+        ("claude", {}, {"fallbacks": ["kimi-anthropic"]}),
+        ("claude", {"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {}),
+    ],
+)
+async def test_chat_leaves_signed_thinking_a_target_verifies_as_sent_and_notes_the_skipped_mask(
+    model_group: str, router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
 ) -> None:
     signed_turn: Final = {
         "role": "assistant",
         "content": [{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}, {"type": "text", "text": "ok"}],
     }
-    data: Final = _chat_request("claude-or-kimi", deepcopy(signed_turn))
+    data: Final = _chat_request(model_group, deepcopy(signed_turn), **request_params)
+    guardrail: Final = CanaryMaskingGuardrail()
 
-    with pytest.raises(UnappliableRequestRewrite):
-        await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+    await _chat_handler(_router(**router_settings) if router_settings else targets).process_input_messages(
+        data=data, guardrail_to_apply=guardrail
+    )
+
     assert data["messages"][1] == signed_turn
+    assert guardrail.saw_canary()
+    assert _notes_unmasked_signed_thinking(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_params"),
+    [({}, {"fallbacks": ["kimi-anthropic"]}), ({"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {})],
+)
+async def test_a_blocking_guardrail_still_blocks_claude_signed_thinking_a_fallback_would_forward(
+    router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
+) -> None:
+    signed_turn: Final = _turn(thinking_blocks=[{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}])
+
+    with pytest.raises(GuardrailRaisedException):
+        await _chat_handler(_router(**router_settings) if router_settings else targets).process_input_messages(
+            data=_chat_request("claude", signed_turn, **request_params), guardrail_to_apply=CanaryBlockingGuardrail()
+        )
 
 
 REPLAYED_REASONING_FIELDS: Final = _turn(
@@ -598,13 +634,47 @@ async def test_messages_masks_signed_thinking_for_a_target_that_never_checks_the
 
 
 @pytest.mark.asyncio
-async def test_messages_rejects_a_rewrite_of_signed_thinking_some_target_verifies(targets: litellm.Router) -> None:
+@pytest.mark.parametrize(
+    ("model_group", "router_settings", "request_params"),
+    [
+        ("claude-or-kimi", {}, {}),
+        ("claude", {}, {"fallbacks": ["kimi-anthropic"]}),
+        ("claude", {"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {}),
+    ],
+)
+async def test_messages_leaves_signed_thinking_a_target_verifies_as_sent_and_notes_the_skipped_mask(
+    model_group: str, router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
+) -> None:
     signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
-    data: Final = _messages_request("claude-or-kimi", dict(signed_block))
+    data: Final = {**_messages_request(model_group, dict(signed_block)), **request_params}
+    router: Final = _router(**router_settings) if router_settings else targets
 
-    with pytest.raises(UnappliableRequestRewrite):
-        await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+    await AnthropicMessagesHandler(
+        deployment_lookup=router.registry, router_settings=router.settings
+    ).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
     assert data["messages"][1]["content"][0] == signed_block
+    assert _notes_unmasked_signed_thinking(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_params"),
+    [({}, {"fallbacks": ["kimi-anthropic"]}), ({"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {})],
+)
+async def test_messages_still_blocks_claude_signed_thinking_a_fallback_would_forward(
+    router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
+) -> None:
+    signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
+    router: Final = _router(**router_settings) if router_settings else targets
+
+    with pytest.raises(GuardrailRaisedException):
+        await AnthropicMessagesHandler(
+            deployment_lookup=router.registry, router_settings=router.settings
+        ).process_input_messages(
+            data={**_messages_request("claude", dict(signed_block)), **request_params},
+            guardrail_to_apply=CanaryBlockingGuardrail(),
+        )
 
 
 @pytest.mark.asyncio
@@ -712,12 +782,15 @@ async def test_responses_masks_minted_thinking_for_a_target_that_never_checks_th
 
 
 @pytest.mark.asyncio
-async def test_responses_rejects_a_rewrite_of_minted_thinking_some_target_verifies(targets: litellm.Router) -> None:
+async def test_responses_leaves_minted_thinking_a_target_verifies_as_sent_and_notes_the_skipped_mask(
+    targets: litellm.Router,
+) -> None:
     data: Final = _responses_request("claude-or-kimi", _minted_item(f"Plan {CANARY}"))
 
-    with pytest.raises(UnappliableRequestRewrite):
-        await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
     assert data["input"][1] == _minted_item(f"Plan {CANARY}")
+    assert _notes_unmasked_signed_thinking(data)
 
 
 @pytest.mark.asyncio
