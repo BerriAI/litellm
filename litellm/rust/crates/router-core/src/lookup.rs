@@ -407,9 +407,10 @@ impl<'a> Lookup<'a> {
         rows
     }
 
-    /// `_get_wildcard_deployments`: the global router's routes for the requests, then the team's.
+    /// `_get_wildcard_deployments`: the global router's routes for the requests the team may
+    /// use (every route without a team), then the team's own.
     fn wildcard(&self, name: &str, team_id: Option<&str>, requests: &[String]) -> Vec<Row> {
-        let route = |router: &crate::host_index::PatternRouter| -> Vec<Value> {
+        let route = |router: &crate::host_index::PatternRouter| -> Vec<Row> {
             requests
                 .iter()
                 .find_map(|request| {
@@ -418,20 +419,24 @@ impl<'a> Lookup<'a> {
                         .filter(|routed| !routed.is_empty())
                 })
                 .unwrap_or_default()
+                .into_iter()
+                .map(|entry| Row::Pattern {
+                    entry,
+                    name: name.to_owned(),
+                })
+                .collect()
         };
-        let mut routed = route(&self.host.patterns);
-        if let Some(team) = team_id
-            && let Some((_, router)) = self.host.team_patterns.iter().find(|(t, _)| t == team)
-        {
-            routed.extend(route(router));
-        }
-        routed
-            .into_iter()
-            .map(|entry| Row::Pattern {
-                entry,
-                name: name.to_owned(),
-            })
-            .collect()
+        let global = route(&self.host.patterns).into_iter().filter(|row| {
+            team_id.is_none()
+                || self
+                    .row_view(row)
+                    .is_some_and(|view| usable_by_team(&view, team_id))
+        });
+        let team_owned = team_id
+            .and_then(|team| self.host.team_patterns.iter().find(|(t, _)| t == team))
+            .map(|(_, router)| route(router))
+            .unwrap_or_default();
+        global.chain(team_owned).collect()
     }
 
     pub fn has_team_wildcards(&self, team_id: &str) -> bool {
@@ -769,6 +774,9 @@ fn empty() -> &'static Map<String, Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use rstest::{fixture, rstest};
     use serde_json::json;
 
     use super::*;
@@ -918,6 +926,54 @@ mod tests {
         assert_eq!(
             lookup.access_groups(None, None, None, &scope).unwrap(),
             vec![("g1".to_owned(), vec!["fast".to_owned(), "gpt".to_owned()])]
+        );
+    }
+
+    #[fixture]
+    fn config_wildcards() -> Registry {
+        let wildcard = |id: &str, info: Value| {
+            let mut info = info.as_object().cloned().unwrap_or_default();
+            info.insert("id".to_owned(), json!(id));
+            json!({"model_name": "vendor/*", "litellm_params": {"model": "openai/*"}, "model_info": info})
+        };
+        registry(json!([
+            wildcard(
+                "x",
+                json!({"team_id": "team-x", "access_groups": ["x-tag"]})
+            ),
+            wildcard(
+                "y",
+                json!({"team_id": "team-y", "access_groups": ["y-tag"]})
+            ),
+            wildcard("open", json!({"access_groups": ["open-tag"]})),
+        ]))
+    }
+
+    #[rstest]
+    #[case::owning_team(Some("team-x"), &["x-tag", "open-tag"])]
+    #[case::team_owning_none(Some("team-z"), &["open-tag"])]
+    #[case::no_team(None, &["x-tag", "y-tag", "open-tag"])]
+    fn a_teams_access_groups_read_only_the_config_wildcards_the_team_may_use(
+        config_wildcards: Registry,
+        #[case] team: Option<&str>,
+        #[case] expected: &[&str],
+    ) {
+        let lookup = Lookup::new(&config_wildcards);
+        let scope = ListScope {
+            aliases: Vec::new(),
+            groups: Vec::new(),
+            wildcard: vec!["vendor/m".to_owned()],
+            only: None,
+        };
+        let groups: BTreeSet<String> = lookup
+            .access_groups(Some("vendor/m"), None, team, &scope)
+            .unwrap()
+            .into_iter()
+            .map(|(group, _)| group)
+            .collect();
+        assert_eq!(
+            groups,
+            expected.iter().map(|group| (*group).to_owned()).collect()
         );
     }
 }
