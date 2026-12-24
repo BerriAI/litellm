@@ -1821,14 +1821,20 @@ async def test_tool_call_streamed_with_a_split_id_finishes_on_an_item_the_client
 
     events: Final = await _collect_events(iterator, sync_mode)
 
-    opened_item_ids: Final = [
-        event.item.id
+    opened_item_positions: Final = {
+        event.item.id: event.output_index
         for event in events
         if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
         and getattr(event.item, "type", None) == "function_call"
-    ]
+    }
+    opened_item_ids: Final = list(opened_item_positions)
     finished_calls: Final = [
-        (event.item.id in opened_item_ids, event.item.call_id, event.item.name, event.item.arguments)
+        (
+            opened_item_positions.get(event.item.id) == event.output_index,
+            event.item.call_id,
+            event.item.name,
+            event.item.arguments,
+        )
         for event in events
         if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
         and getattr(event.item, "type", None) == "function_call"

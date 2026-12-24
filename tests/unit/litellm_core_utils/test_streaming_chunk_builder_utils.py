@@ -1957,6 +1957,58 @@ def test_get_combined_tool_content_keeps_the_latest_id_when_it_changes_after_the
     ]
 
 
+def test_get_combined_tool_content_keeps_an_id_that_arrives_alone_after_the_arguments_started() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {"index": 0, "id": "call_minted_1", "function": {"name": "get_weather", "arguments": '{"city": "'}},
+            {"index": 0, "id": "call_minted_2", "function": {"arguments": 'Paris"}'}},
+            {"index": 0, "id": "chatcmpl-tool-final", "function": {"arguments": ""}},
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.function.name, tool_call.function.arguments) for tool_call in combined] == [
+        ("chatcmpl-tool-final", "get_weather", '{"city": "Paris"}')
+    ]
+
+
+def test_get_combined_tool_content_joins_the_id_pieces_of_a_new_call_that_reuses_an_index_after_arguments() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {"index": 0, "id": "call_paris", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}},
+            {"index": 0, "id": "call_", "function": {"name": "get_local_time", "arguments": ""}},
+            {"index": 0, "id": "rome", "function": {"arguments": ""}},
+            {"index": 0, "function": {"arguments": '{"city": "Rome"}'}},
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.function.name) for tool_call in combined] == [("call_rome", "get_local_time")]
+
+
+def test_get_combined_tool_content_joins_an_id_whose_name_arrives_with_its_second_piece() -> None:
+    processor: Final = ChunkProcessor.__new__(ChunkProcessor)
+    chunks: Final = [
+        _tool_call_delta_chunk(tool_call)
+        for tool_call in (
+            {"index": 0, "id": "call_", "function": {"arguments": ""}},
+            {"index": 0, "id": "9f2c", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}},
+        )
+    ]
+
+    combined: Final = processor.get_combined_tool_content(chunks)
+
+    assert [(tool_call.id, tool_call.function.name, tool_call.function.arguments) for tool_call in combined] == [
+        ("call_9f2c", "get_weather", '{"city": "Paris"}')
+    ]
+
+
 def test_get_combined_tool_content_keeps_the_last_call_when_an_upstream_reuses_an_index_after_its_arguments() -> None:
     processor: Final = ChunkProcessor.__new__(ChunkProcessor)
     chunks: Final = [
