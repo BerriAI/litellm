@@ -3,6 +3,7 @@ import copy
 import json
 import sys
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -109,12 +110,19 @@ async def _timed_out_in_a_decorated_read() -> None:
     await bounded_db_lookup(asyncio.Event().wait(), name="user", deadline_seconds=0.01)
 
 
+async def _timed_out_again_after_a_swallowed_timeout() -> None:
+    with suppress(DBLookupDeadlineExceeded):
+        await _timed_out_in_a_decorated_read()
+    await _timed_out_in_a_decorated_read()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "read",
     [
         pytest.param(_timed_out_in_a_span, id="db_span"),
         pytest.param(_timed_out_in_a_decorated_read, id="log_db_metrics"),
+        pytest.param(_timed_out_again_after_a_swallowed_timeout, id="second-read-of-one-request"),
     ],
 )
 async def test_a_lookup_timeout_let_through_as_db_unavailable_is_counted_once_as_get_key_object(
