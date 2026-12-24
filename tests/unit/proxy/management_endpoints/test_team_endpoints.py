@@ -1070,9 +1070,8 @@ async def test_team_update_object_permissions_existing_permission(monkeypatch):
     assert result["object_permission_id"] == "existing_perm_id_123"
 
     # Verify database operations were called correctly
-    mock_prisma_client.db.litellm_objectpermissiontable.find_unique.assert_called_once_with(
-        where={"object_permission_id": "existing_perm_id_123"}
-    )
+    read: Final = call(where={"object_permission_id": "existing_perm_id_123"})
+    assert mock_prisma_client.db.litellm_objectpermissiontable.find_unique.await_args_list == [read, read]
     mock_prisma_client.db.litellm_objectpermissiontable.upsert.assert_called_once()
 
 
@@ -1168,9 +1167,8 @@ async def test_team_update_object_permissions_missing_permission_record(monkeypa
     assert result["object_permission_id"] == "missing_perm_id_789"
 
     # Verify find_unique was called with the missing permission ID
-    mock_prisma_client.db.litellm_objectpermissiontable.find_unique.assert_called_once_with(
-        where={"object_permission_id": "missing_perm_id_789"}
-    )
+    read: Final = call(where={"object_permission_id": "missing_perm_id_789"})
+    assert mock_prisma_client.db.litellm_objectpermissiontable.find_unique.await_args_list == [read, read]
 
     # Verify upsert was called to create new record
     mock_prisma_client.db.litellm_objectpermissiontable.upsert.assert_called_once()
