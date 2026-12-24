@@ -119,6 +119,7 @@ from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     CallTypes,
+    ChoiceLogprobs,
     CostBreakdown,
     Delta,
     GenericStreamingChunk,
@@ -129,6 +130,7 @@ from litellm.types.utils import (
     LiteLLMRealtimeStreamLoggingObject,
     ModelResponse,
     ModelResponseStream,
+    RebuiltStreamLogprobs,
     StandardCallbackDynamicParams,
     StandardLoggingHiddenParams,
     StandardLoggingMetadata,
@@ -6486,6 +6488,7 @@ async def _log_through_a_logging_only_guardrail(
     reply: str = _REPLY_WITH_PHONE,
     served_reply: str | None = None,
     prompt_content: object = _PROMPT_WITH_PHONE,
+    reply_logprobs: ChoiceLogprobs | None = None,
 ) -> tuple[_LoggedSuccess, ModelResponse]:
     from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
 
@@ -6504,6 +6507,7 @@ async def _log_through_a_logging_only_guardrail(
 
     callbacks: Final[list[str | Callable[..., object] | CustomLogger]] = [guardrail, RecordingLogger()]
     client_response: Final = _chat_reply(reply)
+    client_response.choices[0].logprobs = reply_logprobs
     logging_obj: Final = LitellmLogging(
         model="gpt-4o",
         messages=[{"role": "user", "content": prompt_content}],
@@ -6579,6 +6583,37 @@ async def test_a_logging_only_guardrail_that_masks_nothing_leaves_the_standard_l
 
     assert logged.standard_logging_object["messages"] == [{"role": "user", "content": _PROMPT_WITH_PHONE}]
     assert _reply_text(logged.standard_logging_object["response"]) == served_reply
+
+
+_REPLY_TOKENS_SPELLING_THE_PHONE: Final = ("Your phone number is ", "(212) 555", "-0187")
+
+
+def _logged_logprob_tokens(response: object) -> object:
+    logprobs: Final = ModelResponse.model_validate(response).choices[0].model_dump().get("logprobs")
+    return None if logprobs is None else [entry["token"] for entry in logprobs["content"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize("masks", [True, False])
+async def test_a_logging_only_guardrail_logs_a_rebuilt_streams_logprobs_only_when_it_masks_none_of_the_reply(
+    is_async: bool, masks: bool
+) -> None:
+    rebuilt_logprobs: Final = RebuiltStreamLogprobs(
+        content=[
+            {"token": token, "logprob": -0.1, "bytes": None, "top_logprobs": []}
+            for token in _REPLY_TOKENS_SPELLING_THE_PHONE
+        ]
+    )
+
+    logged, client_response = await _log_through_a_logging_only_guardrail(
+        is_async, True, _phone_masking_guardrail(masks), reply_logprobs=rebuilt_logprobs
+    )
+
+    expected: Final = None if masks else list(_REPLY_TOKENS_SPELLING_THE_PHONE)
+    assert _logged_logprob_tokens(logged.response_obj) == expected
+    assert _logged_logprob_tokens(logged.standard_logging_object["response"]) == expected
+    assert client_response.choices[0].logprobs is rebuilt_logprobs
 
 
 @pytest.mark.asyncio
