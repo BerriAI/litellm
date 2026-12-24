@@ -547,8 +547,10 @@ pub(crate) fn with_logged_tools(
 }
 
 fn drop_resumption_without_beta(body: &mut Body, betas: &[String]) {
-    let resumption = AnthropicBeta::Resumption20261008;
-    if betas.iter().any(|beta| beta == resumption.as_str()) {
+    if betas
+        .iter()
+        .any(|beta| beta == AnthropicBeta::Resumption20261008.as_str())
+    {
         return;
     }
     body.shift_remove("resumption");

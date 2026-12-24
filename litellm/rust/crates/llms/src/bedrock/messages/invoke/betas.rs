@@ -18,6 +18,7 @@ use super::request::{Body, InvokeRequestSettings};
 const PER_TURN_CONTROL: &str = "per-turn-control-2026-07-01";
 const SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
 const DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
+const RESUMPTION: &str = "resumption-2026-10-08";
 const TOOL_SEARCH_TOOL: &str = "tool-search-tool-2025-10-19";
 const ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
 const TOOL_EXAMPLES: &str = "tool-examples-2025-10-29";
@@ -55,12 +56,24 @@ fn on_provider(beta: &str, provider: BetaProvider) -> Option<String> {
 /// Port of Python's `model_specific_anthropic_betas`.
 fn model_specific_anthropic_betas(
     capabilities: &MessagesModelCapabilities,
+    provider: BetaProvider,
 ) -> BTreeSet<&'static str> {
-    if capabilities.bedrock.supports_per_turn_control {
-        BTreeSet::from([PER_TURN_CONTROL])
-    } else {
-        BTreeSet::new()
-    }
+    [
+        capabilities
+            .bedrock
+            .supports_per_turn_control
+            .then_some(PER_TURN_CONTROL),
+        serves_resumption(capabilities, provider).then_some(RESUMPTION),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The resumption beta is a per-model capability on Bedrock InvokeModel only; Mantle follows its
+/// beta map column.
+fn serves_resumption(capabilities: &MessagesModelCapabilities, provider: BetaProvider) -> bool {
+    provider == BetaProvider::Bedrock && capabilities.bedrock.supports_resumption
 }
 
 fn header_value<'a>(headers: &'a Headers, name: &str) -> Option<&'a str> {
@@ -358,7 +371,7 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
     settings: &InvokeRequestSettings,
 ) -> Result<(Vec<String>, Headers), Error> {
     let capabilities = &context.thinking.capabilities;
-    let keep = model_specific_anthropic_betas(capabilities);
+    let keep = model_specific_anthropic_betas(capabilities, settings.beta_headers_provider);
     let headers = if settings.filters_caller_betas {
         update_headers_with_filtered_beta(headers, &keep)
     } else {
@@ -410,10 +423,9 @@ pub(super) fn get_bedrock_invoke_anthropic_beta_headers(
         betas.insert(TOOL_EXAMPLES.into());
     }
     let model_supported = user.iter().filter(|beta| keep.contains(beta.as_str()));
-    let resumption = AnthropicBeta::Resumption20261008.to_string();
-    let served_resumption = (capabilities.bedrock.supports_resumption
-        && betas.contains(&resumption))
-    .then_some(resumption);
+    let served_resumption = (serves_resumption(capabilities, settings.beta_headers_provider)
+        && betas.contains(RESUMPTION))
+    .then(|| RESUMPTION.to_string());
     let filtered: BTreeSet<String> = betas
         .iter()
         .filter_map(|beta| on_provider(beta, settings.beta_headers_provider))

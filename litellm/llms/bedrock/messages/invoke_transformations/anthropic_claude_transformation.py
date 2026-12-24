@@ -129,19 +129,27 @@ class AmazonAnthropicClaudeMessagesConfig(
             model, litellm_params
         )
 
-    @staticmethod
-    def _serves_resumption(model: str, litellm_params: GenericLiteLLMParams) -> bool:
-        return bedrock_supports_resumption(
+    def _serves_resumption(self, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        return self.beta_headers_provider == "bedrock" and bedrock_supports_resumption(
             bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
             _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
         )
 
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
-        if bedrock_supports_per_turn_control(
+        per_turn_control: Final = bedrock_supports_per_turn_control(
             model, _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
-        ):
-            return frozenset({ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value})
-        return frozenset()
+        )
+        return frozenset(
+            beta
+            for beta, served in (
+                (ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value, per_turn_control),
+                (
+                    ANTHROPIC_BETA_HEADER_VALUES.RESUMPTION_2026_10_08.value,
+                    self._serves_resumption(model, litellm_params),
+                ),
+            )
+            if served
+        )
 
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
 
