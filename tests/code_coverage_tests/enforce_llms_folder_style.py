@@ -19,6 +19,7 @@ SEARCH_PROVIDERS = [
     "searchapi",
     "serper",
     "seltz",
+    "octen",
     "apiserpent",
     "tinyfish",
     "nimble",

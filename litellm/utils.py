@@ -12887,6 +12887,7 @@ class ProviderConfigManager:
         from litellm.llms.linkup.search.transformation import LinkupSearchConfig
         from litellm.llms.litellm_proxy.search.transformation import LiteLLMProxySearchConfig
         from litellm.llms.nimble.search.transformation import NimbleSearchConfig
+        from litellm.llms.octen.search.transformation import OctenSearchConfig
         from litellm.llms.parallel_ai.search.transformation import (
             ParallelAISearchConfig,
         )
@@ -12917,6 +12918,7 @@ class ProviderConfigManager:
             SearchProviders.SEARCHAPI: SearchAPIConfig,
             SearchProviders.SERPER: SerperSearchConfig,
             SearchProviders.SELTZ: SeltzSearchConfig,
+            SearchProviders.OCTEN: OctenSearchConfig,
             SearchProviders.YOU_COM: YouComSearchConfig,
             SearchProviders.APISERPENT: APISerpentSearchConfig,
             SearchProviders.TINYFISH: TinyfishSearchConfig,
