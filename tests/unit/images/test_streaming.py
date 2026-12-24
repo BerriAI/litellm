@@ -92,6 +92,7 @@ def _provider(respx_mock: respx.MockRouter, kind: str, streamed_body: bytes | No
 class _Outcomes:
     def __init__(self) -> None:
         self.logged: Queue[tuple[str, object]] = Queue()
+        self.responses: Queue[object] = Queue()
 
     async def next_outcome(self) -> tuple[str, object]:
         for _ in range(1000):
@@ -100,6 +101,14 @@ class _Outcomes:
             except Empty:
                 await asyncio.sleep(0.01)
         raise AssertionError("the call was never logged")
+
+    async def next_logged_response(self) -> object:
+        for _ in range(1000):
+            try:
+                return self.responses.get_nowait()
+            except Empty:
+                await asyncio.sleep(0.01)
+        raise AssertionError("no success callback received a response")
 
     async def has_no_more(self) -> bool:
         await asyncio.sleep(0.2)
@@ -118,6 +127,7 @@ class _SyncCallLogger(CustomLogger):
     ) -> None:
         if kwargs.get("call_type") in ("image_generation", "image_edit"):
             self.outcomes.logged.put(("success", kwargs.get("response_cost")))
+            self.outcomes.responses.put(response_obj)
 
     def log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
@@ -135,6 +145,7 @@ class _AsyncCallLogger(CustomLogger):
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         self.outcomes.logged.put(("success", kwargs.get("response_cost")))
+        self.outcomes.responses.put(response_obj)
 
     async def async_log_failure_event(
         self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
@@ -197,6 +208,27 @@ async def test_stream_true_yields_the_provider_events_and_bills_like_the_unstrea
     assert unstreamed_outcome[0] == "success" and unstreamed_outcome[1] > 0
     assert streamed_outcome == unstreamed_outcome
     assert await outcomes.has_no_more()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("kind", KINDS)
+async def test_turn_off_message_logging_keeps_a_streamed_image_out_of_success_callbacks(
+    respx_mock: respx.MockRouter, outcomes: _Outcomes, monkeypatch: pytest.MonkeyPatch, kind: str, is_async: bool
+) -> None:
+    prefix: Final = ROUTES[kind].event_prefix
+    _provider(respx_mock, kind, _partial(prefix) + _completed(prefix))
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+
+    events: Final = await _events(await _settled(_call(kind, is_async, stream=True, partial_images=1)))
+    status, cost = await outcomes.next_outcome()
+    logged: Final = await outcomes.next_logged_response()
+
+    assert events[-1].b64_json == FINAL_IMAGE
+    assert status == "success" and cost > 0
+    assert isinstance(logged, ImageResponse)
+    assert FINAL_IMAGE not in logged.model_dump_json()
+    assert logged.model_dump()["usage"]["output_tokens"] == USAGE["output_tokens"]
 
 
 @pytest.mark.asyncio
