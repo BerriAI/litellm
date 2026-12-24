@@ -279,6 +279,7 @@ def _is_mergeable_client_metadata(key: str, value: object) -> bool:
             "used_client_oauth_token",
             "claude_subscription_usage",
             "routing_decision",
+            "headers",
             SESSION_ID_INHERITED_METADATA_KEY,
         )
         and (key != "model_info" or isinstance(value, Mapping))

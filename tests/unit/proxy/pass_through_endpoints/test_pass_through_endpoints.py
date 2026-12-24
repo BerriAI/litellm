@@ -6788,6 +6788,7 @@ class _PassThroughHookView:
     pre_call_metadata: Mapping[str, object]
     post_call_context: object
     post_call_metadata: Mapping[str, object]
+    logged_metadata: Mapping[str, object]
     upstream_body: Mapping[str, object]
 
 
@@ -6804,6 +6805,11 @@ async def _send_through_pass_through(
             context["headers"]["hl-roundtrip-id"] = "stamped-by-pre-call"
         pre_call_data.append(copy.copy(kwargs["data"]))
         return kwargs["data"]
+
+    def logged_metadata() -> Mapping[str, object]:
+        logging_obj: Final = pre_call_data[0]["litellm_logging_obj"]
+        assert isinstance(logging_obj, LiteLLMLoggingObj)
+        return dict(logging_obj.model_call_details["litellm_params"]["metadata"])
 
     def capture_post_call_context(**kwargs: dict[str, object]) -> object:
         post_call_data.append(copy.copy(kwargs["data"]))
@@ -6837,6 +6843,7 @@ async def _send_through_pass_through(
         pre_call_metadata=dict(pre_call_data[0].get("metadata") or {}),
         post_call_context=post_call_data[0].get("proxy_server_request"),
         post_call_metadata=dict(post_call_data[0].get("metadata") or {}),
+        logged_metadata=logged_metadata(),
         upstream_body=json.loads(upstream_bodies[0]),
     )
 
@@ -6884,6 +6891,8 @@ async def test_pass_through_pre_call_hook_sees_the_real_request_which_never_goes
     assert view.pre_call_metadata["headers"] == hook_context["headers"]
     assert view.post_call_metadata["headers"] == hook_context["headers"]
     assert view.pre_call_metadata.get("tag") == ("keep" if client_sent_context else None)
+    assert "headers" not in view.logged_metadata
+    assert view.logged_metadata.get("tag") == ("keep" if client_sent_context else None)
     client_value_forwarded: Final = client_sent_context and not strip_litellm_params
     assert view.upstream_body.get("proxy_server_request") == (forged if client_value_forwarded else None)
     assert view.upstream_body.get("metadata") == (client_metadata if client_value_forwarded else None)
