@@ -53,6 +53,7 @@ from litellm.types.proxy.guardrails.guardrail_hooks.ovalix import (
 from litellm.types.proxy.guardrails.guardrail_hooks.promptguard import (
     PromptGuardConfigModel,
 )
+from litellm.types.proxy.guardrails.guardrail_hooks.allius import AlliusGuardrailConfigModel
 from litellm.types.proxy.guardrails.guardrail_hooks.qohash import (
     QostodianNexusConfigModel,
 )
@@ -165,6 +166,7 @@ class SupportedGuardrailIntegrations(Enum):
     DECISION_MODEL = "decision_model"
     COLLIEAI = "collieai"
     REALMLABS = "realmlabs"
+    ALLIUS = "allius"
 
 
 class Role(Enum):
@@ -1472,6 +1474,7 @@ class LitellmParams(  # pyright: ignore[reportIncompatibleVariableOverride]  # o
     RecoConfigModel,
     Agent365GuardrailConfigModel,
     WingbackGuardrailConfigModel,
+    AlliusGuardrailConfigModel,
 ):
     guardrail: str = Field(description="The type of guardrail integration to use")
     decision_model: str | None = Field(
