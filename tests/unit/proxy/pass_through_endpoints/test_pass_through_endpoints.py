@@ -1298,6 +1298,49 @@ async def test_sync_keeps_serving_a_broken_route_beside_a_working_route_on_the_s
 
 
 @pytest.mark.asyncio
+async def test_sync_serves_a_working_replacement_ahead_of_the_kept_version_of_a_broken_route_on_its_methods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+
+    from litellm.proxy import proxy_server
+
+    saved_registry: Final = dict(_registered_pass_through_routes)
+    try:
+        _registered_pass_through_routes.clear()
+        monkeypatch.setattr(proxy_server, "app", FastAPI())
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+        monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+        await initialize_pass_through_endpoints(
+            [{"path": "/sync-overlap", "target": "http://old.test", "methods": ["GET", "POST"]}]
+        )
+
+        await initialize_pass_through_endpoints(
+            [
+                {
+                    "path": "/sync-overlap",
+                    "target": "http://broken.test",
+                    "methods": ["GET"],
+                    "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"},
+                },
+                {"path": "/sync-overlap", "target": "http://new.test", "methods": ["POST"]},
+            ]
+        )
+
+        targets: Final = [
+            (InitPassThroughEndpointHelpers.get_registered_pass_through_route("/sync-overlap", method) or {})
+            .get("passthrough_params", {})
+            .get("target")
+            for method in ("GET", "POST")
+        ]
+        assert targets == ["http://old.test", "http://new.test"]
+    finally:
+        _registered_pass_through_routes.clear()
+        _registered_pass_through_routes.update(saved_registry)
+
+
+@pytest.mark.asyncio
 async def test_sync_does_not_grow_the_registry_when_a_broken_route_shares_its_path_with_a_working_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -7563,6 +7563,48 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_auth_on_a_route_wh
     assert (auth_off_after_failed_save, auth_off_after_working_save) == ([False, True], True)
 
 
+@pytest.mark.asyncio
+async def test_ProxyConfig_serve_pass_through_endpoints_keeps_a_public_method_open_beside_a_failed_private_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from starlette.requests import Request
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.auth_utils import pass_through_request_is_open
+    from litellm.proxy.pass_through_endpoints import pass_through_endpoints
+
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    monkeypatch.setattr(proxy_server, "app", FastAPI())
+    monkeypatch.setattr(proxy_server, "config_passthrough_endpoints", None)
+    monkeypatch.setattr(pass_through_endpoints, "_registered_pass_through_routes", dict())
+    pc: Final = ProxyConfig()
+    monkeypatch.setattr(proxy_server, "general_settings", pc.settings)
+    reads: Final[dict[str, JsonValue]] = {
+        "path": "/split",
+        "target": "http://upstream.test",
+        "methods": ["GET"],
+        "auth": True,
+    }
+    writes: Final[dict[str, JsonValue]] = {**reads, "methods": ["POST"], "auth": False}
+
+    await pc.serve_pass_through_endpoints([reads, writes])
+    await pc.serve_pass_through_endpoints(
+        [{**reads, "auth": False, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}, writes]
+    )
+
+    is_open: Final = [
+        pass_through_request_is_open(
+            pc.settings["pass_through_endpoints"],
+            "/split",
+            Request(scope={"type": "http", "method": method, "path": "/split", "headers": []}),
+            default_auth=False,
+        )
+        for method in ("GET", "POST")
+    ]
+    assert is_open == [False, True]
+
+
 # ---------------------------------------------------------------------------
 # ProxyConfig._update_general_settings
 # ---------------------------------------------------------------------------

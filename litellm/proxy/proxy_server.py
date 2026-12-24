@@ -6234,11 +6234,30 @@ def _with_config_file_pass_through_endpoints(
     )
 
 
-def _requiring_auth_on(
-    endpoints: Sequence[SettingsJsonValue], paths: frozenset[str | None]
+_PASS_THROUGH_DEFAULT_METHODS: Final = ("GET", "POST", "PUT", "DELETE", "PATCH")
+
+
+def _serves_with_auth(endpoint: Mapping[str, SettingsJsonValue]) -> bool:
+    path: Final = endpoint.get("path")
+    methods: Final = endpoint.get("methods")
+    return isinstance(path, str) and InitPassThroughEndpointHelpers.serves_with_auth(
+        path,
+        [str(method) for method in methods]
+        if isinstance(methods, (list, tuple)) and methods
+        else _PASS_THROUGH_DEFAULT_METHODS,
+    )
+
+
+def _requiring_auth_where_served_with_auth(
+    endpoints: Sequence[SettingsJsonValue], paths: frozenset[object] | None = None
 ) -> tuple[SettingsJsonValue, ...]:
+    """``endpoints`` with auth on wherever the route now serving the entry's path and methods requires it."""
     return tuple(
-        {**endpoint, "auth": True} if isinstance(endpoint, dict) and endpoint.get("path") in paths else endpoint
+        {**endpoint, "auth": True}
+        if isinstance(endpoint, dict)
+        and (paths is None or endpoint.get("path") in paths)
+        and _serves_with_auth(endpoint)
+        else endpoint
         for endpoint in endpoints
     )
 
@@ -9206,18 +9225,13 @@ class ProxyConfig:
 
     async def serve_pass_through_endpoints(self, db_endpoints: Sequence[SettingsJsonValue]) -> None:
         # A route still serving its last working version keeps requiring auth, whatever the save that failed says
-        self._publish_pass_through_endpoints(
-            _requiring_auth_on(db_endpoints, InitPassThroughEndpointHelpers.auth_enforced_paths())
-        )
+        self._publish_pass_through_endpoints(_requiring_auth_where_served_with_auth(db_endpoints))
         failures: Final = await initialize_pass_through_endpoints(
             pass_through_endpoints=_ENDPOINT_DICTS.validate_python(db_endpoints)
         )
         _log_pass_through_route_failures(failures)
         self._publish_pass_through_endpoints(
-            _requiring_auth_on(
-                db_endpoints,
-                InitPassThroughEndpointHelpers.auth_enforced_paths().intersection(failure.path for failure in failures),
-            )
+            _requiring_auth_where_served_with_auth(db_endpoints, frozenset(failure.path for failure in failures))
         )
 
     _serve_pass_through_endpoints = serve_pass_through_endpoints

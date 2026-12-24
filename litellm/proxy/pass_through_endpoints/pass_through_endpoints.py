@@ -4953,10 +4953,13 @@ class InitPassThroughEndpointHelpers:
         return frozenset(chain.from_iterable(map(InitPassThroughEndpointHelpers._llm_api_routes_of_route, route_infos)))
 
     @staticmethod
-    def auth_enforced_paths() -> frozenset[str | None]:
-        return frozenset(
-            route_info["path"] for route_info in _registered_pass_through_routes.values() if route_info["auth"] is True
+    def serves_with_auth(path: str, methods: Iterable[str]) -> bool:
+        """Whether the route now serving any of ``methods`` on ``path`` was registered requiring auth."""
+        serving: Final = (
+            InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=path, method=method)
+            for method in methods
         )
+        return any(route_info is not None and route_info["auth"] is True for route_info in serving)
 
     @staticmethod
     def drop_llm_api_routes(routes: frozenset[str]) -> None:
@@ -5372,9 +5375,13 @@ async def initialize_pass_through_endpoints(
     # (which matches on endpoint_id) never matched and left the registry growing every reload cycle.
     # We pop the key directly and leave openai_routes alone: its append is path-deduped, and the path
     # is still owned by the live endpoint that was just re-registered under a new id this same cycle.
-    for endpoint_key in registered_routes:
-        if endpoint_key not in kept_route_keys:
+    # A kept last working version moves behind this sync's routes: lookups take the first match, so it
+    # answers only the methods no working route covers.
+    for endpoint_key, route in registered_routes.items():
+        if endpoint_key not in visited_endpoints:
             _registered_pass_through_routes.pop(endpoint_key, None)
+            if endpoint_key in kept_route_keys:
+                _registered_pass_through_routes[endpoint_key] = route
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
     return tuple(failure for _, failure in failures if failure is not None)
