@@ -502,13 +502,24 @@ def _logged_queue_request(
     return logger.requests.get_nowait()
 
 
-@pytest.mark.parametrize("credential_header", ["authorization", "x-litellm-api-key", "x-api-key", "api-key"])
+@pytest.mark.parametrize(
+    ("credential_header", "general_settings"),
+    [
+        ("authorization", {}),
+        ("x-litellm-api-key", {}),
+        ("x-api-key", {}),
+        ("api-key", {}),
+        ("x-team-key", {"litellm_key_header_name": "x-team-key"}),
+    ],
+)
 def test_a_queued_call_logs_the_caller_headers_without_their_credentials(
     client: TestClient,
     auth_as: Callable[..., AbstractContextManager[None]],
     monkeypatch: pytest.MonkeyPatch,
     credential_header: str,
+    general_settings: dict[str, object],
 ) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
     credential: Final = "-".join(("sk", "queue", secrets.token_hex(8)))
     sent: Final = f"Bearer {credential}" if credential_header == "authorization" else credential
     litellm_params: Final = _logged_queue_request(
