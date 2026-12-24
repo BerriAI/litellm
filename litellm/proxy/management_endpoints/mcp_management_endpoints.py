@@ -36,7 +36,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # validated JSON values need explicit narrowing
 )
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 from fastapi import (
     APIRouter,
@@ -281,6 +281,7 @@ if MCP_AVAILABLE:
         register_client_with_server,
         resolve_ephemeral_dcr_client,
     )
+    from litellm.proxy.mcp_server.gateway_dcr_flow import relative_request_url
     from litellm.proxy.mcp_server.mcp_catalog import (
         CatalogPreset,
         auth_method_for_new_client,
@@ -2654,6 +2655,17 @@ if MCP_AVAILABLE:
 
     _PATH_PARAM_VALUE: Final = TypeAdapter(object)
 
+    def _is_signed_out_browser_navigation(request: Request) -> bool:
+        return (
+            request.method == "GET"
+            and "text/html" in request.headers.get("accept", "")
+            and "token" not in request.cookies
+        )
+
+    def _litellm_login_url(request: Request) -> str:
+        return_to: Final = urlencode({"return_to": relative_request_url(request)})
+        return f"{get_request_base_url(request)}/sso/key/generate?{return_to}"
+
     @public_catalog_operation
     async def _mcp_oauth_user_api_key_auth(request: Request) -> UserAPIKeyAuth:
         """
@@ -2742,6 +2754,12 @@ if MCP_AVAILABLE:
                         # to the original ``code_challenge`` so no anonymous
                         # token can be minted via the redirect alone.
                         return MCPUnsignedCaller()
+
+        if not api_key and _is_signed_out_browser_navigation(request):
+            raise HTTPException(
+                status_code=status.HTTP_303_SEE_OTHER,
+                headers={"Location": _litellm_login_url(request)},
+            )
 
         request_data = await read_request_body(  # rebind-ok: pre-existing rebinding on a rename-only line
             request=request

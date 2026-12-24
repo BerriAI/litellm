@@ -3073,6 +3073,111 @@ class TestTemporaryMCPSessionEndpoints:
         _, call_kwargs = auth_builder_mock.call_args
         assert call_kwargs["api_key"] == ""
 
+    @staticmethod
+    def _authorize_request(method: str, accept: str, cookie: str | None) -> Request:
+        cookie_header: Final = () if cookie is None else ((b"cookie", cookie.encode()),)
+        return Request(
+            {
+                "type": "http",
+                "method": method,
+                "scheme": "https",
+                "server": ("gateway.test", 443),
+                "client": ("203.0.113.7", 50000),
+                "path": "/v1/mcp/server/oauth/server-1/authorize",
+                "query_string": b"redirect_uri=https%3A%2F%2Fclient.test%2Fcb&state=abc",
+                "path_params": {"server_id": "server-1"},
+                "headers": [(b"host", b"gateway.test"), (b"accept", accept.encode()), *cookie_header],
+            }
+        )
+
+    @staticmethod
+    def _interactive_oauth_manager() -> MagicMock:
+        interactive_server: Final = MagicMock()
+        interactive_server.auth_type = MCPAuth.oauth2
+        interactive_server.delegate_auth_to_upstream = False
+        manager: Final = MagicMock()
+        manager.catalog.resolve = AsyncMock(return_value=interactive_server)
+        return manager
+
+    @pytest.mark.asyncio
+    async def test_mcp_oauth_user_api_key_auth_sends_signed_out_browser_to_login(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A browser that opens /authorize with no key and no dashboard session goes to login, then back."""
+        from urllib.parse import parse_qs, urlparse
+
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+            _mcp_oauth_user_api_key_auth,
+        )
+
+        monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+        request: Final = self._authorize_request("GET", "text/html,application/xhtml+xml", cookie=None)
+        fake_proxy_server: Final = types.SimpleNamespace(master_key="mk", prisma_client=None, general_settings={})
+
+        with (
+            patch.dict(sys.modules, {"litellm.proxy.proxy_server": fake_proxy_server}),
+            patch(
+                "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
+                self._interactive_oauth_manager(),
+            ),
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.user_api_key_auth_builder",
+                AsyncMock(),
+            ) as auth_builder_mock,
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await _mcp_oauth_user_api_key_auth(request)
+
+        assert exc_info.value.status_code == 303
+        assert exc_info.value.headers is not None
+        login: Final = urlparse(exc_info.value.headers["Location"])
+        assert (login.scheme, login.netloc, login.path) == ("https", "gateway.test", "/sso/key/generate")
+        assert parse_qs(login.query)["return_to"] == [
+            "/v1/mcp/server/oauth/server-1/authorize?redirect_uri=https%3A%2F%2Fclient.test%2Fcb&state=abc"
+        ]
+        auth_builder_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method, accept, cookie",
+        [
+            ("GET", "application/json", None),
+            ("POST", "text/html", None),
+            ("GET", "text/html", "token=not-a-dashboard-session"),
+        ],
+        ids=["api_client", "form_post", "unusable_session_cookie"],
+    )
+    async def test_mcp_oauth_user_api_key_auth_keeps_key_auth_for_other_keyless_callers(
+        self, method: str, accept: str, cookie: str | None
+    ) -> None:
+        """API clients keep the 401, and a browser that already holds a session cookie is never looped to login."""
+        from litellm.proxy.management_endpoints.mcp_management_endpoints import (
+            _mcp_oauth_user_api_key_auth,
+        )
+
+        expected_auth: Final = generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN)
+        fake_proxy_server: Final = types.SimpleNamespace(master_key="mk", prisma_client=None, general_settings={})
+
+        with (
+            patch.dict(sys.modules, {"litellm.proxy.proxy_server": fake_proxy_server}),
+            patch(
+                "litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager",
+                self._interactive_oauth_manager(),
+            ),
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.user_api_key_auth_builder",
+                AsyncMock(return_value=expected_auth),
+            ) as auth_builder_mock,
+            patch(
+                "litellm.proxy.management_endpoints.mcp_management_endpoints.read_request_body",
+                AsyncMock(return_value={}),
+            ),
+        ):
+            result: Final = await _mcp_oauth_user_api_key_auth(self._authorize_request(method, accept, cookie))
+
+        assert result is expected_auth
+        assert auth_builder_mock.call_args.kwargs["api_key"] == ""
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "path, body",
