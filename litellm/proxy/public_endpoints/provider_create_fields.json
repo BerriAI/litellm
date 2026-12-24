@@ -1568,6 +1568,34 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "DEROUTER",
+    "provider_display_name": "deRouter",
+    "litellm_provider": "derouter",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.derouter.app/v1",
+        "tooltip": "Optional. Leave blank to use the provider's default endpoint.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "derouter/coder3101/gemma-4-31B-it-heretic-TEE"
+  },
+  {
     "provider": "DOCKER_MODEL_RUNNER",
     "provider_display_name": "Docker Model Runner",
     "litellm_provider": "docker_model_runner",

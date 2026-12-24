@@ -5039,6 +5039,7 @@ class LlmProviders(str, Enum):
     BEDROCK_MANTLE = "bedrock_mantle"
     GDC = "gdc"
     KYMA = "kyma"
+    DEROUTER = "derouter"
 
 
 # Create a set of all provider values for quick lookup
