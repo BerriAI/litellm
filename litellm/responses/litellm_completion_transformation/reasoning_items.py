@@ -3,7 +3,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
-from itertools import chain
+from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import Final
 
@@ -187,18 +187,23 @@ def code_step_texts(encrypted_content: object) -> tuple[CodeStepText, ...]:
     )
 
 
-def _with_list_value_at(items: Sequence[object], position: int, rest: Sequence[str | int], text: str) -> object:
-    return [_with_value_at(item, rest, text) if index == position else item for index, item in enumerate(items)]
+def _child_at(value: object, key: str | int) -> object:
+    if isinstance(key, int):
+        items: Final = as_object_list(value) or ()
+        return items[key] if 0 <= key < len(items) else None
+    return (_json_object(value) or {}).get(key)
+
+
+def _with_child(child: object, parent_at: tuple[object, str | int]) -> object:
+    parent, key = parent_at
+    if isinstance(key, int):
+        return [child if index == key else item for index, item in enumerate(as_object_list(parent) or ())]
+    return {**(_json_object(parent) or {}), key: child}
 
 
 def _with_value_at(value: object, path: Sequence[str | int], text: str) -> object:
-    if not path:
-        return text
-    head: Final = path[0]
-    if isinstance(head, int):
-        return _with_list_value_at(as_object_list(value) or (), head, path[1:], text)
-    fields: Final = _json_object(value) or {}
-    return {**fields, head: _with_value_at(fields.get(head), path[1:], text)}
+    parents: Final = tuple(accumulate(path, _child_at, initial=value))[:-1]
+    return reduce(_with_child, reversed(tuple(zip(parents, path, strict=True))), text)
 
 
 def _member_with_texts(member: object, rewrites: Sequence[CodeStepText]) -> object:
