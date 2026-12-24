@@ -349,7 +349,7 @@ def _get_llm_provider(
                             message=(
                                 "This api_base reaches a known provider's host on another scheme or port, so LiteLLM "
                                 "will not pick that provider or send its key there. Use the provider's https URL on "
-                                "the default port, or put the provider prefix in the model name."
+                                "the default port."
                             ),
                             model=model,
                             response=None,
