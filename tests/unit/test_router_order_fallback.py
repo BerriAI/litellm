@@ -519,6 +519,46 @@ async def test_router_order_fallback_keeps_the_provider_error_when_the_next_orde
     assert provider_route.call_count == 1
 
 
+@pytest.mark.parametrize("routing_strategy", ["usage-based-routing", "latency-based-routing"])
+@pytest.mark.asyncio
+async def test_router_order_fallback_stays_retryable_when_the_next_order_is_at_its_rpm_limit(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, routing_strategy: str
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(400, json={"error": {"message": "bad request", "type": "invalid_request_error"}})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-model",
+                "litellm_params": {"model": "gpt-4o", "api_key": "key", "order": 1},
+                "model_info": {"id": "first"},
+            },
+            {
+                "model_name": "test-model",
+                "litellm_params": {
+                    "model": "gpt-4o",
+                    "api_key": "key",
+                    "mock_response": "served by order 2",
+                    "order": 2,
+                    "rpm": 1,
+                },
+                "model_info": {"id": "second"},
+            },
+        ],
+        routing_strategy=routing_strategy,
+        num_retries=0,
+        disable_cooldowns=True,
+    )
+
+    served: Final = await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hi"}])
+    assert served.choices[0].message.content == "served by order 2"
+
+    with pytest.raises(RouterRateLimitError, match="No deployments available"):
+        await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hi"}])
+
+
 def _capacity_refusal() -> Exception:
     return HTTPException(429, "capacity_limit", headers={"Retry-After": "7"})
 

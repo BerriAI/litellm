@@ -671,12 +671,20 @@ impl<H: RouterHost> Call<'_, H> {
         // deployment's own answer stays too when no deployment of the chain failed with a status a
         // retry is due for and the chain ends
         // on a tier of this order walk that had none to try and none of its deployments is out
-        // only for now, since no wait makes that tier serve the request.
+        // only for now, since no wait makes that tier serve the request. A tier whose candidates
+        // the routing strategy all refused (each at its rpm or tpm limit) is out only for now.
         let refused_before_any_attempt = raised_while_picking
             && !level.chain.reached_a_deployment
             && matches!(&error, Error::Attempt { failure, .. } if failure.status.is_some());
         let last_tier_was_empty =
             matches!(last_hop_error, Some(Error::NoHealthyDeployments { .. }));
+        let strategy_refused_last_tier = matches!(
+            last_hop_error,
+            Some(Error::NoHealthyDeployments {
+                request_ids: None,
+                ..
+            })
+        );
         let order_group = level
             .target
             .routed
@@ -686,6 +694,7 @@ impl<H: RouterHost> Call<'_, H> {
             && (refused_before_any_attempt
                 || (failed_on_a_deployment
                     && !level.chain.a_retry_is_due
+                    && !strategy_refused_last_tier
                     && match &level.chain.last_hop_tier {
                         Some(tier) if tier.0 == order_group => {
                             !self.is_out_for_now(&level, tier).await
