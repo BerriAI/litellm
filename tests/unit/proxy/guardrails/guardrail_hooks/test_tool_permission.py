@@ -2098,6 +2098,7 @@ class TestToolPermissionGuardrailContainerUploads:
             await self._deployment_call(guardrail, request)
 
         assert replaced.value.model == "claude-reviewed"
+        assert replaced.value.request_data["model"] == "claude-reviewed"
 
     @pytest.mark.asyncio
     async def test_logs_a_file_a_pipeline_lets_through_as_an_intervention(self) -> None:
@@ -2113,13 +2114,45 @@ class TestToolPermissionGuardrailContainerUploads:
         assert [entry["guardrail_status"] for entry in logged] == ["guardrail_intervened"]
 
     @pytest.mark.asyncio
-    async def test_lets_through_a_file_when_the_pipeline_ended_before_this_guardrail_ran(self) -> None:
+    async def test_rejects_a_file_on_a_bridged_call_that_lost_the_pipeline_run_marker(self) -> None:
         guardrail = self._guardrail(
             [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=True
         )
-        request = self._pipeline_request("pre_call", PipelineStep(guardrail="container-uploads", on_fail="block"))
+        pipeline_request = self._pipeline_request(
+            "pre_call", PipelineStep(guardrail="container-uploads", on_fail="block")
+        )
+        request = {**self._request(), "litellm_metadata": pipeline_request["metadata"]}
 
-        assert await self._outcome(guardrail, request) == "through"
+        assert await self._outcome(guardrail, request) == "rejected"
+
+    @pytest.mark.asyncio
+    async def test_rejects_a_file_when_any_policy_running_this_guardrail_blocks_it(self) -> None:
+        guardrail = self._guardrail(
+            [{"id": "deny_code", "tool_name": r"^code_execution$", "decision": "deny"}], default_on=False
+        )
+        request = {
+            **self._request(),
+            "metadata": {
+                "_guardrail_pipelines": [
+                    (
+                        "monitor-tools",
+                        GuardrailPipeline(
+                            mode="pre_call", steps=[PipelineStep(guardrail="container-uploads", on_fail="allow")]
+                        ),
+                    ),
+                    (
+                        "enforce-tools",
+                        GuardrailPipeline(
+                            mode="pre_call", steps=[PipelineStep(guardrail="container-uploads", on_fail="block")]
+                        ),
+                    ),
+                ],
+                "_pipeline_managed_guardrails": frozenset({"container-uploads"}),
+            },
+        }
+        guardrail.mark_pre_call_hook_ran(request)
+
+        assert await self._outcome(guardrail, request) == "rejected"
 
     @pytest.mark.asyncio
     async def test_keeps_a_rejected_file_out_of_the_deployment_health_metrics(self) -> None:

@@ -1847,9 +1847,9 @@ class ToolPermissionGuardrail(CustomGuardrail):
         )
         return None if is_allowed else message
 
-    def _own_pipeline_step(self, data: Mapping[str, object]) -> _PipelineStepFor | None:
+    def _own_pipeline_steps(self, data: Mapping[str, object]) -> tuple[_PipelineStepFor, ...]:
         steps: Final = chain.from_iterable(map(_pipeline_steps, _pre_call_pipelines(data)))
-        return next((found for found in steps if found.step.guardrail == self.guardrail_name), None)
+        return tuple(found for found in steps if found.step.guardrail == self.guardrail_name)
 
     def _applies_before_the_call(self, data: Mapping[str, object]) -> bool:
         return self._runs_on(data, GuardrailEventHooks.pre_call) or self.pre_call_hook_ran_or_raised(data)
@@ -1859,12 +1859,16 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if denial is None:
             return None
         detection_message: Final = f"{denial} (an attached file needs code execution)"
-        own_step: Final = self._own_pipeline_step(data)
-        if own_step is None:
-            return _RejectFile(detection_message)
-        if not self.pre_call_hook_ran_or_raised(data):
-            return None
-        return _file_decision_for_step(own_step, detection_message)
+        step_decisions: Final = tuple(
+            _file_decision_for_step(found, detection_message) for found in self._own_pipeline_steps(data)
+        )
+        return next(
+            (decision for decision in step_decisions if isinstance(decision, _RejectFile)),
+            next(
+                (decision for decision in step_decisions if isinstance(decision, _ReplaceResponse)),
+                next(iter(step_decisions), _RejectFile(detection_message)),
+            ),
+        )
 
     def _container_upload_denial(self, data: Mapping[str, object], call_type: CallTypes | None) -> str | None:
         if (
@@ -1896,10 +1900,11 @@ class ToolPermissionGuardrail(CustomGuardrail):
                 return checked
             case _ReplaceResponse(message=message, policy_name=policy_name):
                 _mark_rejected_before_the_call(request)
+                requested_model: Final = _requested_model(request)
                 raise ModifyResponseException(
                     message=message,
-                    model=_requested_model(request),
-                    request_data=request,
+                    model=requested_model,
+                    request_data={**request, "model": requested_model},
                     guardrail_name=f"pipeline:{policy_name}",
                 )
             case _RejectFile(detection_message=detection_message):
