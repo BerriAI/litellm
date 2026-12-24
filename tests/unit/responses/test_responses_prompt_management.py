@@ -17,7 +17,7 @@ from importlib import import_module
 import asyncio
 import json
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Final, List, TypeAlias, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -38,6 +38,7 @@ from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 from litellm.types.llms.openai import (
     AllMessageValues,
     ResponseInputParam,
+    ResponsesAPIResponse,
 )
 from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.utils import StandardCallbackDynamicParams
@@ -1110,3 +1111,71 @@ async def test_the_headers_and_timeout_a_prompt_manager_sets_reach_the_provider(
     )
 
     assert (request.headers.get("x-template"), request.extensions["timeout"]["read"]) == ("on", 7.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+@pytest.mark.parametrize("with_prompt_manager", [True, False], ids=["prompt_manager", "no_prompt_manager"])
+@pytest.mark.parametrize("extra_body", ["not-an-object", ["not", "an", "object"]], ids=["string", "list"])
+async def test_an_extra_body_that_is_not_an_object_is_never_sent_without_it(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    extra_body: object,
+    with_prompt_manager: bool,
+    is_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(
+        litellm, "callbacks", [_TemplatePromptManager(_leaves_extra_body_alone)] if with_prompt_manager else []
+    )
+    upstream: Final = _mock_openai_responses(respx_mock)
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "extra_body": extra_body,
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    with pytest.raises(litellm.APIConnectionError):
+        await _send(request, is_async)
+
+    assert upstream.call_count == 0
+
+
+async def _send(request: Mapping[str, object], is_async: bool) -> object:
+    if is_async:
+        return await litellm.aresponses(**request)
+    return litellm.responses(**request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+async def test_the_emulated_file_search_round_carries_what_the_prompt_manager_set(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    rounds: Final[list[dict[str, object]]] = []
+
+    async def first_round(input: object, model: str, tools: object, **kwargs: object) -> ResponsesAPIResponse:
+        rounds.append(kwargs)
+        return ResponsesAPIResponse.model_validate(_OPENAI_RESPONSE)
+
+    monkeypatch.setattr(import_module("litellm.responses.file_search.emulated_handler"), "_call_aresponses", first_round)
+    monkeypatch.setattr(litellm, "callbacks", [_TemplatePromptManager(_writes_in_place("max_output_tokens", 64, True))])
+    request: Final = {
+        "input": "What is the weather in Bogota?",
+        "model": "openai/gpt-4o",
+        "api_key": "<API_KEY>",
+        "prompt_id": "template",
+        "tools": [{"type": "file_search", "vector_store_ids": ["vs_weather"]}],
+        "use_chat_completions_api": True,
+        "litellm_logging_obj": _real_logging_obj(),
+    }
+
+    if is_async:
+        await litellm.aresponses(**request)
+    else:
+        litellm.responses(**request)
+
+    assert [round_kwargs.get("max_output_tokens") for round_kwargs in rounds] == [64]

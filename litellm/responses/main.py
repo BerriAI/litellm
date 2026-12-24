@@ -790,6 +790,9 @@ def previous_response_client_ids(previous_response_id: str | None, kwargs: Mappi
 
 
 _RESPONSES_REQUEST_FIELDS: Final = frozenset(get_type_hints(ResponsesAPIOptionalRequestParams))
+_PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY: Final = _RESPONSES_REQUEST_FIELDS.difference(
+    ("tools", "tool_choice", "reasoning", "stream")
+)
 _CHAT_SETTINGS_A_TEMPLATE_PASSES_TO_THE_BRIDGED_CALL: Final = frozenset(OPENAI_CHAT_COMPLETION_PARAMS).difference(
     OPENAI_CHAT_COMPLETION_TRANSPORT_PARAMS, _RESPONSES_REQUEST_FIELDS
 )
@@ -1466,6 +1469,7 @@ async def aresponses(
         prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))
         prompt_variables: Final = cast(dict | None, kwargs.get("prompt_variables", None))
         original_model: Final = model
+        callers_extra_body: Final = as_str_mapping(extra_body)
 
         if (
             isinstance(litellm_logging_obj, LiteLLMLoggingObj)
@@ -1492,8 +1496,8 @@ async def aresponses(
             ):
                 _stamp_injection_points_for_the_hook(kwargs, model, custom_llm_provider, input, tools)
                 params_the_hook_saw: Final[Mapping[str, object]] = MappingProxyType({**kwargs})
-                if extra_body is not None:
-                    kwargs["extra_body"] = copy.deepcopy(extra_body)  # rebind-ok: the hook reads live kwargs
+                if callers_extra_body is not None:
+                    kwargs["extra_body"] = copy.deepcopy({**callers_extra_body})  # rebind-ok: hook reads live kwargs
                 (
                     model,
                     merged_input,
@@ -1527,7 +1531,9 @@ async def aresponses(
                     prompt_id=prompt_id,
                 )
             kwargs.pop("prompt_id", None)
-            prompt_params: Final = _params_the_prompt_hook_set(merged_optional_params, kwargs, aresponses, extra_body)
+            prompt_params: Final = _params_the_prompt_hook_set(
+                merged_optional_params, kwargs, aresponses, callers_extra_body
+            )
             kwargs["_async_prompt_merged_params"] = _AsyncPromptManagementOutcome(
                 merged_optional_params=prompt_params,
                 deployment_model_info=_deployment_model_info_after_prompt_swap(
@@ -1687,6 +1693,7 @@ def _apply_prompt_management_to_responses_call(
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))
     prompt_variables: Final = cast(dict | None, kwargs.get("prompt_variables", None))
     original_model: Final = model
+    callers_extra_body: Final = as_str_mapping(extra_body)
 
     client_input: Final = ResponsesAPIRequestUtils.responses_input_to_chat_messages(input)
     client_messages_before_the_hook: Final = tuple(client_input)
@@ -1708,8 +1715,8 @@ def _apply_prompt_management_to_responses_call(
         ):
             _stamp_injection_points_for_the_hook(kwargs, model, custom_llm_provider, input, tools)
             params_the_hook_saw: Final[Mapping[str, object]] = MappingProxyType({**kwargs})
-            if extra_body is not None:
-                kwargs["extra_body"] = copy.deepcopy(extra_body)  # rebind-ok: the hook reads live kwargs
+            if callers_extra_body is not None:
+                kwargs["extra_body"] = copy.deepcopy({**callers_extra_body})  # rebind-ok: hook reads live kwargs
             (
                 model,
                 merged_input,
@@ -1747,9 +1754,12 @@ def _apply_prompt_management_to_responses_call(
             )
         )
         local_vars["custom_llm_provider"] = resolved_provider
-        prompt_params: Final = _params_the_prompt_hook_set(merged_optional_params, kwargs, responses, extra_body)
+        prompt_params: Final = _params_the_prompt_hook_set(
+            merged_optional_params, kwargs, responses, callers_extra_body
+        )
         for name in _named_params(responses) & kwargs.keys():
             kwargs.pop(name)
+        kwargs.pop("prompt_id", None)
         for key, value in prompt_params.items():
             local_vars[key] = value
         return (
@@ -2139,7 +2149,13 @@ def responses(
             )
         )
         _record_model_for_the_responses_agentic_loop(litellm_logging_obj, model, request_kwargs)
-        request_extra_body: Final = as_str_mapping(prompt_params.get("extra_body", extra_body))
+        request_extra_body: Final = (
+            as_str_mapping(prompt_params["extra_body"]) if "extra_body" in prompt_params else extra_body
+        )
+        tool_round_kwargs: Final = {
+            **kwargs,
+            **{key: value for key, value in prompt_params.items() if key in _PROMPT_FIELDS_THE_TOOL_ROUNDS_CARRY},
+        }
         request_extra_headers: Final = _with_prompt_values(extra_headers, prompt_params.get("extra_headers"))
         request_extra_query: Final = _with_prompt_values(extra_query, prompt_params.get("extra_query"))
         call_timeout: Final = _prompt_timeout(prompt_params.get("timeout"), timeout)
@@ -2238,7 +2254,7 @@ def responses(
             extra_body=request_extra_body,
             timeout=call_timeout,
             custom_llm_provider=custom_llm_provider,
-            kwargs=kwargs,
+            kwargs=tool_round_kwargs,
             _is_async=_is_async,
             skip_mcp_handler=bool(skip_mcp_handler),
         )
@@ -2373,7 +2389,7 @@ def responses(
             extra_body=request_extra_body,
             timeout=call_timeout,
             custom_llm_provider=custom_llm_provider,
-            kwargs=kwargs,
+            kwargs=tool_round_kwargs,
             _is_async=_is_async,
         )
         if _file_search_dispatch is not None:

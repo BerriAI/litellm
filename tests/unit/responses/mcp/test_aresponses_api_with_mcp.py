@@ -3720,6 +3720,10 @@ async def test_bridged_stream_auto_execute_bills_nothing_for_a_round_served_from
 
 
 class _InPlaceExtraBodyPromptManager(CustomPromptManagement):
+    def __init__(self) -> None:
+        super().__init__()
+        self.runs: Final[list[str]] = []
+
     def should_run_prompt_management(
         self,
         prompt_id: str | None,
@@ -3727,6 +3731,15 @@ class _InPlaceExtraBodyPromptManager(CustomPromptManagement):
         dynamic_callback_params: StandardCallbackDynamicParams,
     ) -> bool:
         return prompt_id == "extra-body-template"
+
+    def _render(self, non_default_params: dict[str, object]) -> dict[str, object]:
+        self.runs.append("render")
+        extra_body: Final = non_default_params.get("extra_body")
+        tags: Final = extra_body.get("tags") if isinstance(extra_body, dict) else None
+        if isinstance(tags, list):
+            tags.append("template")
+        non_default_params["max_output_tokens"] = 64
+        return non_default_params
 
     def get_chat_completion_prompt(
         self,
@@ -3742,28 +3755,51 @@ class _InPlaceExtraBodyPromptManager(CustomPromptManagement):
         ignore_prompt_manager_model: bool | None = False,
         ignore_prompt_manager_optional_params: bool | None = False,
     ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
-        callers: Final = non_default_params.get("extra_body")
-        non_default_params["extra_body"] = {**(callers if isinstance(callers, dict) else {}), "tier": "template"}
-        return model, messages, non_default_params
+        return model, messages, self._render(non_default_params)
+
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: Logging,
+        prompt_spec: PromptSpec | None = None,
+        tools: list[dict] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, messages, self._render(non_default_params)
 
 
-def test_a_sync_gateway_mcp_call_sends_the_callers_extra_body_with_the_prompt_managers(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+async def test_every_gateway_mcp_round_sends_what_the_prompt_manager_set_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
 ) -> None:
     route: Final = _serve_rounds(respx_mock, monkeypatch, (_ROUND_ONE_BODY, _ROUND_TWO_BODY))
-    monkeypatch.setattr(litellm, "callbacks", [_InPlaceExtraBodyPromptManager()])
+    prompt_manager: Final = _InPlaceExtraBodyPromptManager()
+    monkeypatch.setattr(litellm, "callbacks", [prompt_manager])
+    request: Final = {
+        "model": "openai/gpt-5.6",
+        "input": "Call echo with PING",
+        "tools": [dict(_ECHO_MCP_TOOL)],
+        "api_key": "<API_KEY>",
+        "api_base": "https://mcp-rounds.example.com/v1",
+        "prompt_id": "extra-body-template",
+        "extra_body": {"tags": ["caller"]},
+    }
 
     with _echo_tool_served("PING"):
-        litellm.responses(
-            model="openai/gpt-5.6",
-            input="Call echo with PING",
-            tools=[dict(_ECHO_MCP_TOOL)],
-            api_key="<API_KEY>",
-            api_base="https://mcp-rounds.example.com/v1",
-            prompt_id="extra-body-template",
-            extra_body={"kept": "caller"},
-        )
+        if is_async:
+            await litellm.aresponses(**request)
+        else:
+            litellm.responses(**request)
 
     sent_bodies: Final = tuple(json.loads(call.request.content) for call in route.calls)
-    assert [(body["tier"], body["kept"]) for body in sent_bodies] == [("template", "caller")] * len(sent_bodies)
-    assert len(sent_bodies) == 2
+    assert [(body["tags"], body["max_output_tokens"]) for body in sent_bodies] == [(["caller", "template"], 64)] * 2
+    assert prompt_manager.runs == ["render"]
