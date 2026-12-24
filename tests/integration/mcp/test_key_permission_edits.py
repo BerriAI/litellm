@@ -58,13 +58,15 @@ def _queued() -> int:
     return 0 if found is None else found[0]
 
 
-def test_two_first_edits_share_one_row(gateway: Gateway) -> None:
+_EDITED: Final = ("vector_stores", "agent_access_groups")
+
+
+@pytest.mark.parametrize("stored", ((), _EDITED), ids=("first-row", "existing-row"))
+def test_two_overlapping_edits_keep_both(gateway: Gateway, stored: tuple[str, ...]) -> None:
     with gateway.scenario() as scenario:
-        key: Final = scenario.key()
-        edits: Final[tuple[Mapping[str, JsonValue], ...]] = (
-            {"vector_stores": ["vs"]},
-            {"agent_access_groups": ["group"]},
-        )
+        granted: Final[Mapping[str, JsonValue]] = {name: ["old"] for name in stored}
+        key: Final = scenario.key(**({"object_permission": granted} if stored else {}))
+        edits: Final[tuple[Mapping[str, JsonValue], ...]] = tuple({name: ["new"]} for name in _EDITED)
         with ThreadPoolExecutor(max_workers=2) as pool, psycopg.connect(os.environ["DATABASE_URL"]) as lock:
             assert lock.execute(_HELD, (key_hash(key),)).fetchone() is not None
             sent: Final = []
@@ -78,5 +80,4 @@ def test_two_first_edits_share_one_row(gateway: Gateway) -> None:
 
         assert [answer.status_code for answer in answers] == [200, 200], answers
         permission: Final = _permission(key)
-        assert permission["vector_stores"] == ["vs"]
-        assert permission["agent_access_groups"] == ["group"]
+        assert [permission[name] for name in _EDITED] == [["new"], ["new"]]
