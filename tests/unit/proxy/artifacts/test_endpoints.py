@@ -1,4 +1,6 @@
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Final
 
 import pytest
 from fastapi import FastAPI
@@ -23,8 +25,13 @@ KEYS = {
 }
 
 
+class _Gateway(TestClient):
+    prisma: SimpleNamespace
+    sign_in: Callable[[str], None]
+
+
 @pytest.fixture
-def gateway(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+def gateway(monkeypatch: pytest.MonkeyPatch) -> _Gateway:
     """A gateway with artifacts on. ``sign_in(name)`` sets whose key the next requests carry."""
     prisma = fake_prisma()
     caller = {"key": KEYS["owner"]}
@@ -33,14 +40,14 @@ def gateway(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[user_api_key_auth] = lambda: caller["key"]
-    client = TestClient(app)
+    client = _Gateway(app)
     client.prisma = prisma
     client.sign_in = lambda name: caller.update(key=KEYS[name])
     return client
 
 
 async def _publish(prisma: SimpleNamespace, **fields: object) -> Artifact:
-    request = PublishRequest.model_validate({"html": PAGE, "title": "Report", **fields})
+    request = PublishRequest.model_validate({"format": "html", "content": PAGE, "title": "Report", **fields})
     published = await service.publish(prisma, db_settings(), OWNER, request)
     assert not isinstance(published, Refused), published.reason
     return published
@@ -56,14 +63,22 @@ async def test_opening_returns_the_page_to_whoever_may_see_it_and_one_404_to_eve
     gateway.sign_in("out")
     denied, missing = gateway.get(f"/artifact/{published.artifact_id}"), gateway.get("/artifact/no-such-artifact")
 
-    assert (as_owner.status_code, as_owner.json()["html"], as_owner.json()["can_edit"]) == (200, PAGE, True)
+    assert (as_owner.status_code, as_owner.json()["source"]["content"], as_owner.json()["can_edit"]) == (
+        200,
+        PAGE,
+        True,
+    )
     assert (
         as_owner.json()["owner_user_email"],
         as_owner.json()["allow_public_links"],
         as_owner.json()["allow_sharing_with_everyone"],
     ) == ("owner@example.com", False, True)
     assert as_owner.headers["cache-control"] == "private, no-store"
-    assert (as_teammate.status_code, as_teammate.json()["html"], as_teammate.json()["can_edit"]) == (200, PAGE, False)
+    assert (as_teammate.status_code, as_teammate.json()["source"]["content"], as_teammate.json()["can_edit"]) == (
+        200,
+        PAGE,
+        False,
+    )
     assert (
         as_teammate.json()["owner_user_email"],
         as_teammate.json()["allow_public_links"],
@@ -74,6 +89,50 @@ async def test_opening_returns_the_page_to_whoever_may_see_it_and_one_404_to_eve
         == (missing.status_code, missing.json())
         == (404, {"detail": "Artifact not found"})
     )
+
+
+@pytest.mark.asyncio
+async def test_manage_requires_an_admin_and_private_artifacts_stay_out_of_the_admins_personal_views(gateway):
+    private = await _publish(gateway.prisma, title="Private draft")
+    public = await _publish(gateway.prisma, title="Gateway exhibit", visibility="everyone")
+    gateway.sign_in("out")
+    assert gateway.get("/artifact/list", params={"scope": "manage"}).status_code == 403
+
+    gateway.sign_in("root")
+
+    def ids(scope: str) -> set[str]:
+        response = gateway.get("/artifact/list", params={"scope": scope})
+        assert response.status_code == 200
+        return {entry["artifact_id"] for entry in response.json()["artifacts"]}
+
+    assert ids("library") == set()
+    assert ids("explore") == {public.artifact_id}
+    assert ids("manage") == {private.artifact_id, public.artifact_id}
+
+
+@pytest.mark.parametrize(
+    ("caller", "storage_settings", "expected"),
+    [
+        ("root", {}, True),
+        ("owner", {}, False),
+        (
+            "root",
+            {"storage_backend": "s3", "s3_bucket_name": "example-artifacts", "s3_region_name": "us-east-1"},
+            False,
+        ),
+        ("root", {"storage_backend": "azure_storage"}, False),
+    ],
+)
+def test_empty_library_recommends_object_storage_only_to_postgres_gateway_admins(
+    gateway, monkeypatch, caller, storage_settings, expected
+):
+    monkeypatch.setattr(
+        proxy_server, "general_settings", {"artifacts_enabled": True, "artifact_settings": storage_settings}
+    )
+    gateway.sign_in(caller)
+    response = gateway.get("/artifact/list", params={"scope": "library"})
+    assert response.status_code == 200
+    assert response.json()["recommend_object_storage"] is expected
 
 
 @pytest.mark.asyncio
@@ -155,9 +214,15 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
     private = await _publish(gateway.prisma)
     public = await _publish(gateway.prisma)
     gateway.patch(f"/artifact/{public.artifact_id}", json={"visibility": "public"}).raise_for_status()
+    gateway.prisma.db.litellm_uisettings.ui_settings = {
+        "artifact_allowed_link_domains": ["*"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
+    assert gateway.get(f"/artifact/{public.artifact_id}").json()["viewer_policy"] is None
     gateway.sign_in("no user")
 
     opened = gateway.get("/public/artifact", params={"artifact_id": public.artifact_id})
+    assert opened.json()["viewer_policy"] is None
     refused = gateway.get("/public/artifact", params={"artifact_id": private.artifact_id})
     monkeypatch.setattr(proxy_server, "general_settings", {"artifacts_enabled": True})
     lookups_before = gateway.prisma.db.litellm_artifacttable.lookups
@@ -168,7 +233,7 @@ async def test_the_public_route_serves_only_public_artifacts_and_only_while_the_
 
     assert (
         opened.status_code,
-        opened.json()["html"],
+        opened.json()["source"]["content"],
         opened.json()["shared_with"],
         opened.json()["can_edit"],
         opened.json()["owner_user_email"],
@@ -226,6 +291,38 @@ async def test_every_route_answers_404_while_artifacts_are_off_or_misconfigured(
     ]
 
     assert [response.status_code for response in responses] == [404] * 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_artifact_routes_follow_the_saved_switch_before_a_worker_reloads(gateway, monkeypatch, enabled):
+    from litellm.proxy.config_resolvers import SettingsStore
+
+    artifact = await _publish(gateway.prisma)
+    settings = SettingsStore("general_settings")
+    settings.load_yaml({"artifact_settings": {"allow_public_links": True}})
+    settings.apply_db_row("ui_settings", {"artifacts_enabled": not enabled})
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    saved = gateway.prisma.writer_db.litellm_uisettings.ui_settings
+    saved["artifacts_enabled"] = True
+    gateway.sign_in("root")
+    path = f"/artifact/{artifact.artifact_id}"
+    gateway.patch(path, json={"visibility": "public"}).raise_for_status()
+
+    saved["artifacts_enabled"] = enabled
+    responses = [
+        gateway.get(path),
+        gateway.get("/public/artifact", params={"artifact_id": artifact.artifact_id}),
+        gateway.get("/artifact/sharing_limit/list"),
+        gateway.get("/artifact/list"),
+        gateway.patch(path, json={"visibility": "private"}),
+        gateway.delete(path),
+    ]
+
+    assert [r.status_code for r in responses] == [200 if enabled else 404] * len(responses)
+    if not enabled:
+        assert responses[3].json() == {"detail": "artifacts_disabled"}
+        assert artifact.artifact_id in gateway.prisma.db.litellm_artifacttable.rows
 
 
 @pytest.mark.asyncio
@@ -438,3 +535,91 @@ def test_an_id_the_database_could_not_hold_is_refused_before_it_is_looked_up(gat
     gateway.sign_in("root")
 
     assert _call(gateway, method, path).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_only_admins_see_settings_in_library_and_readers_get_current_policy_on_open(
+    gateway: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        proxy_server,
+        "general_settings",
+        {
+            "artifacts_enabled": True,
+            "artifact_settings": {"allowed_link_domains": []},
+        },
+    )
+    saved: Final = await _publish(gateway.prisma, visibility="team")
+    path: Final = f"/artifact/{saved.artifact_id}"
+    table: Final = gateway.prisma.db.litellm_uisettings
+    table.ui_settings = {
+        "artifact_allowed_link_domains": ["*"],
+        "artifact_allowed_image_domains": ["*.example.org"],
+        "artifact_allowed_data_origins": ["https://data.example.org"],
+    }
+    expected: Final = {
+        "allowed_link_domains": [],
+        "allowed_image_domains": ["*.example.org"],
+        "allowed_data_origins": ["https://data.example.org"],
+    }
+    gateway.sign_in("mate")
+    assert gateway.get("/artifact/list?scope=library").json()["viewer_policy"] is None
+    assert gateway.get(path).json()["viewer_policy"] == expected
+    gateway.sign_in("root")
+    library: Final = gateway.get("/artifact/list?scope=library").json()
+    assert library["viewer_policy"] == expected
+    assert library["managed_viewer_fields"] == ["allowed_link_domains"]
+    assert gateway.get("/artifact/list?scope=explore").json()["viewer_policy"] is None
+    table.ui_settings = {}
+    gateway.sign_in("mate")
+    assert gateway.get(path).json()["viewer_policy"] == {
+        "allowed_link_domains": [],
+        "allowed_image_domains": [],
+        "allowed_data_origins": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_artifact_readers_can_resolve_but_only_authors_and_editors_can_delete(gateway: _Gateway) -> None:
+    artifact: Final = await _publish(gateway.prisma, visibility="team", format="markdown", content="Review")
+    path: Final = f"/artifact/{artifact.artifact_id}"
+    comments: Final = f"{path}/comments"
+    anchor: Final = {"content_hash": gateway.get(path).json()["content_hash"], "start": 0, "end": 6, "quote": "Review"}
+    assert gateway.post(comments, json={"body": "  "}).status_code == 422
+    for invalid in ({"end": 0}, {"start": -1}, {"quote": " "}, {"quote": None}, {"end": 2**31}):
+        assert gateway.post(comments, json={"body": "Check", "anchor": {**anchor, **invalid}}).status_code == 422
+    stale: Final = {**anchor, "content_hash": "0" * 64}
+    assert gateway.post(comments, json={"body": "Stale", "anchor": stale}).status_code == 409
+    request: Final = {"body": "Check", "anchor": anchor}
+    thread: Final = gateway.post(comments, json=request).json()["comment_id"]
+    gateway.sign_in("mate")
+    listed: Final = gateway.get(comments)
+    assert listed.headers["cache-control"] == "private, no-store"
+    (root,) = listed.json()["threads"]
+    assert root["thread_id"] == thread and root["anchor"] == anchor
+    assert not root["messages"][0]["can_delete"]
+    assert gateway.post(comments, json={**request, "parent_id": thread}).status_code == 400
+    resolve: Final = f"{comments}/{thread}"
+    assert gateway.delete(resolve).status_code == 404
+    assert gateway.patch(resolve, json={"resolved": True}).status_code == 200
+    reply: Final = gateway.post(comments, json={"body": "Done", "parent_id": thread}).json()["comment_id"]
+    assert gateway.post(comments, json={"body": "Nested", "parent_id": reply}).status_code == 404
+    gateway.sign_in("owner")
+    assert gateway.patch(resolve, json={"resolved": False}).status_code == 200
+    assert gateway.patch(path, json={"visibility": "private"}).status_code == 200
+    gateway.sign_in("mate")
+    assert gateway.get(comments).status_code == 404
+    assert gateway.post(comments, json={"body": "Denied"}).status_code == 404
+    assert gateway.patch(resolve, json={"resolved": False}).status_code == 404
+    assert gateway.delete(resolve).status_code == 404
+    gateway.sign_in("owner")
+    assert gateway.delete(resolve).status_code == 200
+    assert gateway.delete(resolve).status_code == 404
+    (remaining,) = gateway.get(comments).json()["threads"]
+    assert remaining["thread_id"] == thread and remaining["anchor"] == anchor
+    deleted, response = remaining["messages"]
+    assert deleted["body"] is None and deleted["author"] is None and not deleted["can_delete"]
+    assert response["body"] == "Done" and response["can_delete"]
+    assert gateway.delete(f"{comments}/{reply}").status_code == 200
+    assert gateway.get(comments).json() == {"threads": []}

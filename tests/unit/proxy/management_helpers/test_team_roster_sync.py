@@ -13,6 +13,7 @@ import litellm.proxy.common_utils.cache_invalidation_pubsub as pubsub_module
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.management_helpers.access_group_team_sync import USER_IDS_ADVISORY_LOCK_SQL
 from litellm.proxy.management_helpers.team_roster_sync import (
     MembersMissing,
     RosterDelta,
@@ -233,6 +234,8 @@ class _Tx:
         if "SELECT members_with_roles" in sql:
             team: Final = self.litellm_teamtable.rows.get(str(args[0]))
             return [{"members_with_roles": [member.model_dump() for member in team.members_with_roles]}] if team else []
+        if sql == USER_IDS_ADVISORY_LOCK_SQL:
+            return [{"locked": False}]
         if "pg_advisory_xact_lock" in sql:
             assert args == (TEAM,)
             return [{"locked": False}]

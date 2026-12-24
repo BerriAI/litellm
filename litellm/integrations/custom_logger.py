@@ -1003,12 +1003,17 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
     def redacts_messages_itself(self) -> bool:
         return False
 
+    def reads_messages_before_masking(self, call_type: str) -> bool:
+        return False
+
     def exempt_from_message_redaction(self) -> bool:
         """Router pre-call checks that key routing off the request and never log it return True, so
         `turn_off_message_logging` leaves the success event they receive unredacted."""
         return False
 
-    def redact_standard_logging_payload_from_model_call_details(self, model_call_details: dict) -> dict[str, object]:
+    def redact_standard_logging_payload_from_model_call_details(
+        self, model_call_details: dict[str, object]
+    ) -> dict[str, object]:
         """
         Redacts or excludes fields from StandardLoggingPayload before callbacks receive it.
 
@@ -1025,6 +1030,8 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         from litellm.litellm_core_utils.classifier_logging import CLASSIFIER_AUDIT_FIELDS
         from litellm.litellm_core_utils.redact_messages import (
             redacted_litellm_params,
+            redacted_mcp_tool_call_entry,
+            redacted_rerank_request_entries,
             redacted_standard_logging_payload,
         )
 
@@ -1037,29 +1044,42 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
         params: Final = model_call_details.get("litellm_params")
         redacted_params: Final = (
-            MappingProxyType({"litellm_params": redacted_litellm_params(params)})
+            MappingProxyType(
+                {"litellm_params": redacted_litellm_params(params, call_type=model_call_details.get("call_type"))}
+            )
             if turn_off_message_logging and isinstance(params, Mapping)
             else EMPTY_MAPPING
         )
+        redacted_request: Final = (
+            MappingProxyType(
+                {
+                    **redacted_rerank_request_entries(model_call_details),
+                    **redacted_mcp_tool_call_entry(model_call_details),
+                }
+            )
+            if turn_off_message_logging
+            else EMPTY_MAPPING
+        )
         standard_logging_object: Final = model_call_details.get("standard_logging_object")
-        if standard_logging_object is None:
-            return {**model_call_details, **redacted_params}
+        if not isinstance(standard_logging_object, Mapping):
+            return {**model_call_details, **redacted_request, **redacted_params}
 
-        # Make a copy of just the standard_logging_object to avoid modifying the original
-        standard_logging_object_copy: Final = {
-            key: value
-            for key, value in standard_logging_object.items()
-            if key not in (excluded_fields or ()) and not (turn_off_message_logging and key in CLASSIFIER_AUDIT_FIELDS)
-        }
+        redacted_standard_logging_object: Final = (
+            redacted_standard_logging_payload(standard_logging_object)
+            if turn_off_message_logging and not self.redacts_messages_itself()
+            else standard_logging_object
+        )
 
         return {
             **model_call_details,
+            **redacted_request,
             **redacted_params,
-            "standard_logging_object": (
-                redacted_standard_logging_payload(standard_logging_object_copy)
-                if turn_off_message_logging and not self.redacts_messages_itself()
-                else standard_logging_object_copy
-            ),
+            "standard_logging_object": {
+                key: value
+                for key, value in redacted_standard_logging_object.items()
+                if key not in (excluded_fields or ())
+                and not (turn_off_message_logging and key in CLASSIFIER_AUDIT_FIELDS)
+            },
         }
 
     async def get_proxy_server_request_from_cold_storage_with_object_key(

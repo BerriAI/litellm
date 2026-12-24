@@ -57,9 +57,7 @@ class TestBridgeInputTransformation:
         transformed = LiteLLMResponsesInteractionsConfig._transform_interactions_input_to_responses_input(
             [Turn(role="model", content="I like oranges.")]
         )
-        assert transformed == [
-            {"role": "assistant", "content": [{"type": "output_text", "text": "I like oranges."}]}
-        ]
+        assert transformed == [{"role": "assistant", "content": [{"type": "output_text", "text": "I like oranges."}]}]
 
     def test_string_input_passes_through(self):
         transformed = LiteLLMResponsesInteractionsConfig._transform_interactions_input_to_responses_input("Hello")
@@ -169,3 +167,38 @@ class TestBridgeResponseTransformation:
 
         with pytest.raises(ValidationError):
             LiteLLMResponsesInteractionsConfig.transform_responses_response_to_interactions_response(reply, None)
+
+
+def test_interaction_bridged_to_the_responses_api_carries_the_provider_headers_to_the_proxy():
+    provider_headers: Final = {"llm_provider-x-firerouter-served-model": "served-model-1"}
+    reply: Final = _responses_api_response("completed", None)
+    reply._hidden_params = {"additional_headers": provider_headers, "model_id": "responses-deployment"}
+
+    interaction: Final = LiteLLMResponsesInteractionsConfig.transform_responses_response_to_interactions_response(
+        reply, None
+    )
+
+    assert interaction.hidden_params == {"additional_headers": provider_headers}
+
+
+def test_streamed_interaction_bridged_to_the_responses_api_carries_the_provider_headers_to_the_proxy():
+    from types import SimpleNamespace
+
+    from litellm.interactions.litellm_responses_transformation.streaming_iterator import (
+        LiteLLMResponsesInteractionsStreamingIterator,
+    )
+    from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
+
+    provider_headers: Final = {"llm_provider-x-firerouter-served-model": "served-model-1"}
+    responses_stream: Final = SimpleNamespace(
+        _hidden_params={"additional_headers": provider_headers, "model_id": "responses-deployment"}
+    )
+
+    stream: Final = LiteLLMResponsesInteractionsStreamingIterator(
+        model="test-model",
+        litellm_custom_stream_wrapper=responses_stream,
+        request_input="hi",
+        optional_params={},
+    )
+
+    assert get_hidden_params_dict(stream) == {"additional_headers": provider_headers}

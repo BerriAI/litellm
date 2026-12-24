@@ -1,8 +1,8 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
-import { Info, Link as LinkIcon } from "lucide-react";
+import { Info, Link as LinkIcon, Upload } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { cn } from "@/lib/cva.config";
 import { Logo } from "@/components/molecules/logo/Logo";
 import githubLogo from "../../../../../public/assets/logos/github.svg";
@@ -51,17 +51,76 @@ const WELL_KNOWN_LOGOS: { name: string; url: string; src: string }[] = [
   { name: "GitLab", url: `${logos}gitlab.svg`, src: gitlabLogo.src },
 ];
 
+const logoTypes = ["image/png", "image/jpeg", "image/webp"];
+
+async function resizeLogo(file: File) {
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = Math.min(1, 64 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Canvas unavailable");
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL("image/png");
+  } finally {
+    bitmap.close();
+  }
+}
+
 interface MCPLogoSelectorProps {
   value?: string;
   onChange?: (url: string | undefined) => void;
+  onPendingChange?: (pending: boolean) => void;
 }
 
-const MCPLogoSelector: React.FC<MCPLogoSelectorProps> = ({ value, onChange }) => {
+const MCPLogoSelector: React.FC<MCPLogoSelectorProps> = ({ value, onChange, onPendingChange }) => {
   const { t } = useTranslation();
   const selectedWellKnown = WELL_KNOWN_LOGOS.find((l) => l.url === value);
 
-  const handleSelect = (url: string) => {
-    onChange?.(value === url ? undefined : url);
+  const fileInput = React.useRef<HTMLInputElement>(null);
+  const pending = React.useRef<File | null>(null);
+  const [uploadError, setUploadError] = React.useState(false);
+  const uploaded = value?.startsWith("data:image/");
+
+  React.useEffect(() => {
+    return () => {
+      if (pending.current) onPendingChange?.(false);
+      pending.current = null;
+    };
+  }, [value, onPendingChange]);
+
+  const selectLogo = (url?: string) => {
+    onPendingChange?.(false);
+    pending.current = null;
+    setUploadError(false);
+    onChange?.(url);
+  };
+
+  const uploadLogo = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    event.target.value = "";
+    if (!logoTypes.includes(file.type) || file.size > 2 * 1024 * 1024) {
+      pending.current = null;
+      onPendingChange?.(false);
+      setUploadError(true);
+      return;
+    }
+    pending.current = file;
+    onPendingChange?.(true);
+    setUploadError(false);
+    try {
+      const url = await resizeLogo(file);
+      if (pending.current === file) selectLogo(url);
+    } catch {
+      if (pending.current === file) {
+        pending.current = null;
+        onPendingChange?.(false);
+        setUploadError(true);
+      }
+    }
   };
 
   return (
@@ -91,11 +150,13 @@ const MCPLogoSelector: React.FC<MCPLogoSelectorProps> = ({ value, onChange }) =>
               className="h-10 w-10 rounded-sm object-contain"
             />
             <div className="min-w-0 flex-1">
-              <div className="truncate text-xs text-muted-foreground">{value}</div>
+              <div className="truncate text-xs text-muted-foreground">
+                {uploaded ? t("mcpServers.logoSelector.uploaded") : value}
+              </div>
             </div>
             <button
               type="button"
-              onClick={() => onChange?.(undefined)}
+              onClick={() => selectLogo()}
               className="cursor-pointer border-none bg-transparent text-xs text-muted-foreground hover:text-destructive"
             >
               ✕
@@ -113,7 +174,7 @@ const MCPLogoSelector: React.FC<MCPLogoSelectorProps> = ({ value, onChange }) =>
                   render={
                     <button
                       type="button"
-                      onClick={() => handleSelect(logo.url)}
+                      onClick={() => selectLogo(isSelected ? undefined : logo.url)}
                       className={cn(
                         "flex size-10 cursor-pointer items-center justify-center rounded-lg border p-2 transition-all",
                         isSelected ? "border-primary bg-accent shadow-xs" : "border-border hover:bg-accent",
@@ -136,13 +197,29 @@ const MCPLogoSelector: React.FC<MCPLogoSelectorProps> = ({ value, onChange }) =>
           </InputGroupAddon>
           <InputGroupInput
             placeholder={t("mcpServers.logoSelector.customUrlPlaceholder")}
-            value={value && !selectedWellKnown ? value : ""}
-            onChange={(e) => {
-              const v = e.target.value.trim();
-              onChange?.(v || undefined);
-            }}
+            value={value && !selectedWellKnown && !uploaded ? value : ""}
+            onChange={(e) => selectLogo(e.target.value.trim() || undefined)}
           />
+          <InputGroupAddon align="inline-end">
+            <InputGroupButton onClick={() => fileInput.current?.click()}>
+              <Upload />
+              {t("mcpServers.logoSelector.upload")}
+            </InputGroupButton>
+          </InputGroupAddon>
         </InputGroup>
+        <input
+          hidden
+          ref={fileInput}
+          type="file"
+          aria-label={t("mcpServers.logoSelector.upload")}
+          accept={logoTypes.join(",")}
+          onChange={uploadLogo}
+        />
+        {uploadError && (
+          <p role="alert" className="mt-1 text-xs text-destructive">
+            {t("mcpServers.logoSelector.uploadError")}
+          </p>
+        )}
       </div>
     </TooltipProvider>
   );

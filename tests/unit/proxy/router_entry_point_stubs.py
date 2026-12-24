@@ -133,6 +133,8 @@ def route_entry_points_to_stubs(router: _RouterDouble) -> _RouterDouble:
             return router.get_configured_max_input_tokens(name, **_given(team_id=team_id))
         if field == "deployment_model_info":
             return router.get_routable_deployment_model_info(name, **_given(team_id=team_id))
+        if field == "supported_endpoints":
+            return router.get_routable_supported_endpoints(name, **_given(team_id=team_id))
         if field == "listing_info":
             return router.get_model_listing_info(name, **_given(team_id=team_id))
         if field == "mode":

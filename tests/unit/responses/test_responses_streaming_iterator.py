@@ -11,7 +11,7 @@ import gc
 import json
 import time
 import weakref
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime
 from typing import Final, cast
 
@@ -24,6 +24,8 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import thread_pool_executor as thread_pool_executor_module
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.responses import streaming_iterator as responses_streaming_iterator_module
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
@@ -629,6 +631,35 @@ def test_partial_response_on_disconnect_bills_the_relayed_text_at_the_served_ser
     assert partial.usage.total_tokens == partial.usage.input_tokens + partial.usage.output_tokens
 
 
+def _input_tokens_billed_on_disconnect(
+    config: OpenAIResponsesAPIConfig, input_items: list[Mapping[str, object]]
+) -> int:
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=config,
+        logging_obj=_make_logging_obj(),
+        request_data={"model": "gpt-5.4-nano", "input": input_items},
+        custom_llm_provider=config.custom_llm_provider,
+    )
+    for event in (_CREATED_WITH_PRIORITY_TIER, _text_delta("A persimmon.", 1)):
+        iterator._process_chunk(json.dumps(event))
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+    assert incomplete_event is not None
+    return incomplete_event.response.usage.input_tokens
+
+
+@pytest.mark.parametrize("config", [OpenAIResponsesAPIConfig(), XAIResponsesAPIConfig()], ids=["openai", "xai"])
+def test_a_disconnect_bills_no_input_for_resent_gemini_searches(config: OpenAIResponsesAPIConfig) -> None:
+    question: Final = {"role": "user", "content": "Find a fruit tree"}
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+
+    with_searches: Final = _input_tokens_billed_on_disconnect(config, [question, *searches, follow_up])
+
+    assert with_searches == _input_tokens_billed_on_disconnect(config, [question, follow_up])
+
+
 def _reasoning_delta(event_type: str, text: str, sequence_number: int) -> Mapping[str, object]:
     return {
         "type": event_type,
@@ -1171,15 +1202,20 @@ async def test_a_provider_failure_while_draining_a_cut_stream_logs_no_failure_si
     )
 
 
+_TEXT_READ_WHILE_DRAINING: Final = "Once upon a time there was a stream"
+
+
 class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
     headers: dict[str, str] = {}
 
-    def __init__(self) -> None:
+    def __init__(self, usage: dict[str, int | None]) -> None:
         self.released: Final = asyncio.Event()
+        self.usage: Final = usage
 
     async def aiter_bytes(self) -> AsyncIterator[bytes]:
         yield f"data: {json.dumps(_CREATED_WITH_PRIORITY_TIER)}\n\n".encode()
         await self.released.wait()
+        yield f"data: {json.dumps(_text_delta(_TEXT_READ_WHILE_DRAINING, 8))}\n\n".encode()
         failed: Final = {
             "type": "response.failed",
             "sequence_number": 9,
@@ -1187,7 +1223,7 @@ class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
                 **_CREATED_RESPONSE_WITH_PRIORITY_TIER,
                 "status": "failed",
                 "error": {"code": "server_error", "message": "The model had an internal error"},
-                "usage": {"input_tokens": 400, "output_tokens": 9, "total_tokens": 409},
+                "usage": self.usage,
             },
         }
         yield f"data: {json.dumps(failed)}\n\n".encode()
@@ -1198,12 +1234,30 @@ class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disable_counting", (False, True))
+@pytest.mark.parametrize(
+    ("usage", "billed_counts"),
+    (
+        ({"input_tokens": 400, "output_tokens": 9, "total_tokens": 409}, lambda estimated_output: (400, 9, 409)),
+        (
+            {"input_tokens": 400, "output_tokens": None, "total_tokens": None},
+            lambda estimated_output: (400, estimated_output, 400 + estimated_output),
+        ),
+    ),
+    ids=("reported", "null_output_tokens"),
+)
 async def test_a_response_the_provider_fails_while_draining_is_billable_with_the_usage_that_event_reports(
     monkeypatch: pytest.MonkeyPatch,
     disable_counting: bool,
+    usage: dict[str, int | None],
+    billed_counts: Callable[[int], tuple[int, int, int]],
 ) -> None:
+    estimated_output: Final = (
+        0
+        if disable_counting
+        else litellm.token_counter(model="gpt-5.4-nano", text=_TEXT_READ_WHILE_DRAINING, count_response_tokens=True)
+    )
     monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
-    upstream: Final = _UpstreamWhoseProviderFailsTheResponseOnceReleased()
+    upstream: Final = _UpstreamWhoseProviderFailsTheResponseOnceReleased(usage)
     iterator, recorder = _recorded_stream(monkeypatch, upstream)
     iterator.outlive_consumer_until_settled()
 
@@ -1217,7 +1271,7 @@ async def test_a_response_the_provider_fails_while_draining_is_billable_with_the
     assert (recorder.success_payloads, recorder.failure_payloads) == ((), ())
     assert incomplete_event is not None, "no failure log bills a response that failed after its client left"
     billed: Final = incomplete_event.response.usage
-    assert (billed.input_tokens, billed.output_tokens, billed.total_tokens) == (400, 9, 409)
+    assert (billed.input_tokens, billed.output_tokens, billed.total_tokens) == billed_counts(estimated_output)
 
 
 class _UpstreamThatFailsOnceReleasedAfterRelayingText:

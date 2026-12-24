@@ -149,6 +149,13 @@ class ConfigRepository:
     async def set_model_deprecations_enabled(self, enabled: bool) -> None:
         await self.set_param("model_deprecation_alerts_enabled", enabled)
 
+    async def prompt_cache_alerts_enabled(self) -> bool | None:
+        record: Final = await self.get_param("prompt_cache_alerts_enabled")
+        return None if record is None else _BOOL.validate_python(record.param_value, strict=True)
+
+    async def set_prompt_cache_alerts_enabled(self, enabled: bool) -> None:
+        await self.set_param("prompt_cache_alerts_enabled", enabled)
+
     async def set_param_if_revision(self, param_name: str, param_value: object, revision: int) -> bool:
         rows: Final = await self._writer.query_raw(
             """INSERT INTO "LiteLLM_Config" (param_name, param_value, last_run_at)

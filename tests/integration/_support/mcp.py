@@ -32,13 +32,17 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 Transport = Literal["http", "sse", "stdio"]
 STDIO_PEER: Final = Path(__file__).with_name("mcp_stdio_peer.py")
+ARTIFACTS_SERVER_ID: Final = "a7f1c3d2-8e4b-4a9e-9c2f-3b5d7e1f4a8c"
 ARTIFACT_TOOL_NAMES: Final = frozenset(
     {
         "litellm_publish_artifact",
+        "litellm_publish_files",
         "litellm_list_artifacts",
         "litellm_delete_artifact",
         "litellm_find_artifacts",
         "litellm_share_artifact",
+        "litellm_list_artifact_comments",
+        "litellm_resolve_artifact_comments",
     }
 )
 
@@ -298,9 +302,13 @@ def _draining_sse_watcher(app: Callable[[Scope, Receive, Send], object]):
 
 @contextmanager
 def mcp_peer(
-    transport: Literal["http", "sse"] = "http", *, rich: bool = False, on_slow: Callable[[], None] | None = None
+    transport: Literal["http", "sse"] = "http",
+    *,
+    rich: bool = False,
+    on_slow: Callable[[], None] | None = None,
+    hosting: MCPServer | None = None,
 ) -> Iterator[McpPeer]:
-    service: Final = math_service(rich=rich, on_slow=on_slow)
+    service: Final = hosting if hosting is not None else math_service(rich=rich, on_slow=on_slow)
     security: Final = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     app: Final = (
         _draining_sse_watcher(service.sse_app(transport_security=security))
