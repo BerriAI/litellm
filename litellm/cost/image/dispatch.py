@@ -121,11 +121,7 @@ def _model_priced_image_cost_calculator(
         case litellm.LlmProviders.VOLCENGINE.value:
             if _deployment_prices_images_without_an_output_price(pricing, _VOLCENGINE_OUTPUT_IMAGE_PRICES):
                 return None
-            from litellm.cost.image.providers.volcengine import (
-                cost_calculator as volcengine_image_cost_calculator,
-            )
-
-            return volcengine_image_cost_calculator
+            return volcengine_image_cost
         case (
             litellm.LlmProviders.DASHSCOPE.value
             | litellm.LlmProviders.QWENCLOUD.value
@@ -223,20 +219,40 @@ def _object_map(value: object) -> Mapping[str, object]:
     return (_IMAGE_REQUEST_PARAMS.validate_python(value) if isinstance(value, Mapping) else None) or {}
 
 
+def _volcengine_rows(
+    model: str, pricing: ModelInfo | None
+) -> tuple[Mapping[str, object] | None, Mapping[str, object]] | None:
+    """The deployment's own output image prices, when it sets any, and the row the rest of the call prices on: the
+    model's info, which keeps only the prices Python reads off a cost map row, under the deployment's prices."""
+    try:
+        merged: Final = dict(resolve_image_model_info(model, litellm.LlmProviders.VOLCENGINE.value, pricing))
+    except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
+        return None
+    if pricing is None or not _lists_volcengine_output_price(pricing):
+        return None, merged
+    own: Final = {
+        "litellm_provider": litellm.LlmProviders.VOLCENGINE.value,
+        **{field: value for field, value in pricing.items() if field.startswith("output_cost_per_image")},
+        "provider_specific_entry": {
+            "volcengine_image": _object_map(_object_map(pricing.get("provider_specific_entry")).get("volcengine_image"))
+        },
+    }
+    return own, merged
+
+
 def _rust_volcengine_image_cost(model: str, image_response: ImageResponse, pricing: ModelInfo | None) -> float | None:
     """The Rust cost core's price for a Volcengine call: each returned image at its own size tier, plus the input
-    images beyond the free ones. A deployment's row goes with the call when it sets no output image price, since
-    Python reads the deployment's output prices ahead of the merged row's and one row cannot hold that order."""
-    if pricing is not None and (
-        _lists_volcengine_output_price(pricing)
-        or _deployment_prices_images_without_an_output_price(pricing, _VOLCENGINE_OUTPUT_IMAGE_PRICES)
-    ):
+    images beyond the free ones. Python reads a deployment's output prices ahead of the merged row's for each image,
+    so each image of such a deployment is priced on the deployment's prices first and on the merged row second."""
+    if _deployment_prices_images_without_an_output_price(pricing, _VOLCENGINE_OUTPUT_IMAGE_PRICES):
         return None
+    rows: Final = _volcengine_rows(model, pricing)
     input_images: Final[object] = (
         None if image_response.usage is None else image_response.usage.model_dump().get("input_images")
     )
-    if input_images is not None and (type(input_images) is not int or input_images < 0):
+    if rows is None or (input_images is not None and (type(input_images) is not int or input_images < 0)):
         return None
+    own, merged = rows
     fields: Final = tuple(
         image.provider_specific_fields if isinstance(image, ImageObject) else None
         for image in image_response.data or ()
@@ -244,18 +260,32 @@ def _rust_volcengine_image_cost(model: str, image_response: ImageResponse, prici
     )
     sizes: Final = tuple(None if not isinstance(each, Mapping) else each.get("size") for each in fields)
     layers: Final = tuple(None if not isinstance(each, Mapping) else each.get("z_index") for each in fields)
-    return rust_image_cost(
-        model,
-        litellm.LlmProviders.VOLCENGINE.value,
-        {
-            "billable_input_images": 0 if input_images is None else input_images,
-            "returned": [
-                {"size": size if isinstance(size, str) else None, "layer": isinstance(layer, int) and layer > 0}
-                for size, layer in zip(sizes, layers, strict=True)
-            ],
-        },
-        _deployment_row(model, litellm.LlmProviders.VOLCENGINE.value, pricing),
+    returned: Final = [
+        {"size": size if isinstance(size, str) else None, "layer": isinstance(layer, int) and layer > 0}
+        for size, layer in zip(sizes, layers, strict=True)
+    ]
+    provider: Final = litellm.LlmProviders.VOLCENGINE.value
+    billable_input_images: Final = 0 if input_images is None else input_images
+    if own is None:
+        return rust_image_cost(
+            model, provider, {"billable_input_images": billable_input_images, "returned": returned}, merged
+        )
+    input_cost: Final = rust_image_cost(
+        model, provider, {"billable_input_images": billable_input_images, "returned": []}, merged
     )
+    if input_cost is None or rust_image_cost(model, provider, {"returned": []}, own) is None:
+        return None
+    layer_decomposition: Final = any(image["layer"] for image in returned)
+    alone: Final = tuple([{"size": image["size"], "layer": layer_decomposition}] for image in returned)
+    output_costs: Final = tuple(
+        own_cost
+        if (own_cost := rust_image_cost(model, provider, {"returned": image, "own_prices_only": True}, own)) is not None
+        else rust_image_cost(model, provider, {"returned": image}, merged)
+        for image in alone
+    )
+    if any(cost is None for cost in output_costs):
+        return None
+    return sum(cost for cost in output_costs if cost is not None) + input_cost
 
 
 def _rust_runwayml_image_cost(
@@ -283,6 +313,16 @@ def _rust_runwayml_image_cost(
         {"returned_images": len(image_response.data or ()), "ratio": ratio or None, "requested_size": size},
         _deployment_row(model, litellm.LlmProviders.RUNWAYML.value, pricing),
     )
+
+
+def volcengine_image_cost(model: str, image_response: ImageResponse, model_info: ModelInfo | None = None) -> float:
+    """The Rust cost core's price for a Volcengine call. Raises for a model neither the cost map nor the deployment
+    prices, and for a count the typed query cannot hold."""
+    cost: Final = _rust_volcengine_image_cost(model, image_response, model_info)
+    if cost is None:
+        resolve_image_model_info(model, litellm.LlmProviders.VOLCENGINE.value, model_info)
+        raise ValueError(f"Volcengine image call on {model} has a count or a price the cost core cannot hold")
+    return cost
 
 
 def _runwayml_image_cost(
@@ -339,11 +379,8 @@ def _rust_xai_image_cost(
     call_type: str | None,
     row: Mapping[str, object] | None = None,
 ) -> float | None:
-    """The Rust cost core's price for an xAI call the provider reported no cost for, on ``row`` for a deployment
-    that sets its own prices."""
-    from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
-
-    if xai_reported_cost_in_usd(getattr(image_response.usage, "cost_in_usd_ticks", None)) is not None or n < 0:
+    """The Rust cost core's price for an xAI call, on ``row`` for a deployment that sets its own prices."""
+    if n < 0:
         return None
     extra_body: Final = params.get("extra_body")
     extra: Final = _IMAGE_REQUEST_PARAMS.validate_python(extra_body) if isinstance(extra_body, Mapping) else None
@@ -377,37 +414,31 @@ def _xai_image_cost(
     call_type: str | None,
     pricing: ModelInfo | None,
 ) -> float | None:
-    """The cost from the Rust cost core, else from the xAI calculator. None when neither prices the call."""
-    from litellm.cost.image.providers.xai import cost_calculator as xai_image_cost_calculator
+    """The cost xAI reported for the call, else the Rust cost core's price at the requested resolution. None for a
+    call neither prices, which the default calculator bills: one on a deployment's flat image price or pixel
+    price, which are billed ahead of the row's resolution prices."""
+    from litellm.llms.xai.common_utils import xai_reported_cost_in_usd
 
-    # a deployment's flat image price or pixel price is billed ahead of the row's resolution prices
-    own_flat_price: Final = pricing is not None and any(
-        pricing.get(key) is not None
-        for key in ("input_cost_per_pixel", "input_cost_per_image", "output_cost_per_image")
+    own: Final[Mapping[str, object]] = pricing or {}
+    if own.get("input_cost_per_pixel") is not None:
+        return None
+    own_flat_price: Final = any(own.get(key) is not None for key in ("input_cost_per_image", "output_cost_per_image"))
+    own_resolution_price: Final = any(
+        own.get(key) is not None for key in ("output_cost_per_image_1K", "output_cost_per_image_2K")
     )
-    rust_cost: Final = (
-        None
-        if own_flat_price
-        else _rust_xai_image_cost(
-            model,
-            image_response,
-            quality,
-            n,
-            optional_params or {},
-            call_type,
-            _deployment_row(model, litellm.LlmProviders.XAI.value, pricing),
-        )
-    )
-    if rust_cost is not None:
-        return rust_cost
-    return xai_image_cost_calculator(
-        model=model,
-        image_response=image_response,
-        quality=quality,
-        n=n,
-        optional_params=_IMAGE_REQUEST_PARAMS.validate_python(optional_params),
-        call_type=call_type,
-        model_info=pricing,
+    reported_cost: Final = xai_reported_cost_in_usd(getattr(image_response.usage, "cost_in_usd_ticks", None))
+    if reported_cost is not None and not (own_flat_price or own_resolution_price):
+        return reported_cost
+    if own_flat_price:
+        return None
+    return _rust_xai_image_cost(
+        model,
+        image_response,
+        quality,
+        n,
+        optional_params or {},
+        call_type,
+        _deployment_row(model, litellm.LlmProviders.XAI.value, pricing),
     )
 
 
@@ -615,7 +646,7 @@ def _model_priced_image_cost(
 ) -> float | None:
     """The cost from the Rust cost core, else from the provider's own calculator. None when the provider has neither."""
     rust_cost: Final = (
-        _rust_volcengine_image_cost(model, image_response, pricing)
+        None
         if custom_llm_provider == litellm.LlmProviders.VOLCENGINE.value
         else _rust_returned_image_cost(model, custom_llm_provider, image_response, pricing, call_type)
     )

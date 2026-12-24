@@ -101,18 +101,7 @@ def test_token_billed_image_on_a_deployments_own_prices_bills_the_same_from_rust
             id="runwayml_row_without_a_tier_price_bills_the_cost_map_tier",
         ),
         pytest.param(
-            "xai", "grok-imagine-image", {"output_cost_per_image_1K": 0.03}, {"resolution": "1k"}, 2 * 0.03, id="xai"
-        ),
-        pytest.param(
             "tencent", "seedream-image-v5.0-flash", {"output_cost_per_image": 0.04}, None, 2 * 0.04, id="tencent"
-        ),
-        pytest.param(
-            "volcengine",
-            "doubao-seedream-4-0-260415",
-            {"output_cost_per_image": 0.05},
-            None,
-            None,
-            id="volcengine_own_output_price_stays_in_python",
         ),
     ],
 )
@@ -148,9 +137,35 @@ def test_image_on_a_deployments_own_prices_bills_the_same_from_rust_and_python(
 
     cost: Final = ProviderImageGenerationCostCalculator().calculate(request)
 
-    # the Volcengine case sets an output price Python reads ahead of the merged row, so Rust declines it
-    in_rust: Final = rust_enabled and expected is not None
-    assert (cost.total_cost, len(rust_rows)) == (
-        pytest.approx(2 * 0.05 if expected is None else expected),
-        1 if in_rust else 0,
+    assert (cost.total_cost, len(rust_rows)) == (pytest.approx(expected), 1 if rust_enabled else 0)
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "model_info", "optional_params", "expected"),
+    [
+        pytest.param(
+            "xai", "grok-imagine-image", {"output_cost_per_image_1K": 0.03}, {"resolution": "1k"}, 2 * 0.03, id="xai"
+        ),
+        pytest.param(
+            "volcengine", "doubao-seedream-4-0-260415", {"output_cost_per_image": 0.05}, None, 2 * 0.05, id="volcengine"
+        ),
+    ],
+)
+def test_image_on_a_deployments_own_prices_bills_from_rust_alone(
+    provider: str,
+    model: str,
+    model_info: dict[str, object],
+    optional_params: dict[str, object] | None,
+    expected: float,
+) -> None:
+    request: Final = ImageGenerationCostRequest(
+        model=model,
+        custom_llm_provider=provider,
+        completion_response=ImageResponse(data=[ImageObject(url="https://example.com/image")] * 2),
+        model_info=model_info,
+        optional_params=optional_params,
+        quality="low",
+        n=2,
     )
+
+    assert ProviderImageGenerationCostCalculator().calculate(request).total_cost == pytest.approx(expected)

@@ -203,6 +203,7 @@ mod parity {
                 svg_authoring: false,
                 first_listed_unit: false,
                 flat_price_per_image: false,
+                own_prices_only: false,
                 steps: case["steps"].as_u64(),
                 reports_billable_units: case["reports_billable_units"] == true,
                 ratio: case["ratio"].as_str().map(Into::into),

@@ -71,6 +71,10 @@ pub struct ImageQuery {
     /// The request's `steps`, which picks a Bedrock Stability 1 model's row
     #[cfg_attr(feature = "serde", serde(default))]
     pub steps: Option<u64>,
+    /// Volcengine: the row holds only the prices a deployment set, and an image it does not price is left for
+    /// the query on the merged row
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub own_prices_only: bool,
     /// fal.ai: no size keyed row and no megapixel price applies, so each image bills the row's flat price
     #[cfg_attr(feature = "serde", serde(default))]
     pub flat_price_per_image: bool,
@@ -378,12 +382,19 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
             }
             Rule::SizeTierPerImage => {
                 let layer_decomposition = query.returned.iter().any(|image| image.layer);
-                let outputs = query.returned.iter().filter_map(|image| {
-                    volcengine_meters(image, layer_decomposition)
-                        .into_iter()
-                        .find(|meter| quote.rate(meter).is_some())
-                        .map(|meter| Charge::completion(meter, Quantity::Count(1)))
-                });
+                let outputs: Vec<Charge> = query
+                    .returned
+                    .iter()
+                    .filter_map(|image| {
+                        volcengine_meters(image, layer_decomposition)
+                            .into_iter()
+                            .find(|meter| quote.rate(meter).is_some())
+                            .map(|meter| Charge::completion(meter, Quantity::Count(1)))
+                    })
+                    .collect();
+                if query.own_prices_only && outputs.len() < query.returned.len() {
+                    return Billed::NextCandidate;
+                }
                 let inputs = quote.rate(&INPUT_IMAGE).is_some().then(|| {
                     Charge::prompt(
                         INPUT_IMAGE,
@@ -394,7 +405,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
                         ),
                     )
                 });
-                return Billed::Summed(outputs.chain(inputs).collect());
+                return Billed::Summed(outputs.into_iter().chain(inputs).collect());
             }
             Rule::LowQualityResolution => {
                 let quality = query.quality.as_deref().unwrap_or("auto");
@@ -550,6 +561,7 @@ mod tests {
             svg_authoring: false,
             first_listed_unit: false,
             flat_price_per_image: false,
+            own_prices_only: false,
             steps: None,
         }
     }
@@ -575,6 +587,7 @@ mod tests {
             svg_authoring: false,
             first_listed_unit: false,
             flat_price_per_image: false,
+            own_prices_only: false,
             steps: None,
         }
     }
@@ -638,6 +651,33 @@ mod tests {
 
     fn two_k() -> Meter {
         Meter::Output(OutputUnit::Image(ImageSize::new("2K")))
+    }
+
+    fn volcengine_image(size: &str, own_prices_only: bool) -> ImageQuery {
+        ImageQuery {
+            returned: vec![super::ReturnedImage {
+                size: Some(size.into()),
+                layer: false,
+            }],
+            own_prices_only,
+            ..returned("volcengine", 0, 0)
+        }
+    }
+
+    #[rstest]
+    #[case::an_image_the_row_prices(volcengine_image("2048x2048", true), Some(0.75))]
+    #[case::an_image_a_deployments_own_prices_leave_out(volcengine_image("1024x1024", true), None)]
+    #[case::an_image_the_merged_row_leaves_out(volcengine_image("1024x1024", false), Some(0.0))]
+    fn volcengine_leaves_an_image_a_deployment_does_not_price_to_the_merged_row(
+        #[case] query: ImageQuery,
+        #[case] expected: Option<f64>,
+    ) {
+        let source = TestSource::with_row("flux", unit_row(&[(two_k(), 0.75)]));
+        let total = match price(&source, &query) {
+            crate::receipt::PriceOutcome::Priced(receipt) => Some(receipt.total),
+            crate::receipt::PriceOutcome::Unpriced(_) => None,
+        };
+        assert_eq!(total, expected);
     }
 
     fn at_resolution(provider: &str, resolution: Option<&str>) -> ImageQuery {
