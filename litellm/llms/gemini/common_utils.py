@@ -30,7 +30,7 @@ _GEMINI_2_5_FLASH_UNSUPPORTED_ASPECT_RATIOS: Final = frozenset(("1:4", "4:1", "1
 # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-1-flash-image
 _GEMINI_512_IMAGE_SIZE_MODEL: Final = "gemini-3.1-flash-image"
 
-# Flash Lite supports only 1K, even when the requested dimensions are larger
+# Flash Lite supports only 1K
 # https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/3-1-flash-lite-image
 _GEMINI_1K_ONLY_IMAGE_SIZE_MODEL: Final = "gemini-3.1-flash-lite-image"
 
@@ -358,25 +358,30 @@ def _map_dimensions_to_gemini_aspect_ratio(width: int, height: int, model: str) 
     )
 
 
-def _map_dimensions_to_gemini_image_size(width: int, height: int, model: str, drop_params: bool) -> str:
-    if _GEMINI_1K_ONLY_IMAGE_SIZE_MODEL in model:
-        return "1K"
-
+def _nearest_gemini_image_size(width: int, height: int) -> str:
     effective_square_side: Final = math.sqrt(width * height)
     if effective_square_side < _GEMINI_IMAGE_SIZE_1K_THRESHOLD:
-        if _GEMINI_512_IMAGE_SIZE_MODEL not in model:
-            return "1K"
-        else:
-            return "512"
+        return "512"
     if effective_square_side < _GEMINI_IMAGE_SIZE_2K_THRESHOLD:
         return "1K"
     if effective_square_side < _GEMINI_IMAGE_SIZE_4K_THRESHOLD:
         return "2K"
-    if effective_square_side < _GEMINI_IMAGE_SIZE_8K_THRESHOLD or (
-        drop_params and _gemini_max_image_size(model) != "8K"
-    ):
+    if effective_square_side < _GEMINI_IMAGE_SIZE_8K_THRESHOLD:
         return "4K"
     return "8K"
+
+
+def _map_dimensions_to_gemini_image_size(width: int, height: int, model: str, drop_params: bool) -> str:
+    image_size: Final = _nearest_gemini_image_size(width, height)
+    if not drop_params:
+        return image_size
+    if _GEMINI_1K_ONLY_IMAGE_SIZE_MODEL in model:
+        return "1K"
+    if image_size == "512" and _GEMINI_512_IMAGE_SIZE_MODEL not in model:
+        return "1K"
+    if image_size == "8K" and _gemini_max_image_size(model) != "8K":
+        return "4K"
+    return image_size
 
 
 def _registered_fields(row: Mapping[str, object]) -> frozenset[str]:
