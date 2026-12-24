@@ -1956,6 +1956,14 @@ def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None)
     return not _is_claude_behind_any_region_prefix(_converse_target_model(model, base_model))
 
 
+def bedrock_converse_replays_unsigned_reasoning(model: str, base_model: str | None) -> bool:
+    """Opt-in per row: Bedrock answers 400 to unsigned ``reasoningContent`` on models that do not take it back."""
+    target: Final = _converse_target_model(model, base_model)
+    if _is_claude_behind_any_region_prefix(target):
+        return False
+    return _bedrock_map_flag(target, "supports_bedrock_converse_unsigned_reasoning_replay") is True
+
+
 def bedrock_converse_rejects_assistant_prefill(model: str, base_model: str | None) -> bool:
     from litellm.utils import is_explicitly_disabled_factory
 
