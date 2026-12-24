@@ -2,17 +2,24 @@
 Test key rotation manager functionality
 """
 
+import asyncio
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from typing import Final
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from litellm_enterprise.enterprise_callbacks.send_emails.base_email import BaseEmailLogger
 
-
+import litellm
+from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     GenerateKeyResponse,
     LiteLLM_VerificationToken,
 )
 from litellm.proxy.common_utils.key_rotation_manager import KeyRotationManager
+from litellm.secret_managers.base_secret_manager import BaseSecretManager
+from litellm.types.secret_managers.main import KeyManagementSettings
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
 class TestKeyRotationManager:
@@ -195,11 +202,8 @@ class TestKeyRotationManager:
             "litellm.proxy.common_utils.key_rotation_manager.regenerate_key_fn",
             return_value=mock_response,
         ):
-            with patch(
-                "litellm.proxy.common_utils.key_rotation_manager.KeyManagementEventHooks.async_key_rotated_hook"
-            ):
-                # Execute
-                await manager._rotate_key(key_to_rotate)
+            # Execute
+            await manager._rotate_key(key_to_rotate)
 
         # Verify database update was called with correct data
         mock_prisma_client.db.litellm_verificationtoken.update.assert_called_once()
@@ -275,16 +279,50 @@ class TestKeyRotationManager:
         ) as mock_regenerate:
             mock_regenerate.return_value = mock_response
             with patch(
-                "litellm.proxy.common_utils.key_rotation_manager.KeyManagementEventHooks.async_key_rotated_hook",
-                new_callable=AsyncMock,
+                "litellm.proxy.common_utils.key_rotation_manager.LITELLM_KEY_ROTATION_GRACE_PERIOD",
+                "48h",
             ):
-                with patch(
-                    "litellm.proxy.common_utils.key_rotation_manager.LITELLM_KEY_ROTATION_GRACE_PERIOD",
-                    "48h",
-                ):
-                    await manager._rotate_key(key_to_rotate)
+                await manager._rotate_key(key_to_rotate)
 
             mock_regenerate.assert_called_once()
             call_args = mock_regenerate.call_args
             regenerate_request = call_args[1]["data"]
             assert regenerate_request.grace_period == "48h"
+
+
+@pytest.mark.asyncio
+async def test_automatic_rotation_notifies_audits_and_stores_the_new_key_once(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
+    due_key: Final = LiteLLM_VerificationToken(
+        token="old-token-hash", key_alias="prod-key", user_id="owner", auto_rotate=True, rotation_interval="30d"
+    )
+    database: Final = AsyncMock()
+    database.jsonify_object = MagicMock(side_effect=lambda data: data)
+    database.tx = MagicMock()
+    database.tx.return_value.__aenter__ = AsyncMock(return_value=database.db)
+    database.tx.return_value.__aexit__ = AsyncMock(return_value=None)
+    database.db.litellm_verificationtoken.find_many.return_value = [due_key]
+    database.db.litellm_verificationtoken.find_unique.return_value = due_key
+    database.db.litellm_verificationtoken.update.return_value = due_key.model_copy(update={"token": "new-token-hash"})
+    secret_manager: Final = MagicMock(spec=BaseSecretManager)
+    email_logger: Final = MagicMock(spec=BaseEmailLogger)
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    monkeypatch.setattr(litellm, "callbacks", [email_logger])
+    monkeypatch.setattr(litellm, "secret_manager_client", secret_manager)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(store_virtual_keys=True))
+
+    tasks_before_rotation: Final = asyncio.all_tasks()
+    await KeyRotationManager(database).process_rotations()
+    while background_tasks := asyncio.all_tasks() - tasks_before_rotation:
+        await asyncio.gather(*background_tasks)
+
+    emails: Final = email_logger.send_key_rotated_email.await_args_list
+    stored_secrets: Final = secret_manager.async_rotate_secret.await_args_list
+    assert [call.kwargs["send_key_rotated_email_event"].key_alias for call in emails] == ["prod-key"]
+    assert [(row["action"], row["object_id"]) for row in rust_auth_stores.audit_log.rows] == [
+        ("rotated", "old-token-hash")
+    ]
+    assert [call.kwargs["new_secret_name"] for call in stored_secrets] == ["litellm/prod-key"]
