@@ -1518,6 +1518,7 @@ pub fn is_anthropic_invalid_thinking_block_error(error_text: &str) -> bool {
     }
     (lower.contains("signature") && (lower.contains("invalid") || lower.contains("valid string")))
         || lower.contains("must contain thinking")
+        || lower.contains("invalid `data` in `redacted_thinking`")
 }
 
 static ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: LazyLock<Regex> = LazyLock::new(|| {
