@@ -1242,6 +1242,9 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         return filtered_messages
 
 
+NO_OP_STREAM_CHUNK_HOOK: Final = CustomLogger.async_post_call_streaming_hook
+
+
 @cache
 def subclass_overrides_hook(cls: type, hook_name: str, base: type = CustomLogger) -> bool:
     below_base: Final = takewhile(lambda klass: klass is not base, cls.__mro__)

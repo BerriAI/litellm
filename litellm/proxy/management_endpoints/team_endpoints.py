@@ -7102,7 +7102,7 @@ class _TeamsWithModelTable:
 
 
 _TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
- WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))
+ WHERE members_with_roles @> $1::text::jsonb
  ORDER BY ctid"""
 
 
@@ -7171,8 +7171,9 @@ async def _authorize_and_filter_teams(
         # Proxy admin: all teams
         return list(await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True}))
 
+    member_filter: Final = json.dumps([{"user_id": user_id}], ensure_ascii=True)
     member_team_ids: Final = [
-        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, user_id)
+        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, member_filter)
     ]
     teams_by_id: Final = {
         team.team_id: team
@@ -7859,9 +7860,6 @@ class _TeamDailyActivityScope(NamedTuple):
     api_key_filter: str | list[str] | None  # mutable-ok: downstream daily-activity signatures take str | list unions
 
 
-_EVERY_TEAM_ALIAS_SQL: Final = 'SELECT team_id, team_alias FROM "LiteLLM_TeamTable"'
-
-
 class _TeamAliasRow(TypedDict):
     team_id: ReadOnly[str]
     team_alias: ReadOnly[str | None]
@@ -7873,7 +7871,7 @@ _TEAM_ALIAS_ROWS: Final = TypeAdapter(tuple[_TeamAliasRow, ...])
 async def _alias_metadata_of_every_team(
     prisma_client: PrismaClient,
 ) -> dict[str, dict[str, object]]:  # mutable-ok: entity_metadata_field shape
-    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await prisma_client.db.query_raw(_EVERY_TEAM_ALIAS_SQL))
+    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await _team_db(prisma_client).group_by(by=["team_id", "team_alias"]))
     return {row["team_id"]: {"team_alias": row["team_alias"]} for row in rows}
 
 

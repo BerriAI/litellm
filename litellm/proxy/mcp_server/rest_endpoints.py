@@ -929,10 +929,13 @@ if MCP_AVAILABLE:
                 status_code=e.status_code, detail={"error": "The MCP server did not authorize the tool listing."}
             ) from e
         except Exception as e:
-            verbose_logger.exception("Could not list tools of MCP server %s for management", server.server_id)
+            fault: Final = classify_list_exception(e)
+            verbose_logger.warning(
+                "Could not list tools of MCP server %s for management: %s", server.server_id, fault.tag
+            )
             said: Final = ("The MCP server did not list its tools.", upstream_reason(str(e)))
             raise HTTPException(
-                status_code=list_fault_http_status(classify_list_exception(e)),
+                status_code=list_fault_http_status(fault),
                 detail={"error": " ".join(filter(None, said))},
             ) from e
         shown: Final = tools if include_disabled_tools else filter_tools_by_allowed_tools(tools, server)

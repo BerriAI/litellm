@@ -18552,6 +18552,8 @@ def _check_if_model_is_team_model(models: list[DeploymentTypedDict], user_row: _
     Check if model is a team model
 
     Check if user is a member of the team that the model belongs to
+
+    Returns copies, since the listing enriches its rows in place and the registry's own rows must stay as stored
     """
 
     user_team_models: Final[list[dict]] = []
@@ -18560,7 +18562,7 @@ def _check_if_model_is_team_model(models: list[DeploymentTypedDict], user_row: _
 
         if model_team_id is not None:
             if model_team_id in user_row.teams:
-                user_team_models.append(cast(dict, model))
+                user_team_models.append(cast(dict, copy.deepcopy(model)))
 
     return user_team_models
 
@@ -19027,9 +19029,18 @@ def _enrich_model_info_with_litellm_data(
         "supports_bedrock_native_structured_output_by_default": litellm_model_info.get(
             "supports_bedrock_native_structured_output_by_default"
         ),
+        "bedrock_supports_native_structured_output_by_default_v2": None,
     }
+    deployment_native_output: Final = model_info.get("supports_bedrock_native_structured_output")
     capable_model_info: Final = (
-        {**merged_model_info, "supports_native_structured_output": native_structured_output_support(native_output_info)}
+        {
+            **merged_model_info,
+            "supports_native_structured_output": (
+                deployment_native_output
+                if isinstance(deployment_native_output, bool)
+                else native_structured_output_support(native_output_info)
+            ),
+        }
         if "supports_native_structured_output" in merged_model_info
         and "supports_native_structured_output" not in stamped_model_info
         else merged_model_info
@@ -22434,7 +22445,7 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
     tx_manager: Final[_InvitationAcceptTxManager] = prisma_client.db.tx()
     async with tx_manager as tx:
         updated_count: Final = await tx.litellm_invitationlink.update_many(
-            where={"id": data.invitation_link, "is_accepted": False},
+            where={"id": data.invitation_link, "is_accepted": False, "expires_at": invite_obj.expires_at},
             data={
                 "is_accepted": True,
                 "updated_at": current_time,

@@ -192,6 +192,7 @@ from litellm.llms.bedrock.common_utils import (
     deployment_model_info,
     for_bedrock_json_tool_retry,
     is_bedrock_service_tier_rejection,
+    requests_native_output,
     without_bedrock_route_prefix,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
@@ -3746,12 +3747,37 @@ def _buffered_stream_fallback(
 
 def _native_output_attempt_timeout(
     ctx: CompletionDispatchContext, fallback: NativeOutputFallback | None
-) -> float | str | httpx.Timeout | None:
+) -> float | httpx.Timeout | None:
     if fallback is None:
         return ctx.timeout
     retry_timeout: Final = ctx.timeout_for_optional_params(fallback.optional_params)
     ctx.logging.record_applied_timeout(retry_timeout)
     return retry_timeout
+
+
+def _complete_bedrock_mantle(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    requested_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(ctx.optional_params)
+
+    def mantle_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
+        if fallback is None:
+            return _complete_with_provider_config(ctx)
+        return _complete_with_provider_config(
+            replace(
+                ctx,
+                optional_params=dict(fallback.optional_params),
+                litellm_params=dict(fallback.litellm_params),
+                timeout=_native_output_attempt_timeout(ctx, fallback),
+            )
+        )
+
+    return call_with_native_output_fallback(
+        mantle_attempt,
+        partial(_native_output_fallback, ctx, requested_params, dict(ctx.litellm_params))
+        if requests_native_output(requested_params)
+        else None,
+        ctx.model,
+        logging_obj=ctx.logging,
+    )
 
 
 def _complete_bedrock_with_signed_thinking_retry(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -4717,7 +4743,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "xai": _complete_with_provider_config,
             "groq": _complete_with_provider_config,
             "opencode_go": _complete_with_provider_config,
-            "bedrock_mantle": _complete_with_provider_config,
+            "bedrock_mantle": _complete_bedrock_mantle,
             "a2a": _complete_with_provider_config,
             "gigachat": _complete_with_provider_config,
             "sap": _complete_sap,
