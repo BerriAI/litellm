@@ -64,7 +64,7 @@ def _fold_output_format_into_output_config(
 
 
 def sanitize_vertex_anthropic_output_params(
-    data: dict[str, object], model: str, effort_model: str | None = None
+    data: dict[str, object], model: str, accepts_effort: bool | None = None
 ) -> None:
     """
     Strip Vertex-unsupported keys from ``output_config`` /
@@ -96,7 +96,9 @@ def sanitize_vertex_anthropic_output_params(
         return
 
     drop_keys: Final = set(VERTEX_UNSUPPORTED_OUTPUT_CONFIG_KEYS)
-    if "effort" in output_config and not _model_accepts_output_config_effort(effort_model or model):
+    if "effort" in output_config and not (
+        _model_accepts_output_config_effort(model) if accepts_effort is None else accepts_effort
+    ):
         from litellm._logging import verbose_logger
 
         verbose_logger.debug(

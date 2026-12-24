@@ -3340,6 +3340,11 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             return provider_row
         return AnthropicModelInfo._supports_model_capability(model, key, provider)
 
+    def effort_accepted_after_transform(self, model: str, litellm_params: Mapping[str, object]) -> bool:
+        effort_model: Final = self._effort_capability_model(model, litellm_params) or model
+        deployment: Final = deployment_model_info(litellm_params) or {}
+        return any(self._declared_effort_flag(effort_model, key, deployment) for key in EFFORT_CAPABILITY_KEYS)
+
     def _drops_unsupported_output_config(
         self, model: str, output_config: Mapping[str, object], deployment: Mapping[str, object]
     ) -> bool:

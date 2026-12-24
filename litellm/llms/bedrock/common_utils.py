@@ -767,6 +767,7 @@ def apply_bedrock_invoke_structured_output(
 def strip_unsupported_bedrock_invoke_output_config_keys(
     model: str,
     request_body: dict[str, object],  # mutable-ok: edited in place like siblings
+    accepts_effort: Callable[[], bool] | None = None,
 ) -> None:
     """
     Drop ``output_config`` keys the Bedrock model does not accept.
@@ -787,6 +788,8 @@ def strip_unsupported_bedrock_invoke_output_config_keys(
     if _bedrock_model_supports(model, "supports_output_config") or AnthropicConfig.model_supports_effort_param(
         model, "bedrock"
     ):
+        return
+    if accepts_effort is not None and accepts_effort():
         return
 
     verbose_logger.warning(

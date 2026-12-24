@@ -2843,6 +2843,39 @@ def test_anthropic_chat_request_on_a_shipped_name_keeps_a_level_its_call_model_i
     assert result.get("output_config") == {"effort": "xhigh"}
 
 
+@pytest.mark.parametrize(
+    ("config", "model"),
+    [
+        pytest.param(AmazonAnthropicClaudeConfig(), "anthropic.claude-house-enabled", id="bedrock_invoke"),
+        pytest.param(VertexAIAnthropicConfig(), "claude-house-enabled", id="vertex_ai"),
+    ],
+)
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param({"model_info": {"supports_output_config": True}}, id="flag_only"),
+        pytest.param(
+            {"base_model": "claude-sonnet-4-6", "model_info": {"supports_output_config": True}},
+            id="flag_and_capable_base_model",
+        ),
+    ],
+)
+def test_provider_request_keeps_an_effort_the_deployment_model_info_enables(
+    config: AnthropicConfig, model: str, litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = config.transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"max_tokens": 100, "output_config": {"effort": "low"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "low"}
+
+
 def test_vertex_anthropic_request_strips_an_effort_the_deployment_disables_despite_a_capable_base_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
