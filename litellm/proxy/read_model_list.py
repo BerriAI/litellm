@@ -9,8 +9,9 @@ effects.
 Instead we reuse ``ProxyConfig.get_config`` — the actual config reader — so the
 gateway inherits the same heavy lifting the proxy does: ``include:`` merging,
 ``os.environ/`` + secret-manager resolution, and DB-stored models (when a DB is
-configured). Its only proxy-setup side effect is bringing up the configured
-secret manager, which is what makes that resolution work. Returns the resolved
+configured). Its only proxy-setup side effects are bringing up the configured
+secret manager and setting the config's ``environment_variables`` the process
+lacks, as proxy startup does, which is what makes that resolution work. Returns the resolved
 ``model_list``; the Rust side deserializes each entry into its ``Deployment``.
 """
 
@@ -25,5 +26,5 @@ def read_model_list(config_path: str) -> list[dict[str, object]]:
     resolved ``model_list``."""
     from litellm.proxy.proxy_server import ProxyConfig
 
-    config: Final = asyncio.run(ProxyConfig().get_config(config_file_path=config_path))
+    config: Final = asyncio.run(ProxyConfig().get_config(config_file_path=config_path, environment_first=True))
     return config.get("model_list") or []

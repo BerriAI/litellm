@@ -5846,6 +5846,13 @@ def _config_entries(config: Mapping[str, object], section: str) -> tuple[Mapping
     return tuple(entry for entry in entries if entry is not None)
 
 
+def _environment_variables_unset_in_process(config: Mapping[str, object]) -> Mapping[object, object]:
+    section: Final = _ENVIRONMENT_SECTION.validate_python(config.get("environment_variables") or {})
+    return MappingProxyType(
+        {key: value for key, value in section.items() if isinstance(key, str) and key not in os.environ}
+    )
+
+
 def _environment_keys(config: Mapping[str, object]) -> frozenset[str]:
     section: Final = _ENVIRONMENT_SECTION.validate_python(config.get("environment_variables") or {})
     return frozenset(key for key in section if isinstance(key, str))
@@ -7177,7 +7184,8 @@ class ProxyConfig:
 
         Args:
             config_file_path (str): path to the config file
-            environment_first (bool): set the config's environment_variables before resolving its os.environ/ refs
+            environment_first (bool): set the config's environment_variables before resolving its os.environ/ refs,
+                only those the process lacks unless bucket reload is on
         Returns:
             dict: config
 
@@ -7242,8 +7250,12 @@ class ProxyConfig:
             compute_sigv4_hmac_in_fips_provider(True)
 
         self._initialize_secret_manager_from_raw_config(config=config, config_file_path=config_file_path)
-        if environment_first:
-            self._reload_config_environment(self._bucket_config_read if bucket_name is not None else config)
+        if environment_first and ProxyStartupEvent.bucket_config_reload_enabled():
+            self._reload_bucket_environment(self._bucket_config_read)
+        elif environment_first:
+            self._load_environment_variables(
+                config={"environment_variables": _environment_variables_unset_in_process(config)}
+            )
 
         config = dict(
             keeping_refreshed_redis_passwords(
@@ -7353,10 +7365,10 @@ class ProxyConfig:
         "no_proxy",
     }
 
-    def _load_environment_variables(self, config: dict):
+    def _load_environment_variables(self, config: Mapping[str, object]) -> None:
         _ = self._captured_environment_before_config()
         ## ENVIRONMENT VARIABLES
-        environment_variables: Final = config.get("environment_variables", None)
+        environment_variables: Final = _ENVIRONMENT_SECTION.validate_python(config.get("environment_variables") or {})
         if environment_variables:
             for key, value in environment_variables.items():
                 if not isinstance(key, str):
@@ -9701,7 +9713,7 @@ class ProxyConfig:
             )
             return None
         try:
-            self._reload_config_environment(content)
+            self._reload_bucket_environment(content)
         except Exception as e:  # noqa: BLE001  # unusable environment_variables must keep the last good config
             self._log_refused_bucket_config_once(content, logging.WARNING, _INVALID_BUCKET_SETTINGS, location, e)
             return None
@@ -9758,7 +9770,7 @@ class ProxyConfig:
             unresolved=unresolved,
         )
 
-    def _reload_config_environment(self, content: Mapping[str, object]) -> None:
+    def _reload_bucket_environment(self, content: Mapping[str, object]) -> None:
         if content.get("environment_variables") == self._bucket_config_accepted.get("environment_variables"):
             return
         set_by_files: Final = _environment_keys(self._bucket_config_accepted) | _environment_keys(content)
