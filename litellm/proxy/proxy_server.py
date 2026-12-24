@@ -142,7 +142,6 @@ from litellm.litellm_core_utils.token_counter import (
     offload_token_count,
     sends_function_tools,
 )
-from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.llms.bedrock.count_tokens.kimi_k3 import (
     HUGGING_FACE_SOURCE,
     KimiK3Encodings,
@@ -18268,7 +18267,7 @@ async def _count_request_tokens(
             forwards_request_fields=(context_edits is not None and edited_request is None)
             or bool(forwarded_count_options),
             estimates_on_any_failure=provider_counter.estimates_on_any_failure,
-            falls_back_to_estimate=isinstance(provider_counter, BedrockTokenCounter)
+            falls_back_to_estimate=_count_model_counter(settings) is None
             and is_bedrock_mantle_deployment(count_litellm_params),
         )
     )
