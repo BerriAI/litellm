@@ -4,6 +4,7 @@ scoring, message stubbing, and retrieval tool injection.
 """
 
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Final, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -12,6 +13,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.compression.message_stubbing import (
     extract_key,
     stub_message,
+    stub_text,
     truncate_message,
 )
 from litellm.compression.retrieval_tool import build_retrieval_tool
@@ -499,6 +501,30 @@ def _get_dropped_tool_span_indices(kept_indices: set[int], tool_exchange_spans: 
     return dropped_tool_span_indices
 
 
+def _stub_tool_results(
+    message: Mapping[str, object], index: int, taken_keys: AbstractSet[str]
+) -> tuple[Mapping[str, object], Mapping[str, str]]:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(message.get("content"))
+    except ValidationError:
+        return message, {}
+    results: Final = {
+        position: _content_to_text(block.get("content", ""))
+        for position, block in enumerate(blocks)
+        if block.get("type") == "tool_result"
+    }
+    claimed_keys: Final = set(taken_keys)
+    keys: Final = {
+        position: extract_key({"content": text}, fallback_index=index, used_keys=claimed_keys)
+        for position, text in results.items()
+    }
+    stubbed_blocks: Final = [
+        {**block, "content": stub_text(results[position], keys[position])} if position in keys else block
+        for position, block in enumerate(blocks)
+    ]
+    return {**message, "content": stubbed_blocks}, {keys[position]: results[position] for position in keys}
+
+
 def compress(
     messages: Sequence[Mapping[str, object]],
     model: str,
@@ -677,6 +703,10 @@ def compress(
 
     for i, msg in enumerate(original_messages):
         if i in dropped_tool_span_indices:
+            stubbed_exchange, exchange_cache = _stub_tool_results(msg, index=i, taken_keys=used_keys)
+            compressed_messages.append(dict(stubbed_exchange))
+            cache.update(exchange_cache)
+            used_keys.update(exchange_cache)
             continue
         if i in kept_indices:
             # Use the truncated version if we made one, otherwise the original

@@ -62,15 +62,16 @@ def stub_message(message: dict, key: str) -> dict[str, object]:
     if isinstance(content, list):
         content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
 
+    return {**message, "content": stub_text(content, key)}
+
+
+def stub_text(content: str, key: str) -> str:
     line_count: Final = content.count("\n") + 1
     content_type: Final = detect_content_type(content)
-
-    stub_content: Final = (
+    return (
         f"[Compressed: {key} — {line_count} lines, {content_type}. "
         f"Use litellm_content_retrieve tool to get full content.]"
     )
-
-    return {**message, "content": stub_content}
 
 
 def truncate_message(message: dict, max_tokens: int) -> dict:

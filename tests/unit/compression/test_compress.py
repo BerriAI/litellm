@@ -231,6 +231,81 @@ def test_compress_keeps_part_level_cache_control_row_verbatim():
     assert len(result["cache"]) >= 1
 
 
+def test_a_tool_exchange_left_out_of_the_budget_keeps_its_calls_with_retrievable_results() -> None:
+    tool_calls: Final = {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "Checking both."},
+            {"type": "tool_use", "id": "toolu_weather", "name": "get_weather", "input": {"city": "Paris"}},
+            {"type": "tool_use", "id": "toolu_time", "name": "get_time", "input": {"city": "Tokyo"}},
+        ],
+    }
+    weather_report: Final = "Wind gusts reach 47 km/h from the north-northwest. " * 150
+    time_report: Final = "Local time 14:32, sunrise 06:41, sunset 16:38. " * 150
+    reminder: Final = {"type": "text", "text": "Reminder: keep answers short."}
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris and the time in Tokyo."},
+        tool_calls,
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_weather", "content": weather_report},
+                {"type": "tool_result", "tool_use_id": "toolu_time", "content": [{"type": "text", "text": time_report}]},
+                reminder,
+            ],
+        },
+        {"role": "assistant", "content": "Bring a jacket, and it is still daytime in Tokyo."},
+        {"role": "user", "content": "Now draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+    )
+
+    weather_stub, time_stub, kept_reminder = result["messages"][2]["content"]
+    weather_key: Final = weather_stub["content"].split()[1]
+    time_key: Final = time_stub["content"].split()[1]
+    retrievable_keys: Final = result["tools"][0]["input_schema"]["properties"]["key"]["enum"]
+    assert result["messages"][1] == tool_calls
+    assert (weather_stub["tool_use_id"], time_stub["tool_use_id"]) == ("toolu_weather", "toolu_time")
+    assert (result["cache"][weather_key], result["cache"][time_key]) == (weather_report, time_report)
+    assert {weather_key, time_key} <= set(retrievable_keys)
+    assert kept_reminder == reminder
+    assert result["compressed_tokens"] < token_counter(model="gpt-4o", messages=messages)
+
+
+def test_a_left_out_tool_exchange_whose_result_turn_holds_a_bare_string_is_sent_unchanged() -> None:
+    tool_call: Final = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Paris"}}],
+    }
+    tool_result: Final = {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Sunny. " * 2000}, "stray text"],
+    }
+    messages: Final = [
+        {"role": "user", "content": "Check the weather in Paris."},
+        tool_call,
+        tool_result,
+        {"role": "assistant", "content": "Sunny all day."},
+        {"role": "user", "content": "Now draft a packing list for a beach holiday in Bali."},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=500,
+    )
+
+    assert result["messages"][1:3] == [tool_call, tool_result]
+
+
 @pytest.mark.respx(assert_all_called=True)
 def test_embedding_scorer(respx_mock: respx.MockRouter) -> None:
     auth_context: Final = "Authentication code " * 2000

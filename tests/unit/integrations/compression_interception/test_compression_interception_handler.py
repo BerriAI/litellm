@@ -798,12 +798,10 @@ async def test_session_whose_thinking_was_dropped_never_replays_it_against_anoth
 
     assert len(sent) == 4
     assert sent[2][0] != session[:5]
-    assert sent[3][0] == [
-        task,
-        *_quote_round(1, 450, thinking=False),
-        *_quote_round(2, 450, thinking=False),
-        *_quote_round(3, 15, thinking=False),
+    assert [message for message in sent[3][0] if message["role"] == "assistant"] == [
+        _quote_round(turn, words, thinking=False)[0] for turn, words in ((1, 450), (2, 450), (3, 15))
     ]
+    assert sent[3][0][-1] == _quote_round(3, 15)[1]
     assert not any(_replays_against_another_history(request, produced_after) for request in sent)
     assert [_reported_tokens_after(request) for request in requests if request][2:] == [
         token_counter(model="gpt-4o", messages=messages) for messages, _ in sent[2:]
