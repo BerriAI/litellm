@@ -2096,8 +2096,9 @@ async def test_workers_in_different_timezones_share_one_count_for_the_same_minut
 
 @pytest.mark.parametrize("limit", ["rpm", "tpm"])
 @pytest.mark.parametrize("configured_on", ["deployment", "litellm_params", "model_info"])
+@pytest.mark.parametrize("messages", [[{"role": "user", "content": "hi"}], None], ids=["with-tokens", "tokenless"])
 async def test_a_deployment_limited_to_zero_is_skipped_even_when_it_is_the_fastest(
-    limit: str, configured_on: str
+    limit: str, configured_on: str, messages: list[dict[str, str]] | None
 ) -> None:
     cache: Final = DualCache()
     handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
@@ -2117,7 +2118,7 @@ async def test_a_deployment_limited_to_zero_is_skipped_even_when_it_is_the_faste
             {**zero_limit["deployment"], "litellm_params": zero_limit["litellm_params"], "model_info": zero_limit["model_info"]},
             {"litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"id": "no-limit"}},
         ],
-        messages=[{"role": "user", "content": "hi"}],
+        messages=messages,
     )
     assert selected is not None
     assert selected["model_info"]["id"] == "no-limit"

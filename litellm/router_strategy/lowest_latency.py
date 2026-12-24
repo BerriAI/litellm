@@ -648,6 +648,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
 
             _deployment_tpm = _configured_limit(_deployment, "tpm")
             _deployment_rpm = _configured_limit(_deployment, "rpm")
+            if _deployment_tpm <= 0 or _deployment_rpm <= 0:
+                continue
             item_latency = item_map.get("latency_normalized", [])
             item_ttft_latency = item_map.get("time_to_first_token_seconds", [])
             item_rpm = item_map.get(precise_minute, {}).get("rpm", 0)
