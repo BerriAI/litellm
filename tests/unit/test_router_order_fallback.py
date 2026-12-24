@@ -12,6 +12,7 @@ from typing import Callable, Final, Optional
 import httpx
 import pytest
 import respx
+import time_machine
 from fastapi import HTTPException
 from openai import AsyncOpenAI
 
@@ -519,10 +520,31 @@ async def test_router_order_fallback_keeps_the_provider_error_when_the_next_orde
     assert provider_route.call_count == 1
 
 
+def _tier(order: int, deployment_id: str, **params: object) -> dict[str, object]:
+    return {
+        "model_name": "test-model",
+        "litellm_params": {"model": "gpt-4o", "api_key": "key", "order": order, **params},
+        "model_info": {"id": deployment_id},
+    }
+
+
 @pytest.mark.parametrize("routing_strategy", ["usage-based-routing", "latency-based-routing"])
+@pytest.mark.parametrize(
+    "later_tiers",
+    [
+        pytest.param([], id="rate_limited_tier_is_last"),
+        pytest.param(
+            [_tier(3, "third", mock_response="never reached", tags=["provider:third"])],
+            id="a_tier_the_request_cannot_use_follows_it",
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_router_order_fallback_stays_retryable_when_the_next_order_is_at_its_rpm_limit(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, routing_strategy: str
+async def test_router_order_fallback_stays_retryable_when_a_later_order_is_at_its_rpm_limit(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    routing_strategy: str,
+    later_tiers: list[dict[str, object]],
 ):
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
@@ -530,33 +552,29 @@ async def test_router_order_fallback_stays_retryable_when_the_next_order_is_at_i
     )
     router: Final = Router(
         model_list=[
-            {
-                "model_name": "test-model",
-                "litellm_params": {"model": "gpt-4o", "api_key": "key", "order": 1},
-                "model_info": {"id": "first"},
-            },
-            {
-                "model_name": "test-model",
-                "litellm_params": {
-                    "model": "gpt-4o",
-                    "api_key": "key",
-                    "mock_response": "served by order 2",
-                    "order": 2,
-                    "rpm": 1,
-                },
-                "model_info": {"id": "second"},
-            },
+            _tier(1, "first", tags=["provider:main"]),
+            _tier(2, "second", mock_response="served by order 2", rpm=1, tags=["provider:main"]),
+            *later_tiers,
         ],
         routing_strategy=routing_strategy,
+        enable_tag_filtering=True,
         num_retries=0,
         disable_cooldowns=True,
     )
+    request: Final = {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "metadata": {"tags": ["&provider:main"]},
+    }
 
-    served: Final = await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hi"}])
-    assert served.choices[0].message.content == "served by order 2"
+    # One fixed minute, so both calls count against the same rpm window. It is in the future because
+    # the usage counters expire on the real clock
+    with time_machine.travel("2099-07-15T10:17:05Z", tick=False):
+        served: Final = await router.acompletion(**request)
+        assert served.choices[0].message.content == "served by order 2"
 
-    with pytest.raises(RouterRateLimitError, match="No deployments available"):
-        await router.acompletion(model="test-model", messages=[{"role": "user", "content": "hi"}])
+        with pytest.raises(RouterRateLimitError, match="No deployments available"):
+            await router.acompletion(**request)
 
 
 def _capacity_refusal() -> Exception:
