@@ -103,7 +103,7 @@ litellm_spend_metric_total{api_key_alias="alias",api_provider="line\nbreak",clie
 # TYPE litellm_remaining_requests_metric gauge
 # HELP litellm_remaining_tokens_metric remaining tokens for model, returned from LLM API Provider
 # TYPE litellm_remaining_tokens_metric gauge
-# HELP litellm_overhead_latency_metric Latency overhead (milliseconds) added by LiteLLM processing
+# HELP litellm_overhead_latency_metric Latency overhead (seconds) added by LiteLLM processing
 # TYPE litellm_overhead_latency_metric histogram
 # HELP litellm_overhead_with_guardrails_latency_metric Total internal latency (seconds) added by LiteLLM, including pre/post-call guardrails (excludes the LLM API call)
 # TYPE litellm_overhead_with_guardrails_latency_metric histogram
@@ -154,6 +154,8 @@ litellm_spend_metric_total{api_key_alias="alias",api_provider="line\nbreak",clie
 litellm_requests_metric_total{api_key_alias="alias",api_provider="x",client_ip="",end_user="eu",hashed_api_key="hash",model="gpt",model_id="id2",org_alias="z",org_id="y",requested_model="id",team="team",team_alias="team alias \"q\"",user="user",user_agent="",user_email="u@x"} 3.5
 # HELP litellm_zero_cost_requests_total Requests that carried usage but were logged at $0 on a model whose pricing entry has a non-zero rate, or on a Bedrock ARN that names no priced model, by reason (missing_pricing_key, pricing_not_applied, cost_calculation_error, unpriced_bedrock_arn)
 # TYPE litellm_zero_cost_requests_total counter
+# HELP litellm_provider_filtered_responses_total Successful responses whose output the provider's content filter blocked or cut short, by the provider's finish or block reason (content_filter when it gives no known one)
+# TYPE litellm_provider_filtered_responses_total counter
 # HELP litellm_spend_capture_rate Share of the provider's bill LiteLLM captured as spend over the scheduled check's window (captured spend / provider bill), by api_provider; NaN when the last check produced no rate
 # TYPE litellm_spend_capture_rate gauge
 # HELP litellm_cache_hits_metric_total Total number of LiteLLM cache hits

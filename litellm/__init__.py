@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import gc as _gc
+import sys as _sys
 import threading as _threading
+from types import ModuleType as _ModuleType
 from typing import Final as _Final
 
 _gc_paused: _Final = _gc.isenabled() and _threading.active_count() == 1
@@ -209,6 +211,7 @@ log_raw_request_response: bool = False
 log_client_error_tracebacks: bool = False
 log_auth_failure_key_identity: bool = False
 request_correlation_in_logs: bool = False
+strip_base64_files_from_logs: bool = False
 redact_messages_in_exceptions: Optional[bool] = False
 redact_user_api_key_info: Optional[bool] = False
 # When True (default — preserves historical behavior), the Router appends
@@ -246,6 +249,8 @@ token: Optional[str] = (
 )
 max_tokens: int = DEFAULT_MAX_TOKENS  # OpenAI Defaults
 drop_params = drop_params_env_flag(os.environ, verbose_logger)
+if TYPE_CHECKING:
+    best_effort: bool
 modify_params = env_flag(os.environ, "LITELLM_MODIFY_PARAMS", verbose_logger)
 bedrock_neutralize_orphaned_tool_blocks: bool = True
 use_chat_completions_url_for_anthropic_messages: bool = bool(
@@ -298,6 +303,7 @@ predibase_key: Optional[str] = None
 huggingface_key: Optional[str] = None
 vertex_project: Optional[str] = None
 vertex_location: Optional[str] = None
+check_url_model_against_key_models: bool = True
 predibase_tenant_id: Optional[str] = None
 togetherai_api_key: Optional[str] = None
 cloudflare_api_key: Optional[str] = None
@@ -371,6 +377,7 @@ banned_keywords_list: Optional[Union[str, List]] = None
 llm_guard_mode: Literal["all", "key-specific", "request-specific"] = "all"
 guardrail_name_config_map: Dict[str, GuardrailItem] = {}
 include_cost_in_streaming_usage: bool = False
+custom_pricing_overrides_provider_returned_cost: bool = False
 reasoning_auto_summary: bool = False
 reasoning_effort_rounding: Literal["up", "down"] = "up"
 ### PROMPTS ####
@@ -509,16 +516,19 @@ prometheus_end_user_metrics_ttl_seconds: Optional[float] = 3600.0
 prometheus_end_user_metrics_cleanup_interval_seconds: Optional[float] = 60.0
 prometheus_metrics_max_series_per_metric: Optional[int] = None
 prometheus_metrics_ttl_seconds: Optional[float] = None
+prometheus_metrics_export_mode: Literal["prometheus", "otlp", "both"] = "prometheus"
 prometheus_metrics_cleanup_interval_seconds: Optional[float] = 60.0
 disable_add_prefix_to_prompt: bool = False  # used by anthropic, to disable adding prefix to prompt
 disable_copilot_system_to_assistant: bool = False  # If false (default), converts all 'system' role messages to 'assistant' for GitHub Copilot compatibility. Set to true to disable this behavior.
 force_redis_hash_tag_grouping: bool = False
 public_mcp_servers: Optional[List[str]] = None
-public_mcp_hub_strict_whitelist: bool = True
 public_model_groups: Optional[List[str]] = None
 public_skills_index: bool = False
 public_agent_groups: Optional[List[str]] = None
 agent_search_embedding_model: Optional[str] = None
+beta_memory_features_enabled: bool = False
+memory_embedding_model: Optional[str] = None
+memory_s3_vector_index: Optional[str] = None
 mcp_tool_search: Optional[Mapping[str, object]] = None
 skill_search_embedding_model: Optional[str] = None
 # Supports both old format (Dict[str, str]) and new format (Dict[str, Dict[str, Any]])
@@ -730,6 +740,7 @@ qwen_ai_platform_models: Set[str] = set()
 moonshot_models: Set[str] = set()
 publicai_models: Set[str] = set()
 darkbloom_models: Set[str] = set()
+cysuo_models: Final[set[str]] = set()  # mutable-ok: price reloads update the provider registry in place
 openinfer_models: Final[Set[str]] = set()
 kyma_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 streamlake_models: Final[Set[str]] = set()
@@ -737,6 +748,7 @@ resetdata_models: Final[set[str]] = set()  # mutable-ok: populated when the shar
 wally_models: Final[Set[str]] = set()
 huawei_maas_models: Final[Set[str]] = set()
 lyceum_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+coreweave_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 zerogpu_models: Final[Set[str]] = set()
 v0_models: Set[str] = set()
 vispark_models: Final[Set[str]] = set()
@@ -772,7 +784,17 @@ perplexity_orchestrator_models: Final[set[str]] = set()  # mutable-ok: populated
 aiand_models: Set[str] = set()
 reducto_models: Set[str] = set()
 nace_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+typesafe_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+bespoke_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+laya_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+eu_jev_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+strands_decider_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+parallel_ai_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+empiriolabs_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+eevo_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
+bivia_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 bedrock_mantle_models: Set[str] = set()
+anthropic_google_cloud_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 
 
 def is_bedrock_pricing_only_model(key: str) -> bool:
@@ -915,6 +937,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "moonshot": moonshot_models,
             "publicai": publicai_models,
             "darkbloom": darkbloom_models,
+            "cysuo": cysuo_models,
             "openinfer": openinfer_models,
             "kyma": kyma_models,
             "streamlake": streamlake_models,
@@ -922,6 +945,7 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "wally": wally_models,
             "huawei_maas": huawei_maas_models,
             "lyceum": lyceum_models,
+            "coreweave": coreweave_models,
             "zerogpu": zerogpu_models,
             "v0": v0_models,
             "vispark": vispark_models,
@@ -955,7 +979,17 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "aiand": aiand_models,
             "reducto": reducto_models,
             "nace": nace_models,
+            "typesafe": typesafe_models,
+            "bespoke": bespoke_models,
+            "laya": laya_models,
+            "eu_jev": eu_jev_models,
+            "strands_decider": strands_decider_models,
+            "parallel_ai": parallel_ai_models,
+            "empiriolabs": empiriolabs_models,
+            "eevo": eevo_models,
+            "bivia": bivia_models,
             "bedrock_mantle": bedrock_mantle_models,
+            "anthropic_google_cloud": anthropic_google_cloud_models,
         }
     )
 
@@ -1004,8 +1038,8 @@ def _is_a_model_of(listing: str, key: str, value: Mapping[str, object]) -> bool:
             return "-to-" not in key
         case "together_ai":
             return not key.startswith("together-ai-")
-        case "nace":
-            return value.get("mode") == "ocr"
+        case "parallel_ai":
+            return value.get("mode") != "search"
         case _:
             return True
 
@@ -1253,6 +1287,7 @@ def _known_models() -> frozenset[str]:
         | moonshot_models
         | publicai_models
         | darkbloom_models
+        | cysuo_models
         | openinfer_models
         | kyma_models
         | streamlake_models
@@ -1260,6 +1295,7 @@ def _known_models() -> frozenset[str]:
         | wally_models
         | huawei_maas_models
         | lyceum_models
+        | coreweave_models
         | zerogpu_models
         | v0_models
         | vispark_models
@@ -1281,7 +1317,17 @@ def _known_models() -> frozenset[str]:
         | docker_model_runner_models
         | reducto_models
         | nace_models
+        | typesafe_models
+        | bespoke_models
+        | laya_models
+        | eu_jev_models
+        | strands_decider_models
+        | parallel_ai_models
+        | empiriolabs_models
+        | eevo_models
+        | bivia_models
         | bedrock_mantle_models
+        | anthropic_google_cloud_models
         | coralbricks_models
         | perplexity_orchestrator_models
         | aiand_models
@@ -1396,6 +1442,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "moonshot": moonshot_models,
         "publicai": publicai_models,
         "darkbloom": darkbloom_models,
+        "cysuo": cysuo_models,
         "openinfer": openinfer_models,
         "kyma": kyma_models,
         "streamlake": streamlake_models,
@@ -1403,6 +1450,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "wally": wally_models,
         "huawei_maas": huawei_maas_models,
         "lyceum": lyceum_models,
+        "coreweave": coreweave_models,
         "zerogpu": zerogpu_models,
         "v0": v0_models,
         "vispark": vispark_models,
@@ -1435,7 +1483,17 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "aiand": aiand_models,
         "reducto": reducto_models,
         "nace": nace_models,
+        "typesafe": typesafe_models,
+        "bespoke": bespoke_models,
+        "laya": laya_models,
+        "eu_jev": eu_jev_models,
+        "strands_decider": strands_decider_models,
+        "parallel_ai": parallel_ai_models,
+        "empiriolabs": empiriolabs_models,
+        "eevo": eevo_models,
+        "bivia": bivia_models,
         "bedrock_mantle": bedrock_mantle_models,
+        "anthropic_google_cloud": anthropic_google_cloud_models,
     }
 
 
@@ -1603,7 +1661,8 @@ from .exceptions import (
     ModelNotMappedError as ModelNotMappedError,
 )
 from .budget_manager import BudgetManager
-from .assistants.main import *
+from .types.llms.openai import *
+from .types.router import *
 from .batches.main import *
 from .images.main import *
 from .videos.main import *
@@ -1851,6 +1910,12 @@ if TYPE_CHECKING:
     from .llms.bedrock.claude_platform.transformation import (
         BedrockClaudePlatformConfig as BedrockClaudePlatformConfig,
     )
+    from .llms.anthropic_google_cloud.chat.transformation import (
+        AnthropicGoogleCloudConfig as AnthropicGoogleCloudConfig,
+    )
+    from .llms.anthropic_google_cloud.messages.transformation import (
+        AnthropicGoogleCloudMessagesConfig as AnthropicGoogleCloudMessagesConfig,
+    )
     from .llms.bedrock.claude_platform.messages_transformation import (
         BedrockClaudePlatformMessagesConfig as BedrockClaudePlatformMessagesConfig,
     )
@@ -1910,6 +1975,9 @@ if TYPE_CHECKING:
     from .llms.gemini.decisions.transformation import (
         GeminiDecisionsConfig as GeminiDecisionsConfig,
     )
+    from .llms.vertex_ai.decisions.transformation import (
+        VertexAIDecisionsConfig as VertexAIDecisionsConfig,
+    )
     from .llms.nace.decisions.transformation import (
         NaceDecisionsConfig as NaceDecisionsConfig,
     )
@@ -1954,6 +2022,12 @@ if TYPE_CHECKING:
     )
     from .llms.bespoke.decisions.transformation import (
         BespokeDecisionsConfig as BespokeDecisionsConfig,
+    )
+    from .llms.eevo.decisions.transformation import (
+        EevoDecisionsConfig as EevoDecisionsConfig,
+    )
+    from .llms.bivia.decisions.transformation import (
+        BiviaDecisionsConfig as BiviaDecisionsConfig,
     )
     from .llms.empiriolabs.decisions.transformation import (
         EmpirioLabsDecisionsConfig as EmpirioLabsDecisionsConfig,
@@ -2364,9 +2438,6 @@ if TYPE_CHECKING:
     from .llms.inception.completion.transformation import (
         InceptionTextCompletionConfig as InceptionTextCompletionConfig,
     )
-    from .llms.azure.azure import (
-        AzureOpenAIAssistantsAPIConfig as AzureOpenAIAssistantsAPIConfig,
-    )
     from .llms.heroku.chat.transformation import HerokuChatConfig as HerokuChatConfig
     from .llms.cometapi.chat.transformation import CometAPIConfig as CometAPIConfig
     from .llms.azure.chat.gpt_transformation import (
@@ -2537,13 +2608,13 @@ if TYPE_CHECKING:
     cost_per_token: Callable[..., Tuple[float, float]]
     completion_cost: Callable[..., float]
     response_cost_calculator: Callable[..., float]
-    modify_integration: Callable[..., None]
 
     # Utils functions - type stubs for truly lazy loaded functions only
     # (functions NOT imported via "from .main import *")
     get_response_string: Callable[..., str]
     supports_function_calling: Callable[..., bool]
     supports_web_search: Callable[..., bool]
+    supports_service_tier: Callable[..., bool]
     supports_tool_search: Callable[..., bool]
     supports_url_context: Callable[..., bool]
     supports_continuation: Callable[..., bool]
@@ -2647,3 +2718,16 @@ mark_litellm_import_complete()
 
 if _gc_paused:
     _gc.set_threshold(*_gc_thresholds)
+
+
+class _LiteLLMModule(_ModuleType):
+    @property
+    def best_effort(self) -> bool:
+        return drop_params
+
+    @best_effort.setter
+    def best_effort(self, value: bool) -> None:
+        self.drop_params = value
+
+
+_sys.modules[__name__].__class__ = _LiteLLMModule

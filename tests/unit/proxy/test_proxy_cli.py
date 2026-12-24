@@ -386,6 +386,111 @@ class TestProxyInitializationHelpers:
         assert {call.request.headers["Authorization"] for call in respx.calls} == {"Bearer sk-cli-master"}
 
     @respx.mock
+    def test_test_flag_moves_past_a_listed_model_that_answers_streaming_requests_only(self) -> None:
+        _mock_cli_test_model_list(
+            httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "streaming-only-model", "mode": "chat"},
+                        {"id": "served-chat-model", "mode": "chat"},
+                    ]
+                },
+            )
+        )
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            body: Final = json.loads(request.content)
+            if body["model"] == "streaming-only-model" and not body.get("stream"):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": 'This model only supports streaming. Set "stream": true.',
+                            "type": "invalid_request_error",
+                            "param": "stream",
+                            "code": "400",
+                        }
+                    },
+                )
+            return _cli_test_completion_reply(request)
+
+        completions: Final = (
+            respx.post(url__regex=rf"^{re.escape(_CLI_TEST_PROXY)}/(chat/)?completions$").mock(side_effect=reply).calls
+        )
+
+        run_server.main(["--test", *_CLI_TEST_PROXY_ARGS], standalone_mode=False)
+
+        assert [json.loads(call.request.content)["model"] for call in completions] == [
+            "streaming-only-model",
+            "served-chat-model",
+            "served-chat-model",
+            "served-chat-model",
+        ]
+
+    @respx.mock
+    def test_test_flag_fails_on_a_listed_model_that_refuses_the_streaming_request(self) -> None:
+        _mock_cli_test_model_list(
+            httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "no-streaming-model", "mode": "chat"},
+                        {"id": "served-chat-model", "mode": "chat"},
+                    ]
+                },
+            )
+        )
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            body: Final = json.loads(request.content)
+            if body["model"] == "no-streaming-model" and body.get("stream"):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": 'This model does not support streaming. Set "stream": false.',
+                            "type": "invalid_request_error",
+                            "param": "stream",
+                            "code": "400",
+                        }
+                    },
+                )
+            return _cli_test_completion_reply(request)
+
+        completions: Final = (
+            respx.post(url__regex=rf"^{re.escape(_CLI_TEST_PROXY)}/(chat/)?completions$").mock(side_effect=reply).calls
+        )
+
+        with pytest.raises(click.ClickException) as raised:
+            run_server.main(["--test", *_CLI_TEST_PROXY_ARGS], standalone_mode=False)
+
+        assert "answered 400" in raised.value.message
+        assert "does not support streaming" in raised.value.message
+        assert [json.loads(call.request.content)["model"] for call in completions] == ["no-streaming-model"] * 2
+
+    @pytest.mark.parametrize(
+        ("flags", "listed_models"),
+        [
+            pytest.param(("--model", "streaming-only-model"), [], id="the-model-the-user-passed"),
+            pytest.param((), [{"id": "streaming-only-model", "mode": "chat"}], id="the-only-listed-model"),
+        ],
+    )
+    @respx.mock
+    def test_test_flag_fails_on_a_streaming_only_model_with_no_other_model_to_try(
+        self, flags: tuple[str, ...], listed_models: list[dict[str, str]]
+    ) -> None:
+        _mock_cli_test_model_list(httpx.Response(200, json={"data": listed_models}))
+        respx.post(f"{_CLI_TEST_PROXY}/chat/completions").mock(
+            return_value=httpx.Response(400, json={"error": {"message": "streaming only", "param": "stream"}})
+        )
+
+        with pytest.raises(click.ClickException) as raised:
+            run_server.main(["--test", *flags, *_CLI_TEST_PROXY_ARGS], standalone_mode=False)
+
+        assert "answered 400" in raised.value.message
+
+    @respx.mock
     def test_test_flag_with_a_model_skips_the_model_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("LITELLM_MASTER_KEY", "sk-cli-master")
         models: Final = respx.get(f"{_CLI_TEST_PROXY}/v1/models")
@@ -3559,6 +3664,10 @@ def _failing_hook():
     raise RuntimeError("Hook failed on purpose")
 
 
+def _exiting_hook():
+    sys.exit(3)
+
+
 class TestWorkerStartupHooks:
     """Tests for the LITELLM_WORKER_STARTUP_HOOKS mechanism in proxy_startup_event."""
 
@@ -3610,6 +3719,26 @@ class TestWorkerStartupHooks:
         assert _dummy_async_hook_called is True, "Async startup hook was not called"
 
     @pytest.mark.asyncio
+    async def test_a_hook_that_calls_sys_exit_stops_granian_replacing_workers(self):
+        from litellm.proxy.granian_respawn import report_worker_started, respawn_after_startup
+        from litellm.proxy.proxy_server import proxy_startup_event
+
+        on, off = threading.Event(), threading.Event()
+        clean_env: Final = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")}
+        hook_env: Final = {"LITELLM_WORKER_STARTUP_HOOKS": "tests.unit.proxy.test_proxy_cli:_exiting_hook"}
+
+        with (
+            patch.dict(os.environ, {**clean_env, **hook_env}, clear=True),
+            respawn_after_startup(lambda enabled: (on if enabled else off).set(), lambda: False, lambda: False),
+        ):
+            report_worker_started()
+            assert on.wait(timeout=10)
+            with pytest.raises(SystemExit):
+                async with proxy_startup_event(app=None) as _:
+                    pass
+            assert off.wait(timeout=10)
+
+    @pytest.mark.asyncio
     async def test_should_raise_on_failing_worker_startup_hook(self):
         """A failing worker startup hook propagates the error."""
         from litellm.proxy.proxy_server import proxy_startup_event
@@ -3624,18 +3753,6 @@ class TestWorkerStartupHooks:
             with pytest.raises(RuntimeError, match="Hook failed on purpose"):
                 async with proxy_startup_event(app=None) as _:
                     pass
-
-    def test_should_skip_when_no_hooks_set(self):
-        """When LITELLM_WORKER_STARTUP_HOOKS is not set, no hooks are executed."""
-        global _dummy_hook_called
-        _dummy_hook_called = False
-
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("LITELLM_WORKER_STARTUP_HOOKS", None)
-            # The hook block should be skipped entirely when env var is absent
-            assert "LITELLM_WORKER_STARTUP_HOOKS" not in os.environ
-            # Verify that an empty env var value also results in no hook execution
-            assert os.environ.get("LITELLM_WORKER_STARTUP_HOOKS", "") == ""
 
     @pytest.mark.asyncio
     async def test_should_run_multiple_hooks(self):
@@ -3998,11 +4115,19 @@ def test_a_writer_limit_with_no_room_for_the_rust_pool_refuses_to_start(
     [
         pytest.param(
             {},
+            "8",
+            "2",
+            "1 worker(s) x (writer connection_limit 8 + rust writer pool 2 + reader connection_limit 48"
+            " + rust reader pool 2) = up to 60 connections",
+            id="ledger_off_by_default",
+        ),
+        pytest.param(
+            {"use_spend_logs_ledger": True},
             "6",
             "4",
             "1 worker(s) x (writer connection_limit 6 + rust writer pool 4 + reader connection_limit 48"
             " + rust reader pool 2) = up to 60 connections",
-            id="ledger_on_by_default",
+            id="ledger_on",
         ),
         pytest.param(
             {"database_connection_pool_limit": 30, "use_spend_logs_ledger": True},

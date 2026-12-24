@@ -6,8 +6,10 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
+	"github.com/hashicorp/go-cty/cty"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -19,13 +21,14 @@ const (
 )
 
 type tagBudgetTable struct {
-	BudgetID            string   `json:"budget_id"`
-	MaxBudget           *float64 `json:"max_budget"`
-	SoftBudget          *float64 `json:"soft_budget"`
-	MaxParallelRequests *int     `json:"max_parallel_requests"`
-	TPMLimit            *int     `json:"tpm_limit"`
-	RPMLimit            *int     `json:"rpm_limit"`
-	BudgetDuration      string   `json:"budget_duration"`
+	BudgetID            string      `json:"budget_id"`
+	MaxBudget           *float64    `json:"max_budget"`
+	SoftBudget          *float64    `json:"soft_budget"`
+	MaxParallelRequests *int        `json:"max_parallel_requests"`
+	TPMLimit            *int        `json:"tpm_limit"`
+	RPMLimit            *int        `json:"rpm_limit"`
+	BudgetDuration      string      `json:"budget_duration"`
+	ModelMaxBudget      interface{} `json:"model_max_budget"`
 }
 
 type tagInfoEntry struct {
@@ -66,47 +69,164 @@ func resourceLiteLLMTag() *schema.Resource {
 				Description: "List of model IDs this tag applies to.",
 			},
 			"budget_id": {
-				Type:        schema.TypeString,
-				Optional:    true,
-				Description: "Existing budget ID to associate with this tag.",
+				Type:             schema.TypeString,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressProxyCreatedBudgetID,
+				Description:      "Existing budget ID to associate with this tag. When unset, it holds the ID of the budget the proxy creates for the tag's inline budget fields.",
 			},
 			"max_budget": {
-				Type:        schema.TypeFloat,
-				Optional:    true,
-				Description: "Max budget in USD for this tag.",
+				Type:             schema.TypeFloat,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Max budget in USD for this tag.",
 			},
 			"soft_budget": {
-				Type:        schema.TypeFloat,
-				Optional:    true,
-				Description: "Soft budget in USD for this tag.",
+				Type:             schema.TypeFloat,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Soft budget in USD for this tag.",
 			},
 			"max_parallel_requests": {
-				Type:        schema.TypeInt,
-				Optional:    true,
-				Description: "Max concurrent requests allowed for this tag.",
+				Type:             schema.TypeInt,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Max concurrent requests allowed for this tag.",
 			},
 			"tpm_limit": {
-				Type:        schema.TypeInt,
-				Optional:    true,
-				Description: "Max tokens per minute for this tag.",
+				Type:             schema.TypeInt,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Max tokens per minute for this tag.",
 			},
 			"rpm_limit": {
-				Type:        schema.TypeInt,
-				Optional:    true,
-				Description: "Max requests per minute for this tag.",
+				Type:             schema.TypeInt,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Max requests per minute for this tag.",
 			},
 			"budget_duration": {
-				Type:        schema.TypeString,
-				Optional:    true,
-				Description: "Duration for budget reset (e.g. '1h', '1d', '30d').",
+				Type:             schema.TypeString,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressLimitAbsentFromLinkedBudget,
+				Description:      "Duration for budget reset (e.g. '1h', '1d', '30d').",
 			},
 			"model_max_budget": {
-				Type:        schema.TypeString,
-				Optional:    true,
-				Description: "JSON object string with per-model budget configuration.",
+				Type:             schema.TypeString,
+				Optional:         true,
+				DiffSuppressFunc: tagSuppressEquivalentModelMaxBudget,
+				Description:      "JSON object string with per-model budget configuration.",
 			},
 		},
 	}
+}
+
+// budget_id and model_max_budget are not Computed, so they stay known at plan
+// time and count or for_each can depend on them. Leaving either out of the
+// config keeps what the proxy holds instead of planning its removal.
+func tagSuppressProxyCreatedBudgetID(_, oldValue, newValue string, _ *schema.ResourceData) bool {
+	return newValue == "" && oldValue != ""
+}
+
+func tagEmptyModelMaxBudget(value string) bool {
+	return value == "" || value == "null" || value == "{}"
+}
+
+func tagSuppressEquivalentModelMaxBudget(k, oldValue, newValue string, d *schema.ResourceData) bool {
+	if newValue == "" {
+		return true
+	}
+	if tagEmptyModelMaxBudget(oldValue) {
+		if tagEmptyModelMaxBudget(newValue) || tagLinksConfiguredBudget(d) {
+			return true
+		}
+		oldValue = "{}"
+	}
+	if tagEmptyModelMaxBudget(newValue) {
+		newValue = "{}"
+	}
+	return budgetSuppressEquivalentJSON(k, normalizeTagModelMaxBudget(oldValue), normalizeTagModelMaxBudget(newValue), d)
+}
+
+// A tag that links an existing budget through budget_id shares it with every
+// other entity on that budget. A limit the tag declares that the linked budget
+// does not hold is not planned, so the tag never writes into the shared budget.
+// The SDK stores an unset number as 0, so a limit the linked budget holds as 0
+// cannot be told apart from one it lacks and is not planned either.
+func tagSuppressLimitAbsentFromLinkedBudget(_, oldValue, _ string, d *schema.ResourceData) bool {
+	return (oldValue == "" || oldValue == "0") && tagLinksConfiguredBudget(d)
+}
+
+func tagLinksConfiguredBudget(d *schema.ResourceData) bool {
+	if d == nil || d.Id() == "" || d.GetRawConfig().IsNull() {
+		return false
+	}
+	budgetID, diags := d.GetRawConfigAt(cty.GetAttrPath("budget_id"))
+	if diags.HasError() || budgetID.IsNull() {
+		return false
+	}
+	return !budgetID.IsKnown() || budgetID.AsString() != ""
+}
+
+// The proxy stores model_max_budget as written on create and in its canonical
+// form after an update: budget_limit and time_period become max_budget and
+// budget_duration, and numeric strings become numbers. Both forms must compare
+// equal or the same change is planned on every run.
+func normalizeTagModelMaxBudget(value string) string {
+	var models map[string]interface{}
+	if err := json.Unmarshal([]byte(value), &models); err != nil {
+		return value
+	}
+	for _, model := range models {
+		entry, ok := model.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		for alias, canonical := range map[string]string{"budget_limit": "max_budget", "time_period": "budget_duration"} {
+			if aliased, ok := entry[alias]; ok {
+				entry[canonical] = aliased
+				delete(entry, alias)
+			}
+		}
+		for _, key := range []string{"max_budget", "tpm_limit", "rpm_limit"} {
+			if text, ok := entry[key].(string); ok {
+				if number, err := strconv.ParseFloat(strings.TrimSpace(text), 64); err == nil {
+					entry[key] = number
+				}
+			}
+		}
+	}
+	normalized, err := json.Marshal(models)
+	if err != nil {
+		return value
+	}
+	return string(normalized)
+}
+
+// setTagBudgetAttribute stores what the proxy holds for a budget attribute and
+// leaves one it does not hold null unless state has a value to clear.
+func setTagBudgetAttribute[T comparable](d *schema.ResourceData, key string, value *T) {
+	var zero T
+	if value != nil && *value != zero {
+		d.Set(key, *value)
+		return
+	}
+	if value != nil {
+		if _, isString := any(zero).(string); !isString {
+			d.Set(key, zero)
+			return
+		}
+	}
+	if _, inState := d.GetOk(key); inState {
+		d.Set(key, nil)
+	}
+}
+
+// d.Get merges state into attributes the config leaves out, so a budget_id or
+// model_max_budget read from the proxy must not be sent back as if the config
+// had declared it.
+func tagAttributeNotConfigured(d *schema.ResourceData, key string) bool {
+	raw, diags := d.GetRawConfigAt(cty.GetAttrPath(key))
+	return !diags.HasError() && raw.IsNull()
 }
 
 func buildTagData(d *schema.ResourceData, name string) (map[string]interface{}, error) {
@@ -116,12 +236,15 @@ func buildTagData(d *schema.ResourceData, name string) (map[string]interface{}, 
 
 	for _, key := range []string{"description", "models", "budget_id", "max_budget", "soft_budget",
 		"max_parallel_requests", "tpm_limit", "rpm_limit", "budget_duration"} {
+		if key == "budget_id" && tagAttributeNotConfigured(d, key) {
+			continue
+		}
 		if v, ok := d.GetOk(key); ok {
 			tagData[key] = v
 		}
 	}
 
-	if v, ok := d.GetOk("model_max_budget"); ok {
+	if v, ok := d.GetOk("model_max_budget"); ok && !tagAttributeNotConfigured(d, "model_max_budget") {
 		var modelMaxBudget map[string]interface{}
 		if err := json.Unmarshal([]byte(v.(string)), &modelMaxBudget); err != nil {
 			return nil, fmt.Errorf("model_max_budget must be a JSON object: %w", err)
@@ -215,25 +338,23 @@ func resourceLiteLLMTagRead(d *schema.ResourceData, m interface{}) error {
 		d.Set("models", entry.Models)
 	}
 
-	if bt := entry.LitellmBudgetTable; bt != nil {
-		d.Set("budget_id", GetStringValue(bt.BudgetID, d.Get("budget_id").(string)))
-		if bt.MaxBudget != nil {
-			d.Set("max_budget", *bt.MaxBudget)
-		}
-		if bt.SoftBudget != nil {
-			d.Set("soft_budget", *bt.SoftBudget)
-		}
-		if bt.MaxParallelRequests != nil {
-			d.Set("max_parallel_requests", *bt.MaxParallelRequests)
-		}
-		if bt.TPMLimit != nil {
-			d.Set("tpm_limit", *bt.TPMLimit)
-		}
-		if bt.RPMLimit != nil {
-			d.Set("rpm_limit", *bt.RPMLimit)
-		}
-		d.Set("budget_duration", GetStringValue(bt.BudgetDuration, d.Get("budget_duration").(string)))
+	bt := entry.LitellmBudgetTable
+	if bt == nil {
+		bt = &tagBudgetTable{}
 	}
+	budgetID := ""
+	if entry.LitellmBudgetTable != nil {
+		budgetID = GetStringValue(bt.BudgetID, d.Get("budget_id").(string))
+	}
+	modelMaxBudget, _ := budgetModelMaxBudgetString(bt.ModelMaxBudget)
+	setTagBudgetAttribute(d, "budget_id", &budgetID)
+	setTagBudgetAttribute(d, "max_budget", bt.MaxBudget)
+	setTagBudgetAttribute(d, "soft_budget", bt.SoftBudget)
+	setTagBudgetAttribute(d, "max_parallel_requests", bt.MaxParallelRequests)
+	setTagBudgetAttribute(d, "tpm_limit", bt.TPMLimit)
+	setTagBudgetAttribute(d, "rpm_limit", bt.RPMLimit)
+	setTagBudgetAttribute(d, "budget_duration", &bt.BudgetDuration)
+	setTagBudgetAttribute(d, "model_max_budget", &modelMaxBudget)
 
 	log.Printf("[INFO] Successfully read tag with name: %s", d.Id())
 	return nil

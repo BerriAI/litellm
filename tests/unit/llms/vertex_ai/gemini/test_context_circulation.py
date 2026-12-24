@@ -192,11 +192,14 @@ class TestExtractServerSideToolInvocations:
 
         result = VertexGeminiConfig._extract_server_side_tool_invocations(parts)
 
-        assert result is not None
-        assert len(result) == 1
-        assert result[0]["id"] == "orphan123"
-        assert result[0]["response"] == {"result": "some response"}
-        assert result[0]["response_thought_signature"] == "sig_resp_1"
+        assert result == [
+            {
+                "tool_type": "GOOGLE_SEARCH_WEB",
+                "id": "orphan123",
+                "response": {"result": "some response"},
+                "response_thought_signature": "sig_resp_1",
+            }
+        ]
 
 
 # --- Input re-injection tests ---

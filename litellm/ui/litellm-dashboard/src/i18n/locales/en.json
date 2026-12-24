@@ -591,6 +591,221 @@
     "numericDateTime": "{{val, numericdatetime}}"
   },
   "agents": {
+    "changes": {
+      "differences": "What would change",
+      "previous": "Before",
+      "notSet": "Not set",
+      "proposedValue": "Proposed",
+      "destination": "Destination",
+      "destinationSame": "Not changed: {{value}}",
+      "headers": "Header names",
+      "protected": "Protected values",
+      "unchanged": "No protected values changed.",
+      "protection": {
+        "added": "Added",
+        "removed": "Removed",
+        "modified": "Changed"
+      },
+      "loading": "Loading…",
+      "emptyQueue": "No changes here.",
+      "emptyHistory": "This agent has no saved versions.",
+      "deletedAgent": "Deleted agent",
+      "version": "Version {{version}}",
+      "author": "{{author}}, {{time}}",
+      "more": "Show more",
+      "reload": "Reload",
+      "retry": "Try again",
+      "checked": "I checked, send again",
+      "aSetting": "one of the settings",
+      "state": {
+        "proposed": "Waiting for review",
+        "rejected": "Rejected",
+        "withdrawn": "Withdrawn",
+        "deployed": "Applied",
+        "live": "Live",
+        "wasLive": "Was live"
+      },
+      "done": {
+        "approved": "Approved. The change is live.",
+        "restored": "Restored. The version is live."
+      },
+      "kind": {
+        "baseline": "Starting version",
+        "admin_create": "Created by an admin",
+        "admin_edit": "Edited by an admin",
+        "delete": "Deleted",
+        "rollback": "Restored",
+        "proposal_create": "New agent",
+        "proposal_edit": "Edit"
+      },
+      "refusal": {
+        "invalid_field": "The proxy did not accept {{field}}. Change it and send again.",
+        "forbidden_field": "Only an admin can change {{field}}. Remove it and send again.",
+        "invalid_body": "The proxy could not read this request. Reload the page and try again.",
+        "invalid_note": "Write a reason of 2,000 characters or fewer.",
+        "invalid_page": "This list moved on. Reload it.",
+        "read_only_agent": "This agent is set in the proxy's configuration file. Ask whoever runs the proxy to edit it there.",
+        "membership_required": "Pick an active team you belong to.",
+        "agent_not_allowed": "Your team or key cannot use this agent. Pick another one, or ask an admin for access.",
+        "wrong_actor": "Only the author can withdraw a change, and only another admin can approve or reject it.",
+        "forbidden": "Your account cannot do this. Sign in as yourself, or ask an admin.",
+        "not_found": "This is no longer available. Go back and pick another.",
+        "already_decided": "Someone already decided this change. Reload to see the result.",
+        "invalid_source": "That version cannot be restored. Pick another version.",
+        "name_conflict": "Another agent already has this name. Pick a different name.",
+        "retry_transaction": "Someone else is saving this agent. Wait a moment and try again.",
+        "review_required": "This cannot go live as it is. Reject it and tell the author why.",
+        "stale_version": "The agent changed in the meantime. Reload and check it again.",
+        "team_changed": "The team's access changed. Check the team, then try again.",
+        "unreadable_version": "A saved version cannot be read. Ask whoever runs the proxy to check the encryption key.",
+        "config_too_large": "This is too large. Shorten it to under 256 KiB and send again.",
+        "history_key_unavailable": "The proxy has no encryption key for saved versions. Ask whoever runs it to set one.",
+        "access_unavailable": "Access could not be checked. Try again in a moment.",
+        "membership_unavailable": "Team membership could not be checked. Try again in a moment.",
+        "store_unavailable": "The database did not answer, so this may or may not be saved. Check before trying again.",
+        "unanswered": "No answer came back, so this may or may not be saved. Check before trying again.",
+        "not_loaded": "This could not be loaded. Try again.",
+        "restore_refused": "This version cannot be restored as it is. Pick another version, or edit the agent.",
+        "signed_out": "Your session ended. Sign in again.",
+        "failed": "That did not work. Try again."
+      },
+      "sending": "Sending…",
+      "team": "Team {{team}}",
+      "restored": "Restored version {{version}}",
+      "decisionBy": "Decided by {{actor}}",
+      "you": "You",
+      "decidedByYou": "Decided by you",
+      "decidedByAdmin": "Decided by an admin",
+      "snapshot": "Full configuration",
+      "yours": "What you proposed",
+      "noDiff": "This change cannot be read, so it can only be rejected.",
+      "stale": "The agent changed after this was written, so it can no longer be approved.",
+      "gone": "This agent was deleted after this was written.",
+      "selfReview": "Another admin has to review your own change.",
+      "note": "Note to the author (needed to reject)",
+      "deploy": "Approve",
+      "reject": "Reject",
+      "withdraw": "Withdraw",
+      "queue": "Change requests",
+      "mine": "My changes",
+      "queueHint": "Review what members want to change.",
+      "mineHint": "What you proposed, and what became of it.",
+      "requests": "Requests",
+      "versions": "Versions",
+      "show": "Show",
+      "all": "All",
+      "back": "Back to the list",
+      "historyAgent": "Agent",
+      "pickAgent": "Pick an agent",
+      "restore": "Restore this version",
+      "confirmRestore": "Restore",
+      "cancel": "Cancel",
+      "restoreHint": "The card and model settings of version {{source}} go live as a new version. Keys and headers stay as they are now. Version {{expected}} stays in the history.",
+      "moved": "The agent changed while you were editing. What you typed is kept. Check it, then send.",
+      "nowOnAgent": "Now on the agent: {{value}}",
+      "advanced": "More settings",
+      "advancedHint": "Written as JSON. Hidden values are never shown here; type one only to replace it.",
+      "emptyChange": "Change something to send it.",
+      "invalid": "Check the field: {{field}}.",
+      "fields": {
+        "name": "Name",
+        "description": "Description",
+        "url": "Agent URL",
+        "streaming": "Supports streaming",
+        "model": "Model",
+        "cost": "Cost per request (USD)",
+        "skills": "Skills",
+        "options": "Other model settings",
+        "headers": "Headers to send",
+        "forward": "Headers to forward"
+      },
+      "submit": "Send for review",
+      "propose": "Propose a change",
+      "proposeHint": "An admin reviews it before anything changes.",
+      "revise": "Edit and send again",
+      "teamLabel": "Team",
+      "selectTeam": "Pick a team",
+      "agent": "Agent",
+      "create": "A new agent",
+      "noTeams": "You need to be in a team to propose a change. Ask an admin to add you.",
+      "cannotEdit": "This team cannot edit this agent. Pick another team."
+    },
+    "discovery": {
+      "title": "Discovered",
+      "registered": "Registered",
+      "source": "Source",
+      "all": "All sources",
+      "status": "Status",
+      "listed": "Listed",
+      "missing": "No longer listed",
+      "refresh": "Refresh",
+      "sync": "Sync",
+      "pause": "Pause",
+      "resume": "Resume",
+      "stopScanning": "Stop scanning",
+      "resumeScanning": "Resume scanning",
+      "next": "Next",
+      "agent": "Agent",
+      "registration": "LiteLLM registration",
+      "revoked": "Access unavailable",
+      "loading": "Loading inventory",
+      "empty": "No agents in this view",
+      "scanning": "Scanning",
+      "queued": "Eligible at {{time}}",
+      "lastSuccess": "Last success {{time}}",
+      "retry": "Provider retry after {{time}}",
+      "noFreshResults": "No fresh scan results yet.",
+      "unknown": "Unknown. Refresh inventory to check registration.",
+      "staleInventory": "No fresh sources. Showing the last known inventory.",
+      "previous": "Showing previous results for {{source}} ({{state}}).",
+      "missingCoverage_one": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
+      "missingCoverage_other": "{{count}} no longer listed in fresh results ({{covered}} of {{total}} sources)",
+      "coverage_one": "{{count}} agent in fresh results ({{covered}} of {{total}} sources)",
+      "coverage_other": "{{count}} agents in fresh results ({{covered}} of {{total}} sources)",
+      "seen": "Observed from {{start}} to {{end}}",
+      "since": "Missing since {{time}}",
+      "retiredSource": "{{name}} (retired)",
+      "registeredAs": "Registered as {{names}}",
+      "versioned": "{{name}} (version {{version}})",
+      "listSeparator": ", ",
+      "notRegistered": "No matching registration",
+      "reason": {
+        "lookup_unavailable": "Unknown. Registration lookup unavailable",
+        "unresolved_registration": "Unknown. Could not rule out: {{names}}",
+        "stale_source": "Unknown. Stale source"
+      },
+      "stale": {
+        "stopped": "Stopped",
+        "paused": "Paused",
+        "retired": "Retired",
+        "never_scanned": "Waiting for the first scan",
+        "failed": "Last scan failed",
+        "cancelled": "Last scan cancelled",
+        "overdue": "Scan overdue",
+        "awaiting_resume": "Waiting for a scan after Resume"
+      },
+      "failure": {
+        "denied": "The cloud denied access",
+        "throttled": "The cloud limited the request rate",
+        "timeout": "The scan timed out",
+        "invalid": "The cloud returned an invalid response",
+        "scope": "The configured account or project was not found or did not match",
+        "limit": "The scan exceeded a size limit",
+        "crash": "The scan stopped unexpectedly",
+        "internal": "The proxy could not complete the scan",
+        "transient": "The cloud was temporarily unavailable"
+      },
+      "errors": {
+        "invalid_input": "Invalid request. Refresh to start over.",
+        "scanning_stopped": "Scanning is stopped.",
+        "source_inactive": "This source is not active.",
+        "source_changed": "This source changed. Check its status before you continue.",
+        "credential": "The saved credential is missing or can't be used.",
+        "unknown_source": "Unknown source. Refresh to see all sources.",
+        "inventory_changed": "Inventory changed. Refresh to continue.",
+        "unavailable": "Discovery unavailable. Refresh to retry."
+      }
+    },
     "killSwitchConfig": {
       "authTypes": {
         "none": "None",
@@ -940,7 +1155,9 @@
         "filteredTitle": "No matching agents",
         "title": "No agents yet",
         "filteredDescription": "Adjust the search to see more agents.",
-        "description": "Add an agent to make it available in your organization."
+        "description": "Add an agent to make it available in your organization.",
+        "memberTitle": "No agents listed here",
+        "memberDescription": "To see the agents your teams can change, select Propose a change."
       },
       "loading": "Loading agents…",
       "searchPlaceholder": "Search agents by name, ID, or description...",
@@ -2296,6 +2513,41 @@
         "actions": "Actions"
       }
     },
+    "comments": {
+      "detach": "Comment on the whole page instead",
+      "longBody": "Comments can be up to 4,000 characters.",
+      "tip": "Discuss this artifact",
+      "hint": "Select a passage to comment, or leave a note on the whole page. You can ask your agent to apply the feedback.",
+      "htmlHint": "Leave a note on the whole page, then ask your agent to apply the feedback.",
+      "dismiss": "Got it",
+      "add": "Add a comment",
+      "ask": "Ask agent to apply",
+      "copied": "Prompt copied. Paste it into your agent.",
+      "delete": "Delete comment",
+      "removeThread": "Delete this comment? Replies will stay.",
+      "removed": "Comment deleted",
+      "removeReply": "Delete this reply?",
+      "confirm": "Delete",
+      "tooLong": "Select up to 2,000 characters to comment on a passage.",
+      "title": "Comments",
+      "comment": "Comment",
+      "reply": "Reply",
+      "resolve": "Resolve",
+      "reopen": "Reopen",
+      "open": "Open",
+      "resolved": "Resolved",
+      "write": "Add a comment…",
+      "writeReply": "Write a reply…",
+      "close": "Close comments",
+      "deleted": "Deleted user",
+      "stale": "Passage from an earlier version",
+      "loading": "Loading comments…",
+      "error": "Couldn’t load comments. Try again.",
+      "empty": "No open comments",
+      "saveError": "Couldn’t save changes. Try again.",
+      "unavailable": "This thread is unavailable. Copy your reply or cancel.",
+      "noResolved": "No resolved comments"
+    },
     "reader": {
       "outline": "Outline",
       "linkSelection": "Link to selection",
@@ -2357,12 +2609,28 @@
     }
   },
   "memory": {
+    "settings": {
+      "beta": "Beta memory features",
+      "enable": "To enable memory content search and agent memory, set beta_memory_features_enabled to true under litellm_settings and restart the gateway. For semantic search, also set memory_embedding_model.",
+      "feedback": "Share feedback on GitHub",
+      "title": "Memory settings",
+      "demo": "MCP clients can remember personal, team and organization facts across conversations. Try asking “Remember that I prefer brief summaries.” Then open a new chat and ask “What kind of summaries do I prefer?”",
+      "facts": "Facts and permissions",
+      "search": "Search",
+      "keyword": "Keyword search",
+      "semantic": "Keywords and semantic search",
+      "model": "Embedding model",
+      "vectors": "Vector storage",
+      "default": "No embedding model or S3 bucket is required.",
+      "guidance": "To add semantic search, set memory_embedding_model under litellm_settings. Vectors stay in PostgreSQL unless you set memory_s3_vector_index to bucket:index. Restart the gateway after changes.",
+      "incomplete": "The S3 index requires an embedding model. Search currently uses keywords."
+    },
     "page": {
       "title": "Memory"
     },
     "view": {
       "title": "Memory",
-      "intro": "Inspect what your agents have stored under <endpoint/>. Scoped to memories visible to your user / team (admins see all).",
+      "intro": "Manage key-value entries from <endpoint/>. MCP facts are separate and follow personal, team and organization permissions.",
       "newMemory": "New memory",
       "toasts": {
         "created": "Created {{name}}",
@@ -2492,6 +2760,24 @@
       },
       "loadFailed": "Could not refresh published skills. The last loaded list may be out of date",
       "detailFailed": "Could not load the latest skill details. Retry before editing"
+    },
+    "autoRefresh": {
+      "title": "Automatic refresh",
+      "description": "Re-fetch every skill imported from a Git source on an interval and publish a new version when its source changed. Sources that need an access token are skipped and stay on the manual refresh, unless the proxy config sets a token for their Git host in general_settings.skill_hub_refresh_tokens.",
+      "intervalLabel": "Refresh every (hours)",
+      "schedule": "Schedule",
+      "cancel": "Turn off",
+      "notScheduled": "Automatic refresh is off",
+      "scheduledEvery": "Refreshing every {{hours}}h. Last run: {{lastRun}}. Next run: {{nextRun}}",
+      "lastResult": "Last result: {{refreshed}} refreshed, {{unchanged}} unchanged, {{skipped}} not refreshed",
+      "never": "Never",
+      "soon": "Within the next few minutes",
+      "loadFailed": "Could not load the automatic refresh schedule",
+      "toasts": {
+        "scheduled": "Skills will refresh from their sources every {{hours}}h",
+        "cancelled": "Automatic refresh turned off",
+        "failed": "Could not update the automatic refresh schedule"
+      }
     },
     "refresh": {
       "button": "Refresh from source",
@@ -3026,6 +3312,8 @@
         "budgetResetEvery": "Every {{duration}}, next ",
         "budgetFallbacks": "Budget Fallbacks",
         "routerSettings": "Router Settings",
+        "modelAliases": "Model Aliases",
+        "noModelAliases": "No model aliases configured",
         "tags": "Tags",
         "noTags": "No tags specified",
         "prompts": "Prompts",
@@ -3099,6 +3387,8 @@
       "fields": {
         "keyAlias": "Key Alias",
         "models": "Models",
+        "modelAliases": "Model Aliases",
+        "modelAliasesHint": "Map a custom model name to an underlying model. Requests made with this key can call the alias instead of the real model name.",
         "modelsDisabled": "Models field is disabled for this key type",
         "modelsPlaceholder": "Select models",
         "keyType": "Key Type",
@@ -3366,7 +3656,8 @@
         "skills": "Skills",
         "skillsNote": "Granted on this key. Grants from access groups are not listed here.",
         "serverTools_one": "{{name}}, {{count}} tool",
-        "serverTools_other": "{{name}}, {{count}} tools"
+        "serverTools_other": "{{name}}, {{count}} tools",
+        "serverNoTools": "{{name}}, no tools allowed"
       },
       "guardrails": {
         "title": "Guardrails",
@@ -3651,6 +3942,10 @@
       "searching": "Searching...",
       "createUser": "Create User",
       "searchHelp": "Search by email or user ID to find users"
+    },
+    "sendInviteEmail": {
+      "label": "Email the key to its owner",
+      "tooltip": "Sends the new key to the owner's email address. Requires email notifications to be set up on the proxy and an email on the user"
     },
     "agent": {
       "label": "Select Agent",
@@ -3971,6 +4266,7 @@
       "group": "Group",
       "tools_one": "tool",
       "tools_other": "tools",
+      "noToolsAllowed": "0 tools (all denied)",
       "toolset": "Toolset",
       "empty": "No MCP servers, access groups, or toolsets configured"
     },
@@ -5006,26 +5302,32 @@
     },
     "cacheLeakage": {
       "sortBy": "Sort by {{label}}",
-      "subjects": {
-        "models": "Models",
-        "keys": "Keys"
-      },
       "columns": {
         "model": "Model",
         "key": "Key",
         "uncachedTokens": {
-          "label": "Uncached input tokens",
-          "info": "Input tokens you sent in this range that weren't served from or written to the cache"
+          "label": "Uncached / total input",
+          "info": "Uncached input tokens out of total input tokens and the uncached percentage (total input minus cache reads and cache writes)."
+        },
+        "cacheReads": {
+          "label": "Cache reads",
+          "info": "Input tokens read from the provider cache in this range."
+        },
+        "cacheWrites": {
+          "label": "Cache writes",
+          "info": "Input tokens written to the provider cache in this range."
         },
         "cacheHitRate": {
           "label": "Cache hit rate",
-          "info": "Share of your input tokens that were served from the cache"
+          "info": "Share of total input tokens read from the provider cache (cache reads ÷ total input tokens). Cache writes are shown separately and do not count as hits."
         },
         "potentialSavings": {
-          "label": "Potential savings",
-          "info": "About how much you'd save if this uncached input used prompt caching. Estimated as uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Blank when caching is not currently saving anything overall."
+          "label": "Est. potential savings",
+          "info": "Estimated savings if this uncached input used prompt caching: uncached input tokens times what your cached traffic already nets per cached token (realized cache savings, after write premiums, ÷ cache read and write tokens). Shows a dash when caching is not currently saving anything overall."
         }
       },
+      "uncachedOfTotal": "{{uncached}} / {{total}}",
+      "uncachedShare": "({{percent}})",
       "nouns": {
         "model": "model",
         "key": "key",
@@ -5034,7 +5336,10 @@
       "keyLoadFailed": "Could not load key usage for this range.",
       "empty": "No {{noun}} usage in this range.",
       "title": "Cache leakage by {{dimension}}",
-      "description": "{{subject}} sending large volumes of uncached input with a low cache hit rate are likely missing prompt caching. Potential savings is approximate: uncached input priced at what your cached traffic nets per cached token, after cache-write premiums.",
+      "descriptions": {
+        "key": "Up to 10 keys with uncached input from the top 20 candidate keys by non-cache-read input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; keys with all writes and no uncached input are excluded. Potential savings is an estimate.",
+        "model": "Top 10 models with uncached input, ranked by estimated potential savings (or uncached input when overall caching is not net positive). Cache hit rate is the share of input tokens read from the provider cache, separate from cache writes; models with all writes and no uncached input are excluded. Potential savings is an estimate."
+      },
       "tabs": {
         "byKey": "By Virtual Key",
         "byModel": "By model"
@@ -5069,11 +5374,15 @@
         "unattributed": "Per-router records differ from recorded savings by {{amount}}, for example history from before per-router tracking, so the baseline comparison is unavailable",
         "actualSpend": {
           "label": "Actual auto-router spend",
-          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity routers. Adaptive and quality routers are excluded. Baseline is this spend plus recorded savings."
+          "tooltip": "Auto-routed spend in the range, including classification costs, for complexity and Switchyard routers. Adaptive and quality routers are excluded. Baseline is the spend on compared requests plus recorded savings."
         },
         "llmSpend": "LLM spend",
         "classificationCost": "Classification cost",
         "breakdownUnavailable": "Breakdown unavailable because some usage predates classification-cost tracking.",
+        "comparedSpend": {
+          "label": "Spend on compared requests",
+          "tooltip": "Requests with no savings estimate count toward actual spend but not toward the comparison. Baseline is this spend plus recorded savings."
+        },
         "baselineSpend": "Estimated baseline spend"
       },
       "caching": {
@@ -5099,7 +5408,7 @@
         "loading": "Loading auto-router usage...",
         "forbidden": "Auto-router usage is visible to proxy admin roles only",
         "unavailable": "Auto-router usage is unavailable right now",
-        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity routers, including LLM classification cost. Baseline is actual spend plus recorded savings, so savings can be zero or negative.",
+        "savingsNote": "Savings and spend count requests on the selected UTC days. Actual spend covers every request on complexity and Switchyard routers, including LLM classification cost. Baseline is the spend on compared requests plus recorded savings, so savings can be zero or negative.",
         "sessionNote": "Session metrics cover every session that overlaps the range, including its turns outside the range."
       },
       "metrics": {
@@ -6326,6 +6635,11 @@
           "description": "Hides Aria from navigation, Usage, and its workspace for all users, including admins. Active dashboards check for changes every 30 seconds.",
           "managedByConfig": "Managed by the deployment configuration."
         },
+        "disableBlogPosts": {
+          "label": "Hide blog posts for everyone",
+          "description": "Hides the What's new cards, the Updates feed, and the Blog links in navigation for all users, including admins.",
+          "managedByConfig": "Managed by the deployment configuration."
+        },
         "disableModelAdd": {
           "label": "Disable model add for internal users"
         },
@@ -6334,6 +6648,9 @@
         },
         "requireAuthForPublicAIHub": {
           "label": "Require authentication for public AI Hub"
+        },
+        "showAgentsAndMcpOnPublicAIHub": {
+          "label": "Show Agent Hub and MCP Hub on public AI Hub"
         },
         "forwardClientHeaders": {
           "label": "Forward client headers to LLM API",
@@ -7192,8 +7509,10 @@
       "description": "These settings apply to everyone using this gateway.",
       "deprecations": "Model deprecations",
       "deprecationsDescription": "Show retirement alerts and send configured email and Slack reminders.",
+      "promptCache": "Prompt cache alerts",
+      "promptCacheDescription": "Alert when an Anthropic deployment stops reading or writing a prompt cache it used before. Needs Redis, and can take a minute to apply.",
       "adminOnly": "Only gateway admins can change these settings.",
-      "notifications": "Opt in to Performance Alerts in email or Slack settings to receive a daily summary of new findings. Email summaries go to gateway admins.",
+      "notifications": "Opt in to All, Service, or Spend Alerts in Slack settings, or to Performance Alerts in email settings, to receive a daily summary of new findings. Email summaries go to gateway admins.",
       "connections": "Manage email and Slack connections",
       "freeNote": "Model deprecation alerts are unlimited. Performance monitoring includes 5 free alerts, then requires Enterprise.",
       "enterpriseNote": "Unlimited model deprecation and performance alerts with Enterprise.",
@@ -7646,6 +7965,7 @@
       "empty": {
         "models": "No models assigned to this group",
         "mcpServers": "No MCP servers assigned to this group",
+        "mcpServersBlocked": "Every MCP server this group granted was deleted, so the group grants none until you add one",
         "agents": "No agents assigned to this group",
         "skills": "No skills assigned to this group",
         "vectorStores": "No vector stores assigned to this group"
@@ -7737,6 +8057,8 @@
       },
       "labels": {
         "llmExceptions": "LLM Exceptions",
+        "agentChangeProposed": "Agent change proposed",
+        "agentChangeDecided": "Agent change decided",
         "llmTooSlow": "LLM Responses Too Slow",
         "llmRequestsHanging": "LLM Requests Hanging",
         "budgetAlerts": "Budget Alerts (API Keys, Users)",
@@ -7747,11 +8069,15 @@
         "outageAlerts": "Outage Alerts",
         "regionOutageAlerts": "Region Outage Alerts",
         "modelDeprecationWarnings": "Model Deprecation Warnings",
-        "performanceAlerts": "Performance Alerts"
+        "performanceAlerts": "All Alerts (daily summary of service and spend alerts)",
+        "serviceAlerts": "Service Alerts (daily summary of traffic spikes, failed requests, and slower responses)",
+        "spendAlerts": "Spend Alerts (daily summary of spend spikes and prompt cache misses)"
       },
       "enterpriseFeature": "✨ Enterprise Feature",
       "saveChanges": "Save Changes",
       "testAlerts": "Test Alerts",
+      "loadFailed": "Could not load the saved alert settings, so saving is turned off until they load",
+      "retryLoad": "Retry",
       "toasts": {
         "saved": "Alerts updated successfully",
         "testTriggered": "Alert test triggered. Test request to slack made - check logs/alerts on slack to verify"
@@ -7893,6 +8219,7 @@
       "storage": {
         "inDb": "In DB",
         "inConfig": "In Config",
+        "default": "Default",
         "notSet": "Not Set"
       },
       "resetField": "Reset {{field}}",
@@ -8962,10 +9289,8 @@
       "step1Title": "Select MCP Servers for the Hub",
       "selectAll": "Select All",
       "description": "Select the complete list of MCP servers to publish on the public hub. Uncheck a server to remove it from this list, or uncheck all to clear it. Authentication and access permissions still apply",
-      "legacyNote": "Legacy mode also lists servers with public IP access enabled. Set public_mcp_hub_strict_whitelist to true in your configuration to use only the publication list",
       "noServers": "No MCP servers available.",
       "publishServer": "Publish {{name}}",
-      "listedLegacy": "Listed by legacy mode",
       "listed": "Listed",
       "statusUnknown": "unknown",
       "moreTools": "+{{extra}} more",
@@ -8977,8 +9302,8 @@
       "publicWarning": "Anyone who can open <code>/ui/model_hub_table</code> can discover published servers. Explicitly published server IDs also allow requests from public IPs. Authentication and access permissions still apply",
       "publicationList": "MCP servers in the publication list:",
       "noPublished": "No explicitly published servers",
-      "savingSummary_one": "Saving replaces the publication list with <strong>{{count}}</strong> MCP server. Legacy mode may still list servers with public IP access enabled",
-      "savingSummary_other": "Saving replaces the publication list with <strong>{{count}}</strong> MCP servers. Legacy mode may still list servers with public IP access enabled",
+      "savingSummary_one": "Saving replaces the publication list with <strong>{{count}}</strong> MCP server",
+      "savingSummary_other": "Saving replaces the publication list with <strong>{{count}}</strong> MCP servers",
       "noMetadata": "This proxy does not provide explicit publication status for every MCP server. Update the proxy to manage visibility here, or edit litellm_settings.public_mcp_servers in its existing configuration",
       "loadingSettings": "Loading publication settings",
       "cancel": "Cancel",
@@ -9050,6 +9375,8 @@
       "perMillion": "/M",
       "modelsDescription": "Find pricing, context, and capabilities.",
       "skillsDescription": "Discover reusable skills for your agents.",
+      "agentsDescription": "Find agents you can call through this gateway.",
+      "mcpDescription": "Find MCP servers you can connect to through this gateway.",
       "filters": "Filters",
       "clearFilters": "Clear filters",
       "provider": "Provider",
@@ -9084,7 +9411,15 @@
       "clearAll": "Clear all",
       "loadingSkills": "Loading skills…",
       "skillCount_one": "{{count}} skill",
-      "skillCount_other": "{{count}} skills"
+      "skillCount_other": "{{count}} skills",
+      "agent": "Agent",
+      "mcpServer": "MCP server",
+      "allSkillTags": "All skill tags",
+      "allTransports": "All transports",
+      "agentCount_one": "{{count}} agent",
+      "agentCount_other": "{{count}} agents",
+      "mcpServerCount_one": "{{count}} MCP server",
+      "mcpServerCount_other": "{{count}} MCP servers"
     },
     "modelHubPage": {
       "loading": "Loading..."
@@ -9319,6 +9654,7 @@
       "connect": "Connect a client"
     },
     "resourcePane": {
+      "ambiguous": "Several entries share the name “{{name}}”. Close this dialog and choose one from the list.",
       "search": "Search {{noun}}"
     },
     "agentsPane": {
@@ -9396,7 +9732,8 @@
         "costTracking": "Cost Tracking",
         "uiTheme": "UI Theme",
         "telemetry": "Telemetry",
-        "customers": "$t(customerPortal.entities.organizations)"
+        "customers": "$t(customerPortal.entities.organizations)",
+        "spendInsights": "Spend Insights"
       },
       "homeLink": "LiteLLM home"
     },
@@ -11841,6 +12178,7 @@
         "percentYes": "{{percentage}}% yes",
         "yes": "Yes",
         "selectedChoice": "Selected choice",
+        "selectedChoices": "Selected choices",
         "confidence": "{{percentage}}% confidence",
         "score": "Score",
         "refused": "Model refused to answer",
@@ -12525,6 +12863,9 @@
         },
         "crowdstrikeAidr": {
           "description": "CrowdStrike AIDR scans prompts and responses for AI security risks and applies the policies configured in CrowdStrike."
+        },
+        "realmlabs": {
+          "description": "RealmGuard checks every prompt and reply against your Realm Labs policies, and blocks or redacts what they don't allow."
         }
       },
       "subcategories": {
@@ -13508,7 +13849,7 @@
       },
       "categoryConfiguration": {
         "title": "Blocked topics",
-        "subtitle": "Select topics to block using keyword and semantic analysis",
+        "subtitle": "Select topics to block. Topics match keyword and phrase lists, not meaning, so paraphrases and translations may get through",
         "placeholder": "Select a content category",
         "noMatches": "No matching categories",
         "add": "Add",
@@ -13641,7 +13982,7 @@
         "blockedCount": "{{value}} blocked",
         "avgLatency": "Avg. latency added",
         "latencyValue": "{{value}}ms",
-        "perRequest": "Per request (avg)",
+        "perRequest": "Per run (avg)",
         "noData": "No data"
       }
     },
@@ -13859,7 +14200,10 @@
     "logoSelector": {
       "label": "Logo",
       "tooltipLabel": "About the logo",
-      "tooltip": "Select a well-known logo or paste a URL to any image. The logo is shown on the admin and chat pages.",
+      "tooltip": "Choose a logo, upload a PNG, JPEG, or WebP up to 2 MB, or paste an image URL. The logo appears on the admin and chat pages.",
+      "upload": "Upload image",
+      "uploaded": "Uploaded image",
+      "uploadError": "Couldn’t load this image. Choose a PNG, JPEG, or WebP up to 2 MB.",
       "selectedLabel": "Selected",
       "customUrlPlaceholder": "Or paste a custom logo URL..."
     },
@@ -13989,6 +14333,9 @@
     },
     "serverEdit": {
       "toasts": {
+        "conflict": "Someone changed a setting you edited. Reopen the server to review the latest settings before saving.",
+        "hiddenValue": "The value of {{names}} is hidden, so this edit cannot keep it. Type the value again before saving.",
+        "noChanges": "Nothing to save",
         "browserTokenHeld": "Token held for this browser session. Tools can now be loaded and configured; the token is not saved to LiteLLM.",
         "oauthAuthorized": "OAuth authorization successful! Please click 'Update MCP Server' to save the credentials.",
         "persistTokenFailed": "MCP Server updated, but failed to persist OAuth token",
@@ -13997,6 +14344,7 @@
         "updateFailed": "Failed to update MCP Server",
         "updateFailedWithReason": "Failed to update MCP Server: {{reason}}"
       },
+      "authorizeElsewhere": "Someone who sees the whole server can authorize it.",
       "tools": {
         "incompleteSettings": "Complete the URL, authentication, and header settings to load tools.",
         "loadFailed": "Failed to load tools",
@@ -14427,6 +14775,7 @@
       "description": "Anyone who can reach the gateway can call this server without a LiteLLM key. The caller's Authorization header is forwarded to the upstream verbatim, per-key and per-team rate limits and spend tracking do not apply, and the upstream is fully responsible for authenticating callers. Choose OAuth Delegate instead if callers should still authenticate to LiteLLM."
     },
     "servers": {
+      "permissionsUnavailable": "Your permissions could not be loaded. Some actions your role allows may be missing. Reload the page to try again.",
       "sort": {
         "label": "Sort",
         "options": {
@@ -14482,7 +14831,8 @@
         "toolSearch": "Tool Search",
         "networkSettings": "Network Settings",
         "submitted": "Submitted MCPs",
-        "liveConnections": "Live Connections"
+        "liveConnections": "Live Connections",
+        "activity": "Activity"
       },
       "searchPlaceholder": "Search by name, alias, URL, or ID",
       "resultCount": "{{shown}} of {{total}} servers",
@@ -14702,7 +15052,8 @@
         "cloud": "Cloud",
         "system": "System",
         "finance": "Finance",
-        "eCommerce": "E-Commerce"
+        "eCommerce": "E-Commerce",
+        "googleWorkspace": "Google Workspace"
       },
       "searchPlaceholder": "Search servers...",
       "errors": {
@@ -15113,6 +15464,11 @@
         "connected": "Connected",
         "update": "Update",
         "connect": "Connect"
+      },
+      "oauthClient": {
+        "missing": "Client ID needed",
+        "configHint": "Set client_id for this server in config.yaml",
+        "add": "Add client ID"
       }
     },
     "userEnvVarsModal": {
@@ -15422,6 +15778,119 @@
         "callAgain": "Call Again",
         "call": "Call Tool"
       }
+    },
+    "catalogInstall": {
+      "adding": "Installing...",
+      "requestFailed": "Could not confirm installation of {{servers}}. Check the server list and proxy logs before trying again.",
+      "addedServer": "{{server}} installed",
+      "access": {
+        "label": "Install for",
+        "admins": "Admins only",
+        "everyone": "Everyone",
+        "groups": "MCP access groups",
+        "groupsPlaceholder": "Choose or type MCP access groups"
+      },
+      "proxyUrlWarning": "PROXY_BASE_URL is not set on this proxy, so users may have to sign in again and again, and some vendors refuse sign-in. Set it to the HTTPS URL your users open.",
+      "changing": "Changing...",
+      "changed": "Changed who can use {{server}}",
+      "changeUnconfirmed": "Could not confirm the change for {{server}}. This list shows who has it now."
+    },
+    "vendorClient": {
+      "title": "Add a client ID for {{vendor}}",
+      "appliesTo": "Used by: {{servers}}",
+      "nothingMissing": "No {{vendor}} server is missing a client ID any more.",
+      "useNewApp": "To use this one instead, copy it into the server's settings.",
+      "callbackUrl": "Callback URL",
+      "copyCallback": "Copy callback URL",
+      "setupGuide": "Open the setup guide",
+      "setupGuideFor": "Open the setup guide for {{servers}}",
+      "scopes": "Scopes to allow on it: {{scopes}}",
+      "httpsNeeded": "{{vendor}} accepts only an HTTPS callback URL. Set PROXY_BASE_URL to the HTTPS URL your users open first.",
+      "clientId": "Client ID",
+      "clientSecret": "Client secret",
+      "cancel": "Cancel",
+      "save": "Save",
+      "saving": "Saving...",
+      "saved": "The {{vendor}} servers now have a client ID",
+      "saveFailed": "Not saved for: {{servers}}. Save again to retry.",
+      "onlyCopy": "GitHub gives this client secret only once, and it is not saved yet.",
+      "discard": "Close without saving",
+      "keptExisting": "Someone else already added a client for {{servers}}. It was kept.",
+      "github": {
+        "description": "Create a GitHub App from here. Enter the organization that owns your repositories. Only its members can sign in, and without an organization only you can. The app can read and write code, issues, and pull requests. Add other permissions in its settings on GitHub. GitHub asks you to confirm, then brings you back with the client ID filled in.",
+        "organization": "Organization (optional)",
+        "create": "Create GitHub App",
+        "nameOnly": "Enter only the organization's name, not its address.",
+        "stateMismatch": "This GitHub App was not started from this tab. Create it again from Add client ID.",
+        "exchangeFailed": "GitHub did not return the client ID. Create the app again, or paste its client ID and secret.",
+        "installDescription": "Last step: install the app on the account that owns it, so it can reach the repositories there. If another admin added a GitHub client ID before you, install their app instead. You can also do this later from the app's settings on GitHub, under Install App.",
+        "install": "Install on GitHub"
+      },
+      "slack": {
+        "description": "Opens Slack with the app already filled in. Create it, then paste its client ID and secret here.",
+        "create": "Create Slack app"
+      },
+      "microsoft": {
+        "description": "Run this in Azure Cloud Shell (Bash) as a tenant administrator. It creates one app and prints the tenant ID, client ID, and secret to paste here. Then open the link it prints to approve the permissions. The page you land on may say a code is missing, which you can ignore.",
+        "tenantId": "Tenant ID",
+        "tenantFormat": "Only the ID or domain, such as contoso.onmicrosoft.com",
+        "copy": "Copy script"
+      }
+    },
+    "catalog": {
+      "ready": "One-click install",
+      "readyDescription": "Uses recommended settings: we fill in the server's address and how people sign in, usually with their own account. To change them first, click a server's name.",
+      "needsSetup": "Needs setup first",
+      "needsSetupDescription": "Each of these needs something from you first. They start as admins only. Open one to more people in its settings.",
+      "add": "Install",
+      "setUp": "Set up",
+      "added": "Installed",
+      "needs": {
+        "client": "Needs a client ID from {{vendor}}",
+        "url": "Needs your server's URL",
+        "keys": "Needs keys or connection details",
+        "command": "Runs a command on your gateway",
+        "localhost": "Sign-in works only on a localhost gateway"
+      },
+      "addedForEveryone": "Installed for everyone",
+      "addedForAdmins": "Installed for admins",
+      "addedForGroups_one": "Installed for {{count}} group",
+      "addedForGroups_other": "Installed for {{count}} groups",
+      "changeToAdmins": "Change to admins",
+      "changeToEveryone": "Change to everyone",
+      "changeToGroups_one": "Change to {{count}} group",
+      "changeToGroups_other": "Change to {{count}} groups"
+    },
+    "activityTab": {
+      "title": "Tool calls",
+      "description": "Every MCP tool call made through the gateway. Arguments and results are not shown.",
+      "refresh": "Refresh",
+      "loading": "Loading tool calls...",
+      "empty": "No tool calls to show.",
+      "loadMore": "Load more",
+      "range": {
+        "label": "Time range",
+        "days_one": "Last {{count}} day",
+        "days_other": "Last {{count}} days"
+      },
+      "status": {
+        "all": "All statuses",
+        "success": "Success",
+        "failure": "Failure"
+      },
+      "filters": {
+        "user": "User ID",
+        "server": "Server name or ID",
+        "tool": "Tool name"
+      },
+      "columns": {
+        "time": "Time",
+        "user": "User",
+        "server": "Server",
+        "tool": "Tool",
+        "status": "Status",
+        "error": "Error"
+      }
     }
   },
   "mcpTools": {
@@ -15681,6 +16150,7 @@
         "copied": "Copied!",
         "errorCode": "Error Code:",
         "errorMessage": "Message:",
+        "providerSpecificFields": "Provider Details:",
         "tags": "Tags",
         "maskedCount": "{{count}} masked"
       },
@@ -15843,6 +16313,7 @@
         "outcome": {
           "passed": "PASSED",
           "flagged": "FLAGGED",
+          "intervened": "INTERVENED",
           "failed": "FAILED",
           "notRun": "NOT RUN"
         },
@@ -16040,10 +16511,13 @@
       },
       "tools": {
         "fallbackName": "Tool {{index}}",
+        "webSearch": "Web search",
         "title": "Tools",
         "summary": "{{provided}} provided, {{called}} called",
+        "summaryWithUnattributedSearch": "{{provided}} provided, {{called}} confirmed called · Web search ran",
         "called": "called",
         "notCalled": "not called",
+        "unattributedCall": "call not attributed",
         "description": "Description",
         "formatted": "Formatted",
         "parameters": "Parameters",
@@ -16405,7 +16879,8 @@
       "failedRequests": "Failed Requests",
       "avgResponseTimeMs": "Avg Response Time Ms",
       "cacheReadInputTokens": "Cache Read Input Tokens",
-      "cacheCreationInputTokens": "Cache Creation Input Tokens"
+      "cacheCreationInputTokens": "Cache Creation Input Tokens",
+      "cacheHitRate": "Cache Hit Rate"
     },
     "topKeys": {
       "title": "Top Virtual Keys by Spend",
@@ -16435,6 +16910,16 @@
       "promptCaching": "Prompt Caching Metrics",
       "cacheRead": "Cache Read: {{tokens}} tokens",
       "cacheCreation": "Cache Creation: {{tokens}} tokens",
+      "cacheHitRate": "Cache Hit Rate: {{rate}}",
+      "cacheHitRateFormula": "Cache read tokens / total input tokens × 100 (excludes output tokens)",
+      "cacheHitRateNoData": "No data",
+      "cacheViewLabel": "Prompt caching view",
+      "cacheViewTokens": "Tokens",
+      "cacheViewHitRate": "Hit Rate %",
+      "cacheReadLabel": "Cache Read",
+      "cacheCreationLabel": "Cache Creation",
+      "totalInputLabel": "Total Input",
+      "tokensCount": "{{tokens}} tokens",
       "totalTokensOverTime": "Total Tokens Over Time",
       "totalRequestsOverTime": "Total Requests Over Time"
     },
@@ -16497,80 +16982,6 @@
     "placeholder": "Select policies (production or published versions)"
   },
   "usage": {
-    "wrapped": {
-      "open": "LiteLLM Wrapped",
-      "announcement": "See your {{year}} Wrapped",
-      "homeBadge": "New",
-      "banner": {
-        "description": "Revisit your gateway’s year in requests, models, and more.",
-        "open": "Open Wrapped",
-        "dismiss": "Dismiss"
-      },
-      "release": "Installed v{{version}}",
-      "version": "v{{version}}",
-      "cardTitle": "My {{year}}",
-      "insights": {
-        "growth": "Request growth",
-        "growthMonths": "{{first}} to {{last}}",
-        "tool": "Top AI tool",
-        "multiple": "{{value}}×",
-        "cacheBaseline": "of estimated pre-cache spend"
-      },
-      "title": "Your gateway’s {{year}}, wrapped.",
-      "description": "See what your team routed through this LiteLLM gateway this year. Share your stats or download the recap.",
-      "share": {
-        "linkedIn": "Share on LinkedIn",
-        "x": "Share on X",
-        "tokensText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} tokens.",
-        "spendText": "My {{year}} LiteLLM Wrapped: {{requests}} requests and {{value}} in spend."
-      },
-      "releaseNotes": "Read the release notes",
-      "download": "Download PNG",
-      "downloading": "Downloading PNG",
-      "downloadFailed": "Couldn’t download the image. Try again.",
-      "metric": {
-        "label": "Recap metric",
-        "spend": "Spend"
-      },
-      "close": "Close",
-      "requests": "Requests",
-      "tokens": "Tokens",
-      "routed": "Routed through LiteLLM",
-      "topModel": "Top model",
-      "topAgents": "Top agents by requests",
-      "topClients": "Top clients by requests",
-      "empty": "No usage recorded for this year yet.",
-      "preparing": "Preparing your recap",
-      "unavailable": "Recap unavailable",
-      "partial": "Partial recap. Some usage could not be included.",
-      "peakDay": "Peak day",
-      "requestCount_one": "{{formatted}} request",
-      "requestCount_other": "{{formatted}} requests",
-      "cacheSaved": "Cache saved",
-      "providers": "Providers",
-      "unattributed": "Unattributed",
-      "modelsUsed": "Models used",
-      "busiestWeekday": "Busiest weekday",
-      "totalSpend": "Total spend",
-      "gatewayLevel": "Gateway level",
-      "monthlyRequests": "Requests by month",
-      "dailyRequests": "Requests by day",
-      "weekdays": {
-        "Monday": "Monday",
-        "Tuesday": "Tuesday",
-        "Wednesday": "Wednesday",
-        "Thursday": "Thursday",
-        "Friday": "Friday",
-        "Saturday": "Saturday",
-        "Sunday": "Sunday"
-      },
-      "levels": {
-        "active": "Active Gateway",
-        "single_model": "Model Specialist",
-        "multi_model": "Multi-Model Maestro",
-        "multi_provider": "Multi-Provider Maestro"
-      }
-    },
     "pageView": {
       "accessDenied": "You don't have access to that usage view",
       "linkCopied": "Link copied",
@@ -16585,12 +16996,14 @@
         "mcpServerActivity": "MCP Server Activity",
         "endpointActivity": "Endpoint Activity",
         "errors": "Errors",
-        "providerCostReconciliation": "Provider Cost Reconciliation (Beta)"
+        "providerCostReconciliation": "Provider Cost Reconciliation",
+        "more": "More"
       },
       "promptCaching": {
         "lowBadge": "{{count}} low",
         "overviewAlertTitle_one": "Prompt caching alert: {{count}} model with low cache coverage or a drop below {{threshold}}%",
         "overviewAlertTitle_other": "Prompt caching alert: {{count}} models with low cache coverage or a drop below {{threshold}}%",
+        "moreFlagged": "+{{count}} more",
         "openTab": "Open Prompt Caching",
         "alertThreshold": "Alert threshold",
         "alertThresholdLabel": "Low cache alert threshold",
@@ -16842,8 +17255,24 @@
       }
     },
     "overview": {
+      "viewAll": "View all",
+      "selectedPeriod": "For the selected period",
+      "description": "Understand spend, traffic, and request health.",
+      "viewModels": "View all models",
+      "viewKeys": "View all virtual keys",
+      "viewUsers": "View all users",
+      "successRate": "Success rate",
+      "successDescription": "Successful requests / total requests",
+      "notAvailable": "N/A",
+      "noRequests": "No requests in this period",
+      "investigateFailures_one": "Investigate {{count}} failed request",
+      "investigateFailures_other": "Investigate {{count}} failed requests",
+      "metricHint": "Select a metric to explore the trend below",
+      "trendControls": "Usage trend controls",
       "topVirtualKeys": "Top Virtual Keys",
       "topUsersBySpend": "Top Users by Spend",
+      "requestCount_one": "{{total}} request",
+      "requestCount_other": "{{total}} requests",
       "otherSeries": "Other",
       "weekOf": "Wk of {{date}}"
     },
@@ -16912,6 +17341,7 @@
         "claudeCode": "Anthropic's coding agent",
         "claudeUnspecified": "Client not identified",
         "codex": "OpenAI's coding agent",
+        "moyai": "Agent workspace and orchestration",
         "opencode": "Open-source terminal coding agent",
         "cursor": "AI code editor",
         "copilot": "GitHub's coding assistant",
@@ -17041,6 +17471,7 @@
         "remove": "Remove",
         "noDeployments": "None",
         "notTracked": "Fixed cost not tracked",
+        "feeNotSet": "No monthly fee is set for {{provider}} subscription account {{accountId}}, so its fixed cost is not tracked",
         "noPeriodsInRange": "None in range",
         "title": "Subscription fixed costs",
         "loadFailed": "Could not load subscription accounts for this range.",
@@ -17363,6 +17794,13 @@
       "loadMore": "Load more",
       "panelTitle": "User activity",
       "noUser": "(no user)"
+    },
+    "topTeams": {
+      "title": "Top Teams by Spend",
+      "viewAll": "View all teams",
+      "loading": "Loading top teams",
+      "failed": "Couldn't load team usage.",
+      "empty": "No team usage in this range"
     },
     "topUsers": {
       "failed": "Could not load top users.",
@@ -19281,6 +19719,14 @@
       "extraction": "Extraction - /v1/extraction"
     },
     "providerAuthTypes": {
+      "anthropicApiKey": {
+        "description": "Use an Anthropic API key or forward the caller’s key."
+      },
+      "claudeSubscription": {
+        "label": "Claude subscription OAuth",
+        "token": "Subscription OAuth token",
+        "description": "Use your own Claude Code setup token. Turn off extra usage in Claude to prevent overage charges."
+      },
       "sharedDeviceLogin": {
         "label": "Shared device login",
         "description": "One GitHub device login on the proxy host, stored in its token file, is used for every caller of models on this credential."
@@ -20225,6 +20671,7 @@
       "teamSelectionRequiredDescription": "As a team admin, you need to select your team first before adding models.",
       "provider": "Provider",
       "providerHint": "E.g. OpenAI, Azure OpenAI, Anthropic, Bedrock, etc.",
+      "browseProviderPlugins": "Browse community plugins in the Provider Directory",
       "required": "Required",
       "noProvidersFound": "No providers found",
       "loadingProviders": "Loading providers...",
@@ -20635,10 +21082,12 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
-      "disconnected": "GitHub Copilot disconnected",
-      "disconnectFailed": "Failed to disconnect GitHub Copilot",
+      "claudeConnected": "Linked to Claude Code",
+      "claudeConnect": "Run lite credentials connect --claude-code with this credential name in your terminal.",
+      "disconnected": "Account disconnected",
+      "disconnectFailed": "Failed to disconnect account",
       "title": "Your connections",
-      "description": "Credentials that use your own account. Connect once, and your requests to models on that credential use your own access.",
+      "description": "Manage connections for your own account. Claude Code keeps its login on your device.",
       "credential": "Credential",
       "provider": "Provider",
       "status": "Status",
@@ -20949,11 +21398,12 @@
       },
       "createdBy": {
         "definedInConfig": "Defined in config",
+        "enterpriseFeature": "Enterprise feature",
         "unknown": "Unknown",
         "unknownDate": "Unknown date"
       },
       "costs": {
-        "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of output",
+        "perSecondTooltip": "Cost per 1M tokens; /s is cost per second of input or output",
         "tooltip": "Cost per 1M tokens",
         "input": "IN",
         "output": "OUT"
@@ -21017,7 +21467,7 @@
     "accessGroupBudgetColumns": {
       "blocked": {
         "notAdmin": "Only a proxy admin can change an access group budget",
-        "slashInName": "A budget cannot be set on a group whose name contains a slash"
+        "unsafePathSegment": "A budget cannot be set on a group whose name has an unsafe path segment"
       },
       "actions": {
         "open": "Open budget actions for {{accessGroup}}",
@@ -21548,6 +21998,15 @@
       },
       "team": {
         "label": "Team"
+      },
+      "longContextInputCost": {
+        "label": "Input Cost above {{threshold}} tokens (per 1M tokens)"
+      },
+      "longContextOutputCost": {
+        "label": "Output Cost above {{threshold}} tokens (per 1M tokens)"
+      },
+      "longContextCost": {
+        "placeholder": "Follows the cost map if blank"
       }
     },
     "validation": {
@@ -21563,6 +22022,14 @@
     "actions": {
       "cancel": "Cancel",
       "saveChanges": "Save Changes"
+    },
+    "customPricing": {
+      "label": "Custom pricing",
+      "onDescription": "Prices set here override the model cost map for this model. Turn off and save to clear them.",
+      "offDescription": "This model follows the model cost map. Turn on to set your own prices.",
+      "warningTitle": "Custom pricing is not recommended",
+      "warning": "Setting custom pricing is dangerous, do it at your own peril. We recommend using the model cost map instead and refreshing it regularly. If your network doesn't allow egress, see <docs/>. Custom set prices are fixed in place when the cost map is refreshed.",
+      "customBadge": "Custom"
     }
   },
   "modelInfoView": {
@@ -21696,12 +22163,32 @@
       "schedule": "Schedule"
     }
   },
+  "modelRuntimePricing": {
+    "title": "Runtime pricing",
+    "description": "The prices this proxy bills this model's calls from, read from its running cost calculation.",
+    "billedFromDeployment": "This model sets its own prices. Fields it leaves unset come from the cost map row for {{row}}, and a rate missing from this table bills at $0.",
+    "billedFromPtu": "This model bills a flat hourly cost for its provisioned throughput (PTU), so per-token prices do not apply. A call Azure spills over to pay-as-you-go capacity is still billed per token.",
+    "ptuHourlyRate": "${{cost}} per PTU per hour",
+    "ptuNotBilled": "This model sets PTU fields, but they do not bill: PTU cost attribution is off or the PTU configuration is incomplete. The per-token prices below apply.",
+    "billedFromCostMap": "Billed from the cost map row {{row}}.",
+    "requestDependent": "The row can change with the model, region, or service tier the provider reports on a response.",
+    "providerCostBeatsCustomPrice": "When the provider returns a total cost on a response, that total is billed instead of these prices, except on image and video calls. Set custom_pricing_overrides_provider_returned_cost: true under litellm_settings to bill these prices instead.",
+    "providerCostBeatsListedPrice": "When the provider returns a total cost on a response, that total is billed instead of these prices.",
+    "unresolved": "No price for this model can be resolved before a call. Its calls bill from the cost map row the response names, or at $0 when no row prices it.",
+    "baseModel": "base_model: {{value}}",
+    "pricingProvider": "pricing_provider: {{value}}",
+    "field": "Field",
+    "price": "Price",
+    "source": "Source",
+    "sourceCostMap": "Cost map ({{row}})"
+  },
   "modelPricingSummary": {
     "followsCostMap": "Follows the model cost map",
     "customPricing": "Custom pricing",
     "overridesCostMap": "Overrides the model cost map for {{fields}}",
     "inputPerMillion": "Input: ${{cost}}/1M tokens",
     "outputPerMillion": "Output: ${{cost}}/1M tokens",
+    "inputPerSecond": "Input: {{cost}}",
     "outputPerSecond": "Output: {{cost}}",
     "outputPerSecondTier": "Output ({{resolution}}): {{cost}}"
   },
@@ -22033,6 +22520,9 @@
         "maxBudgetDescription": "Default maximum budget for new users",
         "resetBudget": "Reset Budget",
         "resetBudgetDescription": "How often the default budget resets",
+        "tpmLimitDescription": "Default tokens per minute limit for new users",
+        "rpmLimitDescription": "Default requests per minute limit for new users",
+        "maxParallelRequestsDescription": "Default maximum parallel requests for new users",
         "models": "Default Models",
         "modelsDescription": "Models new users can access",
         "teams": "Default Teams"
@@ -22266,6 +22756,7 @@
     },
     "editView": {
       "errors": {
+        "maxParallelRequests": "Enter 2147483647 or less",
         "rateLimit": "Enter a non-negative whole number, or leave empty for unlimited",
         "budgetRequired": "Please enter a budget or select Unlimited Budget"
       },
@@ -22291,6 +22782,7 @@
         "noChange": "No change",
         "tpmLimit": "TPM Limit",
         "rpmLimit": "RPM Limit",
+        "maxParallelRequests": "Max Parallel Requests",
         "rateLimitHint": "Applies across all keys owned by this user. Team and key limits still apply as ceilings.",
         "rateLimitPlaceholder": "Unlimited",
         "modelMaxBudgetHint": "Cap this user's spend on individual models, each with its own reset window. Applies across every key the user holds.",
@@ -22929,6 +23421,191 @@
       "infrastructure": "One place, your infrastructure",
       "findProblems": "Find what needs fixing",
       "nextRun": "Insights for the next run"
+    }
+  },
+  "lensSpendInsights": {
+    "title": "Lens Spend Insights",
+    "beta": "Spend Insights is new and in beta. The old Lens is one click away.",
+    "views": {
+      "goToOld": "Go back to old mode",
+      "tryInsights": "Try Spend Insights"
+    },
+    "demo": {
+      "badge": "Demo data",
+      "notice": "Real numbers appear once Lens spend labeling is enabled on the proxy."
+    },
+    "loadFailed": "Could not load spend insights",
+    "filters": {
+      "label": "Filters",
+      "facets": {
+        "organization": "Organization",
+        "team": "Team",
+        "project": "Project",
+        "user": "User",
+        "client": "Client",
+        "model": "Model"
+      },
+      "search": "Search {{label}}",
+      "noOptions": "Nothing matches",
+      "count_one": "{{count}} selected",
+      "count_other": "{{count}} selected",
+      "activeLabel": "{{label}}: {{names}}",
+      "otherClient": "Other clients",
+      "outsideGateway": "Runs outside the gateway, so its use is not measured",
+      "unlinkedPrs": "Includes merged PRs with no linked session",
+      "copilotExcluded": "GitHub Copilot runs outside the gateway, so its use is not in these numbers.",
+      "ignored": "Only the date filter works with live data so far. The other filters in this link are not applied.",
+      "clear": "Clear",
+      "share": "Share",
+      "shareHint": "Copy a link to this view. It only opens for people who can sign in and see this data.",
+      "linkCopied": "Link copied. It opens for people who can sign in and see this data."
+    },
+    "noMatches": {
+      "title": "Nothing matches these filters",
+      "detail": "Try a wider date range or remove a filter."
+    },
+    "unavailable": {
+      "title": "Not available",
+      "notConnected": "Not connected yet",
+      "notByClient": "Not tracked by client",
+      "notByModel": "Not tracked by model",
+      "notByPerson": "Not tracked per person",
+      "noData": "No data in this selection",
+      "note": "{{reason}}: {{names}}."
+    },
+    "kpis": {
+      "aiSpend": "AI spend",
+      "aiTokens": "AI tokens",
+      "costPerSession": "Cost per session",
+      "costPerMillionTokens": "Cost per 1M tokens",
+      "mergedPrs": "Merged PRs",
+      "cycleTime": "Median cycle time",
+      "defects": "Post-release defects",
+      "costPerPr": "Cost per PR",
+      "gatewayOnly": "Gateway only",
+      "viaGateway": "{{spend}} via gateway"
+    },
+    "units": {
+      "hours": "{{value}}h",
+      "minutes": "{{value}} min",
+      "perDay": "{{value}} per day"
+    },
+    "outcomes": {
+      "title": "Engineering outcomes",
+      "compared": "{{current}} vs {{previous}}",
+      "sources": {
+        "all": "GitHub, Jira, and billing data",
+        "deliveryAndGateway": "GitHub, Jira, and gateway data",
+        "gateway": "Gateway data"
+      },
+      "chartTitle": "AI usage and delivery",
+      "sameDays": "Days {{from}}–{{to}} of each month",
+      "month": "Month",
+      "spendByTask": "Spend by task",
+      "classified": "{{spend}} classified gateway spend",
+      "classifiedAndSubscriptions": "{{spend}} classified gateway spend · {{subscriptions}} in subscriptions",
+      "unlinkedPrs_one": "Other clients includes {{count}} merged PR with no linked session.",
+      "unlinkedPrs_other": "Other clients includes {{count}} merged PRs with no linked session.",
+      "noDelivery": "Outcomes cover teams with linked GitHub and Jira data. None of them match these filters."
+    },
+    "takeaway": {
+      "selection": "The selected people",
+      "selectionInSentence": "the selected people",
+      "narrowed": "With these filters, {{takeaway}}",
+      "noPrs": "Merged PRs: {{reason}}.",
+      "prs": {
+        "up_one": "{{name}} merged {{count}} more PR.",
+        "up_other": "{{name}} merged {{count}} more PRs.",
+        "down_one": "{{name}} merged {{count}} fewer PR.",
+        "down_other": "{{name}} merged {{count}} fewer PRs."
+      },
+      "cycle": {
+        "up_one": "Median cycle time rose by {{count}} hour.",
+        "up_other": "Median cycle time rose by {{count}} hours.",
+        "down_one": "Median cycle time fell by {{count}} hour.",
+        "down_other": "Median cycle time fell by {{count}} hours."
+      },
+      "cost": {
+        "outpaced": "Spend rose faster than output, adding {{amount}} per PR.",
+        "up": "Cost per PR rose by {{amount}}.",
+        "down": "Cost per PR fell by {{amount}}."
+      },
+      "caveat": "Cost per PR includes subscriptions. These trends do not establish cause.",
+      "caveatGateway": "Cost per PR counts gateway spend only. These trends do not establish cause."
+    },
+    "delivery": {
+      "title": "Delivery health",
+      "deployments": "Deployments",
+      "changeFailureRate": "Change failure rate",
+      "leadTime": "Lead time for changes",
+      "recoveryTime": "Median recovery time"
+    },
+    "cache": {
+      "share": "{{share}} of input tokens came from cache",
+      "improvable_one": "{{count}} session could reuse more input",
+      "improvable_other": "{{count}} sessions could reuse more input",
+      "unavailable": "Cache use"
+    },
+    "teams": {
+      "title": "AI spend by team",
+      "sources": "Gateway and subscriptions",
+      "tableTitle": "AI spend vs merged PRs",
+      "darkerHint": "Darker cells show higher totals",
+      "brighterHint": "Brighter cells show higher totals",
+      "teamOrPerson": "Team / person",
+      "costPerPr": "Cost / PR",
+      "sessions": "Sessions",
+      "noPrData": "No PR data",
+      "footnote": {
+        "live": "Expand a team to see its people. Reviews, support, and research can deliver value without a merge.",
+        "demo": "Expand a team to see its people. Only Engineering has linked GitHub data. Reviews, support, and research can deliver value without a merge.",
+        "byModel": "Expand a team to see its people. Merged PRs are linked to a client, not to a model."
+      },
+      "gatewayByTask": "Gateway spend by task",
+      "spent": "{{spend}} spent",
+      "sessionCount_one": "{{total}} session",
+      "sessionCount_other": "{{total}} sessions",
+      "prCount_one": "{{total}} merged PR",
+      "prCount_other": "{{total}} merged PRs",
+      "viaGateway": "{{gateway}} via LiteLLM",
+      "viaGatewayAndSubscriptions": "{{gateway}} via LiteLLM · {{subscriptions}} in direct subscriptions",
+      "people": {
+        "loading": "Loading people…",
+        "error": "Could not load people",
+        "empty": "No people with labeled spend"
+      }
+    },
+    "activity": {
+      "title": "Gateway activity",
+      "subtitle": "{{name}} · {{period}} · UTC",
+      "metric": "Show activity by",
+      "sessions": "Sessions",
+      "spend": "Spend",
+      "day": "Day",
+      "byTask": {
+        "sessions": "Agent work by session",
+        "spend": "Agent work by spend"
+      },
+      "byModel": {
+        "sessions": "Model usage by session",
+        "spend": "Model usage by spend"
+      },
+      "notConnected": "Daily work by task and model is not connected yet."
+    },
+    "tasks": {
+      "feature": "Implementation",
+      "debugging": "Debugging",
+      "incident": "Incident response",
+      "code_review": "Code review",
+      "testing": "Testing & evaluation",
+      "refactor": "Refactoring and migration",
+      "infra": "Infra and DevOps",
+      "research": "Research and Q&A",
+      "data": "Data and analytics",
+      "docs": "Docs and communication",
+      "unlabeled": "Unlabeled",
+      "other": "Other",
+      "empty": "No labeled spend in this range yet"
     }
   }
 }

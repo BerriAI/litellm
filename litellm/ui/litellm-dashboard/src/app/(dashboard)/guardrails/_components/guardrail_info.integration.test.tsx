@@ -1,8 +1,17 @@
-import { chooseSelectOption, fireEvent, renderWithProviders, screen, waitFor } from "@/../tests/test-utils";
+import {
+  act,
+  chooseSelectOption,
+  fireEvent,
+  render,
+  renderWithProviders,
+  screen,
+  waitFor,
+} from "@/../tests/test-utils";
 import * as networking from "@/components/networking";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import GuardrailInfoView from "./guardrail_info";
+import { populateGuardrailProviderMap } from "./guardrail_info_helpers";
 
 vi.mock("@/components/networking", () => ({
   getGuardrailInfo: vi.fn(),
@@ -10,6 +19,105 @@ vi.mock("@/components/networking", () => ({
   getGuardrailProviderSpecificParams: vi.fn(),
   updateGuardrailCall: vi.fn(),
 }));
+
+const stored = (nested: Record<string, unknown>) => ({
+  guardrail_id: "123",
+  guardrail_name: "Test Guardrail",
+  litellm_params: {
+    guardrail: "bedrock",
+    mode: "pre_call",
+    default_on: true,
+    severity_threshold: 2,
+    optional_params: { severity_threshold: 2, ...nested },
+  },
+  created_at: "2024-01-01T00:00:00Z",
+  updated_at: "2024-01-01T00:00:00Z",
+  guardrail_definition_location: "database",
+});
+
+const FIELDS = {
+  severity_threshold: { description: "Severity threshold", required: false, type: "number" },
+  block_on_detection: { description: "Block", required: false, type: "boolean", default_value: true },
+  sampling_rate: { description: "Sampling rate", required: false, type: "number", default_value: 5 },
+};
+
+const UI_SETTINGS = {
+  supported_entities: [],
+  supported_actions: [],
+  pii_entity_categories: [],
+  supported_modes: ["pre_call"],
+  providers_without_directional_logging_only_scope: [],
+};
+
+const saveWhileChangedElsewhere = async (
+  opened: Record<string, unknown>,
+  newer: Record<string, unknown>,
+  edits: Record<string, string>,
+) => {
+  vi.mocked(networking.updateGuardrailCall).mockClear();
+  vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue({
+    bedrock: {
+      optional_params: { description: "Optional parameters", required: false, type: "nested", fields: FIELDS },
+    },
+  });
+  vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
+  vi.mocked(networking.getGuardrailInfo).mockResolvedValueOnce(stored(opened)).mockResolvedValue(stored(newer));
+  const user = userEvent.setup({ delay: null });
+  render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
+  await user.click(await screen.findByText("Settings"));
+  await user.click(await screen.findByText("Edit Settings"));
+
+  await screen.findByPlaceholderText("Severity threshold");
+  Object.entries(edits).forEach(([placeholder, value]) =>
+    fireEvent.change(screen.getByPlaceholderText(placeholder), { target: { value } }),
+  );
+  await user.click(screen.getByText("Save Changes"));
+
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  return vi.mocked(networking.updateGuardrailCall).mock.calls[0][2].litellm_params.optional_params;
+};
+
+it("keeps an optional_params value that was changed elsewhere while the form was open", async () => {
+  const saved = await saveWhileChangedElsewhere({ other: "opened" }, { other: "newer" }, { "Severity threshold": "4" });
+  expect(saved).toEqual({ severity_threshold: 4, other: "newer" });
+});
+
+it("keeps settings added elsewhere when the form only showed their defaults", async () => {
+  const added = { block_on_detection: false, sampling_rate: 9 };
+  const saved = await saveWhileChangedElsewhere({}, added, { "Severity threshold": "4" });
+  expect(saved).toEqual({ severity_threshold: 4, ...added });
+});
+
+it("saves the admin's own edit to a setting that was also added elsewhere", async () => {
+  const edits = { "Severity threshold": "4", "Sampling rate": "7" };
+  const saved = await saveWhileChangedElsewhere({}, { sampling_rate: 9 }, edits);
+  expect(saved).toEqual({ severity_threshold: 4, sampling_rate: 7 });
+});
+
+it("keeps a value typed before the page's own field list arrives", async () => {
+  const rate = { description: "Sampling rate", required: false, type: "number", default_value: 5 };
+  const providerParams = { openai_moderation: { streaming_sampling_rate: rate } };
+  populateGuardrailProviderMap({ openai_moderation: { ui_friendly_name: "OpenAI Moderation" } });
+  const pageList = Promise.withResolvers<typeof providerParams>();
+  vi.mocked(networking.getGuardrailProviderSpecificParams)
+    .mockReset()
+    .mockReturnValueOnce(pageList.promise)
+    .mockResolvedValue(providerParams);
+  vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
+  const guardrail = stored({});
+  const litellmParams = { guardrail: "openai_moderation", optional_params: { streaming_sampling_rate: 7 } };
+  vi.mocked(networking.getGuardrailInfo).mockResolvedValue({ ...guardrail, litellm_params: litellmParams });
+  const user = userEvent.setup({ delay: null });
+  render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
+  await user.click(await screen.findByText("Settings"));
+  await user.click(await screen.findByText("Edit Settings"));
+
+  const input = await screen.findByPlaceholderText("Sampling rate");
+  expect(input).toHaveValue(7);
+  fireEvent.change(input, { target: { value: "9" } });
+  await act(async () => pageList.resolve(providerParams));
+  expect(screen.getByPlaceholderText("Sampling rate")).toHaveValue(9);
+});
 
 const settings = { supported_modes: ["pre_call", "post_call"] };
 const providerFields = {
@@ -25,14 +133,15 @@ const providerFields = {
   },
 };
 
+const detail = (params: Record<string, unknown>) => ({
+  guardrail_id: "filter",
+  guardrail_name: "Filter",
+  guardrail_definition_location: "db",
+  litellm_params: { guardrail: "bedrock", guardrailIdentifier: "original", mode: "pre_call", ...params },
+});
+
 const renderDetail = (params: Record<string, unknown>) => {
-  const guardrail = {
-    guardrail_id: "filter",
-    guardrail_name: "Filter",
-    guardrail_definition_location: "db",
-    litellm_params: { guardrail: "bedrock", guardrailIdentifier: "original", mode: "pre_call", ...params },
-  };
-  vi.mocked(networking.getGuardrailInfo).mockResolvedValue(guardrail);
+  vi.mocked(networking.getGuardrailInfo).mockResolvedValue(detail(params));
   renderWithProviders(
     <GuardrailInfoView guardrailId="filter" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="<API_KEY>" isAdmin />,
   );
@@ -158,6 +267,23 @@ describe("editing guardrail modes", () => {
     await toggleMode(user, "post_call");
     expect(await save(user)).toEqual({
       litellm_params: { mode: ["pre_call", "post_call"], guardrailIdentifier: "changed", severity_threshold: null },
+    });
+  });
+
+  it("saves an edited setting to both stored copies alongside the new mode and leaves the others alone", async () => {
+    vi.mocked(networking.getGuardrailProviderSpecificParams).mockResolvedValue(providerFields);
+    const topLevel = { severity_threshold: 4, timeout: 5 };
+    const user = await openEditor({ ...topLevel, optional_params: { severity_threshold: 2, timeout: 2 } });
+    const newer = detail({ ...topLevel, optional_params: { severity_threshold: 2, timeout: 9 } });
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue(newer);
+    fireEvent.change(screen.getByPlaceholderText("Severity threshold"), { target: { value: "3" } });
+    await toggleMode(user, "post_call");
+    expect(await save(user)).toEqual({
+      litellm_params: {
+        mode: ["pre_call", "post_call"],
+        severity_threshold: 3,
+        optional_params: { severity_threshold: 3, timeout: 9 },
+      },
     });
   });
 });

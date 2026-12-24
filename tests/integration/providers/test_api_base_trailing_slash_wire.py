@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from typing import Final
 
@@ -327,6 +328,28 @@ def test_explicit_ollama_embedding_base_does_not_probe_the_default_server(gatewa
         model: Final = deployment(scenario, row, f"{wire.url}{row.base}")
         assert _embedding(owned.gateway, model, marker) == list(VECTOR)
         assert_one_request(wire.drain(), row.target, marker)
+        control: Final = client.get(f"{default.url}/control")
+        assert control.status_code == 200, control.text
+        assert [(request.method, request.target) for request in default.drain()] == [("GET", "/control")]
+
+
+def test_model_info_reads_lemonade_limits_from_the_deployments_own_server(gateway: Gateway, tmp_path: Path) -> None:
+    def lemonade_with_context(length: int) -> Reply:
+        return Reply(body=json.dumps({"max_input_tokens": length}).encode())
+
+    marker: Final = new_marker()
+    with (
+        wire_server(lambda _: lemonade_with_context(2048)) as default,
+        wire_server(lambda _: lemonade_with_context(32768)) as own,
+        owned_proxy_process(gateway, tmp_path, {"LEMONADE_API_BASE": default.url}) as owned,
+        owned.gateway.scenario() as scenario,
+        httpx.Client(trust_env=False) as client,
+    ):
+        model: Final = scenario.model(model=f"lemonade/{marker}", api_base=own.url)
+        rows: Final = tuple(map(object_value, list_value(owned.gateway.get("/model/info")["data"])))
+        (listed,) = (object_value(row["model_info"]) for row in rows if row["model_name"] == model)
+        assert listed["max_input_tokens"] == 32768, listed
+        assert {(request.method, request.target) for request in own.drain()} == {("GET", f"/models/{marker}")}
         control: Final = client.get(f"{default.url}/control")
         assert control.status_code == 200, control.text
         assert [(request.method, request.target) for request in default.drain()] == [("GET", "/control")]

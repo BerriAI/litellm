@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -33,6 +33,7 @@ def _payload(
     guardrail_status: str = "success",
     cost_by_unit: dict[str, Any] | None = None,
     cost_in_spend: bool | None = None,
+    duration: float | None = None,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "guardrail_id": "bedrock-guard",
@@ -44,6 +45,8 @@ def _payload(
         entry["guardrail_cost_by_unit"] = cost_by_unit
     if cost_in_spend is not None:
         entry["guardrail_cost_in_spend"] = cost_in_spend
+    if duration is not None:
+        entry["duration"] = duration
     return {
         "request_id": request_id,
         "startTime": datetime(2026, 8, 17, 12, 0, tzinfo=timezone.utc),
@@ -201,6 +204,8 @@ async def test_persistent_upsert_failure_stops_after_three_retries():
             "passed_count": 1,
             "blocked_count": 0,
             "flagged_count": 0,
+            "total_latency_ms": 0.0,
+            "latency_count": 0,
         }
     }
 
@@ -237,6 +242,72 @@ async def test_retry_exhausted_rows_are_requeued_and_land_on_the_next_flush():
     metrics_create = recovered.db.litellm_dailyguardrailmetrics.upsert.call_args.kwargs["data"]["create"]
     assert metrics_create["requests_evaluated"] == 2
     assert not pending.units
+    assert not pending.metrics
+
+
+@pytest.mark.asyncio
+async def test_latency_rolls_up_from_timed_evaluations_and_survives_a_requeue() -> None:
+    pending: Final = PendingRollups()
+    down: Final = _prisma()
+    down.db.litellm_dailyguardrailmetrics.upsert.side_effect = httpx.ConnectError("db down")
+    sleep, _ = _fake_sleep()
+    await process_spend_logs_guardrail_usage(
+        down,
+        [_payload("r1", duration=0.0015), _payload("r2", guardrail_status="not_run", duration=5.0), _payload("r3")],
+        sleep=sleep,
+        pending=pending,
+    )
+
+    recovered: Final = _prisma()
+    await process_spend_logs_guardrail_usage(
+        recovered,
+        [_payload("r4", duration=0.25), _payload("r5", duration=float("nan")), _payload("r6", duration=-3600.0)],
+        sleep=sleep,
+        pending=pending,
+    )
+
+    data: Final = recovered.db.litellm_dailyguardrailmetrics.upsert.call_args.kwargs["data"]
+    assert (data["create"]["requests_evaluated"], data["create"]["latency_count"]) == (5, 2)
+    assert data["create"]["total_latency_ms"] == pytest.approx(251.5)
+    assert data["update"]["total_latency_ms"] == {"increment": data["create"]["total_latency_ms"]}
+    assert data["update"]["latency_count"] == {"increment": 2}
+
+
+@pytest.mark.asyncio
+async def test_a_huge_finite_duration_is_left_out_of_the_latency_total_and_the_runs_still_count() -> None:
+    prisma: Final = _prisma()
+    sleep, _ = _fake_sleep()
+    await process_spend_logs_guardrail_usage(
+        prisma,
+        [_payload("r1", duration=0.25), _payload("r2", duration=1e306), _payload("r3", duration=86_400.0)],
+        sleep=sleep,
+        pending=PendingRollups(),
+    )
+
+    create: Final = prisma.db.litellm_dailyguardrailmetrics.upsert.call_args.kwargs["data"]["create"]
+    assert (create["requests_evaluated"], create["latency_count"]) == (3, 2)
+    assert create["total_latency_ms"] == 86_400_250.0
+
+
+@pytest.mark.asyncio
+async def test_run_counts_are_written_when_the_database_has_no_latency_columns_yet() -> None:
+    prisma: Final = _prisma()
+    prisma.db.litellm_dailyguardrailmetrics.upsert.side_effect = RuntimeError(
+        "The column `total_latency_ms` does not exist in the current database."
+    )
+    prisma.db.execute_raw = AsyncMock()
+    pending: Final = PendingRollups()
+    sleep, _ = _fake_sleep()
+    await process_spend_logs_guardrail_usage(
+        prisma,
+        [_payload("r1", duration=0.25), _payload("r2", guardrail_status="guardrail_intervened")],
+        sleep=sleep,
+        pending=pending,
+    )
+
+    query, *written = prisma.db.execute_raw.call_args.args
+    assert written == ["bedrock-guard", "2026-08-17", 2, 1, 1, 0]
+    assert "latency" not in query
     assert not pending.metrics
 
 
