@@ -9036,14 +9036,14 @@ async def list_key_helper(
             where=where,
             skip=skip,
             take=size,
-            order=(
-                order_by
-                if order_by
-                else [
-                    {"created_at": "desc"},
-                    {"token": "desc"},  # fallback sort
-                ]
-            ),
+            order=[
+                *(
+                    ([order_by] if isinstance(order_by, Mapping) else order_by)
+                    if order_by
+                    else [{"created_at": "desc"}, {"token": "desc"}]
+                ),
+                {"id": "asc"},
+            ],
         )
     else:
         keys = await _find_keys_page(

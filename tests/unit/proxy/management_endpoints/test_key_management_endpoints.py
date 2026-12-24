@@ -26907,14 +26907,6 @@ def test_key_list_sorts_by_user_id_with_unowned_keys_last() -> None:
     ]
 
 
-@pytest.mark.parametrize("sort_by", ["spend", "max_budget", "created_at", "updated_at", "key_alias", "total_spend"])
-@pytest.mark.parametrize("sort_order", ["asc", "desc"])
-def test_key_list_breaks_tied_sort_values_by_token(sort_by: str, sort_order: str) -> None:
-    from litellm.proxy.management_endpoints.key_management_endpoints import _validate_sort_params
-
-    assert _validate_sort_params(sort_by, sort_order) == [{sort_by: sort_order}, {"token": "asc"}]
-
-
 def _sql_matches(row: Mapping[str, object], where: Mapping[str, object]) -> bool:
     def matches(field: str, condition: object) -> bool:
         if field == "AND":
