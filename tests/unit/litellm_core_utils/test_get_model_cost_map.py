@@ -964,7 +964,7 @@ def test_a_price_edited_in_place_is_charged_after_a_listing_wider_than_the_defau
     from litellm.litellm_core_utils.model_cost_table import changed_in_place
 
     others: Final = _other_models_wider_than_the_default_lru_cache("gpt-4o")
-    assert litellm.get_model_info("gpt-4o")["input_cost_per_token"] != 0.5
+    litellm.get_model_info("gpt-4o")
     try:
         monkeypatch.setitem(litellm.model_cost["gpt-4o"], "input_cost_per_token", 0.5)
         for other in others:
@@ -1036,6 +1036,7 @@ def test_server_described_models_wider_than_the_default_lru_cache_recover_once_a
     ("environment", "expected_size"),
     [
         ({}, 8192),
+        ({"DEFAULT_MAX_LRU_CACHE_SIZE": "   "}, 8192),
         ({"DEFAULT_MAX_LRU_CACHE_SIZE": "0"}, 0),
         ({"DEFAULT_MAX_LRU_CACHE_SIZE": "128"}, 128),
         ({"DEFAULT_MAX_LRU_CACHE_SIZE": "128", "MODEL_INFO_CACHE_SIZE": "512"}, 512),

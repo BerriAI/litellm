@@ -324,7 +324,7 @@ class VersionCached(Generic[P, R]):
     read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
     unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned, or until
     an ``AnsweredLate`` lookup is answered. ``rows_read`` fingerprints the table rows a result was built from, and a
-    cached result whose rows no longer match was edited in place, so the version moves and the result is rebuilt."""
+    cached result whose rows no longer match was edited in place, so this cache's results are rebuilt."""
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
@@ -371,8 +371,8 @@ class VersionCached(Generic[P, R]):
                 result, read = lasting(generation, version, *args, **kwargs)
                 if rows_read is None or rows_read(result) == read:
                     return result
-                changed_in_place()
-                return lasting(generation, model_cost_version(), *args, **kwargs)[0]
+                clears.record()
+                return lasting(clears.count, version, *args, **kwargs)[0]
             except Failed as failed:
                 failures.pop(key, None)
                 failures[key] = _Failure(failed.value, time.monotonic(), late_answers)
