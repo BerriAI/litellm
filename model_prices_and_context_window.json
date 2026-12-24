@@ -51717,7 +51717,7 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": false,
-        "deprecation_date": "2027-01-11",
+        "deprecation_date": "2026-12-21",
         "deprecation_source": "https://docs.coreweave.com/products/inference/serverless/lifecycle",
         "successor_model": "coreweave/deepseek-ai/DeepSeek-V4.1-Flash-1017"
     },
