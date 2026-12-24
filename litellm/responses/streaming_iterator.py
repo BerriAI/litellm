@@ -3065,6 +3065,7 @@ RESPONSES_WS_MASKABLE_TEXT_BLOCK_TYPES: Final = frozenset({"input_text", "output
 _RESPONSES_WS_FAILURE_EVENT_TYPES: Final = frozenset({"error", "response.failed"})
 _PER_TURN_METADATA_KEYS: Final = frozenset({"metadata", "litellm_metadata"})
 _NO_IO_TOKEN_RESERVATION: Final[Mapping[str, object]] = MappingProxyType({})
+_NO_TURN_METADATA: Final[Mapping[str, object]] = MappingProxyType({})
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
 
 
@@ -3127,13 +3128,15 @@ def _unmask_responses_event(response_str: str, pii_tokens: Mapping[str, str], un
 class GuardedResponsesWsFrame:
     """A ``response.create`` frame after the proxy's pre_call guardrails ran on it: the frame to forward (guardrails
     may rewrite ``input`` and ``instructions``), the guardrail records that bill against this turn only, the
-    Presidio ``pii_tokens`` the walk masked with, which the handler needs to unmask the provider's reply, and how
-    to bill the turn as its own failed request when the deployment then refuses it."""
+    Presidio ``pii_tokens`` the walk masked with, which the handler needs to unmask the provider's reply, how
+    to bill the turn as its own failed request when the deployment then refuses it, and the end-user fields the turn
+    is billed under when its frame names its own end user."""
 
     frame: str
     guardrail_information: tuple[Mapping[str, object], ...] = ()
     pii_tokens: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     bill_refusal: Callable[[Exception], Awaitable[None]] | None = None
+    turn_metadata: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
 
 
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
@@ -3202,15 +3205,15 @@ def _set_turn_guardrail_information(
         _replace_guardrail_information(litellm_params.get(key), guardrail_information)
 
 
-def _set_turn_io_token_reservation(turn_logging_obj: LiteLLMLoggingObj, reservation: Mapping[str, object]) -> None:
+def _add_turn_metadata(turn_logging_obj: LiteLLMLoggingObj, fields: Mapping[str, object]) -> None:
     litellm_params: Final = _json_object_or_none(
         turn_logging_obj.litellm_params  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # Logging.litellm_params is untyped
     )
-    if litellm_params is None or not reservation:
+    if litellm_params is None or not fields:
         return
     for bucket in (litellm_params.get(key) for key in _PER_TURN_METADATA_KEYS):
         if _is_json_object(bucket):
-            bucket.update(reservation)
+            bucket.update(fields)
 
 
 def _replace_guardrail_information(bucket: object, guardrail_information: tuple[Mapping[str, object], ...]) -> None:
@@ -3507,6 +3510,7 @@ class ResponsesWebSocketStreaming:
         quota_settlements: tuple[ResponsesWsFrameQuotaSettlement, ...] = (),
         *,
         stream_id: str | None = None,
+        turn_metadata: Mapping[str, object] = _NO_TURN_METADATA,
     ) -> None:
         start_time: Final = datetime.now()  # noqa: DTZ005  # naive to match the logging pipeline start_time
         turn_logging_obj: Final = self.logging_obj.copy_for_new_call(
@@ -3514,7 +3518,8 @@ class ResponsesWebSocketStreaming:
         )
         self._detach_budget_reservation()
         _set_turn_guardrail_information(turn_logging_obj, guardrail_information)
-        _set_turn_io_token_reservation(turn_logging_obj, io_token_reservation)
+        _add_turn_metadata(turn_logging_obj, io_token_reservation)
+        _add_turn_metadata(turn_logging_obj, turn_metadata)
         turn_logging_obj.update_messages(list(_logged_input_items(client_frame)))
         turn_logging_obj.pre_call(input=client_frame, api_key="")
         self._open_turns = (
@@ -3547,6 +3552,7 @@ class ResponsesWebSocketStreaming:
         guardrail_information: tuple[Mapping[str, object], ...] = (),
         io_token_reservation: Mapping[str, object] = _NO_IO_TOKEN_RESERVATION,
         quota_settlements: tuple[ResponsesWsFrameQuotaSettlement, ...] = (),
+        turn_metadata: Mapping[str, object] = _NO_TURN_METADATA,
     ) -> None:
         frame: Final = _json_object_or_none(client_frame)
         if frame is not None and frame.get("type") == "response.create":
@@ -3556,6 +3562,7 @@ class ResponsesWebSocketStreaming:
                 io_token_reservation,
                 quota_settlements,
                 stream_id=_ws_stream_id(frame),
+                turn_metadata=turn_metadata,
             )
         else:
             self._other_frames_sent = True
@@ -3593,7 +3600,9 @@ class ResponsesWebSocketStreaming:
         if guarded.pii_tokens:
             self._remember_pii_tokens(guarded.pii_tokens)
         masked: Final = await self._mask_response_create(guarded.frame)
-        self._record_client_frame(masked, guarded.guardrail_information, admitted.reservation, quota_settlements)
+        self._record_client_frame(
+            masked, guarded.guardrail_information, admitted.reservation, quota_settlements, guarded.turn_metadata
+        )
         try:
             await self.backend_ws.send(masked)
         except Exception:
@@ -4844,6 +4853,7 @@ class ManagedResponsesWebSocketHandler:
         turn_litellm_metadata: Final = call_kwargs.get("litellm_metadata")
         call_kwargs["litellm_metadata"] = {
             **(turn_litellm_metadata if _is_json_object(turn_litellm_metadata) else {}),
+            **guarded.turn_metadata,
             **verdict.reservation,
             RESPONSES_WEBSOCKET_CALL_ID_METADATA_KEY: self.logging_obj.litellm_call_id,
         }

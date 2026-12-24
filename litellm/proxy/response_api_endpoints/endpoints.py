@@ -71,11 +71,14 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 )
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
+    check_end_user_budget,
     get_team_object,
     requests_guardrail_modification,
     require_guardrail_modification_permission,
+    resolve_and_validate_end_user_id,
+    token_end_user_budget_id,
 )
-from litellm.proxy.auth.auth_utils import carries_client_side_overrides
+from litellm.proxy.auth.auth_utils import carries_client_side_overrides, get_end_user_id_from_request_body
 from litellm.proxy.auth.user_api_key_auth import (
     UserAPIKeyAuth,
     user_api_key_auth,
@@ -2477,6 +2480,10 @@ async def _refuse_vector_stores_the_key_may_not_use(
     )
 
 
+_TurnEndUserAuth: TypeAlias = Callable[[UserAPIKeyAuth, str, object], Awaitable[UserAPIKeyAuth]]
+_NO_TURN_END_USER: Final[Mapping[str, object]] = MappingProxyType({})
+
+
 def _responses_ws_frame_guard(
     admitted: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -2490,11 +2497,14 @@ def _responses_ws_frame_guard(
     refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_vector_stores_the_key_may_not_use
     ),
+    turn_end_user_auth: _TurnEndUserAuth | None = None,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
     its body. during_call runs before the frame is forwarded, since a forwarded frame cannot be recalled, and like HTTP,
-    which sends the model call beside during_call, the frame carries the pre_call output and not during_call rewrites."""
+    which sends the model call beside during_call, the frame carries the pre_call output and not during_call rewrites.
+    A frame that names its own end user on a socket opened without one is admitted and billed as that end user, the
+    way HTTP reads ``user`` from each body."""
     metadata_key: Final = get_metadata_variable_name_from_kwargs(admitted)
     admitted_bucket: Final = admitted.get(metadata_key)
     bucket: Final = {
@@ -2512,6 +2522,7 @@ def _responses_ws_frame_guard(
     failure_row: Final = partial(_turn_failure_row, metadata_key, admitted)
 
     async def bill_refusal(
+        turn_auth: UserAPIKeyAuth,
         turn: Mapping[str, object],
         guardrail_information: tuple[Mapping[str, object], ...],
         started_at: datetime,
@@ -2522,7 +2533,7 @@ def _responses_ws_frame_guard(
             spawn_logging_task(
                 asyncio.get_running_loop(),
                 _bill_rejected_frame(
-                    rejected_frame_auth,
+                    turn_auth,
                     refusal,
                     {**failure_row(turn, started_at), "proxy_server_request": _turn_stored_request(metadata_key, turn)},
                 ),
@@ -2533,8 +2544,9 @@ def _responses_ws_frame_guard(
     async def rejection(
         exception: Exception,
         data: dict[str, object],  # mutable-ok: billed
+        turn_auth: UserAPIKeyAuth,
     ) -> ResponsesWsFrameRejection:
-        await _bill_rejected_frame(rejected_frame_auth, exception, data)
+        await _bill_rejected_frame(turn_auth, exception, data)
         proxy_exception: Final = proxy_exception_from_route_error(exception)
         # a passthrough block is a 200 on HTTP, and an error frame must never invite a retry of the blocked turn
         status_code: Final = (
@@ -2548,19 +2560,46 @@ def _responses_ws_frame_guard(
         nested: Final = frame_obj.get("response")
         body: Final = _WS_FRAME.validate_python(nested) if isinstance(nested, dict) else frame_obj
         selection_sources: Final = (frame_obj, body) if isinstance(nested, dict) else (body,)
-        turn_data: Final = guardrail_request_data_with_streaming(
-            {
-                **{
-                    key: _without_untrusted_metadata(key, value)
-                    for key, value in body.items()
-                    if key != "type" and key not in _PROXY_ONLY_FRAME_FIELDS
+        litellm_call_id: Final = str(uuid.uuid4())
+
+        def turn_request(
+            turn_bucket: Mapping[str, object],
+        ) -> dict[str, object]:  # mutable-ok: the guardrail walk edits the turn's request dict
+            return guardrail_request_data_with_streaming(
+                {
+                    **{
+                        key: _without_untrusted_metadata(key, value)
+                        for key, value in body.items()
+                        if key != "type" and key not in _PROXY_ONLY_FRAME_FIELDS
+                    },
+                    "model": model,
+                    "litellm_call_id": litellm_call_id,
+                    metadata_key: {**turn_bucket},
                 },
-                "model": model,
-                "litellm_call_id": str(uuid.uuid4()),
-                metadata_key: {**bucket},
-            },
-            is_streaming=True,
+                is_streaming=True,
+            )
+
+        frame_end_user: Final = (
+            None
+            if turn_end_user_auth is None or user_api_key_dict.end_user_id is not None
+            else _frame_end_user_id(selection_sources)
         )
+        try:
+            turn_auth: Final = (
+                rejected_frame_auth
+                if turn_end_user_auth is None or frame_end_user is None
+                else await turn_end_user_auth(rejected_frame_auth, frame_end_user, model)
+            )
+        except Exception as e:
+            refused_as: Final = rejected_frame_auth.model_copy(update={"end_user_id": frame_end_user})
+            raise await rejection(
+                e, failure_row(turn_request({**bucket, **_turn_end_user_fields(refused_as)}), started_at), refused_as
+            ) from e
+        turn_metadata: Final = (
+            _NO_TURN_END_USER if turn_auth is rejected_frame_auth else _turn_end_user_fields(turn_auth)
+        )
+        turn_bucket: Final = {**bucket, **turn_metadata}
+        turn_data: Final = turn_request(turn_bucket)
         try:
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
@@ -2569,11 +2608,11 @@ def _responses_ws_frame_guard(
             frame_data: Final = {
                 **turn_data,
                 metadata_key: await _metadata_with_frame_guardrails(
-                    bucket, selection_sources, model, metadata_key, user_api_key_dict
+                    turn_bucket, selection_sources, model, metadata_key, user_api_key_dict
                 ),
             }
         except Exception as e:
-            raise await rejection(e, failure_row(turn_data, started_at)) from e
+            raise await rejection(e, failure_row(turn_data, started_at), turn_auth) from e
         try:
             guarded_data: Final = await proxy_logging_obj.pre_call_hook(
                 user_api_key_dict=user_api_key_dict, data=frame_data, call_type="aresponses", guardrails_only=True
@@ -2587,13 +2626,13 @@ def _responses_ws_frame_guard(
                 data=guarded_data, user_api_key_dict=user_api_key_dict, call_type="aresponses", guardrails_only=True
             )
         except Exception as e:
-            raise await rejection(e, failure_row(frame_data, started_at)) from e
+            raise await rejection(e, failure_row(frame_data, started_at), turn_auth) from e
         if guarded_data.get("model") != model:
             rerouted: Final = ValueError(
                 f"a guardrail rerouted this turn to {guarded_data.get('model')!r}; an open Responses WebSocket"
                 f" is bound to {model!r}, send this turn over HTTP /v1/responses"
             )
-            await _bill_rejected_frame(rejected_frame_auth, rerouted, failure_row(frame_data, started_at))
+            await _bill_rejected_frame(turn_auth, rerouted, failure_row(frame_data, started_at))
             raise rerouted
         rewritten: Final = (
             {**_forwarded_frame_fields(frame_obj), "response": {**_forwarded_frame_fields(body), **guarded_fields}}
@@ -2605,10 +2644,83 @@ def _responses_ws_frame_guard(
             frame=json.dumps(rewritten),
             guardrail_information=guardrail_information,
             pii_tokens=pii_tokens,
-            bill_refusal=partial(bill_refusal, guarded_data, guardrail_information, started_at),
+            bill_refusal=partial(bill_refusal, turn_auth, guarded_data, guardrail_information, started_at),
+            turn_metadata=turn_metadata,
         )
 
     return guard
+
+
+def _frame_end_user_id(sources: tuple[Mapping[str, object], ...]) -> str | None:
+    """A frame names its end user where an HTTP ``/v1/responses`` body does, a nested ``response`` body first"""
+    return next(
+        (end_user for end_user in map(get_end_user_id_from_request_body, reversed(sources)) if end_user is not None),
+        None,
+    )
+
+
+def _turn_end_user_fields(turn_auth: UserAPIKeyAuth) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            "user_api_key_end_user_id": turn_auth.end_user_id,
+            "user_api_end_user_max_budget": turn_auth.end_user_max_budget,
+            "user_api_key_end_user_model_max_budget": turn_auth.end_user_model_max_budget,
+        }
+    )
+
+
+async def _turn_auth_for_end_user(
+    request: Request, user_api_key_dict: UserAPIKeyAuth, raw_end_user_id: str, model: object
+) -> UserAPIKeyAuth:
+    """Admits a turn as HTTP ``/v1/responses`` admits a body's ``user``. An id ``validate_end_user_id_in_db`` drops
+    keeps the socket's auth. Otherwise the end user's budget, model access and per-model caps are checked as for a
+    sub-call inside the admitted socket, so nothing is reserved and the turn is charged once it runs."""
+    from litellm.proxy.auth.user_api_key_auth import (
+        lookup_end_user_and_apply_budget,
+        run_centralized_common_checks,
+    )
+    from litellm.proxy.proxy_server import (
+        general_settings_view,
+        prisma_client,
+        proxy_logging_obj,
+        user_api_key_cache,
+        user_custom_auth,
+    )
+
+    route: Final = request.scope.get("path") or "/v1/responses"
+    end_user_id: Final = await resolve_and_validate_end_user_id(
+        raw_end_user_id=raw_end_user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        parent_otel_span=user_api_key_dict.parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+        route=route,
+        key_end_user_budget_id=token_end_user_budget_id(user_api_key_dict),
+    )
+    if end_user_id is None:
+        return user_api_key_dict
+    turn_auth, end_user_object = await lookup_end_user_and_apply_budget(
+        valid_token=user_api_key_dict.model_copy(update={"end_user_id": end_user_id}),
+        route=route,
+        parent_otel_span=user_api_key_dict.parent_otel_span,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    if (
+        end_user_object is not None
+        and user_custom_auth is not None
+        and not general_settings_view().get("custom_auth_run_common_checks", False)
+    ):
+        await check_end_user_budget(end_user_obj=end_user_object, route=route)
+    await run_centralized_common_checks(
+        user_api_key_auth_obj=turn_auth,
+        request=request,
+        request_data={"model": model, "user": end_user_id},
+        route=route,
+        sub_call=True,
+    )
+    return turn_auth
 
 
 def _socket_trace_id(socket: Mapping[str, object]) -> Mapping[str, str]:
@@ -3033,7 +3145,11 @@ async def _responses_websocket_session(
         **_socket_trace_id(data),
         user_api_key_dict=user_api_key_dict,
         responses_ws_frame_guard=_responses_ws_frame_guard(
-            data, user_api_key_dict, proxy_logging_obj, refused_turns.add
+            data,
+            user_api_key_dict,
+            proxy_logging_obj,
+            refused_turns.add,
+            turn_end_user_auth=partial(_turn_auth_for_end_user, request),
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
         **_routing_hints_from_first_ws_frame(first_message),

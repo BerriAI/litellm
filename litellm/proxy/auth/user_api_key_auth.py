@@ -108,6 +108,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     stamp_matched_model_access_groups,
     team_member_max_budget_alert_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     team_model_aliases_for_auth_check,
+    token_end_user_budget_id,
     virtual_key_max_budget_alert_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
     virtual_key_max_budget_check,
     virtual_key_soft_budget_check,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
@@ -4351,17 +4352,17 @@ def update_key_budget_with_temp_budget_increase(
     return valid_token.model_copy(update={"max_budget": valid_token.max_budget + temp_budget_increase})
 
 
-async def _lookup_end_user_and_apply_budget(
+async def lookup_end_user_and_apply_budget(
     valid_token: UserAPIKeyAuth,
     route: str,
     parent_otel_span: Span | None,
-    prisma_client,
+    prisma_client: PrismaClient | None,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging | None,
-):
+) -> tuple[UserAPIKeyAuth, LiteLLM_EndUserTable | None]:
     """Look up end_user from DB and apply budget limits to valid_token."""
     end_user_object = None
-    key_end_user_budget_id: Final = get_key_end_user_budget_id(valid_token.metadata)
+    key_end_user_budget_id: Final = token_end_user_budget_id(valid_token)
     try:
         end_user_object = await get_end_user_object(
             end_user_id=valid_token.end_user_id,
@@ -4493,7 +4494,7 @@ async def _run_post_custom_auth_checks(
     # 1. Look up end_user object from DB if end_user_id is set
     end_user_object = None
     if valid_token.end_user_id is not None:
-        valid_token, end_user_object = await _lookup_end_user_and_apply_budget(
+        valid_token, end_user_object = await lookup_end_user_and_apply_budget(
             valid_token=valid_token,
             route=route,
             parent_otel_span=parent_otel_span,
