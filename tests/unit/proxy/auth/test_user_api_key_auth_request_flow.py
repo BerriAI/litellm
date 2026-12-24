@@ -3727,13 +3727,36 @@ async def test_centralized_checks_refuse_a_user_config_deployment_without_its_ow
     user_config = {"model_list": [{"model_name": "caller-model", "litellm_params": {"model": "openai/gpt-5.4-mini"}}]}
 
     with patch("litellm.proxy.auth.user_api_key_auth.common_checks", new_callable=AsyncMock):
-        with pytest.raises(ValueError, match="'caller-model' carries no openai credential of its own"):
+        with pytest.raises(ValueError, match=r"user_config model_list\[0\] carries no openai credential of its own"):
             await run_centralized_common_checks(
                 user_api_key_auth_obj=UserAPIKeyAuth(api_key="sk-test", user_id="u1"),
                 request=request,
                 request_data={"model": "caller-model", "user_config": user_config},
                 route="/chat/completions",
             )
+
+
+@pytest.mark.asyncio
+async def test_centralized_checks_leave_a_public_route_user_config_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    request = Request(scope={"type": "http"})
+    request._url = URL(url="/test")
+    for name, value in _proxy_attrs_for_centralized_checks().items():
+        monkeypatch.setattr(_proxy_server_mod, name, value)
+    user_config = {"model_list": [{"model_name": "caller-model", "litellm_params": {"model": "openai/gpt-5.4-mini"}}]}
+
+    assert (
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=UserAPIKeyAuth(),
+            request=request,
+            request_data={"user_config": user_config},
+            route="/test",
+        )
+        is None
+    )
 
 
 async def _run_checks_for_cached_user(db_user: LiteLLM_UserTable, token: UserAPIKeyAuth) -> None:

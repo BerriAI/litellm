@@ -3068,9 +3068,6 @@ async def run_centralized_common_checks(
             team_id=user_api_key_auth_obj.team_id,
             defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
         )
-    if not sub_call:
-        reject_user_config_deployments_on_proxy_credentials(request_fields_for_body_check(request, request_data), route)
-
     # Public routes (e.g. /health/liveness) are exempt from
     # auth in the builder — the wrapper must not retroactively apply
     # authz on top, or k8s readiness probes and other unauthenticated
@@ -3093,6 +3090,9 @@ async def run_centralized_common_checks(
         and pass_through_request_is_open(pass_through_endpoints, route, request, default_auth=False)
     ):
         return
+
+    if not sub_call:
+        reject_user_config_deployments_on_proxy_credentials(request_fields_for_body_check(request, request_data), route)
 
     # No-auth dev mode: master_key unset AND no JWT/OAuth2 auth
     # configured. The builder returns an INTERNAL_USER token for any

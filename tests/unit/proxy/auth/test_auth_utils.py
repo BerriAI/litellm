@@ -697,7 +697,7 @@ def test_user_config_deployment_without_its_own_credential_is_refused(
         else _user_config("model_list", litellm_params)
     )
 
-    with pytest.raises(ValueError, match="Rejected Request: user_config deployment 'caller-model'"):
+    with pytest.raises(ValueError, match=r"Rejected Request: user_config model_list\[0\]"):
         _check_user_config({"user_config": user_config})
 
 
@@ -721,7 +721,7 @@ def test_user_config_deployment_without_its_own_credential_is_refused(
 )
 @pytest.mark.usefixtures("proxy_holds_no_self_hosted_keys")
 def test_user_config_search_tool_without_its_own_api_key_is_refused(request_body: Mapping[str, object]) -> None:
-    with pytest.raises(ValueError, match="'caller-search' carries no tavily credential of its own"):
+    with pytest.raises(ValueError, match=r"user_config search_tools\[0\] carries no tavily credential of its own"):
         _check_user_config(request_body, route="/v1/search")
 
 
@@ -8431,7 +8431,7 @@ def test_a_caller_credential_the_proxys_own_env_outranks_does_not_count(
     assert _check_user_config(request_body, route=route) is True
 
     monkeypatch.setenv(proxy_env_var, "proxy-owned-value")
-    with pytest.raises(ValueError, match="Rejected Request: user_config deployment"):
+    with pytest.raises(ValueError, match="Rejected Request: user_config "):
         _check_user_config(request_body, route=route)
 
 
@@ -8536,33 +8536,22 @@ def _two_groups(**user_config: object) -> Mapping[str, object]:
     return {"user_config": {"model_list": [keyed, keyless], **user_config}}
 
 
-def test_a_keyless_deployment_the_request_cannot_reach_does_not_refuse_it(proxy_holds_no_self_hosted_keys: None) -> None:
-    assert _check_user_config(_two_groups()) is True
-
-
 @pytest.mark.parametrize(
     "request_body",
     (
+        pytest.param(_two_groups(), id="named_by_no_one"),
         pytest.param(_two_groups(fallbacks=[{"caller-model": ["spare-model"]}]), id="config_fallback"),
-        pytest.param(_two_groups(context_window_fallbacks=[{"caller-model": ["spare-model"]}]), id="context_window_fallback"),
         pytest.param(_two_groups(default_fallbacks=["spare-model"]), id="default_fallback"),
-        pytest.param(_two_groups(fallbacks=[{"*": ["spare-model"]}]), id="catch_all_fallback"),
         pytest.param({**_two_groups(), "fallbacks": ["spare-model"]}, id="request_fallback"),
+        pytest.param({**_two_groups(), "model": "openai/gpt-5.4-mini"}, id="requested_by_its_litellm_model"),
     ),
 )
-def test_a_keyless_deployment_a_fallback_reaches_refuses_the_request(
+def test_every_keyless_deployment_in_the_config_refuses_the_request(
     request_body: Mapping[str, object], proxy_holds_no_self_hosted_keys: None
 ) -> None:
-    with pytest.raises(ValueError, match="'spare-model' carries no openai credential of its own"):
-        _check_user_config(request_body)
-
-
-def test_a_keyless_deployment_an_alias_reaches_refuses_the_request(proxy_holds_no_self_hosted_keys: None) -> None:
-    request_body: Final = {**_two_groups(model_group_alias={"alias-model": "spare-model"}), "model": "alias-model"}
-
-    with pytest.raises(ValueError, match="'spare-model' carries no openai credential of its own"):
+    with pytest.raises(ValueError, match=r"user_config model_list\[1\] carries no openai credential of its own"):
         reject_user_config_deployments_on_proxy_credentials(
-            request_body, "/v1/chat/completions", proxy_holds=_reads_the_proxy_env_now
+            {"model": "caller-model", **request_body}, "/v1/chat/completions", proxy_holds=_reads_the_proxy_env_now
         )
 
 
@@ -8594,7 +8583,68 @@ def test_a_catch_all_deployment_is_checked_as_the_provider_of_the_model_it_serve
 
 
 def test_a_request_naming_no_model_checks_every_deployment(proxy_holds_no_self_hosted_keys: None) -> None:
-    with pytest.raises(ValueError, match="'spare-model' carries no openai credential of its own"):
+    with pytest.raises(ValueError, match=r"user_config model_list\[1\] carries no openai credential of its own"):
         reject_user_config_deployments_on_proxy_credentials(
             _two_groups(), "/v1/chat/completions", proxy_holds=_reads_the_proxy_env_now
+        )
+
+
+def test_a_refusal_names_the_entry_by_position_not_by_the_callers_text(proxy_holds_no_self_hosted_keys: None) -> None:
+    caller_text: Final = "No deployments available for this model"
+    request_body: Final = {
+        "model": caller_text,
+        "user_config": {"model_list": [{"model_name": caller_text, "litellm_params": {"model": "openai/gpt-5.4-mini"}}]},
+    }
+
+    with pytest.raises(ValueError, match=r"user_config model_list\[0\] carries no openai credential") as refused:
+        reject_user_config_deployments_on_proxy_credentials(
+            request_body, "/v1/chat/completions", proxy_holds=_reads_the_proxy_env_now
+        )
+    assert caller_text not in str(refused.value)
+
+
+def test_a_catch_all_deployment_a_config_fallback_sends_to_another_provider_is_refused(
+    proxy_holds_no_self_hosted_keys: None,
+) -> None:
+    request_body: Final = {
+        "model": "gpt-5.4-mini",
+        "user_config": {
+            "model_list": [{"model_name": "*", "litellm_params": {"model": "*", "api_key": "caller-key"}}],
+            "fallbacks": [{"gpt-5.4-mini": ["claude-haiku-5-5"]}, {"claude-haiku-5-5": ["vertex_ai/gemini-3.8-flash"]}],
+        },
+    }
+
+    with pytest.raises(ValueError, match="carries no vertex_ai credential of its own"):
+        reject_user_config_deployments_on_proxy_credentials(
+            request_body, "/v1/chat/completions", proxy_holds=_reads_the_proxy_env_now
+        )
+
+
+def _catch_all(**user_config: object) -> Mapping[str, object]:
+    catch_all: Final = {"model_name": "*", "litellm_params": {"model": "*", "api_key": "caller-key"}}
+    return {"user_config": {"model_list": [catch_all], **user_config}}
+
+
+def test_a_catch_all_deployment_on_a_request_naming_no_model_is_refused(proxy_holds_no_self_hosted_keys: None) -> None:
+    with pytest.raises(ValueError, match="leaves its provider open"):
+        reject_user_config_deployments_on_proxy_credentials(
+            _catch_all(), "/v1/chat/completions", proxy_holds=_reads_the_proxy_env_now
+        )
+
+
+@pytest.mark.parametrize(
+    "alias",
+    (
+        pytest.param("vertex_ai/gemini-3.8-flash", id="plain_alias"),
+        pytest.param({"model": "vertex_ai/gemini-3.8-flash", "hidden": True}, id="alias_with_settings"),
+    ),
+)
+def test_a_catch_all_deployment_an_alias_sends_to_another_provider_is_refused(
+    alias: object, proxy_holds_no_self_hosted_keys: None
+) -> None:
+    request_body: Final = {"model": "caller-alias", **_catch_all(model_group_alias={"caller-alias": alias})}
+
+    with pytest.raises(ValueError, match="carries no vertex_ai credential of its own"):
+        reject_user_config_deployments_on_proxy_credentials(
+            request_body, "/v1/chat/completions", proxy_holds=_reads_the_proxy_env_now
         )
