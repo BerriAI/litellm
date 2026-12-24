@@ -1,4 +1,5 @@
 import importlib
+import sys
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
@@ -52,7 +53,8 @@ _SUBMODULES: Final = frozenset(
 
 
 def __dir__() -> tuple[str, ...]:
-    return tuple(sorted(frozenset((*globals(), *__all__, *_SUBMODULES))))
+    loaded: Final = (name for name in globals() if name.startswith("__") or f"{__name__}.{name}" in sys.modules)
+    return tuple(sorted(frozenset((*loaded, *__all__, *_SUBMODULES))))
 
 
 def __getattr__(name: str) -> object:

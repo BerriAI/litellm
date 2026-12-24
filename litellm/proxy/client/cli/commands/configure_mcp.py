@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial, reduce
+from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -481,8 +482,6 @@ def _staged(plan: _Plan, staged_copies: ExitStack, commit: Callable[[str, str], 
 
 
 def _write(plans: Sequence[_Plan], commit: Callable[[str, str], None]) -> None:
-    """Every tool's settings are staged before any land, so a tool whose settings cannot be staged stops the run
-    with nothing changed. A staged copy can hold the key, so none outlives the run."""
     with ExitStack() as staged_copies:
         landings: Final = tuple(_staged(plan, staged_copies, commit) for plan in plans)
         for plan, land in zip(plans, landings, strict=True):
@@ -527,13 +526,14 @@ def configure_mcp_servers(
         for name in listed
         if name not in unroutable and name not in misrouted
     }
-    shared: Final = tuple(name for name, count in Counter(listed).items() if count > 1 and name in urls)
+    plans: Final = _plans(urls, credential, codex_version, codex_login) if urls else ()
+    written: Final = frozenset(chain.from_iterable(plan.sync.written for plan in plans))
+    shared: Final = tuple(name for name, count in Counter(listed).items() if count > 1 and name in written)
     if shared:
         click.echo(
             f"More than one MCP server is listed as {', '.join(shared)}. The gateway routes each of those names to "
             "one server, so the others get no entry."
         )
-    plans: Final = _plans(urls, credential, codex_version, codex_login) if urls else ()
     _write(plans, commit)
     if not plans:
         return

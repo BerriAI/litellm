@@ -765,6 +765,130 @@ def test_a_name_listed_for_two_servers_is_written_once_and_the_user_is_told_the_
     assert "More than one MCP server is listed as docs. " in capsys.readouterr().out
 
 
+_TWO_SERVERS_LISTED_AS_DOCS: Final = (
+    {"server_id": "docs", "server_name": None, "alias": None},
+    {"server_id": "id-2", "server_name": "internal name", "alias": "docs"},
+)
+
+
+def test_a_name_listed_twice_that_stays_the_users_own_entry_draws_no_note_about_the_other_server(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    own_url: Final = "https://elsewhere.example/mcp"
+    _ = tools.claude.write_text(json.dumps({"mcpServers": {"docs": {"type": "http", "url": own_url}}}))
+    tools.codex.parent.mkdir()
+    _ = tools.codex.write_text(f'[mcp_servers.docs]\nurl = "{own_url}"\n')
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_Gateway(_Answer(200, list(_TWO_SERVERS_LISTED_AS_DOCS))),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert capsys.readouterr().out == (
+        f"Claude Code ({tools.claude}):\n"
+        "  kept as it is, since your entry of that name is not at this URL: docs\n"
+        f"Codex ({tools.codex}):\n"
+        "  kept as it is, since your entry of that name is not at this URL: docs\n"
+        f"Credential: your virtual key, written as a static {HEADER} header.\n"
+    )
+
+
+def test_a_name_listed_twice_with_neither_tool_installed_draws_no_note_about_the_other_server(
+    fake_codex_version: Callable[[str | None, int], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ = fake_codex_version(None, 0)
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_Gateway(_Answer(200, list(_TWO_SERVERS_LISTED_AS_DOCS))),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert capsys.readouterr().out == (
+        "Claude Code: skipped. Claude Code is not installed.\nCodex: skipped. Codex is not installed.\n"
+    )
+
+
+_OTHER_SERVER_GETS_NO_ENTRY: Final = (
+    "More than one MCP server is listed as docs. The gateway routes each of those names to one server, so the others "
+    "get no entry.\n"
+)
+
+
+def test_a_name_listed_twice_that_only_codex_gets_written_still_draws_the_note(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _ = tools.claude.write_text(
+        json.dumps({"mcpServers": {"docs": {"type": "http", "url": "https://elsewhere.example/mcp"}}})
+    )
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_Gateway(_Answer(200, list(_TWO_SERVERS_LISTED_AS_DOCS))),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert capsys.readouterr().out == (
+        _OTHER_SERVER_GETS_NO_ENTRY
+        + f"Claude Code ({tools.claude}):\n"
+        + "  kept as it is, since your entry of that name is not at this URL: docs\n"
+        + f"Codex ({tools.codex}):\n"
+        + "  added: docs\n"
+        + f"Credential: your virtual key, written as a static {HEADER} header.\n"
+    )
+
+
+def test_a_name_listed_twice_that_only_claude_code_gets_written_still_draws_the_note(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tools.codex.parent.mkdir()
+    _ = tools.codex.write_text('[mcp_servers.docs]\nurl = "https://elsewhere.example/mcp"\n')
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_Gateway(_Answer(200, list(_TWO_SERVERS_LISTED_AS_DOCS))),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert capsys.readouterr().out == (
+        _OTHER_SERVER_GETS_NO_ENTRY
+        + f"Claude Code ({tools.claude}):\n"
+        + "  added: docs\n"
+        + f"Codex ({tools.codex}):\n"
+        + "  kept as it is, since your entry of that name is not at this URL: docs\n"
+        + f"Credential: your virtual key, written as a static {HEADER} header.\n"
+    )
+
+
+def test_names_each_listed_once_are_reported_with_no_note_about_a_shared_name(
+    tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("github", "jira"),
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert capsys.readouterr().out == (
+        f"Claude Code ({tools.claude}):\n"
+        "  added: github, jira\n"
+        f"Codex ({tools.codex}):\n"
+        "  added: github, jira\n"
+        f"Credential: your virtual key, written as a static {HEADER} header.\n"
+    )
+
+
 def test_a_gateway_that_lists_only_names_with_a_slash_writes_nothing_and_reports_no_credential(
     tools: _Tools, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -1,4 +1,5 @@
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -129,6 +130,27 @@ def test_the_client_package_serves_each_public_name_from_the_module_that_defines
     assert exported.__name__ == name
     assert exported is getattr(sys.modules[exported.__module__], name)
     assert name in dir(litellm.proxy.client)
+
+
+def test_the_client_package_lists_only_its_public_names_and_its_own_submodules():
+    listed = {name for name in dir(litellm.proxy.client) if not name.startswith("__")}
+    public = set(litellm.proxy.client.__all__)
+
+    strays = {
+        name
+        for name in listed - public
+        if getattr(getattr(litellm.proxy.client, name), "__name__", None) != f"litellm.proxy.client.{name}"
+    }
+
+    assert public <= listed
+    assert strays == set()
+
+
+def test_patching_a_public_name_of_the_client_package_replaces_it_and_then_restores_the_class():
+    with patch("litellm.proxy.client.Client") as replacement:
+        assert litellm.proxy.client.Client is replacement
+
+    assert litellm.proxy.client.Client is litellm.proxy.client.client.Client
 
 
 def test_the_client_package_reports_a_name_it_does_not_export_as_missing():
