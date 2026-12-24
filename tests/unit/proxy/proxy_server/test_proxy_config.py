@@ -7594,10 +7594,15 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_a_public_method_op
         "auth": True,
     }
     writes: Final[dict[str, JsonValue]] = {**reads, "methods": ["POST"], "auth": False}
+    heads: Final[dict[str, JsonValue]] = {**reads, "methods": ["HEAD"], "auth": False}
 
-    await pc.serve_pass_through_endpoints([reads, writes])
+    await pc.serve_pass_through_endpoints([reads, writes, heads])
     await pc.serve_pass_through_endpoints(
-        [{**reads, "methods": ["GET", "POST"], "auth": False, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}}, writes]
+        [
+            {**reads, "methods": ["GET", "POST"], "auth": False, "headers": {"LANGFUSE_PUBLIC_KEY": "pk-lf-test"}},
+            writes,
+            heads,
+        ]
     )
 
     is_open: Final = [
@@ -7607,9 +7612,9 @@ async def test_ProxyConfig_serve_pass_through_endpoints_keeps_a_public_method_op
             Request(scope={"type": "http", "method": method, "path": "/split", "headers": []}),
             default_auth=False,
         )
-        for method in ("GET", "POST")
+        for method in ("GET", "POST", "HEAD")
     ]
-    assert is_open == [False, True]
+    assert is_open == [False, True, True]
 
 
 # ---------------------------------------------------------------------------

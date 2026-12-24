@@ -4953,13 +4953,16 @@ class InitPassThroughEndpointHelpers:
         return frozenset(chain.from_iterable(map(InitPassThroughEndpointHelpers._llm_api_routes_of_route, route_infos)))
 
     @staticmethod
-    def serves_with_auth(path: str, methods: Iterable[str]) -> bool:
-        """Whether the route now serving any of ``methods`` on ``path`` was registered requiring auth."""
+    def serves_with_auth(path: str, method: str) -> bool:
+        """Whether the route now serving ``method`` on ``path`` was registered requiring auth."""
+        direct: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=path, method=method)
+        # HEAD falls back to the GET route when no route handles it directly
         serving: Final = (
-            InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=path, method=method)
-            for method in methods
+            InitPassThroughEndpointHelpers.get_registered_pass_through_route(route=path, method="GET")
+            if direct is None and method == "HEAD"
+            else direct
         )
-        return any(route_info is not None and route_info["auth"] is True for route_info in serving)
+        return serving is not None and serving["auth"] is True
 
     @staticmethod
     def drop_llm_api_routes(routes: frozenset[str]) -> None:
@@ -5261,25 +5264,17 @@ def _is_served(
     return served is not None and _route_methods(route) <= served
 
 
-def _replacements_first(
-    routes: Mapping[str, _RegisteredPassThroughRoute], visited: AbstractSet[str]
-) -> Mapping[str, _RegisteredPassThroughRoute]:
+def _answering_uncovered_methods(
+    route: _RegisteredPassThroughRoute, served_methods: Mapping[tuple[str | None, str], frozenset[str]]
+) -> _RegisteredPassThroughRoute:
     """
-    ``routes`` with this sync's routes ahead of a kept last working version on the same path, at that
-    path's first position. Lookups take the first match, so the kept version answers only the methods no
-    working route covers, and no path changes its order against any other path.
+    A kept last working version, answering only the methods no route registered this sync covers on its
+    path. Lookups take the first match, so without this it would answer ahead of a working replacement.
     """
-    slots: Final = {key: (route["path"], route["type"]) for key, route in routes.items()}
-    kept_slots: Final = frozenset(slot for key, slot in slots.items() if key not in visited)
-    ordered: Final = (
-        (other,)
-        if slot not in kept_slots
-        else ()
-        if slot in tuple(slots.values())[:position]
-        else sorted((key for key in slots if slots[key] == slot), key=lambda key: key not in visited)
-        for position, (other, slot) in enumerate(slots.items())
-    )
-    return MappingProxyType({key: routes[key] for key in chain.from_iterable(ordered)})
+    served: Final = served_methods.get((route["path"], route["type"]), frozenset[str]())
+    methods: Final = _route_methods(route)
+    uncovered: Final = methods - served
+    return {**route, "methods": sorted(uncovered)} if uncovered and uncovered != methods else route
 
 
 def _owned_route_keys(
@@ -5399,9 +5394,10 @@ async def initialize_pass_through_endpoints(
     for endpoint_key in registered_routes:
         if endpoint_key not in kept_route_keys:
             _registered_pass_through_routes.pop(endpoint_key, None)
-    reordered: Final = _replacements_first(_registered_pass_through_routes, visited_endpoints)
-    _registered_pass_through_routes.clear()
-    _registered_pass_through_routes.update(reordered)
+        elif endpoint_key not in visited_endpoints:
+            _registered_pass_through_routes[endpoint_key] = _answering_uncovered_methods(
+                registered_routes[endpoint_key], served_methods
+            )
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
     return tuple(failure for _, failure in failures if failure is not None)

@@ -6247,11 +6247,11 @@ def _methods_served_with_auth(endpoint: Mapping[str, SettingsJsonValue]) -> tupl
     )
     if not isinstance(path, str):
         return ()
-    served: Final = tuple(
-        method for method in listed if InitPassThroughEndpointHelpers.serves_with_auth(path, (method,))
+    return tuple(
+        method
+        for method in ((*listed, "HEAD") if "GET" in listed and "HEAD" not in listed else listed)
+        if InitPassThroughEndpointHelpers.serves_with_auth(path, method)
     )
-    # HEAD falls back to the GET route
-    return (*served, "HEAD") if "GET" in served and "HEAD" not in served else served
 
 
 def _with_auth_kept_where_served_with_auth(
