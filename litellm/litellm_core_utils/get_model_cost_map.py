@@ -70,6 +70,7 @@ model_cost_inputs: Final = ModelCostMap.from_bundled(
     min_model_count=get_env_int_or_none("MODEL_COST_MAP_MIN_MODEL_COUNT"),
     max_shrink_ratio=get_env_float_or_none("MODEL_COST_MAP_MAX_SHRINK_RATIO"),
 )
+_BUNDLED_REVISION: Final = model_cost_inputs.provenance.revision
 
 
 def _is_cli_process() -> bool:
@@ -325,6 +326,30 @@ def _install(installed: RustInstalled) -> int:
     return installed.model_count
 
 
+def _install_local_backup() -> RustInstalled | ModelCostMapReloadUnavailable:
+    try:
+        body: Final = GetModelCostMap.read_local_model_cost_map_bytes()
+    except OSError as exc:
+        return ModelCostMapReloadUnavailable(reason=f"could not read local backup model cost map: {exc}")
+    if git_blob_id(body) == _BUNDLED_REVISION:
+        return model_cost_inputs.install_bundled()
+    installed: Final = model_cost_inputs.install(body, None)
+    if isinstance(installed, RustRejected):
+        return ModelCostMapReloadUnavailable(reason=installed.reason)
+    return installed
+
+
+def _install_local_backup_or_bundled() -> RustInstalled:
+    installed: Final = _install_local_backup()
+    if isinstance(installed, ModelCostMapReloadUnavailable):
+        verbose_logger.warning(
+            "LiteLLM: Local backup model cost map was not installed (%s). Using compiled-in bundled map.",
+            installed.reason,
+        )
+        return model_cost_inputs.install_bundled()
+    return installed
+
+
 def install_model_cost_map(body: bytes, etag: str | None = None) -> ModelCostMapReloadResult:
     """Installs a cost map document as ``litellm.model_cost``, every kept ``register_model`` call written on top."""
     installed: Final = model_cost_inputs.install(body, etag)
@@ -372,8 +397,15 @@ async def refetch_model_cost_map(
 
     source: Final = _remote(url, use_http_settings=True)
     if source is None:
+        installed: Final = _install_local_backup()
+        if isinstance(installed, ModelCostMapReloadUnavailable):
+            verbose_logger.warning(
+                "LiteLLM: local model cost map reload failed: %s. Keeping the currently loaded map.",
+                installed.reason,
+            )
+            return installed
         _mark_rows_with_rules_set("local", None, True, None, datetime.now(timezone.utc))
-        return ModelCostMapReloaded(model_count=_install(model_cost_inputs.install_bundled()), source="local")
+        return ModelCostMapReloaded(model_count=_install(installed), source="local")
 
     refreshed: Final = await model_cost_inputs.refresh(source, fetch_policy(timeout, max_attempts))
     if isinstance(refreshed, CostMapKept):
@@ -508,7 +540,7 @@ def get_model_cost_map(
     source: Final = None if _is_cli_process() else _remote(url, use_http_settings=False)
     if source is None:
         _mark_rows_with_rules_set("local", None, True, None, started)
-        return _rows_with_rules_set(model_cost_inputs.install_bundled())
+        return _rows_with_rules_set(_install_local_backup_or_bundled())
 
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
     refreshed: Final = _refreshed(_BootRefresh(source, timeout, 1, started, _Installs.count))
@@ -518,7 +550,7 @@ def get_model_cost_map(
     retries: Final = fetch_policy(timeout, max_attempts).max_attempts - 1
     if isinstance(refreshed, CostMapKept) and refreshed.retryable and retries > 0:
         _start_refresh(source, timeout, retries, started)
-    return _rows_with_rules_set(model_cost_inputs.install_bundled())
+    return _rows_with_rules_set(_install_local_backup_or_bundled())
 
 
 def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_cost
@@ -529,7 +561,7 @@ def load_model_cost_map_for_import(url: str) -> dict:  # mutable-ok: live model_
         return get_model_cost_map(url, max_attempts=1)
     started: Final = datetime.now(timezone.utc)
     _mark_rows_with_rules_set("local", source.shown_url, False, None, started)
-    bundled: Final = model_cost_inputs.install_bundled()
+    bundled: Final = _install_local_backup_or_bundled()
     _start_refresh(source, None, None, started)
     return _rows_with_rules_set(bundled)
 
