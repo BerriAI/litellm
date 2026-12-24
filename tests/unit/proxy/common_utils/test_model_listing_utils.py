@@ -348,9 +348,16 @@ def test_a_team_keys_descriptions_come_from_its_own_rows_when_a_model_group_alia
 
     assert dict(
         configured_descriptions(
-            (("in-house-coder", "in-house-coder"), ("team-sql-helper", "team-sql-helper")), router, team_id="team-1"
+            (("in-house-coder", "in-house-coder"), ("team-sql-helper", "team-sql-helper"), ("fast", "fast")),
+            router,
+            team_id="team-1",
         )
-    ) == {"in-house-coder": "Team copy of the coder", "team-sql-helper": "Team SQL helper"}
+    ) == {
+        "in-house-coder": "Team copy of the coder",
+        "team-sql-helper": "Team SQL helper",
+        "fast": "Team copy of the coder",
+    }
+    assert dict(configured_descriptions((("fast", "fast"),), router, team_id="team-2")) == {"fast": "Shared coder"}
 
 
 def test_a_team_copy_without_a_description_shows_the_shared_ones() -> None:

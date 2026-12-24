@@ -67,16 +67,16 @@ def configured_descriptions(
     include_all_teams: bool = False,
 ) -> Mapping[str, str]:
     """response_id -> the first non-empty `model_info.description` of an active deployment `team_id` may use,
-    read from the team's own deployments of the entry's public name, else the deployments named by it, else a
-    `model_group_alias` target's, each source tried only when the one before has none. A wildcard route keeps
-    its own description, and the names it expands to have none. Entries with none are omitted."""
+    read from the team's own deployments of the entry's public name, else the deployments named by it, else the
+    same two for a `model_group_alias` target, each source tried only when the one before has none. A wildcard route
+    keeps its own description, and the names it expands to have none. Entries with none are omitted."""
     if llm_router is None:
         return MappingProxyType({})
     registry: Final = llm_router.registry()
     team_positions: Final[Mapping[tuple[str, str], Sequence[int]]] = (
         MappingProxyType({}) if team_id is None else registry.index("team_model")
     )
-    aliases: Final = frozenset(registry.aliases())
+    aliases: Final = registry.aliases()
     descriptions: Final = (
         (response_id, _description(registry, team_positions, aliases, lookup_id, team_id, include_all_teams))
         for response_id, lookup_id in entries
@@ -111,19 +111,17 @@ def _team_rows(
 def _description(
     registry: RouterRegistry,
     team_positions: Mapping[tuple[str, str], Sequence[int]],
-    aliases: frozenset[str],
+    aliases: Mapping[str, object],
     lookup_id: str,
     team_id: str | None,
     include_all_teams: bool,
 ) -> str | None:
+    target: Final = resolve_model_group_alias(aliases, lookup_id)
     sources: Final = (
         lambda: _team_rows(registry, team_positions, lookup_id, team_id),
         lambda: tuple(registry.deployments(lookup_id, source="named") or ()),
-        lambda: (
-            tuple(registry.deployments(lookup_id, source="alias", team_id=team_id) or ())
-            if lookup_id in aliases
-            else ()
-        ),
+        lambda: () if target is None else _team_rows(registry, team_positions, target, team_id),
+        lambda: () if target is None else tuple(registry.deployments(lookup_id, source="alias", team_id=team_id) or ()),
     )
     found: Final = (_first_description(_usable(registry, source(), team_id, include_all_teams)) for source in sources)
     return next((description for description in found if description is not None), None)
