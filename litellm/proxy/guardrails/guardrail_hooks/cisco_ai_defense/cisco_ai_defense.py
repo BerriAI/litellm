@@ -17,11 +17,12 @@ Configure two separate guardrails if you need both surfaces scanned. Each
 request is sent with the ``X-Cisco-AI-Defense-API-Key`` header.
 """
 
+import asyncio
 import json
 import os
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from itertools import chain
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -99,6 +100,16 @@ _MCP_CALL_TYPES: Final[tuple[str, ...]] = ("mcp_call", "call_mcp_tool")
 _ACTION_BLOCK: Final = "block"
 _ACTION_REDACT: Final = "redact"
 _ACTION_ALLOW: Final = "allow"
+
+
+@dataclass(frozen=True, slots=True)
+class _ChatScan:
+    """One finished chat inspection request, before its verdict is applied."""
+
+    outcome: object
+    message_order: tuple[int, ...]
+    start_time: datetime
+    end_time: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,8 +445,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             )
             return response
 
-        for custom_tool_call in custom_tool_calls:
-            await self._inspect_custom_tool_input(custom_tool_call, data, user_api_key_dict)
+        await self._inspect_custom_tool_inputs(custom_tool_calls, data, user_api_key_dict)
         if response_messages:
             request_messages: Final = self._extract_inspect_messages_from_request(data)
             await self._inspect_chat(
@@ -449,25 +459,48 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
         return response
 
-    async def _inspect_custom_tool_input(
+    async def _inspect_custom_tool_inputs(
         self,
-        custom_tool_call: object,
+        custom_tool_calls: Sequence[object],
         request_data: dict[str, object],  # mutable-ok: the shared inspection records its verdict on the request
         user_api_key_dict: UserAPIKeyAuth,
     ) -> None:
-        text: Final = self._field(custom_tool_call, "input")
-        if not isinstance(text, str):
-            return
-        message: Final = Message(content=text)
-        await self._inspect_chat(
-            messages=[{"role": "assistant", "content": text}],
-            request_data=request_data,
-            user_api_key_dict=user_api_key_dict,
-            direction="output",
-            response_obj=ModelResponse(choices=[Choices(message=message)]),
+        inputs: Final = tuple(
+            (custom_tool_call, text)
+            for custom_tool_call in custom_tool_calls
+            if isinstance(text := self._field(custom_tool_call, "input"), str)
         )
+        scans: Final = await asyncio.gather(
+            *(
+                self._send_chat_inspection(
+                    [{"role": "assistant", "content": text}], request_data, user_api_key_dict, "output"
+                )
+                for _, text in inputs
+            )
+        )
+        errors: Final = tuple(
+            self._apply_custom_tool_scan(custom_tool_call, text, scan, request_data)
+            for (custom_tool_call, text), scan in zip(inputs, scans)
+        )
+        first_error: Final = next((error for error in errors if error is not None), None)
+        if first_error is not None:
+            raise first_error
+
+    def _apply_custom_tool_scan(
+        self,
+        custom_tool_call: object,
+        text: str,
+        scan: _ChatScan,
+        request_data: dict[str, object],  # mutable-ok: the shared inspection records its verdict on the request
+    ) -> HTTPException | None:
+        message: Final = Message(content=text)
+        try:
+            self._apply_chat_scan(scan, request_data, "output", ModelResponse(choices=[Choices(message=message)]))
+        except HTTPException as error:
+            return error
         if message.content != text:
             self._set_field(custom_tool_call, "input", message.content)
+        return None
 
     async def async_post_call_streaming_iterator_hook(
         self,
@@ -825,35 +858,62 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         direction: str = "input",
         response_obj: object = None,
     ) -> object:
-        url: Final = f"{self.api_base}{self.inspect_path}"
+        scan: Final = await self._send_chat_inspection(messages, request_data, user_api_key_dict, direction)
+        return self._apply_chat_scan(scan, request_data, direction, response_obj)
+
+    async def _send_chat_inspection(
+        self,
+        messages: list[dict[str, str]],  # mutable-ok: the shared payload builder takes a list
+        request_data: dict[str, object],  # mutable-ok: the shared payload builder takes a dict
+        user_api_key_dict: UserAPIKeyAuth,
+        direction: str,
+    ) -> _ChatScan:
         message_order: Final = (
             self._instructions_first_order(messages) if direction == "input" else tuple(range(len(messages)))
         )
         payload: Final = self._build_chat_payload(
             [messages[index] for index in message_order], request_data, user_api_key_dict
         )
-        start_time: Final = datetime.now()
+        start_time: Final = datetime.now(timezone.utc)
+        outcome: Final = await self._chat_inspection_outcome(payload)
+        return _ChatScan(outcome, message_order, start_time, datetime.now(timezone.utc))
+
+    async def _chat_inspection_outcome(
+        self,
+        payload: dict[str, object],  # mutable-ok: the shared request sender takes a dict
+    ) -> object:
         try:
-            inspect_response: Final = await self._post_inspection(url=url, payload=payload, surface="chat")
-        except HTTPException:
-            # Re-raise; _post_inspection only raises CiscoAIDefenseGuardrailAPIError,
-            # but be defensive in case downstream evolves.
-            raise
+            return await self._post_inspection(
+                url=f"{self.api_base}{self.inspect_path}", payload=payload, surface="chat"
+            )
         except Exception as exc:
+            return exc
+
+    def _apply_chat_scan(
+        self,
+        scan: _ChatScan,
+        request_data: dict[str, object],  # mutable-ok: the verdict is recorded on the request
+        direction: str,
+        response_obj: object,
+    ) -> object:
+        if isinstance(scan.outcome, HTTPException):
+            raise scan.outcome
+        if isinstance(scan.outcome, Exception):
             return self._handle_api_error(
-                exc,
+                scan.outcome,
                 request_data=request_data,
-                start_time=start_time,
+                start_time=scan.start_time,
                 surface="chat",
                 direction=direction,
+                end_time=scan.end_time,
             )
-
         return self._finalize_inspection(
-            inspect_response=inspect_response,
+            inspect_response=scan.outcome,
             request_data=request_data,
-            context=_ScanContext(surface="chat", direction=direction, message_order=message_order),
-            start_time=start_time,
+            context=_ScanContext(surface="chat", direction=direction, message_order=scan.message_order),
+            start_time=scan.start_time,
             response_obj=response_obj,
+            end_time=scan.end_time,
         )
 
     def _build_chat_payload(
@@ -1027,6 +1087,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         context: _ScanContext,
         start_time: datetime,
         response_obj: object = None,
+        end_time: datetime | None = None,
     ) -> object:
         """Parse, log, and (optionally) raise/redact on the Cisco verdict.
 
@@ -1064,6 +1125,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 start_time=start_time,
                 surface=context.surface,
                 direction=context.direction,
+                end_time=end_time,
             )
 
         # Unwrap the JSON-RPC ``result`` envelope used by the MCP inspect
@@ -1097,8 +1159,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             action = _ACTION_ALLOW
         verdict = replace(verdict, action=action)
 
-        end_time: Final = datetime.now()
-        duration: Final = (end_time - start_time).total_seconds()
+        finished_at: Final = end_time or datetime.now()
+        duration: Final = (finished_at - start_time).total_seconds()
 
         if context.surface == "mcp":
             logging_event_type = (
@@ -1124,7 +1186,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             request_data=request_data,
             guardrail_status=("guardrail_intervened" if action in (_ACTION_BLOCK, _ACTION_REDACT) else "success"),
             start_time=start_time.timestamp(),
-            end_time=end_time.timestamp(),
+            end_time=finished_at.timestamp(),
             duration=duration,
             masked_entity_count=self._extract_masked_entity_count(verdict.rules),
             event_type=logging_event_type,
@@ -1931,6 +1993,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         start_time: datetime | None = None,
         surface: str = "chat",
         direction: str = "input",
+        end_time: datetime | None = None,
     ) -> dict[str, object]:
         verbose_proxy_logger.error(
             "Cisco AI Defense guardrail (%s): API communication failed: %s",
@@ -1939,8 +2002,8 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         )
 
         if request_data is not None and start_time is not None:
-            end_time: Final = datetime.now()
-            duration: Final = (end_time - start_time).total_seconds()
+            finished_at: Final = end_time or datetime.now()
+            duration: Final = (finished_at - start_time).total_seconds()
             if surface == "mcp":
                 evt = GuardrailEventHooks.during_mcp_call if direction == "output" else GuardrailEventHooks.pre_mcp_call
             else:
@@ -1955,7 +2018,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 request_data=request_data,
                 guardrail_status="guardrail_failed_to_respond",
                 start_time=start_time.timestamp(),
-                end_time=end_time.timestamp(),
+                end_time=finished_at.timestamp(),
                 duration=duration,
                 event_type=evt,
             )
