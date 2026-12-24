@@ -166,6 +166,19 @@ def test_literal_ai_sync_logging_leaves_a_failed_upload_and_its_backlog_to_the_f
     assert logger.log_queue == []
 
 
+def test_literal_ai_sync_logging_keeps_the_queue_capped_while_a_failed_upload_waits_for_the_timer(
+    monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer]
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "1")
+    logger: Final = _recording_logger([], statuses=[500])
+    logger.max_queue_size = 3
+
+    for step_id in ("a", "b", "c", "d", "e"):
+        logger.log_success_event(_logged_call({}, step_id), None, START, START)
+
+    assert [step["id"] for step in logger.log_queue] == ["c", "d", "e"]
+
+
 def test_literal_ai_sync_logging_uploads_one_batch_per_call_when_steps_arrive_during_its_upload(
     monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer]
 ) -> None:

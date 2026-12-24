@@ -136,7 +136,10 @@ class LiteralAILogger(CustomBatchLogger):
 
     def _send_full_batch(self) -> None:
         """Upload at most one full batch on the caller's thread, the flush timer sends leftovers and retries."""
-        if self._retry_waits_for_timer or len(self.log_queue) < self.batch_size:
+        if self._retry_waits_for_timer:
+            self._requeue_steps(())
+            return
+        if len(self.log_queue) < self.batch_size:
             return
         steps: Final = self._take_steps(self.batch_size)
         if steps and not self._upload_steps(steps):
