@@ -367,6 +367,8 @@ mod parity {
                 audio: std::time::Duration::ZERO,
                 text_messages: 0,
                 characters: 0,
+                translated: std::time::Duration::ZERO,
+                transcribed: crate::session::TranscribedTokens::default(),
             })),
             "decisions" => PriceQuery::Decisions(Box::new(crate::query::TokensQuery {
                 header,

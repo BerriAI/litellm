@@ -17852,3 +17852,47 @@ def test_override_row_token_cost_is_the_same_from_rust_and_python(
     )
 
     assert (cost, len(priced)) == (pytest.approx(600 * 2e-3 + 400 * 5e-4 + 100 * 3e-3), rust_priced)
+
+
+@pytest.mark.parametrize(("rust_enabled", "rust_priced"), [(True, 2), (False, 0)])
+def test_realtime_add_ons_bill_the_same_from_rust_and_python(
+    monkeypatch: pytest.MonkeyPatch, _local_model_cost_map, rust_enabled: bool, rust_priced: int
+) -> None:
+    from litellm.cost.realtime import calculator
+
+    asr: Final = "gpt-4o-transcribe"
+    translator: Final = "gpt-realtime-translate"
+    priced: Final[list[float]] = []
+    rust_cost: Final = calculator.rust_session_meter_cost
+
+    def session_meter_cost(*args: object) -> float | None:
+        cost: Final = rust_cost(*args) if rust_enabled else None  # type: ignore[arg-type]
+        if cost is not None:
+            priced.append(cost)
+        return cost
+
+    monkeypatch.setattr(calculator, "rust_session_meter_cost", session_meter_cost)
+
+    transcription: Final = calculator.handle_realtime_transcription_cost_calculation(
+        results=[
+            {"type": "session.updated", "session": {"input_audio_transcription": {"model": asr}}},
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "usage": {"type": "duration", "seconds": 2.5},
+            },
+        ],
+        custom_llm_provider="openai",
+        litellm_model_name=asr,
+    )
+    translation: Final = calculator.handle_realtime_translation_cost_calculation(
+        results=[{"type": "session.closed", "usage": {"input_seconds": 4, "output_seconds": 6}}],
+        custom_llm_provider="openai",
+        litellm_model_name=translator,
+    )
+
+    assert (transcription, translation, len(priced)) == (
+        2.5 * litellm.model_cost[asr]["input_cost_per_second"],
+        4 * litellm.model_cost[translator]["input_cost_per_second"]
+        + 6 * litellm.model_cost[translator].get("output_cost_per_second", 0.0),
+        rust_priced,
+    )

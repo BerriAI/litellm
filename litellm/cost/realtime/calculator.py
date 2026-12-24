@@ -831,10 +831,72 @@ def handle_realtime_translation_cost_calculation(
     input_seconds, output_seconds = _translation_session_seconds(results)
     if input_seconds <= 0 and output_seconds <= 0:
         return 0.0
-    input_rate, output_rate = _translation_per_second_rates(
-        (*deployment_pricing_models, litellm_model_name, session_model), custom_llm_provider
+    models: Final = (*deployment_pricing_models, litellm_model_name, session_model)
+    heard: Final = _exact_seconds(input_seconds)
+    spoken: Final = _exact_seconds(output_seconds)
+    rust_cost: Final = (
+        None
+        if heard is None or spoken is None
+        else rust_session_meter_cost(models, custom_llm_provider, {"audio": heard, "translated": spoken})
     )
+    if rust_cost is not None:
+        return rust_cost
+    input_rate, output_rate = _translation_per_second_rates(models, custom_llm_provider)
     return input_seconds * (input_rate or 0.0) + output_seconds * (output_rate or 0.0)
+
+
+def _exact_seconds(seconds: float) -> Mapping[str, int] | None:
+    """``seconds`` as the typed query holds a length. None where it cannot hold it to the last bit."""
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    whole: Final = int(seconds)
+    nanos: Final = round((seconds - whole) * 1_000_000_000)
+    return {"secs": whole, "nanos": nanos} if whole + nanos / 1_000_000_000 == seconds else None
+
+
+def _exact_count(value: object) -> int | None:
+    """A token count the typed query can hold. None for a missing, fractional or negative one."""
+    count: Final = normalized_audio_duration_seconds(value) or 0.0
+    return int(count) if count >= 0 and int(count) == count else None
+
+
+def _rust_clip_facts(usage: Mapping[str, object]) -> Mapping[str, object] | None:
+    """What a transcribed clip bills, as the session query reads it. None leaves the clip to the Python rule."""
+    match usage.get("type"):
+        case "duration":
+            seconds: Final = _exact_seconds(float(normalized_audio_duration_seconds(usage.get("seconds")) or 0.0))
+            return None if seconds is None else {"audio": seconds}
+        case "tokens":
+            details: Final = as_str_mapping(usage.get("input_token_details")) or {}
+            audio: Final = _exact_count(details.get("audio_tokens"))
+            text: Final = _exact_count(details.get("text_tokens"))
+            output: Final = _exact_count(usage.get("output_tokens"))
+            if audio is None or text is None or output is None:
+                return None
+            return {"transcribed": {"audio": audio, "text": text, "output": output}}
+        case _:
+            return None
+
+
+def _clip_cost(
+    usage: Mapping[str, object],
+    model_info: ModelInfo | None,
+    custom_llm_provider: str,
+    override_info: ModelInfo | None = None,
+) -> float:
+    """One transcribed clip at the first of the override and the model row that declares each price, from the
+    Rust cost core where it prices the clip."""
+    facts: Final = _rust_clip_facts(usage)
+    rust_cost: Final = (
+        None
+        if facts is None or override_info is not None
+        else rust_session_meter_cost(
+            [info["key"] for info in (override_info, model_info) if info is not None], custom_llm_provider, facts
+        )
+    )
+    if rust_cost is not None:
+        return rust_cost
+    return _transcription_usage_cost(dict(usage), model_info, override_info)
 
 
 def handle_realtime_transcription_cost_calculation(
@@ -876,18 +938,23 @@ def handle_realtime_transcription_cost_calculation(
         else None
     )
     base_cost: Final = sum(
-        (_transcription_usage_cost(dict(usage), model_infos[model], override_info) for usage, model in clip_models),
+        (_clip_cost(usage, model_infos[model], custom_llm_provider, override_info) for usage, model in clip_models),
         0.0,
     )
     addon_cost: Final = sum(
-        (_clips_cost(clips, _cost_map_model_info(addon, custom_llm_provider)) for addon in addon_pricing_models),
+        (
+            _clips_cost(clips, _cost_map_model_info(addon, custom_llm_provider), custom_llm_provider)
+            for addon in addon_pricing_models
+        ),
         0.0,
     )
     return base_cost + addon_cost
 
 
-def _clips_cost(clips: Sequence[tuple[Mapping[str, object], str | None]], model_info: ModelInfo | None) -> float:
-    return sum((_transcription_usage_cost(dict(usage), model_info) for usage, _ in clips), 0.0)
+def _clips_cost(
+    clips: Sequence[tuple[Mapping[str, object], str | None]], model_info: ModelInfo | None, custom_llm_provider: str
+) -> float:
+    return sum((_clip_cost(usage, model_info, custom_llm_provider) for usage, _ in clips), 0.0)
 
 
 _TRANSCRIPTION_SESSION_EVENT_TYPES: Final = frozenset(
