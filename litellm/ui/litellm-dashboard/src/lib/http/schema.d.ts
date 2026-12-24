@@ -45011,6 +45011,11 @@ export interface components {
             pass_through_methods?: string[] | null;
             /** Pass Through Path */
             pass_through_path?: string | null;
+            /**
+             * Per User Credentials
+             * @description The per-user credentials this group's deployments run on, matching /credentials/user_connections, so a client can tell which connection the caller needs before calling the model. Null on listings that do not report them, such as the public model hub
+             */
+            per_user_credentials?: components["schemas"]["ModelGroupPerUserCredential"][] | null;
             /** Providers */
             providers: string[];
             /** Rpm */
@@ -45072,6 +45077,16 @@ export interface components {
             supports_web_search: boolean;
             /** Tpm */
             tpm?: number | null;
+        };
+        /** ModelGroupPerUserCredential */
+        ModelGroupPerUserCredential: {
+            /** Credential Name */
+            credential_name: string;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "github_copilot" | "anthropic";
         };
         /** ModelInfoDelete */
         ModelInfoDelete: {

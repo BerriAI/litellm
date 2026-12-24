@@ -39,12 +39,14 @@ from litellm.llms.github_copilot.per_user_auth import (
     evict_copilot_user_session,
     github_copilot_auth_mode,
     github_copilot_user_session_from,
+    require_github_copilot_user_session,
     resolve_copilot_user_session,
     validated_copilot_api_base,
 )
 from litellm.types.utils import CredentialItem, ModelResponse
 
 COPILOT_USER_URL = "https://api.github.com/copilot_internal/user"
+_NOT_CONNECTED_TYPE: Final = "github_copilot_not_connected"
 DEVICE_CODE_URL = "https://github.com/login/device/code"
 ACCESS_TOKEN_URL = "https://github.com/login/oauth/access_token"
 _GITHUB_ENDPOINTS: Final = github_host_endpoints("github.com")
@@ -259,6 +261,7 @@ def test_user_lookup_auth_failures_raise_caller_auth_error_and_evict(status):
         assert "Reconnect GitHub Copilot for credential 'copilot-cred' in the LiteLLM UI (LLM Credentials)" in str(
             exc.value
         )
+        assert exc.value.type == _NOT_CONNECTED_TYPE
         assert (
             _SESSION_CACHE.get_cache(_session_cache_key("user-a", "copilot-cred", GITHUB_COPILOT_DEFAULT_HOST)) is None
         )
@@ -301,9 +304,10 @@ async def test_acheck_copilot_seat_rejects_models_403(per_user_credential):
         pytest.fail(f"unexpected request to {request.url}")
 
     with github_http(respond) as requests:
-        with pytest.raises(CallerCredentialAuthenticationError):
+        with pytest.raises(CallerCredentialAuthenticationError) as exc:
             await acheck_copilot_seat("user-a", "gh-token", "copilot-cred", _GITHUB_ENDPOINTS)
 
+    assert exc.value.type == _NOT_CONNECTED_TYPE
     assert [str(request.url) for request in requests] == [
         COPILOT_USER_URL,
         "https://api.githubcopilot.com/models",
@@ -467,8 +471,9 @@ async def test_user_lookup_uses_the_github_token_for_any_client_id(copilot_clien
 )
 def test_user_lookup_without_a_copilot_seat_raises_reconnect(copilot_client_id, payload):
     with github_http(_account_responder(payload)):
-        with pytest.raises(CallerCredentialAuthenticationError):
+        with pytest.raises(CallerCredentialAuthenticationError) as exc:
             resolve_copilot_user_session("user-a", "gho_org_app", "copilot-cred", github_host_endpoints("github.com"))
+    assert exc.value.type == _NOT_CONNECTED_TYPE
 
 
 @pytest.mark.parametrize("status", [401, 403, 404])
@@ -535,6 +540,7 @@ def test_attach_per_user_when_connections_failed_to_load_does_not_blame_the_key(
     with pytest.raises(CallerCredentialAuthenticationError) as exc:
         attach_github_copilot_user_session(kwargs)
     assert exc.value.status_code == 401
+    assert exc.value.type is None
     assert (
         "LiteLLM could not load the stored GitHub Copilot connections for user 'user-a'. "
         "Check the proxy logs for the database error and retry."
@@ -542,12 +548,13 @@ def test_attach_per_user_when_connections_failed_to_load_does_not_blame_the_key(
 
 
 @pytest.mark.parametrize(
-    ("secret_fields", "cause"),
+    ("secret_fields", "cause", "error_type"),
     [
-        ({}, "This LiteLLM key is not assigned to a LiteLLM user. Use a key that belongs to your own user."),
+        ({}, "This LiteLLM key is not assigned to a LiteLLM user. Use a key that belongs to your own user.", None),
         (
             {"user_provider_credentials_user_id": "user-a", "user_provider_credentials": {}},
             "User 'user-a' (the owner of this key) has not connected GitHub Copilot for 'copilot-cred'.",
+            _NOT_CONNECTED_TYPE,
         ),
     ],
     ids=["key_without_user", "user_never_connected"],
@@ -556,11 +563,13 @@ def test_attach_per_user_without_connection_names_the_cause_and_fix(
     per_user_credential,
     secret_fields: dict[str, object],
     cause: str,
+    error_type: str | None,
 ):
     kwargs = {"litellm_credential_name": "copilot-cred", "secret_fields": secret_fields}
     with pytest.raises(CallerCredentialAuthenticationError) as exc:
         attach_github_copilot_user_session(kwargs)
     assert exc.value.status_code == 401
+    assert exc.value.type == error_type
     assert f"{cause} {_CONNECT_STEP}" in str(exc.value), str(exc.value)
 
 
@@ -582,7 +591,15 @@ def test_attach_rejects_connection_from_a_different_github_host(
         f"'{credential_host}'. {_CONNECT_STEP}"
     )
     assert expected in str(exc.value), str(exc.value)
+    assert exc.value.type == _NOT_CONNECTED_TYPE
     assert not requests
+
+
+def test_per_user_params_without_an_attached_session_answer_not_connected(per_user_credential):
+    with pytest.raises(CallerCredentialAuthenticationError) as exc:
+        require_github_copilot_user_session({"litellm_credential_name": "copilot-cred"})
+    assert _CONNECT_STEP in str(exc.value), str(exc.value)
+    assert exc.value.type == _NOT_CONNECTED_TYPE
 
 
 def test_legacy_connection_without_host_uses_github_com(per_user_credential):
@@ -1217,38 +1234,41 @@ _CONNECT_MESSAGE = "has not connected GitHub Copilot for 'copilot-cred'"
 
 
 def test_e2e_completion_not_connected_raises_connect_401(per_user_credential):
-    with pytest.raises(AuthenticationError, match=_CONNECT_MESSAGE):
+    with pytest.raises(AuthenticationError, match=_CONNECT_MESSAGE) as exc:
         litellm.completion(
             model="github_copilot/gpt-4o",
             messages=[{"role": "user", "content": "hi"}],
             litellm_credential_name="copilot-cred",
             secret_fields={"user_provider_credentials_user_id": "user-a", "user_provider_credentials": {}},
         )
+    assert exc.value.type == _NOT_CONNECTED_TYPE
 
 
 def test_e2e_embedding_not_connected_raises_connect_401(per_user_credential):
-    with pytest.raises(AuthenticationError, match=_CONNECT_MESSAGE):
+    with pytest.raises(AuthenticationError, match=_CONNECT_MESSAGE) as exc:
         litellm.embedding(
             model="github_copilot/text-embedding-3-small",
             input=["hi"],
             litellm_credential_name="copilot-cred",
             secret_fields={"user_provider_credentials_user_id": "user-a", "user_provider_credentials": {}},
         )
+    assert exc.value.type == _NOT_CONNECTED_TYPE
 
 
 def test_e2e_responses_not_connected_raises_connect_401(per_user_credential):
-    with pytest.raises(AuthenticationError, match=_CONNECT_MESSAGE):
+    with pytest.raises(AuthenticationError, match=_CONNECT_MESSAGE) as exc:
         litellm.responses(
             model="github_copilot/gpt-5.3-codex",
             input=[{"role": "user", "content": "hi"}],
             litellm_credential_name="copilot-cred",
             secret_fields={"user_provider_credentials_user_id": "user-a", "user_provider_credentials": {}},
         )
+    assert exc.value.type == _NOT_CONNECTED_TYPE
 
 
 @pytest.mark.asyncio
 async def test_e2e_anthropic_messages_not_connected_raises_connect_401(per_user_credential):
-    with pytest.raises(AuthenticationError, match=_CONNECT_MESSAGE):
+    with pytest.raises(AuthenticationError, match=_CONNECT_MESSAGE) as exc:
         await litellm.anthropic.messages.acreate(
             model="github_copilot/claude-haiku-4.5",
             max_tokens=16,
@@ -1256,6 +1276,32 @@ async def test_e2e_anthropic_messages_not_connected_raises_connect_401(per_user_
             litellm_credential_name="copilot-cred",
             secret_fields={"user_provider_credentials_user_id": "user-a", "user_provider_credentials": {}},
         )
+    assert exc.value.type == _NOT_CONNECTED_TYPE
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_past_an_unconnected_seat_reports_the_seat_failure_by_type(per_user_credential):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "copilot-gpt",
+                "litellm_params": {"model": "github_copilot/gpt-4o", "litellm_credential_name": "copilot-cred"},
+            },
+            {"model_name": "backup", "litellm_params": {"model": "openai/gpt-4o-mini", "mock_response": "pong"}},
+        ],
+        fallbacks=[{"copilot-gpt": ["backup"]}],
+    )
+
+    response: Final = await router.acompletion(
+        model="copilot-gpt",
+        messages=[{"role": "user", "content": "hi"}],
+        include_fallback_errors=True,
+        secret_fields={"user_provider_credentials_user_id": "user-a", "user_provider_credentials": {}},
+    )
+
+    assert response.choices[0].message.content == "pong"
+    errors: Final = json.loads(response._hidden_params["additional_headers"]["x-litellm-fallback-errors"])
+    assert [(error["type"], error["code"]) for error in errors] == [(_NOT_CONNECTED_TYPE, "401")]
 
 
 def _shared_login(tmp_path, monkeypatch):

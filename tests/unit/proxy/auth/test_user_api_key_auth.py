@@ -1205,6 +1205,66 @@ async def test_user_api_key_auth_accepts_a_plain_key_in_the_body_api_key() -> No
     assert result.user_role == LitellmUserRoles.PROXY_ADMIN
 
 
+_VSCODE_MINIMUM: Final = {"min_client_versions": {"litellm-vscode": "2.0.0"}}
+
+
+async def _authenticate_as_client(user_agent: str | None) -> UserAPIKeyAuth:
+    from fastapi import Request
+
+    headers: Final = [] if user_agent is None else [(b"user-agent", user_agent.encode())]
+    request: Final = Request(scope={"type": "http", "method": "GET", "path": "/model_group/info", "headers": headers})
+    request._url = URL(url="/model_group/info")
+
+    async def return_body() -> bytes:
+        return b""
+
+    request.body = return_body
+    return await user_api_key_auth(request=request, api_key="Bearer " + MASTER_KEY)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_agent",
+    ["litellm-vscode/1.9.9", "litellm-vscode/2.0.0-rc.1", "LiteLLM-VSCode/1.0.0 (darwin)", "litellm-vscode", "litellm-vscode/dev"],
+)
+async def test_a_client_older_than_its_configured_minimum_is_refused_with_a_typed_error(
+    monkeypatch: pytest.MonkeyPatch, user_agent: str
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", _VSCODE_MINIMUM)
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _authenticate_as_client(user_agent)
+
+    assert (exc_info.value.code, exc_info.value.type) == ("400", ProxyErrorTypes.client_version_too_old)
+    assert "requires litellm-vscode 2.0.0 or newer" in exc_info.value.message.casefold()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_agent", "general_settings"),
+    [
+        ("litellm-vscode/2.0.0", _VSCODE_MINIMUM),
+        ("litellm-vscode/2.1.0 (darwin; arm64)", _VSCODE_MINIMUM),
+        ("OpenAI/Python 1.99.0", _VSCODE_MINIMUM),
+        (None, _VSCODE_MINIMUM),
+        ("litellm-vscode/0.1.0", {}),
+        ("litellm-vscode/0.1.0", {"min_client_versions": {"litellm-vscode": "not a version"}}),
+        ("litellm-vscode/0.1.0", {"min_client_versions": "2.0.0"}),
+    ],
+    ids=["at_minimum", "newer", "other_client", "no_user_agent", "unset", "unparsable_minimum", "not_a_mapping"],
+)
+async def test_a_client_its_minimum_does_not_refuse_authenticates_as_before(
+    monkeypatch: pytest.MonkeyPatch, user_agent: str | None, general_settings: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "general_settings", general_settings)
+
+    result: Final = await _authenticate_as_client(user_agent)
+
+    assert result.user_role == LitellmUserRoles.PROXY_ADMIN
+
+
 @pytest.mark.asyncio()
 @pytest.mark.parametrize(
     "route, should_raise_error",

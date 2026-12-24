@@ -4,6 +4,7 @@ from typing import Annotated, Final
 
 from pydantic import ConfigDict, Field, model_validator
 
+from litellm.models.credentials import ModelGroupPerUserCredential
 from litellm.types.llms.base import LiteLLMBaseModel
 
 from ...router import ModelGroupInfo, updateDeployment
@@ -46,6 +47,14 @@ class ModelGroupInfoProxy(ModelGroupInfo):
     pass_through_methods: tuple[str, ...] | None = Field(default=None)
     custom_tags: tuple[str, ...] | None = None
     custom_metadata: Mapping[str, str | int | float | bool] | None = None
+    per_user_credentials: tuple[ModelGroupPerUserCredential, ...] | None = Field(
+        default=None,
+        description=(
+            "The per-user credentials this group's deployments run on, matching /credentials/user_connections, "
+            "so a client can tell which connection the caller needs before calling the model. "
+            "Null on listings that do not report them, such as the public model hub"
+        ),
+    )
 
 
 class UpdateUsefulLinksRequest(LiteLLMBaseModel):

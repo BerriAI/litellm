@@ -4616,6 +4616,11 @@ class ProxyErrorTypes(str, enum.Enum):
     Tool is not in the allowed tools list for this key/team
     """
 
+    client_version_too_old = "client_version_too_old"
+    """
+    The client's User-Agent names a version older than general_settings.min_client_versions allows
+    """
+
     @classmethod
     def get_model_access_error_type_for_object(
         cls, object_type: Literal["key", "user", "customer", "team", "org", "project", "agent"]

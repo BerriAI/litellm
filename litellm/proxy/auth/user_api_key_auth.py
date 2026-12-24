@@ -146,6 +146,7 @@ from litellm.proxy.auth.auth_utils import (
     request_fields_for_body_check,
     route_in_additonal_public_routes,
 )
+from litellm.proxy.auth.client_version import MIN_CLIENT_VERSIONS_SETTING, client_version_refusal
 from litellm.proxy.auth.customer_hierarchy_auth import (
     CustomerBudgetExceededError,
     CustomerIdentityHeaderNames,
@@ -2318,6 +2319,13 @@ async def run_pre_body_auth_checks(
     request: Request, api_key: str | None, custom_litellm_key_header: str | None
 ) -> None:
     _ensure_parent_otel_span_on_request_state(request)
+    from litellm.proxy import proxy_server
+
+    refusal: Final = client_version_refusal(
+        request.headers.get("user-agent"), proxy_server.general_settings_view().get(MIN_CLIENT_VERSIONS_SETTING)
+    )
+    if refusal is not None:
+        raise refusal
     await _reject_from_headers_before_reading_body(
         request=request,
         api_key=api_key,

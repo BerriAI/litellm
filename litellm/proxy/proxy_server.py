@@ -210,6 +210,7 @@ from litellm.proxy.common_utils.token_count_settings import (
 )
 from litellm.proxy.management_helpers.auto_router_availability import AutoRouterCatalogEntry, build_auto_router_catalog
 from litellm.proxy.management_helpers.model_group_custom_fields import model_group_custom_fields
+from litellm.proxy.management_helpers.model_group_per_user_credentials import model_group_caller_fields
 from litellm.proxy.management_helpers.model_runtime_pricing import (
     RUNTIME_PRICING_KEY,
     listed_row_runtime_pricing,
@@ -20717,7 +20718,11 @@ async def model_deprecations(
 
 
 def get_model_group_info(
-    llm_router: Router, all_models_str: Sequence[str], model_group: str | None, team_id: str | None = None
+    llm_router: Router,
+    all_models_str: Sequence[str],
+    model_group: str | None,
+    team_id: str | None = None,
+    deployment_fields: Callable[[Sequence[Mapping[str, object]]], Mapping[str, object]] = model_group_custom_fields,
 ) -> list[ModelGroupInfoProxy]:
     from litellm.proxy.response_polling.polling_handler import should_use_polling_for_request
 
@@ -20746,7 +20751,7 @@ def get_model_group_info(
                     {
                         **_model_group_info.model_dump(),
                         "supports_background_chat": supports_background_chat,
-                        **model_group_custom_fields(
+                        **deployment_fields(
                             registry.deployments(
                                 resolve_model_group_alias(registry.aliases(), model) or model,
                                 source="routed_group",
@@ -21062,6 +21067,7 @@ async def model_group_info(
                     all_models_str=lookup_ids,
                     model_group=None,
                     team_id=effective_team_id,
+                    deployment_fields=model_group_caller_fields,
                 ),
                 strict=True,
             )

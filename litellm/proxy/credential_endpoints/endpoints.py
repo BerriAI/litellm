@@ -85,6 +85,8 @@ from .user_provider_credentials import (
     delete_user_provider_credentials_for_credential,
     get_claude_code_identity,
     invalidate_user_provider_credential_cache,
+    is_claude_code_connection,
+    is_github_copilot_per_user_credential,
     list_user_provider_credentials,
     list_user_provider_credentials_for_credential,
     set_user_provider_credential_cache,
@@ -645,23 +647,9 @@ def _authenticated_user_id(user_api_key_dict: UserAPIKeyAuth) -> str:
     return user_id
 
 
-def _is_claude_code_connection(credential: CredentialItem | None) -> bool:
-    if credential is None or credential.credential_values != {"anthropic_auth_type": "claude_code_per_user"}:
-        return False
-    info: Final = _CREDENTIAL_DICT_ADAPTER.validate_python(
-        credential.credential_info  # pyright: ignore[reportUnknownMemberType]  # untyped credential field
-    )
-    return stored_credential_provider(info.get("custom_llm_provider")) == "anthropic"
-
-
 def _per_user_credential_or_404(credential_name: str) -> CredentialItem:
     credential: Final = CredentialAccessor.find_credential(credential_name)
-    values: Final = credential.credential_values if credential is not None else None
-    if (
-        credential is None
-        or not isinstance(values, Mapping)
-        or values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) != GITHUB_COPILOT_PER_USER_AUTH_TYPE
-    ):
+    if credential is None or not is_github_copilot_per_user_credential(credential):
         raise HTTPException(status_code=404, detail="Credential not found")
     return credential
 
@@ -670,10 +658,7 @@ def _per_user_credential_names() -> tuple[str, ...]:
     return tuple(
         credential.credential_name
         for credential in litellm.credential_list
-        if cast(  # cast-ok: credential_values is a plain dict at runtime
-            Mapping[object, object], credential.credential_values
-        ).get(GITHUB_COPILOT_AUTH_TYPE_KEY)
-        == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+        if is_github_copilot_per_user_credential(credential)
     )
 
 
@@ -697,7 +682,7 @@ async def claude_code_connection(
 
     try:
         user_id: Final = _authenticated_user_id(user_api_key_dict)
-        if not _is_claude_code_connection(CredentialAccessor.find_credential(credential_name)):
+        if not is_claude_code_connection(CredentialAccessor.find_credential(credential_name)):
             raise HTTPException(status_code=404, detail="Credential not found")
         if prisma_client is None:
             raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.db_not_connected_error.value})
@@ -763,7 +748,7 @@ async def list_user_connections(
                     connected_at=claude_connections.get(credential.credential_name),
                 )
                 for credential in litellm.credential_list
-                if _is_claude_code_connection(credential)
+                if is_claude_code_connection(credential)
             ]
         )
     except Exception as e:  # noqa: BLE001  # endpoint boundary: every failure becomes the proxy error contract
@@ -941,7 +926,7 @@ async def delete_user_connection(
 
     try:
         user_id: Final = _authenticated_user_id(user_api_key_dict)
-        is_claude: Final = _is_claude_code_connection(CredentialAccessor.find_credential(credential_name))
+        is_claude: Final = is_claude_code_connection(CredentialAccessor.find_credential(credential_name))
         if not is_claude:
             _per_user_credential_or_404(credential_name)
         if prisma_client is None:
@@ -1221,9 +1206,9 @@ async def update_credential(
         old_host: Final = normalized_github_host(decrypted_values.get(GITHUB_COPILOT_HOST_KEY))
         new_host: Final = normalized_github_host(new_decrypted_values.get(GITHUB_COPILOT_HOST_KEY))
         host_changed: Final = old_host is None or old_host != new_host
-        same_claude_mode: Final = _is_claude_code_connection(
-            decrypted_stored_credential
-        ) and _is_claude_code_connection(decrypted_credential(merged_credential))
+        same_claude_mode: Final = is_claude_code_connection(decrypted_stored_credential) and is_claude_code_connection(
+            decrypted_credential(merged_credential)
+        )
         if not same_claude_mode and (not same_copilot_mode or host_changed):
             await _purge_user_connections_for_credential(credential_name)
 

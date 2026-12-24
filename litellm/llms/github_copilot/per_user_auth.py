@@ -27,6 +27,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import (
     GITHUB_COPILOT_AUTH_TYPE_KEY,
     GITHUB_COPILOT_HOST_KEY,
+    GITHUB_COPILOT_NOT_CONNECTED_ERROR_TYPE,
     GITHUB_COPILOT_PER_USER_AUTH_TYPE,
     GITHUB_COPILOT_USER_SESSION_TTL_SECONDS,
 )
@@ -257,14 +258,16 @@ def _cache_session(cache_key: str, github_token: str, session: GithubCopilotUser
     _SESSION_CACHE.set_cache(cache_key, (github_token, session.token, session.api_base, expires_at), ttl=ttl)
 
 
-def _reject_connection(credential_name: str) -> CallerCredentialAuthenticationError:
-    return CallerCredentialAuthenticationError(
-        message=(
-            f"GitHub rejected the GitHub Copilot connection for credential '{credential_name}'. "
-            f"Reconnect GitHub Copilot for credential '{credential_name}' in the LiteLLM UI (LLM Credentials)"
-        ),
-        llm_provider=_LLM_PROVIDER,
-        model="",
+class GithubCopilotNotConnectedError(CallerCredentialAuthenticationError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message=message, llm_provider=_LLM_PROVIDER, model="")
+        self.type = GITHUB_COPILOT_NOT_CONNECTED_ERROR_TYPE
+
+
+def _reject_connection(credential_name: str) -> GithubCopilotNotConnectedError:
+    return GithubCopilotNotConnectedError(
+        f"GitHub rejected the GitHub Copilot connection for credential '{credential_name}'. "
+        f"Reconnect GitHub Copilot for credential '{credential_name}' in the LiteLLM UI (LLM Credentials)"
     )
 
 
@@ -634,16 +637,16 @@ def github_copilot_auth_mode(litellm_credential_name: object, auth_type_value: o
     return False
 
 
-def _connect_error(credential_name: str, problem: str | None = None) -> CallerCredentialAuthenticationError:
+def _connect_message(credential_name: str, problem: str | None = None) -> str:
     reason: Final = f"{problem} " if problem else ""
-    return CallerCredentialAuthenticationError(
-        message=(
-            f"{reason}Connect GitHub Copilot for credential '{credential_name}' in the LiteLLM UI (LLM Credentials), "
-            f"or run: lite --base-url <proxy URL> --api-key <this key> credentials connect {credential_name}"
-        ),
-        llm_provider=_LLM_PROVIDER,
-        model="",
+    return (
+        f"{reason}Connect GitHub Copilot for credential '{credential_name}' in the LiteLLM UI (LLM Credentials), "
+        f"or run: lite --base-url <proxy URL> --api-key <this key> credentials connect {credential_name}"
     )
+
+
+def _connect_error(credential_name: str, problem: str | None = None) -> GithubCopilotNotConnectedError:
+    return GithubCopilotNotConnectedError(_connect_message(credential_name, problem))
 
 
 def _object_mapping(value: object) -> Mapping[object, object] | None:
@@ -706,9 +709,13 @@ def _caller_connection(
     token: Final[object] = connection.get("access_token") if connection is not None else None
     github_host: Final = normalized_github_host(connection.get("github_host") if connection is not None else None)
     if not isinstance(user_id, str) or not user_id:
-        raise _connect_error(
-            credential_name,
-            "This LiteLLM key is not assigned to a LiteLLM user. Use a key that belongs to your own user.",
+        raise CallerCredentialAuthenticationError(
+            message=_connect_message(
+                credential_name,
+                "This LiteLLM key is not assigned to a LiteLLM user. Use a key that belongs to your own user.",
+            ),
+            llm_provider=_LLM_PROVIDER,
+            model="",
         )
     if credentials is None:
         raise CallerCredentialAuthenticationError(

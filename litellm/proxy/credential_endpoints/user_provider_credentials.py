@@ -16,7 +16,7 @@ from typing import (
     cast,  # noqa: TID251  # narrows the untyped Redis cache to the str-keyed Protocol
 )
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
@@ -25,12 +25,15 @@ if TYPE_CHECKING:
     from litellm.caching.redis_cache import RedisCache
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.constants import (
+    GITHUB_COPILOT_AUTH_TYPE_KEY,
     GITHUB_COPILOT_DEFAULT_HOST,
+    GITHUB_COPILOT_PER_USER_AUTH_TYPE,
     GITHUB_COPILOT_USER_CREDENTIAL_CACHE_TTL_SECONDS,
     USER_PROVIDER_CREDENTIAL_CACHE_PREFIX,
     USER_PROVIDER_CREDENTIAL_NOT_CONNECTED,
 )
-from litellm.models.credentials import ClaudeCodeIdentity
+from litellm.models.credentials import ClaudeCodeIdentity, PerUserConnectionProvider
+from litellm.proxy.common_utils.credential_hydration import stored_credential_provider
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
@@ -38,6 +41,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import PrismaTableRepository
+from litellm.types.utils import CredentialItem
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -45,6 +49,32 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 _NOT_CONNECTED: Final = USER_PROVIDER_CREDENTIAL_NOT_CONNECTED
+_CREDENTIAL_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+def is_github_copilot_per_user_credential(credential: CredentialItem | None) -> bool:
+    return (
+        credential is not None
+        and _CREDENTIAL_FIELDS.validate_python(credential.credential_values).get(GITHUB_COPILOT_AUTH_TYPE_KEY)
+        == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+    )
+
+
+def is_claude_code_connection(credential: CredentialItem | None) -> bool:
+    if credential is None or credential.credential_values != {"anthropic_auth_type": "claude_code_per_user"}:
+        return False
+    info: Final = _CREDENTIAL_FIELDS.validate_python(
+        credential.credential_info  # pyright: ignore[reportUnknownMemberType]  # untyped credential field
+    )
+    return stored_credential_provider(info.get("custom_llm_provider")) == "anthropic"
+
+
+def per_user_connection_provider(credential: CredentialItem | None) -> PerUserConnectionProvider | None:
+    if is_github_copilot_per_user_credential(credential):
+        return "github_copilot"
+    if is_claude_code_connection(credential):
+        return "anthropic"
+    return None
 
 
 class GithubCopilotUserConnectionPayload(BaseModel):

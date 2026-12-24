@@ -2035,7 +2035,7 @@ def model_group_info_router(monkeypatch):
     router.get_model_access_groups.return_value = {}
     router.get_model_list.return_value = []
 
-    def model_group_info(*, llm_router, all_models_str, model_group, team_id=None):
+    def model_group_info(*, llm_router, all_models_str, model_group, team_id=None, deployment_fields=None):
         return [ModelGroupInfoProxy(model_group=name, providers=[]) for name in all_models_str]
 
     async def append_agents_to_model_group(*, model_groups, user_api_key_dict):
@@ -2250,6 +2250,97 @@ def test_model_group_info_describes_the_deployments_a_shared_name_routes_the_tea
         efforts,
         custom_tags,
     )
+
+
+def _serve_per_user_credential_groups(monkeypatch) -> None:
+    from litellm.proxy.agent_endpoints import model_list_helpers
+    from litellm.types.utils import CredentialItem
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="copilot-seat",
+                credential_values={"github_copilot_auth_type": "per_user_oauth"},
+                credential_info={"custom_llm_provider": "github_copilot"},
+            ),
+            CredentialItem(
+                credential_name="claude-seat",
+                credential_values={"anthropic_auth_type": "claude_code_per_user"},
+                credential_info={"custom_llm_provider": "anthropic"},
+            ),
+            CredentialItem(
+                credential_name="shared-openai",
+                credential_values={"api_key": "os.environ/OPENAI_API_KEY"},
+                credential_info={"custom_llm_provider": "openai"},
+            ),
+        ],
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "copilot-gpt",
+                "litellm_params": {"model": "github_copilot/gpt-4.1", "litellm_credential_name": "copilot-seat"},
+            },
+            {
+                "model_name": "claude-personal",
+                "litellm_params": {"model": "anthropic/claude-haiku-4-5", "litellm_credential_name": "claude-seat"},
+            },
+            {
+                "model_name": "mixed",
+                "litellm_params": {"model": "github_copilot/gpt-4.1", "litellm_credential_name": "copilot-seat"},
+            },
+            {
+                "model_name": "mixed",
+                "litellm_params": {"model": "openai/gpt-4.1", "litellm_credential_name": "shared-openai"},
+            },
+            {
+                "model_name": "shared",
+                "litellm_params": {"model": "openai/gpt-4.1", "litellm_credential_name": "shared-openai"},
+            },
+        ]
+    )
+
+    async def append_agents_to_model_group(*, model_groups, user_api_key_dict):
+        return model_groups
+
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(
+        model_list_helpers, "append_agents_to_model_group", AsyncMock(side_effect=append_agents_to_model_group)
+    )
+
+
+def test_model_group_info_names_the_per_user_credential_each_group_runs_on(client, auth_as, monkeypatch):
+    """A client must know before calling a model which personal connection it needs, so each row names the
+    per-user credentials its deployments use, the same names /credentials/user_connections lists."""
+    _serve_per_user_credential_groups(monkeypatch)
+
+    with auth_as(LitellmUserRoles.INTERNAL_USER, user_id="user-a"):
+        response: Final = client.get("/model_group/info")
+
+    assert response.status_code == 200
+    credentials: Final = {group["model_group"]: group["per_user_credentials"] for group in response.json()["data"]}
+    assert credentials == {
+        "copilot-gpt": [{"credential_name": "copilot-seat", "provider": "github_copilot"}],
+        "claude-personal": [{"credential_name": "claude-seat", "provider": "anthropic"}],
+        "mixed": [{"credential_name": "copilot-seat", "provider": "github_copilot"}],
+        "shared": [],
+    }
+
+
+def test_the_public_model_hub_does_not_name_per_user_credentials(client, monkeypatch):
+    _serve_per_user_credential_groups(monkeypatch)
+    monkeypatch.setattr(litellm, "public_model_groups", ["copilot-gpt"])
+
+    response: Final = client.get("/public/model_hub")
+
+    assert response.status_code == 200
+    assert [(row["model_group"], row["per_user_credentials"]) for row in response.json()] == [("copilot-gpt", None)]
 
 
 @pytest.fixture
