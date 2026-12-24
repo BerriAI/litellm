@@ -247,7 +247,8 @@ def is_web_search_tool(tool: Mapping[str, object]) -> bool:
     - LiteLLM standard: name == "litellm_web_search"
     - OpenAI format: type == "function" with function.name == "litellm_web_search"
     - Anthropic native: type starts with "web_search_" (e.g., "web_search_20250305")
-    - Claude Code: name == "web_search" with a type field
+    - Claude Code: name == "web_search" with a type field (only matched when
+      input_schema is absent, for the same reason as ``WebSearch`` below)
     - Custom: name == "WebSearch" (legacy interception marker — only matched
       when input_schema is absent; see note below)
 
@@ -284,6 +285,8 @@ def is_web_search_tool(tool: Mapping[str, object]) -> bool:
         True
         >>> is_web_search_tool({"name": "WebSearch", "input_schema": {"type": "object"}})  # Cowork client tool
         False
+        >>> is_web_search_tool({"type": "custom", "name": "web_search", "input_schema": {"type": "object"}})
+        False
     """
     tool_name: Final = tool.get("name", "")
     tool_type: Final = tool.get("type", "")
@@ -303,8 +306,9 @@ def is_web_search_tool(tool: Mapping[str, object]) -> bool:
     if require_attributes(tool_type, _SupportsStartswith, "startswith").startswith("web_search_"):
         return True
 
-    # Check for Claude Code's web_search with a type field
-    if tool_name == "web_search" and tool_type:
+    # Claude Code's web_search with a type field. A schema means the client
+    # defined the tool and runs it itself, so it passes through.
+    if tool_name == "web_search" and tool_type and "input_schema" not in tool:
         return True
 
     # Legacy "WebSearch" interception marker — only when no schema is

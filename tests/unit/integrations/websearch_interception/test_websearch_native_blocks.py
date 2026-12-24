@@ -131,6 +131,45 @@ class TestLegacyWebSearchNameGate:
         # case stays matched on the assumption it's a legacy marker.
         assert is_web_search_tool({"name": "WebSearch", "description": "search"})
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_client_web_search_tool_with_schema_reaches_provider_unchanged(self, stream):
+        client_tool = {
+            "type": "custom",
+            "name": "web_search",
+            "description": "Search with the client's own backend",
+            "input_schema": {
+                "type": "object",
+                "properties": {"queries": {"type": "array", "items": {"type": "string"}}},
+                "required": ["queries"],
+            },
+        }
+        kwargs = {
+            "tools": [client_tool],
+            "stream": stream,
+            "litellm_params": {"custom_llm_provider": "anthropic"},
+        }
+        logger = WebSearchInterceptionLogger(enabled_providers=["anthropic"])
+
+        updated = await logger.async_pre_request_hook(model="claude-sonnet-4-5", messages=[], kwargs=kwargs)
+
+        sent = updated if updated is not None else kwargs
+        assert sent["tools"] == [client_tool]
+        assert sent["stream"] is stream
+
+    @pytest.mark.asyncio
+    async def test_hosted_web_search_tool_is_still_converted(self):
+        kwargs = {
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+            "litellm_params": {"custom_llm_provider": "anthropic"},
+        }
+        logger = WebSearchInterceptionLogger(enabled_providers=["anthropic"])
+
+        updated = await logger.async_pre_request_hook(model="claude-sonnet-4-5", messages=[], kwargs=kwargs)
+
+        assert updated is not None
+        assert [tool["name"] for tool in updated["tools"]] == ["litellm_web_search"]
+
 
 class TestBuildWebSearchToolResultBlock:
     """The block-builder must produce the Anthropic-native shape exactly."""
