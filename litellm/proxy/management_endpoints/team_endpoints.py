@@ -5110,11 +5110,13 @@ async def reset_team_member_budget_fn(
     )
 
 
-def _updated_user_named_by(member: Member, updated_users: Sequence[LiteLLM_UserTable]) -> LiteLLM_UserTable | None:
+def _updated_user_named_by(
+    member: Member, updated_users: Sequence[LiteLLM_UserTable], match_trimmed_email: bool
+) -> LiteLLM_UserTable | None:
     """The updated user this member names.
 
-    A member added by an email sent with spaces around it can be stored under the trimmed email, so that is tried
-    when nothing matches the member as sent.
+    Strict organization membership matches a member named by an email sent with spaces around it to the user stored
+    under the trimmed email, so with it on that email is tried when nothing matches the member as sent.
     """
     as_sent: Final = next(
         (
@@ -5125,7 +5127,7 @@ def _updated_user_named_by(member: Member, updated_users: Sequence[LiteLLM_UserT
         ),
         None,
     )
-    if as_sent is not None or member.user_id is not None or member.user_email is None:
+    if as_sent is not None or not match_trimmed_email or member.user_id is not None or member.user_email is None:
         return as_sent
     trimmed_email: Final = member.user_email.strip()
     return next((user for user in updated_users if user.user_email == trimmed_email), None)
@@ -5134,6 +5136,7 @@ def _updated_user_named_by(member: Member, updated_users: Sequence[LiteLLM_UserT
 def _create_results_from_response(
     members: Sequence[Member],
     response: TeamAddMemberResponse,
+    match_trimmed_emails: bool,
 ) -> list[TeamMemberAddResult]:
     """
     Convert TeamAddMemberResponse into individual TeamMemberAddResult objects
@@ -5141,7 +5144,7 @@ def _create_results_from_response(
     results: Final[list[TeamMemberAddResult]] = []
 
     for member in members:
-        named_user = _updated_user_named_by(member, response.updated_users)
+        named_user = _updated_user_named_by(member, response.updated_users, match_trimmed_emails)
         updated_user = named_user.model_dump() if named_user is not None else None
 
         # Find corresponding updated team membership
@@ -5275,7 +5278,7 @@ async def bulk_team_member_add(
         )
 
         # Convert to bulk response format
-        results = _create_results_from_response(data.members, response)
+        results = _create_results_from_response(data.members, response, strict_org_membership_enabled())
 
         return BulkTeamMemberAddResponse(
             team_id=data.team_id,

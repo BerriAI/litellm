@@ -3754,13 +3754,17 @@ async def test_backfill_team_member_budget_entries_empty_members():
     mock_prisma.db.litellm_teammembership.create_many.assert_not_awaited()
 
 
-def test_bulk_member_add_row_reports_the_existing_user_added_by_an_email_sent_with_spaces() -> None:
+@pytest.mark.parametrize("strict_organization_membership", [True, False])
+def test_bulk_member_add_row_reports_the_user_added_by_a_spaced_email_only_under_strict_organization_membership(
+    strict_organization_membership: bool,
+) -> None:
     added_user: Final = LiteLLM_UserTable(user_id="user-1", user_email="user1@example.com")
     rows: Final = _create_results_from_response(
         [Member(role="user", user_email=" user1@example.com ")],
         TeamAddMemberResponse(team_id="team-1", updated_users=[added_user], updated_team_memberships=[]),
+        strict_organization_membership,
     )
-    assert [row.updated_user for row in rows] == [added_user.model_dump()]
+    assert [row.updated_user for row in rows] == [added_user.model_dump() if strict_organization_membership else None]
 
 
 @pytest.mark.asyncio
