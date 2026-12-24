@@ -10,7 +10,8 @@ use std::num::NonZeroU64;
 use crate::call::{CallContext, InferenceGeo};
 use crate::money::Usd;
 use crate::price::{
-    Band, Channel, InputUnit, Meter, OutputUnit, SearchContextSize, ServiceTier, Uplift, WallClock,
+    Band, Channel, InputUnit, Meter, OutputUnit, Price, SearchContextSize, ServiceTier, Uplift,
+    WallClock, When,
 };
 use crate::priced::Quantity;
 use crate::query::{Basis, Candidate, Kind, Modalities, Provider, TokenUsage, TokensQuery};
@@ -35,6 +36,9 @@ pub(super) enum Rule {
     AzureAi,
     /// A provider whose calculator is `generic_cost_per_token` on the row and nothing else
     Generic,
+    /// `generic_cost_per_token` on the row with no service tier, as the Fireworks AI, DeepSeek, and Tencent
+    /// branches of `_provider_cost` call it
+    GenericStandardTier,
     /// the `openai` branch of `_provider_cost`, and `_cost_map_row_cost` for a provider without a branch of its own: the generic
     /// token math with the call's data residency
     GenericWithResidency,
@@ -74,7 +78,19 @@ const GENERIC_PROVIDERS: [&str; 5] = [
     "fireworks_ai",
 ];
 
+const STANDARD_TIER_PROVIDERS: [&str; 3] = ["deepseek", "tencent", "fireworks_ai"];
+
 const OVER_128K: Band = Band::OverPromptTokens(NonZeroU64::new(128_000).unwrap());
+
+fn lists_reasoning_price(row: &impl LoweredRow) -> bool {
+    row.prices()
+        .flat()
+        .get(&Price::online(
+            Meter::Output(OutputUnit::ReasoningToken),
+            When::default(),
+        ))
+        .is_some()
+}
 
 /// Whether the provider that prices the call bills the cost it reported: Perplexity bills it whole as completion
 /// cost and xAI splits it by the token math
@@ -122,6 +138,11 @@ impl Rule {
                 Err(Kind::Tokens)
             }
             Provider::AzureAi => Ok(Self::AzureAi),
+            Provider::Other(name)
+                if !web_search && STANDARD_TIER_PROVIDERS.contains(&name.as_str()) =>
+            {
+                Ok(Self::GenericStandardTier)
+            }
             Provider::Other(name) if !web_search && GENERIC_PROVIDERS.contains(&name.as_str()) => {
                 Ok(Self::Generic)
             }
@@ -156,12 +177,17 @@ impl Rule {
                 Ok(Self::Dashscope)
             }
             Provider::Other(name) if name == "xai" && !web_search => Ok(Self::Xai),
+            // a Gemini row billed per output and an Azure model router call, which the arms above turned away
+            Provider::Other(name) if matches!(name.as_str(), "gemini" | "azure") => {
+                Err(Kind::Tokens)
+            }
+            Provider::Other(_) if !web_search => Ok(Self::GenericWithResidency),
             Provider::Other(_) => Err(Kind::Tokens),
         }
     }
 
     /// The usage the provider's calculator hands to the generic token math
-    pub(super) fn billed(self, usage: &TokenUsage) -> TokenUsage {
+    pub(super) fn billed(self, usage: &TokenUsage, row: &impl LoweredRow) -> TokenUsage {
         match self {
             Self::Dashscope => TokenUsage {
                 input: Modalities {
@@ -176,7 +202,7 @@ impl Rule {
                     ..Modalities::default()
                 },
                 output: Modalities {
-                    text: usage.output.total(),
+                    text: usage.reported_completion().saturating_sub(usage.reasoning),
                     ..Modalities::default()
                 },
                 ..usage.clone()
@@ -184,6 +210,12 @@ impl Rule {
             Self::Lemonade => TokenUsage::default(),
             Self::Perplexity => {
                 let cached = usage.cache_read.text.min(usage.prompt_tokens);
+                // reasoning bills apart only on a row that prices it, and otherwise inside the completion count
+                let reasoning = if lists_reasoning_price(row) {
+                    usage.reasoning
+                } else {
+                    0
+                };
                 TokenUsage {
                     prompt_tokens: 0,
                     input: Modalities {
@@ -196,19 +228,20 @@ impl Rule {
                     },
                     cache_write: Default::default(),
                     output: Modalities {
-                        text: usage.output.total(),
+                        text: usage.reported_completion().saturating_sub(reasoning),
                         ..Modalities::default()
                     },
+                    reasoning,
                     ..usage.clone()
                 }
             }
             Self::Xai => TokenUsage {
                 output: Modalities {
                     // a usage whose total is not prompt plus completion reports reasoning beside the completion
-                    text: usage.completion_total()
+                    text: usage.reported_completion()
                         + match usage.total_tokens {
                             Some(total)
-                                if total != usage.prompt_tokens + usage.completion_total() =>
+                                if total != usage.prompt_tokens + usage.reported_completion() =>
                             {
                                 usage.reasoning
                             }
@@ -224,6 +257,7 @@ impl Rule {
             | Self::Vertex
             | Self::AzureAi
             | Self::Generic
+            | Self::GenericStandardTier
             | Self::GenericWithResidency
             | Self::GenericAsCalled => usage.clone(),
         }
@@ -265,17 +299,16 @@ impl Rule {
                 inference_geo: geo,
                 ..base
             }),
-            Self::Bedrock { geo: false }
-            | Self::AzureAi
-            | Self::Generic
-            | Self::Dashscope
-            | Self::Lemonade
-            | Self::Xai => Some(base),
-            // `chat/providers/perplexity.py` quotes with no tier
-            Self::Perplexity => Some(CallContext {
-                tier: Default::default(),
-                ..base
-            }),
+            Self::Bedrock { geo: false } | Self::AzureAi | Self::Generic | Self::Lemonade => {
+                Some(base)
+            }
+            // these calculators hand the token math no service tier
+            Self::Perplexity | Self::Dashscope | Self::Xai | Self::GenericStandardTier => {
+                Some(CallContext {
+                    tier: Default::default(),
+                    ..base
+                })
+            }
             Self::GenericWithResidency => Some(CallContext {
                 residency: basis.residency(),
                 fedramp_endpoint: basis.fedramp(),
@@ -314,6 +347,7 @@ impl Rule {
         }
         match self {
             Self::Generic
+            | Self::GenericStandardTier
             | Self::GenericWithResidency
             | Self::GenericAsCalled
             | Self::Dashscope
@@ -437,7 +471,7 @@ mod tests {
             total_tokens,
             ..TokenUsage::default()
         };
-        let billed = Rule::Xai.billed(&usage);
+        let billed = Rule::Xai.billed(&usage, &text_row(1.0, 1.0));
         assert_eq!((billed.output.text, billed.reasoning), (billed_output, 0));
     }
 
@@ -534,8 +568,8 @@ mod tests {
     }
 
     #[rstest]
-    #[case::deepseek("deepseek", TokenUsage::default(), Ok(Rule::Generic))]
-    #[case::tencent("tencent", TokenUsage::default(), Ok(Rule::Generic))]
+    #[case::deepseek("deepseek", TokenUsage::default(), Ok(Rule::GenericStandardTier))]
+    #[case::tencent("tencent", TokenUsage::default(), Ok(Rule::GenericStandardTier))]
     #[case::amazon_nova("amazon_nova", TokenUsage::default(), Ok(Rule::Generic))]
     #[case::databricks("databricks", TokenUsage::default(), Ok(Rule::Generic))]
     #[case::web_search_is_priced_elsewhere("deepseek", search(1, None), Err(Kind::Tokens))]
@@ -549,13 +583,18 @@ mod tests {
     #[case::xai_web_search_is_priced_elsewhere("xai", search(1, None), Err(Kind::Tokens))]
     #[case::openai("openai", TokenUsage::default(), Ok(Rule::GenericWithResidency))]
     #[case::together_ai("together_ai", TokenUsage::default(), Ok(Rule::GenericWithResidency))]
-    #[case::fireworks_ai("fireworks_ai", TokenUsage::default(), Ok(Rule::Generic))]
+    #[case::fireworks_ai("fireworks_ai", TokenUsage::default(), Ok(Rule::GenericStandardTier))]
     #[case::openai_web_search_is_priced_elsewhere("openai", search(1, None), Err(Kind::Tokens))]
     #[case::azure("azure", TokenUsage::default(), Ok(Rule::Generic))]
     #[case::azure_web_search_is_priced_elsewhere("azure", search(1, None), Err(Kind::Tokens))]
     #[case::perplexity("perplexity", TokenUsage::default(), Ok(Rule::Perplexity))]
     #[case::perplexity_web_search("perplexity", search(1, None), Ok(Rule::Perplexity))]
-    #[case::a_provider_with_its_own_rules("replicate", TokenUsage::default(), Err(Kind::Tokens))]
+    #[case::a_provider_without_a_rule_of_its_own(
+        "replicate",
+        TokenUsage::default(),
+        Ok(Rule::GenericWithResidency)
+    )]
+    #[case::its_web_search_is_priced_elsewhere("replicate", search(1, None), Err(Kind::Tokens))]
     fn a_provider_priced_by_the_row_alone(
         #[case] provider: &str,
         #[case] usage: TokenUsage,

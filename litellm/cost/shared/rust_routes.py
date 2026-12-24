@@ -251,10 +251,13 @@ def _provider_usage_facts(custom_llm_provider: str, usage: Usage) -> Mapping[str
     """The usage fields only one provider's rule reads: xAI's total, Perplexity's citation tokens and searches."""
     match custom_llm_provider:
         case "xai":
-            return {"total_tokens": _count(usage.total_tokens)}
+            return {"total_tokens": _count(usage.total_tokens), "completion_tokens": _count(usage.completion_tokens)}
+        case "dashscope" | "qwencloud" | "qwen_ai_platform":
+            return {"completion_tokens": _count(usage.completion_tokens)}
         case "perplexity":
             searches: Final = _count(getattr(usage.prompt_tokens_details, "web_search_requests", None))
             return {
+                "completion_tokens": _count(usage.completion_tokens),
                 "citation": _count(getattr(usage, "citation_tokens", None)),
                 "web_search": {"requests": searches} if searches > 0 else None,
             }

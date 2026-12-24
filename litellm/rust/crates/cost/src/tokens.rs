@@ -26,6 +26,12 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutco
         return Unpriced::NotPorted(Kind::Tokens).into();
     }
     let no_row = || {
+        // Perplexity and xAI bill the cost they report as completion cost on a model no row names
+        if let (Some(reported), PriceSource::Catalog) = (&header.reported, &header.source)
+            && let Some(completion) = Usd::new(reported.usd)
+        {
+            return reported_alone(query, completion).into();
+        }
         Unpriced::NoRow {
             tried: header.candidates.clone(),
         }
@@ -145,7 +151,7 @@ fn attempt<S: RowSource>(
     };
     let basis = &query.header.basis;
     let call = rule.call(basis, &query.usage, &row.facts().provider_entry)?;
-    let usage = rule.billed(&query.usage).to_billed_usage();
+    let usage = rule.billed(&query.usage, row).to_billed_usage();
     let prices = row.prices().for_prompt(usage.prompt_tokens);
     let quote = prices.quote(&call, usage.prompt_tokens);
     let (lines, defaulted_to_zero, prompt, completion) =
@@ -240,6 +246,26 @@ fn attempt<S: RowSource>(
         total: 0.0,
     };
     Some(apply_adjustments(source, query, candidate, receipt).into())
+}
+
+fn reported_alone(query: &TokensQuery, completion: Usd) -> Receipt {
+    Receipt {
+        candidate: query.header.candidates.first().cloned(),
+        row: None,
+        lines: Vec::new(),
+        defaulted_to_zero: Vec::new(),
+        breakdown: crate::receipt::Breakdown::default(),
+        rates: None,
+        prompt: Usd::ZERO,
+        completion,
+        tools: Usd::ZERO,
+        additional: Usd::ZERO,
+        discount: Discount::default(),
+        margin: Margin::default(),
+        cache_savings: None,
+        basis: query.header.basis.clone(),
+        total: completion.get(),
+    }
 }
 
 /// xAI reports one total, attributed to input and output in the ratio the token math gives
@@ -736,7 +762,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::other_provider(Provider::Other("replicate".to_owned()), "gpt-5")]
     #[case::vertex_gemini(Provider::VertexAi, "gemini-3-pro")]
     #[case::azure_model_router(Provider::AzureAi, "model-router")]
     fn a_provider_or_model_not_ported_yet_is_left_to_python(

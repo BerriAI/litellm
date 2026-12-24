@@ -21,7 +21,7 @@ from litellm.cost.shared.rust_routes import (
     rust_video_cost,
 )
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
-from litellm.types.utils import Usage
+from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
 
 
 @pytest.fixture(autouse=True)
@@ -250,3 +250,61 @@ def test_image_tool_tokens_bill_each_type_at_its_own_price_on_the_tool_models_ro
 
 def test_image_tool_that_reports_no_tokens_is_left_to_python() -> None:
     assert rust_image_tool_token_cost("gpt-image-1", "openai", 0, 0, 0, 0) is None
+
+
+def test_fireworks_ai_tokens_bill_the_standard_price_whatever_tier_the_call_names() -> None:
+    model: Final = next(
+        name
+        for name, row in litellm.model_cost.items()
+        if row.get("litellm_provider") == "fireworks_ai" and row.get("input_cost_per_token_priority") is not None
+    )
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+
+    priority: Final = rust_token_kind_cost("tokens", model, "fireworks_ai", usage, "priority")
+
+    assert priority is not None and sum(priority) > 0
+    assert priority == rust_token_kind_cost("tokens", model, "fireworks_ai", usage)
+
+
+@pytest.mark.parametrize("provider", ["xai", "perplexity"])
+def test_reasoning_tokens_past_the_completion_count_do_not_add_to_the_completion_cost(provider: str) -> None:
+    model: Final = next(
+        name
+        for name, row in litellm.model_cost.items()
+        if row.get("litellm_provider") == provider
+        and row.get("mode") == "chat"
+        and row.get("output_cost_per_token")
+        and row.get("output_cost_per_reasoning_token") is None
+        and row.get("tiered_pricing") is None
+    )
+    details: Final = CompletionTokensDetailsWrapper(reasoning_tokens=900)
+    with_reasoning: Final = Usage(
+        prompt_tokens=1000, completion_tokens=500, total_tokens=1500, completion_tokens_details=details
+    )
+    plain: Final = Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+
+    billed: Final = rust_token_kind_cost("tokens", model, provider, with_reasoning)
+    expected: Final = rust_token_kind_cost("tokens", model, provider, plain)
+
+    assert billed is not None and expected is not None and expected[1] > 0
+    assert billed == expected
+
+
+@pytest.mark.parametrize("provider", ["perplexity", "xai"])
+def test_a_reported_cost_bills_as_completion_cost_on_a_model_no_row_names(provider: str) -> None:
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+
+    assert rust_token_kind_cost("tokens", "a-model-no-row-names", provider, usage, reported_cost=0.0123) == (
+        0.0,
+        0.0123,
+    )
+
+
+def test_a_provider_without_a_rule_of_its_own_bills_its_cost_map_row() -> None:
+    row: Final = litellm.model_cost["mistral/mistral-large-latest"]
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+
+    assert rust_token_kind_cost("tokens", "mistral-large-latest", "mistral", usage) == (
+        pytest.approx(1000 * row["input_cost_per_token"]),
+        pytest.approx(500 * row["output_cost_per_token"]),
+    )

@@ -268,6 +268,9 @@ pub struct TokenUsage {
     pub reasoning: u64,
     /// `usage.total_tokens`, which tells xAI whether the completion count already holds the reasoning tokens
     pub total_tokens: Option<u64>,
+    /// `usage.completion_tokens` as reported, which the xAI, Perplexity, and DashScope rules bill whatever the
+    /// details beside it add up to
+    pub completion_tokens: Option<u64>,
     /// Perplexity citation tokens
     pub citation: u64,
     pub input_characters: u64,
@@ -472,6 +475,12 @@ impl TokenUsage {
     /// Completion tokens, reasoning included
     pub fn completion_total(&self) -> u64 {
         self.output.total() + self.reasoning
+    }
+
+    /// The completion count the usage reported, or the sum of its parts when the caller sent none
+    pub fn reported_completion(&self) -> u64 {
+        self.completion_tokens
+            .unwrap_or_else(|| self.completion_total())
     }
 }
 
