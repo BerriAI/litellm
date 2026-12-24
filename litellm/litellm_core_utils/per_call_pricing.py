@@ -19,6 +19,8 @@ _NOT_A_RATE: Final = frozenset(
         "regional_processing_uplift_multiplier_eu",
         "regional_processing_uplift_multiplier_us",
         "fedramp_uplift_multiplier",
+        "background_completion_window_discount_multiplier_2h",
+        "background_completion_window_discount_multiplier_8h",
         "regional_endpoint_uplift_multiplier",
     }
 )

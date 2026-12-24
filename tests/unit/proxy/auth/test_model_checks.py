@@ -1,6 +1,6 @@
 import itertools
 import json
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from typing import Final
 from unittest.mock import patch
@@ -193,6 +193,25 @@ def test_get_team_models_drops_group_name_that_is_not_a_deployed_model():
         include_model_access_groups=False,
     )
     assert result == ["member-a"]
+
+
+@pytest.mark.parametrize(
+    ("proxy_model_list", "resolved"),
+    [(["beta-models", "member-a", "unrelated"], ["beta-models", "member-a"]), (["member-a", "unrelated"], ["member-a"])],
+    ids=["group-name-is-also-deployed", "group-name-is-not-deployed"],
+)
+def test_get_team_models_resolves_the_same_names_from_a_prebuilt_deployed_name_set(
+    proxy_model_list: list[str], resolved: list[str]
+) -> None:
+    from litellm.proxy.auth.model_checks import get_team_models
+
+    result = get_team_models(
+        team_models=["beta-models"],
+        proxy_model_list=proxy_model_list,
+        model_access_groups={"beta-models": ["member-a"]},
+        deployed_model_names=frozenset(proxy_model_list),
+    )
+    assert result == resolved
 
 
 def test_get_key_models_does_not_mutate_input():
@@ -1487,9 +1506,11 @@ def test_provider_endpoint_wildcard_behind_a_relay_that_needs_a_header_keeps_lis
         monkeypatch.delenv(env_var, raising=False)
     catalog: Final = {"data": [{"id": "relay-reachable-model-r"}], "has_more": False}
     respx.get("http://header-relay.test/v1/models").mock(
-        side_effect=lambda request: httpx.Response(200, json=catalog)
-        if request.headers.get("x-relay-auth") == "relay-secret"
-        else httpx.Response(401)
+        side_effect=lambda request: (
+            httpx.Response(200, json=catalog)
+            if request.headers.get("x-relay-auth") == "relay-secret"
+            else httpx.Response(401)
+        )
     )
     respx.get("https://api.anthropic.com/v1/models").mock(return_value=httpx.Response(200, json=catalog))
 
@@ -3577,6 +3598,551 @@ def test_deployment_check_provider_endpoint_false_overrides_global_flag(
 
     assert listed == []
     assert not models_route.called
+
+
+@pytest.mark.parametrize(
+    ("key_models", "team_models", "expected"),
+    [
+        (["model-A"], ["model-B"], []),
+        (["model-A", "model-B"], ["model-B"], ["model-B"]),
+        (["model-A"], ["no-default-models"], []),
+        (["no-default-models"], ["model-B"], []),
+        (["openai/gpt-4o"], ["openai/*"], ["openai/gpt-4o"]),
+        (["openai/*"], ["openai/gpt-4o"], ["openai/gpt-4o"]),
+        (["*"], ["model-B"], ["model-B"]),
+        (["model-A"], ["*"], ["model-A"]),
+        (["model-A"], ["all-proxy-models"], ["model-A"]),
+        (["all-proxy-models"], ["model-B"], ["model-B"]),
+        (["all-team-models"], ["model-B"], ["model-B"]),
+        (["model-A"], [], ["model-A"]),
+        ([], ["model-B"], ["model-B"]),
+    ],
+)
+def test_get_complete_model_list_intersects_key_and_team_models(
+    key_models: list[str],
+    team_models: list[str],
+    expected: list[str],
+) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    result: Final = get_complete_model_list(
+        key_models=key_models,
+        team_models=team_models,
+        proxy_model_list=["model-A", "model-B", "openai/gpt-4o"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=None,
+        expand_wildcard_routes=False,
+    )
+
+    assert result == expected
+
+
+def test_get_complete_model_list_intersects_wildcard_key_and_team_against_wildcard_deployment() -> None:
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*"},
+            }
+        ]
+    )
+
+    result: Final = get_complete_model_list(
+        key_models=["openai/gpt-*"],
+        team_models=["openai/*"],
+        proxy_model_list=["openai/*"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+
+    assert len(result) > 0
+    assert all(model.startswith("openai/gpt-") for model in result)
+
+
+@pytest.mark.parametrize(
+    ("key_models", "team_models"),
+    [
+        (["openai/*"], ["openai/*"]),
+        (["openai/*"], ["hosted_vllm/*", "openai/gpt-4o-mini"]),
+        (["hosted_vllm/*"], ["hosted_vllm/*"]),
+        (["hosted_vllm/qwen-*"], ["hosted_vllm/*"]),
+        (["hosted_vllm/*"], ["hosted_vllm/qwen-*"]),
+        (["*"], ["hosted_vllm/*"]),
+    ],
+)
+@pytest.mark.parametrize("return_wildcard_routes", [False, True])
+@respx.mock
+def test_team_scoped_listing_asks_a_provider_catalog_only_as_often_as_the_keys_own_listing(
+    key_models: list[str], team_models: list[str], return_wildcard_routes: bool
+) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    catalog_route: Final = respx.get("http://vllm-catalog-down.test:8000/v1/models").mock(
+        return_value=httpx.Response(401, json={"error": "invalid api key"})
+    )
+    router: Final = Router(
+        model_list=[
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}},
+            {
+                "model_name": "hosted_vllm/*",
+                "litellm_params": {
+                    "model": "hosted_vllm/*",
+                    "api_base": "http://vllm-catalog-down.test:8000/v1",
+                    "check_provider_endpoint": True,
+                },
+            },
+        ]
+    )
+    proxy_model_list: Final = router.registry().names()
+
+    def catalog_calls_for(team_models_to_intersect: list[str]) -> int:
+        calls_before: Final = catalog_route.call_count
+        get_complete_model_list(
+            key_models=key_models,
+            team_models=team_models_to_intersect,
+            proxy_model_list=proxy_model_list,
+            user_model=None,
+            infer_model_from_keys=False,
+            llm_router=router,
+            return_wildcard_routes=return_wildcard_routes,
+        )
+        return catalog_route.call_count - calls_before
+
+    assert catalog_calls_for(team_models) == catalog_calls_for([])
+
+
+@pytest.mark.parametrize("key_pattern", ["openai/gpt-4.*", "openai/gpt-4?o*", "openai/gpt-(4o|5)*"])
+def test_team_scoped_listing_keeps_team_models_a_regex_key_pattern_can_call(key_pattern: str) -> None:
+    from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    router: Final = Router(model_list=[{"model_name": "openai/gpt-4o*", "litellm_params": {"model": "openai/gpt-4o*"}}])
+
+    def listing(key_models: list[str]) -> list[str]:
+        return get_complete_model_list(
+            key_models=key_models,
+            team_models=["openai/gpt-4o*"],
+            proxy_model_list=router.registry().names(),
+            user_model=None,
+            infer_model_from_keys=False,
+            llm_router=router,
+        )
+
+    callable_team_models: Final = [
+        model for model in listing([]) if model_matches_any_wildcard_pattern_in_list(model, [key_pattern])
+    ]
+
+    assert callable_team_models
+    assert set(callable_team_models) <= set(listing([key_pattern]))
+
+
+def _openai_wildcard_and_finetune_listing() -> Callable[[list[str], list[str]], list[str]]:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}},
+            {"model_name": "openai/my-finetune", "litellm_params": {"model": "openai/ft:gpt-4o-mini:org::abc"}},
+        ]
+    )
+
+    def listing(key_models: list[str], team_models: list[str]) -> list[str]:
+        return sorted(
+            get_complete_model_list(
+                key_models=key_models,
+                team_models=team_models,
+                proxy_model_list=router.registry().names(),
+                user_model=None,
+                infer_model_from_keys=False,
+                llm_router=router,
+                team_id="team-1",
+            )
+        )
+
+    return listing
+
+
+@pytest.mark.parametrize(
+    ("key_models", "team_models", "same_listing_as"),
+    [
+        (["openai/*"], ["*"], (["openai/*"], ["all-proxy-models"])),
+        (["*"], ["*"], (["*"], ["all-proxy-models"])),
+    ],
+)
+def test_team_scoped_listing_treats_a_bare_star_team_like_every_model(
+    key_models: list[str], team_models: list[str], same_listing_as: tuple[list[str], list[str]]
+) -> None:
+    listing: Final = _openai_wildcard_and_finetune_listing()
+
+    assert listing(key_models, team_models) == listing(*same_listing_as)
+
+
+@pytest.mark.parametrize("team_models", [["openai/*"], ["openai/gpt-*"]])
+def test_team_scoped_listing_of_a_star_key_is_its_own_listing_minus_what_the_team_refuses(
+    team_models: list[str],
+) -> None:
+    from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
+
+    listing: Final = _openai_wildcard_and_finetune_listing()
+    own_listing_the_team_allows: Final = [
+        model
+        for model in listing(["*"], [])
+        if model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=team_models)
+    ]
+
+    assert own_listing_the_team_allows
+    assert listing(["*"], team_models) == own_listing_the_team_allows
+
+
+def test_team_scoped_listing_adds_no_name_beyond_the_key_or_team_listing() -> None:
+    listing: Final = _openai_wildcard_and_finetune_listing()
+
+    assert set(listing(["openai/*"], ["openai/*"])) <= set(listing(["openai/*"], [])) | set(listing([], ["openai/*"]))
+    assert "openai/my-finetune" in listing(["openai/*"], ["openai/*", "openai/my-finetune"])
+
+
+def test_get_complete_model_list_preserves_router_model_group_alias_across_key_team_intersection() -> None:
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4.1",
+                "litellm_params": {"model": "openai/gpt-4.1"},
+            },
+            {
+                "model_name": "other-model",
+                "litellm_params": {"model": "openai/gpt-4o"},
+            },
+        ],
+        model_group_alias={"legacy": "gpt-4.1"},
+    )
+
+    key_has_alias: Final = get_complete_model_list(
+        key_models=["legacy"],
+        team_models=["gpt-4.1"],
+        proxy_model_list=["gpt-4.1", "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+    assert key_has_alias == ["legacy"]
+
+    team_has_alias: Final = get_complete_model_list(
+        key_models=["gpt-4.1"],
+        team_models=["legacy"],
+        proxy_model_list=["gpt-4.1", "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+    assert team_has_alias == ["legacy"]
+
+    team_alias_target_not_on_key: Final = get_complete_model_list(
+        key_models=["other-model"],
+        team_models=["legacy"],
+        proxy_model_list=["gpt-4.1", "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+    assert team_alias_target_not_on_key == []
+
+    disjoint: Final = get_complete_model_list(
+        key_models=["legacy"],
+        team_models=["other-model"],
+        proxy_model_list=["gpt-4.1", "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+    )
+    assert disjoint == []
+
+
+@pytest.mark.parametrize(
+    ("team_models", "only_model_access_groups", "expected"),
+    [
+        (["probe-l4"], False, ["l4grp", "probe-l4"]),
+        (["probe-l4"], True, ["l4grp"]),
+        (["model-B"], False, []),
+        (["model-B"], True, []),
+    ],
+)
+def test_get_complete_model_list_keeps_a_key_access_group_name_while_the_team_allows_a_member(
+    team_models: list[str],
+    only_model_access_groups: bool,
+    expected: list[str],
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.model_checks import get_complete_model_list, get_key_models
+
+    access_groups: Final = {"l4grp": ["probe-l4"]}
+    proxy_models: Final = ["probe-l4", "model-B"]
+    key_models: Final = get_key_models(
+        user_api_key_dict=UserAPIKeyAuth(models=["l4grp"]),
+        proxy_model_list=proxy_models,
+        model_access_groups=access_groups,
+        include_model_access_groups=True,
+    )
+
+    listed: Final = get_complete_model_list(
+        key_models=key_models,
+        team_models=team_models,
+        proxy_model_list=proxy_models,
+        user_model=None,
+        infer_model_from_keys=False,
+        model_access_groups=access_groups,
+        include_model_access_groups=True,
+        only_model_access_groups=only_model_access_groups,
+        expand_wildcard_routes=False,
+    )
+
+    assert listed == expected
+
+
+def test_accessible_provider_credentials_and_nested_access_groups_expand_once() -> None:
+    from litellm import Router
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.auth.model_checks import get_complete_model_list, get_key_models, get_team_models
+    from litellm.proxy.openai_files_endpoints.common_utils import _accessible_provider_credentials
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "model-a",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>"},
+                "model_info": {"access_groups": ["team-group"]},
+            }
+        ]
+    )
+    allowed_auth: Final = UserAPIKeyAuth(models=["model-a"], team_models=["team-group"], team_id="team-1")
+    creds: Final = _accessible_provider_credentials(router, allowed_auth, "openai")
+    assert creds is not None and creds.get("custom_llm_provider") == "openai"
+
+    denied_auth: Final = UserAPIKeyAuth(models=["model-b"], team_models=["team-group"], team_id="team-1")
+    assert _accessible_provider_credentials(router, denied_auth, "openai") is None
+
+    nested_groups: Final = {"outer": ["model-a"], "model-a": ["model-b"]}
+    proxy_models: Final = ["model-a", "model-b"]
+    key_expanded: Final = get_key_models(
+        user_api_key_dict=UserAPIKeyAuth(models=["outer"], team_models=["model-b"]),
+        proxy_model_list=proxy_models,
+        model_access_groups=nested_groups,
+    )
+    team_expanded: Final = get_team_models(
+        team_models=["model-b"],
+        proxy_model_list=proxy_models,
+        model_access_groups=nested_groups,
+    )
+    assert (
+        get_complete_model_list(
+            key_models=key_expanded,
+            team_models=team_expanded,
+            proxy_model_list=proxy_models,
+            user_model=None,
+            infer_model_from_keys=False,
+            return_wildcard_routes=False,
+            llm_router=None,
+            model_access_groups=nested_groups,
+            expand_wildcard_routes=False,
+        )
+        == []
+    )
+
+
+def test_get_complete_model_list_matches_key_wildcard_against_team_alias_and_public_name() -> None:
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    internal_name: Final = "model_name_team-1_internal-gpt"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": internal_name,
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "openai/custom-gpt"},
+            }
+        ]
+    )
+
+    result: Final = get_complete_model_list(
+        key_models=["openai/*"],
+        team_models=[internal_name],
+        proxy_model_list=[internal_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+        team_model_aliases={"openai/fast": internal_name},
+    )
+    assert result == ["openai/custom-gpt", "openai/fast"]
+
+
+def test_get_complete_model_list_respects_use_team_public_model_name_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    internal_name: Final = "model_name_team-1_internal-gpt"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": internal_name,
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "openai/custom-gpt"},
+            }
+        ]
+    )
+
+    monkeypatch.setattr(proxy_server, "general_settings", {"use_team_public_model_name": False})
+
+    public_wildcard_result: Final = get_complete_model_list(
+        key_models=["openai/*"],
+        team_models=[internal_name],
+        proxy_model_list=[internal_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+    )
+    assert public_wildcard_result == []
+
+    internal_wildcard_result: Final = get_complete_model_list(
+        key_models=["model_name_team-1_*"],
+        team_models=[internal_name],
+        proxy_model_list=[internal_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+    )
+    assert internal_wildcard_result == [internal_name]
+
+
+def test_get_complete_model_list_keeps_internal_team_model_granted_by_public_name() -> None:
+    from litellm import Router
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    internal_name: Final = "model_name_team-1_abc"
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": internal_name,
+                "litellm_params": {"model": "openai/gpt-4o"},
+                "model_info": {"team_id": "team-1", "team_public_model_name": "team-chat"},
+            }
+        ]
+    )
+
+    owner_result: Final = get_complete_model_list(
+        key_models=[internal_name],
+        team_models=["team-chat"],
+        proxy_model_list=[internal_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+    )
+    assert owner_result == [internal_name]
+
+    other_team_result: Final = get_complete_model_list(
+        key_models=[internal_name],
+        team_models=["team-chat"],
+        proxy_model_list=[internal_name],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-2",
+        expand_wildcard_routes=False,
+    )
+    assert other_team_result == []
+
+    dropped_with_stale_alias_result: Final = get_complete_model_list(
+        key_models=[internal_name],
+        team_models=["other-model"],
+        proxy_model_list=[internal_name, "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        llm_router=router,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+        team_model_aliases={"stale-alias": internal_name},
+    )
+    assert dropped_with_stale_alias_result == ["stale-alias"]
+
+    callable_team_alias_result: Final = get_complete_model_list(
+        key_models=["fast"],
+        team_models=["other-model"],
+        proxy_model_list=["gpt-4.1", "other-model"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+        team_model_aliases={"fast": "gpt-4.1"},
+    )
+    assert callable_team_alias_result == ["fast"]
+
+
+@pytest.mark.parametrize(
+    ("key_models", "alias_target"),
+    [(["model-A"], "model-A"), (["openai/*"], "openai/gpt-4o")],
+)
+def test_team_scoped_listing_keeps_a_team_alias_whose_target_the_key_can_call(
+    key_models: list[str], alias_target: str
+) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    listed: Final = get_complete_model_list(
+        key_models=key_models,
+        team_models=["model-B"],
+        proxy_model_list=["model-A", "model-B"],
+        user_model=None,
+        infer_model_from_keys=False,
+        team_id="team-1",
+        expand_wildcard_routes=False,
+        team_model_aliases={"team-alias": alias_target},
+    )
+    assert listed == ["team-alias"]
+
+
+def test_get_complete_model_list_keeps_global_model_alias_granted_by_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.auth.model_checks import get_complete_model_list
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"friendly": "gpt-4.1"})
+
+    result: Final = get_complete_model_list(
+        key_models=["friendly"],
+        team_models=["gpt-4.1"],
+        proxy_model_list=["gpt-4.1"],
+        user_model=None,
+        infer_model_from_keys=False,
+        return_wildcard_routes=False,
+        expand_wildcard_routes=False,
+    )
+    assert result == ["friendly"]
 
 
 def test_provider_wildcard_lists_every_decision_model_the_cost_map_prices(local_model_cost_map: None) -> None:

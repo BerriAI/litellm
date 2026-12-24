@@ -907,6 +907,29 @@ async def test_a_response_id_that_names_no_deployment_is_not_found(
     assert host.calls == []
 
 
+class _RecordingLoggingObject:
+    def __init__(self) -> None:
+        self.dispatched: list[dict[str, object]] = []  # mutable-ok: the dispatches, in order
+
+    async def dispatch_failure_handlers(self, **kwargs: object) -> None:  # kwargs-ok: the dispatch arguments
+        self.dispatched.append(kwargs)
+
+
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+async def test_failure_callbacks_get_the_not_found_error_the_caller_gets_for_a_response_id_that_names_no_deployment(
+    make_core: MakeCore, endpoint: str
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    logging_obj: Final = _RecordingLoggingObject()
+    request: Final = {"response_id": "resp_plain", "model": None, "litellm_logging_obj": logging_obj}
+    with pytest.raises(litellm.NotFoundError) as raised:
+        await _call(core, endpoint, request)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    logged: Final = [dispatched["exception"] for dispatched in logging_obj.dispatched]
+    assert logged == [raised.value], f"callbacks saw {logged!r}, the caller got {raised.value!r}"
+
+
 @pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
 async def test_a_response_id_that_encodes_a_removed_deployment_stays_a_bad_request(
     make_core: MakeCore, host: EndpointHost, endpoint: str

@@ -1,4 +1,5 @@
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import replace
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
@@ -22,7 +23,11 @@ from litellm.proxy.agent_endpoints.agent_snapshot import (
     FrozenJsonValue,
     canonical_json_bytes,
 )
+from litellm.proxy.agent_endpoints.change_refusal import Refused
 
+# Settings that name the account a credential belongs to, so they stay with it.
+_HALF_CREDENTIALS: Final = frozenset(("client_id", "tenant_id", "username", "auth_mode", "aws_role_name"))
+_FLAT_OAUTH: Final = frozenset(("litellm_params", name) for name in OAUTH_PARAMS)
 _ADMIN_COLUMNS: Final = frozenset(("static_headers", "extra_headers", "kill_switch"))
 _UPSTREAM_ADDRESSES: Final = frozenset(
     ("agent_card_params", name) for name in ("url", "additionalInterfaces", "supportedInterfaces")
@@ -206,3 +211,55 @@ def suggested_change(base: AgentSnapshot | None, proposed: AgentSnapshot) -> Fro
     return _nested(
         {path: None if after is None else after.value for path, after in changes if resubmittable(path, after)}
     )
+
+
+def _survives_restore(path: Path) -> bool:
+    """A credential cannot be shown for review, so a restore keeps the live one and the account it belongs to."""
+    if path[0] != "litellm_params" or len(path) == 1:
+        return not is_public(path)
+    return not is_public(path) or path[1] in ADMIN_PARAMS or path[-1] in _HALF_CREDENTIALS
+
+
+def _credential_sections(paths: Iterable[Path]) -> frozenset[Path]:
+    """Sections that hold a credential. Their other settings are no use without it, so they come from one version."""
+    return frozenset(
+        path[:2] for path in paths if path[0] == "litellm_params" and len(path) > 2 and _survives_restore(path)
+    )
+
+
+def restored(live: AgentSnapshot, source: AgentSnapshot) -> AgentSnapshot | Refused:
+    """The agent with its earlier card and parameters, its current credentials, and everything else as it is now.
+
+    Where the result would send credentials is not checked here: ``refused_address`` does that.
+    """
+
+    def restorable(snapshot: AgentSnapshot) -> Mapping[Path, Leaf]:
+        return {
+            path: leaf for path, leaf in leaves(snapshot).items() if path[0] in ("agent_card_params", "litellm_params")
+        }
+
+    current, earlier = restorable(live), restorable(source)
+    one_sided: Final = _credential_sections(current) ^ _credential_sections(earlier)
+    switched_oauth: Final = ("litellm_params", "databricks_oauth") in one_sided
+
+    def live_only(path: Path) -> bool:
+        if switched_oauth and path[:2] in _FLAT_OAUTH:
+            return True
+        return _survives_restore(path) or path[:2] in one_sided
+
+    chosen: Final = _nested(
+        {
+            **{path: leaf.value for path, leaf in earlier.items() if not live_only(path)},
+            **{path: leaf.value for path, leaf in current.items() if live_only(path)},
+        }
+    )
+    card, params = chosen.get("agent_card_params"), chosen.get("litellm_params")
+    # A save writes an empty object for no settings, so the result holds what will be read back.
+    candidate: Final = replace(
+        live,
+        agent_card_params=card if isinstance(card, Mapping) else {},
+        litellm_params=params if isinstance(params, Mapping) else {},
+    ).normalized()
+    if any(_hidden(before) or _hidden(after) for _, before, after in _changes(live, candidate)):
+        return Refused("review_required", "Restoring this version would change protected values.")
+    return candidate

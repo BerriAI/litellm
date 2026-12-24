@@ -2371,9 +2371,12 @@ def responses(
         if not _is_router_deployment(deployment_model_info):
             litellm_logging_obj.custom_cost_per_token = _per_call_cost_per_token(litellm_params)
             litellm_logging_obj.custom_cost_per_second = litellm_params.cost_per_second
-        elif custom_llm_provider is not None and request_set_prices(request_kwargs):
+        elif custom_llm_provider is not None:
+            sets_prices: Final = request_set_prices(request_kwargs)
             litellm_logging_obj.set_per_call_pricing(
-                per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"), True
+                per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"),
+                sets_prices,
+                beats_provider_total=sets_prices,
             )
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         input = cast(  # cast-ok: LiteLLM's deadline items are plain Responses input items
