@@ -255,6 +255,14 @@ class OptionalChecks:
             is_priority_group=self._is_priority_group,
             session_affinity_repin_on_failover=self.session_affinity_repin_on_failover,  # pyright: ignore[reportArgumentType]  # same
             session_pin_admits=self._session_pin_admits,
+            get_eligible_deployment_ids=self._eligible_affinity_deployment_ids,
+        )
+
+    def _eligible_affinity_deployment_ids(
+        self, model_group: str, request_kwargs: Mapping[str, object]
+    ) -> frozenset[str]:
+        return self._hosted._core_get_candidate_model_ids_for_route(  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
+            model=model_group, team_id=get_request_team_id(request_kwargs)
         )
 
     async def _session_pin_admits(

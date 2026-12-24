@@ -123,9 +123,11 @@ class DeploymentAffinityCheck(CustomLogger):
             [str, Mapping[str, object], Sequence[AllMessageValues] | None, Mapping[str, object]], Awaitable[bool]
         ]
         | None = None,
+        get_eligible_deployment_ids: Callable[[str, Mapping[str, object]], frozenset[str]] | None = None,
     ):
         super().__init__()
         self.session_pin_admits = session_pin_admits
+        self.get_eligible_deployment_ids = get_eligible_deployment_ids
         self.pins: Final = pins
         self.ttl_seconds = ttl_seconds
         self.enable_user_key_affinity = enable_user_key_affinity
@@ -380,9 +382,26 @@ class DeploymentAffinityCheck(CustomLogger):
         set_local_affinity_pin(self.pins, cache_key, value, ttl_seconds)
 
     async def _claim_pin(
-        self, cache_key: PinKey, pin_value: DeploymentAffinityCacheValue, ttl_seconds: int
+        self,
+        cache_key: PinKey,
+        pin_value: DeploymentAffinityCacheValue,
+        ttl_seconds: int,
+        *,
+        eligible_deployment_ids: frozenset[str] | None = None,
     ) -> str | None:
-        winner: Final = await claim_affinity_pin(self.pins, cache_key, pin_value, ttl_seconds)
+        eligible_values: Final = (
+            tuple(DeploymentAffinityCacheValue(model_id=value) for value in eligible_deployment_ids)
+            if eligible_deployment_ids is not None
+            else None
+        )
+        winner: Final = await claim_affinity_pin(
+            self.pins,
+            cache_key,
+            pin_value,
+            ttl_seconds,
+            eligible_values=eligible_values,
+            preserve_legacy_model_ids=eligible_values is not None,
+        )
         return self._pinned_model_id(winner)
 
     @staticmethod
@@ -723,6 +742,11 @@ class DeploymentAffinityCheck(CustomLogger):
             return None
 
         pin_value: Final = DeploymentAffinityCacheValue(model_id=str(model_id))
+        eligible_deployment_ids: frozenset[str] | None = None
+        if self.get_eligible_deployment_ids is not None:
+            raw_ids: Final = self.get_eligible_deployment_ids(deployment_model_name, kwargs)
+            if raw_ids:
+                eligible_deployment_ids = raw_ids | {str(model_id)}
 
         if enable_user_key and user_key is not None:
             try:
@@ -731,6 +755,7 @@ class DeploymentAffinityCheck(CustomLogger):
                     cache_key=cache_key,
                     pin_value=pin_value,
                     ttl_seconds=self.ttl_seconds,
+                    eligible_deployment_ids=eligible_deployment_ids,
                 )
                 if claimed_user_pin == pin_value["model_id"]:
                     verbose_router_logger.debug(
@@ -766,6 +791,7 @@ class DeploymentAffinityCheck(CustomLogger):
                     cache_key=session_cache_key,
                     pin_value=pin_value,
                     ttl_seconds=session_affinity_ttl,
+                    eligible_deployment_ids=eligible_deployment_ids,
                 )
                 if claimed_session_pin == pin_value["model_id"]:
                     verbose_router_logger.debug(

@@ -524,6 +524,7 @@ class PreRoutingStrategies:
     def _ensure_deployment_affinity_callback(self) -> None:
         """``_ensure_deployment_affinity_callback``: the affinity check (every global flag off) a
         complexity router's session pin needs, registered once."""
+        from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
         from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
 
         if self.ensure_affinity is not None:
@@ -547,6 +548,9 @@ class PreRoutingStrategies:
             model_group_affinity_config=None,
             is_priority_group=is_priority_group,
             session_affinity_repin_on_failover=False,
+            get_eligible_deployment_ids=lambda model_group, request_kwargs: hosted._core_get_candidate_model_ids_for_route(  # pyright: ignore[reportPrivateUsage]  # the host registry's candidate lookup
+                model=model_group, team_id=get_request_team_id(request_kwargs)
+            ),
         )
         self._affinity = affinity
         self._host.callbacks.add_litellm_callback(affinity)

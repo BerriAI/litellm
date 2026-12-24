@@ -1611,3 +1611,60 @@ async def test_input_passed_beside_the_request_counts_against_the_pinned_deploym
         assert picked["model_info"]["id"] == expected
     finally:
         router.discard()
+
+
+@pytest.mark.asyncio
+async def test_recreated_deployment_replaces_stale_affinity_pin() -> None:
+    """When a pinned deployment is deleted/recreated with a new id, the next claim replaces the stale pin (#61226)."""
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": SESSION_GROUP,
+                "litellm_params": {"model": "gpt-4o", "api_key": "fake-api-key"},
+                "model_info": {"id": deployment_id},
+            }
+            for deployment_id in ("A-new", "B")
+        ],
+        optional_pre_call_checks=["deployment_affinity", "session_affinity"],
+    )
+    try:
+        user_key = "caller-key-hash"
+        session_id = "caller-session"
+        user_pin_key = DeploymentAffinityCheck.get_affinity_cache_key(SESSION_GROUP, user_key)
+        session_pin_key = DeploymentAffinityCheck.get_session_affinity_cache_key(SESSION_GROUP, session_id, user_key)
+
+        # Seed stale pins referencing a deleted deployment id ("A-old").
+        await router.health().session_pins.set(user_pin_key, {"model_id": "A-old"}, 60)
+        await router.health().session_pins.set(session_pin_key, {"model_id": "A-old"}, 60)
+
+        affinity = next(
+            cb for cb in router.callbacks.litellm_callbacks if isinstance(cb, DeploymentAffinityCheck)
+        )
+        hook_kwargs: dict[str, object] = {
+            "model_info": {"id": "A-new"},
+            "metadata": {
+                "deployment_model_name": SESSION_GROUP,
+                "user_api_key_hash": user_key,
+                "session_id": session_id,
+            },
+        }
+        await affinity.async_pre_call_deployment_hook(hook_kwargs, call_type=None)
+
+        assert await router.health().session_pins.get(user_pin_key) == {"model_id": "A-new"}
+        assert await router.health().session_pins.get(session_pin_key) == {"model_id": "A-new"}
+
+        # Once pinned to an eligible deployment ("A-new"), a concurrent claim for "B" must NOT overwrite it.
+        other_kwargs: dict[str, object] = {
+            "model_info": {"id": "B"},
+            "metadata": {
+                "deployment_model_name": SESSION_GROUP,
+                "user_api_key_hash": user_key,
+                "session_id": session_id,
+            },
+        }
+        await affinity.async_pre_call_deployment_hook(other_kwargs, call_type=None)
+
+        assert await router.health().session_pins.get(user_pin_key) == {"model_id": "A-new"}
+        assert await router.health().session_pins.get(session_pin_key) == {"model_id": "A-new"}
+    finally:
+        router.discard()
