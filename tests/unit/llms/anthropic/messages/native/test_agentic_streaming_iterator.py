@@ -1526,3 +1526,52 @@ class TestAgenticStreamingIteratorHoldBack:
         await iterator.aclose()
 
         assert hooks_cancelled.is_set()
+
+
+def test_a_compaction_summary_streamed_in_fragments_is_rebuilt_whole():
+    raw_bytes: Final = [
+        _sse_event(
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_compact",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-opus-5-5",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {"input_tokens": 10, "output_tokens": 0},
+                },
+            },
+        ),
+        _sse_event(
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "compaction", "content": None}},
+        ),
+        _sse_event(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "compaction_delta", "content": "The user "}},
+        ),
+        _sse_event(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "compaction_delta", "content": "asked about Paris.", "encrypted_content": "enc"},
+            },
+        ),
+        _sse_event("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        _sse_event(
+            "message_delta",
+            {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}},
+        ),
+        _sse_event("message_stop", {"type": "message_stop"}),
+    ]
+
+    result: Final = AgenticAnthropicStreamingIterator._rebuild_anthropic_response_from_sse(raw_bytes)
+
+    assert result is not None
+    assert result["content"] == [
+        {"type": "compaction", "content": "The user asked about Paris.", "encrypted_content": "enc"}
+    ]

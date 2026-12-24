@@ -216,7 +216,16 @@ def _handle_content_block_delta(data: dict, content_blocks: dict[int, dict]) -> 
     elif delta_type == "citations_delta":
         block["citations"] = [*block.get("citations", []), delta.get("citation")]
     elif delta_type == "compaction_delta":
-        block.update({key: delta[key] for key in ("content", "encrypted_content") if key in delta})
+        block.update(_compaction_delta_fields(block, delta))
+
+
+def _compaction_delta_fields(block: Mapping[str, object], delta: Mapping[str, object]) -> Mapping[str, object]:
+    fragment: Final = delta.get("content")
+    earlier: Final = block.get("content")
+    return {
+        **({"content": (earlier if isinstance(earlier, str) else "") + fragment} if isinstance(fragment, str) else {}),
+        **({"encrypted_content": delta["encrypted_content"]} if "encrypted_content" in delta else {}),
+    }
 
 
 def _handle_content_block_stop(data: dict, content_blocks: dict[int, dict]) -> None:

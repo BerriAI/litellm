@@ -309,3 +309,38 @@ def test_a_faked_stream_keeps_the_cost_the_proxy_reports_for_the_call_behind_it(
     )
 
     assert logging_obj.cost_breakdown == priced
+
+
+def test_message_delta_carries_compaction_iterations_and_server_tool_use():
+    iterations: Final = [
+        {"type": "compaction", "input_tokens": 180000, "output_tokens": 3500},
+        {"type": "message", "input_tokens": 23000, "output_tokens": 1000},
+    ]
+    response: Final = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-opus-5-5",
+        "content": [{"type": "text", "text": "done"}],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 23000,
+            "output_tokens": 1000,
+            "cache_read_input_tokens": 7,
+            "server_tool_use": {"web_search_requests": 2},
+            "iterations": iterations,
+        },
+    }
+
+    decoded: Final = _decoded_events(FakeAnthropicMessagesStreamIterator(response=response))
+    delta_usages: Final = tuple(payload["usage"] for event_type, payload in decoded if event_type == "message_delta")
+
+    assert delta_usages == (
+        {
+            "output_tokens": 1000,
+            "input_tokens": 23000,
+            "cache_read_input_tokens": 7,
+            "server_tool_use": {"web_search_requests": 2},
+            "iterations": iterations,
+        },
+    )

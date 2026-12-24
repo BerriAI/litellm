@@ -14,12 +14,20 @@ from typing import Final, cast
 
 from pydantic import TypeAdapter
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.anthropic.messages.native.utils import anthropic_message_delta
 from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
 )
 
 _CITATIONS: Final = TypeAdapter(tuple[object, ...])
+_MESSAGE_DELTA_USAGE_FIELDS: Final = (
+    "input_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+    "server_tool_use",
+    "iterations",
+)
 
 
 def _citations_of(block: Mapping[str, object]) -> tuple[object, ...]:
@@ -177,19 +185,15 @@ class FakeAnthropicMessagesStreamIterator:
         # 5. message_delta event (with final usage and stop_reason)
         # Include cache usage fields so clients that only read message_delta
         # (like Claude Code's SDK) see the full input token breakdown.
-        delta_usage: Final[dict[str, int]] = {
-            "output_tokens": usage.get("output_tokens", 0) if usage else 0,
+        usage_fields: Final[Mapping[str, object]] = as_str_mapping(usage) or {}
+        delta_usage: Final[Mapping[str, object]] = {
+            "output_tokens": usage_fields.get("output_tokens", 0),
+            **{
+                field: usage_fields[field]
+                for field in _MESSAGE_DELTA_USAGE_FIELDS
+                if usage_fields.get(field) is not None
+            },
         }
-        if usage:
-            input_tokens: Final = usage.get("input_tokens")
-            if input_tokens is not None:
-                delta_usage["input_tokens"] = input_tokens
-            cache_creation_input_tokens: Final = usage.get("cache_creation_input_tokens")
-            if cache_creation_input_tokens is not None:
-                delta_usage["cache_creation_input_tokens"] = cache_creation_input_tokens
-            cache_read_input_tokens: Final = usage.get("cache_read_input_tokens")
-            if cache_read_input_tokens is not None:
-                delta_usage["cache_read_input_tokens"] = cache_read_input_tokens
         context_management: Final = response_dict.get("context_management")
         message_delta: Final = {
             "type": "message_delta",
