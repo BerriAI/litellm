@@ -5366,10 +5366,13 @@ def test_token_counter_counts_reasoning_content_joined_from_the_blocks_once(join
 
 
 @pytest.mark.parametrize("blank", ["   ", "\n" * 200], ids=["spaces", "newlines"])
-def test_token_counter_counts_nothing_for_whitespace_only_thinking_text(blank: str) -> None:
+def test_token_counter_counts_whitespace_only_thinking_text(blank: str) -> None:
     base_message: Final = {"role": "assistant", "content": "Done."}
-    with_blank_block: Final = {**base_message, "thinking_blocks": [{"type": "thinking", "thinking": blank}]}
+    with_blank_block: Final = {
+        **base_message,
+        "thinking_blocks": [{"type": "thinking", "thinking": blank, "signature": "sig"}],
+    }
 
-    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_blank_block]) == token_counter_new(
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_blank_block]) > token_counter_new(
         model="anthropic/kimi-k3", messages=[base_message]
     )
