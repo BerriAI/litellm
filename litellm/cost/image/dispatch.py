@@ -1,7 +1,7 @@
 import re
 from collections.abc import Mapping
 from functools import partial
-from typing import Final, Protocol
+from typing import Final, NoReturn, Protocol
 
 from pydantic import TypeAdapter
 
@@ -621,35 +621,40 @@ def _rust_first_token_image_cost(
     )
 
 
-def _gemini_image_cost(
+def gemini_image_cost(
     model: str,
-    image_response: ImageResponse,
-    pricing: ModelInfo | None,
-    report_token_cost: ImageTokenCostReporter | None,
-    call_type: str | None,
+    image_response: object,
+    model_info: ModelInfo | None = None,
+    *,
+    report_token_cost: ImageTokenCostReporter | None = None,
 ) -> float:
-    """The cost from the Rust cost core, else from the Gemini generation or edit calculator."""
+    """A Gemini image generation or edit, priced by the Rust cost core: the tokens its usage reports, else each
+    returned image, plus the search grounding fee. Raises for a model with no price row and for a usage the typed
+    query cannot hold, where the Python calculator this replaced raised as well."""
+    if not isinstance(image_response, ImageResponse):
+        resolve_image_model_info(model, litellm.LlmProviders.GEMINI.value, model_info)
+        raise ValueError(f"image_response must be of type ImageResponse got type={type(image_response)}")
     rust_cost: Final = _rust_first_token_image_cost(
         model,
         litellm.LlmProviders.GEMINI.value,
         image_response,
-        pricing,
+        model_info,
         report_token_cost,
         bills_search_grounding=True,
     )
     if rust_cost is not None:
         return rust_cost
-    if call_type in _IMAGE_EDIT_CALL_TYPES:
-        from litellm.cost.image.providers.gemini_edit import cost_calculator as gemini_image_edit_cost_calculator
+    return _unpriced_image(model, litellm.LlmProviders.GEMINI.value, image_response, model_info)
 
-        return gemini_image_edit_cost_calculator(
-            model=model, image_response=image_response, model_info=pricing, report_token_cost=report_token_cost
-        )
-    from litellm.cost.image.providers.gemini import cost_calculator as gemini_image_cost_calculator
 
-    return gemini_image_cost_calculator(
-        model=model, image_response=image_response, model_info=pricing, report_token_cost=report_token_cost
-    )
+def _unpriced_image(
+    model: str, custom_llm_provider: str, image_response: ImageResponse, pricing: ModelInfo | None
+) -> NoReturn:
+    """Raise for an image call the Rust cost core declined: the lookup error for a model with no price row, the
+    attribute error for a usage object of another shape, else a ``ValueError`` naming the call."""
+    resolve_image_model_info(model, custom_llm_provider, pricing)
+    normalized_image_usage(image_response)
+    raise ValueError(f"The Rust cost core cannot price the image call reported for {custom_llm_provider}/{model}")
 
 
 def _vertex_ai_image_cost(
@@ -804,7 +809,7 @@ class CostCalculatorUtils:
                 return _bedrock_image_cost(model, completion_response, resolved_size, optional_params)
             raise TypeError("completion_response must be of type ImageResponse for bedrock image cost calculation")
         elif custom_llm_provider == litellm.LlmProviders.GEMINI.value:
-            return _gemini_image_cost(model, completion_response, pricing, report_token_cost, call_type)
+            return gemini_image_cost(model, completion_response, pricing, report_token_cost=report_token_cost)
         elif custom_llm_provider == litellm.LlmProviders.AZURE_AI.value:
             azure_ai_rust_cost: Final = _rust_first_token_image_cost(
                 model,

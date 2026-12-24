@@ -8,11 +8,11 @@ from litellm.cost.chat.providers.gemini import (
     cost_per_google_maps_grounding_request,
     cost_per_web_search_request,
 )
-from litellm.cost.image.providers.gemini_edit import (
-    cost_calculator as gemini_image_edit_cost_calculator,
+from litellm.cost.image.dispatch import (
+    gemini_image_cost as gemini_image_edit_cost_calculator,
 )
-from litellm.cost.image.providers.gemini import (
-    cost_calculator as gemini_image_generation_cost_calculator,
+from litellm.cost.image.dispatch import (
+    gemini_image_cost as gemini_image_generation_cost_calculator,
 )
 from litellm.types.utils import (
     ChatCompletionAudioResponse,
