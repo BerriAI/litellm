@@ -3908,11 +3908,22 @@ class ProxyBaseLLMRequestProcessing:
             key: sendable for key, value in present.items() if (sendable := _sendable_header_value(value)) is not None
         }
 
+    def _seed_hook_requester_metadata(self, metadata_variable_name: str) -> HookRequesterMetadata:
+        before: Final = requester_metadata_for_hooks(self.data, metadata_variable_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+        caller_metadata: Final = self.data.get("metadata")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # self.data is the untyped request dict
+        if before.for_hooks is not None and isinstance(caller_metadata, dict):
+            caller_metadata["requester_metadata"] = before.for_hooks
+        return before
+
     def _settle_hook_requester_metadata(self, before: HookRequesterMetadata) -> None:
-        settled: Final = requester_metadata_after_hooks(self.data, before)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
-        self.data.update(settled.fields)  # pyright: ignore[reportUnknownMemberType]  # self.data is the untyped request dict
-        for key in settled.removed:
-            self.data.pop(key, None)  # pyright: ignore[reportUnknownMemberType]  # self.data is the untyped request dict
+        requester: Final = requester_metadata_after_hooks(self.data, before)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+        if requester is None:
+            return
+        route_bucket: Final = self.data.get("litellm_metadata")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # self.data is the untyped request dict
+        if isinstance(route_bucket, dict):
+            route_bucket["requester_metadata"] = requester
+            return
+        self.data["litellm_metadata"] = {"requester_metadata": requester}  # pyright: ignore[reportUnknownMemberType]  # self.data is the untyped request dict
 
     async def common_processing_pre_call_logic(
         self,
@@ -4216,8 +4227,7 @@ class ProxyBaseLLMRequestProcessing:
             cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
             route_type,
         )
-        hook_requester_metadata: Final = requester_metadata_for_hooks(self.data, metadata_variable_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
-        self.data.update(hook_requester_metadata.for_hooks)  # pyright: ignore[reportUnknownMemberType]  # self.data is the untyped request dict
+        hook_requester_metadata: Final = self._seed_hook_requester_metadata(metadata_variable_name)
         try:
             self.data = await proxy_logging_obj.pre_call_hook(
                 user_api_key_dict=user_api_key_dict,
