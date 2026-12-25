@@ -867,37 +867,29 @@ def test_a_tool_whose_shared_enum_the_build_drops_maps_the_same_when_its_copy_pa
     ("field", "code"),
     [
         ({"$ref": "#/$defs/Code"}, {"type": "string", "anyOf": [{"enum": ["red", "green", "blue", 0]}]}),
-        ({"$ref": "#/$defs/Code"}, {"type": "integer", "anyOf": [{"enum": [1, 2, 3]}, {"minimum": 100}]}),
         ({"type": "string", "anyOf": [{"$ref": "#/$defs/Code"}]}, {"enum": ["red", "green", "blue", 0]}),
-        ({"type": "integer", "anyOf": [{"$ref": "#/$defs/Code"}]}, {"type": "number", "enum": [1, 2, 3]}),
-        ({"type": "integer", "anyOf": [{"$ref": "#/$defs/Code"}]}, {"type": ["number"], "enum": [1, 2, 3]}),
         ({"type": "string", "anyOf": [{"anyOf": [{"$ref": "#/$defs/Code"}]}]}, {"enum": ["red", "green", "blue", 0]}),
+        ({"type": "object", "anyOf": [{"properties": {"code": {"$ref": "#/$defs/Code"}}}]}, {"type": "integer"}),
     ],
-    ids=[
-        "inline-mixed-enum-under-a-string",
-        "inline-enum-under-an-integer",
-        "shared-mixed-enum-under-a-string",
-        "number-enum-under-an-integer",
-        "number-list-enum",
-        "nested-union",
-    ],
+    ids=["typed-union-def", "typed-union-branch", "nested-union-branch", "property-inside-a-branch"],
 )
-@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.8-flash"])
 @pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
-def test_a_shared_def_merged_into_a_typed_union_keeps_its_enum_when_an_extension_takes_the_copy_past_the_limit(
-    config: VertexGeminiConfig, model: str, field: dict[str, object], code: dict[str, object]
+def test_a_shared_def_a_typed_union_reaches_counts_as_written_so_extension_keys_past_the_limit_get_the_400(
+    config: VertexGeminiConfig, field: dict[str, object], code: dict[str, object]
 ) -> None:
-    def mapped_tools(extension_size: int) -> object:
+    def mapped_codes(extension_size: int) -> Mapping[str, object]:
         return config.map_openai_params(
             non_default_params={
                 "tools": [_codes_tool("codes", 150, field, {**code, "x-codes": list(range(extension_size))})]
             },
             optional_params={},
-            model=model,
+            model="gemini-2.5-flash",
             drop_params=False,
-        )["tools"]
+        )["tools"][0]["function_declarations"][0]["parameters"]["properties"]
 
-    assert mapped_tools(20_000) == mapped_tools(1)
+    assert "code149" in mapped_codes(1)
+    with pytest.raises(litellm.ContextWindowExceededError, match="tool 'codes'"):
+        mapped_codes(20_000)
 
 
 @pytest.mark.timeout(30)

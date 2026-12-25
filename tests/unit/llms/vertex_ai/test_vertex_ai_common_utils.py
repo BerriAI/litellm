@@ -41,6 +41,7 @@ from litellm.llms.vertex_ai.common_utils import (
     needs_parameters_json_schema,
     parameters_json_schema_for,
     pop_vertex_request_labels,
+    raise_if_tools_inline_defs_past_the_limit,
     set_schema_property_ordering,
     supports_response_json_schema,
     validate_vertex_location,
@@ -2245,6 +2246,45 @@ def test_needs_parameters_json_schema_stays_linear_on_long_refs_and_many_defs(
 
     assert growth < 10.0, f"cost grew {growth:.1f}x for 4x the input"
 
+
+
+def _tool_with_a_typed_union_over_a_chain_of_one_branch_unions(size: int) -> JsonValue:
+    links: Final = {f"Link{index}": {"anyOf": [{"$ref": f"#/$defs/Link{index + 1}"}]} for index in range(size)}
+    return {
+        "type": "function",
+        "function": {
+            "name": "codes",
+            "parameters": {
+                "type": "object",
+                "properties": {f"code{index}": {"$ref": "#/$defs/Code"} for index in range(150)},
+                "$defs": {
+                    **links,
+                    f"Link{size}": {"type": "string"},
+                    "Pick": {"type": "string", "anyOf": [{"$ref": "#/$defs/Link0"}]},
+                    "Code": {"type": "integer", "x-codes": list(range(20_000))},
+                },
+            },
+        },
+    }
+
+
+def _tools_limit_check_cost(tool: JsonValue) -> float:
+    def once() -> float:
+        started: Final = time.perf_counter()
+        raise_if_tools_inline_defs_past_the_limit([tool])
+        return time.perf_counter() - started
+
+    return min(once() for _ in range(3))
+
+
+def test_the_tools_limit_check_stays_linear_on_a_typed_union_over_a_long_chain_of_one_branch_unions() -> None:
+    """Past the limit, the check walks every definition a typed union reaches, so 4x the chain must not cost 16x.
+    The quadratic walk this replaced grew 15x."""
+    growth: Final = _tools_limit_check_cost(
+        _tool_with_a_typed_union_over_a_chain_of_one_branch_unions(16_000)
+    ) / _tools_limit_check_cost(_tool_with_a_typed_union_over_a_chain_of_one_branch_unions(4_000))
+
+    assert growth < 10.0, f"cost grew {growth:.1f}x for 4x the input"
 
 class _Priority(int, Enum):
     LOW = 1

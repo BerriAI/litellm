@@ -130,7 +130,6 @@ from ..common_utils import (
     build_vertex_schema,
     build_vertex_schema_within,
     defs_inlining_errors_as_context_window_errors,
-    drop_annotations_gemini_tools_lack,
     enums_fit,
     gemini_media_capability,
     gemini_row_flag,
@@ -1782,7 +1781,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             for tool, parameters_json_schema in zip(_listed(inlined_tools), parameters_json_schemas)
             if parameters_json_schema is None
         )
-        drop_annotations_gemini_tools_lack(tools_mapped_here)
         raise_if_tools_inline_defs_past_the_limit(tools_mapped_here)
         merge_budget = AnyOfMergeBudget(  # rebind-ok: the request's tools share one merge budget
             may_copy_enums=may_copy_enums
