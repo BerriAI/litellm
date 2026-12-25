@@ -2882,7 +2882,7 @@ def client(original_function):
             return checked_result
         except Exception as e:
             _close_unread_speech_sync(result, call_type, "stream" in kwargs and kwargs["stream"] is True)
-            if call_type == CallTypes.completion.value:
+            if call_type == CallTypes.completion.value and retries_itself:
                 num_retries, _ = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict", {})
 
@@ -3248,7 +3248,7 @@ def client(original_function):
                         return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
 
             num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)
-            if retry_call_type == CallTypes.acompletion.value:
+            if retry_call_type == CallTypes.acompletion.value and retries_itself:
                 context_window_fallback_dict: Final = kwargs.get("context_window_fallback_dict")
 
                 is_acompletion_litellm_router_call: Final = _is_litellm_router_call(kwargs)

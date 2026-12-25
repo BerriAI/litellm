@@ -238,7 +238,9 @@ async def async_completion_with_fallbacks(**kwargs: object) -> object:
             except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
                 verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
                 last_error = fallback_error
-        raise last_error
+        if last_error is primary_error:
+            raise
+        raise last_error from primary_error
 
 
 def _is_fallback_attempt(request_kwargs: Mapping[str, object], call_type: str) -> bool:
@@ -290,4 +292,6 @@ def completion_with_fallbacks(**kwargs: object) -> object:
             except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
                 verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)
                 last_error = fallback_error
-        raise last_error
+        if last_error is primary_error:
+            raise
+        raise last_error from primary_error

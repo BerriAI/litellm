@@ -534,7 +534,7 @@ async def test_acompletion_fallbacks_with_dict_config(
 
 
 def _route_failing_the_first_model(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fallback_status: int
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, fallback_status: int, first_status: int = 500
 ) -> respx.Route:
     monkeypatch.setattr(litellm, "num_retries", 2)
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -551,13 +551,13 @@ def _route_failing_the_first_model(
 
     def respond(request: httpx.Request) -> httpx.Response:
         if json.loads(request.content)["model"] == "first":
-            return httpx.Response(500, json=failure)
+            return httpx.Response(first_status, json=failure)
         return httpx.Response(fallback_status, json=answer if fallback_status == 200 else failure)
 
     return respx_mock.post("https://fallbacks.test/v1/chat/completions").mock(side_effect=respond)
 
 
-def _completion_falling_back_to_second(*, sync: bool) -> object:
+def _completion_falling_back_to_second(*, sync: bool, **settings: object) -> object:
     request: Final = {
         "model": "openai/first",
         "messages": [{"role": "user", "content": "hi"}],
@@ -565,6 +565,7 @@ def _completion_falling_back_to_second(*, sync: bool) -> object:
         "api_base": "https://fallbacks.test/v1",
         "api_key": "unused",
         "max_retries": 0,
+        **settings,
     }
     return litellm.completion(**request) if sync else asyncio.run(litellm.acompletion(**request))
 
@@ -606,6 +607,25 @@ def test_completion_with_fallbacks_raises_the_last_models_own_error_when_every_m
         _completion_falling_back_to_second(sync=sync)
 
     assert (raised.value.status_code, raised.value.llm_provider) == (400, "openai")
+    assert isinstance(raised.value.__cause__, litellm.InternalServerError)
+
+
+@pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize(
+    "retry_setting",
+    [{"num_retries": 2}, {"retry_policy": {"BadRequestErrorRetries": 2}}],
+    ids=["num_retries", "retry_policy"],
+)
+def test_per_call_retries_are_spent_once_on_each_model_when_every_model_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync: bool, retry_setting: dict[str, object]
+) -> None:
+    route: Final = _route_failing_the_first_model(respx_mock, monkeypatch, fallback_status=400, first_status=400)
+    monkeypatch.setattr(litellm, "num_retries", None)
+
+    with pytest.raises(litellm.BadRequestError):
+        _completion_falling_back_to_second(sync=sync, **retry_setting)
+
+    assert _models_requested(route) == ("first", "first", "first", "second", "second", "second")
 
 
 @pytest.mark.parametrize("sync", [True, False])
