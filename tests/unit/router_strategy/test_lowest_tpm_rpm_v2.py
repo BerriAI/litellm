@@ -1500,3 +1500,135 @@ async def test_v2_one_deployments_traffic_never_counts_toward_another_whose_id_a
         response: Final = await router.acompletion(model="limited", messages=messages)
 
     assert response.choices[0].message.content == "served by limited"
+
+
+_FIXED_MINUTE: Final = datetime(2026, 12, 25, 12, 34, tzinfo=timezone.utc)
+
+
+def _cached_chat_router(limit: dict[str, int]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "cached",
+                "litellm_params": {
+                    "model": "gpt-4o-mini",
+                    "api_key": "<API_KEY>",
+                    "api_base": "https://cached.invalid/v1",
+                    **limit,
+                },
+            }
+        ],
+        routing_strategy="usage-based-routing-v2",
+        cache_responses=True,
+        num_retries=0,
+    )
+
+
+def _mock_chat_answer(upstream: respx.MockRouter, total_tokens: int) -> respx.Route:
+    return upstream.post("https://cached.invalid/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-cached",
+                "object": "chat.completion",
+                "created": 1766666040,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "served"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": total_tokens - 1, "completion_tokens": 1, "total_tokens": total_tokens},
+            },
+        )
+    )
+
+
+def _asking(word: str) -> list[dict[str, str]]:
+    return [{"role": "user", "content": word}]
+
+
+async def _answered(router: Router, word: str) -> None:
+    await router.acompletion(model="cached", messages=_asking(word))
+    await asyncio.sleep(0)
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [{"rpm": 3}, {"tpm": 50}])
+async def test_v2_response_cache_hits_use_none_of_a_deployments_rpm_or_tpm(
+    monkeypatch: pytest.MonkeyPatch, limit: dict[str, int]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", litellm.Cache())
+    router: Final = _cached_chat_router(limit)
+
+    with (
+        patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_FIXED_MINUTE),
+        respx.mock(assert_all_called=False) as upstream,
+    ):
+        provider: Final = _mock_chat_answer(upstream, total_tokens=30)
+        for _ in range(5):
+            await _answered(router, "same")
+        assert provider.call_count == 1, "four of the five identical requests are cache hits"
+
+        await _answered(router, "second provider call")
+        with pytest.raises(litellm.RateLimitError):
+            await router.acompletion(model="cached", messages=_asking("third provider call"))
+
+    assert provider.call_count == 2, f"only provider calls count toward {limit}"
+
+
+def test_v2_sync_response_cache_hits_use_none_of_a_deployments_rpm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", litellm.Cache())
+    router: Final = _cached_chat_router({"rpm": 3})
+    successes: Final = _SyncSuccesses()
+    litellm.logging_callback_manager.add_litellm_callback(successes)
+
+    with (
+        patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_FIXED_MINUTE),
+        respx.mock(assert_all_called=False) as upstream,
+    ):
+        provider: Final = _mock_chat_answer(upstream, total_tokens=30)
+        for served in range(1, 6):
+            router.completion(model="cached", messages=_asking("same"))
+            successes.wait_for(served)
+        router.completion(model="cached", messages=_asking("second provider call"))
+        successes.wait_for(6)
+        with pytest.raises(ValueError, match="No deployments available"):
+            router.completion(model="cached", messages=_asking("third provider call"))
+
+    assert provider.call_count == 2, "only provider calls count toward rpm"
+
+
+@pytest.mark.asyncio
+async def test_v2_cached_rerank_gives_back_no_rpm_because_rerank_is_never_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", litellm.Cache())
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "ranker",
+                "litellm_params": {"model": "together_ai/ranker", "api_key": "<API_KEY>", "rpm": 2},
+            }
+        ],
+        routing_strategy="usage-based-routing-v2",
+        cache_responses=True,
+        num_retries=0,
+    )
+
+    with (
+        patch("litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime", return_value=_FIXED_MINUTE),
+        respx.mock(assert_all_called=False) as upstream,
+    ):
+        provider: Final = upstream.post("https://api.together.ai/v1/rerank").mock(
+            return_value=httpx.Response(200, json={"id": "rerank", "results": [{"index": 0, "relevance_score": 0.9}]})
+        )
+        for _ in range(4):
+            await router.arerank(model="ranker", query="capital of France", documents=["Paris", "Berlin"])
+            await asyncio.sleep(0)
+            await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+
+    assert provider.call_count == 1
+    assert [count for count in router._usage.snapshot().values() if count < 0] == []
