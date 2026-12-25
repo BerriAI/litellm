@@ -1,5 +1,6 @@
 import time
 import uuid
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from itertools import filterfalse
 from types import MappingProxyType
@@ -289,11 +290,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._accumulated_reasoning_content_parts: list[str] = []
         self._open_message_text_parts: list[str] = []  # mutable-ok: text streamed into the open message item
         self._closed_message_text_length: int = 0
-        self._closed_message_text_lengths: tuple[int, ...] = ()
+        self._closed_message_text_lengths: list[int] = []  # mutable-ok: grows once per closed message item
         self._reasoning_first_chunk: int = 0
-        self._closed_message_ids: tuple[str, ...] = ()
-        self._closed_reasoning_ids: tuple[str, ...] = ()
-        self._closed_item_output_indexes: Mapping[str, int] = MappingProxyType({})
+        self._closed_message_ids: list[str] = []  # mutable-ok: grows once per closed message item
+        self._closed_reasoning_ids: list[str] = []  # mutable-ok: grows once per closed reasoning item
+        self._closed_item_output_indexes: dict[str, int] = {}  # mutable-ok: grows once per closed item
         self._accumulated_provider_specific_fields: dict[str, object] = {}
         request_tools: Final = self.responses_api_request.get("tools")
         self._custom_tool_names: set[str] = extract_custom_tool_names(request_tools)
@@ -304,6 +305,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._queued_web_search_call_ids: set[str] = set()  # mutable-ok: emitted call ids
         self._late_web_search_call_ids: set[str] = set()  # mutable-ok: calls an earlier response started
         self._arrived_web_search_call_ids: tuple[str, ...] = ()
+        self._finished_web_search_call_ids: tuple[str, ...] = ()
+        self._in_progress_web_search_call_ids: frozenset[str] = frozenset()
         self._tool_search = tool_search_routing(request_tools)
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
@@ -556,7 +559,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 output_index = self._get_or_assign_tool_output_index(call_id)
                 if isinstance(call_id, str) and call_id not in self._web_search_calls and status != "in_progress":
                     self._arrived_web_search_call_ids = (*self._arrived_web_search_call_ids, call_id)
+                elif status != "in_progress" and call_id in self._in_progress_web_search_call_ids:
+                    self._finished_web_search_call_ids = (*self._finished_web_search_call_ids, call_id)
                 self._web_search_calls[call_id] = item
+                self._in_progress_web_search_call_ids = (
+                    self._in_progress_web_search_call_ids | {call_id}
+                    if status == "in_progress"
+                    else self._in_progress_web_search_call_ids - {call_id}
+                )
                 if status == "in_progress":
                     self._pending_tool_events = [
                         event
@@ -770,9 +780,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if self._reasoning_active and not self._reasoning_done_emitted:
             return
         arrived: Final = self._arrived_web_search_call_ids
+        finished: Final = self._finished_web_search_call_ids
         self._arrived_web_search_call_ids = ()
-        for call_id in arrived:
-            if call_id in claimed or call_id in self._queued_web_search_call_ids:
+        self._finished_web_search_call_ids = ()
+        for call_id in (*(call_id for call_id in arrived if call_id not in claimed), *finished):
+            if call_id in self._queued_web_search_call_ids:
                 continue
             self._pending_response_events.extend(self._web_search_events(call_id, self._web_search_calls[call_id]))
             self._queued_web_search_call_ids.add(call_id)
@@ -973,24 +985,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         return ResponseInProgressEvent(
             type=ResponsesAPIStreamEvents.RESPONSE_IN_PROGRESS,
             response=self._with_encoded_response_id(ResponsesAPIResponse(**response_in_progress_event_data)),
-        )
-
-    def create_output_item_added_event(self) -> OutputItemAddedEvent:
-        if self._cached_item_id is None:
-            self._cached_item_id = f"msg_{uuid.uuid4()}"
-
-        return OutputItemAddedEvent(
-            type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
-            output_index=self._message_index(),
-            item=BaseLiteLLMOpenAIResponseObject(
-                **{
-                    "id": self._cached_item_id,
-                    "type": "message",
-                    "status": "in_progress",
-                    "role": "assistant",
-                    "content": [],
-                }
-            ),
         )
 
     def create_content_part_added_event(self) -> ContentPartAddedEvent:
@@ -1234,13 +1228,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             and self._reasoning_output_index is not None
             else {}
         )
-        self._closed_item_output_indexes = MappingProxyType(
-            {**self._closed_item_output_indexes, **closed_reasoning, item_id: output_index}
-        )
-        self._closed_message_ids = (*self._closed_message_ids, item_id)
-        self._closed_reasoning_ids = (*self._closed_reasoning_ids, *closed_reasoning)
+        self._closed_item_output_indexes.update({**closed_reasoning, item_id: output_index})
+        self._closed_message_ids.append(item_id)
+        self._closed_reasoning_ids.extend(closed_reasoning)
         self._closed_message_text_length += len(text)
-        self._closed_message_text_lengths = (*self._closed_message_text_lengths, self._closed_message_text_length)
+        self._closed_message_text_lengths.append(self._closed_message_text_length)
         self._open_message_text_parts = []
         self._cached_item_id = None
         self._message_output_index = None
@@ -1266,12 +1258,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         if not isinstance(choice, Choices) or not any("text_offset" in block for block in blocks):
             return response
+        cuts: Final = (0, *self._closed_message_text_lengths)
         streamed: Final = tuple(
-            max(
-                (cut for cut in self._closed_message_text_lengths if cut <= _int_or_zero(block.get("text_offset"))),
-                default=0,
-            )
-            for block in blocks
+            cuts[max(bisect_right(cuts, _int_or_zero(block.get("text_offset"))) - 1, 0)] for block in blocks
         )
         message: Final = choice.message.model_copy(
             update={
@@ -1353,7 +1342,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             item=BaseLiteLLMOpenAIResponseObject(
                 **{
                     "id": self._cached_item_id,
-                    "status": "completed",
+                    "status": LiteLLMCompletionResponsesConfig.responses_status_for_choice(
+                        litellm_complete_object.choices[0]
+                    ),
                     "type": "message",
                     "role": "assistant",
                     "content": [*text_parts, *refusal_parts],

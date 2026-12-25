@@ -30,7 +30,8 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.redact_messages import (
-    should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # takes an untyped dict
+    REDACTED_MCP_TOOL_ERROR,
+    mcp_tool_log_settings,
 )
 from litellm.proxy.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy.mcp_server.result_conversion import url_elicitation_as_error_result
@@ -264,6 +265,18 @@ async def _group_granted_servers(user_api_key_auth: "UserAPIKeyAuth") -> frozens
     except Exception as e:  # noqa: BLE001  # treated as no servers, so the caller drops the groups
         verbose_logger.warning("Could not resolve the MCP servers the key's access groups grant: %s", e)
         return frozenset()
+
+
+def _with_text_first(turn_items: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    text_parts: Final = tuple(
+        chain.from_iterable(
+            _OBJECT_LIST.validate_python(item["content"]) for item in turn_items if item.get("type") == "message"
+        )
+    )
+    return (
+        *(({"type": "message", "role": "assistant", "content": list(text_parts)},) if text_parts else ()),
+        *(item for item in turn_items if item.get("type") != "message"),
+    )
 
 
 class LiteLLM_Proxy_MCP_Handler:
@@ -1057,6 +1070,7 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_call_id: str | None = None
         rules_obj: Final = Rules()
         logging_safe_headers: Final = logging_safe_mcp_headers(raw_headers)
+        log_settings: Final = mcp_tool_log_settings(request_logging_obj)
         typed_user_api_key_auth: Final[UserAPIKeyAuth | None] = user_api_key_auth
         for tool_call in tool_calls:
             logging_request_data: dict[str, object] = {}
@@ -1175,6 +1189,7 @@ class LiteLLM_Proxy_MCP_Handler:
                 logging_request_data["arguments"] = parsed_arguments
 
                 if litellm_logging_obj:
+                    litellm_logging_obj.standard_callback_dynamic_params.update(log_settings)  # pyright: ignore[reportCallIssue, reportArgumentType]  # the type leaves the internal flag out
                     try:
                         litellm_logging_obj.pre_call(
                             input=logging_input,
@@ -1280,9 +1295,7 @@ class LiteLLM_Proxy_MCP_Handler:
                                     datetime.now(),
                                     typed_user_api_key_auth,
                                     logging_request_data,
-                                    error_in_place_of_result_text="The MCP tool returned an error",
-                                    redact_result=isinstance(request_logging_obj, LiteLLMLoggingObj)
-                                    and should_redact_message_logging(request_logging_obj.model_call_details),
+                                    error_in_place_of_result_text=REDACTED_MCP_TOOL_ERROR,
                                 )
                     except Exception:
                         verbose_logger.exception("Failed to log MCP tool call result for %s", tool_name)
@@ -1437,8 +1450,13 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_results: Sequence[Mapping[str, object]],
         original_input: str | ResponseInputParam | None = None,
         preserve_reasoning: bool = False,
+        text_before_reasoning: bool = False,
     ) -> list[object]:
-        """Create follow-up input with tool results in proper format."""
+        """Create follow-up input with tool results in proper format.
+
+        ``text_before_reasoning`` moves the turn's text ahead of its reasoning and tool calls,
+        the order every target got before the turn was replayed as written.
+        """
         follow_up_input: Final[list[object]] = []
 
         # Add original user input if available to maintain conversation context
@@ -1450,8 +1468,8 @@ class LiteLLM_Proxy_MCP_Handler:
             else:
                 follow_up_input.append(original_input)
 
-        # Add the assistant message with function calls
-        assistant_message_content: Final[list[object]] = []
+        # Replay the assistant turn in the order the model wrote it: a provider that signs
+        # its reasoning rejects reasoning sent back on the other side of the text it sat next to
         turn_items: Final[list[Mapping[str, object]]] = []
 
         for output_item in response.output:
@@ -1479,26 +1497,19 @@ class LiteLLM_Proxy_MCP_Handler:
             elif item_fields is not None and item_type == "reasoning" and preserve_reasoning:
                 turn_items.append(item_fields)
             elif item_fields is not None and item_type == "message":
-                # Extract content from message
                 content = item_fields.get("content", [])
-                if isinstance(content, list):
-                    assistant_message_content.extend(content)
-                else:
-                    assistant_message_content.append(content)
+                # For example, gemini requires that function call turns come immediately after user turns,
+                # so we should not add empty assistant messages
+                if content:
+                    turn_items.append(
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": content if isinstance(content, list) else [content],
+                        }
+                    )
 
-        # Add assistant message only if there's actual content (not empty)
-        # For example, gemini requires that function call turns come immediately after user turns,
-        # so we should not add empty assistant messages
-        if assistant_message_content:
-            follow_up_input.append(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": assistant_message_content,
-                }
-            )
-
-        follow_up_input.extend(turn_items)
+        follow_up_input.extend(_with_text_first(turn_items) if text_before_reasoning else turn_items)
 
         # Add tool results (function call outputs)
         for tool_result in tool_results:
@@ -1546,11 +1557,13 @@ class LiteLLM_Proxy_MCP_Handler:
         if proxy_logging_obj is None or user_api_key_auth is None:
             return
 
+        from litellm.proxy.mcp_server.operations import failed_tool_call_request_data
+
         try:
             traceback_str: Final = traceback.format_exc(limit=MAXIMUM_TRACEBACK_LINES_TO_LOG)
             with nested_tool_call_failure():
                 await proxy_logging_obj.post_call_failure_hook(
-                    request_data=request_data,
+                    request_data=failed_tool_call_request_data(request_data),
                     original_exception=error,
                     user_api_key_dict=user_api_key_auth,
                     route="/responses/mcp/call_tool",

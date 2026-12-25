@@ -177,7 +177,7 @@ _DATED_RELEASE_SUFFIX_RE: Final = re.compile(r"-\d{8}$")
 _DOTTED_VERSION_RE: Final = re.compile(r"(\d)\.(\d)")
 _CLAUDE_CODE_BILLING_HEADER_PREFIX: Final = "x-anthropic-billing-header:"
 _CLAUDE_CODE_BILLING_REQUIRED_KEYS: Final = frozenset({"cc_version", "cc_entrypoint"})
-_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"\d{1,8}")
+_CLAUDE_CODE_COUNTER_RE: Final = re.compile(r"[0-9]{1,8}")
 _CLAUDE_CODE_TAG_WORD: Final = r"[A-Za-z]{1,16}[0-9]{0,3}"
 _CLAUDE_CODE_TAG_PATTERN: Final = rf"(?=.{{1,32}}\Z){_CLAUDE_CODE_TAG_WORD}(?:[_.-]{_CLAUDE_CODE_TAG_WORD})*"
 _CLAUDE_CODE_TAG_RE: Final = re.compile(_CLAUDE_CODE_TAG_PATTERN)
@@ -201,9 +201,13 @@ _CLAUDE_CODE_BILLING_FIELD_VALUES: Final = MappingProxyType(
         "cc_turn_origin": re.compile("|".join(map(re.escape, _CLAUDE_CODE_TURN_ORIGINS))),
         "cc_prompt_index": _CLAUDE_CODE_COUNTER_RE,
         "cc_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_prev_prompt_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_prev_turn_index": _CLAUDE_CODE_COUNTER_RE,
+        "cc_expect_cached": _CLAUDE_CODE_COUNTER_RE,
         "cc_entrypoint": re.compile(rf"claude-desktop-3p|{_CLAUDE_CODE_TAG_PATTERN}"),
         "cc_gateway": re.compile(r"1|env"),
         "cc_prev_req": re.compile(rf"req_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
+        "cc_prev_msg": re.compile(rf"msg_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
         "cc_project": re.compile(rf"claude_proj_01[0-9A-Za-z]{{20,24}}|{_CLAUDE_CODE_TAG_PATTERN}"),
     }
 )
@@ -2258,7 +2262,8 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
     before the wildcard routes its name matches. Names the proxy router doesn't serve from an Anthropic deployment
     are returned as written, and so is a model id the model map lists under Anthropic unless a model group has
     exactly that name: an alias or a wildcard route never replaces it. A name that only looks like a Claude id is a
-    proxy name like any other.
+    proxy name like any other, and so is one written with a provider prefix, even when a deployment's
+    ``litellm_provider`` has put that prefixed name in the model map.
     """
     llm_router: Final = attribute_or_none(sys.modules.get("litellm.proxy.proxy_server"), "llm_router")
     if llm_router is None:
@@ -2274,7 +2279,7 @@ def resolve_native_advisor_model(advisor_model: str, request: Mapping[str, objec
             lambda: _named_group_deployments(registry, advisor_model, request),
             lambda: _shared_deployments(registry, advisor_model, exact_name=True) if team_id is not None else (),
         )
-        if advisor_model in litellm.anthropic_models
+        if advisor_model in litellm.anthropic_models and declared_provider(advisor_model) is None
         else (
             lambda: _deployments_for_request(registry, advisor_model, request),
             lambda: registry.deployments(advisor_model, source="routing_groups"),
