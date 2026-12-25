@@ -442,6 +442,26 @@ async def test_flush_keeps_all_spend_when_the_tag_read_fails(spend_queue: SpendU
 
 
 @pytest.mark.asyncio
+async def test_flush_keeps_all_spend_when_the_tag_read_does_not_answer_in_time(
+    spend_queue: SpendUpdateQueue, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def stuck_read(tag_names: Sequence[str]) -> Mapping[str, datetime]:
+        await asyncio.Event().wait()
+        return {}
+
+    monkeypatch.setattr(spend_queue, "TAG_CREATION_READ_TIMEOUT_SECONDS", 0)
+    await spend_queue.add_update(_tag_charge(0.4, -1))
+    await spend_queue.add_update(
+        SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="key-1", response_cost=7.0)
+    )
+
+    flushed: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(stuck_read)
+
+    assert flushed["tag_list_transactions"] == {"late-tag": 0.4}
+    assert flushed["key_list_transactions"] == {"key-1": 7.0}
+
+
+@pytest.mark.asyncio
 async def test_flush_cancelled_during_the_tag_read_puts_the_spend_back(spend_queue: SpendUpdateQueue) -> None:
     reading: Final = asyncio.Event()
 

@@ -49,6 +49,9 @@ class SpendUpdateQueue(BaseUpdateQueue):
     In memory buffer for spend updates that should be committed to the database
     """
 
+    # key, user and team spend is already off the queue while tag creation times are read, so that read is bounded
+    TAG_CREATION_READ_TIMEOUT_SECONDS: float = 5.0
+
     def __init__(self):
         super().__init__()
         self.update_queue: asyncio.Queue[SpendUpdateQueueItem] = asyncio.Queue(maxsize=LITELLM_ASYNCIO_QUEUE_MAXSIZE)
@@ -93,11 +96,13 @@ class SpendUpdateQueue(BaseUpdateQueue):
         if not tag_names:
             return tuple(updates)
         try:
-            created_at: Final = await read_tag_creation_times(tag_names)
+            created_at: Final = await asyncio.wait_for(
+                read_tag_creation_times(tag_names), timeout=self.TAG_CREATION_READ_TIMEOUT_SECONDS
+            )
         except asyncio.CancelledError:
             self._cancelled_flush = (*updates, *self._cancelled_flush)
             raise
-        except Exception as e:  # noqa: BLE001  # a failed read must not lose the spend already taken off the queue
+        except Exception as e:  # noqa: BLE001  # a failed or slow read must not lose spend already taken off the queue
             verbose_proxy_logger.warning("Spend tracking - could not read tag creation times, keeping all: %s", e)
             return tuple(updates)
         return tuple(counted for update in updates if (counted := _since_tag_creation(update, created_at)) is not None)

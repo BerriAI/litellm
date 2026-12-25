@@ -5754,3 +5754,32 @@ def test_a_billed_failure_on_a_customer_bound_key_is_surcharged_from_either_meta
     assert cost == pytest.approx(1.02)
     recorded: Final = cast("Mapping[str, Mapping[str, object]]", kwargs["standard_logging_object"])
     assert recorded["cost_breakdown"]["customer_margin_amount"] == pytest.approx(0.02)
+
+
+@pytest.mark.asyncio
+async def test_failed_request_counts_no_spend_for_a_tag_created_after_it_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failed_at: Final = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+    async def rows(*_: object) -> Mapping[str, LiteLLM_TagTable]:
+        return {
+            "earlier": LiteLLM_TagTable(tag_name="earlier", created_at=failed_at - timedelta(seconds=1)),
+            "later": LiteLLM_TagTable(tag_name="later", created_at=failed_at + timedelta(seconds=1)),
+        }
+
+    counted: Final = AsyncMock()
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.read_tag_objects_batch", rows)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+
+    await ProxyDBLogger(spend_counters=lambda: counted)._raise_row_spend_counters(
+        UserAPIKeyAuth(api_key="hashed-key"),
+        "hashed-key",
+        None,
+        0.25,
+        {"standard_logging_object": {"request_tags": ["earlier", "later"]}},
+        failed_at,
+        finished_at=failed_at,
+    )
+
+    assert counted.await_args.kwargs["tags"] == ["earlier"]
