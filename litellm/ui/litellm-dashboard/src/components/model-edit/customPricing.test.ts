@@ -189,18 +189,34 @@ describe("buildPricingPatch", () => {
   });
 
   it.each([
-    ["the input price changes to 0", touched("input_cost", "cache_read_cost")],
-    ["the input price is already 0", touched("cache_read_cost")],
-  ])("saves a cleared cache read price as 0 when %s", (_case, isFieldTouched) => {
+    ["the input price changes to 0", touched("input_cost", "cache_read_cost"), stored],
+    [
+      "the stored input price is already 0",
+      touched("cache_read_cost"),
+      { ...stored, litellm_params: { ...stored.litellm_params, input_cost_per_token: 0 } },
+    ],
+  ])("saves a cleared cache read price as 0 when %s", (_case, isFieldTouched, storedModel) => {
     const edit = {
       customPricing: true,
       values: { ...blankValues, input_cost: 0 },
       isFieldTouched,
-      stored,
+      stored: storedModel,
     };
     const patch = buildPricingPatch(edit);
 
     expect(patch.set.cache_read_input_token_cost).toBe(0);
+  });
+
+  it("leaves a cleared cache read price unset when the input price shown as 0 was never set", () => {
+    const edit = {
+      customPricing: true,
+      values: { ...blankValues, input_cost: 0 },
+      isFieldTouched: touched("cache_read_cost"),
+      stored: { litellm_params: { model: "dashscope/qwen-flash", output_cost_per_token: 0.0000005 }, model_info: {} },
+    };
+    const patch = buildPricingPatch(edit);
+
+    expect(patch).toEqual({ set: { cache_read_input_token_cost: null }, remove: [] });
   });
 
   it("leaves the cache read price alone when a free model's other prices change", () => {

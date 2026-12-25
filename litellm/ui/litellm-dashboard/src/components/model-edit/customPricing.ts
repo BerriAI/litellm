@@ -84,9 +84,10 @@ export const buildPricingPatch = ({
     .filter((field) => isFieldTouched(field))
     .map((field): [string, number | null] => [BASE_PRICING_PARAMS[field], values[field]]);
   const cacheReadFollowsFreeInput =
-    (isFieldTouched("input_cost") || isFieldTouched("cache_read_cost")) &&
     values.input_cost === 0 &&
-    values.cache_read_cost === null;
+    values.cache_read_cost === null &&
+    (isFieldTouched("input_cost") ||
+      (isFieldTouched("cache_read_cost") && stored.litellm_params?.input_cost_per_token === 0));
   const longContextEntries = Object.entries(values.long_context_costs ?? {}).filter(
     ([param]) => isLongContextPricingParam(param) && isFieldTouched(param),
   );
