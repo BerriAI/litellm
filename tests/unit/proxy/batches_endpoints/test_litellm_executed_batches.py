@@ -807,6 +807,30 @@ async def test_a_row_the_key_tags_refuse_fails_with_the_status_a_direct_call_get
     assert "'&gpu'" in response["body"]["error"]["message"]
 
 
+async def test_a_row_cannot_turn_on_tag_filtering_the_key_and_router_leave_off() -> None:
+    preferred_gpu: Final = tagged_deployment("gpu", ["gpu", "fast"])
+    fallback_cpu: Final = tagged_deployment("cpu", ["cpu", "fast"])
+    untagged_router: Final = Router(
+        model_list=[
+            {**preferred_gpu, "litellm_params": {**preferred_gpu["litellm_params"], "order": 1}},
+            {**fallback_cpu, "litellm_params": {**fallback_cpu["litellm_params"], "order": 2}},
+        ]
+    )
+    rows: Final = tuple(
+        chat_row(f"row-{i}", f"hi {i}", enable_tag_filtering=True, litellm_metadata={"tags": ["cpu"]})
+        for i in range(16)
+    )
+    harness: Final = make_runner(content=jsonl(*rows))
+    harness.router.acompletion.side_effect = untagged_router.acompletion
+    await harness.create_and_finish()
+
+    served: Final = {
+        line["response"]["body"]["choices"][0]["message"]["content"]
+        for line in harness.uploads.calls[0].lines().values()
+    }
+    assert served == {"gpu"}
+
+
 @pytest.mark.parametrize("row_metadata", [{"tags": ["fast"]}, None], ids=["own-tags", "no-own-tags"])
 async def test_rows_follow_the_key_tag_filtering_setting_when_the_router_leaves_it_off(
     row_metadata: dict[str, object] | None,

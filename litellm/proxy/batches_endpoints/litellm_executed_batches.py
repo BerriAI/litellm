@@ -667,7 +667,7 @@ class LiteLLMExecutedBatchRunner:
                 "model": run.model,
                 "metadata": self._row_metadata(run),
                 "disable_fallbacks": True,
-                **({"enable_tag_filtering": True} if run.enable_tag_filtering else {}),
+                "enable_tag_filtering": run.enable_tag_filtering,
             }
         )
         return _dump(await self._router_call(run.endpoint)(**params))
