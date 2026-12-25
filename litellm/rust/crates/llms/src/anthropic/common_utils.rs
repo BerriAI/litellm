@@ -678,6 +678,11 @@ fn is_malformed_billing_header(text: &str) -> bool {
     is_billing_header(text) && !is_claude_code_billing_header(text)
 }
 
+/// Claude Code's own billing block, whose `cch` differs per conversation.
+fn is_claude_code_attribution_block(text: &str) -> bool {
+    is_billing_header(text) && is_claude_code_billing_header(text)
+}
+
 /// Which system blocks a billing strip looks at.
 #[derive(Clone, Copy)]
 enum BillingStrip {
@@ -738,12 +743,21 @@ pub fn strip_billing_metadata_from_system(
     filter_billing_headers_from_system(system).and_then(non_empty_system)
 }
 
-/// The billing strip for a host that only minds the prefix at the start of the system prompt:
-/// the billing blocks that lead it are dropped and any later one stays.
+/// The billing strip for Vertex AI, which only minds the prefix at the start of the system prompt
+/// and hashes every block into the cached prompt prefix: the billing blocks that lead it are
+/// dropped, and so is Claude Code's own block wherever it sits. Any other later block that
+/// starts with the prefix is the caller's own text and stays.
 pub fn strip_leading_billing_metadata_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
     without_system_text(system, BillingStrip::LeadingBlocks, is_billing_header)
+        .and_then(|system| {
+            without_system_text(
+                system,
+                BillingStrip::AnyBlock,
+                is_claude_code_attribution_block,
+            )
+        })
         .and_then(non_empty_system)
 }
 
@@ -1518,6 +1532,7 @@ pub fn is_anthropic_invalid_thinking_block_error(error_text: &str) -> bool {
     }
     (lower.contains("signature") && (lower.contains("invalid") || lower.contains("valid string")))
         || lower.contains("must contain thinking")
+        || lower.contains("invalid `data` in `redacted_thinking`")
 }
 
 static ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: LazyLock<Regex> = LazyLock::new(|| {
@@ -2919,6 +2934,10 @@ mod tests {
     #[case::later_block_stays(
         json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: reply in French"}]),
         Some(json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: reply in French"}]))
+    )]
+    #[case::later_claude_code_block_drops(
+        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"}, {"type": "text", "text": "real system prompt"}]),
+        Some(json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "real system prompt"}]))
     )]
     #[case::only_billing_blocks(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}]), None)]
     #[case::billing_text(json!("x-anthropic-billing-header: cc_version=1"), None)]

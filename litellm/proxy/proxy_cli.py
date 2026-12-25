@@ -368,7 +368,7 @@ def _refuses_non_streaming(error: "APIStatusError") -> bool:
     return error.status_code == 400 and error.param == "stream"
 
 
-def _send_test_requests(client: "OpenAI", request_model: str) -> None:
+def _send_test_chat_request(client: "OpenAI", request_model: str) -> None:
     response: Final = client.chat.completions.create(
         model=request_model,
         messages=[
@@ -380,6 +380,8 @@ def _send_test_requests(client: "OpenAI", request_model: str) -> None:
     )
     click.echo(f"\nLiteLLM: response from proxy {response}")
 
+
+def _send_test_streaming_and_text_requests(client: "OpenAI", request_model: str) -> None:
     print(f"\n LiteLLM: Making a test ChatCompletions + streaming r equest to proxy. Model={request_model}")
 
     stream_response: Final = client.chat.completions.create(
@@ -489,13 +491,17 @@ class ProxyInitializationHelpers:
         for position, request_model in enumerate(candidates, start=1):
             click.echo(f"\nLiteLLM: Making a test ChatCompletions request to your proxy. Model={request_model}")
             try:
-                _send_test_requests(client, request_model)
+                _send_test_chat_request(client, request_model)
             except openai.APIStatusError as error:
                 if position == len(candidates) or not _refuses_non_streaming(error):
                     raise _proxy_error(error.response) from error
                 click.echo(f"LiteLLM: {request_model} answers streaming requests only, trying the next listed model")
-            else:
-                return
+                continue
+            try:
+                _send_test_streaming_and_text_requests(client, request_model)
+            except openai.APIStatusError as error:
+                raise _proxy_error(error.response) from error
+            return
 
     _run_test_chat_completion = run_test_chat_completion
 

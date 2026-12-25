@@ -320,13 +320,16 @@ def _team_guardrails_resolve_env_references() -> bool:
     return general_settings_view().get("team_guardrails_resolve_os_environ") is True
 
 
+def team_guardrails_apply_to_all_teams() -> bool:
+    from litellm.proxy.proxy_server import general_settings_view
+
+    return general_settings_view().get("team_guardrails_apply_to_all_teams") is True
+
+
 def _team_scope(team_id: object) -> str | None:
     if not team_id:
         return None
-    from litellm.proxy.proxy_server import general_settings_view
-
-    applies_to_all_teams: Final = general_settings_view().get("team_guardrails_apply_to_all_teams") is True
-    return None if applies_to_all_teams else str(team_id)
+    return None if team_guardrails_apply_to_all_teams() else str(team_id)
 
 
 def _apply_team_origin(callback: CustomGuardrail, team_id: object) -> None:
@@ -743,22 +746,6 @@ class GuardrailRegistry:
         try:
             guardrail: Final = await _guardrail_table(prisma_client, use_writer=use_writer).find_unique(
                 where={"guardrail_id": guardrail_id}
-            )
-
-            if not guardrail:
-                return None
-
-            return guardrail_from_db_row(guardrail)
-        except Exception as e:
-            raise Exception(f"Error getting guardrail from DB: {e}")
-
-    async def get_guardrail_by_name_from_db(self, guardrail_name: str, prisma_client: PrismaClient) -> Guardrail | None:
-        """
-        Get a guardrail by its name from the database
-        """
-        try:
-            guardrail: Final = await _guardrail_table(prisma_client).find_unique(
-                where={"guardrail_name": guardrail_name}
             )
 
             if not guardrail:
@@ -1318,32 +1305,6 @@ class InMemoryGuardrailHandler:
         )
 
         return _guardrail_callback
-
-    def update_in_memory_guardrail(
-        self,
-        guardrail_id: str,
-        guardrail: Guardrail,
-        source: Literal["db", "config"] = "db",
-        *,
-        reject_invalid_logging_only_scope: bool = False,
-    ) -> None:
-        """
-        Update a guardrail in memory: a changed name or litellm_params rebuilds the
-        live callback from the new row (fail-closed: an invalid row keeps the
-        previous instance and raises), anything else only refreshes the stored row
-        """
-        updated_guardrail: Final = cast(Guardrail, {**guardrail, "guardrail_id": guardrail_id})
-        if self._has_guardrail_params_changed(guardrail_id, updated_guardrail):
-            self.reinitialize_guardrail(
-                guardrail=updated_guardrail,
-                source=source,
-                reject_invalid_logging_only_scope=reject_invalid_logging_only_scope,
-            )
-            return
-        if reject_invalid_logging_only_scope:
-            self._reject_invalid_logging_only_scope(guardrail_id, updated_guardrail)
-        self.IN_MEMORY_GUARDRAILS[guardrail_id] = updated_guardrail
-        self._sources[guardrail_id] = source
 
     def delete_in_memory_guardrail(self, guardrail_id: str) -> None:
         """

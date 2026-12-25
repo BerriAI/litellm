@@ -8,7 +8,7 @@
 import json
 import os
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Final, Literal, TypedDict
+from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast  # noqa: TID251  # messages isinstance-checked first
 
 from fastapi import HTTPException
 
@@ -162,9 +162,13 @@ class GuardrailsAI(CustomGuardrail):
             )
             return text
 
-    async def process_input(
-        self, data: dict, call_type: str, *, keep_failed_tool_outputs: bool = False
-    ) -> dict[str, object]:
+    async def _screened_messages(
+        self,
+        messages: Sequence[AllMessageValues],
+        request_data: dict[str, object],
+        *,
+        keep_failed_tool_outputs: bool,
+    ) -> Sequence[AllMessageValues] | None:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             current_turn_tool_output_fields,
             get_last_user_message,
@@ -172,6 +176,29 @@ class GuardrailsAI(CustomGuardrail):
             set_last_user_message,
         )
 
+        text: Final = get_last_user_message(list(messages))
+        tool_fields: Final = (
+            () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
+        )
+        validate_tool_text: Final = (
+            self._validated_text_or_original if keep_failed_tool_outputs else self._validated_text
+        )
+        validated_text: Final = None if text is None else await self._validated_text(text, request_data)
+        updated_text: Final = None if validated_text == text else validated_text
+        validated_tool_texts: Final = await gather_then_raise_first_failure(
+            validate_tool_text(field.text, request_data) for field in tool_fields
+        )
+        tool_output_rewrites: Final = {
+            field: validated_text
+            for field, validated_text in zip(tool_fields, validated_tool_texts)
+            if validated_text != field.text
+        }
+        if updated_text is None and not tool_output_rewrites:
+            return None
+        rewritten: Final = list(messages_with_tool_output_texts(messages, tool_output_rewrites))
+        return rewritten if updated_text is None else set_last_user_message(rewritten, updated_text)
+
+    async def process_input(self, data: dict, call_type: str) -> dict[str, object]:
         # Only process completion-related call types
         if call_type not in ["completion", "acompletion"]:
             return data
@@ -180,27 +207,9 @@ class GuardrailsAI(CustomGuardrail):
             return data
 
         messages: Final[Sequence[AllMessageValues]] = data["messages"]
-        text: Final = get_last_user_message(list(messages))
-        tool_fields: Final = (
-            () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
-        )
-        validate_tool_text: Final = (
-            self._validated_text_or_original if keep_failed_tool_outputs else self._validated_text
-        )
-        validated_text: Final = None if text is None else await self._validated_text(text, data)
-        updated_text: Final = None if validated_text == text else validated_text
-        validated_tool_texts: Final = await gather_then_raise_first_failure(
-            validate_tool_text(field.text, data) for field in tool_fields
-        )
-        tool_output_rewrites: Final = {
-            field: validated_text
-            for field, validated_text in zip(tool_fields, validated_tool_texts)
-            if validated_text != field.text
-        }
-        if updated_text is None and not tool_output_rewrites:
-            return data
-        rewritten: Final = list(messages_with_tool_output_texts(messages, tool_output_rewrites))
-        data["messages"] = rewritten if updated_text is None else set_last_user_message(rewritten, updated_text)
+        screened: Final = await self._screened_messages(messages, data, keep_failed_tool_outputs=False)
+        if screened is not None:
+            data["messages"] = screened
 
         return data
 
@@ -229,10 +238,14 @@ class GuardrailsAI(CustomGuardrail):
     async def async_logging_hook(
         self, kwargs: dict[str, object], result: object, call_type: str
     ) -> tuple[dict[str, object], object]:
-        if call_type == "acompletion" or call_type == "completion":
-            kwargs = await self.process_input(data=kwargs, call_type=call_type, keep_failed_tool_outputs=True)
-
-        return kwargs, result
+        messages: Final = kwargs.get("messages")
+        if call_type not in ("acompletion", "completion") or not isinstance(messages, list):
+            return kwargs, result
+        chat_messages: Final = cast("list[AllMessageValues]", messages)  # cast-ok: isinstance(list) checked above
+        screened: Final = await self._screened_messages(chat_messages, kwargs, keep_failed_tool_outputs=True)
+        if screened is None:
+            return kwargs, result
+        return {**kwargs, "messages": screened}, result
 
     @log_guardrail_information
     async def async_post_call_success_hook(

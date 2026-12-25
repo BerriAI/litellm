@@ -428,6 +428,47 @@ class TestProxyInitializationHelpers:
             "served-chat-model",
         ]
 
+    @respx.mock
+    def test_test_flag_fails_on_a_listed_model_that_refuses_the_streaming_request(self) -> None:
+        _mock_cli_test_model_list(
+            httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "no-streaming-model", "mode": "chat"},
+                        {"id": "served-chat-model", "mode": "chat"},
+                    ]
+                },
+            )
+        )
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            body: Final = json.loads(request.content)
+            if body["model"] == "no-streaming-model" and body.get("stream"):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": 'This model does not support streaming. Set "stream": false.',
+                            "type": "invalid_request_error",
+                            "param": "stream",
+                            "code": "400",
+                        }
+                    },
+                )
+            return _cli_test_completion_reply(request)
+
+        completions: Final = (
+            respx.post(url__regex=rf"^{re.escape(_CLI_TEST_PROXY)}/(chat/)?completions$").mock(side_effect=reply).calls
+        )
+
+        with pytest.raises(click.ClickException) as raised:
+            run_server.main(["--test", *_CLI_TEST_PROXY_ARGS], standalone_mode=False)
+
+        assert "answered 400" in raised.value.message
+        assert "does not support streaming" in raised.value.message
+        assert [json.loads(call.request.content)["model"] for call in completions] == ["no-streaming-model"] * 2
+
     @pytest.mark.parametrize(
         ("flags", "listed_models"),
         [
