@@ -33,7 +33,6 @@ import dataclasses
 import functools
 import itertools
 import json
-import math
 import queue
 import threading
 import time
@@ -113,6 +112,7 @@ from litellm.llms.custom_httpx.first_output_deadline import (
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCleanup,
     AsyncStreamCloser,
+    FirstOutputWatch,
     SupportsAclose,
     SupportsClose,
     SyncStreamCleanup,
@@ -120,7 +120,6 @@ from litellm.llms.custom_httpx.stream_close import (
     aclose_if_supported,
     close_async_stream,
     close_if_supported,
-    first_output_read,
 )
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
@@ -448,14 +447,16 @@ _StepT = TypeVar("_StepT")
 
 
 async def _anext_before(
-    items: AsyncIterator[_ItemT], deadline: float, expired: Callable[[], MidStreamFallbackError]
-) -> tuple[_ItemT, bool]:
-    """``items``' next item and whether reading it disarmed the deadline (``first_output_arrived``), or
-    the router's expiry once ``deadline`` passes first. Any other error, a provider's own
-    ``TimeoutError`` included, propagates unchanged."""
+    items: AsyncIterator[_ItemT],
+    deadline: float,
+    expired: Callable[[], MidStreamFallbackError],
+    watch: FirstOutputWatch,
+) -> _ItemT:
+    """``items``' next item, or the router's expiry once ``deadline`` passes first. Any other error, a
+    provider's own ``TimeoutError`` included, propagates unchanged."""
     scope: Final = anyio.CancelScope(deadline=deadline)
-    with first_output_read(scope), scope:
-        return await items.__anext__(), scope.deadline == math.inf
+    with watch.read(scope), scope:
+        return await items.__anext__()
     raise expired()
 
 
@@ -465,15 +466,16 @@ async def _until_first_output(
     has_output: Callable[[_ItemT], bool],
     expired: Callable[[], MidStreamFallbackError],
 ) -> AsyncGenerator[_ItemT, None]:
+    watch: Final = FirstOutputWatch()
     while True:
         if deadline - anyio.current_time() <= 0:
             raise expired()
         try:
-            item, output_arrived = await _anext_before(items, deadline, expired)
+            item = await _anext_before(items, deadline, expired, watch)
         except StopAsyncIteration:
             return
         yield item
-        if output_arrived or has_output(item):
+        if watch.arrived or has_output(item):
             async for following in items:
                 yield following
             return

@@ -331,6 +331,7 @@ export interface InputSchemaProperty {
   enum?: string[]; // For enum values
   default?: any; // For default values
   items?: InputSchemaProperty | InputSchemaProperty[]; // For array item schemas
+  minItems?: number;
   anyOf?: InputSchemaProperty[];
   oneOf?: InputSchemaProperty[];
 }

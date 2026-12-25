@@ -1922,7 +1922,12 @@ describe("ModelInfoView", () => {
       const [cacheRead, cacheWrite] = screen.getAllByPlaceholderText("Defaults to Input Cost if blank");
       await user.type(cacheRead, "5");
       await user.type(cacheWrite, "9");
-      await user.type(screen.getByPlaceholderText("Defaults to the cost map 1 hour rate, else Cache Write Cost"), "15");
+      await user.type(
+        screen.getByPlaceholderText(
+          "Defaults to the cost map 1 hour rate, else derived from Input Cost and Cache Write Cost",
+        ),
+        "15",
+      );
 
       const payload = await save(user);
 
@@ -1961,7 +1966,9 @@ describe("ModelInfoView", () => {
         const user = userEvent.setup();
         await enterEditMode(user);
 
-        const oneHour = screen.getByPlaceholderText("Defaults to the cost map 1 hour rate, else Cache Write Cost");
+        const oneHour = screen.getByPlaceholderText(
+          "Defaults to the cost map 1 hour rate, else derived from Input Cost and Cache Write Cost",
+        );
         expect(oneHour).toHaveValue(6);
         await user.clear(oneHour);
 
@@ -2484,7 +2491,9 @@ describe("ModelInfoView", () => {
       screen.getByPlaceholderText("Enter input cost"),
       screen.getByPlaceholderText("Enter output cost"),
       ...screen.getAllByPlaceholderText("Defaults to Input Cost if blank"),
-      screen.getByPlaceholderText("Defaults to the cost map 1 hour rate, else Cache Write Cost"),
+      screen.getByPlaceholderText(
+        "Defaults to the cost map 1 hour rate, else derived from Input Cost and Cache Write Cost",
+      ),
     ];
 
     it("refuses a negative price on every pricing field and never calls the API", async () => {
