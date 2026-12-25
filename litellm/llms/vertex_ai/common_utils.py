@@ -49,6 +49,7 @@ from litellm.types.llms.vertex_ai import (
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
 from litellm.utils import (
+    is_gemini_lyria_model,
     is_gemini_tts_model,
     remove_additional_properties,
     remove_strict_from_schema,
@@ -218,7 +219,7 @@ def vertex_ai_keeps_speaker_labels_with_custom_vocabulary(model: str) -> bool:
 
 def gemini_supports_text_only_output(model: str, custom_llm_provider: str | None) -> bool:
     flag: Final = _gemini_catalog_flag(model, "gemini_supports_text_only_output", custom_llm_provider)
-    return not is_gemini_tts_model(model) if flag is None else flag
+    return not (is_gemini_tts_model(model) or is_gemini_lyria_model(model)) if flag is None else flag
 
 
 def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None, drop_params: bool) -> bool:

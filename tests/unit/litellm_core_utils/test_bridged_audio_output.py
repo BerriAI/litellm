@@ -7,6 +7,7 @@ import pytest
 import respx
 
 import litellm
+from litellm import Router
 from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.types.llms.openai import AllMessageValues
@@ -21,6 +22,8 @@ TTS_NAMED_GATEWAY_MODEL: Final = "custom_openai/gemini-3.8-flash-tts"
 SINGER_MODEL: Final = "gemini/litellm-test-singer"
 SONGWRITER_MODEL: Final = "gemini/litellm-test-songwriter"
 TEXT_CAPABLE_TTS_MODEL: Final = "gemini/gemini-litellm-test-tts-chat"
+LYRIA_MODEL: Final = "gemini/lyria-3.5"
+UNLISTED_GEMINI_MODEL: Final = "gemini/litellm-test-composer"
 VOICE_MODEL: Final = "custom_openai/litellm-test-voice"
 UNLISTED_MODEL: Final = "custom_openai/litellm-test-unlisted"
 SPOKEN_REPLY: Final = {
@@ -63,6 +66,7 @@ TEXT_REPLY: Final = {
 AUDIO: Final = {"voice": "alloy", "format": "wav"}
 
 Bridge: TypeAlias = Callable[..., Awaitable[object]]
+RouterBridge: TypeAlias = Callable[[Router, str], Awaitable[object]]
 
 
 async def _responses(model: str, **params: object) -> object:
@@ -93,6 +97,44 @@ SURFACES: Final = (
     pytest.param(_messages, id="messages"),
     pytest.param(_text_completion, id="completions"),
 )
+
+
+async def _router_responses(router: Router, model: str) -> object:
+    return await router.aresponses(model=model, input="Say hello")
+
+
+async def _router_messages(router: Router, model: str) -> object:
+    return await router.aanthropic_messages(
+        model=model, messages=[{"role": "user", "content": "Say hello"}], max_tokens=16
+    )
+
+
+async def _router_text_completion(router: Router, model: str) -> object:
+    return await router.atext_completion(model=model, prompt="Say hello")
+
+
+ROUTER_BRIDGES: Final = (
+    pytest.param(_router_responses, "/v1/responses", id="responses"),
+    pytest.param(_router_messages, "/v1/messages", id="messages"),
+    pytest.param(_router_text_completion, "/v1/completions", id="completions"),
+)
+ROUTER_SURFACES: Final = (
+    pytest.param(_router_responses, id="responses"),
+    pytest.param(_router_messages, id="messages"),
+    pytest.param(_router_text_completion, id="completions"),
+)
+
+
+def _router_serving(model: str, model_info: Mapping[str, object]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": model,
+                "litellm_params": {"model": model, "api_key": "test-key"},
+                "model_info": {**model_info},
+            }
+        ]
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -139,7 +181,7 @@ def _sent_body(route: respx.Route) -> dict[str, object]:
 
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.parametrize(("bridge", "endpoint"), BRIDGES)
-@pytest.mark.parametrize("audio_model", (*TTS_MODELS, SONGWRITER_MODEL))
+@pytest.mark.parametrize("audio_model", (*TTS_MODELS, SONGWRITER_MODEL, LYRIA_MODEL))
 @pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
 async def test_model_that_always_returns_audio_is_refused_before_any_upstream_call(
     respx_mock: respx.MockRouter, bridge: Bridge, endpoint: str, audio_model: str, drop_params: bool
@@ -190,6 +232,68 @@ async def test_tts_named_model_whose_row_allows_text_only_answers_reaches_upstre
     upstream: Final = _upstream(respx_mock, GEMINI_API, SUNG_REPLY)
 
     reply: Final = await bridge(TEXT_CAPABLE_TTS_MODEL)
+
+    assert upstream.call_count == 1
+    assert "La la la" in str(reply)
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("bridge", ROUTER_SURFACES)
+async def test_lyria_deployment_whose_model_info_allows_text_only_answers_reaches_upstream(
+    respx_mock: respx.MockRouter, bridge: RouterBridge
+) -> None:
+    upstream: Final = _upstream(respx_mock, GEMINI_API, SUNG_REPLY)
+    router: Final = _router_serving(LYRIA_MODEL, {"gemini_supports_text_only_output": True})
+
+    reply: Final = await bridge(router, LYRIA_MODEL)
+
+    assert upstream.call_count == 1
+    assert "La la la" in str(reply)
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(("bridge", "endpoint"), ROUTER_BRIDGES)
+async def test_unlisted_deployment_whose_model_info_says_it_always_returns_audio_is_refused(
+    respx_mock: respx.MockRouter, bridge: RouterBridge, endpoint: str
+) -> None:
+    upstream: Final = respx_mock.post().mock(return_value=httpx.Response(200, json=SUNG_REPLY))
+    router: Final = _router_serving(UNLISTED_GEMINI_MODEL, {"gemini_supports_text_only_output": False})
+
+    with pytest.raises(litellm.UnsupportedParamsError) as refusal:
+        await bridge(router, UNLISTED_GEMINI_MODEL)
+
+    assert refusal.value.status_code == 400
+    assert f"{UNLISTED_GEMINI_MODEL} returns audio, which {endpoint} cannot carry" in str(refusal.value)
+    assert upstream.call_count == 0
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(("bridge", "endpoint"), ROUTER_BRIDGES)
+@pytest.mark.parametrize("lyria_model", ("gemini/lyria-5", "gemini/Lyria-5-pro-preview"))
+async def test_lyria_model_missing_from_the_cost_map_is_refused_behind_a_wildcard(
+    respx_mock: respx.MockRouter, bridge: RouterBridge, endpoint: str, lyria_model: str
+) -> None:
+    upstream: Final = respx_mock.post().mock(return_value=httpx.Response(200, json=SUNG_REPLY))
+    router: Final = _router_serving("gemini/*", {})
+
+    with pytest.raises(litellm.UnsupportedParamsError) as refusal:
+        await bridge(router, lyria_model)
+
+    assert refusal.value.status_code == 400
+    assert f"{lyria_model} returns audio, which {endpoint} cannot carry" in str(refusal.value)
+    assert upstream.call_count == 0
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("bridge", ROUTER_SURFACES)
+@pytest.mark.parametrize("model", (UNLISTED_GEMINI_MODEL, "gemini/litellm-test-lyria-cover"))
+async def test_gemini_model_missing_from_the_cost_map_reaches_upstream_behind_a_wildcard(
+    respx_mock: respx.MockRouter, bridge: RouterBridge, model: str
+) -> None:
+    upstream: Final = _upstream(respx_mock, GEMINI_API, SUNG_REPLY)
+    router: Final = _router_serving("gemini/*", {})
+
+    reply: Final = await bridge(router, model)
 
     assert upstream.call_count == 1
     assert "La la la" in str(reply)

@@ -1173,6 +1173,10 @@ def is_gemini_tts_model(model: str) -> bool:
     return "gemini" in model_name and "tts" in model_name
 
 
+def is_gemini_lyria_model(model: str) -> bool:
+    return model.rsplit("/", 1)[-1].lower().startswith("lyria-")
+
+
 _ASYNC_CALL_FLAGS: Final = (
     "aembedding",
     "atext_completion",
