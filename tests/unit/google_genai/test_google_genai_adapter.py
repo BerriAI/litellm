@@ -1264,6 +1264,7 @@ async def test_google_generate_content_with_openai():
             safetySettings=[
                 {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "OFF"}
             ],
+            litellm_call_id="outer-call",
         )
 
         # Print the request args sent to litellm.completion
@@ -1284,8 +1285,9 @@ async def test_google_generate_content_with_openai():
         passed_fields = passed_fields - set(GenericLiteLLMParams.model_fields.keys())
         # extra_headers is now explicitly passed through for providers that need custom headers
         assert passed_fields == set(
-            ["model", "messages", "extra_headers"]
-        ), f"Expected model, messages, and extra_headers to be passed through, got {passed_fields}"
+            ["model", "messages", "extra_headers", "litellm_call_id"]
+        ), f"Expected model, messages, extra_headers, and litellm_call_id to be passed through, got {passed_fields}"
+        assert call_kwargs["litellm_call_id"] == "outer-call"
 
 
 def test_validate_environment_sets_x_goog_api_key():

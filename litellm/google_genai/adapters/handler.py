@@ -97,6 +97,8 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
+            if "litellm_call_id" in extra_kwargs:
+                completion_kwargs["litellm_call_id"] = extra_kwargs["litellm_call_id"]
 
         if isinstance(custom_logging_obj, LiteLLMLoggingObj):
             completion_kwargs["litellm_logging_obj"] = custom_logging_obj

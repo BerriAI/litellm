@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache, partial
 from itertools import accumulate, chain, product
 from types import MappingProxyType
-from typing import Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, SupportsFloat, SupportsIndex, SupportsInt, TypeAlias, cast
 
 from fastapi import HTTPException, Request, status
 from pydantic import ConfigDict, TypeAdapter
@@ -107,6 +107,9 @@ from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
 from litellm.types.router import DeploymentPricing, DeploymentTypedDict, ModelGroupInfo
 from litellm.types.utils import CallTypes, LlmProviders
 from litellm.utils import ProviderConfigManager
+
+if TYPE_CHECKING:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import RequestedOutputs
 
 
 @dataclass
@@ -318,8 +321,11 @@ async def reserve_budget_for_request(
     if not counters:
         return None
 
-    sent_bodies: Final = _sent_generate_content_bodies(
+    reachable_bodies: Final = _sent_generate_content_bodies(
         _sent_responses_body(_WINDOW_OBJECT.validate_python(request_body), route), route
+    )
+    sent_bodies: Final = await _with_outputs_a_reachable_route_returns(
+        reachable_bodies, request_body, route, model, llm_router, valid_token, prisma_client, proxy_logging_obj
     )
     estimates: Final = await asyncio.gather(
         *(
@@ -375,6 +381,65 @@ def _sent_generate_content_bodies(request_body: Mapping[str, object], route: str
         {key: value for key, value in request_body.items() if key != "extra_body"},
         {**{key: value for key, value in request_body.items() if key not in replaced}, **extra_body},
     )
+
+
+async def _with_outputs_a_reachable_route_returns(
+    reachable_bodies: Sequence[Mapping[str, object]],
+    request_body: Mapping[str, object],
+    route: str,
+    model: object,
+    llm_router: Router | None,
+    valid_token: UserAPIKeyAuth,
+    prisma_client: PrismaClient | None,
+    proxy_logging_obj: ProxyLogging,
+) -> tuple[Mapping[str, object], ...]:
+    outputs: Final = _asked_outputs(reachable_bodies, route)
+    if outputs is None or llm_router is None or not isinstance(model, str):
+        return tuple(reachable_bodies)
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import resolve_returned_outputs
+    from litellm.proxy.proxy_server import proxy_config
+
+    router_settings: Final = await proxy_config.get_hierarchical_router_settings(
+        user_api_key_dict=valid_token, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
+    )
+    routed: Final = (
+        request_body if router_settings is None else {**request_body, "router_settings_override": router_settings}
+    )
+    if resolve_returned_outputs(llm_router, model, routed, valid_token.team_id, outputs):
+        return tuple(reachable_bodies)
+    return tuple(_with_one_output(body, outputs) for body in reachable_bodies)
+
+
+def _asked_outputs(reachable_bodies: Sequence[Mapping[str, object]], route: str) -> RequestedOutputs | None:
+    match _output_cap_surface(route, reachable_bodies[0]):
+        case "generate_content":
+            asked: Final = (_gemini_config_values(body, _GEMINI_CANDIDATE_COUNT_FIELDS) for body in reachable_bodies)
+            return "candidates" if (_largest_int(chain.from_iterable(asked)) or 1) > 1 else None
+        case "completion":
+            return "choices" if (_largest_int(body.get("n") for body in reachable_bodies) or 1) > 1 else None
+        case _:
+            return None
+
+
+def _with_one_output(request_body: Mapping[str, object], outputs: RequestedOutputs) -> Mapping[str, object]:
+    match outputs:
+        case "choices":
+            return {**request_body, "n": 1}
+        case "candidates":
+            return _with_one_genai_candidate(request_body)
+
+
+def _with_one_genai_candidate(request_body: Mapping[str, object]) -> Mapping[str, object]:
+    configs: Final = (
+        (field, config) for field in GOOGLE_GENAI_CONFIG_FIELDS if (config := as_str_mapping(request_body.get(field)))
+    )
+    return {
+        **request_body,
+        **{
+            field: {**config, **dict.fromkeys((key for key in _GEMINI_CANDIDATE_COUNT_FIELDS if key in config), 1)}
+            for field, config in configs
+        },
+    }
 
 
 @dataclass(frozen=True, slots=True)

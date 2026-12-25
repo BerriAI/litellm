@@ -1023,6 +1023,77 @@ def test_a_gemini_candidate_count_reserves_each_candidates_output(field: str) ->
     assert reserved(3) - reserved(1) == pytest.approx(2 * 64 * _gemini_output_rate())
 
 
+def _many_outputs_body(model: str, route: str, count: int) -> dict[str, object]:
+    if route.endswith(":generateContent"):
+        return {**GEMINI_QUESTION, "model": model, "generationConfig": {"maxOutputTokens": 64, "candidateCount": count}}
+    return {"model": model, "messages": ANTHROPIC_MESSAGES, "max_tokens": 64, "n": count}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["generate_content", "chat"])
+@pytest.mark.parametrize(
+    ("model", "fallback", "returned_outputs"),
+    [
+        pytest.param("claude-group", None, 1, id="claude"),
+        pytest.param("gemini-group", None, 3, id="gemini"),
+        pytest.param("claude-group", "router", 3, id="claude-with-router-fallback"),
+        pytest.param("claude-group", "request", 3, id="claude-with-request-fallback"),
+        pytest.param("claude-group", "key_settings", 3, id="claude-with-key-fallback"),
+    ],
+)
+async def test_a_budget_hold_counts_only_the_outputs_a_reachable_route_returns(
+    spend_counter_store: SpendCounterStore,
+    monkeypatch: pytest.MonkeyPatch,
+    shape: str,
+    model: str,
+    fallback: str | None,
+    returned_outputs: int,
+) -> None:
+    prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-group",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k", **prices},
+            },
+            {"model_name": "gemini-group", "litellm_params": {"model": "vertex_ai/gemini-3.8-flash", **prices}},
+        ],
+        fallbacks=[{"claude-group": ["gemini-group"]}] if fallback == "router" else None,
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    token: Final = _budgeted_token().model_copy(
+        update={"router_settings": {"fallbacks": [{"claude-group": ["gemini-group"]}]}}
+        if fallback == "key_settings"
+        else {}
+    )
+    route: Final = f"/v1beta/models/{model}:generateContent" if shape == "generate_content" else "/v1/chat/completions"
+
+    async def reserved(count: int) -> float:
+        result: Final = await reserve_budget_for_request(
+            request_body={
+                **_many_outputs_body(model, route, count),
+                **({"fallbacks": ["gemini-group"]} if fallback == "request" else {}),
+            },
+            route=route,
+            llm_router=router,
+            valid_token=token,
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+        assert result is not None
+        await reconcile_budget_reservation(result, actual_cost=0.0)
+        return result["reserved_cost"]
+
+    one_output: Final = await reserved(1)
+    one_more_output: Final = await reserved(2) - one_output
+
+    assert await reserved(3) - one_output == pytest.approx((returned_outputs - 1) * one_more_output)
+    assert (one_more_output > 0) is (returned_outputs > 1)
+
+
 @pytest.mark.parametrize(
     "cached_content",
     [

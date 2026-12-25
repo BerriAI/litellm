@@ -30,6 +30,7 @@ from typing import Any, Final
 
 import httpx
 import pytest
+import respx
 import soundfile as sf
 from fastapi import HTTPException
 from PIL import Image
@@ -38,6 +39,7 @@ import litellm
 from litellm import Router, get_model_info, token_counter
 from litellm.caching.caching import DualCache
 from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.ptu_shares import PTUTeamCeiling
 from litellm.llms.custom_llm import CustomLLM
 from litellm.litellm_core_utils.token_counter import UnsupportedContentTypeError, estimate_image_tokens
@@ -47,7 +49,8 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     PROJECT_ITPM_DESCRIPTOR_KEY,
     _request_stash,
     atomic_check_and_increment_by_n,
-    resolve_genai_candidates,
+    group_returns_every_output,
+    resolve_returned_outputs,
 )
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.redis.stores.rate_limits import CounterIncrement, RateLimitScope
@@ -958,7 +961,7 @@ async def test_generate_content_reserves_only_the_candidates_its_deployments_ret
     cache: Final = DualCache()
     handler: Final = RateLimitHandler(
         internal_usage_cache=InternalUsageCache(cache),
-        genai_candidates_resolver=partial(resolve_genai_candidates, router),
+        returned_outputs_resolver=partial(resolve_returned_outputs, router),
     )
     image_parts: Final = (
         [{"inline_data": {"mime_type": "image/png", "data": _quota_media_payload("image", compressed=True)}}]
@@ -997,8 +1000,144 @@ async def test_generate_content_reserves_only_the_candidates_its_deployments_ret
 def test_a_model_no_deployment_lists_is_judged_by_its_own_route(model: str, returns_every_candidate: bool) -> None:
     router: Final = Router(model_list=[{"model_name": "other-group", "litellm_params": {"model": "openai/gpt-5.5"}}])
 
-    assert resolve_genai_candidates(router, model, None) is returns_every_candidate
-    assert resolve_genai_candidates(None, model, None) is True
+    assert resolve_returned_outputs(router, model, {"model": model}, None, "candidates") is returns_every_candidate
+    assert resolve_returned_outputs(None, model, {"model": model}, None, "candidates") is True
+    assert group_returns_every_output(None, model, None, "candidates") is True
+
+
+_CLAUDE: Final = {"litellm_params": {"model": "anthropic/claude-haiku-5-5"}}
+_GEMINI: Final = {"litellm_params": {"model": "vertex_ai/gemini-3.8-flash"}}
+
+
+async def _reserved_output_candidates(router: Router, model: str, request: Mapping[str, object]) -> int:
+    cache: Final = DualCache()
+    handler: Final = RateLimitHandler(
+        internal_usage_cache=InternalUsageCache(cache),
+        returned_outputs_resolver=partial(resolve_returned_outputs, router),
+    )
+    contents: Final = [{"role": "user", "parts": [{"text": "Hello"}]}]
+    input_tokens, _ = estimate_input_and_output_tokens(handler, {"model": model, "contents": contents}, "agenerate_content")
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-genai-fallbacks"), tpm_limit=1_000_000),
+        cache=cache,
+        data={"model": model, "contents": contents, "config": {"maxOutputTokens": 50, "candidateCount": 3}, **request},
+        call_type="agenerate_content",
+    )
+    stash: Final = get_request_stash()
+    assert stash is not None
+    return (stash.reserved_tokens - input_tokens) // 50
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_fields", "returned_candidates"),
+    [
+        pytest.param({}, {}, 1, id="no-fallbacks"),
+        pytest.param({"fallbacks": [{"claude-genai": ["gemini-genai"]}]}, {}, 3, id="router-fallbacks"),
+        pytest.param({"default_fallbacks": ["gemini-genai"]}, {}, 3, id="default-fallbacks"),
+        pytest.param({"context_window_fallbacks": [{"claude-genai": ["gemini-genai"]}]}, {}, 3, id="context-window"),
+        pytest.param({"content_policy_fallbacks": [{"claude-genai": ["gemini-genai"]}]}, {}, 3, id="content-policy"),
+        pytest.param(
+            {"fallbacks": [{"claude-genai": ["claude-backup"]}, {"claude-backup": ["gemini-genai"]}]},
+            {},
+            3,
+            id="fallback-of-a-fallback",
+        ),
+        pytest.param({"fallbacks": [{"claude-genai": ["claude-backup"]}]}, {}, 1, id="claude-fallback"),
+        pytest.param({}, {"fallbacks": ["gemini-genai"]}, 3, id="request-model-list"),
+        pytest.param({}, {"fallbacks": [{"model": "gemini-genai"}]}, 3, id="request-model-entries"),
+        pytest.param({}, {"fallbacks": [{"claude-genai": ["gemini-genai"]}]}, 3, id="request-fallbacks"),
+        pytest.param(
+            {}, {"router_settings_override": {"fallbacks": [{"claude-genai": ["gemini-genai"]}]}}, 3, id="key-settings"
+        ),
+        pytest.param(
+            {"fallbacks": [{"claude-genai": ["gemini-genai"]}]}, {"disable_fallbacks": True}, 1, id="fallbacks-disabled"
+        ),
+    ],
+)
+async def test_generate_content_reserves_every_candidate_a_fallback_can_return(
+    router_settings: Mapping[str, object], request_fields: Mapping[str, object], returned_candidates: int
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "claude-genai", **_CLAUDE},
+            {"model_name": "claude-backup", **_CLAUDE},
+            {"model_name": "gemini-genai", **_GEMINI},
+        ],
+        **router_settings,
+    )
+
+    assert await _reserved_output_candidates(router, "claude-genai", request_fields) == returned_candidates
+
+
+_OPENAI: Final = {"litellm_params": {"model": "openai/gpt-5.5", "api_key": "k"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["acompletion", "atext_completion"])
+@pytest.mark.parametrize(
+    ("deployments", "router_settings", "returned_choices"),
+    [
+        pytest.param((_CLAUDE,), {}, 1, id="anthropic"),
+        pytest.param(({"litellm_params": {"model": "bedrock/anthropic.claude-haiku-5-5"}},), {}, 1, id="bedrock-claude"),
+        pytest.param((_OPENAI,), {}, 3, id="openai"),
+        pytest.param((_GEMINI,), {}, 3, id="vertex-gemini"),
+        pytest.param((_CLAUDE, _OPENAI), {}, 3, id="mixed"),
+        pytest.param((_CLAUDE,), {"fallbacks": [{"chat-group": ["openai-backup"]}]}, 3, id="openai-fallback"),
+    ],
+)
+async def test_chat_n_reserves_only_the_choices_its_deployments_return(
+    call_type: str,
+    deployments: tuple[Mapping[str, object], ...],
+    router_settings: Mapping[str, object],
+    returned_choices: int,
+) -> None:
+    router: Final = Router(
+        model_list=[
+            *({"model_name": "chat-group", **deployment} for deployment in deployments),
+            {"model_name": "openai-backup", **_OPENAI},
+        ],
+        **router_settings,
+    )
+    cache: Final = DualCache()
+    handler: Final = RateLimitHandler(
+        internal_usage_cache=InternalUsageCache(cache),
+        returned_outputs_resolver=partial(resolve_returned_outputs, router),
+    )
+    prompt: Final = (
+        {"messages": [{"role": "user", "content": "Hello"}]} if call_type == "acompletion" else {"prompt": "Hello"}
+    )
+    input_tokens, _ = estimate_input_and_output_tokens(handler, {"model": "chat-group", **prompt}, call_type)
+    data: Final = {"model": "chat-group", **prompt, "max_tokens": 50, "n": 3}
+
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-chat-choices"), tpm_limit=1_000_000),
+        cache=cache,
+        data=data,
+        call_type=call_type,
+    )
+
+    stash: Final = get_request_stash()
+    assert stash is not None
+    assert stash.reserved_tokens == input_tokens + 50 * returned_choices
+    assert data["n"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_id", "returned_candidates"), [("claude-deployment", 1), ("gemini-deployment", 3)]
+)
+async def test_generate_content_naming_a_deployment_reserves_the_candidates_that_deployment_returns(
+    deployment_id: str, returned_candidates: int
+) -> None:
+    router: Final = Router(
+        model_list=[
+            {"model_name": "mixed-genai", **_CLAUDE, "model_info": {"id": "claude-deployment"}},
+            {"model_name": "mixed-genai", **_GEMINI, "model_info": {"id": "gemini-deployment"}},
+        ]
+    )
+
+    assert await _reserved_output_candidates(router, deployment_id, {}) == returned_candidates
 
 
 @pytest.mark.asyncio
@@ -3119,3 +3258,102 @@ async def test_single_anthropic_image_exceeds_tight_quota_with_explicit_output_c
             call_type="anthropic_messages",
         )
     assert error.value.status_code == 429
+
+
+_BRIDGED_USAGE: Final = MappingProxyType({"input_tokens": 20, "output_tokens": 6})
+_BRIDGED_MESSAGE: Final = MappingProxyType(
+    {
+        "id": "msg_bridged",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "Hi"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": dict(_BRIDGED_USAGE),
+    }
+)
+_BRIDGED_SSE: Final = "".join(
+    f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
+    for event in (
+        {
+            "type": "message_start",
+            "message": {
+                **_BRIDGED_MESSAGE,
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": _BRIDGED_USAGE["input_tokens"], "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+            "usage": {"output_tokens": _BRIDGED_USAGE["output_tokens"]},
+        },
+        {"type": "message_stop"},
+    )
+)
+
+
+class _SuccessLogged(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: object, response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["agenerate_content", "agenerate_content_stream"])
+async def test_generate_content_bridged_to_chat_completions_settles_its_hold_to_the_tokens_used(
+    rate_limiter, monkeypatch: pytest.MonkeyPatch, call_type: str
+) -> None:
+    handler, cache = rate_limiter
+    logged: Final = _SuccessLogged()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [handler, logged])
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-bridged-settle"), tpm_limit=2000)
+    contents: Final = [{"role": "user", "parts": [{"text": "Hello"}]}]
+    config: Final = {"maxOutputTokens": 800}
+    await handler.async_pre_call_hook(
+        user_api_key_dict=auth,
+        cache=cache,
+        data={
+            "model": "anthropic/claude-haiku-5-5",
+            "contents": contents,
+            "generationConfig": config,
+            "litellm_call_id": "bridged-settle",
+        },
+        call_type=call_type,
+    )
+    stash: Final = get_request_stash()
+    assert stash is not None and stash.reserved_tokens > 800
+    counters: Final = tuple(RateLimitScope(*scope).counter("tokens") for scope in sorted(stash.reserved_scopes))
+
+    with respx.mock() as upstream:
+        upstream.post("http://upstream.test/v1/messages").mock(
+            return_value=httpx.Response(200, text=_BRIDGED_SSE, headers={"content-type": "text/event-stream"})
+            if call_type == "agenerate_content_stream"
+            else httpx.Response(200, json=dict(_BRIDGED_MESSAGE))
+        )
+        response: Final = await getattr(litellm.google_genai, call_type)(
+            model="anthropic/claude-haiku-5-5",
+            contents=contents,
+            config=config,
+            api_base="http://upstream.test",
+            api_key="k",
+            litellm_call_id="bridged-settle",
+            metadata={"user_api_key_hash": auth.api_key},
+        )
+        if call_type == "agenerate_content_stream":
+            assert [chunk async for chunk in response]
+    await asyncio.wait_for(logged.logged.wait(), timeout=5)
+
+    used: Final = _BRIDGED_USAGE["input_tokens"] + _BRIDGED_USAGE["output_tokens"]
+    assert [float(value or 0) for value in handler.rate_limits.local(counters)] == [used] * len(counters)
