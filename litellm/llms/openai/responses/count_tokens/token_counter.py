@@ -300,8 +300,28 @@ def _inference_roles(
 _BRIDGED_CHAT_ROLES: Final = frozenset({"system", "developer", "user", "assistant", "tool"})
 
 
+def _chat_response_text(
+    chat_params: Mapping[str, JsonValue], *, sent_on_chat_completions: bool
+) -> Mapping[str, object] | None:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    response_format: Final = chat_params.get("response_format")
+    bridged: Final = LiteLLMResponsesTransformationHandler().transform_response_format_to_text_format(response_format)
+    bridged_format: Final = None if bridged is None else bridged.get("format")
+    json_schema: Final = as_str_mapping((as_str_mapping(response_format) or {}).get("json_schema")) or {}
+    description: Final = json_schema.get("description")
+    if bridged_format is None or not sent_on_chat_completions or not isinstance(description, str):
+        return bridged
+    return {"format": {**bridged_format, "description": description}}
+
+
 def _lenient_chat_request_parts(
-    messages: Sequence[AllMessageValues], system: object, tools: Sequence[Mapping[str, object]] | None
+    messages: Sequence[AllMessageValues],
+    system: object,
+    tools: Sequence[Mapping[str, object]] | None,
+    text: Mapping[str, object] | None,
 ) -> ResponsesCountRequestParts:
     input_items, instructions = OpenAICountTokensConfig.messages_to_responses_input(
         [dict(message) for message in messages]
@@ -310,6 +330,7 @@ def _lenient_chat_request_parts(
         input_items,
         instructions if instructions is not None else LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system),
         tools,
+        text,
     )
 
 
@@ -319,6 +340,7 @@ def _bridged_chat_request_parts(
     system: object,
     tools: Sequence[Mapping[str, object]] | None,
     request_params: Mapping[str, object],
+    text: Mapping[str, object] | None,
 ) -> ResponsesCountRequestParts:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         LiteLLMResponsesTransformationHandler,
@@ -327,7 +349,7 @@ def _bridged_chat_request_parts(
     from litellm.utils import cleanup_none_field_in_message
 
     if any(message["role"] not in _BRIDGED_CHAT_ROLES for message in messages):
-        return _lenient_chat_request_parts(messages, system, tools)
+        return _lenient_chat_request_parts(messages, system, tools, text)
     sent_messages: Final = (
         structured_messages_from_response([cleanup_none_field_in_message(message) for message in messages]) or messages
     )
@@ -343,12 +365,13 @@ def _bridged_chat_request_parts(
             )
         )
     except ValueError:
-        return _lenient_chat_request_parts(messages, system, tools)
+        return _lenient_chat_request_parts(messages, system, tools, text)
     sends_system: Final = any(message["role"] in ("system", "developer") for message in messages)
     return OpenAICountTokensConfig.count_request_parts(
         input_items,
         instructions if sends_system else LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system),
         tools,
+        text,
     )
 
 
@@ -428,7 +451,14 @@ class OpenAITokenCounter(BaseTokenCounter):
             ):
                 return _sent_request_parts(
                     _chat_bridge_request_parts(
-                        _bridged_chat_request_parts(model_to_use, chat_messages, system, tools, request_params),
+                        _bridged_chat_request_parts(
+                            model_to_use,
+                            chat_messages,
+                            system,
+                            tools,
+                            request_params,
+                            _chat_response_text(chat_params, sent_on_chat_completions=False),
+                        ),
                         request_params,
                         True,
                     ),
@@ -441,7 +471,10 @@ class OpenAITokenCounter(BaseTokenCounter):
                 fallback_instructions: Final = LiteLLMAnthropicToResponsesAPIAdapter.system_instructions(system)
                 return _sent_request_parts(
                     OpenAICountTokensConfig.count_request_parts(
-                        input_items, instructions if instructions is not None else fallback_instructions, tools
+                        input_items,
+                        instructions if instructions is not None else fallback_instructions,
+                        tools,
+                        _chat_response_text(chat_params, sent_on_chat_completions=True),
                     ),
                     keeps_instructions=True,
                 )
