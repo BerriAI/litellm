@@ -67,22 +67,25 @@ def _mark_failure_logged_by_inner_completion(adapter_kwargs: Mapping[str, object
         outer_logging_obj.mark_logging_complete(event_type="async_failure")
 
 
-def _proxy_request_fields(extra_kwargs: Mapping[str, object]) -> frozenset[str]:
+_ABSENT: Final = object()
+
+
+def _caller_request_fields(extra_kwargs: Mapping[str, object]) -> Mapping[str, object]:
     proxy_request: Final = object_mapping(extra_kwargs.get("proxy_server_request"))
     body: Final = object_mapping(proxy_request.get("body")) if proxy_request is not None else None
-    return frozenset(body) if body is not None else frozenset()
+    return body if body is not None else {}
 
 
 def _provider_specific_params(
     extra_kwargs: Mapping[str, object], translated: Mapping[str, object]
 ) -> Mapping[str, object]:
-    kept_out: Final = (
-        _GENERATE_CONTENT_ONLY_KWARGS
-        | ROUTER_ONLY_CALL_KWARGS
-        | _proxy_request_fields(extra_kwargs)
-        | translated.keys()
-    )
-    return {key: value for key, value in get_non_default_completion_params(extra_kwargs).items() if key not in kept_out}
+    kept_out: Final = _GENERATE_CONTENT_ONLY_KWARGS | ROUTER_ONLY_CALL_KWARGS | translated.keys()
+    caller_fields: Final = _caller_request_fields(extra_kwargs)
+    return {
+        key: value
+        for key, value in get_non_default_completion_params(extra_kwargs).items()
+        if key not in kept_out and caller_fields.get(key, _ABSENT) != value
+    }
 
 
 def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsParam | None:

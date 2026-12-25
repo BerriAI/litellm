@@ -930,3 +930,42 @@ async def test_generate_content_through_the_proxy_sends_deployment_params_but_no
     assert body["repetition_penalty"] == 1.1
     assert body.keys().isdisjoint({"system", "unknown_field", "top_k"})
     assert body["messages"] == [{"role": "user", "content": "Hello"}]
+
+
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/qaprofile"
+
+
+@pytest.mark.asyncio
+async def test_generate_content_through_the_router_keeps_the_deployment_model_id_over_the_callers(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "<AWS_ACCESS_KEY_ID>")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "<AWS_SECRET_ACCESS_KEY>")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "profiled",
+                "litellm_params": {
+                    "model": "bedrock/converse/us.anthropic.claude-haiku-5-5",
+                    "aws_region_name": "us-east-1",
+                    "model_id": _PROFILE_ARN,
+                },
+            }
+        ]
+    )
+    caller_body: Final = {
+        "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+        "model_id": "us.anthropic.claude-haiku-5-5",
+    }
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(
+            url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.+/converse"
+        ).mock(return_value=httpx.Response(200, json=_CONVERSE_BODY))
+        await router.agenerate_content(
+            model="profiled",
+            proxy_server_request={"url": "http://proxy.test", "method": "POST", "body": caller_body},
+            **caller_body,
+        )
+
+    assert "application-inference-profile" in route.calls.last.request.url.path
