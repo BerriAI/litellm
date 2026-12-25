@@ -74,7 +74,7 @@ _COUNTED_SHARE_OF_CONTEXT_WINDOW: Final = 0.5
 
 
 def _streams_thinking(model: str, kwargs: Mapping[str, object]) -> bool:
-    # TODO(#57426): stub these requests' tool results too once a streamed read-back hands the client one
+    # TODO(#57426): offer the retrieval tool on these requests too once a streamed read-back hands the client one
     # response's thinking, since today the client's replay of the merged message answers 400 on the next turn.
     if kwargs.get("stream") is not True:
         return False
@@ -210,7 +210,9 @@ class CompressionInterceptionLogger(CustomLogger):
 
         self._prune_expired_cache()
 
-        retrieval_available: Final = self._route_answers_retrieval(model, kwargs)
+        retrieval_available: Final = self._route_answers_retrieval(model, kwargs) and not _streams_thinking(
+            model, kwargs
+        )
         compressed: Final = await asyncify(compress)(
             messages=messages,
             model=model,
@@ -223,7 +225,6 @@ class CompressionInterceptionLogger(CustomLogger):
             base_model=base_model if isinstance(base_model, str) else None,
             thinking_block_binding=thinking_block_binding if isinstance(thinking_block_binding, bool) else None,
             retrieval_available=retrieval_available,
-            stub_tool_results=not _streams_thinking(model, kwargs),
             read_back_past_tokens=_read_back_past_tokens(model, model_info, self.compression_trigger),
         )
 

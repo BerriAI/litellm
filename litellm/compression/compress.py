@@ -679,7 +679,6 @@ def compress(
     base_model: str | None = None,
     thinking_block_binding: bool | None = None,
     retrieval_available: bool = True,
-    stub_tool_results: bool = True,
     read_back_past_tokens: int | None = None,
 ) -> CompressedResult:
     """
@@ -720,12 +719,9 @@ def compress(
             for the stubs. Pass ``False`` when nothing will, so a tool exchange left out of
             the budget is sent whole, a left-out message is cut to a short excerpt, and no
             retrieval tool is returned.
-        stub_tool_results: Whether a tool exchange left out of the budget may have its
-            results swapped for read-back stubs. Pass ``False`` to send it whole while
-            other messages still get stubs.
         read_back_past_tokens: A request over this many tokens gets read-back stubs for
-            its messages, tool results, and image results whatever the two flags above say,
-            since sending them whole could overflow the model's context window.
+            its messages, tool results, and image results even with ``retrieval_available``
+            off, since sending them whole could overflow the model's context window.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -746,7 +742,6 @@ def compress(
     )
     past_read_back_threshold: Final = read_back_past_tokens is not None and original_tokens > read_back_past_tokens
     stubs_read_back: Final = retrieval_available or past_read_back_threshold
-    stubs_tool_results: Final = (stub_tool_results and stubs_read_back) or past_read_back_threshold
 
     # Pass through if below trigger
     if original_tokens <= compression_trigger:
@@ -783,7 +778,6 @@ def compress(
                 custom_llm_provider=custom_llm_provider,
                 base_model=base_model,
                 retrieval_available=retrieval_available,
-                stub_tool_results=stub_tool_results,
                 read_back_past_tokens=read_back_past_tokens,
             )
 
@@ -845,7 +839,7 @@ def compress(
                 kept_indices.update(span)
 
     stubbed_tool_results: Final = _stub_every_tool_result(
-        original_messages, tool_exchange_spans, stubs_tool_results, stubs_unreadable=past_read_back_threshold
+        original_messages, tool_exchange_spans, stubs_read_back, stubs_unreadable=past_read_back_threshold
     )
     tool_exchange_costs: Final = tuple(
         (0, 0)

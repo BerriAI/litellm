@@ -521,32 +521,6 @@ def test_a_left_out_server_tool_turn_keeps_its_call(server_call: dict[str, objec
     assert result["messages"][1] == server_turn
 
 
-def test_tool_results_kept_whole_still_let_other_messages_become_read_back_stubs() -> None:
-    tool_call, tool_result = _tool_exchange("toolu_1", "read_log", "Disk usage climbed past 90 percent.\n" * 300)
-    notes: Final = "Here are my packing notes:\n" + "socks, shirts, chargers\n" * 400
-    messages: Final = [
-        {"role": "user", "content": "Check the server."},
-        tool_call,
-        tool_result,
-        {"role": "assistant", "content": "The disk is nearly full."},
-        {"role": "user", "content": notes},
-        {"role": "assistant", "content": "Noted."},
-        {"role": "user", "content": "Summarize this log:\n" + "worker restarted cleanly\n" * 1500},
-    ]
-
-    result: Final = compress(
-        messages,
-        model="gpt-4o",
-        call_type=CallTypes.anthropic_messages,
-        compression_trigger=1000,
-        compression_target=300,
-        stub_tool_results=False,
-    )
-
-    assert result["messages"][1:3] == [tool_call, tool_result]
-    assert notes in result["cache"].values()
-
-
 def test_a_request_past_the_read_back_threshold_stubs_image_results_too() -> None:
     screenshot_call, screenshot_result = _tool_exchange(
         "toolu_1",

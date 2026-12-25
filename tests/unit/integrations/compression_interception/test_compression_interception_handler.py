@@ -915,10 +915,10 @@ _KNOWN_WINDOW: Final = {"max_input_tokens": 1_000_000}
         ({"model": "openai/gpt-5.5", "model_info": _KNOWN_WINDOW}, False, False),
         ({"model": "gemini/gemini-3-pro", "model_info": _KNOWN_WINDOW}, False, False),
         ({"model": "openai/my-company-finetune"}, True, True),
-        ({"model": "anthropic/claude-haiku-5-5", "stream": True}, True, False),
+        ({"model": "anthropic/claude-haiku-5-5", "stream": True}, False, False),
         (
             {"model": "anthropic/claude-haiku-5-5", "stream": True, "thinking": {"type": "enabled", "budget_tokens": 2048}},
-            True,
+            False,
             False,
         ),
         ({"model": "anthropic/claude-haiku-5-5", "stream": True, "thinking": {"type": "disabled"}}, True, True),
@@ -944,7 +944,7 @@ async def test_a_streamed_request_reads_stubs_back_unless_its_model_thinks_by_de
         {"model": "anthropic/claude-haiku-4-5", "stream": True}
     )
 
-    assert offers_retrieval is True
+    assert offers_retrieval is not thinks_by_default
     assert (sent_result != _WEATHER_REPORT) is not thinks_by_default
 
 
