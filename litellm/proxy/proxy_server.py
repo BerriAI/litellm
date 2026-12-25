@@ -6447,7 +6447,10 @@ def _value_at_start(reference: str, resolved: object, environment_at_start: Mapp
     if not _is_missing(resolved) or secret_manager_would_be_consulted(reference):
         return resolved
     at_start: Final = environment_at_start.get(reference.removeprefix("os.environ/"))
-    return resolved if _is_missing(at_start) else at_start
+    if _is_missing(at_start):
+        return resolved
+    as_bool: Final = str_to_bool(at_start)
+    return at_start if as_bool is None else as_bool
 
 
 def _is_env_reference(value: object) -> bool:
@@ -6858,6 +6861,7 @@ class ProxyConfig:
         self.claude_code_gateway: ClaudeCodeGatewaySettings = ClaudeCodeGatewaySettings()
         self.config: Mapping[str, object] = MappingProxyType({})
         self._loaded_config_model_ids: Mapping[str, str] = MappingProxyType({})
+        self._config_model_ids_held_by_db_rows: frozenset[str] = frozenset()
         self._explicit_config_model_fingerprints: Mapping[str, str] = MappingProxyType({})
         self._loaded_raw_config_model_fingerprints: Mapping[str, str | None] = MappingProxyType({})
         self.exact_cache_scope: ExactCacheScope = ExactCacheScope.KEY
@@ -8991,6 +8995,7 @@ class ProxyConfig:
         )
         fingerprints: Final = tuple(map(_explicit_config_model_fingerprint, entries))
         loaded_fingerprints: Final = self._explicit_config_model_fingerprints
+        released_ids: Final = self._config_model_ids_held_by_db_rows - db_model_ids
         with model_cost_registration_batch():
             shared_ids: Final = _ids_loaded_twice(loaded_ids) | _ids_loaded_twice(
                 tuple(pair[0] for pair in fingerprints if pair is not None)
@@ -8999,7 +9004,7 @@ class ProxyConfig:
                 [
                     fingerprint
                     async for fingerprint in self._served_explicit_id_fingerprints(
-                        entries, raw_entries, fingerprints, db_model_ids, shared_ids
+                        entries, raw_entries, fingerprints, db_model_ids, shared_ids, released_ids
                     )
                 ]
             )
@@ -9012,10 +9017,15 @@ class ProxyConfig:
                     if loaded_id is None or loaded_id in db_model_ids
                     else _kept_shared_config_model_id(entry, loaded_id)
                     if loaded_id in shared_ids
-                    else await self._served_config_model_id(entry, raw_entry, loaded_id, still_served_ids, db_model_ids)
+                    else await self._served_config_model_id(
+                        entry, raw_entry, loaded_id, still_served_ids, db_model_ids, released_ids
+                    )
                     for entry, raw_entry, loaded_id in zip(entries, raw_entries, loaded_ids)
                 ]
             )
+        self._config_model_ids_held_by_db_rows = db_model_ids & (
+            _ids_of(loaded_ids) | _ids_of(pair[0] for pair in fingerprints if pair is not None)
+        )
         self._loaded_config_model_ids = MappingProxyType(
             {
                 key: served_id
@@ -9036,6 +9046,7 @@ class ProxyConfig:
         fingerprints: Sequence[tuple[str, str] | None],
         db_model_ids: frozenset[str],
         shared_ids: frozenset[str],
+        released_ids: frozenset[str],
     ) -> AsyncIterator[tuple[str, str]]:
         served_entry_index: Final = {pair[0]: index for index, pair in enumerate(fingerprints) if pair is not None}
         for index, (entry, raw_entry, fingerprinted) in enumerate(zip(entries, raw_entries, fingerprints)):
@@ -9050,14 +9061,22 @@ class ProxyConfig:
                     else _kept_config_model_fingerprint(entry, fingerprint, loaded_fingerprint)
                     if model_id in shared_ids
                     else await self._served_explicit_id_fingerprint(
-                        entry, raw_entry, model_id, fingerprint, loaded_fingerprint
+                        entry, raw_entry, model_id, fingerprint, loaded_fingerprint, model_id in released_ids
                     ),
                 )
 
     async def _served_explicit_id_fingerprint(
-        self, entry: object, raw_entry: object, model_id: str, fingerprint: str, loaded_fingerprint: str
+        self,
+        entry: object,
+        raw_entry: object,
+        model_id: str,
+        fingerprint: str,
+        loaded_fingerprint: str,
+        released_by_a_db_row: bool,
     ) -> str:
-        if fingerprint == loaded_fingerprint or self._config_entry_edited(raw_entry, model_id):
+        if (fingerprint == loaded_fingerprint and not released_by_a_db_row) or self._config_entry_edited(
+            raw_entry, model_id
+        ):
             return loaded_fingerprint
         rebuilt: Final = self._rebuild_config_model(entry, raw_entry, served_id=model_id, model_id=model_id)
         await asyncio.sleep(0)
@@ -9073,9 +9092,12 @@ class ProxyConfig:
         loaded_id: str,
         still_served_ids: frozenset[str],
         db_model_ids: frozenset[str],
+        released_ids: frozenset[str],
     ) -> str:
         current_id: Final = _config_model_id(entry)
-        if current_id is None or current_id == loaded_id or llm_router is None:
+        if current_id is None or llm_router is None:
+            return loaded_id
+        if current_id == loaded_id and loaded_id not in released_ids:
             return loaded_id
         if current_id in db_model_ids:
             if loaded_id not in still_served_ids:

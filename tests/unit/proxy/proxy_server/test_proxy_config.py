@@ -507,6 +507,27 @@ async def test_a_db_model_saved_under_a_config_model_id_keeps_overriding_it_afte
     assert _served_models(registry, "azure-chat") == ((config_id, "openai/gpt-3.5-turbo"),)
 
 
+@_OWN_ID_CASES
+@pytest.mark.parametrize("deleted_on_this_worker", [False, True], ids=["other-worker", "deleting-worker"])
+@pytest.mark.asyncio
+async def test_a_config_model_serves_again_once_the_db_model_saved_under_its_id_is_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own_id: str, deleted_on_this_worker: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, registry, config_id, db_row = await _config_model_shadowed_by_a_db_row(tmp_path, monkeypatch, own_id)
+    await proxy_config._delete_deployment(db_models=[db_row])
+    proxy_config._add_deployment(db_models=[db_row])
+    assert _served_models(registry, "azure-chat") == ((config_id, "openai/gpt-3.5-turbo"),)
+
+    if deleted_on_this_worker:
+        proxy_server.llm_router.apply(ChangeSet(delete=[config_id]))
+    await proxy_config._delete_deployment(db_models=[])
+    proxy_config._add_deployment(db_models=[])
+
+    assert _served_models(registry, "azure-chat") == ((config_id, "azure/gpt-chat"),)
+
+
 @pytest.mark.asyncio
 async def test_a_db_model_saved_under_the_id_a_config_model_moves_back_to_takes_over_from_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -790,6 +811,30 @@ async def test_a_config_model_reading_a_variable_blanked_in_the_db_serves_what_a
     assert served_after_the_blank == _served_litellm_params(restarted_router)
     assert "key-set-in-the-db" not in str(served_after_the_blank)
     assert (started_with is not None) == ("key-the-process-started-with" in str(served_after_the_blank))
+
+
+@pytest.mark.asyncio
+async def test_a_blanked_variable_holding_a_boolean_resolves_to_the_boolean_a_restarted_proxy_gets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n  - model_name: luna\n    litellm_params:\n      model: openai/gpt-chat\n"
+        "      extra_body: {store: os.environ/QA_LUNA_STORE}\n"
+    )
+    monkeypatch.setenv("QA_LUNA_STORE", "True")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    sync: Final = _db_syncs_reading_environment_variables(monkeypatch, proxy_config)
+    await sync({"QA_LUNA_STORE": "False"})
+    await sync({"QA_LUNA_STORE": ""})
+    served_after_the_blank: Final = _served_litellm_params(router)
+
+    monkeypatch.setenv("QA_LUNA_STORE", "True")
+    restarted_config, restarted_router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    await _db_syncs_reading_environment_variables(monkeypatch, restarted_config)({"QA_LUNA_STORE": ""})
+
+    assert served_after_the_blank == _served_litellm_params(restarted_router)
+    assert '"store":true' in str(served_after_the_blank).replace(" ", "")
 
 
 @pytest.mark.asyncio
