@@ -130,7 +130,7 @@ def _unsupported_typed_tools_error(model: str, unsupported: Sequence[str]) -> li
     pronoun: Final = "it" if len(unsupported) == 1 else "them"
     return litellm.UnsupportedParamsError(
         message=(
-            f"{model} is served through chat completions, which has no equivalent for {'; '.join(unsupported)}. "
+            f"{model} has no OpenAI tool equivalent for {'; '.join(unsupported)}. "
             f"To drop {pronoun}, set `litellm.drop_params=True`, or `drop_params: true` in the model's "
             "`litellm_params` or under `litellm_settings` on the proxy"
         ),

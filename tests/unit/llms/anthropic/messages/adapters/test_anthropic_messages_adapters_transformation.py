@@ -7963,3 +7963,13 @@ def test_the_chat_route_answers_400_for_web_fetch_unless_additional_drop_params_
 
     with pytest.raises(litellm.UnsupportedParamsError) if rejects else nullcontext():
         prepare()
+
+
+@pytest.mark.parametrize(
+    "tool_choice",
+    [pytest.param({"type": "any"}, id="any"), pytest.param({"type": "tool", "name": "web_fetch"}, id="forces-it")],
+)
+def test_drop_params_on_the_chat_route_sends_no_tool_choice_once_every_tool_was_dropped(tool_choice: dict[str, object]):
+    request: Final = _chat_request("gpt-6.1-sol", "azure", True, tools=[_CHAT_WEB_FETCH], tool_choice=tool_choice)
+    assert "tools" not in request
+    assert "tool_choice" not in request

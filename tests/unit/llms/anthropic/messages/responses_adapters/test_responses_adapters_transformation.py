@@ -3327,7 +3327,12 @@ def test_an_anthropic_typed_tool_goes_out_as_a_function_with_the_arguments_its_c
 
 @pytest.mark.parametrize(
     ("version", "offers_undo"),
-    [pytest.param("20241022", True), pytest.param("20250124", True), pytest.param("20250728", False)],
+    [
+        pytest.param("20241022", True),
+        pytest.param("20250124", True),
+        pytest.param("20250429", False),
+        pytest.param("20250728", False),
+    ],
 )
 def test_the_text_editor_schema_follows_the_tool_version_the_client_sent(version: str, offers_undo: bool):
     properties: Final = _sent_function({"type": f"text_editor_{version}", "name": "editor"})["parameters"][
