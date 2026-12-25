@@ -216,12 +216,15 @@ def test_a_role_is_told_which_servers_it_may_add_and_the_save_agrees(
     untold: Final = second.request("POST", "/v1/mcp/toolset/addable_servers", asked, key=holder(scenario, READ))
     assert told.status_code == 200, told.text
     addable: Final = set(told.json()["server_ids"])
-    saves: Final = {
-        each: second.request(
-            "POST", "/v1/mcp/toolset", {"toolset_name": _name(), "tools": [_tool(each)]}, key=writer
-        ).status_code
+    answers: Final = {
+        each: second.request("POST", "/v1/mcp/toolset", {"toolset_name": _name(), "tools": [_tool(each)]}, key=writer)
         for each in (remote, program, waiting)
     }
+    made: Final = tuple(str(each.json()["toolset_id"]) for each in answers.values() if each.status_code == 201)
+    scenario.cleanups.callback(
+        write_rows, 'DELETE FROM "LiteLLM_MCPToolsetTable" WHERE toolset_id = ANY(%s)', (list(made),)
+    )
+    saves: Final = {each: answer.status_code for each, answer in answers.items()}
 
     assert {each: each in addable for each in saves} == {remote: True, program: False, waiting: False}
     assert saves == {remote: 201, program: 403, waiting: 403}

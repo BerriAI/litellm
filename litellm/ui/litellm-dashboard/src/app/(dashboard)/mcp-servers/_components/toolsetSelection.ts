@@ -62,7 +62,6 @@ export const selectionState = (
   return count === tools.length ? "all" : "some";
 };
 
-/** A role is offered only the servers it may add. Null means the caller is not limited. */
 export const pickableServers = <T extends { server_id: string }>(
   servers: readonly T[],
   addableServerIds: ReadonlySet<string> | null,

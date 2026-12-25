@@ -267,7 +267,6 @@ interface CreateToolsetModalProps {
   onClose: () => void;
   onSave: (name: string, description: string | undefined, tools: MCPToolsetTool[]) => Promise<void>;
   initialToolset?: MCPToolset;
-  /** A role, not a proxy admin, is choosing, so the picker offers only the servers a role may add. */
   limitedToRoleServers: boolean;
 }
 
