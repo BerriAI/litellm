@@ -5891,6 +5891,27 @@ async def test_anthropic_chat_raises_the_timeout_when_the_guessed_resend_times_o
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("stream", [False, True], ids=["complete", "stream"])
+async def test_anthropic_chat_raises_the_gateway_timeout_when_the_guessed_resend_gets_a_504(
+    monkeypatch: pytest.MonkeyPatch, is_async: bool, stream: bool, gateway_base: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    gateway_timeout: Final = httpx.Response(
+        504, json={"type": "error", "error": {"type": "timeout_error", "message": "Gateway timed out"}}
+    )
+    with respx.mock as upstream:
+        route: Final = upstream.post(f"{gateway_base}/v1/messages").mock(
+            side_effect=[_rejection(_IMAGE_REJECTION), gateway_timeout]
+        )
+        with pytest.raises(litellm.Timeout) as caught:
+            _ = await _replies(_unsigned_reasoning_request(gateway_base, stream), is_async=is_async, stream=stream)
+
+    assert _IMAGE_REJECTION not in str(caught.value)
+    assert [_sent_assistant_block_types(call.request) for call in route.calls] == [["thinking", "tool_use"], ["tool_use"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_anthropic_chat_raises_the_unreadable_answer_when_the_guessed_resend_answers_200_with_broken_json(
     monkeypatch: pytest.MonkeyPatch, is_async: bool, gateway_base: str
 ) -> None:
