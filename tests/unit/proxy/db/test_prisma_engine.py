@@ -3,6 +3,8 @@ import io
 import json
 import os
 import subprocess
+import sys
+import textwrap
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from pathlib import Path
@@ -10,6 +12,7 @@ from typing import Final, Literal, NoReturn
 
 import pytest
 from prisma import Prisma
+from prisma.client import QueryBuilder
 from prisma.engine.errors import EngineConnectionError
 from prisma.engine.query import QueryEngine
 from prisma.types import DatasourceOverride
@@ -236,3 +239,26 @@ async def test_a_value_holding_a_unicode_line_break_reaches_the_query_engine_unc
     assert literal in created
     assert literal in batched
     assert json.dumps(json.dumps([user_id], ensure_ascii=False), ensure_ascii=False) in raw
+
+
+@pytest.mark.asyncio
+async def test_connecting_through_the_wrapper_keeps_unicode_line_breaks_in_later_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(vars(sys.modules[QueryBuilder.__module__]), "indent", textwrap.indent)
+
+    def unavailable_engine(_: QueryEngine) -> NoReturn:
+        raise EngineConnectionError("engine startup failed")
+
+    monkeypatch.setattr(QueryEngine, "_ensure_file", unavailable_engine)
+    client: Final = PrismaWrapper(Prisma(datasource={"url": "postgresql://unused@localhost/unused"}))
+    try:
+        with pytest.raises(EngineConnectionError):
+            await client.connect()
+    finally:
+        await client.disconnect()
+    user_id: Final = "user\u2028end"
+
+    created: Final = await _graphql_sent(lambda prisma: prisma.litellm_usertable.create(data={"user_id": user_id}))
+
+    assert json.dumps(user_id, ensure_ascii=False) in created
