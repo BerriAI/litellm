@@ -474,6 +474,29 @@ class PassthroughEndpointRouter:
         else:
             return self.default_vertex_config
 
+    def get_vertex_interaction_credentials(
+        self, project_id: str | None, location: str | None
+    ) -> VertexPassThroughCredentials | None:
+        cached: Final = self.get_vertex_credentials(project_id, location)
+        if not project_id or not location:
+            return cached
+        if cached is not None and cached.vertex_project == project_id and cached.vertex_location == location:
+            return cached
+        router: Final = self.llm_router_getter()
+        if router is None:
+            return cached
+        return next(
+            (
+                credentials
+                for row in router.registry().deployments() or ()
+                if not _is_team_deployment(row)
+                and (credentials := self._resolve_vertex_deployment_credentials(row["litellm_params"])) is not None
+                and credentials.vertex_project == project_id
+                and credentials.vertex_location == location
+            ),
+            cached,
+        )
+
     def _get_region_name_from_api_base(
         self,
         custom_llm_provider: str,

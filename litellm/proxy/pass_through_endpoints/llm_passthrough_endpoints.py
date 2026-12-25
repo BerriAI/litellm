@@ -4086,9 +4086,11 @@ async def _relay_vertex_call(
     routed_location: Final = route.location if route else vertex_location
     routed_encoded_endpoint: Final = httpx.URL(routed_endpoint).path if route else encoded_endpoint
 
-    vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
-        project_id=routed_project,
-        location=routed_location,
+    vertex_credentials: Final = (
+        route.credentials
+        or passthrough_endpoint_router.get_vertex_interaction_credentials(routed_project, routed_location)
+        if route is not None
+        else passthrough_endpoint_router.get_vertex_credentials(project_id=routed_project, location=routed_location)
     )
     if (
         route

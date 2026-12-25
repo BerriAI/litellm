@@ -11,6 +11,7 @@ from fastapi import Request, Response
 from fastapi.testclient import TestClient
 
 import litellm
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
 from litellm.proxy import proxy_server
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
@@ -54,6 +55,17 @@ def proxy(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> Iterator[Te
                 "model_name": "other",
                 "litellm_params": {**params, **origin, "vertex_project": "other", "vertex_location": "us-central1"},
             },
+            {
+                "model_name": "shared",
+                "litellm_params": {
+                    **params,
+                    **origin,
+                    "model": "vertex_ai/gemini-3.5-flash-lite",
+                    "vertex_project": "other",
+                    "vertex_location": "us-central1",
+                },
+            },
+            {"model_name": "shared", "litellm_params": {**params, **origin}},
         ]
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
@@ -80,13 +92,14 @@ def _create(proxy: TestClient, upstream: respx.MockRouter, path: str = _SHORT, m
     assert result.headers["x-goog-request-id"] == "trace"
     assert int(result.headers["content-length"]) == len(result.content)
     assert route.calls.last.request.headers["authorization"] == " ".join(("Bearer", _TOKEN))
-    assert json.loads(route.calls.last.request.content) == body
+    assert json.loads(route.calls.last.request.content) == {"model": _MODEL, "input": "a red balloon"}
     opaque: Final = result.json()["id"]
     assert opaque and opaque != _RAW
     return opaque
 
 
-@pytest.mark.parametrize(("path", "model"), [(_SHORT, _MODEL), (_FULL, _MODEL), (_SHORT, "named-model")])
+@pytest.mark.parametrize("path", [_SHORT, _FULL])
+@pytest.mark.parametrize("model", [_MODEL, "named-model"])
 def test_create_and_poll_use_the_deployment_credentials(
     proxy: TestClient, respx_mock: respx.MockRouter, path: str, model: str
 ) -> None:
@@ -103,10 +116,10 @@ def test_custom_body_routes_by_the_inner_model_and_preserves_query_params(
     proxy: TestClient, respx_mock: respx.MockRouter, path: str
 ) -> None:
     upstream: Final = respx_mock.post(_UPSTREAM, params={"alt": "json"}).respond(json={"id": _RAW})
-    body: Final = {"model": _MODEL, "input": "a red balloon"}
+    body: Final = {"model": "named-model", "input": "a red balloon"}
     result: Final = proxy.post(path, json={"custom_body": body, "query_params": {"alt": "json"}})
     assert result.status_code == 200, result.text
-    assert json.loads(upstream.calls.last.request.content) == body
+    assert json.loads(upstream.calls.last.request.content) == {"model": _MODEL, "input": "a red balloon"}
     assert result.json()["id"] != _RAW
 
 
@@ -132,11 +145,49 @@ def test_continuation_uses_the_previous_project_even_when_the_model_resolves_els
     result: Final = proxy.post(_FULL, json={"custom_body": body} if wrapped else body)
     assert result.status_code == 200, result.text
     assert json.loads(upstream.calls.last.request.content) == {
-        "model": "other",
+        "model": _MODEL,
         "input": "continue",
         "previous_interaction_id": _RAW,
     }
     assert result.json()["id"] not in ("next", opaque)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_native_continuation_keeps_the_explicit_project_and_location(
+    proxy: TestClient, respx_mock: respx.MockRouter, wrapped: bool
+) -> None:
+    upstream: Final = respx_mock.post(_UPSTREAM).respond(json={"id": "next"})
+    body: Final = {"model": "other", "input": "continue", "previous_interaction_id": _RAW}
+    result: Final = proxy.post(_FULL.replace("placeholder", "origin"), json={"custom_body": body} if wrapped else body)
+    assert result.status_code == 200, result.text
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": _MODEL,
+        "input": "continue",
+        "previous_interaction_id": _RAW,
+    }
+    respx_mock.get(f"{_UPSTREAM}/next").respond(json={"id": "next"})
+    assert proxy.get(f"{_SHORT}/{result.json()['id']}").json() == result.json()
+
+
+def test_native_continuation_without_an_explicit_project_still_routes_by_model(
+    proxy: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post(_UPSTREAM).respond(json={"id": "next"})
+    result: Final = proxy.post(_SHORT, json={"model": "named-model", "previous_interaction_id": _RAW})
+    assert result.status_code == 200, result.text
+    assert json.loads(upstream.calls.last.request.content) == {"model": _MODEL, "previous_interaction_id": _RAW}
+
+
+@pytest.mark.parametrize("signed", [True, False])
+def test_shared_alias_uses_the_model_at_the_original_project(
+    proxy: TestClient, respx_mock: respx.MockRouter, signed: bool
+) -> None:
+    previous: Final = _create(proxy, respx_mock) if signed else _RAW
+    path: Final = _FULL if signed else _FULL.replace("placeholder", "origin")
+    upstream: Final = respx_mock.post(_UPSTREAM).respond(json={"id": "next"})
+    result: Final = proxy.post(path, json={"model": "shared", "previous_interaction_id": previous})
+    assert result.status_code == 200, result.text
+    assert json.loads(upstream.calls.last.request.content) == {"model": _MODEL, "previous_interaction_id": _RAW}
 
 
 def test_custom_body_rejects_a_tampered_previous_id_before_forwarding(
@@ -224,6 +275,7 @@ def test_origin_cannot_fall_back_to_a_different_default_project(
     assert other is not None
     monkeypatch.setattr(passthrough_endpoint_router, "default_vertex_config", other)
     monkeypatch.setattr(passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
+    monkeypatch.setattr(proxy_server, "llm_router", None)
     respx_mock.reset()
     result: Final = proxy.get(f"{_SHORT}/{opaque}")
     assert result.status_code == 400, result.text
@@ -263,25 +315,31 @@ def test_streaming_create_forwards_the_event_stream_without_rewriting_ids(
 
 
 def test_same_model_continuation_stays_at_origin_after_the_named_credential_changes(
-    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    proxy: TestClient, respx_mock: respx.MockRouter
 ) -> None:
     opaque: Final = _create(proxy, respx_mock, model="named-model")
+    credentials: Final = CredentialAccessor.get_credential_values("named")
     changed: Final = CredentialItem(
         credential_name="named",
         credential_info={},
-        credential_values={"vertex_project": "other", "vertex_location": "us-central1"},
+        credential_values={**credentials, "vertex_project": "moved", "vertex_location": "us-central1"},
     )
-    monkeypatch.setattr(litellm, "credential_list", [changed])
+    CredentialAccessor.upsert_credentials([changed])
     regional: Final = (
-        "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/other/locations/us-central1/interactions"
+        "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/moved/locations/us-central1/interactions"
     )
-    respx_mock.post(regional).respond(json={"id": "new-id"})
+    create: Final = respx_mock.post(regional).respond(json={"id": "new-id"})
     fresh: Final = proxy.post(_SHORT, json={"model": "named-model", "input": "new"})
     assert fresh.status_code == 200, fresh.text
-    assert respx_mock.calls.last.request.url == regional
+    assert json.loads(create.calls.last.request.content) == {"model": _MODEL, "input": "new"}
+    assert create.calls.last.request.headers["authorization"] == " ".join(("Bearer", _TOKEN))
+    respx_mock.get(f"{regional}/new-id").respond(json={"id": "new-id"})
+    poll: Final = proxy.get(f"{_SHORT}/{fresh.json()['id']}")
+    assert poll.status_code == 200, poll.text
+    assert poll.json() == fresh.json()
 
     result: Final = proxy.post(_SHORT, json={"model": "named-model", "previous_interaction_id": opaque})
     assert result.status_code == 200, result.text
     request: Final = respx_mock.calls.last.request
     assert request.url == _UPSTREAM
-    assert json.loads(request.content) == {"model": "named-model", "previous_interaction_id": _RAW}
+    assert json.loads(request.content) == {"model": _MODEL, "previous_interaction_id": _RAW}
