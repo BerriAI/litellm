@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import itertools
 import json
 import pathlib
 import threading
@@ -1020,6 +1021,15 @@ async def test_fallback_naming_its_own_prompt_template_sends_only_that_template_
     assert fallback_body == direct_body
 
 
+GOOD_OPENAI_KEY: Final = "good-openai-key"
+
+
+def _openai_answer_for_the_good_key(request: httpx.Request) -> httpx.Response:
+    if request.headers["authorization"].endswith(GOOD_OPENAI_KEY):
+        return httpx.Response(200, json=OPENAI_ANSWER)
+    return _invalid_key()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
 @pytest.mark.parametrize("with_fallbacks", [True, False], ids=["fallbacks", "no-fallbacks"])
@@ -1030,24 +1040,29 @@ async def test_prompt_prefixed_model_whose_manager_is_also_registered_sends_the_
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
-    _ = (tmp_path / "brief.prompt").write_text(f"---\n---\nSystem: {BRIEF_SYSTEM}\n")
+    _ = (tmp_path / "brief.prompt").write_text(f"---\nmodel: openai/gpt-6.1-sol\n---\nSystem: {BRIEF_SYSTEM}\n")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
     monkeypatch.setattr(litellm, "callbacks", [DotpromptManager(prompt_directory=str(tmp_path))])
     monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
     openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
-        return_value=_invalid_key()
+        side_effect=_openai_answer_for_the_good_key
     )
     anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
         return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
     )
-    fallbacks: Final = [{"model": "anthropic/claude-haiku-4-5", "api_key": "anthropic-key"}] if with_fallbacks else None
     request: Final = {
-        "model": "dotprompt/anthropic/claude-haiku-4-5" if fallbacks is None else "dotprompt/openai/gpt-6.1-sol",
+        "model": "dotprompt/openai/gpt-6.1-sol",
         "prompt_id": "brief",
         "messages": [{"role": "user", "content": "What color is the sky?"}],
-        "api_key": "anthropic-key" if fallbacks is None else "openai-key",
-        "fallbacks": fallbacks,
+        **(
+            {
+                "api_key": "bad-openai-key",
+                "fallbacks": [{"model": "anthropic/claude-haiku-4-5", "api_key": "anthropic-key"}],
+            }
+            if with_fallbacks
+            else {"api_key": GOOD_OPENAI_KEY}
+        ),
     }
 
     if asynchronous:
@@ -1055,35 +1070,86 @@ async def test_prompt_prefixed_model_whose_manager_is_also_registered_sends_the_
     else:
         _ = python_completion(**request)
 
+    assert (openai_route.call_count, anthropic_route.call_count) == ((1, 1) if with_fallbacks else (1, 0))
     sent_bodies: Final = tuple(call.request.content.decode() for call in (*openai_route.calls, *anthropic_route.calls))
-    assert len(sent_bodies) == (2 if with_fallbacks else 1)
     assert all(body.count(BRIEF_SYSTEM) == 1 for body in sent_bodies)
 
 
-def test_sync_completion_still_tries_its_fallbacks_when_the_prompt_prefixed_template_fails_to_render(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_prompt_prefixed_template_that_fails_to_render_raises_before_any_attempt(
+    asynchronous: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
     _ = (tmp_path / "broken.prompt").write_text("---\n---\nSystem: Answer about {{ topic.missing.deeper }}.\n")
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
     monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
-    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=_invalid_key())
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(200, json=OPENAI_ANSWER)
+    )
     anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
         return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
     )
+    request: Final = {
+        "model": "dotprompt/openai/gpt-6.1-sol",
+        "prompt_id": "broken",
+        "prompt_variables": {"topic": "sky"},
+        "messages": [{"role": "user", "content": "What color is the sky?"}],
+        "api_key": "openai-key",
+        "fallbacks": [{"model": "anthropic/claude-haiku-4-5", "api_key": "anthropic-key"}],
+    }
 
-    response: Final = python_completion(
-        model="dotprompt/openai/gpt-6.1-sol",
-        prompt_id="broken",
-        prompt_variables={"topic": "sky"},
-        messages=[{"role": "user", "content": "What color is the sky?"}],
-        api_key="openai-key",
-        fallbacks=[{"model": "anthropic/claude-haiku-4-5", "api_key": "anthropic-key"}],
+    async def send() -> object:
+        return await python_acompletion(**request) if asynchronous else python_completion(**request)
+
+    with pytest.raises(ValueError, match="missing"):
+        _ = await send()
+
+    assert (openai_route.call_count, anthropic_route.call_count) == (0, 0)
+
+
+def _fallback_target(*routes: respx.Route) -> tuple[str, str]:
+    calls: Final = tuple(itertools.chain.from_iterable(route.calls for route in routes))
+    (fallback,) = tuple(call.request for call in calls if json.loads(call.request.content)["model"] == "gpt-6.1-mini")
+    return str(fallback.url), fallback.headers["authorization"]
+
+
+@pytest.mark.asyncio
+async def test_sync_and_async_send_a_same_provider_fallback_of_a_prompt_prefixed_model_the_same_credentials(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text(f"---\n---\nSystem: {BRIEF_SYSTEM}\n")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    monkeypatch.setenv("OPENAI_API_KEY", "environment-openai-key")
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return (
+            _invalid_key()
+            if json.loads(request.content)["model"] == "gpt-6.1-sol"
+            else httpx.Response(200, json=OPENAI_ANSWER)
+        )
+
+    caller_route: Final = respx_mock.post("https://caller-openai.example.test/v1/chat/completions").mock(
+        side_effect=answer
     )
+    default_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(side_effect=answer)
+    request: Final = {
+        "model": "dotprompt/openai/gpt-6.1-sol",
+        "prompt_id": "brief",
+        "messages": [{"role": "user", "content": "What color is the sky?"}],
+        "api_key": "caller-openai-key",
+        "api_base": "https://caller-openai.example.test/v1",
+        "fallbacks": ["openai/gpt-6.1-mini"],
+    }
 
-    assert anthropic_route.call_count == 1
-    assert isinstance(response, ModelResponse)
-    assert response.choices[0].message.content == "ok"
+    _ = await python_acompletion(**request)
+    async_fallback_target: Final = _fallback_target(caller_route, default_route)
+    respx_mock.reset()
+    _ = python_completion(**request)
+
+    assert _fallback_target(caller_route, default_route) == async_fallback_target
 
 
 def _model_unavailable() -> httpx.Response:

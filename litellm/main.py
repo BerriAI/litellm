@@ -38,7 +38,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, TypeVar, Union, cast, get_args
+from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
 
 from litellm._internal_context import is_resent_failure
 from litellm._logging import redact_string
@@ -1828,19 +1828,6 @@ def _proxy_auth_headers(proxy_auth: _ProxyAuthHeadersProvider) -> Mapping[str, s
 
 def _provider_config_items(config: Mapping[str, object]) -> Iterable[tuple[str, object]]:
     return config.items()
-
-
-_RenderedPrompt = TypeVar("_RenderedPrompt")
-
-
-def _prompt_rendered_before_fallbacks(render: Callable[[], _RenderedPrompt]) -> _RenderedPrompt | None:
-    try:
-        return render()
-    except Exception as render_error:  # noqa: BLE001  # each fallback attempt then renders the prompt itself, so a failure still reaches the fallbacks
-        verbose_logger.warning(
-            "The prompt failed to render before the fallbacks, so each attempt renders it: %s", render_error
-        )
-        return None
 
 
 def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
@@ -5207,11 +5194,10 @@ def completion(
         else None
     )
     messages_before_the_prompt_hook: Final = tuple(messages) if prompt_hook_logging_obj is not None else ()
-    render_prompt: Final = (
+    prompt_hook_result: Final = (
         None
         if prompt_hook_logging_obj is None
-        else partial(
-            prompt_hook_logging_obj.get_chat_completion_prompt,
+        else prompt_hook_logging_obj.get_chat_completion_prompt(
             model=model,
             messages=messages,
             non_default_params=non_default_params,
@@ -5222,13 +5208,6 @@ def completion(
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
-    )
-    prompt_hook_result: Final = (
-        None
-        if render_prompt is None
-        else render_prompt()
-        if fallbacks is None
-        else _prompt_rendered_before_fallbacks(render_prompt)
     )
     if prompt_hook_result is not None:
         model, messages, optional_params = prompt_hook_result
