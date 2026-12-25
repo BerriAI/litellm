@@ -219,7 +219,9 @@ from litellm.litellm_core_utils.provider_error_fields import relayed_provider_sp
 from litellm.litellm_core_utils.ptu_pricing import is_spilled_over_ptu_request
 from litellm.litellm_core_utils.redact_messages import (
     DEEPCOPY_REFUSALS,
+    call_details_for_callbacks,
     fully_redacted_response_obj_for_custom_logger,
+    keeps_mcp_tool_arguments,
     logged_content_fingerprint,
     logs_without_prompt_fields_once_masked,
     opted_out_of_message_logging,
@@ -233,6 +235,7 @@ from litellm.litellm_core_utils.redact_messages import (
 from litellm.litellm_core_utils.served_output_texts import (
     SERVED_OUTPUT_TEXTS_KEY,
     overlay_served_output_texts,
+    served_output_texts,
     with_served_output_texts,
 )
 from litellm.litellm_core_utils.service_tier_utils import get_served_service_tier, usage_with_service_tier
@@ -264,7 +267,6 @@ from litellm.types.interactions import (
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD, STREAM_USAGE_STRIPPED_FIELD
 from litellm.types.llms.openai import (
     AllMessageValues,
-    Batch,
     ChatCompletionSystemMessage,
     FineTuningJob,
     HttpxBinaryResponseContent,
@@ -1264,8 +1266,14 @@ class _LoggedReply:
 def _with_logged_reply(
     details: Mapping[str, object], logged: _LoggedReply
 ) -> dict[str, object]:  # mutable-ok: legacy logging hooks take and return the live call details
+    # Handlers that log this call later rebuild the reply from the provider's chunks, so they still need the text
+    # the caller was served, as the guardrail left it
+    masked_served_texts: Final = (
+        served_output_texts(logged.reply) if details.get(SERVED_OUTPUT_TEXTS_KEY) is not None else None
+    )
     return {
         **{key: value for key, value in details.items() if key != SERVED_OUTPUT_TEXTS_KEY},
+        **({} if masked_served_texts is None else {SERVED_OUTPUT_TEXTS_KEY: masked_served_texts}),
         **{
             key: logged.reply
             for key in (*_SYNC_STREAMED_REPLY_KEYS, *_ASYNC_STREAMED_REPLY_KEYS)
@@ -2807,10 +2815,11 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
     def _breadcrumb_details(self) -> dict[str, object]:  # mutable-ok: the breadcrumb pops message keys from it
+        details: Final = call_details_for_callbacks(self.model_call_details)
         try:
-            return logged_call_details(copy.deepcopy(self.model_call_details))
+            return logged_call_details(copy.deepcopy(details))
         except Exception:
-            return logged_call_details(self.model_call_details)
+            return logged_call_details(details)
 
     def _log_provider_request_sent(self, callback: object, _kwargs: object) -> None:
         try:
@@ -3010,7 +3019,7 @@ class Logging(LiteLLMLoggingBaseClass):
             _run_callbacks_sync(
                 Hook.provider_response_received,
                 self._input_callbacks(),
-                self.model_call_details,
+                call_details_for_callbacks(self.model_call_details),
                 self._log_provider_response_received,
             )
         except Exception as e:
@@ -3061,7 +3070,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 )
             elif isinstance(callback, CustomLogger):  # custom logger class
                 callback.log_post_api_call(
-                    kwargs=self.model_call_details,
+                    kwargs=call_details_for_callbacks(self.model_call_details),
                     response_obj=None,
                     start_time=self.start_time,
                     end_time=None,
@@ -3997,22 +4006,6 @@ class Logging(LiteLLMLoggingBaseClass):
             verbose_logger.debug("generate_content response cost normalization failed: %s", e)
             return None
 
-    async def _response_cost_calculator_async(
-        self,
-        result: ModelResponse
-        | ModelResponseStream
-        | EmbeddingResponse
-        | ImageResponse
-        | TranscriptionResponse
-        | TextCompletionResponse
-        | HttpxBinaryResponseContent
-        | RerankResponse
-        | Batch
-        | FineTuningJob,
-        cache_hit: bool | None = None,
-    ) -> float | None:
-        return self.response_cost_calculator(result=result, cache_hit=cache_hit)
-
     @staticmethod
     def is_sync_litellm_request(litellm_params: _ParamsLookup) -> bool:
         """True for sync SDK entrypoints (``completion``), false for async (``acompletion``, etc.)."""
@@ -4676,13 +4669,6 @@ class Logging(LiteLLMLoggingBaseClass):
                 "current_attempt_api_call_start_time"
             )
         return
-
-    def has_run_logging(
-        self,
-        event_type: Literal["async_success", "sync_success", "async_failure", "sync_failure"],
-    ) -> None:
-        """Deprecated alias of mark_logging_complete, kept for callers of the old name"""
-        self.mark_logging_complete(event_type=event_type)
 
     def should_run_callback(self, callback: object, litellm_params: object, event_hook: str) -> bool:
         if litellm.global_disable_no_log_param:
@@ -6367,6 +6353,7 @@ class Logging(LiteLLMLoggingBaseClass):
             ),
         )
         result = prepared.result  # rebind-ok: logging hooks may replace the result
+        self.model_call_details = call_details_for_callbacks(self.model_call_details)
 
         self.mark_logging_complete(event_type="async_success")
         self.release_held_sync_success()
@@ -6735,10 +6722,13 @@ class Logging(LiteLLMLoggingBaseClass):
             standard_built_in_tools_params=self.standard_built_in_tools_params,
         )
         self.model_call_details["standard_logging_object"] = (
-            redacted_standard_logging_payload(failure_payload)
+            redacted_standard_logging_payload(
+                failure_payload, keep_mcp_tool_call=keeps_mcp_tool_arguments(self.standard_callback_dynamic_params)
+            )
             if failure_payload is not None and should_redact_message_logging(self.model_call_details)
             else failure_payload
         )
+        self.model_call_details = call_details_for_callbacks(self.model_call_details)
         return start_time, end_time
 
     def _failure_details_for_custom_logger(
@@ -7026,10 +7016,10 @@ class Logging(LiteLLMLoggingBaseClass):
                     start_time=start_time,
                     end_time=end_time,
                     response_obj=result,
-                    # A failure that carries a response is redacted for this logger, as the async run does it
-                    kwargs=self.model_call_details
-                    if self.failed_call_response is None
-                    else self._failure_details_for_custom_logger(callback),
+                    # An MCP tool's arguments and response are redacted for this logger, as in the async run
+                    kwargs=self._failure_details_for_custom_logger(callback)
+                    if self.call_type == CallTypes.call_mcp_tool.value
+                    else self.model_call_details,
                 )
             if callback == "langfuse":
                 global langFuseLogger

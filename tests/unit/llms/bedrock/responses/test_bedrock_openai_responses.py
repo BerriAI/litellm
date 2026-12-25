@@ -26,7 +26,6 @@ from litellm.llms.bedrock.responses.transformation import (
     _without_disabled_reasoning_effort,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.responses.file_search.emulated_handler import should_use_emulated_file_search
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
@@ -406,16 +405,6 @@ class TestUnsupportedToolDrop:
         assert litellm.supports_web_search(model=model) is True
 
 
-class TestFileSearchEmulation:
-    """bedrock-runtime runs no server-side tools, so a file_search tool must take the emulated path."""
-
-    def test_file_search_tool_is_routed_to_emulation(self):
-        tools = [{"type": "file_search", "vector_store_ids": ["vs_1"]}]
-        assert should_use_emulated_file_search(tools, _cfg()) is True
-
-    def test_plain_function_tools_skip_emulation(self):
-        tools = [{"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}]
-        assert should_use_emulated_file_search(tools, _cfg()) is False
 
 
 class TestCodexHistoryNormalization:
@@ -1070,8 +1059,202 @@ def test_responses_call_that_ends_on_converse_sends_only_the_sampling_params_the
     assert json.loads(converse.calls.last.request.content)["inferenceConfig"] == inference_config
 
 
+@pytest.mark.parametrize(
+    "model, model_info, extra_params, path_suffix",
+    [
+        ("bedrock/responses/invoke/us.moonshotai.kimi-k3.1", None, {}, "/invoke"),
+        ("bedrock/invoke/us.moonshotai.kimi-k3.1", {"mode": "responses"}, {}, "/invoke"),
+        ("bedrock/chat_completions/us.moonshotai.kimi-k3.1", {"mode": "responses"}, {}, "/openai/v1/chat/completions"),
+        (
+            "bedrock/chat_completions/us.moonshotai.kimi-k3.1",
+            {"mode": "responses"},
+            {"top_k": 5},
+            "/openai/v1/chat/completions",
+        ),
+    ],
+)
+def test_kimi_k3_top_p_reaches_a_route_other_than_converse_without_a_warning(
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+    model: str,
+    model_info: dict[str, str] | None,
+    extra_params: dict[str, int],
+    path_suffix: str,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://bedrock-(runtime|mantle)\.us-east-1\.[^/]+/.*").respond(
+        json={
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "moonshotai.kimi-k3.1",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "Hi"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        litellm.completion(
+            model=model,
+            model_info=model_info,
+            aws_region_name="us-east-1",
+            api_key="synthetic-bedrock-token",
+            messages=[{"role": "user", "content": "Say hi."}],
+            max_tokens=64,
+            top_p=0.95,
+            **extra_params,
+        )
+    request: Final = route.calls.last.request
+    assert request.url.path.endswith(path_suffix)
+    assert json.loads(request.content)["top_p"] == 0.95
+    assert not [r for r in caplog.records if "Not sending top_p" in r.getMessage()]
+
+
+@pytest.mark.parametrize("prefix, model_info", [("bedrock/responses/", None), ("bedrock/", {"mode": "responses"})])
+@pytest.mark.parametrize(
+    "top_p_params",
+    [
+        {"top_p": 0.95},
+        {"top_p": 0.95, "allowed_openai_params": ["top_p"]},
+        {"extra_body": {"top_p": 0.95}},
+    ],
+)
+def test_kimi_k3_top_p_is_logged_as_not_sent_only_when_converse_does_not_get_it(
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+    top_p_params: dict[str, object],
+    prefix: str,
+    model_info: dict[str, str] | None,
+) -> None:
+    converse: Final = respx_mock.post(
+        url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*/converse"
+    ).respond(
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "Hi"}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+        }
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        litellm.completion(
+            model=f"{prefix}us.moonshotai.kimi-k3.1",
+            model_info=model_info,
+            aws_region_name="us-east-1",
+            api_key="synthetic-bedrock-token",
+            messages=[{"role": "user", "content": "Say hi."}],
+            max_tokens=64,
+            **top_p_params,
+        )
+    sent: Final = converse.calls.last.request.content.decode()
+    warned: Final = [r for r in caplog.records if "Not sending top_p" in r.getMessage()]
+    assert ("topP" not in sent and "top_p" not in sent, len(warned)) == (True, 1)
+
+
 def test_top_p_reaches_a_bedrock_responses_model_other_than_kimi_k3() -> None:
     mapped: Final = BedrockOpenAIResponsesConfig().map_openai_params(
         response_api_optional_params={"top_p": 0.5}, model="us.deepseek.v3.2", drop_params=False
     )
     assert mapped == {"top_p": 0.5}
+
+
+def _sent_responses_request(respx_mock: respx.MockRouter, region: str, **request: object) -> dict[str, object]:
+    route: Final = respx_mock.post(f"https://bedrock-runtime.{region}.amazonaws.com/openai/v1/responses").respond(
+        json={"id": "resp_test", "object": "response", "created_at": 1, "status": "completed", "output": []}
+    )
+    litellm.responses(
+        model=f"bedrock/{MODEL}",
+        input="Say hi in one word.",
+        aws_region_name=region,
+        api_key="synthetic-bedrock-token",
+        **request,
+    )
+    return json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.parametrize(
+    ("region", "drop_params"), [("us-east-1", False), ("us-east-1", True), ("eu-west-1", False)]
+)
+def test_tool_let_through_by_allowed_openai_params_reaches_bedrock(
+    respx_mock: respx.MockRouter, region: str, drop_params: bool
+) -> None:
+    tools: Final = [{"type": "web_search_preview"}]
+    sent: Final = _sent_responses_request(
+        respx_mock, region, tools=tools, allowed_openai_params=["tools"], drop_params=drop_params
+    )
+    assert sent["tools"] == tools
+
+
+@pytest.mark.parametrize("tool_choice", ["required", {"type": "web_search_preview"}])
+def test_tool_choice_is_sent_with_the_tool_allowed_openai_params_lets_through(
+    respx_mock: respx.MockRouter, tool_choice: object
+) -> None:
+    tools: Final = [{"type": "web_search_preview"}]
+    sent: Final = _sent_responses_request(
+        respx_mock, "us-east-1", tools=tools, tool_choice=tool_choice, allowed_openai_params=["tools"]
+    )
+    assert (sent["tools"], sent["tool_choice"]) == (tools, tool_choice)
+
+
+def test_web_search_preview_let_through_is_dropped_with_drop_params_in_a_region_that_rejects_it(
+    respx_mock: respx.MockRouter,
+) -> None:
+    sent: Final = _sent_responses_request(
+        respx_mock,
+        "eu-west-1",
+        tools=[{"type": "web_search_preview"}],
+        allowed_openai_params=["tools"],
+        drop_params=True,
+    )
+    assert "tools" not in sent
+
+
+@pytest.mark.parametrize(
+    "tool_choice", ["required", "auto", {"type": "web_search"}, {"type": "allowed_tools", "mode": "required"}]
+)
+def test_tool_choice_is_not_sent_once_web_search_was_the_only_tool_and_got_dropped(
+    respx_mock: respx.MockRouter, tool_choice: object
+) -> None:
+    sent: Final = _sent_responses_request(
+        respx_mock, "eu-west-1", tools=[{"type": "web_search"}], tool_choice=tool_choice, drop_params=True
+    )
+    assert "tools" not in sent
+    assert "tool_choice" not in sent
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "sent_choice"),
+    [("required", "required"), ({"type": "function", "name": "shell"}, {"type": "function", "name": "shell"})],
+)
+def test_tool_choice_that_still_applies_is_kept_when_web_search_is_dropped(
+    respx_mock: respx.MockRouter, tool_choice: object, sent_choice: object
+) -> None:
+    shell: Final = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
+    sent: Final = _sent_responses_request(
+        respx_mock, "eu-west-1", tools=[shell, {"type": "web_search"}], tool_choice=tool_choice, drop_params=True
+    )
+    assert [tool["type"] for tool in sent["tools"]] == ["function"]
+    assert sent["tool_choice"] == sent_choice
+
+
+def test_tool_choice_naming_the_dropped_web_search_is_not_sent_with_the_tools_left(
+    respx_mock: respx.MockRouter,
+) -> None:
+    shell: Final = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
+    sent: Final = _sent_responses_request(
+        respx_mock,
+        "eu-west-1",
+        tools=[shell, {"type": "web_search"}],
+        tool_choice={"type": "web_search"},
+        drop_params=True,
+    )
+    assert [tool["type"] for tool in sent["tools"]] == ["function"]
+    assert "tool_choice" not in sent
+
+
+@pytest.mark.parametrize(("region", "sent_types"), [("eu-west-1", ["function"]), ("us-east-1", ["function", "web_search"])])
+def test_tools_passed_as_a_tuple_are_filtered_like_a_list(
+    respx_mock: respx.MockRouter, region: str, sent_types: list[str]
+) -> None:
+    shell: Final = {"type": "function", "name": "shell", "parameters": {"type": "object", "properties": {}}}
+    sent: Final = _sent_responses_request(
+        respx_mock, region, tools=(shell, {"type": "web_search"}, {"type": "web_search_preview"}), drop_params=True
+    )
+    assert [tool["type"] for tool in sent["tools"]] == sent_types

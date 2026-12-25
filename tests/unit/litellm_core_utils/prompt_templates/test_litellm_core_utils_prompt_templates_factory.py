@@ -79,6 +79,7 @@ from litellm.llms.predibase.chat.transformation import PredibaseConfig
 from litellm.llms.sagemaker.completion.transformation import SagemakerConfig
 from litellm.llms.vertex_ai.gemini.transformation import gemini_convert_messages_with_history
 from litellm.llms.vllm.completion import handler as vllm_handler
+from tests.thinking_after_text import FIRST, MESSAGES, SECOND, TURN
 from litellm.llms.watsonx.common_utils import _convert_watsonx_messages_core
 from litellm.types.llms.bedrock import BedrockConverseReasoningContentBlock
 from litellm.types.llms.bedrock import ContentBlock as BedrockContentBlock
@@ -3205,7 +3206,8 @@ def test_drop_params_keeps_the_offsets_vertex_honors_on_tool_result_media_beside
     ]
 
 
-def test_gemini_tool_result_image_carries_its_detail_into_the_function_response() -> None:
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(custom_llm_provider: str) -> None:
     delivered: Final = convert_to_gemini_tool_call_result(
         {
             "role": "tool",
@@ -3215,7 +3217,7 @@ def test_gemini_tool_result_image_carries_its_detail_into_the_function_response(
             ],
         },
         None,
-        custom_llm_provider="gemini",
+        custom_llm_provider=custom_llm_provider,
         model="gemini-3.8-flash",
     )
 
@@ -12181,3 +12183,58 @@ def test_anthropic_messages_pt_keeps_an_unrun_web_search_after_the_tool_call_cla
             "input": {"query": "current Python version"},
         },
     ]
+
+
+@pytest.mark.parametrize(
+    ("server_tool_name", "server_tool_input"),
+    [("web_search", {"query": "current Python version"}), ("code_execution", {"code": "print(1)"})],
+)
+def test_anthropic_messages_pt_keeps_an_unrun_server_call_before_the_tool_call_claude_wrote_after_it(
+    server_tool_name: str, server_tool_input: dict[str, str]
+) -> None:
+    """Claude can also write the unrun server call first. The ``index`` of each call records the
+    order it wrote, and later signed thinking is rejected when the calls go back in another order."""
+    messages: Final = [
+        {"role": "user", "content": "Search for the current Python version, and save a note."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "toolu_01Note",
+                    "type": "function",
+                    "function": {"name": "save_note", "arguments": '{"text": "started research"}'},
+                    "index": 2,
+                    "caller": {"type": "direct"},
+                }
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "Both at once.", "signature": "signed"}],
+            "provider_specific_fields": {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_01First",
+                        "type": "function",
+                        "function": {"name": server_tool_name, "arguments": json.dumps(server_tool_input)},
+                        "index": 1,
+                        "caller": {"type": "direct"},
+                    }
+                ]
+            },
+        },
+        {"role": "tool", "tool_call_id": "toolu_01Note", "content": "saved"},
+    ]
+
+    result: Final = anthropic_messages_pt(messages=messages, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert result[1]["content"] == [
+        {"type": "thinking", "thinking": "Both at once.", "signature": "signed"},
+        {"type": "server_tool_use", "id": "srvtoolu_01First", "name": server_tool_name, "input": server_tool_input},
+        {"type": "tool_use", "id": "toolu_01Note", "name": "save_note", "input": {"text": "started research"}},
+    ]
+
+
+def test_blank_text_between_thinking_blocks_is_not_sent_as_its_own_text_block() -> None:
+    turn: Final = {**TURN, "content": "\n\nDone.", "thinking_blocks": [FIRST, {**SECOND, "text_offset": 2}]}
+    replayed: Final = anthropic_messages_pt([MESSAGES[0], turn, MESSAGES[2]], "claude-opus-5-6", "anthropic")
+
+    assert replayed[1]["content"] == [FIRST, SECOND, {"type": "text", "text": "Done."}]
