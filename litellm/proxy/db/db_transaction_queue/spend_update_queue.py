@@ -49,63 +49,60 @@ class SpendUpdateQueue(BaseUpdateQueue):
     In memory buffer for spend updates that should be committed to the database
     """
 
-    # key, user and team spend is already off the queue while tag creation times are read, so that read is bounded
     TAG_CREATION_READ_TIMEOUT_SECONDS: float = 5.0
 
     def __init__(self):
         super().__init__()
         self.update_queue: asyncio.Queue[SpendUpdateQueueItem] = asyncio.Queue(maxsize=LITELLM_ASYNCIO_QUEUE_MAXSIZE)
-        # spend from a cancelled flush, kept outside the queue because the queue may have filled up since
-        self._cancelled_flush: tuple[SpendUpdateQueueItem, ...] = ()
+        # tag spend waiting for its tag's creation time, kept outside the queue because the queue may fill up
+        self._held_tag_spend: tuple[SpendUpdateQueueItem, ...] = ()
 
     async def flush_and_get_aggregated_db_spend_update_transactions(
         self,
-        read_tag_creation_times: ReadTagCreationTimes | None = None,
+        hold_timed_tag_spend: bool = False,
     ) -> DBSpendUpdateTransactions:
         """Flush all updates from the queue and return all updates aggregated by entity type.
 
-        With ``read_tag_creation_times``, spend billed before its tag's row was created is left out: it would
-        otherwise be added to a row that is meant to start at zero.
+        With ``hold_timed_tag_spend``, tag spend that carries a billing time is held back for
+        ``flush_held_tag_spend``, so no other entity's spend waits on the read of tag creation times.
         """
         drained: Final[list[SpendUpdateQueueItem]] = (  # mutable-ok: the drained queue, only read here
             await self.flush_all_updates_from_in_memory_queue()
         )
-        updates: Final = (*self._cancelled_flush, *drained)
-        self._cancelled_flush = ()
+        held: Final = tuple(update for update in drained if hold_timed_tag_spend and _has_timed_tag_spend(update))
+        self._held_tag_spend = (*self._held_tag_spend, *held)
+        updates: Final = [update for update in drained if not (hold_timed_tag_spend and _has_timed_tag_spend(update))]
         await self._emit_new_item_added_to_queue_event(queue_size=self.update_queue.qsize())
-        if len(updates) > 0:
+        if len(drained) > 0:
             verbose_proxy_logger.info(
                 "Spend tracking - flushed %d spend update items from in-memory queue",
-                len(updates),
+                len(drained),
             )
         verbose_proxy_logger.debug("Aggregating updates by entity type: %s", updates)
-        return self.get_aggregated_db_spend_update_transactions(
-            list(
-                updates
-                if read_tag_creation_times is None
-                else await self._without_spend_older_than_its_tag(updates, read_tag_creation_times)
-            )
-        )
+        return self.get_aggregated_db_spend_update_transactions(updates)
 
-    async def _without_spend_older_than_its_tag(
-        self, updates: Sequence[SpendUpdateQueueItem], read_tag_creation_times: ReadTagCreationTimes
-    ) -> tuple[SpendUpdateQueueItem, ...]:
-        tag_names: Final = tuple(
-            sorted({update.get("entity_id") or "" for update in updates if _has_timed_tag_spend(update)})
-        )
-        if not tag_names:
-            return tuple(updates)
+    async def flush_held_tag_spend(self, read_tag_creation_times: ReadTagCreationTimes) -> DBSpendUpdateTransactions:
+        """The held tag spend, aggregated, less what was billed before its tag's row was created: that spend
+        would otherwise be added to a row that is meant to start at zero. All of it is kept when the creation
+        times cannot be read within ``TAG_CREATION_READ_TIMEOUT_SECONDS``."""
+        held: Final = self._held_tag_spend
+        self._held_tag_spend = ()
+        if not held:
+            return self.get_aggregated_db_spend_update_transactions([])
         try:
             created_at: Final = await asyncio.wait_for(
-                read_tag_creation_times(tag_names), timeout=self.TAG_CREATION_READ_TIMEOUT_SECONDS
+                read_tag_creation_times(tuple(sorted({update.get("entity_id") or "" for update in held}))),
+                timeout=self.TAG_CREATION_READ_TIMEOUT_SECONDS,
             )
         except asyncio.CancelledError:
-            self._cancelled_flush = (*updates, *self._cancelled_flush)
+            self._held_tag_spend = (*held, *self._held_tag_spend)
             raise
-        except Exception as e:  # noqa: BLE001  # a failed or slow read must not lose spend already taken off the queue
+        except Exception as e:  # noqa: BLE001  # a failed or slow read must not lose the held spend
             verbose_proxy_logger.warning("Spend tracking - could not read tag creation times, keeping all: %s", e)
-            return tuple(updates)
-        return tuple(counted for update in updates if (counted := _since_tag_creation(update, created_at)) is not None)
+            return self.get_aggregated_db_spend_update_transactions(list(held))
+        return self.get_aggregated_db_spend_update_transactions(
+            [counted for update in held if (counted := _since_tag_creation(update, created_at)) is not None]
+        )
 
     async def add_update(self, update: SpendUpdateQueueItem):
         """Enqueue an update to the spend update queue"""

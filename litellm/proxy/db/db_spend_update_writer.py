@@ -2186,7 +2186,11 @@ class DBSpendUpdateWriter:
             daily_agent_spend_update_queue=self.daily_agent_spend_update_queue,
             daily_customer_member_spend_update_queue=self.daily_customer_member_spend_update_queue,
             window_spend_update_queue=self.window_spend_update_queue,
-            read_tag_creation_times=_tag_creation_times_reader(prisma_client),
+            hold_timed_tag_spend=True,
+        )
+        # tag spend goes last: reading tag creation times can be slow, and no other entity's spend may wait on it
+        await self.redis_update_buffer.store_held_tag_spend_in_redis(
+            self.spend_update_queue, _tag_creation_times_reader(prisma_client)
         )
 
         # Only commit from redis to db if this pod is the leader
@@ -2441,7 +2445,7 @@ class DBSpendUpdateWriter:
         ################## Spend Update Transactions ##################
         db_spend_update_transactions: Final = (
             await self.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions(
-                _tag_creation_times_reader(prisma_client)
+                hold_timed_tag_spend=True
             )
         )
         await self._commit_spend_updates_to_db(
@@ -2449,6 +2453,15 @@ class DBSpendUpdateWriter:
             n_retry_times=n_retry_times,
             proxy_logging_obj=proxy_logging_obj,
             db_spend_update_transactions=db_spend_update_transactions,
+        )
+        # tag spend goes last: reading tag creation times can be slow, and no other entity's spend may wait on it
+        await self._commit_spend_updates_to_db(
+            prisma_client=prisma_client,
+            n_retry_times=n_retry_times,
+            proxy_logging_obj=proxy_logging_obj,
+            db_spend_update_transactions=await self.spend_update_queue.flush_held_tag_spend(
+                _tag_creation_times_reader(prisma_client)
+            ),
         )
 
         ################## Daily Spend Update Transactions ##################

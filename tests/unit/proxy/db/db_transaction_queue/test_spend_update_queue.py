@@ -391,10 +391,12 @@ async def test_flush_leaves_out_spend_billed_before_the_tag_was_created(spend_qu
     ):
         await spend_queue.add_update(update)
 
-    flushed: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(_only_late_tag_exists)
+    others: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(hold_timed_tag_spend=True)
+    tags: Final = await spend_queue.flush_held_tag_spend(_only_late_tag_exists)
 
-    assert flushed["tag_list_transactions"] == {"late-tag": 0.75}
-    assert flushed["key_list_transactions"] == {"late-tag": 7.0}
+    assert others["key_list_transactions"] == {"late-tag": 7.0}
+    assert others["tag_list_transactions"] == {}
+    assert tags["tag_list_transactions"] == {"late-tag": 0.75}
 
 
 @pytest.mark.asyncio
@@ -410,9 +412,10 @@ async def test_merging_a_full_queue_still_leaves_out_spend_billed_before_the_tag
         await spend_queue.aggregate_queue_updates()
     assert spend_queue.update_queue.qsize() == 1
 
-    flushed: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(_only_late_tag_exists)
+    await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(hold_timed_tag_spend=True)
+    tags: Final = await spend_queue.flush_held_tag_spend(_only_late_tag_exists)
 
-    assert flushed["tag_list_transactions"] == {"late-tag": 0.5 * merges}
+    assert tags["tag_list_transactions"] == {"late-tag": 0.5 * merges}
 
 
 @pytest.mark.asyncio
@@ -424,9 +427,10 @@ async def test_merging_a_full_queue_keeps_tag_spend_that_has_no_billing_time(spe
         await spend_queue.add_update(update)
     await spend_queue.aggregate_queue_updates()
 
-    flushed: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(_only_late_tag_exists)
+    await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(hold_timed_tag_spend=True)
+    tags: Final = await spend_queue.flush_held_tag_spend(_only_late_tag_exists)
 
-    assert flushed["tag_list_transactions"] == {"late-tag": 2.5}
+    assert tags["tag_list_transactions"] == {"late-tag": 2.5}
 
 
 @pytest.mark.asyncio
@@ -436,13 +440,14 @@ async def test_flush_keeps_all_spend_when_the_tag_read_fails(spend_queue: SpendU
 
     await spend_queue.add_update(_tag_charge(0.4, -1))
 
-    flushed: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(failing_read)
+    await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(hold_timed_tag_spend=True)
+    tags: Final = await spend_queue.flush_held_tag_spend(failing_read)
 
-    assert flushed["tag_list_transactions"] == {"late-tag": 0.4}
+    assert tags["tag_list_transactions"] == {"late-tag": 0.4}
 
 
 @pytest.mark.asyncio
-async def test_flush_keeps_all_spend_when_the_tag_read_does_not_answer_in_time(
+async def test_flush_keeps_all_tag_spend_when_the_tag_read_does_not_answer_in_time(
     spend_queue: SpendUpdateQueue, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def stuck_read(tag_names: Sequence[str]) -> Mapping[str, datetime]:
@@ -451,18 +456,42 @@ async def test_flush_keeps_all_spend_when_the_tag_read_does_not_answer_in_time(
 
     monkeypatch.setattr(spend_queue, "TAG_CREATION_READ_TIMEOUT_SECONDS", 0)
     await spend_queue.add_update(_tag_charge(0.4, -1))
-    await spend_queue.add_update(
-        SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="key-1", response_cost=7.0)
-    )
+    await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(hold_timed_tag_spend=True)
 
-    flushed: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(stuck_read)
+    tags: Final = await spend_queue.flush_held_tag_spend(stuck_read)
 
-    assert flushed["tag_list_transactions"] == {"late-tag": 0.4}
-    assert flushed["key_list_transactions"] == {"key-1": 7.0}
+    assert tags["tag_list_transactions"] == {"late-tag": 0.4}
 
 
 @pytest.mark.asyncio
-async def test_flush_cancelled_during_the_tag_read_puts_the_spend_back(spend_queue: SpendUpdateQueue) -> None:
+async def test_flush_returns_every_other_entitys_spend_before_any_tag_creation_time_is_read(
+    spend_queue: SpendUpdateQueue,
+) -> None:
+    untimed_tag: Final = SpendUpdateQueueItem(
+        entity_type=Litellm_EntityType.TAG, entity_id="late-tag", response_cost=2.0
+    )
+    for update in (
+        _tag_charge(0.5, 1),
+        untimed_tag,
+        SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id="key-1", response_cost=7.0),
+        SpendUpdateQueueItem(entity_type=Litellm_EntityType.TEAM, entity_id="team-1", response_cost=7.0),
+    ):
+        await spend_queue.add_update(update)
+
+    others: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(hold_timed_tag_spend=True)
+
+    assert others["key_list_transactions"] == {"key-1": 7.0}
+    assert others["team_list_transactions"] == {"team-1": 7.0}
+    assert others["tag_list_transactions"] == {"late-tag": 2.0}
+    tags: Final = await spend_queue.flush_held_tag_spend(_only_late_tag_exists)
+    assert tags["tag_list_transactions"] == {"late-tag": 0.5}
+    assert tags["key_list_transactions"] == {}
+
+
+@pytest.mark.asyncio
+async def test_tag_flush_cancelled_during_the_tag_read_keeps_the_tag_spend_for_the_next_flush(
+    spend_queue: SpendUpdateQueue,
+) -> None:
     reading: Final = asyncio.Event()
 
     async def stuck_read(tag_names: Sequence[str]) -> Mapping[str, datetime]:
@@ -471,44 +500,17 @@ async def test_flush_cancelled_during_the_tag_read_puts_the_spend_back(spend_que
         return {}
 
     await spend_queue.add_update(_tag_charge(0.5, 1))
-    flush: Final = asyncio.create_task(spend_queue.flush_and_get_aggregated_db_spend_update_transactions(stuck_read))
+    await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(hold_timed_tag_spend=True)
+    flush: Final = asyncio.create_task(spend_queue.flush_held_tag_spend(stuck_read))
     await reading.wait()
+    await spend_queue.add_update(_tag_charge(0.25, 2))
     flush.cancel()
     with pytest.raises(asyncio.CancelledError):
         await flush
 
-    retried: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(_only_late_tag_exists)
-    assert retried["tag_list_transactions"] == {"late-tag": 0.5}
+    await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(hold_timed_tag_spend=True)
+    retried: Final = await spend_queue.flush_held_tag_spend(_only_late_tag_exists)
+    assert retried["tag_list_transactions"] == {"late-tag": 0.75}
 
-
-@pytest.mark.asyncio
-async def test_flush_cancelled_while_the_queue_refills_loses_no_spend(spend_queue: SpendUpdateQueue) -> None:
-    reading: Final = asyncio.Event()
-
-    async def stuck_read(tag_names: Sequence[str]) -> Mapping[str, datetime]:
-        reading.set()
-        await asyncio.Event().wait()
-        return {}
-
-    def key_charge(key: str) -> SpendUpdateQueueItem:
-        return SpendUpdateQueueItem(entity_type=Litellm_EntityType.KEY, entity_id=key, response_cost=1.0)
-
-    spend_queue.update_queue = asyncio.Queue(maxsize=3)
-    for update in (_tag_charge(0.5, 1), key_charge("drained-1"), key_charge("drained-2")):
-        await spend_queue.add_update(update)
-    flush: Final = asyncio.create_task(spend_queue.flush_and_get_aggregated_db_spend_update_transactions(stuck_read))
-    await reading.wait()
-    for key in ("new-1", "new-2", "new-3"):
-        await spend_queue.add_update(key_charge(key))
-    flush.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await flush
-
-    retried: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(_only_late_tag_exists)
-    assert retried["tag_list_transactions"] == {"late-tag": 0.5}
-    assert retried["key_list_transactions"] == dict.fromkeys(
-        ("drained-1", "drained-2", "new-1", "new-2", "new-3"), 1.0
-    )
-
-    again: Final = await spend_queue.flush_and_get_aggregated_db_spend_update_transactions(_only_late_tag_exists)
-    assert again["tag_list_transactions"] == {} and again["key_list_transactions"] == {}
+    again: Final = await spend_queue.flush_held_tag_spend(_only_late_tag_exists)
+    assert again["tag_list_transactions"] == {}
