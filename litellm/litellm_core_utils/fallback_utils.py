@@ -247,8 +247,12 @@ async def async_completion_with_fallbacks(**kwargs: object) -> object:
         raise _all_attempts_failed(last_error) from last_error
 
 
+def is_fallback_attempt(request_kwargs: Mapping[str, object]) -> bool:
+    return request_kwargs.get(FALLBACK_ATTEMPT_KWARG) is True
+
+
 def _is_fallback_attempt(request_kwargs: Mapping[str, object], call_type: str) -> bool:
-    return call_type == CallTypes.completion.value and request_kwargs.get(FALLBACK_ATTEMPT_KWARG) is True
+    return call_type == CallTypes.completion.value and is_fallback_attempt(request_kwargs)
 
 
 def checked_fallback_attempt(request_kwargs: Mapping[str, object], call_type: str, response: object) -> object:

@@ -1005,3 +1005,99 @@ async def test_bedrock_routes_that_search_on_their_own_keep_web_search_options(m
     )
 
     assert converted is None
+
+
+
+
+_ANTHROPIC_NATIVE_SEARCH: Final = {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
+_SYNC_FALLBACKS: Final = pytest.mark.parametrize(
+    "fallbacks", [{}, {"fallbacks": ["anthropic/claude-haiku-5-5"]}], ids=["no_fallbacks", "fallbacks"]
+)
+_SYNC_SEARCH_TOOLS: Final = pytest.mark.parametrize(
+    "search_tool", [get_litellm_web_search_tool_openai(), _ANTHROPIC_NATIVE_SEARCH], ids=["litellm", "anthropic_native"]
+)
+
+
+def _streamed_text(stream: object) -> str:
+    return "".join(chunk.choices[0].delta.content or "" for chunk in stream if chunk.choices)
+
+
+@_SYNC_FALLBACKS
+@_SYNC_SEARCH_TOOLS
+def test_sync_completion_runs_the_search_like_acompletion(
+    monkeypatch, openai_chat_model, perplexity_search, search_tool, fallbacks
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+
+    response = litellm.completion(
+        max_agentic_loops=2,
+        model="openai/gpt-5.6",
+        messages=NEWS_QUESTION,
+        tools=[search_tool, WEATHER_FUNCTION_TOOL],
+        reasoning_effort="none",
+        api_key="test-openai-key-sync-chat",
+        **fallbacks,
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert [offered_tool_names(body) for body in request_bodies(openai_chat_model)] == [
+        *[[SEARCH_TOOL_NAME, "get_weather"]] * 3,
+        ["get_weather"],
+    ]
+    assert perplexity_search.call_count == 2
+
+
+def test_sync_completion_with_a_positional_model_runs_the_search(monkeypatch, openai_chat_model, perplexity_search):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+
+    response = litellm.completion(
+        "openai/gpt-5.6",
+        NEWS_QUESTION,
+        max_agentic_loops=1,
+        tools=[_ANTHROPIC_NATIVE_SEARCH],
+        reasoning_effort="none",
+        api_key="test-openai-key-sync-positional",
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert perplexity_search.call_count == 1
+
+
+@_SYNC_FALLBACKS
+@pytest.mark.parametrize("bridged_to_responses", [False, True], ids=["chat", "responses"])
+def test_sync_completion_stream_runs_the_search_and_streams_the_answer(
+    monkeypatch, openai_chat_model, openai_responses_model, perplexity_search, bridged_to_responses, fallbacks
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+
+    stream = litellm.completion(
+        max_agentic_loops=1,
+        model="openai/gpt-5.6",
+        messages=NEWS_QUESTION,
+        tools=[get_litellm_web_search_tool_openai()],
+        stream=True,
+        api_key="test-openai-key-sync-stream",
+        **({} if bridged_to_responses else {"reasoning_effort": "none"}),
+        **fallbacks,
+    )
+
+    assert _streamed_text(stream) == FINAL_ANSWER
+    assert perplexity_search.call_count == 1
+
+
+@_SYNC_FALLBACKS
+def test_sync_completion_runs_the_search_web_search_options_ask_for(
+    bedrock_search_interception, respx_mock, fallbacks
+):
+    claude: Final = _claude_on_bedrock(respx_mock, _CONVERSE_CLAUDE)
+
+    response = litellm.completion(
+        model=_CONVERSE_CLAUDE, messages=NEWS_QUESTION, aws_region_name="us-east-1", web_search_options={}, **fallbacks
+    )
+
+    assert response.choices[0].message.content == FINAL_ANSWER
+    assert [_bedrock_tools_and_choice(body) for body in request_bodies(claude)] == [
+        ([SEARCH_TOOL_NAME], None),
+        ([SEARCH_TOOL_NAME], None),
+    ]
+    assert bedrock_search_interception.call_count == 1

@@ -312,6 +312,7 @@ _PROVIDERS_VERIFIED_TO_ANSWER_CHAT_WITHOUT_SEARCH: Final = _PROVIDERS_VERIFIED_T
     {LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
 )
 
+_CHAT_COMPLETION_CALL_TYPES: Final = frozenset({CallTypes.completion, CallTypes.acompletion})
 _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS: Final = frozenset(
     {LlmProviders.OPENAI.value, LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
 )
@@ -947,7 +948,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             return None
 
         tools: Final[Sequence[dict[str, object]] | None] = kwargs.get("tools")
-        if call_type == CallTypes.acompletion and (
+        if call_type in _CHAT_COMPLETION_CALL_TYPES and (
             _searches_through_web_search_options_on_the_responses_api(kwargs, tools or (), custom_llm_provider)
             or _needs_interception_to_search_through_web_search_options(kwargs, custom_llm_provider)
         ):
@@ -963,7 +964,9 @@ class WebSearchInterceptionLogger(CustomLogger):
             return self._convert_responses_tools(kwargs=kwargs, tools=tools)
 
         is_search_tool: Final = (
-            is_chat_completion_request_web_search_tool if call_type == CallTypes.acompletion else is_web_search_tool
+            is_chat_completion_request_web_search_tool
+            if call_type in _CHAT_COMPLETION_CALL_TYPES
+            else is_web_search_tool
         )
         has_websearch: Final = any(is_search_tool(t) for t in tools)
 
@@ -993,12 +996,14 @@ class WebSearchInterceptionLogger(CustomLogger):
             "tools": converted_tools,
             **(
                 _chat_tool_choice_naming_litellm_web_search(kwargs, custom_llm_provider)
-                if call_type == CallTypes.acompletion
+                if call_type in _CHAT_COMPLETION_CALL_TYPES
                 else _tool_choice_naming_litellm_web_search(kwargs, lambda tool: is_search_tool(dict(tool)))
             ),
         }
         converted_kwargs: Final = (
-            converted_request if call_type == CallTypes.acompletion else self._with_max_agentic_loops(converted_request)
+            converted_request
+            if call_type in _CHAT_COMPLETION_CALL_TYPES
+            else self._with_max_agentic_loops(converted_request)
         )
 
         if kwargs.get("stream"):
