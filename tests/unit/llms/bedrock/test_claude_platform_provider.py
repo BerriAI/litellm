@@ -1050,13 +1050,45 @@ class ClaudePlatformCountBody(BaseModel):
     thinking: dict | None = None
 
 
-def _fake_claude_platform_count_gateway(url: str, headers: Mapping[str, str], data: bytes | str | None) -> httpx.Response:
+BEDROCK_BEARER_TOKEN: Final = "fake-bedrock-bearer-token"
+
+
+def _sigv4_signature_holds(url: str, headers: Mapping[str, str], data: bytes) -> bool:
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+
+    fields: Final = dict(
+        part.strip().split("=", 1) for part in headers["Authorization"].removeprefix("AWS4-HMAC-SHA256 ").split(",")
+    )
+    _, _, region, service, _ = fields["Credential"].split("/")
+    signed: Final = AWSRequest(
+        method="POST", url=url, data=data, headers={name: headers[name] for name in fields["SignedHeaders"].split(";")}
+    )
+    signed.context["timestamp"] = headers["X-Amz-Date"]
+    signer: Final = SigV4Auth(
+        Credentials(
+            SIGV4_KWARGS["aws_access_key_id"], SIGV4_KWARGS["aws_secret_access_key"], SIGV4_KWARGS["aws_session_token"]
+        ),
+        service,
+        region,
+    )
+    return fields["Signature"] == signer.signature(signer.string_to_sign(signed, signer.canonical_request(signed)), signed)
+
+
+def _authenticated(url: str, headers: Mapping[str, str], data: bytes) -> bool:
+    authorization: Final = headers.get("Authorization", "")
+    if "x-api-key" in headers or authorization == f"Bearer {BEDROCK_BEARER_TOKEN}":
+        return True
+    return authorization.startswith("AWS4-HMAC-SHA256 ") and _sigv4_signature_holds(url, headers, data)
+
+
+def _fake_claude_platform_count_gateway(url: str, headers: Mapping[str, str], data: bytes) -> httpx.Response:
     if httpx.URL(url).path != "/v1/messages/count_tokens":
         return _gateway_reject(url, f"no count route at {url}")
     if "anthropic-workspace-id" not in headers:
         return _gateway_reject(url, "missing anthropic-workspace-id header")
-    if "x-api-key" not in headers and not headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 "):
-        return _gateway_reject(url, "missing x-api-key or SigV4 Authorization")
+    if not _authenticated(url, headers, data):
+        return _gateway_reject(url, "missing x-api-key, the Bedrock bearer token, or a valid SigV4 signature")
     try:
         ClaudePlatformCountBody.model_validate_json(data or "{}")
     except ValidationError as exc:
@@ -1150,6 +1182,29 @@ async def test_claude_platform_count_goes_to_the_base_url_inference_uses(monkeyp
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_signs_in_the_region_its_host_names():
+    result, requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS, "api_base": "https://aws-external-anthropic.eu-central-1.api.aws"}
+    )
+
+    assert (result.error, result.total_tokens) == (False, 12)
+    assert "/eu-central-1/aws-external-anthropic/aws4_request" in requests[0]["headers"]["Authorization"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_without_a_key_sends_the_bedrock_bearer_token(monkeypatch):
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", BEDROCK_BEARER_TOKEN)
+
+    result, requests = await _count_on_claude_platform({"workspace_id": "wrkspc_test", "aws_region_name": "us-west-2"})
+
+    assert (result.error, result.total_tokens) == (False, 12)
+    assert requests[0]["headers"]["Authorization"] == f"Bearer {BEDROCK_BEARER_TOKEN}"
+    assert "x-api-key" not in requests[0]["headers"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
 async def test_claude_platform_count_sends_the_anthropic_aws_api_key_unsigned(monkeypatch):
     monkeypatch.setenv("ANTHROPIC_AWS_API_KEY", "fake-platform-env-key")
 
@@ -1178,6 +1233,7 @@ async def test_claude_platform_count_sends_context_management_only_when_inferenc
 
     assert result.error is False
     assert ("context_management" in requests[0]["body"]) is sends_context_management
+    assert ("context-management" in requests[0]["headers"]["anthropic-beta"]) is sends_context_management
 
 
 @pytest.mark.asyncio

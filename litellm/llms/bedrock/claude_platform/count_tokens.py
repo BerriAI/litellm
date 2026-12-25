@@ -1,18 +1,22 @@
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import urlsplit
 
 from pydantic import JsonValue, TypeAdapter
 
 from litellm.llms.anthropic.count_tokens.token_counter import AnthropicTokenCounter
-from litellm.llms.base_llm.base_utils import BaseTokenCounter, optional_str
+from litellm.llms.base_llm.base_utils import BaseTokenCounter, deployment_litellm_params, optional_str
 from litellm.llms.bedrock.base_aws_llm import run_aws_signing
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
+from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
 
 from .common_utils import (
+    CLAUDE_PLATFORM_ON_AWS_UNSUPPORTED_REQUEST_PARAMS,
     BedrockClaudePlatformMixin,
     filter_claude_platform_request_body,
     resolve_unsupported_override,
@@ -20,6 +24,7 @@ from .common_utils import (
 
 _CLAUDE_PLATFORM: Final = BedrockClaudePlatformMixin()
 _SIGNED_HEADERS: Final = TypeAdapter(dict[str, str])
+_CLAUDE_PLATFORM_HOST: Final = re.compile(r"aws-external-anthropic\.([a-z0-9-]+)\.api\.aws")
 
 
 def is_claude_platform_model(model: str) -> bool:
@@ -28,6 +33,18 @@ def is_claude_platform_model(model: str) -> bool:
 
 def _api_key(litellm_params: Mapping[str, object]) -> str | None:
     return optional_str(litellm_params.get("api_key")) or get_secret_str("ANTHROPIC_AWS_API_KEY")
+
+
+def _signing_params(litellm_params: Mapping[str, object], url: str) -> Mapping[str, object]:
+    host_region: Final = _CLAUDE_PLATFORM_HOST.fullmatch(urlsplit(url).hostname or "")
+    return litellm_params if host_region is None else {**litellm_params, "aws_region_name": host_region.group(1)}
+
+
+def _sends_context_management(litellm_params: Mapping[str, object]) -> bool:
+    override: Final = resolve_unsupported_override(litellm_params, log_invalid=False)
+    return "context_management" not in (
+        CLAUDE_PLATFORM_ON_AWS_UNSUPPORTED_REQUEST_PARAMS if override is None else override
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +73,7 @@ class ClaudePlatformCountUpstream:
         signed_headers, signed_body = await run_aws_signing(
             _CLAUDE_PLATFORM.sign_request,
             headers=dict(headers),
-            optional_params=dict(litellm_params),
+            optional_params=dict(_signing_params(litellm_params, url)),
             request_data=dict(sent_body),
             api_base=url,
             api_key=_api_key(litellm_params),
@@ -86,6 +103,21 @@ class ClaudePlatformTokenCounter(BaseTokenCounter):
         chat_params: Mapping[str, JsonValue] = MappingProxyType({}),
         count_options: Mapping[str, JsonValue] = MappingProxyType({}),
     ) -> TokenCountResponse | None:
+        if not is_claude_platform_model(model_to_use):
+            return await BedrockTokenCounter().count_tokens(
+                model_to_use,
+                messages,
+                contents,
+                deployment,
+                request_model,
+                tools,
+                system,
+                messages_format,
+                output_format,
+                context_management,
+                chat_params,
+                count_options,
+            )
         return await self._counter.count_tokens(
             BedrockModelInfo.get_claude_platform_model(model_to_use),
             messages,
@@ -96,7 +128,7 @@ class ClaudePlatformTokenCounter(BaseTokenCounter):
             system,
             messages_format,
             output_format,
-            context_management,
+            context_management if _sends_context_management(deployment_litellm_params(deployment)) else None,
             chat_params,
             count_options,
         )
