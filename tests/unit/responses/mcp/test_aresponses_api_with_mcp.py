@@ -3,6 +3,7 @@ import gc
 import json
 import logging
 import sys
+import uuid
 import warnings
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -3714,3 +3715,44 @@ async def test_bridged_stream_auto_execute_bills_nothing_for_a_round_served_from
     assert [(row["response_cost"], row["cache_hit"]) for row in both_cached.logged] == [(0.0, True)]
     assert client.usage is not None
     assert client.usage.cost == pytest.approx(_bridged_round_cost(470, 4))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_keyed_auto_execute_request_answers_after_running_its_tool_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    response_cache: litellm.Cache,
+    echo_tool_run_after_round_one_is_cached: AsyncMock,
+    stream: bool,
+) -> None:
+    rounds: Final = (_streamed if stream else _ok)(_ROUND_ONE_BODY), (_streamed if stream else _ok)(_ROUND_TWO_BODY)
+    _serve_responses(respx_mock, monkeypatch, rounds)
+    echo_tool: Final = MCPTool.model_validate(
+        {"name": "echo", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}},
+        by_name=False,
+    )
+
+    with (
+        patch.object(
+            LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            AsyncMock(return_value=([echo_tool], {"echo": "demo"})),
+        ),
+        patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", echo_tool_run_after_round_one_is_cached),
+    ):
+        response: Final = await litellm.aresponses(
+            model="openai/gpt-5.6",
+            input="Call echo with PING",
+            tools=[dict(_ECHO_MCP_TOOL)],
+            api_key="sk-mcp-rounds",
+            api_base="https://mcp-rounds.example.com/v1",
+            cache_key=f"caller-key-{uuid.uuid4().hex}",
+            stream=stream,
+        )
+        final: Final = _final_response(await _drain(response)) if stream else response
+
+    assert isinstance(final, ResponsesAPIResponse)
+    assert "function_call" not in _output_types(final.output)
+    assert final.output_text == "PING", "The follow-up round must not read the first round's tool call back"
+    assert echo_tool_run_after_round_one_is_cached.await_count == 1

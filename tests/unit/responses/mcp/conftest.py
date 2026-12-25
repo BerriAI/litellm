@@ -1,8 +1,39 @@
+import asyncio
 import importlib
+from unittest.mock import AsyncMock
 
 import pytest
+from fakeredis import FakeRedis, FakeServer
+from fakeredis.aioredis import FakeRedis as AsyncFakeRedis
+
+import litellm
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 
 
 @pytest.fixture(scope="module", autouse=True)
 def import_mcp_server_before_manager_doubles() -> None:
     importlib.import_module("litellm.proxy.mcp_server.server")
+
+
+@pytest.fixture(params=["local", "redis"])
+def response_cache(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> litellm.Cache:
+    if request.param == "redis":
+        server = FakeServer()
+        monkeypatch.setattr("litellm._redis.get_redis_client", lambda **_: FakeRedis(server=server))
+        monkeypatch.setattr("litellm._redis.get_redis_async_client", lambda **_: AsyncFakeRedis(server=server))
+    cache = litellm.Cache(type="local") if request.param == "local" else litellm.Cache(type="redis", host="127.0.0.1", port="6379")
+    monkeypatch.setattr(litellm, "cache", cache)
+    return cache
+
+
+@pytest.fixture
+def echo_tool_run_after_round_one_is_cached() -> AsyncMock:
+    async def run_echo(**_: object) -> list[dict[str, str]]:
+        for _ in range(50):
+            await asyncio.sleep(0)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        await asyncio.wait_for(asyncio.gather(*_PENDING_CACHE_WRITES), timeout=10)
+        return [{"tool_call_id": "call_echo", "result": "PING", "name": "echo"}]
+
+    return AsyncMock(side_effect=run_echo)

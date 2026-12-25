@@ -5,6 +5,7 @@ import queue
 import sys
 import threading
 import types
+import uuid
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -3360,3 +3361,48 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
 
     call_tool.assert_awaited_once()
     assert len(respx_mock.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_keyed_auto_execute_request_answers_after_running_its_tool_once(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    response_cache: litellm.Cache,
+    echo_tool_run_after_round_one_is_cached: AsyncMock,
+    stream: bool,
+):
+    rounds: Final = (_streamed if stream else _ok)(_CHAT_ROUND_ONE), (_streamed if stream else _ok)(_CHAT_ROUND_TWO)
+    _serve_chat_rounds(respx_mock, monkeypatch, rounds)
+    echo_tool: Final = MCPTool.model_validate(
+        {"name": "echo", "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}},
+        by_name=False,
+    )
+
+    with (
+        patch.object(
+            LiteLLM_Proxy_MCP_Handler,
+            "process_mcp_tools_without_openai_transform",
+            AsyncMock(return_value=([echo_tool], {"echo": "demo"})),
+        ),
+        patch.object(LiteLLM_Proxy_MCP_Handler, "execute_tool_calls", echo_tool_run_after_round_one_is_cached),
+    ):
+        response: Final = await litellm.acompletion(
+            model="openai/gpt-5.6",
+            messages=[{"role": "user", "content": "Call echo with PING"}],
+            tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
+            api_key="sk-mcp-chat-rounds",
+            api_base="https://mcp-chat-rounds.example.com/v1",
+            cache_key=f"caller-key-{uuid.uuid4().hex}",
+            stream=stream,
+        )
+        answer: Final = (
+            "".join(
+                [chunk.choices[0].delta.content or "" async for chunk in cast(CustomStreamWrapper, response) if chunk.choices]
+            )
+            if stream
+            else cast(ModelResponse, response).choices[0].message.content
+        )
+
+    assert answer == "PING", "The follow-up round must not read the first round's tool call back from the caller's key"
+    assert echo_tool_run_after_round_one_is_cached.await_count == 1

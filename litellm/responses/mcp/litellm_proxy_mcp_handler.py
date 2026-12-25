@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import chain
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypeAlias, TypedDict, TypeVar, overload
 
 from openai.types.chat import ChatCompletionToolParam
 from openai.types.responses.function_tool_param import FunctionToolParam
@@ -94,6 +94,9 @@ class MCPToolResult(TypedDict):
 
 class _AresponsesOptions(ExtraItemsTypedDict, total=False, extra_items=object):
     pass
+
+
+_V = TypeVar("_V")
 
 
 def _registered_mcp_servers() -> Collection[MCPServer]:
@@ -1705,7 +1708,9 @@ class LiteLLM_Proxy_MCP_Handler:
         For auto-execute scenarios, we need to disable streaming for the initial call
         so we can process the tool calls before streaming the final response.
         """
-        initial_params: Final = _AresponsesOptions(**call_params)
+        initial_params: Final = _AresponsesOptions(
+            **(LiteLLM_Proxy_MCP_Handler.without_caller_cache_key(call_params) if should_auto_execute else call_params)
+        )
 
         if should_auto_execute:
             # Disable streaming for initial call when auto-executing tools
@@ -1716,12 +1721,16 @@ class LiteLLM_Proxy_MCP_Handler:
     _prepare_initial_call_params = prepare_initial_call_params
 
     @staticmethod
+    def without_caller_cache_key(params: Mapping[str, _V]) -> Mapping[str, _V]:
+        return MappingProxyType({key: value for key, value in params.items() if key != "cache_key"})
+
+    @staticmethod
     def prepare_follow_up_call_params(
         call_params: Mapping[str, object], original_stream_setting: bool
     ) -> _AresponsesOptions:
         """Prepare call parameters for the follow-up LLM call after tool execution."""
         return _AresponsesOptions(
-            **{key: value for key, value in call_params.items() if key not in ("stream", "tool_choice")},
+            **{key: value for key, value in call_params.items() if key not in ("stream", "tool_choice", "cache_key")},
             **allowed_tools_tool_choice_kept_on_follow_up(call_params.get("tool_choice")),
             stream=original_stream_setting,
         )
