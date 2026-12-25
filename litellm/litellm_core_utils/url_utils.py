@@ -21,6 +21,7 @@ Admins can opt out via two ``litellm`` globals (wired from proxy config):
 
 import asyncio
 import os
+import re
 import socket
 from collections.abc import Collection, Mapping, Sequence
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
@@ -137,6 +138,20 @@ def redact_key_query_param(url: str) -> str:
     if not question_mark or masked == query:
         return url
     return f"{base}?{masked}{hash_mark}{fragment}"
+
+
+_PARAM_AFTER_DELIMITER: Final = re.compile(r"(?<=[?&#])([^=&#?]*)=([^&#]*)")
+
+
+def redact_key_params_anywhere(url: str) -> str:
+    return _PARAM_AFTER_DELIMITER.sub(
+        lambda found: (
+            f"{found.group(1)}={REDACTED_HEADER_VALUE}"
+            if unquote_plus(found.group(1)) in _KEY_QUERY_NAMES
+            else found.group(0)
+        ),
+        url,
+    )
 
 
 def redact_key_query_suffix(url: str, query: str) -> str:

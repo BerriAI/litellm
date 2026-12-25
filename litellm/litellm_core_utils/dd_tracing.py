@@ -151,13 +151,13 @@ class _TraceProcessorConfigurable(Protocol):
 
 
 def _mask_span_url(span: object) -> None:
-    from litellm.litellm_core_utils.url_utils import redact_key_query_param
+    from litellm.litellm_core_utils.url_utils import redact_key_params_anywhere
 
     if not has_attributes(span, _UrlTaggedSpan, "get_tag", "set_tag"):
         return
     url: Final = span.get_tag("http.url")
     if isinstance(url, str):
-        span.set_tag("http.url", redact_key_query_param(url))
+        span.set_tag("http.url", redact_key_params_anywhere(url))
 
 
 @dataclass(frozen=True, slots=True)

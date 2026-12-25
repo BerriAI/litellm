@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.url_utils import (
     is_local_host,
     is_loopback_host,
     join_api_base,
+    redact_key_params_anywhere,
     redact_key_query,
     redact_key_query_param,
     redact_key_query_suffix,
@@ -1432,4 +1433,26 @@ def test_redact_key_query_suffix_masks_the_sent_query_whatever_the_path_holds(
     url: str, query: str, logged: str
 ) -> None:
     assert redact_key_query_suffix(url, query) == logged
+
+
+@pytest.mark.parametrize(
+    "url, logged",
+    [
+        (
+            f"http://proxy.test/v1beta/models/m:generateContent#ref?key={_QUERY_KEY}",
+            f"http://proxy.test/v1beta/models/m:generateContent#ref?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://proxy.test/v1beta/models/m:generateContent?ref?alt=sse&k%65y={_QUERY_KEY}",
+            f"http://proxy.test/v1beta/models/m:generateContent?ref?alt=sse&k%65y={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://proxy.test/spend/logs?start=1&api_key={_QUERY_KEY}#x",
+            f"http://proxy.test/spend/logs?start=1&api_key={REDACTED_HEADER_VALUE}#x",
+        ),
+        ("http://proxy.test/key=kept/v1?apikey=kept&monkey=kept", "http://proxy.test/key=kept/v1?apikey=kept&monkey=kept"),
+    ],
+)
+def test_redact_key_params_anywhere_masks_key_params_after_any_delimiter(url: str, logged: str) -> None:
+    assert redact_key_params_anywhere(url) == logged
 
