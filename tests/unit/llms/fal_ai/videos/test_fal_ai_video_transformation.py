@@ -1297,6 +1297,39 @@ class TestFalAIVideoTransformation:
                     model, {"duration": str(duration), "resolution": resolution}
                 ) == pytest.approx(price)
 
+    @pytest.mark.parametrize("resolution", [None, "540p", "720p", "1080p"])
+    def test_luma_ray_text_to_video_ten_second_clip_bills_three_times_the_five_second_clip(
+        self, resolution: str | None, local_model_cost_map: None
+    ) -> None:
+        """fal reports 15, 30 and 120 billable units of $0.03 for a 10s clip against 5, 10 and 40 for 5s.
+
+        Read from the x-fal-billable-units header of live luma/agent/ray/v3.2/text-to-video calls on
+        2026-12-24, so a per second rate derived from the 5s clip records a third less than fal charges.
+        """
+        model: Final = "luma/agent/ray/v3.2/text-to-video"
+        response: Final = Mock(spec=httpx.Response)
+        response.json.return_value = {"request_id": "abc"}
+
+        def recorded_cost(duration: str) -> float:
+            video: Final = self.config.transform_video_create_response(
+                model=model,
+                raw_response=response,
+                logging_obj=self.logging_obj,
+                custom_llm_provider="fal_ai",
+                request_data={"duration": duration} | ({"resolution": resolution} if resolution else {}),
+            )
+            assert video.usage is not None
+            return default_video_cost_calculator(
+                model,
+                video.usage["duration_seconds"],
+                "fal_ai",
+                video_resolution=video.usage["video_resolution"],
+            )
+
+        five_seconds: Final = recorded_cost("5s")
+        assert five_seconds == pytest.approx({"540p": 0.15, "720p": 0.3, "1080p": 1.2}[resolution or "540p"])
+        assert recorded_cost("10s") == pytest.approx(3 * five_seconds)
+
     def test_h3_video_cost_uses_model_info_tiers(self, local_model_cost_map):
         row = litellm.model_cost[f"fal_ai/{H3_TEXT_MODEL}"]
         model_info = litellm.get_model_info(model=H3_TEXT_MODEL, custom_llm_provider="fal_ai")
