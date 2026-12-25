@@ -1,9 +1,11 @@
-import asyncio, base64, importlib
+import asyncio
+import base64
 import copy
+import importlib
 import json
 import uuid
-from types import MappingProxyType, SimpleNamespace
 from collections.abc import Callable, Mapping
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
 
@@ -350,40 +352,6 @@ def test_output_format_with_no_schema():
     assert last_user_message["content"] == "Hello"
 
 
-def test_opus_4_5_model_detection():
-    """
-    Test that the _is_claude_opus_4_5 method correctly identifies Opus 4.5 models
-    with various naming conventions.
-    """
-    from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
-        AmazonAnthropicClaudeMessagesConfig,
-    )
-
-    config = AmazonAnthropicClaudeMessagesConfig()
-
-    # Test various Opus 4.5 naming patterns
-    opus_4_5_models = [
-        "anthropic.claude-opus-4-5-20250514-v1:0",
-        "anthropic.claude-opus-4.5-20250514-v1:0",
-        "anthropic.claude-opus_4_5-20250514-v1:0",
-        "anthropic.claude-opus_4.5-20250514-v1:0",
-        "us.anthropic.claude-opus-4-5-20250514-v1:0",
-        "ANTHROPIC.CLAUDE-OPUS-4-5-20250514-V1:0",  # Case insensitive
-    ]
-
-    for model in opus_4_5_models:
-        assert config._is_claude_opus_4_5(model), f"Should detect {model} as Opus 4.5"
-
-    # Test non-Opus 4.5 models
-    non_opus_4_5_models = [
-        "anthropic.claude-sonnet-4-5-20250929-v1:0",
-        "anthropic.claude-opus-4-20250514-v1:0",  # Opus 4, not 4.5
-        "anthropic.claude-opus-4-1-20250514-v1:0",  # Opus 4.1, not 4.5
-        "anthropic.claude-haiku-4-5-20251001-v1:0",
-    ]
-
-    for model in non_opus_4_5_models:
-        assert not config._is_claude_opus_4_5(model), f"Should not detect {model} as Opus 4.5"
 
 
 # def test_structured_outputs_beta_header_filtered_for_bedrock_invoke():

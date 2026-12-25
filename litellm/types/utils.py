@@ -25,6 +25,7 @@ from openai.types.audio.transcription_create_params import (
 )
 from openai.types.batch_usage import BatchUsage, InputTokensDetails, OutputTokensDetails
 from openai.types.chat.chat_completion import ChatCompletion as ChatCompletion
+from openai.types.completion_choice import CompletionChoice
 from openai.types.completion_usage import (
     CompletionTokensDetails,
     CompletionUsage,
@@ -70,7 +71,12 @@ from litellm.types.llms.base import (
     LiteLLMPydanticObjectBase,
 )
 from litellm.types.mcp import MCPServerCostInfo
-from litellm.types.token_count import TokenCountModelInfo, TokenCountSource, TokenCountTokenizer
+from litellm.types.token_count import (
+    TokenCountModelInfo,
+    TokenCountSource,
+    TokenCountThinkingSwitch,
+    TokenCountTokenizer,
+)
 from litellm.types.workload_identity import (
     ANTHROPIC_WIF_KWARGS_KEYS,
     OPENAI_WIF_KWARGS_KEYS,
@@ -286,6 +292,11 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     token_count_tool_framing: ReadOnly[int | None]
     token_count_responses_framing: ReadOnly[int | None]
     token_count_responses_tool_framing: ReadOnly[int | None]
+    token_count_thinking_framing: ReadOnly[int | None]
+    token_count_non_thinking_framing: ReadOnly[int | None]
+    token_count_thinking_on_by_default: ReadOnly[bool | None]
+    token_count_thinking_switches: ReadOnly[Sequence[TokenCountThinkingSwitch] | None]
+    token_count_responses_thinking_switches: ReadOnly[Sequence[TokenCountThinkingSwitch] | None]
     token_count_model: ReadOnly[TokenCountModelInfo | None]
     token_count_tokenizer: ReadOnly[TokenCountTokenizer | None]
 
@@ -571,6 +582,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
     bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
+    bedrock_supports_converse_unsigned_reasoning_replay: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
     supports_bedrock_invoke_prompt: ReadOnly[bool | None]
     supports_bedrock_runtime_chat_completions_inline_reasoning: ReadOnly[bool | None]
@@ -729,6 +741,9 @@ class CallTypes(str, Enum):
     #########################################################
     create_interaction = "create_interaction"
     acreate_interaction = "acreate_interaction"
+    aget_interaction = "aget_interaction"
+    adelete_interaction = "adelete_interaction"
+    acancel_interaction = "acancel_interaction"
 
     #########################################################
     # Container Call Types
@@ -877,6 +892,10 @@ CallTypesLiteral = Literal[
     "compact_responses",
     "acompact_responses",
     "acreate_skill",
+    "acreate_interaction",
+    "aget_interaction",
+    "adelete_interaction",
+    "acancel_interaction",
     "acreate_realtime_client_secret",
     "arealtime_calls",
     "acreate_realtime_transcription_session",
@@ -2075,6 +2094,14 @@ def _carries_non_finite_number(cost: object) -> bool:
     return any(_is_non_finite_float(member) for member in _COST_BREAKDOWN_ADAPTER.validate_python(cost).values())
 
 
+def _with_cache_creation_split(
+    details: PromptTokensDetailsWrapper | None, split: CacheCreationTokenDetails | None
+) -> PromptTokensDetailsWrapper | None:
+    if split is None:
+        return details
+    return (details or PromptTokensDetailsWrapper()).model_copy(update={"cache_creation_token_details": split})
+
+
 class Usage(SafeAttributeModel, CompletionUsage):
     model_config = ConfigDict(defer_build=False)
 
@@ -2175,12 +2202,16 @@ class Usage(SafeAttributeModel, CompletionUsage):
             else:
                 _prompt_tokens_details.cache_write_tokens = params["cache_creation_input_tokens"]
 
+        prompt_tokens_details_with_split: Final = _with_cache_creation_split(
+            _prompt_tokens_details, _nested_cache_creation_token_details(params.get("cache_creation"))
+        )
+
         super().__init__(
             prompt_tokens=prompt_tokens or 0,
             completion_tokens=completion_tokens or 0,
             total_tokens=total_tokens or 0,
             completion_tokens_details=_completion_tokens_details or None,
-            prompt_tokens_details=_prompt_tokens_details or None,
+            prompt_tokens_details=prompt_tokens_details_with_split or None,
         )
 
         if isinstance(server_tool_use, dict):
@@ -2364,9 +2395,10 @@ class ModelResponseStream(ModelResponseBase):
         provider_specific_fields: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
-        if choices is not None and isinstance(choices, list):
+        choice_list: Final = [choices] if isinstance(choices, (dict, BaseModel)) else choices
+        if isinstance(choice_list, list):
             new_choices: Final = []
-            for choice in choices:
+            for choice in choice_list:
                 _new_choice = None
                 if isinstance(choice, StreamingChoices):
                     _new_choice = choice
@@ -2709,6 +2741,30 @@ class TextChoices(OpenAIObject):
             return self.dict()
 
 
+def _as_streaming_text_choice(choice: object) -> TextChoices | None:
+    if isinstance(choice, TextChoices):
+        return choice.model_copy()
+    if isinstance(choice, CompletionChoice):
+        return TextChoices(**choice.model_dump())
+    if not isinstance(choice, dict):
+        return None
+    if "text" not in choice and ("delta" in choice or "message" in choice):
+        return None
+    try:
+        return TextChoices(**choice)
+    except ValidationError:
+        return TextChoices(**{**choice, "logprobs": None})
+
+
+def _streaming_text_choices(choices: object) -> Sequence[TextChoices]:
+    if not isinstance(choices, list | tuple):
+        return [TextChoices()]
+    text_choices: Final = [
+        text_choice for text_choice in map(_as_streaming_text_choice, choices) if text_choice is not None
+    ]
+    return text_choices if text_choices or not choices else [TextChoices()]
+
+
 class TextCompletionResponse(OpenAIObject):
     """
     {
@@ -2759,7 +2815,7 @@ class TextCompletionResponse(OpenAIObject):
     ) -> None:
         if stream:
             object = "text_completion.chunk"
-            choices = [TextChoices()]
+            choices = _streaming_text_choices(choices)
         else:
             object = "text_completion"
             if choices is not None and isinstance(choices, list):
@@ -3171,11 +3227,6 @@ class GenericImageParsingChunk(TypedDict):
     type: str
     media_type: str
     data: str
-
-
-class ResponseFormatChunk(TypedDict, total=False):
-    type: Required[Literal["json_object", "text"]]
-    response_schema: dict
 
 
 class LoggedLiteLLMParams(TypedDict, total=False):
@@ -4508,6 +4559,11 @@ DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
         "token_count_tool_framing",
         "token_count_responses_framing",
         "token_count_responses_tool_framing",
+        "token_count_thinking_framing",
+        "token_count_non_thinking_framing",
+        "token_count_thinking_on_by_default",
+        "token_count_thinking_switches",
+        "token_count_responses_thinking_switches",
         "token_count_model",
     }
 )

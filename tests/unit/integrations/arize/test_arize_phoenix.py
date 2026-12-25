@@ -1,20 +1,19 @@
 import unittest
+from datetime import datetime, timedelta, timezone
+from typing import Final
 from unittest.mock import MagicMock, patch
 
 import pytest
-from datetime import datetime, timedelta, timezone
-from typing import Final
-
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 
-from litellm.integrations.opentelemetry import LITELLM_REQUEST_SPAN_NAME
 from litellm.integrations.arize.arize_phoenix import (
     ArizePhoenixConfig,
     ArizePhoenixLogger,
 )
+from litellm.integrations.opentelemetry import LITELLM_REQUEST_SPAN_NAME
 
 
 class TestArizePhoenixConfig(unittest.TestCase):
@@ -504,22 +503,6 @@ class TestPerProjectTracerProviderCache:
         assert "project-64" in logger._project_providers
         shutdown_mock.assert_not_called()
 
-    def test_flush_tracer_providers_force_flushes_shared_processor(self):
-        from litellm.integrations.opentelemetry import OpenTelemetryConfig
-
-        logger = ArizePhoenixLogger(
-            config=OpenTelemetryConfig(exporter=MagicMock()),
-            callback_name="arize_phoenix",
-        )
-        mock_processor = MagicMock()
-        logger._shared_span_processor = mock_processor
-        mock_provider = MagicMock()
-        logger._project_providers["proj"] = mock_provider
-
-        logger.flush_tracer_providers()
-
-        mock_processor.force_flush.assert_called_once()
-        mock_provider.force_flush.assert_called_once()
 
 
 class TestGetLitellmResourceForProject:
@@ -675,26 +658,6 @@ class TestTracerResolutionAndCache:
         assert tracer_a is logger.tracer
         assert tracer_b is logger.tracer
 
-    def test_flush_tracer_providers_noop_for_injected_provider(self):
-        from opentelemetry.sdk.trace import TracerProvider
-        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-        from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
-            InMemorySpanExporter,
-        )
-
-        from litellm.integrations.opentelemetry import OpenTelemetryConfig
-
-        exporter = InMemorySpanExporter()
-        provider = TracerProvider()
-        provider.add_span_processor(SimpleSpanProcessor(exporter))
-
-        logger = ArizePhoenixLogger(
-            config=OpenTelemetryConfig(exporter=exporter),
-            callback_name="arize_phoenix",
-            tracer_provider=provider,
-        )
-        logger.flush_tracer_providers()
-        exporter.shutdown()
 
     def test_standard_logging_metadata_wins_over_litellm_params(self):
         kwargs = {

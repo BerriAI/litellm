@@ -1526,16 +1526,35 @@ def test_configuration_identity_never_holds_a_profile_secret() -> None:
     assert all(secret not in identity for secret in ("token-1", "id-1", "secret-1"))
 
 
-@pytest.mark.parametrize("profiles", (None, ()), ids=("none", "empty"))
-def test_configuration_identity_of_a_server_without_profiles_is_that_of_a_bare_server(
-    profiles: tuple[object, ...] | None,
-) -> None:
-    identity: Final = catalog._configuration_identity(_bare_server(additional_auth=profiles))
+def test_configuration_identity_of_a_server_without_profiles_is_that_of_a_bare_server() -> None:
+    identity: Final = catalog._configuration_identity(_bare_server(additional_auth=None))
     assert identity == catalog._configuration_identity(_bare_server())
     assert (
         json.loads(identity)
         .keys()
         .isdisjoint({"additional_auth", "additional_auth_secrets_digest", "auth_profiles_unreadable"})
+    )
+
+
+def test_configuration_identity_keeps_that_every_account_was_removed() -> None:
+    removed: Final = catalog._configuration_identity(_bare_server(additional_auth=()))
+    assert removed != catalog._configuration_identity(_bare_server())
+    assert json.loads(removed)["additional_auth"] == []
+
+
+@pytest.mark.asyncio
+async def test_configuration_identity_of_an_empty_yaml_account_list_is_that_of_no_list(
+    config_only_mcp_manager_factory: Callable[[], MCPServerManager],
+) -> None:
+    entry: Final = {"url": "https://upstream.invalid/mcp", "transport": "http", "server_id": "tickets"}
+    listed, unlisted = config_only_mcp_manager_factory(), config_only_mcp_manager_factory()
+    await listed.load_servers_from_config({"tickets": {**entry, "additional_auth": []}})
+    await unlisted.load_servers_from_config({"tickets": entry})
+    server: Final = listed.config_mcp_servers["tickets"]
+
+    assert server.additional_auth is None
+    assert catalog._configuration_identity(server) == catalog._configuration_identity(
+        unlisted.config_mcp_servers["tickets"]
     )
 
 
@@ -1871,7 +1890,8 @@ async def test_scheduled_reload_retries_only_background_oauth_discovery(
     from litellm.proxy import proxy_server
     from litellm.proxy.mcp_server import db
 
-    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    no_accounts: Final = SimpleNamespace(query_raw=AsyncMock(return_value=()))
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(writer_db=no_accounts))
     reads: Final = AsyncMock(return_value=())
     monkeypatch.setattr(db, "get_runtime_mcp_server_rows", reads)
     monkeypatch.setattr(db, "get_mcp_server_oauth_client_credentials_by_id", AsyncMock(return_value={}))

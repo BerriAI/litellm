@@ -4634,3 +4634,33 @@ def test_cached_reply_replayed_as_a_stream_has_no_logprobs_while_a_guardrail_is_
 
     assert _replayed_logprob_tokens(cached_reply) == []
     assert cached_reply == _cached_reply_with_logprobs(), "the cached entry itself is left as it was read"
+
+
+@pytest.mark.asyncio
+async def test_cached_async_text_completion_stream_replays_text_completion_chunks(monkeypatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    request: Final = {
+        "model": "gpt-3.5-turbo-instruct",
+        "prompt": f"count upward {uuid.uuid4()}",
+        "mock_response": "four, five, six",
+        "stream": True,
+        "caching": True,
+    }
+
+    async def streamed_text() -> tuple[list[str], str]:
+        chunks: Final = [chunk async for chunk in await litellm.atext_completion(**request)]
+        return (
+            sorted({chunk.object for chunk in chunks}),
+            "".join(chunk.choices[0].text or "" for chunk in chunks),
+        )
+
+    async def stream_is_cached() -> None:
+        while not litellm.cache.cache.cache_dict:
+            await asyncio.sleep(0)
+
+    miss: Final = await streamed_text()
+    await asyncio.wait_for(stream_is_cached(), timeout=5)
+    hit: Final = await streamed_text()
+
+    assert miss == (["text_completion"], "four, five, six")
+    assert hit == miss
