@@ -172,7 +172,7 @@ async def test_a_key_bound_credential_authenticates_only_with_a_proof_from_its_k
 async def test_websocket_upgrade_accepts_dpop_proof_for_its_http_or_ws_url(
     monkeypatch: pytest.MonkeyPatch, path: str, fixed_model: bool, websocket_scheme: str, proof_scheme: str, accepted: bool
 ) -> None:
-    credential: Final = "sk-dpop-websocket-key"
+    credential: Final = "<DPOP_WEBSOCKET_KEY>"
     token: Final = hash_token(credential)
     key_cache: Final = UserApiKeyCache()
     key_cache.set_cache(
@@ -183,7 +183,7 @@ async def test_websocket_upgrade_accepts_dpop_proof_for_its_http_or_ws_url(
             metadata={DPOP_JKT_METADATA_KEY: rfc7638_thumbprint(KEY.public_key())},
         ),
     )
-    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "<MASTER_KEY>")
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_with_empty_config())
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", key_cache)
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
