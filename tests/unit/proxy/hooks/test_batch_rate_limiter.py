@@ -1037,9 +1037,9 @@ async def test_a_gemini_file_with_no_count_from_upload_is_refused_instead_of_let
             call_type="acreate_batch",
         )
 
-    assert refused.value.status_code == 503
-    assert f"could not read batch input file {file_id}" in str(refused.value.detail)
-    assert refused_download.called
+    assert refused.value.status_code == 400
+    assert refused.value.detail.startswith(f"LiteLLM could not read batch input file {file_id}")
+    assert not refused_download.called
 
 
 @pytest.mark.asyncio
@@ -1086,7 +1086,7 @@ async def test_a_batch_whose_input_file_cannot_be_read_is_refused_under_a_limit(
         )
 
     assert refused.value.status_code == refusal_status
-    assert "could not read batch input file file-unreadable" in str(refused.value.detail)
+    assert refused.value.detail.startswith("LiteLLM could not read batch input file file-unreadable")
 
 
 _BATCH_ALIAS: Final = "nano-batch-alias"

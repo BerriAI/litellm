@@ -38,7 +38,7 @@ from litellm.exceptions import RateLimitErrorCategory
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.file_id_codec import decode_model_from_file_id
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.models.managed_files import BatchInputFileSummary
+from litellm.models.managed_files import BatchInputFileSummary, LiteLLM_ManagedFileTable
 from litellm.proxy._types import (
     ProxyErrorTypes,
     ProxyException,
@@ -62,7 +62,7 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
     plan_batch_enqueued_tokens,
     resolve_batch_enqueued_token_scopes,
 )
-from litellm.proxy.hooks.batch_input_file_summary import summarize_batch_input
+from litellm.proxy.hooks.batch_input_file_summary import deployment_model_counted_at_upload, summarize_batch_input
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     ITPM_DESCRIPTOR_KEYS,
     OTPM_DESCRIPTOR_KEYS,
@@ -214,30 +214,28 @@ def _summary_of_content(file_id: str, file_content: object) -> BatchInputFileSum
     )
 
 
-async def _stored_batch_input_summary(file_id: str, parent_otel_span: "Span | None") -> BatchInputFileSummary | None:
+async def _managed_file_row(file_id: str, parent_otel_span: "Span | None") -> LiteLLM_ManagedFileTable | None:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
     managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files") if proxy_logging_obj else None
     if not isinstance(managed_files_obj, ManagedFileIdReader):
         return None
-    row: Final = await managed_files_obj.get_unified_file_id(file_id, parent_otel_span)
-    return row.batch_input_summary if row is not None else None
+    return await managed_files_obj.get_unified_file_id(file_id, parent_otel_span)
 
 
-def _unreadable_batch_input_file(file_id: str, error: Exception) -> HTTPException:
-    provider_refused: Final = (
-        isinstance(error, (BaseLLMException, openai.APIStatusError)) and 400 <= error.status_code < 500
-    )
+def _provider_refused(error: Exception) -> bool:
+    return isinstance(error, (BaseLLMException, openai.APIStatusError)) and 400 <= error.status_code < 500
+
+
+def _unreadable_batch_input_file(file_id: str, status_code: int) -> HTTPException:
     return HTTPException(
-        status_code=400 if provider_refused else 503,
-        detail={
-            "error": (
-                f"LiteLLM could not read batch input file {file_id} to count it against the batch limits that "
-                "apply to this request, so it did not create the batch. Some providers, such as Gemini, never "
-                "serve back a file uploaded to them, so LiteLLM counts their files when they are uploaded through "
-                "LiteLLM with target_model_names or model. Upload the file that way and create the batch again."
-            )
-        },
+        status_code=status_code,
+        detail=(
+            f"LiteLLM could not read batch input file {file_id} to check it against this key's batch limits and "
+            "model access, so it did not create the batch. A provider that never serves back an uploaded file, "
+            "such as Gemini, can only be checked when the file is uploaded through LiteLLM with target_model_names "
+            "or model, so upload it that way and create the batch again."
+        ),
     )
 
 
@@ -1234,7 +1232,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             raise
         except Exception as e:
             verbose_proxy_logger.error("Error counting input file usage for %s: %s", file_id, e)
-            raise _unreadable_batch_input_file(file_id, e) from e
+            raise _unreadable_batch_input_file(file_id, 400 if _provider_refused(e) else 503) from e
         else:
             return usage
 
@@ -1248,15 +1246,13 @@ class _PROXY_BatchRateLimiter(CustomLogger):
     ) -> BatchInputFileSummary:
         if is_managed_file and user_api_key_dict is not None:
             return await self._managed_file_summary(file_id=file_id, user_api_key_dict=user_api_key_dict)
-        stored: Final = (
-            await _stored_batch_input_summary(
-                file_id, user_api_key_dict.parent_otel_span if user_api_key_dict else None
-            )
+        row: Final = (
+            await _managed_file_row(file_id, user_api_key_dict.parent_otel_span if user_api_key_dict else None)
             if decode_model_from_file_id(file_id)
             else None
         )
-        if stored is not None:
-            return stored
+        if row is not None and row.batch_input_summary is not None:
+            return row.batch_input_summary
         provider_file_id, fetch_kwargs = await self._resolve_batch_input_file_fetch_params(
             file_id=file_id,
             custom_llm_provider=custom_llm_provider,
@@ -1430,9 +1426,15 @@ class _PROXY_BatchRateLimiter(CustomLogger):
 
         await self._check_managed_file_ownership(managed_files_obj, file_id, user_api_key_dict)
 
-        stored: Final = await _stored_batch_input_summary(file_id, user_api_key_dict.parent_otel_span)
-        if stored is not None:
-            return stored
+        row: Final = await _managed_file_row(file_id, user_api_key_dict.parent_otel_span)
+        if row is not None and row.batch_input_summary is not None:
+            return row.batch_input_summary
+        if (
+            row is not None
+            and not row.storage_backend
+            and deployment_model_counted_at_upload(llm_router, "batch", tuple(row.model_mappings))
+        ):
+            raise _unreadable_batch_input_file(file_id, 400)
 
         file_content: Final = await managed_files_obj.afile_content(
             file_id=file_id,
