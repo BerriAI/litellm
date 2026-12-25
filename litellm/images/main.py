@@ -245,6 +245,7 @@ async def aimage_generation(*args, **kwargs: object) -> ImageResponse | AsyncIma
             model=require_attributes(model, str, "startswith"),
             custom_llm_provider=provider_hints.get("custom_llm_provider"),
             api_base=provider_hints.get("api_base"),
+            api_key=str_param(kwargs, "api_key"),
             litellm_params=(
                 _chatgpt_image_params(_OBJECT_DICT_ADAPTER.validate_python(kwargs))
                 if provider_hints.get("custom_llm_provider") == "chatgpt"

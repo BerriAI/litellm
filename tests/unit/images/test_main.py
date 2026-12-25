@@ -796,6 +796,45 @@ def test_chatgpt_image_generation_with_routing_params_sends_the_callers_token_ov
     assert route.calls.last.request.headers["authorization"] == f"Bearer {expected_token}"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "routing", [{"custom_llm_provider": "chatgpt"}, {"api_base": "https://chatgpt.com/backend-api/codex"}]
+)
+async def test_chatgpt_image_generation_with_routing_params_and_a_caller_token_needs_no_host_login(
+    asynchronous: bool,
+    routing: dict[str, str],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
+    route: Final = respx_mock.post("https://chatgpt.com/backend-api/codex/images/generations").mock(
+        return_value=httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": "aW1n"}]})
+    )
+    params: Final = {
+        "model": "chatgpt/gpt-image-2",
+        "prompt": "A blue circle",
+        "api_key": "caller-token",
+        **routing,
+        **(
+            {
+                "client": AsyncOpenAI(
+                    api_key="fake", base_url="https://chatgpt.com/backend-api/codex", http_client=httpx.AsyncClient()
+                )
+            }
+            if asynchronous
+            else {}
+        ),
+    }
+
+    response: Final = await litellm.aimage_generation(**params) if asynchronous else litellm.image_generation(**params)
+
+    assert response.data[0].b64_json == "aW1n"
+    assert route.calls.last.request.headers["authorization"] == "Bearer caller-token"
+
+
 def test_image_generation_without_a_model_or_provider_fails_before_calling_any_provider(
     respx_mock: respx.MockRouter,
 ) -> None:

@@ -2562,9 +2562,10 @@ async def test_aresponses_websocket_refuses_a_user_api_key_dict_without_auth_att
     [
         ({"api_key": "caller-key", "api_base": "http://caller-proxy.example"}, ("caller-proxy", "Bearer caller-key")),
         ({"api_base": "http://caller-proxy.example"}, ("env-proxy", "Bearer env-key")),
+        ({"api_key": "", "api_base": "http://caller-proxy.example"}, ("env-proxy", "Bearer env-key")),
         ({}, ("env-proxy", "Bearer env-key")),
     ],
-    ids=["caller-key-and-base", "caller-base-only", "no-caller-credentials"],
+    ids=["caller-key-and-base", "caller-base-only", "caller-empty-key-and-base", "no-caller-credentials"],
 )
 async def test_aresponses_with_use_litellm_proxy_sends_the_callers_key_to_the_callers_proxy(
     monkeypatch: pytest.MonkeyPatch,

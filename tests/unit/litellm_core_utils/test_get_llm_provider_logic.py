@@ -959,9 +959,10 @@ def test_known_endpoint_api_base_returns_the_callers_api_key_over_the_env_key(
         ("caller-key", "http://caller-proxy.example", ("caller-key", "http://caller-proxy.example")),
         ("caller-key", None, ("caller-key", "http://env-proxy.example")),
         (None, "http://caller-proxy.example", ("env-key", "http://env-proxy.example")),
+        ("", "http://caller-proxy.example", ("env-key", "http://env-proxy.example")),
         (None, None, ("env-key", "http://env-proxy.example")),
     ],
-    ids=["key-and-base", "key-only", "base-only-keeps-env-pair", "neither"],
+    ids=["key-and-base", "key-only", "base-only-keeps-env-pair", "empty-key-and-base-keeps-env-pair", "neither"],
 )
 def test_use_litellm_proxy_resolves_the_key_and_base_carried_in_litellm_params(
     params_key: str | None,
