@@ -10,7 +10,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.vertex_ai.common_utils import get_vertex_interaction_id_from_url
 from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec, InvalidInteractionId
-from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
+from litellm.types.passthrough_endpoints.vertex_ai import VertexDeploymentMetadata, VertexPassThroughCredentials
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -26,6 +26,7 @@ class InteractionRoute:
     body: InteractionBody | None = None
     pinned: bool = False
     credentials: VertexPassThroughCredentials | None = field(default=None, repr=False)
+    deployment: VertexDeploymentMetadata | None = field(default=None, repr=False)
 
     def accepts_credentials(self, project: str | None, location: str | None) -> bool:
         return not self.pinned or (project in (None, self.project) and location in (None, self.location))
@@ -35,9 +36,11 @@ class InteractionRoute:
 class _Deployment:
     model: str
     credentials: VertexPassThroughCredentials = field(repr=False)
+    metadata: VertexDeploymentMetadata | None = field(repr=False)
 
 
-def _vertex_deployment(params: Mapping[str, object]) -> _Deployment | None:
+def _vertex_deployment(row: Mapping[str, object]) -> _Deployment | None:
+    params: Final = as_str_mapping(row.get("litellm_params")) or {}
     model: Final = params.get("model")
     if params.get("use_in_pass_through") is not True or not isinstance(model, str):
         return None
@@ -57,7 +60,7 @@ def _vertex_deployment(params: Mapping[str, object]) -> _Deployment | None:
     )
     if not credentials.vertex_project or not credentials.vertex_location:
         return None
-    return _Deployment(upstream, credentials)
+    return _Deployment(upstream, credentials, VertexDeploymentMetadata.from_row(row))
 
 
 async def _select_deployment(model: str, router: Router, call_id: str, team_id: str | None) -> _Deployment | None:
@@ -70,10 +73,8 @@ async def _select_deployment(model: str, router: Router, call_id: str, team_id: 
             "Vertex interactions deployment lookup failed for %s: %s", model, type(error).__name__
         )
         return None
-    if not isinstance(deployment, Mapping):
-        return None
-    params: Final = as_str_mapping(deployment.get("litellm_params"))
-    return _vertex_deployment(params) if params else None
+    row: Final = as_str_mapping(deployment)
+    return _vertex_deployment(row) if row else None
 
 
 def _pinned_deployment(route: InteractionRoute, model: str, router: Router, team_id: str | None) -> _Deployment | None:
@@ -81,7 +82,7 @@ def _pinned_deployment(route: InteractionRoute, model: str, router: Router, team
     candidates: Final = tuple(
         target
         for row in registry.deployments(model, team_id=team_id) or ()
-        if registry.includes(row, team_id=team_id) and (target := _vertex_deployment(row["litellm_params"])) is not None
+        if registry.includes(row, team_id=team_id) and (target := _vertex_deployment(row)) is not None
     )
     for candidate in candidates:
         if route.accepts_credentials(candidate.credentials.vertex_project, candidate.credentials.vertex_location):
@@ -143,6 +144,7 @@ async def resolve_interaction_route(
         project=credentials.vertex_project,
         location=credentials.vertex_location,
         credentials=credentials,
+        deployment=deployment.metadata,
     )
 
 
