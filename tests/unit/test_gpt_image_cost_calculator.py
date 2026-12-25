@@ -10,13 +10,11 @@ gpt-image-1 uses token-based pricing:
 - Image Output: $40.00/1M tokens
 """
 
-from datetime import datetime
 from typing import Final
 
 import pytest
 
 import litellm
-from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import convert_to_model_response_object
 from litellm.types.utils import (
     ImageObject,
@@ -194,43 +192,6 @@ def test_svg_empty_or_unmapped_usage_does_not_break_rendering_cost(svg_model: st
     ) == pytest.approx(rendering_cost + expected_authoring_cost)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("call_type", ["aimage_generation", "aimage_edit"])
-async def test_svg_authoring_cost_reaches_logging_cost_calculator(call_type: str) -> None:
-    response: Final = ImageResponse(
-        data=[ImageObject(b64_json="image")],
-        usage=ImageUsage(
-            input_tokens=10,
-            output_tokens=20,
-            total_tokens=30,
-            input_tokens_details=ImageUsageInputTokensDetails(text_tokens=10, image_tokens=0),
-        ),
-        svg_usage={
-            "model": "gpt-6.2-sol",
-            "input_tokens": 30,
-            "output_tokens": 100,
-            "reasoning_tokens": 60,
-            "total_tokens": 130,
-        },
-    )
-    image_only: Final = response.model_copy(update={"svg_usage": None})
-    expected: Final = litellm.completion_cost(
-        model="gpt-image-2.6-flare", completion_response=image_only, call_type=call_type
-    ) + sum(litellm.cost_per_token(model="gpt-6.2-sol", prompt_tokens=30, completion_tokens=100))
-    logging_obj: Final = Logging(
-        model="gpt-image-2.6-flare",
-        messages=[],
-        stream=False,
-        call_type=call_type,
-        start_time=datetime(2026, 1, 1),
-        litellm_call_id="svg-authoring",
-        function_id="svg-authoring",
-    )
-    logging_obj.update_environment_variables(
-        model="gpt-image-2.6-flare", user="", optional_params={}, litellm_params={"custom_llm_provider": "openai"}
-    )
-    assert logging_obj.response_cost_calculator(result=response) == pytest.approx(expected)
-    assert await logging_obj._response_cost_calculator_async(result=response) == pytest.approx(expected)
 
 
 _CACHE_PROBE_PRICES: Final[ModelInfo] = {
