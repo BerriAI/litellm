@@ -3262,9 +3262,13 @@ def client(original_function):
                 from litellm.llms.github_copilot.per_user_auth import github_copilot_shared_login_api_base as pinned
 
                 retry_model: Final = retry_kwargs.get("model", retry_args[0] if retry_args else None)
-                async with pinned(retry_kwargs, retry_model, retry_call_type):
+                credentialed_kwargs: Final = {
+                    **retry_kwargs,
+                    **(await acredential_updates(retry_kwargs, retry_call_type)),
+                }
+                async with pinned(credentialed_kwargs, retry_model, retry_call_type):
                     with retrying_call(retries_itself=True):
-                        return await original_function(*retry_args, **retry_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
+                        return await original_function(*retry_args, **credentialed_kwargs)  # pyright: ignore[reportUnknownVariableType]  # original_function is the untyped wrapped callable
 
             num_retries, kwargs = _get_wrapper_num_retries(kwargs=kwargs, exception=e, reads_global=reads_global)
             if retry_call_type == CallTypes.acompletion.value:

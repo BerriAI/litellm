@@ -8425,6 +8425,39 @@ async def test_a_call_naming_an_unloaded_credential_never_reaches_the_provider_o
 
 
 @pytest.mark.asyncio
+async def test_an_async_retry_of_a_call_naming_an_unloaded_credential_never_reaches_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-the-proxy-own-key")
+
+    with respx.mock(assert_all_called=False) as transport:
+        transport.post("https://api.openai.com/v1/chat/completions").respond(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5.4-nano",
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+        with pytest.raises(litellm.BadRequestError, match="No credential named 'gs-nocred' is loaded"):
+            await litellm.acompletion(
+                model="openai/gpt-5.4-nano",
+                messages=[{"role": "user", "content": "ping"}],
+                litellm_credential_name="gs-nocred",
+                num_retries=2,
+            )
+
+    assert transport.calls.call_count == 0
+
+
+@pytest.mark.asyncio
 async def test_a_call_naming_a_loaded_credential_sends_that_credential(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-the-proxy-own-key")

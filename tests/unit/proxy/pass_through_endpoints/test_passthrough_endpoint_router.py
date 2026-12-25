@@ -413,6 +413,50 @@ def test_a_vertex_deployment_whose_project_lived_in_its_deleted_credential_refus
         passthrough_router.get_vertex_credentials(project_id="proj-db", location="global")
 
 
+def test_a_vertex_deployment_without_a_project_leaves_the_default_account_serving_its_own_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "credential_list", [])
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_gone")
+        ]
+    )
+    passthrough_router: Final = _passthrough_router(llm_router)
+    passthrough_router.set_default_vertex_config(
+        {"vertex_project": "proxy-default-proj", "vertex_location": "global", "vertex_credentials": "{}"}
+    )
+
+    resolved: Final = passthrough_router.get_vertex_credentials(project_id="proxy-default-proj", location="global")
+
+    assert resolved is not None
+    assert resolved.vertex_project == "proxy-default-proj"
+
+
+def test_a_vertex_deployment_pinned_to_the_default_project_with_a_missing_credential_refuses_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "credential_list", [])
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _vertex_deployment(
+                "gemini-pt",
+                "vertex_ai/gemini-3.8-flash",
+                litellm_credential_name="cred_gone",
+                vertex_project="proxy-default-proj",
+                vertex_location="global",
+            )
+        ]
+    )
+    passthrough_router: Final = _passthrough_router(llm_router)
+    passthrough_router.set_default_vertex_config(
+        {"vertex_project": "proxy-default-proj", "vertex_location": "global", "vertex_credentials": "{}"}
+    )
+
+    with pytest.raises(UnloadedCredentialError, match="cred_gone"):
+        passthrough_router.get_vertex_credentials(project_id="proxy-default-proj", location="global")
+
+
 def test_a_missing_credential_on_a_vertex_deployment_pinned_to_another_project_keeps_the_default_account(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

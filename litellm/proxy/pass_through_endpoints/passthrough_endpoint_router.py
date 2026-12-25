@@ -295,11 +295,20 @@ class PassthroughEndpointRouter:
         )
 
     def _names_unloaded_vertex_target(
-        self, litellm_params: LiteLLMParamsTypedDict, target: tuple[tuple[str, str | None], ...]
+        self, litellm_params: LiteLLMParamsTypedDict, project_id: str, location: str
     ) -> bool:
-        return all(
-            _param(litellm_params, key) in (wanted, None) for key, wanted in target
-        ) and self._names_unloaded_pass_through_credential(litellm_params, "vertex_ai")
+        pinned_project: Final = _param(litellm_params, "vertex_project")
+        default_project: Final = (
+            None if self.default_vertex_config is None else self.default_vertex_config.vertex_project
+        )
+        may_serve_project: Final = pinned_project == project_id or (
+            pinned_project is None and project_id != default_project
+        )
+        return (
+            may_serve_project
+            and _param(litellm_params, "vertex_location") in (location, None)
+            and self._names_unloaded_pass_through_credential(litellm_params, "vertex_ai")
+        )
 
     def _live_vertex_credentials(self, project_id: str, location: str) -> VertexPassThroughCredentials | None:
         loaded: Final = MappingProxyType(
@@ -579,12 +588,11 @@ class PassthroughEndpointRouter:
         live: Final = self._live_vertex_credentials(project_id, location)
         if live is not None:
             return live
-        target: Final = (("vertex_project", project_id), ("vertex_location", location))
         unloaded: Final = next(
             (
                 deployment["litellm_params"]
                 for deployment in self._pass_through_deployments(include_team_deployments=True)
-                if self._names_unloaded_vertex_target(deployment["litellm_params"], target)
+                if self._names_unloaded_vertex_target(deployment["litellm_params"], project_id, location)
             ),
             None,
         )

@@ -1157,8 +1157,8 @@ def _attempt_call(
             return AttemptCall(plan.host_op, final, kwargs, model_name, group)
         case "batch" | "cancel_batch" | "vector_store_create":
             if plan.kind == "cancel_batch":
-                data.update(_resolved_credentials(core, deployment, requested))
                 data.pop("litellm_credential_name", None)
+                data.update(_resolved_credentials(core, deployment, requested))
             update_kwargs_with_deployment(
                 shaping, deployment, kwargs, usage=core.router_usage, function_name=plan.function_name
             )

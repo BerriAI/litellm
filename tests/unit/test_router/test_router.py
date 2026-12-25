@@ -575,6 +575,75 @@ async def test_a_file_upload_to_a_group_whose_every_credential_is_unloaded_creat
     assert upload.call_count == 0
 
 
+_CANCELLED_BATCH: Final = {
+    "id": "batch_1",
+    "object": "batch",
+    "endpoint": "/v1/chat/completions",
+    "input_file_id": "file-1",
+    "completion_window": "24h",
+    "status": "cancelling",
+    "created_at": 1,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_a_batch_cancel_on_a_deployment_naming_an_unloaded_credential_never_reaches_the_provider(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-proxy-env")
+    cancel: Final = respx_mock.post(url__startswith="https://api.openai.com").respond(json=_CANCELLED_BATCH)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "batch-group",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "litellm_credential_name": "typo-cred"},
+            }
+        ]
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="No credential named 'typo-cred' is loaded"):
+        await router.acancel_batch(model="batch-group", batch_id="batch_1")
+
+    assert cancel.call_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+async def test_a_batch_cancel_on_a_deployment_naming_a_loaded_credential_sends_that_credential(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-proxy-env")
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="batch-cred",
+                credential_values={"api_key": "sk-from-the-credential"},
+                credential_info={},
+            )
+        ],
+    )
+    cancel: Final = respx_mock.post(url__startswith="https://api.openai.com").respond(json=_CANCELLED_BATCH)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "batch-group",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "litellm_credential_name": "batch-cred"},
+            }
+        ]
+    )
+
+    cancelled: Final = await router.acancel_batch(model="batch-group", batch_id="batch_1")
+
+    assert cancelled.status == "cancelling"
+    assert cancel.calls.last.request.headers["authorization"] == "Bearer sk-from-the-credential"
+
+
 _STATEFUL_STRATEGIES: Final = (
     "usage-based-routing",
     "usage-based-routing-v2",
