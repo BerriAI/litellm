@@ -1,5 +1,5 @@
-from litellm.types.utils import ModelResponseStream
 from litellm.responses.litellm_completion_transformation.streaming_iterator import LiteLLMCompletionStreamingIterator
+from litellm.types.utils import ModelResponseStream
 
 
 class Chunks:

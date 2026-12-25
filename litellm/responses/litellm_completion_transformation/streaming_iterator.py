@@ -1,16 +1,13 @@
 import json
-from dataclasses import dataclass, field
-from typing import Literal
-from openai.types.responses import ResponseOutputItem
-from pydantic import TypeAdapter
 import time
 import uuid
 from bisect import bisect_right
 from collections.abc import Mapping, Sequence
-from itertools import filterfalse
+from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
+from openai.types.responses import ResponseOutputItem
 from pydantic import TypeAdapter
 
 import litellm
@@ -2173,12 +2170,17 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if refusal is not None:
             item = self._open_output_item("message")
             if not item.refusal_parts:
-                self._queue_event("response.content_part.added", output_index=item.index,
-                                  item_id=item.id, content_index=1,
-                                  part=BaseLiteLLMOpenAIResponseObject(type="refusal", refusal=""))
+                self._queue_event(
+                    "response.content_part.added",
+                    output_index=item.index,
+                    item_id=item.id,
+                    content_index=1,
+                    part=BaseLiteLLMOpenAIResponseObject(type="refusal", refusal=""),
+                )
             item.refusal_parts.append(refusal)
-            self._queue_event("response.refusal.delta", output_index=item.index, item_id=item.id,
-                              content_index=1, delta=refusal)
+            self._queue_event(
+                "response.refusal.delta", output_index=item.index, item_id=item.id, content_index=1, delta=refusal
+            )
         if delta.tool_calls:
             self._close_output_item()
             self._queue_tool_call_delta_events(delta.tool_calls)
