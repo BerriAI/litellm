@@ -8,8 +8,7 @@ in the URL, so the proxy's router-alias resolution cannot engage and
 the `/azure` route falls back to its env-configured target: the proxy
 must set AZURE_API_BASE to the Foundry resource's Anthropic surface
 (`https://<resource>.services.ai.azure.com/anthropic`) and
-AZURE_API_KEY to the Foundry key (see
-cron_vm/litellm-compat-matrix.env.example). The model ids are the
+AZURE_API_KEY to the Foundry key. The model ids are the
 Foundry deployment names, which this matrix provisions to match the
 Anthropic ids.
 
@@ -46,9 +45,10 @@ from e2e_metadata import Domain, Mode, Provider, Route, Subject, meta
 from claude_code._passthrough import foundry_extra_env, run_passthrough_cell
 
 AZURE_MODELS = [
-    "claude-haiku-4-5",
-    "claude-sonnet-4-5",
-    "claude-opus-4-7",
+    "claude-haiku-5-5",
+    "claude-sonnet-5-6",
+    "claude-opus-5-6",
+    "claude-fable-5-2",
 ]
 
 

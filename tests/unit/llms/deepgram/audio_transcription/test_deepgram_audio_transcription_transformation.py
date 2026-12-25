@@ -1,10 +1,14 @@
 import io
 import os
 import pathlib
+import traceback
+from typing import Final
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from litellm.llms.base_llm.audio_transcription.transformation import AudioTranscriptionRequestData
 from litellm.llms.deepgram.audio_transcription.transformation import (
@@ -143,23 +147,41 @@ def test_get_complete_url_with_multiple_params():
     assert url.startswith("https://api.deepgram.com/v1/listen?")
 
 
-def test_get_complete_url_with_language_parameter():
-    """Test that language parameter is excluded from query string (handled separately)"""
-    handler = DeepgramAudioTranscriptionConfig()
-    url = handler.get_complete_url(
+@pytest.mark.parametrize("language", ["en", "es", "multi"])
+def test_get_complete_url_forwards_language_as_a_query_parameter(language: str):
+    url = DeepgramAudioTranscriptionConfig().get_complete_url(
         api_base=None,
         api_key=None,
-        model="nova-2",
-        optional_params={
-            "language": "en",
-            "punctuate": True,
-        },
+        model="nova-3",
+        optional_params={"language": language, "punctuate": True},
         litellm_params={},
     )
-    expected_url = "https://api.deepgram.com/v1/listen?model=nova-2&punctuate=true"
-    assert url == expected_url
-    # Language should NOT appear in URL as it's handled separately
-    assert "language=" not in url
+    assert parse_qs(urlsplit(url).query) == {"model": ["nova-3"], "language": [language], "punctuate": ["true"]}
+
+
+@pytest.mark.parametrize("language", [None, ""])
+def test_get_complete_url_leaves_out_an_unset_language(language: str | None):
+    url = DeepgramAudioTranscriptionConfig().get_complete_url(
+        api_base=None,
+        api_key=None,
+        model="nova-3",
+        optional_params={"language": language, "punctuate": True},
+        litellm_params={},
+    )
+    assert parse_qs(urlsplit(url).query, keep_blank_values=True) == {"model": ["nova-3"], "punctuate": ["true"]}
+
+
+def test_get_complete_url_keeps_a_language_already_set_in_the_api_base_query():
+    url = DeepgramAudioTranscriptionConfig().get_complete_url(
+        api_base="https://api.deepgram.com/v1/listen?model=nova-3&language=multi&keyterm=litellm&_=",
+        api_key=None,
+        model="nova-3",
+        optional_params={"language": "en", "keyterm": "deepgram"},
+        litellm_params={},
+    )
+    query = parse_qs(urlsplit(url).query)
+    assert query["language"] == ["multi"]
+    assert query["keyterm"] == ["litellm", "deepgram"]
 
 
 def test_get_complete_url_with_custom_api_base():
@@ -587,10 +609,33 @@ def test_transform_response_maps_words_to_openai_word_timestamps(words: object, 
         [{"word": "hello", "start": 0.0}],
     ],
 )
-def test_transform_response_wraps_malformed_words_with_the_raw_body(words: object):
+def test_transform_response_keeps_the_transcript_out_of_malformed_words_errors(words: object):
     raw_response = httpx.Response(200, json=_deepgram_payload({"transcript": "hello", "words": words}, {}))
 
     with pytest.raises(ValueError, match="Error transforming Deepgram response: ") as exc_info:
         DeepgramAudioTranscriptionConfig().transform_audio_transcription_response(raw_response)
 
-    assert str(exc_info.value).endswith(f"\nResponse: {raw_response.text}")
+    assert "hello" not in "".join(traceback.format_exception(exc_info.value))
+
+
+@pytest.mark.parametrize(
+    ("payload", "failing_lookup_error"),
+    [
+        ({"results": None}, TypeError),
+        (_deepgram_payload({"transcript": "hello", "words": 5}, {}), TypeError),
+        ({**_deepgram_payload({"transcript": "hello"}, {}), "metadata": None}, TypeError),
+        (_deepgram_payload({"transcript": ["hello"]}, {}), ValidationError),
+    ],
+)
+def test_transform_response_wraps_the_error_of_the_failing_lookup_without_the_body(
+    payload: object, failing_lookup_error: type[Exception]
+):
+    raw_response: Final = httpx.Response(200, json=payload)
+
+    with pytest.raises(ValueError, match="Error transforming Deepgram response: ") as exc_info:
+        DeepgramAudioTranscriptionConfig().transform_audio_transcription_response(raw_response)
+
+    failing_lookup: Final = exc_info.value.__context__
+    assert isinstance(failing_lookup, failing_lookup_error)
+    assert str(exc_info.value) == f"Error transforming Deepgram response: {failing_lookup}"
+    assert "hello" not in "".join(traceback.format_exception(exc_info.value))

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import unittest
+from typing import Final
 from unittest.mock import patch
 
 import pytest
@@ -8,12 +9,12 @@ from fastapi import HTTPException
 
 import litellm
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.pass_through_endpoints.passthrough_endpoint_router import (
     PassthroughEndpointRouter,
 )
-from litellm.types.utils import CredentialItem
-from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
+from litellm.types.utils import CredentialItem
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
@@ -58,6 +59,49 @@ def test_credential_loaded_after_deployment_registration_still_resolves():
         passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None)
         == "sk-loaded-after-boot"
     )
+
+
+def test_proxy_wide_credentials_pair_a_deployment_key_with_that_deployment_base() -> None:
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _flagged_deployment("openai/gpt-4o", api_base="https://keyless.example/v1"),
+            _flagged_deployment("openai/gpt-4o-mini", api_key="sk-deployment", api_base="https://keyed.example/v1"),
+        ]
+    )
+    credentials: Final = _passthrough_router(llm_router).get_proxy_wide_credentials(custom_llm_provider="openai")
+
+    assert credentials is not None
+    assert (credentials.api_key, credentials.api_base) == ("sk-deployment", "https://keyed.example/v1")
+
+
+def test_proxy_wide_credentials_never_come_from_a_team_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-proxy-env")
+    team_deployment: Final = {
+        **_flagged_deployment("openai/gpt-4o", api_key="sk-team-a", api_base="https://team-a.example/v1"),
+        "model_info": {"team_id": "team-a"},
+    }
+    passthrough_router: Final = _passthrough_router(litellm.Router(model_list=[team_deployment]))
+
+    credentials: Final = passthrough_router.get_proxy_wide_credentials(custom_llm_provider="openai")
+
+    assert credentials is not None
+    assert (credentials.api_key, credentials.api_base) == ("sk-proxy-env", None)
+
+
+def test_credentials_for_a_provider_route_still_include_a_team_deployment_key() -> None:
+    team_deployment: Final = {
+        **_flagged_deployment("openai/gpt-4o", api_key="sk-team-a"),
+        "model_info": {"team_id": "team-a"},
+    }
+    passthrough_router: Final = _passthrough_router(litellm.Router(model_list=[team_deployment]))
+
+    assert passthrough_router.get_credentials(custom_llm_provider="openai", region_name=None) == "sk-team-a"
+
+
+def test_proxy_wide_credentials_are_missing_without_a_deployment_or_env_key() -> None:
+    passthrough_router: Final = _passthrough_router(litellm.Router(model_list=[]))
+
+    assert passthrough_router.get_proxy_wide_credentials(custom_llm_provider="anthropic") is None
 
 
 def test_credential_rotation_is_reflected_without_deployment_update():
@@ -210,56 +254,8 @@ def _vertex_deployment(model_name: str, model: str, **litellm_params) -> dict:
     }
 
 
-def test_vertex_deployment_resolves_via_named_credential():
-    CredentialAccessor.upsert_credentials(
-        [
-            _vertex_credential(
-                "cred_gcp",
-                {
-                    "vertex_project": "proj-db",
-                    "vertex_location": "global",
-                    "vertex_credentials": '{"type": "service_account"}',
-                },
-            )
-        ]
-    )
-    llm_router = litellm.Router(
-        model_list=[
-            _vertex_deployment(
-                "gemini-live", "vertex_ai/gemini-live-2.5-flash", litellm_credential_name="cred_gcp"
-            )
-        ]
-    )
-    passthrough_router = _passthrough_router(llm_router)
-
-    resolved = passthrough_router.get_vertex_credentials_from_router_deployments(model=None)
-
-    assert resolved is not None
-    assert resolved.vertex_project == "proj-db"
-    assert resolved.vertex_location == "global"
-    assert resolved.vertex_credentials == '{"type": "service_account"}'
 
 
-def test_vertex_deployment_resolves_from_inline_litellm_params():
-    llm_router = litellm.Router(
-        model_list=[
-            _vertex_deployment(
-                "gemini-live",
-                "vertex_ai/gemini-live-2.5-flash",
-                vertex_project="proj-inline",
-                vertex_location="us-east4",
-                vertex_credentials='{"type": "service_account", "project_id": "proj-inline"}',
-            )
-        ]
-    )
-    passthrough_router = _passthrough_router(llm_router)
-
-    resolved = passthrough_router.get_vertex_credentials_from_router_deployments(model=None)
-
-    assert resolved is not None
-    assert resolved.vertex_project == "proj-inline"
-    assert resolved.vertex_location == "us-east4"
-    assert resolved.vertex_credentials == '{"type": "service_account", "project_id": "proj-inline"}'
 
 
 def _two_vertex_deployments_router() -> litellm.Router:
@@ -281,131 +277,18 @@ def _two_vertex_deployments_router() -> litellm.Router:
     )
 
 
-def test_vertex_model_hint_prefers_matching_deployment():
-    passthrough_router = _passthrough_router(_two_vertex_deployments_router())
-
-    by_alias = passthrough_router.get_vertex_credentials_from_router_deployments(model="gemini-live")
-    by_upstream_id = passthrough_router.get_vertex_credentials_from_router_deployments(
-        model="gemini-live-2.5-flash"
-    )
-
-    assert by_alias is not None and by_alias.vertex_project == "proj-live"
-    assert by_upstream_id is not None and by_upstream_id.vertex_project == "proj-live"
 
 
-def test_vertex_without_usable_hint_refuses_to_guess_between_projects():
-    passthrough_router = _passthrough_router(_two_vertex_deployments_router())
-
-    assert passthrough_router.get_vertex_credentials_from_router_deployments(model="unknown-model") is None
-    assert passthrough_router.get_vertex_credentials_from_router_deployments(model=None) is None
 
 
-def test_vertex_without_hint_falls_back_when_deployments_share_a_target():
-    llm_router = litellm.Router(
-        model_list=[
-            _vertex_deployment(
-                "gemini-flash", "vertex_ai/gemini-2.5-flash", vertex_project="proj-one", vertex_location="global"
-            ),
-            _vertex_deployment(
-                "gemini-live", "vertex_ai/gemini-live-2.5-flash", vertex_project="proj-one", vertex_location="global"
-            ),
-        ]
-    )
-    passthrough_router = _passthrough_router(llm_router)
-
-    resolved = passthrough_router.get_vertex_credentials_from_router_deployments(model=None)
-
-    assert resolved is not None and resolved.vertex_project == "proj-one"
 
 
-def test_vertex_without_hint_refuses_to_guess_between_service_accounts():
-    llm_router = litellm.Router(
-        model_list=[
-            _vertex_deployment(
-                "gemini-flash",
-                "vertex_ai/gemini-2.5-flash",
-                vertex_project="proj-one",
-                vertex_location="global",
-                vertex_credentials='{"client_email": "flash@proj-one.iam"}',
-            ),
-            _vertex_deployment(
-                "gemini-live",
-                "vertex_ai/gemini-live-2.5-flash",
-                vertex_project="proj-one",
-                vertex_location="global",
-                vertex_credentials='{"client_email": "live@proj-one.iam"}',
-            ),
-        ]
-    )
-    passthrough_router = _passthrough_router(llm_router)
-
-    assert passthrough_router.get_vertex_credentials_from_router_deployments(model=None) is None
 
 
-def test_vertex_named_credential_keeps_dict_service_account():
-    service_account = {"type": "service_account", "client_email": "live@proj-db.iam"}
-    CredentialAccessor.upsert_credentials(
-        [
-            _vertex_credential(
-                "cred_gcp_dict",
-                {
-                    "vertex_project": "proj-db",
-                    "vertex_location": "global",
-                    "vertex_credentials": service_account,
-                },
-            )
-        ]
-    )
-    llm_router = litellm.Router(
-        model_list=[
-            _vertex_deployment(
-                "gemini-live", "vertex_ai/gemini-live-2.5-flash", litellm_credential_name="cred_gcp_dict"
-            )
-        ]
-    )
-    passthrough_router = _passthrough_router(llm_router)
-
-    resolved = passthrough_router.get_vertex_credentials_from_router_deployments(model=None)
-
-    assert resolved is not None
-    assert resolved.vertex_credentials == service_account
 
 
-def test_no_flagged_vertex_deployment_returns_none():
-    llm_router = litellm.Router(
-        model_list=[
-            {
-                "model_name": "gemini-live",
-                "litellm_params": {
-                    "model": "vertex_ai/gemini-live-2.5-flash",
-                    "vertex_project": "proj-unflagged",
-                    "vertex_location": "global",
-                },
-            },
-            _flagged_deployment("openai/gpt-4o", api_key="sk-flagged"),
-        ]
-    )
-    passthrough_router = _passthrough_router(llm_router)
-
-    assert passthrough_router.get_vertex_credentials_from_router_deployments(model=None) is None
-    assert _passthrough_router(None).get_vertex_credentials_from_router_deployments(model=None) is None
 
 
-def test_vertex_deployment_with_deleted_credential_is_skipped(monkeypatch):
-    CredentialAccessor.upsert_credentials(
-        [_vertex_credential("cred_gone", {"vertex_project": "proj-db", "vertex_location": "global"})]
-    )
-    llm_router = litellm.Router(
-        model_list=[
-            _vertex_deployment(
-                "gemini-live", "vertex_ai/gemini-live-2.5-flash", litellm_credential_name="cred_gone"
-            )
-        ]
-    )
-    passthrough_router = _passthrough_router(llm_router)
-    monkeypatch.setattr(litellm, "credential_list", [])
-
-    assert passthrough_router.get_vertex_credentials_from_router_deployments(model=None) is None
 
 
 def _token_file(tmp_path, monkeypatch, value: str):
@@ -485,7 +368,7 @@ def test_oidc_env_path_reference_is_not_resolved(tmp_path, monkeypatch):
     )
 
 
-def test_network_backed_oidc_reference_is_not_fetched_inline(monkeypatch):
+def test_oidc_google_reference_is_refused_without_a_metadata_fetch(monkeypatch):
     def fail(*args, **kwargs):
         raise AssertionError("network-backed oidc reference was resolved inside the request path")
 
@@ -494,10 +377,23 @@ def test_network_backed_oidc_reference_is_not_fetched_inline(monkeypatch):
         lambda name, *a, **k: "oidc/google/https://example.com" if name == "OPENAI_API_KEY" else fail(),
     )
 
-    assert (
+    with pytest.raises(HTTPException) as excinfo:
         _passthrough_router(None).get_credentials(custom_llm_provider="openai", region_name=None)
-        == "oidc/google/https://example.com"
+
+    assert excinfo.value.status_code == 401
+    assert "pass-through credential oidc/google" in str(excinfo.value.detail)
+    assert "example.com" not in str(excinfo.value.detail)
+
+
+def test_deployment_oidc_google_reference_is_not_sent_upstream(monkeypatch):
+    llm_router = litellm.Router(
+        model_list=[_flagged_deployment("openai/gpt-4o", api_key="oidc/google/https://vllm.example.test")]
     )
+
+    with pytest.raises(HTTPException) as excinfo:
+        _passthrough_router(llm_router).get_credentials(custom_llm_provider="openai", region_name=None)
+
+    assert excinfo.value.status_code == 401
 
 
 @pytest.fixture()

@@ -725,6 +725,73 @@ def test_arize_output_value_falls_back_to_tool_calls_summary():
     assert "SF" in out
 
 
+def test_arize_server_tool_calls_lead_the_output_summary_and_tool_call_attributes() -> None:
+    span: Final = TracerProvider().get_tracer(__name__).start_span("litellm_request")
+    kwargs: Final = {
+        "model": "claude-opus-5-5",
+        "messages": [{"role": "user", "content": "persimmon facts?"}],
+        "standard_logging_object": {"model_parameters": {}, "metadata": {}, "call_type": "completion"},
+        "optional_params": {},
+        "litellm_params": {"custom_llm_provider": "anthropic"},
+    }
+    response_obj: Final = ModelResponse(
+        usage={"total_tokens": 10, "completion_tokens": 4, "prompt_tokens": 6},
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="tool_calls",
+                message=litellm.Message(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city": "SF"}'},
+                        }
+                    ],
+                    provider_specific_fields={
+                        "server_tool_calls": [
+                            {
+                                "id": "srvtoolu_01",
+                                "type": "function",
+                                "function": {"name": "web_search", "arguments": '{"query": "persimmon"}'},
+                            }
+                        ]
+                    },
+                ),
+            )
+        ],
+        model="claude-opus-5-5",
+        id="r-server-tools",
+    )
+
+    ArizeLogger.set_arize_attributes(span, kwargs, response_obj)
+
+    tool_calls_prefix: Final = f"{SpanAttributes.LLM_OUTPUT_MESSAGES}.0.{MessageAttributes.MESSAGE_TOOL_CALLS}."
+    tool_call_attributes: Final = {
+        key: value for key, value in span.attributes.items() if key.startswith(tool_calls_prefix)
+    }
+    assert json.loads(span.attributes[SpanAttributes.OUTPUT_VALUE]) == {
+        "tool_calls": [
+            {
+                "id": "srvtoolu_01",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": '{"query": "persimmon"}'},
+            },
+            {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "SF"}'}},
+        ]
+    }
+    assert tool_call_attributes == {
+        f"{tool_calls_prefix}0.{ToolCallAttributes.TOOL_CALL_ID}": "srvtoolu_01",
+        f"{tool_calls_prefix}0.{ToolCallAttributes.TOOL_CALL_FUNCTION_NAME}": "web_search",
+        f"{tool_calls_prefix}0.{ToolCallAttributes.TOOL_CALL_FUNCTION_ARGUMENTS_JSON}": '{"query": "persimmon"}',
+        f"{tool_calls_prefix}1.{ToolCallAttributes.TOOL_CALL_ID}": "call_1",
+        f"{tool_calls_prefix}1.{ToolCallAttributes.TOOL_CALL_FUNCTION_NAME}": "get_weather",
+        f"{tool_calls_prefix}1.{ToolCallAttributes.TOOL_CALL_FUNCTION_ARGUMENTS_JSON}": '{"city": "SF"}',
+    }
+
+
 def test_arize_output_value_unchanged_when_content_present():
     """Regression guard: when content is non-empty, OUTPUT_VALUE must be
     exactly that content (no summary written)."""
@@ -1605,3 +1672,97 @@ def test_parse_passthrough_response_reads_only_json_objects_from_text(
     raw: object, coerced: object, kwargs: dict[str, object], expected: dict[str, object] | None
 ):
     assert _parse_passthrough_response(raw, coerced, kwargs) == expected
+
+
+_CHART_QUESTION: Final = {"type": "text", "text": "What does this chart show?"}
+_CHART_URL: Final = "data:image/png;base64,QUJD"
+_CHART_IMAGE: Final = {"type": "image_url", "image_url": {"url": _CHART_URL}}
+_CHART_TOOL_NOTE: Final = {"type": "text", "text": "Rendered the chart."}
+_CHART_TOOL_IMAGE: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+_CONTENT_WITH_ATTACHMENTS: Final = [
+    _CHART_QUESTION,
+    _CHART_IMAGE,
+    {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE, _CHART_TOOL_IMAGE]},
+]
+_CONTENT_WITHOUT_ATTACHMENTS: Final = [
+    _CHART_QUESTION,
+    {"type": "tool_result", "tool_use_id": "toolu_chart", "content": [_CHART_TOOL_NOTE]},
+]
+
+
+@pytest.mark.parametrize(
+    ("strip", "exported_content", "image_contents"),
+    [
+        (True, _CONTENT_WITHOUT_ATTACHMENTS, {}),
+        (
+            False,
+            _CONTENT_WITH_ATTACHMENTS,
+            {
+                "llm.input_messages.0.message.contents.1.message_content.type": "image",
+                "llm.input_messages.0.message.contents.1.message_content.image.image.url": _CHART_URL,
+            },
+        ),
+    ],
+    ids=["strip_on", "strip_off"],
+)
+def test_arize_input_messages_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    strip: bool,
+    exported_content: list[dict[str, object]],
+    image_contents: dict[str, str],
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    span: Final = TracerProvider().get_tracer("arize-tests").start_span("litellm_request")
+
+    ArizeLogger.set_arize_attributes(
+        span,
+        {
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": _CONTENT_WITH_ATTACHMENTS}],
+            "standard_logging_object": {"model_parameters": {}, "metadata": {}, "call_type": "completion"},
+            "optional_params": {},
+            "litellm_params": {"custom_llm_provider": "openai"},
+        },
+        ModelResponse(model="gpt-4o"),
+    )
+
+    assert {
+        key: value
+        for key, value in (span.attributes or {}).items()
+        if key == SpanAttributes.INPUT_VALUE or key.startswith(SpanAttributes.LLM_INPUT_MESSAGES)
+    } == {
+        SpanAttributes.INPUT_VALUE: str(exported_content),
+        "llm.input_messages.0.message.role": "user",
+        "llm.input_messages.0.message.content": str(exported_content),
+        "llm.input_messages.0.message.contents.0.message_content.type": "text",
+        "llm.input_messages.0.message.contents.0.message_content.text": "What does this chart show?",
+        **image_contents,
+    }
+
+
+@pytest.mark.parametrize(
+    ("usage", "prompt", "completion", "total"),
+    [
+        ({"input_tokens": 12, "output_tokens": 0}, 12, 0, 12),
+        ({"prompt_tokens": 0, "completion_tokens": 5}, 0, 5, 5),
+        ({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 25}, 7, 3, 25),
+        ({"prompt_tokens": 0, "input_tokens": 9, "output_tokens": 1}, 0, 1, 1),
+        ({"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 5}, 10, 2, 47),
+        ({"prompt_tokens": 40, "completion_tokens": 2, "cache_read_input_tokens": 30}, 40, 2, 42),
+    ],
+    ids=["input_output_only", "zero_prompt", "reported_total_wins", "zero_beats_alias", "anthropic_cache_tokens", "inclusive_prompt_tokens"],
+)
+def test_usage_outputs_keep_zero_counts_and_derive_a_total_the_provider_did_not_report(
+    usage: Mapping[str, int], prompt: int, completion: int, total: int
+) -> None:
+    from litellm.integrations.arize._utils import _set_usage_outputs
+
+    span: Final = TracerProvider().get_tracer(__name__).start_span("litellm_request")
+    _set_usage_outputs(span, {"usage": usage}, SpanAttributes)
+
+    attrs: Final = dict(getattr(span, "attributes", None) or {})
+    assert (
+        attrs.get(SpanAttributes.LLM_TOKEN_COUNT_PROMPT),
+        attrs.get(SpanAttributes.LLM_TOKEN_COUNT_COMPLETION),
+        attrs.get(SpanAttributes.LLM_TOKEN_COUNT_TOTAL),
+    ) == (prompt, completion, total)

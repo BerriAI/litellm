@@ -340,10 +340,7 @@ class TestNova2ResponseParsing:
                 {"reasoningText": {"text": "Then, I'll consider the solution."}},
             ]
         )
-        assert (
-            result
-            == "First, I need to analyze the problem. Then, I'll consider the solution."
-        )
+        assert result == "First, I need to analyze the problem. Then, I'll consider the solution."
 
     def test_should_return_empty_string_for_empty_blocks(self):
         config = AmazonConverseConfig()
@@ -438,10 +435,7 @@ class TestNova2StreamingResponseParsing:
         ]
         results = [handler.converse_chunk_parser(c) for c in chunks]
         assert results[0].choices[0].delta.reasoning_content == "I need to call a tool."
-        assert (
-            results[1].choices[0].delta.tool_calls[0]["function"]["name"]
-            == "get_weather"
-        )
+        assert results[1].choices[0].delta.tool_calls[0]["function"]["name"] == "get_weather"
         assert results[3].choices[0].delta.content == "The weather is sunny."
 
 
@@ -514,9 +508,7 @@ class TestNova2EndToEndRequest:
         )
 
     @pytest.mark.parametrize("model", [NOVA_2_LITE, NOVA_2_PRO])
-    def test_should_place_reasoning_config_in_additional_model_request_fields(
-        self, model
-    ):
+    def test_should_place_reasoning_config_in_additional_model_request_fields(self, model):
         body = self._build_request(model, "high")
         additional = body.get("additionalModelRequestFields", {})
         assert additional["reasoningConfig"] == {
@@ -529,9 +521,7 @@ class TestNova2EndToEndRequest:
     @pytest.mark.parametrize("model", [NOVA_2_LITE, NOVA_2_PRO])
     def test_should_coexist_with_inference_params(self, model):
         body = self._build_request(model, "high", temperature=0.5, max_tokens=512)
-        assert (
-            body["additionalModelRequestFields"]["reasoningConfig"]["type"] == "enabled"
-        )
+        assert body["additionalModelRequestFields"]["reasoningConfig"]["type"] == "enabled"
         inf = body.get("inferenceConfig", {})
         assert inf.get("temperature") == 0.5
         assert inf.get("maxTokens") == 512
@@ -553,9 +543,7 @@ class TestNova2EndToEndResponse:
             "stopReason": "end_turn",
             "metrics": {"latencyMs": 100},
         }
-        resp = httpx.Response(
-            200, json=body, request=httpx.Request("POST", "https://bedrock")
-        )
+        resp = httpx.Response(200, json=body, request=httpx.Request("POST", "https://bedrock"))
         return config.transform_response(
             model=model,
             raw_response=resp,
@@ -637,8 +625,7 @@ class TestNova2MultiTurnMessageTranslation:
         assert "Simple addition" in texts
         assert "4." in texts
 
-    def test_should_keep_signed_thinking_blocks_as_reasoning_content(self):
-        """With a signature, reasoning is preserved as a reasoningContent block."""
+    def test_should_drop_signed_thinking_blocks_from_another_model(self):
         bedrock_msgs = self._to_bedrock(
             [
                 {"role": "user", "content": "What is 2+2?"},
@@ -653,13 +640,9 @@ class TestNova2MultiTurnMessageTranslation:
             ]
         )
         assistant = next(m for m in bedrock_msgs if m["role"] == "assistant")
-        rc_blocks = [b for b in assistant["content"] if "reasoningContent" in b]
-        assert len(rc_blocks) >= 1
-        assert rc_blocks[0]["reasoningContent"]["reasoningText"]["text"] == "math"
-        assert rc_blocks[0]["reasoningContent"]["reasoningText"]["signature"] == "sig-1"
+        assert assistant["content"] == [{"text": "4."}]
 
-    def test_should_translate_inline_content_list_thinking_type(self):
-        """content=[{type:'thinking',...},{type:'text',...}] should also round-trip."""
+    def test_should_drop_inline_signed_thinking_and_keep_the_answer(self):
         bedrock_msgs = self._to_bedrock(
             [
                 {"role": "user", "content": "Hi"},
@@ -674,11 +657,4 @@ class TestNova2MultiTurnMessageTranslation:
             ]
         )
         assistant = next(m for m in bedrock_msgs if m["role"] == "assistant")
-        rc_blocks = [b for b in assistant["content"] if "reasoningContent" in b]
-        text_blocks = [
-            b
-            for b in assistant["content"]
-            if "text" in b and "reasoningContent" not in b
-        ]
-        assert len(rc_blocks) >= 1
-        assert any("Hello!" in b["text"] for b in text_blocks)
+        assert assistant["content"] == [{"text": "Hello!"}]

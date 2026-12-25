@@ -22,7 +22,7 @@ from openai.types.batch_error import BatchError
 from pydantic import ConfigDict
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
-from litellm.litellm_core_utils.url_utils import encode_url_path_segment
+from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.batches.transformation import (
     BaseBatchesCancelConfig,
     BaseBatchesListConfig,
@@ -164,7 +164,7 @@ def _batch_http_request(
     api_key: Final = litellm_params.get("api_key")
     return BatchHttpRequest(
         method=method,
-        url=f"{get_mistral_api_base(api_base if isinstance(api_base, str) else None)}{path}",
+        url=join_api_base(get_mistral_api_base(api_base if isinstance(api_base, str) else None), path),
         headers=get_mistral_auth_headers(_NO_HEADERS, api_key if isinstance(api_key, str) else None),
     )
 
@@ -195,7 +195,7 @@ class MistralBatchesConfig(BaseBatchesListConfig, BaseBatchesCancelConfig):
         litellm_params: Mapping[str, object],
         data: CreateBatchRequest,
     ) -> str:
-        return f"{get_mistral_api_base(api_base)}/v1/batch/jobs"
+        return join_api_base(get_mistral_api_base(api_base), "v1/batch/jobs")
 
     def transform_create_batch_request(
         self,
@@ -234,7 +234,7 @@ class MistralBatchesConfig(BaseBatchesListConfig, BaseBatchesCancelConfig):
         litellm_params: Mapping[str, object],
     ) -> dict[str, object]:  # mutable-ok: BaseBatchesConfig signature
         encoded_batch_id: Final = encode_url_path_segment(batch_id, field_name="batch_id")
-        request: Final = _batch_http_request("GET", f"/v1/batch/jobs/{encoded_batch_id}", litellm_params)
+        request: Final = _batch_http_request("GET", f"v1/batch/jobs/{encoded_batch_id}", litellm_params)
         return dict(request)
 
     def transform_retrieve_batch_response(
@@ -256,7 +256,7 @@ class MistralBatchesConfig(BaseBatchesListConfig, BaseBatchesCancelConfig):
             page=_page_number(after),
             page_size=limit if limit is not None else OPENAI_LIST_DEFAULT_LIMIT,
         )
-        return _batch_http_request("GET", f"/v1/batch/jobs?{urlencode(query)}", litellm_params)
+        return _batch_http_request("GET", f"v1/batch/jobs?{urlencode(query)}", litellm_params)
 
     def transform_list_batches_response(
         self,
@@ -285,7 +285,7 @@ class MistralBatchesConfig(BaseBatchesListConfig, BaseBatchesCancelConfig):
         litellm_params: Mapping[str, object],
     ) -> BatchHttpRequest:
         encoded_batch_id: Final = encode_url_path_segment(batch_id, field_name="batch_id")
-        return _batch_http_request("POST", f"/v1/batch/jobs/{encoded_batch_id}/cancel", litellm_params)
+        return _batch_http_request("POST", f"v1/batch/jobs/{encoded_batch_id}/cancel", litellm_params)
 
     def transform_cancel_batch_response(
         self,

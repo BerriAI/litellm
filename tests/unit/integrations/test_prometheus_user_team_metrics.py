@@ -2,13 +2,17 @@
 Unit tests for Prometheus user and team count metrics
 """
 
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from prometheus_client import REGISTRY
 
+from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.proxy._types import UserAPIKeyAuth
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +35,40 @@ def cleanup_prometheus_registry():
             pass
 
 
+_Row: TypeAlias = Mapping[str, str | float | None]
+
+
+def _condition_matches(field: str, condition: object, row: _Row) -> bool:
+    if field == "OR" and isinstance(condition, list):
+        return any(_sql_matches(branch, row) for branch in condition)
+    if field == "AND" and isinstance(condition, list):
+        return all(_sql_matches(branch, row) for branch in condition)
+    if isinstance(condition, dict):
+        assert list(condition) == ["not"], f"unsupported operator {condition} on {field}"
+        return row[field] is not None and row[field] != condition["not"]
+    return row[field] == condition
+
+
+def _sql_matches(where: Mapping[str, object], row: _Row) -> bool:
+    """Evaluate a Prisma `where` the way PostgreSQL does, where `team_id <> 'x'` is not true for a NULL team_id.
+
+    Prisma documents that `not` leaves out NULL rows unless NULL is matched separately
+    (https://www.prisma.io/docs/orm/reference/prisma-client-reference#not, read 2026-12-14).
+    """
+    return all(_condition_matches(field, condition, row) for field, condition in where.items())
+
+
+class _KeyTable:
+    def __init__(self, rows: Sequence[_Row]) -> None:
+        self._rows: Final = rows
+
+    async def find_many(self, where: Mapping[str, object], **_: object) -> list[UserAPIKeyAuth]:
+        return [UserAPIKeyAuth(**row) for row in self._rows if _sql_matches(where, row)]
+
+    async def count(self, where: Mapping[str, object]) -> int:
+        return len(await self.find_many(where))
+
+
 @pytest.fixture
 def prometheus_logger():
     """Create a fresh PrometheusLogger instance for each test"""
@@ -49,79 +87,6 @@ class TestPrometheusUserTeamCountMetrics:
         # Verify the metrics are not None
         assert prometheus_logger.litellm_total_users_metric is not None
         assert prometheus_logger.litellm_teams_count_metric is not None
-
-    def test_user_count_metric_has_no_labels(self, prometheus_logger):
-        """Test that litellm_total_users metric has no labels (as specified)"""
-        metric = prometheus_logger.litellm_total_users_metric
-
-        # The metric should be callable without labels
-        # Try to set a value directly
-        try:
-            metric.set(10)
-            # If we get here, the metric accepts direct set() calls (no labels)
-            assert True
-        except Exception as e:
-            pytest.fail(f"litellm_total_users_metric should not require labels: {e}")
-
-    def test_teams_count_metric_has_no_labels(self, prometheus_logger):
-        """Test that litellm_teams_count metric has no labels (as specified)"""
-        metric = prometheus_logger.litellm_teams_count_metric
-
-        # The metric should be callable without labels
-        try:
-            metric.set(5)
-            assert True
-        except Exception as e:
-            pytest.fail(f"litellm_teams_count_metric should not require labels: {e}")
-
-    def test_user_count_metric_accepts_various_values(self, prometheus_logger):
-        """Test that user count metric accepts various realistic values"""
-        metric = prometheus_logger.litellm_total_users_metric
-
-        test_values = [0, 1, 10, 100, 1000, 10000]
-
-        for value in test_values:
-            try:
-                metric.set(value)
-            except Exception as e:
-                pytest.fail(
-                    f"litellm_total_users_metric should accept value {value}: {e}"
-                )
-
-    def test_team_count_metric_accepts_various_values(self, prometheus_logger):
-        """Test that team count metric accepts various realistic values"""
-        metric = prometheus_logger.litellm_teams_count_metric
-
-        test_values = [0, 1, 5, 20, 50, 100]
-
-        for value in test_values:
-            try:
-                metric.set(value)
-            except Exception as e:
-                pytest.fail(
-                    f"litellm_teams_count_metric should accept value {value}: {e}"
-                )
-
-
-    def test_metrics_can_be_updated_multiple_times(self, prometheus_logger):
-        """Test that metrics can be updated multiple times (simulating refresh cycle)"""
-        user_metric = prometheus_logger.litellm_total_users_metric
-        team_metric = prometheus_logger.litellm_teams_count_metric
-
-        # First update
-        user_metric.set(10)
-        team_metric.set(5)
-
-        # Second update (simulating refresh)
-        user_metric.set(15)
-        team_metric.set(8)
-
-        # Third update
-        user_metric.set(20)
-        team_metric.set(10)
-
-        # Should handle multiple updates without errors
-        assert True
 
     def test_metrics_can_be_collected_by_prometheus(self, prometheus_logger):
         """Test that the metrics can be collected by Prometheus registry"""
@@ -170,6 +135,38 @@ class TestPrometheusUserTeamCountMetrics:
         prometheus_logger._initialize_api_key_budget_metrics.assert_called_once()
         prometheus_logger._initialize_user_and_team_count_metrics.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_initialize_api_key_budget_metrics_emits_keys_without_a_team(
+        self, prometheus_logger: PrometheusLogger
+    ) -> None:
+        from litellm.proxy import proxy_server
+
+        rows: Final[tuple[_Row, ...]] = (
+            {"token": "hash-no-team", "key_alias": "no-team", "team_id": None, "spend": 25.0, "max_budget": 100.0},
+            {"token": "hash-team", "key_alias": "team", "team_id": "team-a", "spend": 10.0, "max_budget": 50.0},
+            {
+                "token": "hash-ui-session",
+                "key_alias": "ui-session",
+                "team_id": UI_SESSION_TOKEN_TEAM_ID,
+                "spend": 0.0,
+                "max_budget": 5.0,
+            },
+        )
+        prisma: Final = MagicMock()
+        prisma.db.litellm_verificationtoken = _KeyTable(rows)
+
+        with patch.object(proxy_server, "prisma_client", prisma):
+            await prometheus_logger._initialize_api_key_budget_metrics()
+
+        remaining_budget_by_alias: Final = {
+            row["key_alias"]: REGISTRY.get_sample_value(
+                "litellm_remaining_api_key_budget_metric",
+                {"hashed_api_key": row["token"], "api_key_alias": row["key_alias"]},
+            )
+            for row in rows
+        }
+        assert remaining_budget_by_alias == {"no-team": 75.0, "team": 40.0, "ui-session": None}
+
     def test_active_users_metric_initialized(self, prometheus_logger):
         """litellm_active_users gauge must exist alongside litellm_total_users."""
         assert hasattr(prometheus_logger, "litellm_active_users_metric")
@@ -215,67 +212,6 @@ class TestPrometheusUserTeamCountMetrics:
         # Gauges have set() method, Counters only have inc()
         assert callable(prometheus_logger.litellm_total_users_metric.set)
         assert callable(prometheus_logger.litellm_teams_count_metric.set)
-
-    def test_user_count_metric_realistic_scenario(self, prometheus_logger):
-        """Test realistic scenario: system starts with users, more are added"""
-        metric = prometheus_logger.litellm_total_users_metric
-
-        # System starts with existing users
-        metric.set(1000)
-
-        # More users are added over time
-        metric.set(1050)
-        metric.set(1100)
-        metric.set(1200)
-
-        # System should handle growing user counts
-        assert True
-
-    def test_team_count_metric_realistic_scenario(self, prometheus_logger):
-        """Test realistic scenario: teams are created and possibly removed"""
-        metric = prometheus_logger.litellm_teams_count_metric
-
-        # Start with some teams
-        metric.set(50)
-
-        # Teams grow
-        metric.set(55)
-        metric.set(60)
-
-        # Teams might shrink (if some are deleted)
-        metric.set(58)
-
-        # System should handle team count changes
-        assert True
-
-    def test_concurrent_metric_updates(self, prometheus_logger):
-        """Test that both metrics can be updated concurrently without interference"""
-        user_metric = prometheus_logger.litellm_total_users_metric
-        team_metric = prometheus_logger.litellm_teams_count_metric
-
-        # Update both metrics in quick succession
-        user_metric.set(500)
-        team_metric.set(25)
-        user_metric.set(501)
-        team_metric.set(26)
-        user_metric.set(502)
-        team_metric.set(27)
-
-        # Both should work independently
-        assert True
-
-    def test_metrics_handle_large_values(self, prometheus_logger):
-        """Test that metrics can handle large enterprise-scale values"""
-        user_metric = prometheus_logger.litellm_total_users_metric
-        team_metric = prometheus_logger.litellm_teams_count_metric
-
-        # Large enterprise scale
-        try:
-            user_metric.set(1000000)  # 1 million users
-            team_metric.set(10000)  # 10k teams
-            assert True
-        except Exception as e:
-            pytest.fail(f"Metrics should handle large values: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -1031,7 +967,7 @@ async def test_increment_remaining_budget_metrics_emits_customer_gauges_from_cac
     get_end_user_object.assert_not_awaited()
     cache_read = mock_proxy_server.user_api_key_cache.async_get_cache
     cache_read.assert_awaited_once()
-    assert cache_read.await_args.kwargs["key"] == "end_user_id:cust-req"
+    assert cache_read.await_args.kwargs["key"].key == "end_user_id:cust-req"
     assert _customer_sample("litellm_remaining_customer_budget_metric", "cust-req") == pytest.approx(650.0)
     assert _customer_sample("litellm_customer_max_budget_metric", "cust-req") == pytest.approx(1000.0)
 
@@ -1063,6 +999,79 @@ async def test_set_customer_budget_metrics_after_api_request_uses_cached_default
 
     assert _customer_sample("litellm_remaining_customer_budget_metric", "cust-default") == pytest.approx(2.0)
     assert _customer_sample("litellm_customer_max_budget_metric", "cust-default") == pytest.approx(3.0)
+
+
+@pytest.mark.asyncio
+async def test_customer_gauge_subtracts_the_committed_spend_instead_of_the_cached_spend(
+    prometheus_logger, customer_metrics_enabled
+):
+    """Auth saw 1.5 committed, and by emit the counter holds 2.5 with this request's 0.5 and another request's."""
+    import sys
+
+    from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.end_user import LiteLLM_EndUserTable
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.types.proxy.carried_budget_state import CommittedBudgetSpend, EntitySpendCounterKeys
+    from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
+
+    mock_proxy_server = MagicMock()
+    mock_proxy_server.user_api_key_cache.async_get_cache = AsyncMock(
+        return_value=LiteLLM_EndUserTable(
+            user_id="cust-live",
+            blocked=False,
+            spend=0.5,
+            litellm_budget_table=LiteLLM_BudgetTable(budget_id="b", max_budget=3.0),
+        )
+    )
+    mock_proxy_server.spend_counter_store = FakeSpendCounters(
+        redis=None, memory={"spend:committed:end_user:cust-live": 2.5}
+    ).store()
+    token = UserAPIKeyAuth(token="hashed")
+    token.committed_budget_spend = CommittedBudgetSpend(
+        counter_keys=EntitySpendCounterKeys(end_user="spend:end_user:cust-live"), end_user=1.5
+    )
+
+    with patch.dict(sys.modules, {"litellm.proxy.proxy_server": mock_proxy_server}):
+        await prometheus_logger._increment_remaining_budget_metrics(
+            user_api_team=None,
+            user_api_team_alias=None,
+            user_api_key=None,
+            user_api_key_alias=None,
+            litellm_params={"metadata": {"user_api_key_auth": token}},
+            response_cost=0.5,
+            end_user_id="cust-live",
+        )
+
+    assert _customer_sample("litellm_remaining_customer_budget_metric", "cust-live") == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_customer_gauge_counts_a_charge_the_cached_customer_row_already_holds_once(
+    prometheus_logger, customer_metrics_enabled
+):
+    import sys
+
+    from litellm.models.budget import LiteLLM_BudgetTable
+    from litellm.models.end_user import LiteLLM_EndUserTable
+
+    mock_proxy_server = MagicMock()
+    mock_proxy_server.user_api_key_cache.async_get_cache = AsyncMock(
+        return_value=LiteLLM_EndUserTable(
+            user_id="cust-charged",
+            blocked=False,
+            spend=0.5,
+            litellm_budget_table=LiteLLM_BudgetTable(budget_id="b", max_budget=3.0),
+        )
+    )
+
+    with patch.dict(sys.modules, {"litellm.proxy.proxy_server": mock_proxy_server}):
+        await prometheus_logger._set_customer_budget_metrics_after_api_request(
+            end_user_id="cust-charged",
+            response_cost=0.5,
+            committed_spend=0.0,
+        )
+
+    assert _customer_sample("litellm_remaining_customer_budget_metric", "cust-charged") == pytest.approx(2.5)
 
 
 @pytest.mark.asyncio
