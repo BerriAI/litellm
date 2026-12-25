@@ -58,6 +58,7 @@ def _assert_google_not_found(response: httpx.Response) -> None:
     assert body == {"error": {"code": 404, "message": body["error"]["message"], "status": "NOT_FOUND"}}
     assert "/v1beta/agents" in body["error"]["message"]
     assert 'api_version="v1beta"' in body["error"]["message"]
+    assert 'apiVersion: "v1beta"' in body["error"]["message"]
 
 
 @pytest.mark.parametrize("headers", [_SDK_HEADERS, _CLIENT_ONLY_HEADERS], ids=["sdk", "client_header_only"])

@@ -11,7 +11,8 @@ from litellm.proxy.common_utils.google_error_payload import google_error_body
 _AGENTS_ROUTE: Final = "/v1/agents"
 _GOOGLE_CLIENT_HEADER: Final = "x-goog-api-client"
 _NOT_FOUND_MESSAGE: Final = (
-    'Gemini Managed Agents are served under /v1beta/agents, so set api_version="v1beta" in the client\'s HttpOptions.'
+    "Gemini Managed Agents create, list, get, delete, and list versions are served under /v1beta/agents, so set the "
+    'client\'s API version to v1beta, api_version="v1beta" in Python or apiVersion: "v1beta" in JavaScript.'
 )
 
 
