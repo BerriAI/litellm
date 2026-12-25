@@ -4879,6 +4879,53 @@ def test_build_json_schema_declares_names_in_a_definition_one_user_needs_them_in
     assert build_json_schema(schema, pin_consts=False)["$defs"]["Pick"]["properties"] == {"name": _NAME_AS_ENUMS}
 
 
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {
+                "type": "object",
+                "anyOf": [
+                    {"properties": {"kind": {"const": "email"}, "address": {"type": "string"}, "number": False}},
+                    {"properties": {"kind": {"const": "phone"}, "number": {"type": "string"}, "address": False}},
+                ],
+                "required": ["kind"],
+            },
+            id="variant-forbids-a-field",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "oneOf": [{"type": "string"}],
+                "allOf": [{"properties": {"kind": {"const": "A"}}}],
+                "required": ["kind"],
+            },
+            id="alternatives-admit-no-object",
+        ),
+    ],
+)
+def test_build_json_schema_leaves_a_node_no_copy_can_match_exactly_as_sent(schema: dict[str, JsonValue]) -> None:
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
+def test_build_json_schema_stops_copying_once_refused_copies_spent_the_copy_budget() -> None:
+    shared: Final = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            **{f"field{index}": {"type": "string", "pattern": "x" * 400} for index in range(400)},
+        },
+    }
+    refused: Final = {"type": "object", "anyOf": [{"$ref": "#/$defs/Shared"}], "required": ["name"]}
+    schema: Final = {
+        "$defs": {"Shared": shared},
+        "type": "object",
+        "properties": {**{f"refused{index}": refused for index in range(3)}, "fixable": _UNION},
+    }
+
+    assert "properties" not in build_json_schema(schema, pin_consts=False)["properties"]["fixable"]
+
+
 def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:
     schema: Final = {
         "anyOf": [{**branch, "required": ["name"]} for branch in _NAME_BRANCHES],

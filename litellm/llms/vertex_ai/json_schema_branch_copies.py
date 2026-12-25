@@ -582,12 +582,31 @@ def _branches_keep_rules_the_copy_drops(
     node_types: Final = _admitted_types(schema)
     return (
         not frozenset(schema) <= _NODE_KEYWORDS
+        or _alternatives_admit_no_object(levels)
         or not all(_keeps_only_what_the_copy_carries(branch, required) for branch in objects)
         or any(_narrows_the_node_type(branch, node_types) for branch in objects)
         or any(_points_where_the_copy_cannot_follow(branch, root) for branch in objects)
         or bool(_narrowed_declared_names(schema, branches))
         or not all(_alternatives_are_disjoint(group, names) for group in one_of_groups)
     )
+
+
+def _sets_a_name_to_a_boolean(branches: Sequence[_JsonSchemaBranch], names: frozenset[str]) -> bool:
+    objects: Final = (branch.schema for branch in branches if not _excludes_objects(branch.schema))
+    properties: Final = (listed for schema in objects if isinstance(listed := schema.get("properties"), dict))
+    definitions: Final = chain.from_iterable(
+        (listed[name] for name in names if name in listed) for listed in properties
+    )
+    return any(not isinstance(definition, dict) for definition in definitions)
+
+
+def _alternatives_admit_no_object(levels: Sequence[_JsonSchemaBranchLevel]) -> bool:
+    first_level: Final = levels[1].branches if len(levels) > 1 else ()
+    alternatives: Final = sorted(
+        (branch for branch in first_level if branch.group in _ALTERNATIVES_KEYWORDS_SET), key=lambda b: b.group
+    )
+    groups: Final = groupby(alternatives, key=lambda b: b.group)
+    return any(all(_excludes_objects(branch.schema) for branch in group) for _, group in groups)
 
 
 def _optional_branch_names(
@@ -630,8 +649,12 @@ def _hoisted_properties(
     copyable: Final = frozenset(
         name for name, merge in merged.items() if not merge.wider_than_the_schema and name not in together
     )
-    if not frozenset(missing) <= copyable or not optional <= copyable:
-        return _EMPTY_SCHEMA, _HoistBudget(search_left, budget.copies)
+    if (
+        not frozenset(missing) <= copyable
+        or not optional <= copyable
+        or _sets_a_name_to_a_boolean(branches, names | optional)
+    ):
+        return _EMPTY_SCHEMA, _HoistBudget(search_left, copies_left)
     return (
         {name: merged[name].definition for name in (*missing, *sorted(optional))},
         _HoistBudget(search_left, copies_left),
@@ -827,7 +850,8 @@ def declare_branch_required_names(
     an object must define the name, only those alternatives' definitions are copied, several definitions merge only
     when they are alternatives (into one `enum` when each is a single value of one type, else into their `anyOf`),
     and no alternative defines it beside another declared name whose definition also differs between branches. A
-    node gets no copy at all when a branch carries a rule the copy cannot carry (`not`, `maxProperties`, a closed
+    node gets no copy at all when its alternatives admit no object, when a branch sets a copied name to a boolean
+    schema such as `false`, when a branch carries a rule the copy cannot carry (`not`, `maxProperties`, a closed
     `additionalProperties`, a `required` name the node does not require, or anything else outside
     _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, takes fewer types than the node (an
     object-only branch under a nullable node), or sits in a `oneOf` whose alternatives no copied name's single value
@@ -845,7 +869,8 @@ def declare_branch_required_names(
     answers "Message too deep". A schema with `$id` or `$anchor` below its root stays as sent, since a copy would
     move a reference or an identifier into another resource. A path stops copying after
     _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET branch entries per
-    missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size.
+    missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size, a node it declines still
+    spending the bytes it merged.
     """
     schema: Final = dict(parameters)
     if not _has_hoist_candidate(schema):

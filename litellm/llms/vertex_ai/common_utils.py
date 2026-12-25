@@ -1571,8 +1571,8 @@ def build_json_schema(
     Parameters:
         parameters: the JSON schema to process, left unchanged
         pin_consts: whether to send each scalar `const` as a one-value `enum` everywhere in the schema
-        copy_branch_names: whether to declare required names defined only in branches, kept only while the
-            request's enum values still fit Gemini's budget
+        copy_branch_names: whether to declare required names defined only in branches, kept only while this
+            schema's own enum values still fit Gemini's budget
 
     Returns:
         a new schema in standard JSON Schema format
