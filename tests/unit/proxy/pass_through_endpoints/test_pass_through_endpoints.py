@@ -16240,6 +16240,7 @@ async def test_pass_through_key_header_never_reaches_a_success_callback(
                 "path": path,
                 "headers": [
                     (key_header.encode(), caller_key.encode()),
+                    (f"x-pass-{key_header}".encode(), caller_key.encode()),
                     (b"x-other-team-key", b"team-a"),
                     (b"x-request-tag", b"kept"),
                 ],
@@ -16264,7 +16265,10 @@ async def test_pass_through_key_header_never_reaches_a_success_callback(
     kwargs: Final = observed.result()
     logged_headers: Final = kwargs["litellm_params"]["proxy_server_request"]["headers"]
     custom_headers: Final = kwargs["standard_logging_object"]["metadata"]["requester_custom_headers"]
+    logged_outbound_headers: Final = kwargs["additional_args"]["headers"]
     assert logged_headers[key_header] == REDACTED_HEADER_VALUE
+    assert logged_headers[f"x-pass-{key_header}"] == REDACTED_HEADER_VALUE
+    assert logged_outbound_headers[key_header] == REDACTED_HEADER_VALUE
     assert logged_headers["x-other-team-key"] == "team-a"
     assert custom_headers["x-other-team-key"] == "team-a"
     assert custom_headers["x-request-tag"] == "kept"

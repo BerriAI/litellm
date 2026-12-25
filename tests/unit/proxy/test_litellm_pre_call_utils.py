@@ -9604,6 +9604,27 @@ def test_configured_proxy_header_is_stripped_and_redacted(monkeypatch):
     assert redact_credential_headers(dict(headers)) == dict.fromkeys(headers, "***REDACTED***")
 
 
+def test_a_pre_body_rate_limit_failure_logs_the_litellm_user_api_key_header_masked(monkeypatch):
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import logging_safe_request_headers
+
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    caller_key: Final = "-".join(("sk", uuid.uuid4().hex))
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/openai/v1/chat/completions",
+            "headers": [(b"litellm_user_api_key", caller_key.encode()), (b"x-request-tag", b"kept")],
+        }
+    )
+
+    logged: Final = logging_safe_request_headers(request, {}, UserAPIKeyAuth(user_id="caller"))
+
+    assert logged["litellm_user_api_key"] == "***REDACTED***"
+    assert logged["x-request-tag"] == "kept"
+
+
 @pytest.mark.asyncio
 async def test_chat_logs_keep_a_header_that_only_shares_its_name_with_a_pass_through_key_header(monkeypatch):
     from litellm.proxy import proxy_server
