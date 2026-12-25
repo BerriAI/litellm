@@ -3487,6 +3487,39 @@ async def test_stream_that_sends_more_content_after_a_usage_chunk_and_is_cut_sti
         await _stream_audio_reply("openai", sync_mode)
 
 
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_text_stream_cut_after_a_usage_only_chunk_without_a_finish_reason_still_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    """Only audio output streams lack a finish_reason, so a usage chunk never ends a text stream."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    text_chunk: Final = {**_AUDIO_CHUNK, "model": "gpt-5-mini"}
+    _audio_stream_route(
+        respx_mock,
+        "openai",
+        (
+            {**text_chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello wor"}}]},
+            {**text_chunk, "choices": [], "usage": _AUDIO_USAGE},
+        ),
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="Stream ended before a finish_reason was received"):
+        await _collect_text_stream(sync_mode)
+
+
+async def _collect_text_stream(sync_mode: bool) -> list[ModelResponseStream]:
+    request: Final[Mapping[str, object]] = {
+        "model": "openai/gpt-5-mini",
+        "api_key": _AUDIO_API_KEY,
+        "messages": [{"role": "user", "content": "Say hello world."}],
+        "stream": True,
+    }
+    if sync_mode:
+        return list(litellm.completion(**request))
+    return [chunk async for chunk in await litellm.acompletion(**request)]
+
+
 class _DropsAfterFrames(httpx.AsyncByteStream):
     def __init__(self, frames: Sequence[Mapping[str, object]]) -> None:
         self.body: Final = b"".join(f"data: {json.dumps(frame)}\n\n".encode() for frame in frames)

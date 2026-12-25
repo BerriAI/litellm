@@ -411,6 +411,12 @@ def _delta_carries_token(delta: object) -> bool:
     return any(getattr(delta, field, None) for field in _TOKEN_DELTA_FIELDS)
 
 
+def _requests_audio_output(optional_params: object) -> bool:
+    params: Final = as_str_mapping(optional_params)
+    modalities: Final = params.get("modalities") if params is not None else None
+    return modalities is not None and "audio" in object_items(modalities)
+
+
 def _ends_openai_chat_response(chunk: object) -> bool:
     """OpenAI and Azure audio output streams send no finish_reason, so their end shows as the audio's closing
     expires_at delta, or as the usage-only chunk that is only sent once the whole response is done."""
@@ -2309,8 +2315,11 @@ class CustomStreamWrapper:
             response_obj = self.handle_openai_chat_completion_chunk(chunk)
             if response_obj is None:
                 return _ProviderChunkEarlyReturn(None)
-            self.received_end_of_response = _ends_openai_chat_response(chunk) or (
-                self.received_end_of_response and not _carries_upstream_token(chunk)
+            self.received_end_of_response = _requests_audio_output(
+                getattr(self.logging_obj, "optional_params", None)
+            ) and (
+                _ends_openai_chat_response(chunk)
+                or (self.received_end_of_response and not _carries_upstream_token(chunk))
             )
             completion_obj["content"] = response_obj["text"]
             self.intermittent_finish_reason = response_obj.get("finish_reason", None)
@@ -3400,7 +3409,8 @@ class CustomStreamWrapper:
                 await self.aclose()
                 await self._log_stream_failure_and_raise(e)
             verbose_logger.warning(
-                "%s stream lost its upstream connection after finish_reason=%s, ending it normally: %s: %s",
+                "%s stream lost its upstream connection after the provider ended the response (finish_reason=%s), "
+                "ending it normally: %s: %s",
                 self.custom_llm_provider,
                 self.received_finish_reason,
                 type(e).__name__,
