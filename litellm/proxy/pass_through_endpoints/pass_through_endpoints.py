@@ -4970,39 +4970,51 @@ class InitPassThroughEndpointHelpers:
         For each path, the methods whose serving route was registered requiring auth.
         The registry is read once for all paths, since a per-path scan of it blocks the event loop on every reload.
         """
-        exact: Final[dict[str, list[tuple[int, str, _RegisteredPassThroughRoute]]]] = {}
-        below: Final[list[tuple[int, str, _RegisteredPassThroughRoute]]] = []
-        for position, (key, route) in enumerate(_registered_pass_through_routes.items()):
-            parts = key.split(":", 3)
-            if len(parts) < 3:
-                continue
-            if parts[1] == "subpath":
-                below.append((position, key, route))
-            else:
-                exact.setdefault(parts[2], []).append((position, key, route))
+        registered: Final = tuple(_registered_pass_through_routes.items())
+        # registry positions, so candidates for a path are checked in registration order
+        below: Final = tuple(
+            position for position, (key, _) in enumerate(registered) if key.split(":", 2)[1:2] == ["subpath"]
+        )
+
+        def on_exact_path(position: int) -> str:
+            return registered[position][0].split(":", 3)[2]
+
+        exact: Final[Mapping[str, tuple[int, ...]]] = MappingProxyType(
+            {
+                path: tuple(positions)
+                for path, positions in groupby(
+                    sorted(
+                        (
+                            position
+                            for position, (key, _) in enumerate(registered)
+                            if key.count(":") >= 2 and key.split(":", 2)[1] != "subpath"
+                        ),
+                        key=on_exact_path,
+                    ),
+                    key=on_exact_path,
+                )
+            }
+        )
 
         def guarded(path: str) -> tuple[str, ...]:
             comparison_route: Final = InitPassThroughEndpointHelpers._route_for_registry_lookup(path)
             candidates: Final = tuple(
-                (key, route)
-                for _, key, route in sorted(
+                registered[position]
+                for position in sorted(
                     (
                         *exact.get(comparison_route, ()),
                         *(
-                            entry
-                            for entry in below
-                            if comparison_route == entry[2]["path"]
-                            or comparison_route.startswith(f"{entry[2]['path']}/")
+                            position
+                            for position in below
+                            if comparison_route == registered[position][1]["path"]
+                            or comparison_route.startswith(f"{registered[position][1]['path']}/")
                         ),
-                    ),
-                    key=lambda entry: entry[0],
+                    )
                 )
             )
 
             def serving(method: str) -> _RegisteredPassThroughRoute | None:
-                return next(
-                    InitPassThroughEndpointHelpers._matching_routes(candidates, comparison_route, method), None
-                )
+                return next(InitPassThroughEndpointHelpers._matching_routes(candidates, comparison_route, method), None)
 
             def requires_auth(method: str) -> bool:
                 direct: Final = serving(method)
@@ -5368,7 +5380,9 @@ def _owned_route_keys(
         else (endpoint.get("id"), endpoint.get("path"))
     )
     under_its_id: Final = frozenset(
-        key for key, route in registered_routes.items() if endpoint_id is not None and route["endpoint_id"] == endpoint_id
+        key
+        for key, route in registered_routes.items()
+        if endpoint_id is not None and route["endpoint_id"] == endpoint_id
     )
     # a route still registered under its id was not renamed, so the others on its path are not its own
     return under_its_id or frozenset(
