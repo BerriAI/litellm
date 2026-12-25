@@ -4503,6 +4503,135 @@ def test_transform_request_with_computer_tool_only():
     assert additional_fields["tools"][0]["type"] == "computer_20250124"
 
 
+_CLAUDE_ON_CONVERSE: Final = "bedrock/converse/us.anthropic.claude-sonnet-5-5"
+_COMPUTER_TOOLSET: Final = {"type": "computer_toolset_20260801"}
+_BROWSER_TOOLSET: Final = {"type": "browser_toolset_20260801", "configs": {"navigate": {"enabled": False}}}
+_ANTHROPIC_WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "Look up the weather",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+_SCREENSHOT_TURN: Final = {
+    "output": {
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"toolUse": {"toolUseId": "tooluse_shot", "name": "screenshot", "input": {}, "type": "tool_use"}}
+            ],
+        }
+    },
+    "stopReason": "tool_use",
+    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+}
+_SCREENSHOT_HISTORY: Final = (
+    {"role": "user", "content": "Take a screenshot of the screen."},
+    {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_shot", "name": "screenshot", "input": {}}]},
+    {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_shot", "content": "A desktop with a browser open."}],
+    },
+)
+
+
+async def _messages_body_sent_to_converse(
+    respx_mock: respx.Router, tools: list[dict[str, object]], messages: Sequence[dict[str, object]]
+) -> tuple[dict[str, object], dict[str, object]]:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+    response: Final = await litellm.anthropic_messages(
+        model=_CLAUDE_ON_CONVERSE,
+        max_tokens=256,
+        messages=list(messages),
+        tools=tools,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+    )
+    return json.loads(route.calls.last.request.content), dict(response)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("toolset", [_COMPUTER_TOOLSET, _BROWSER_TOOLSET], ids=["computer", "browser"])
+async def test_anthropic_messages_on_converse_sends_claude_toolset_as_sent(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, toolset: dict[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    body, response = await _messages_body_sent_to_converse(respx_mock, [toolset], _SCREENSHOT_HISTORY[:1])
+
+    fields: Final = body["additionalModelRequestFields"]
+    assert fields["tools"] == [toolset]
+    assert not any("computer-use" in beta for beta in fields.get("anthropic_beta", []))
+    assert "toolConfig" not in body
+    assert [block["name"] for block in response["content"] if block["type"] == "tool_use"] == ["screenshot"]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_on_converse_keeps_custom_tools_in_tool_config_next_to_a_toolset(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    body, _ = await _messages_body_sent_to_converse(
+        respx_mock, [_COMPUTER_TOOLSET, _ANTHROPIC_WEATHER_TOOL], _SCREENSHOT_HISTORY
+    )
+
+    assert body["additionalModelRequestFields"]["tools"] == [_COMPUTER_TOOLSET]
+    assert [tool["toolSpec"]["name"] for tool in body["toolConfig"]["tools"]] == ["get_weather"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("toolset", [_COMPUTER_TOOLSET, _BROWSER_TOOLSET], ids=["computer", "browser"])
+async def test_anthropic_messages_on_converse_defines_a_tool_config_for_a_continued_toolset_turn(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, toolset: dict[str, object]
+) -> None:
+    """Bedrock Converse answers 400 "The toolConfig field must be defined when using toolUse and toolResult
+    content blocks." when the tools ride only in additionalModelRequestFields (live, us-east-1, 2026-12-25)."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    body, _ = await _messages_body_sent_to_converse(respx_mock, [toolset], _SCREENSHOT_HISTORY)
+
+    assert body["additionalModelRequestFields"]["tools"] == [toolset]
+    assert len(body["toolConfig"]["tools"]) == 1
+    assert [block for message in body["messages"] for block in message["content"] if "toolUse" in block]
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("tool", "computer_use_beta"),
+    [(_BROWSER_TOOLSET, False), (_COMPUTER_TOOLSET, False), ({"type": "bash_20250124", "name": "bash"}, True)],
+    ids=["browser_toolset", "computer_toolset", "bash"],
+)
+def test_chat_completion_on_converse_carries_a_typed_claude_tool_through_a_continued_turn(
+    respx_mock: respx.Router, tool: dict[str, object], computer_use_beta: bool
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+    tool_call: Final = {"id": "tooluse_shot", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
+
+    litellm.completion(
+        model=_CLAUDE_ON_CONVERSE,
+        messages=[
+            {"role": "user", "content": "Take a screenshot of the screen."},
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            {"role": "tool", "tool_call_id": "tooluse_shot", "content": "A desktop with a browser open."},
+        ],
+        tools=[tool],
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    fields: Final = body["additionalModelRequestFields"]
+    assert fields["tools"] == [tool]
+    assert any("computer-use" in beta for beta in fields.get("anthropic_beta", [])) is computer_use_beta
+    assert len(body["toolConfig"]["tools"]) == 1
+
+
 def test_transform_request_with_bash_tool_only():
     """Test transformation with only bash tool."""
     config = AmazonConverseConfig()

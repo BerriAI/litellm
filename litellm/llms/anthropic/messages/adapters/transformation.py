@@ -194,6 +194,7 @@ from litellm.llms.anthropic.messages.native.utils import (
     refusal_stop_details,
 )
 from litellm.types.llms.anthropic import (
+    ANTHROPIC_CLIENT_TOOLSET_PREFIXES,
     ANTHROPIC_HOSTED_TOOLS,
     AllAnthropicPassThroughMessageValues,
     AllAnthropicToolsValues,
@@ -1159,7 +1160,9 @@ class LiteLLMAnthropicMessagesAdapter:
         for idx, tool in enumerate(json_copy_or_original(tool) for tool in tools):
             # Check if this is an Anthropic-native tool that should be kept as-is
             tool_type = tool.get("type", "")
-            if any(tool_type.startswith(t.value) for t in ANTHROPIC_HOSTED_TOOLS):
+            if tool_type.startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES) or any(
+                tool_type.startswith(t.value) for t in ANTHROPIC_HOSTED_TOOLS
+            ):
                 # Keep Anthropic-native tools in their original format
                 new_tools.append(tool)
                 continue

@@ -124,7 +124,10 @@ from litellm.llms.bedrock.request_metadata import (
     resolve_bedrock_request_metadata,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.types.llms.anthropic import ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER
+from litellm.types.llms.anthropic import (
+    ANTHROPIC_CLIENT_TOOLSET_PREFIXES,
+    ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,
+)
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -220,6 +223,7 @@ BEDROCK_COMPUTER_USE_TOOLS: Final = [
     "computer_",
     "bash_",
     "text_editor_",
+    *ANTHROPIC_CLIENT_TOOLSET_PREFIXES,
 ]
 BEDROCK_OPENAI_COMPAT_MIN_MAX_TOKENS: Final = 16
 NOVA_GROUNDING_TOOL_NAME: Final = "nova_grounding"
@@ -2960,7 +2964,9 @@ class AmazonConverseConfig(BaseConfig):
                 else:
                     computer_use_header = "computer-use-2024-10-22"
 
-                if computer_use_header not in anthropic_beta_list:
+                if computer_use_header not in anthropic_beta_list and not all(
+                    tool.get("type", "").startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES) for tool in computer_use_tools
+                ):
                     anthropic_beta_list.append(computer_use_header)
                 # Transform computer use tools to proper Bedrock format
                 transformed_computer_tools: Final = self._transform_computer_use_tools(computer_use_tools)
@@ -3130,6 +3136,10 @@ class AmazonConverseConfig(BaseConfig):
 
                         AnthropicCacheControlHook.record_gateway_injection(litellm_params, 1)
                     break
+
+        history_has_tool_calls: Final = messages is not None and has_tool_call_blocks(messages)
+        if not bedrock_tools and "tools" in additional_request_params and history_has_tool_calls:
+            bedrock_tools.extend(_bedrock_tools_pt(add_dummy_tool(custom_llm_provider="bedrock_converse")))
 
         bedrock_tool_config: ToolConfigBlock | None = None
         if len(bedrock_tools) > 0:

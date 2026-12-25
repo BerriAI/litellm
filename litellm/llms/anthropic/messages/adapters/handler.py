@@ -33,6 +33,7 @@ from litellm.litellm_core_utils.tool_fields import (
     ROUTES_WITHOUT_MCP_SERVERS,
     drop_policy,
     drops_mcp_servers,
+    tools_without_claude_toolsets,
     tools_without_mcp_servers,
 )
 from litellm.llms.anthropic.common_utils import (
@@ -144,6 +145,20 @@ def model_info_with_request_base_model(kwargs: Mapping[str, object]) -> Mapping[
     if not isinstance(base_model, str) or not base_model:
         return model_info
     return {**(model_info or {}), "base_model": base_model}
+
+
+def _is_claude_on_bedrock_converse(
+    model: str, target_provider: str | None, deployment_model_info: Mapping[str, object] | None
+) -> bool:
+    return (
+        target_provider == "bedrock"
+        and model.removeprefix("bedrock/").startswith(BEDROCK_CONVERSE_ROUTE_PREFIX)
+        and get_bedrock_base_model(
+            bedrock_capability_model(
+                model, None if deployment_model_info is None else deployment_model_info.get("base_model")
+            )
+        ).startswith("anthropic.claude")
+    )
 
 
 def _completion_text(completion_kwargs: _CompletionKwargs, key: str) -> str:
@@ -927,7 +942,11 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         api_base: Final = provider_kwargs.get("api_base")
         drop_params: Final = drops_unsupported_params(provider_kwargs.get("drop_params"))
         strips_mcp_servers: Final = target_provider in ROUTES_WITHOUT_MCP_SERVERS
-        request_tools: Final = (
+        deployment_model_info: Final = model_info_with_request_base_model(provider_kwargs)
+        is_claude_on_bedrock_converse: Final = _is_claude_on_bedrock_converse(
+            model, target_provider, deployment_model_info
+        )
+        mcp_checked_tools: Final = (
             tools_without_mcp_servers(
                 provider_kwargs.get("mcp_servers"),
                 tools or (),
@@ -937,6 +956,13 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             )
             if strips_mcp_servers
             else tools
+        )
+        request_tools: Final = (
+            mcp_checked_tools
+            if mcp_checked_tools is None or is_claude_on_bedrock_converse
+            else tools_without_claude_toolsets(
+                mcp_checked_tools, model=model, route=str(target_provider), drop_params=drop_params
+            )
         )
 
         request_data: Final[dict[str, object]] = {
@@ -994,7 +1020,6 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         if extra_kwargs.get("service_tier") is not None:
             request_data["service_tier"] = extra_kwargs["service_tier"]
 
-        deployment_model_info: Final = model_info_with_request_base_model(provider_kwargs)
         deployment_effort: Final = reasoning_effort_level(extra_kwargs.get("reasoning_effort"))
         drops_deployment_effort: Final = LiteLLMAnthropicMessagesAdapter.drops_deployment_effort(
             request_data,
@@ -1085,18 +1110,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 completion_kwargs[key] = value
 
         stamp: Final = current_messages_key_hash_stamp()
-        is_bedrock_converse: Final = target_provider == "bedrock" and model.removeprefix("bedrock/").startswith(
-            BEDROCK_CONVERSE_ROUTE_PREFIX
-        )
-        if (
-            stamp is not None
-            and is_bedrock_converse
-            and get_bedrock_base_model(
-                bedrock_capability_model(
-                    model, None if deployment_model_info is None else deployment_model_info.get("base_model")
-                )
-            ).startswith("anthropic.claude")
-        ):
+        if stamp is not None and is_claude_on_bedrock_converse:
             converse_drops: Final = as_object_list(completion_kwargs.get("additional_drop_params")) or []
             stamp_drops: Final = [param for param in converse_drops if _drops_converse_stamp(param)]
             extra_body: Final = (
