@@ -1063,7 +1063,7 @@ async def acompletion(
     if model_list is not None and fallbacks is None:
         batch_request: Final = cast("Mapping[str, object]", completion_kwargs)  # cast-ok: messages is an untyped list
         return await acompletion_from_deployments(
-            deployments=deployments_for(model_list, model),
+            deployments=deployments_for(model_list, model, caller_kwargs.get("custom_llm_provider")),
             request={**without(batch_request, "model_list", "acompletion"), **prompt_overrides},
             nested_kwargs={**without(request_kwargs, *prompt_overrides, "acompletion"), **prompt_management_marker},
         )
@@ -5252,7 +5252,7 @@ def completion(
             )
         if model_list is not None:
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType, reportUnknownVariableType]  # batch path returns a list of responses, outside completion()'s single-response return type
-                deployments=deployments_for(model_list, model), **args
+                deployments=deployments_for(model_list, model, routing_kwargs.get("custom_llm_provider")), **args
             )
         if litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[

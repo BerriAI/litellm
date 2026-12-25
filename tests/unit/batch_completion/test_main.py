@@ -491,6 +491,31 @@ async def test_a_model_list_deployment_with_its_own_provider_sends_the_agent_nam
     assert [json.loads(call.request.content)["model"] for call in gateway_route.calls] == ["litellm_agent/support-bot"]
 
 
+@pytest.mark.parametrize("acompletion", [False, True])
+async def test_a_caller_naming_its_provider_sends_a_model_list_agent_name_whole(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, acompletion: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    gateway_route: Final = respx_mock.post("https://gateway.test/v1/chat/completions").mock(
+        return_value=_chat_reply("from the gateway")
+    )
+
+    await _complete(
+        acompletion,
+        {
+            "model": "support",
+            "messages": [{"role": "user", "content": "hi"}],
+            "model_list": [{"model_name": "support", "litellm_params": {"model": "litellm_agent/support-bot"}}],
+            "custom_llm_provider": "litellm_proxy",
+            "api_base": "https://gateway.test/v1",
+            "api_key": "gateway-key",
+            "max_retries": 0,
+        },
+    )
+
+    assert [json.loads(call.request.content)["model"] for call in gateway_route.calls] == ["litellm_agent/support-bot"]
+
+
 _ANTHROPIC_AGENT: Final = {"model": "litellm_agent/anthropic/claude-haiku-5-5", "api_key": "anthropic-key"}
 
 

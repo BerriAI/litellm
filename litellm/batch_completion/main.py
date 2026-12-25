@@ -172,33 +172,41 @@ def _each_with_a_model(deployments: tuple[Mapping[str, object], ...], model: str
     return deployments
 
 
-def _behind_the_agent_prefix(deployment: Mapping[str, object]) -> Mapping[str, object]:
+def _provider_for(deployment: Mapping[str, object], caller_provider: object) -> object:
+    return caller_provider if caller_provider is not None else deployment.get("custom_llm_provider")
+
+
+def _behind_the_agent_prefix(deployment: Mapping[str, object], caller_provider: object) -> Mapping[str, object]:
     model: Final = deployment["model"]
-    if not isinstance(model, str) or not _routes_behind_the_agent_prefix(model, deployment.get("custom_llm_provider")):
+    if not isinstance(model, str) or not _routes_behind_the_agent_prefix(
+        model, _provider_for(deployment, caller_provider)
+    ):
         return deployment
     return MappingProxyType({**deployment, "model": model.removeprefix(_LITELLM_AGENT_PREFIX)})
 
 
 def _served_through(
-    entries: Sequence[KeywordArguments], deployment: Mapping[str, object]
+    entries: Sequence[KeywordArguments], deployment: Mapping[str, object], caller_provider: object
 ) -> tuple[Mapping[str, object], ...]:
     agent_model: Final = deployment["model"]
     if not isinstance(agent_model, str) or not _routes_behind_the_agent_prefix(
-        agent_model, deployment.get("custom_llm_provider")
+        agent_model, _provider_for(deployment, caller_provider)
     ):
         return (deployment,)
     served_name: Final = agent_model.removeprefix(_LITELLM_AGENT_PREFIX)
     served: Final = _deployments_named(entries, served_name)
     if not served:
-        return (_behind_the_agent_prefix(deployment),)
+        return (_behind_the_agent_prefix(deployment, caller_provider),)
     agent_params: Final = without(deployment, "model")
     return tuple(
-        _behind_the_agent_prefix(MappingProxyType({**target, **agent_params}))
+        _behind_the_agent_prefix(MappingProxyType({**target, **agent_params}), caller_provider)
         for target in _each_with_a_model(served, served_name)
     )
 
 
-def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[str, object], ...]:
+def deployments_for(
+    model_list: Sequence[object], model: str, caller_provider: object = None
+) -> tuple[Mapping[str, object], ...]:
     entries: Final = tuple(unpackable_mapping(entry) for entry in model_list)
     deployments: Final = _deployments_named(entries, model)
     if not deployments:
@@ -207,7 +215,8 @@ def deployments_for(model_list: Sequence[object], model: str) -> tuple[Mapping[s
         )
     return tuple(
         chain.from_iterable(
-            _served_through(entries, deployment) for deployment in _each_with_a_model(deployments, model)
+            _served_through(entries, deployment, caller_provider)
+            for deployment in _each_with_a_model(deployments, model)
         )
     )
 
