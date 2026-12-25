@@ -483,6 +483,128 @@ async def test_adapter_path_sends_the_output_cap_in_every_spelling(
     assert json.loads(route.calls.last.request.content)["max_tokens"] == 16
 
 
+def _read_timeout(route: respx.Route) -> object:
+    return route.calls.last.request.extensions["timeout"]["read"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entrypoint", ["generate_content", "agenerate_content", "generate_content_stream", "agenerate_content_stream"]
+)
+async def test_adapter_path_sends_the_callers_timeout_upstream(_httpx_transport: None, entrypoint: str) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
+        await _call_entrypoint(entrypoint, {"timeout": 7.5})
+
+    assert _read_timeout(route) == 7.5
+
+
+_BEDROCK_CONVERSE_REPLY: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+}
+_LIVE_STREAM_DEPLOYMENT: Final = MappingProxyType({"model": "hosted_vllm/grok", "api_base": _CHAT_UPSTREAM, "api_key": "k"})
+_FAKED_STREAM_DEPLOYMENT: Final = MappingProxyType(
+    {
+        "model": "bedrock/converse/ai21.jamba-1-5-mini-v1:0",
+        "aws_region_name": "us-east-1",
+        "aws_access_key_id": "unused",
+        "aws_secret_access_key": "unused",
+    }
+)
+_TIMEOUT_CELLS: Final = (
+    pytest.param({"timeout": 30.0}, {}, {}, id="deployment_timeout"),
+    pytest.param({"timeout": 30.0, "stream_timeout": 2.5}, {}, {}, id="deployment_timeout_and_stream_timeout"),
+    pytest.param({"timeout": 30.0}, {"stream_timeout": 5.0}, {}, id="router_stream_timeout"),
+    pytest.param(
+        {"timeout": 30.0, "stream_timeout_by_service_tier": {"flex": 2.5}},
+        {},
+        {"service_tier": "flex"},
+        id="service_tier_stream_timeout",
+    ),
+)
+
+
+def _limits_router(deployment: Mapping[str, object], router_settings: Mapping[str, float]) -> litellm.Router:
+    return litellm.Router(
+        model_list=[{"model_name": "chat-group", "litellm_params": dict(deployment)}], **router_settings
+    )
+
+
+async def _upstream_read_timeout(
+    router: litellm.Router, call: Literal["generate_content", "chat"], stream: bool, request: Mapping[str, object]
+) -> object:
+    with respx.mock(assert_all_called=False) as upstream:
+        routes: Final = (
+            upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply),
+            upstream.post(url__startswith="https://bedrock-runtime.us-east-1.amazonaws.com/").mock(
+                return_value=httpx.Response(200, json=_BEDROCK_CONVERSE_REPLY)
+            ),
+        )
+        match (call, stream):
+            case ("generate_content", False):
+                await router.agenerate_content(model="chat-group", contents=[{"role": "user", "parts": [{"text": "Write a story"}]}], **request)
+            case ("generate_content", True):
+                async for _ in await router.agenerate_content_stream(
+                    model="chat-group", contents=[{"role": "user", "parts": [{"text": "Write a story"}]}], stream=True, **request
+                ):
+                    pass
+            case ("chat", False):
+                await router.acompletion(model="chat-group", messages=[{"role": "user", "content": "Write a story"}], **request)
+            case ("chat", True):
+                async for _ in await router.acompletion(
+                    model="chat-group", messages=[{"role": "user", "content": "Write a story"}], stream=True, **request
+                ):
+                    pass
+    called: Final = next(route for route in routes if route.called)
+    return _read_timeout(called)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["generateContent", "streamGenerateContent"])
+@pytest.mark.parametrize(
+    "deployment", [_LIVE_STREAM_DEPLOYMENT, _FAKED_STREAM_DEPLOYMENT], ids=["live_stream", "faked_stream"]
+)
+@pytest.mark.parametrize("deployment_limits, router_settings, request_fields", _TIMEOUT_CELLS)
+async def test_router_gives_an_adapter_call_the_timeout_chat_completions_gets(
+    _httpx_transport: None,
+    stream: bool,
+    deployment: Mapping[str, object],
+    deployment_limits: Mapping[str, object],
+    router_settings: Mapping[str, float],
+    request_fields: Mapping[str, object],
+) -> None:
+    router: Final = _limits_router({**deployment, **deployment_limits}, router_settings)
+
+    generate_content: Final = await _upstream_read_timeout(router, "generate_content", stream, request_fields)
+    chat: Final = await _upstream_read_timeout(router, "chat", stream, request_fields)
+
+    assert generate_content == chat
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proxy_stream_flag", [True, False], ids=["proxy_route", "router_sdk"])
+async def test_native_gemini_stream_is_bounded_by_the_deployment_stream_timeout(
+    _httpx_transport: None, proxy_stream_flag: bool
+) -> None:
+    router: Final = _limits_router(
+        {"model": "gemini/gemini-2.0-flash", "api_key": "test-key", "timeout": 30.0, "stream_timeout": 2.5}, {}
+    )
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(200, content=_gemini_stream_event(), headers=dict(_GEMINI_STREAM_HEADERS))
+        )
+        async for _ in await router.agenerate_content_stream(
+            model="chat-group",
+            contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+            **({"stream": True} if proxy_stream_flag else {}),
+        ):
+            pass
+
+    assert _read_timeout(route) == 2.5
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("config_field", ["generationConfig", "generation_config"])
 @pytest.mark.parametrize(

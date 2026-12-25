@@ -99,7 +99,9 @@ _ANTHROPIC_API_KEY_PREFIX: Final = "sk-ant-"
 _ALIAS_MARKER_FORWARDED_PARAMS_KWARG: Final = "_alias_marker_forwarded_params"
 _EFFORT_NONE_TIER_PIN_KWARG: Final = "_effort_none_tier_pin"
 # Generic handlers whose stream timeout is split from the request timeout.
-STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS: Final = frozenset({"anthropic_messages", "aresponses", "responses"})
+STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS: Final = frozenset(
+    {"anthropic_messages", "aresponses", "responses", "agenerate_content_stream", "generate_content_stream"}
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)

@@ -22,6 +22,7 @@ from litellm.google_genai.adapters.transformation import (
     generate_content_body_to_completion,
 )
 from litellm.litellm_core_utils.call_kwargs import http_client_of, logging_obj_of, optional_str
+from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, has_attributes
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
@@ -241,7 +242,7 @@ class GenerateContentHelper:
                 custom_llm_provider=custom_llm_provider,
                 request_body={},  # Will be handled by adapter
                 generate_content_provider_config=None,
-                generate_content_config_dict=dict(request_config or {}),
+                generate_content_config_dict=_CUSTOM_GENERATE_CONTENT_BODY.validate_python(request_config or {}),
                 native_request_fields={},
                 litellm_params=litellm_params,
                 litellm_logging_obj=litellm_logging_obj,
@@ -551,6 +552,13 @@ def _custom_native_call(
     )
 
 
+def _live_stream_timeout(
+    setup_result: GenerateContentSetupResult, timeout: float | httpx.Timeout | None
+) -> float | httpx.Timeout | None:
+    stream_timeout: Final = setup_result.litellm_params.stream_timeout
+    return timeout if stream_timeout is None else CompletionTimeout.as_limit(stream_timeout)
+
+
 def _unchecked_extra_body(extra_body: Mapping[str, object] | None) -> Mapping[str, object] | None:
     if extra_body is None:
         return None
@@ -808,6 +816,7 @@ def generate_content(
                 litellm_params=setup_result.litellm_params,
                 extra_headers=extra_headers,
                 custom_logging_obj=setup_result.litellm_logging_obj if custom_handler is not None else None,
+                timeout=timeout,
                 **kwargs,
             )
             if custom_handler is not None:
@@ -907,7 +916,7 @@ async def agenerate_content_stream(
                 extra_headers,
                 extra_query,
                 _unchecked_extra_body(extra_body),
-                timeout,
+                _live_stream_timeout(setup_result, timeout),
             )
             return await _open_async_custom_stream(
                 native_call.send(custom_handler.agenerate_content_stream), native_call
@@ -933,6 +942,7 @@ async def agenerate_content_stream(
                 stream=True,
                 extra_headers=extra_headers,
                 custom_logging_obj=_custom_adapter_logging_obj(setup_result),
+                timeout=timeout,
                 **kwargs,
             )
 
@@ -950,7 +960,7 @@ async def agenerate_content_stream(
                 logging_obj=setup_result.litellm_logging_obj,
                 extra_headers=extra_headers,
                 extra_body=_merge_native_request_fields(setup_result.native_request_fields, extra_body),
-                timeout=timeout or request_timeout,
+                timeout=_live_stream_timeout(setup_result, timeout) or request_timeout,
                 _is_async=True,
                 client=http_client_of(kwargs.get("client")),
                 stream=True,
@@ -1020,7 +1030,7 @@ def generate_content_stream(
                 extra_headers,
                 extra_query,
                 _unchecked_extra_body(extra_body),
-                timeout,
+                _live_stream_timeout(setup_result, timeout),
             )
             if _is_async is True:
                 return _open_async_custom_stream(native_call.send(custom_handler.agenerate_content_stream), native_call)
@@ -1046,6 +1056,7 @@ def generate_content_stream(
                 stream=True,
                 extra_headers=extra_headers,
                 custom_logging_obj=_custom_adapter_logging_obj(setup_result),
+                timeout=timeout,
                 **kwargs,
             )
 
@@ -1062,7 +1073,7 @@ def generate_content_stream(
                 logging_obj=setup_result.litellm_logging_obj,
                 extra_headers=extra_headers,
                 extra_body=_merge_native_request_fields(setup_result.native_request_fields, extra_body),
-                timeout=timeout or request_timeout,
+                timeout=_live_stream_timeout(setup_result, timeout) or request_timeout,
                 _is_async=bool(_is_async),
                 client=http_client_of(kwargs.get("client")),
                 stream=True,

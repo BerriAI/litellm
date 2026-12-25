@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator, Coroutine, Mapping
 from typing import Final, cast
 
+import httpx
 from openai.types.chat import ChatCompletionStreamOptionsParam
 from typing_extensions import TypedDict
 
@@ -71,6 +72,7 @@ class GenerateContentToCompletionHandler:
         litellm_params: GenericLiteLLMParams | None = None,
         extra_kwargs: Mapping[str, object] | None = None,
         custom_logging_obj: LiteLLMLoggingObj | None = None,
+        timeout: float | httpx.Timeout | None = None,
     ) -> GenerateContentCompletionKwargs:
         """Prepare kwargs for litellm.completion/acompletion"""
 
@@ -105,6 +107,9 @@ class GenerateContentToCompletionHandler:
                 {key: value for key, value in (extra_kwargs or {}).items() if key in CUSTOM_PRICING_PARAMS}
             )
 
+        if timeout is not None:
+            completion_kwargs["timeout"] = timeout
+
         if stream:
             completion_kwargs["stream"] = stream
             stream_options: Final = _adapter_stream_options((extra_kwargs or {}).get("stream_options"))
@@ -121,6 +126,7 @@ class GenerateContentToCompletionHandler:
         config: dict[str, object] | None = None,
         stream: object = False,
         custom_logging_obj: LiteLLMLoggingObj | None = None,
+        timeout: float | httpx.Timeout | None = None,
         **kwargs: object,
     ) -> dict[str, object] | AsyncIterator[bytes]:
         """Handle generate_content call asynchronously using completion adapter"""
@@ -133,6 +139,7 @@ class GenerateContentToCompletionHandler:
             litellm_params=litellm_params,
             extra_kwargs=kwargs,
             custom_logging_obj=custom_logging_obj,
+            timeout=timeout,
         )
 
         try:
@@ -171,6 +178,7 @@ class GenerateContentToCompletionHandler:
         stream: object = False,
         _is_async: bool = False,
         custom_logging_obj: LiteLLMLoggingObj | None = None,
+        timeout: float | httpx.Timeout | None = None,
         **kwargs: object,
     ) -> dict[str, object] | AsyncIterator[bytes] | Coroutine[None, None, dict[str, object] | AsyncIterator[bytes]]:
         """Handle generate_content call using completion adapter"""
@@ -183,6 +191,7 @@ class GenerateContentToCompletionHandler:
                 stream=stream,
                 litellm_params=litellm_params,
                 custom_logging_obj=custom_logging_obj,
+                timeout=timeout,
                 **kwargs,
             )
 
@@ -194,6 +203,7 @@ class GenerateContentToCompletionHandler:
             litellm_params=litellm_params,
             extra_kwargs=kwargs,
             custom_logging_obj=custom_logging_obj,
+            timeout=timeout,
         )
 
         try:
