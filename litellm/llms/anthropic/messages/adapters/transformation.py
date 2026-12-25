@@ -49,6 +49,7 @@ from litellm.llms.anthropic.messages.utils import (
     unset_reasoning_effort,
 )
 from litellm.llms.bedrock.common_utils import (
+    CONVERSE_PLACEHOLDER_TOOL_NAME,
     bedrock_capability_model,
     get_bedrock_base_model,
     is_bedrock_application_inference_profile_arn,
@@ -533,11 +534,16 @@ def single_toolset_attribution(
         for tool in map(as_str_mapping, as_object_list((completion_request or {}).get("tools")) or ())
         if tool is not None
     )
-    toolset_names: Final = tuple(name for name in map(_claude_toolset_name, sent_tools) if name is not None)
+    toolset_names: Final = tuple(
+        dict.fromkeys(name for name in map(_claude_toolset_name, sent_tools) if name is not None)
+    )
     if len(toolset_names) != 1:
         return None
     declared_tool_names: Final = frozenset(name for name in map(_declared_tool_name, sent_tools) if name is not None)
-    return ToolsetAttribution(toolset_names[0], declared_tool_names | frozenset(tool_name_mapping.values()))
+    return ToolsetAttribution(
+        toolset_names[0],
+        declared_tool_names | frozenset(tool_name_mapping.values()) | {CONVERSE_PLACEHOLDER_TOOL_NAME},
+    )
 
 
 class AnthropicAdapter:

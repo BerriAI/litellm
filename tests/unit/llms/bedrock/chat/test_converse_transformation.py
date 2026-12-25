@@ -4625,8 +4625,9 @@ async def test_anthropic_messages_on_converse_streams_the_toolset_name_of_a_tool
 
 
 @pytest.mark.asyncio
-async def test_anthropic_messages_on_converse_names_no_toolset_on_a_call_to_the_callers_own_tool(
-    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("called_tool", ["get_weather", "unused_placeholder"], ids=["callers-tool", "placeholder"])
+async def test_anthropic_messages_on_converse_names_no_toolset_on_a_call_to_a_tool_outside_it(
+    respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, called_tool: str
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     respx_mock.post(url__regex=r"https://.*/converse$").mock(
@@ -4637,7 +4638,7 @@ async def test_anthropic_messages_on_converse_names_no_toolset_on_a_call_to_the_
                     "message": {
                         "role": "assistant",
                         "content": [
-                            {"toolUse": {"toolUseId": "tooluse_wx", "name": "get_weather", "input": {"city": "Paris"}}}
+                            {"toolUse": {"toolUseId": "tooluse_wx", "name": called_tool, "input": {"city": "Paris"}}}
                         ],
                     }
                 },
@@ -4659,7 +4660,7 @@ async def test_anthropic_messages_on_converse_names_no_toolset_on_a_call_to_the_
 
     assert [
         (block["name"], block.get("toolset_name")) for block in dict(response)["content"] if block["type"] == "tool_use"
-    ] == [("get_weather", None)]
+    ] == [(called_tool, None)]
 
 
 @pytest.mark.asyncio
@@ -4747,22 +4748,14 @@ _FUNCTION_WEATHER_TOOL: Final = {
 }
 
 
-@pytest.mark.parametrize(
-    ("model", "names_base_model"),
-    [
-        ("bedrock/converse/us.amazon.nova-2-lite-v1:0", False),
-        ("bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", True),
-    ],
-    ids=["nova", "application-profile-without-base-model"],
-)
 def test_chat_completion_on_converse_answers_400_naming_a_claude_toolset_a_non_claude_model_cannot_run(
-    monkeypatch: pytest.MonkeyPatch, model: str, names_base_model: bool
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
 
-    with pytest.raises(litellm.UnsupportedParamsError, match="the Claude toolset `browser_toolset_20260801`") as raised:
+    with pytest.raises(litellm.UnsupportedParamsError, match="the Claude toolset `browser_toolset_20260801`"):
         litellm.completion(
-            model=model,
+            model="bedrock/converse/us.amazon.nova-2-lite-v1:0",
             messages=[{"role": "user", "content": "What is the weather in Paris?"}],
             tools=[_BROWSER_TOOLSET, _FUNCTION_WEATHER_TOOL],
             aws_access_key_id="test-access-key",
@@ -4771,7 +4764,62 @@ def test_chat_completion_on_converse_answers_400_naming_a_claude_toolset_a_non_c
             client=HTTPHandler(),
         )
 
-    assert ("set `model_info.base_model`" in str(raised.value)) is names_base_model
+
+@pytest.mark.respx(assert_all_called=True)
+def test_chat_completion_on_converse_sends_a_claude_toolset_to_an_application_profile_that_names_no_model(
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+
+    litellm.completion(
+        model="bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+        messages=[{"role": "user", "content": "Take a screenshot of the screen."}],
+        tools=[_BROWSER_TOOLSET],
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls.last.request.content)["additionalModelRequestFields"]["tools"] == [_BROWSER_TOOLSET]
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("tool_choice", "sent_tool_choice", "tool_config_choice"),
+    [
+        ({"type": "function", "function": {"name": "bash"}}, {"type": "tool", "name": "bash"}, None),
+        ({"type": "function", "function": {"name": "get_weather"}}, None, {"tool": {"name": "get_weather"}}),
+    ],
+    ids=["typed-tool", "custom-tool"],
+)
+def test_chat_completion_on_converse_sends_a_named_tool_choice_where_its_tool_rides(
+    respx_mock: respx.Router,
+    tool_choice: dict[str, object],
+    sent_tool_choice: dict[str, str] | None,
+    tool_config_choice: dict[str, object] | None,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+
+    litellm.completion(
+        model=_SONNET_4_5_ON_CONVERSE,
+        messages=list(_CHAT_FIRST_TURN),
+        tools=[{"type": "bash_20250124", "name": "bash"}, _FUNCTION_WEATHER_TOOL],
+        tool_choice=tool_choice,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["additionalModelRequestFields"].get("tool_choice") == sent_tool_choice
+    assert body["toolConfig"].get("toolChoice") == tool_config_choice
+    assert [tool["toolSpec"]["name"] for tool in body["toolConfig"]["tools"]] == ["get_weather"]
 
 
 @pytest.mark.respx(assert_all_called=True)

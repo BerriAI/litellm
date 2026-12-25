@@ -85,8 +85,8 @@ from litellm.llms.anthropic.messages.utils import (
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_CONVERSE_ROUTE_PREFIX,
     bedrock_capability_model,
-    claude_toolset_remedy,
     get_bedrock_base_model,
+    is_bedrock_application_inference_profile_arn,
 )
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -167,6 +167,20 @@ def _is_claude_on_bedrock_converse(
 _ToolT = TypeVar("_ToolT")
 
 
+def _is_unnamed_profile_on_bedrock_converse(
+    model: str, target_provider: str | None, deployment_model_info: Mapping[str, object] | None
+) -> bool:
+    return (
+        target_provider == "bedrock"
+        and model.removeprefix("bedrock/").startswith(BEDROCK_CONVERSE_ROUTE_PREFIX)
+        and is_bedrock_application_inference_profile_arn(
+            bedrock_capability_model(
+                model, None if deployment_model_info is None else deployment_model_info.get("base_model")
+            )
+        )
+    )
+
+
 def _tools_with_claude_toolsets_checked(
     tools: Sequence[_ToolT] | None,
     model: str,
@@ -179,9 +193,7 @@ def _tools_with_claude_toolsets_checked(
         return None
     if carries_claude_toolsets:
         return tools_with_one_claude_toolset(tools, model=model, route="bedrock")
-    return tools_without_claude_toolsets(
-        tools, model=model, route=route, drop_params=drop_params, remedy=claude_toolset_remedy(model)
-    )
+    return tools_without_claude_toolsets(tools, model=model, route=route, drop_params=drop_params)
 
 
 def _completion_text(completion_kwargs: _CompletionKwargs, key: str) -> str:
@@ -985,7 +997,8 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             model,
             str(target_provider),
             drop_params=drop_params,
-            carries_claude_toolsets=is_claude_on_bedrock_converse,
+            carries_claude_toolsets=is_claude_on_bedrock_converse
+            or _is_unnamed_profile_on_bedrock_converse(model, target_provider, deployment_model_info),
         )
 
         request_data: Final[dict[str, object]] = {

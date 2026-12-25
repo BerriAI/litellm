@@ -507,6 +507,48 @@ async def test_messages_route_accepts_an_allowed_inline_tool_addition(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restriction", (_KEY_RESTRICTED, _TEAM_RESTRICTED))
+@pytest.mark.parametrize(
+    ("route", "toolset_type"),
+    [
+        ("/v1/messages", "computer_toolset_20260801"),
+        ("/v1/messages", "browser_toolset_20260801"),
+        ("/v1/chat/completions", "browser_toolset_20260801"),
+    ],
+)
+async def test_a_claude_toolset_outside_the_allowlist_is_refused_by_its_type(
+    restriction: dict[str, dict[str, list[str]]], route: str, toolset_type: str
+) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await check_tools_allowlist(
+            request_body={"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": toolset_type}]},
+            valid_token=_token(**restriction),
+            team_object=None,
+            route=route,
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+    assert toolset_type in str(exc_info.value.message)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/messages", "/v1/chat/completions"])
+async def test_a_claude_toolset_the_allowlist_names_by_type_is_accepted(route: str) -> None:
+    assert (
+        await check_tools_allowlist(
+            request_body={
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "computer_toolset_20260801"}],
+            },
+            valid_token=_token(metadata={"allowed_tools": ["computer_toolset_20260801"]}),
+            team_object=None,
+            route=route,
+        )
+        is None
+    )
+
+
 _GENERATE_CONTENT_ROUTE: Final = "/v1beta/models/gemini-2.5-flash:generateContent"
 
 

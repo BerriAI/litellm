@@ -372,21 +372,30 @@ def test_claude_toolsets_a_chat_route_cannot_send_answer_400_naming_each_toolset
         f"cannot send the Claude toolset `computer_toolset_20260801`, `browser_toolset_20260801` to {model} on {route}"
         in str(raised.value)
     )
-    assert "set `model_info.base_model`" not in str(raised.value)
 
 
-def test_claude_toolsets_on_an_application_profile_without_base_model_answer_400_asking_for_base_model(
+def test_claude_toolsets_reach_an_application_profile_on_converse_that_names_no_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
-    with pytest.raises(litellm.UnsupportedParamsError) as raised:
-        _call_prepare(
-            extra_kwargs={"custom_llm_provider": "bedrock"},
-            model="converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
-            tools=[_COMPUTER_TOOLSET],
-        )
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"custom_llm_provider": "bedrock"},
+        model="converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent",
+        tools=[_COMPUTER_TOOLSET],
+    )
 
-    assert "set `model_info.base_model` on the deployment" in str(raised.value)
+    assert completion_kwargs["tools"] == [_COMPUTER_TOOLSET]
+
+
+def test_one_claude_toolset_sent_twice_on_bedrock_converse_is_not_two_toolsets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    completion_kwargs, _ = _call_prepare(
+        extra_kwargs={"custom_llm_provider": "bedrock"},
+        model="converse/us.anthropic.claude-sonnet-5-5",
+        tools=[_COMPUTER_TOOLSET, _COMPUTER_TOOLSET],
+    )
+
+    assert completion_kwargs["tools"] == [_COMPUTER_TOOLSET, _COMPUTER_TOOLSET]
 
 
 @pytest.mark.parametrize(

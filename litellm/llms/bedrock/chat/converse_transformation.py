@@ -103,6 +103,7 @@ from litellm.llms.bedrock.chat.converse_to_openai import as_json_object
 from litellm.llms.bedrock.chat.tool_result_images import place_tool_result_images
 from litellm.llms.bedrock.chat.tool_use_ids import with_mistral_tool_use_ids
 from litellm.llms.bedrock.common_utils import (
+    CONVERSE_PLACEHOLDER_TOOL_NAME,
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
     bedrock_converse_rejects_assistant_prefill,
@@ -112,7 +113,6 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_native_output_format,
     bedrock_native_output_retry_requested,
     bedrock_supports_tool_search,
-    claude_toolset_remedy,
     deployment_model_info,
     resolve_bedrock_service_tier,
 )
@@ -247,6 +247,14 @@ _TOOLS_AS_SENT: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _JSON_VALUE: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object])
 _TOOLS_AS_RECEIVED: Final = TypeAdapter(list[object])
+_TOOL_CONFIG_PLACEHOLDER: Final = ChatCompletionToolParam(
+    type="function",
+    function=ChatCompletionToolParamFunctionChunk(
+        name=CONVERSE_PLACEHOLDER_TOOL_NAME,
+        description="Bedrock requires a tool here. It does nothing, so never call it.",
+        parameters={"type": "object", "properties": {}},
+    ),
+)
 _SCHEMA_PARAMS: Final = frozenset({"tools", "output_config"})
 _SCHEMA_LIST_KEYS: Final = frozenset({"enum", "examples"})
 _SCHEMA_VALUE_KEYS: Final = frozenset({"const", "default"})
@@ -337,11 +345,9 @@ def _anthropic_tool_choice(tool_choice: object) -> Mapping[str, str] | None:
 def _tools_without_claude_toolsets_off_claude(
     tools: Sequence[object], model: str, base_model: str, drop_params: bool
 ) -> Sequence[object]:
-    if base_model.startswith("anthropic"):
+    if base_model.startswith("anthropic") or is_bedrock_application_inference_profile_arn(model):
         return tools
-    return tools_without_claude_toolsets(
-        tools, model=model, route="bedrock", drop_params=drop_params, remedy=claude_toolset_remedy(model)
-    )
+    return tools_without_claude_toolsets(tools, model=model, route="bedrock", drop_params=drop_params)
 
 
 def _tools_the_model_accepts(
@@ -3174,7 +3180,16 @@ class AmazonConverseConfig(BaseConfig):
         tools_ride_beside_tool_config: Final = not bedrock_tools and "tools" in additional_request_params
         tool_choice_values: Final[ToolChoiceValuesBlock] = inference_params.pop("tool_choice", None)
         anthropic_tool_choice: Final = _anthropic_tool_choice(tool_choice_values)  # pyright: ignore[reportUnknownArgumentType]  # inference_params is a bare dict
-        if tools_ride_beside_tool_config and anthropic_tool_choice is not None:
+        tool_spec_names: Final = frozenset(
+            tool_spec["name"] for tool in bedrock_tools if (tool_spec := tool.get("toolSpec")) is not None
+        )
+        sends_tool_choice_beside_the_tools: Final = (
+            "tools" in additional_request_params
+            and anthropic_tool_choice is not None
+            and anthropic_tool_choice.get("name", "") not in tool_spec_names
+            and (tools_ride_beside_tool_config or "name" in anthropic_tool_choice)
+        )
+        if sends_tool_choice_beside_the_tools and anthropic_tool_choice is not None:
             sent_tool_choice: Final[Mapping[str, object]] = (
                 as_str_mapping(additional_request_params.get("tool_choice"))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
                 or {}
@@ -3183,14 +3198,14 @@ class AmazonConverseConfig(BaseConfig):
         forces_a_tool: Final = anthropic_tool_choice is not None and anthropic_tool_choice["type"] != "auto"
         history_has_tool_calls: Final = messages is not None and has_tool_call_blocks(messages)
         if tools_ride_beside_tool_config and (history_has_tool_calls or not forces_a_tool):
-            bedrock_tools.extend(_bedrock_tools_pt(add_dummy_tool(custom_llm_provider="bedrock_converse")))
+            bedrock_tools.extend(_bedrock_tools_pt([_TOOL_CONFIG_PLACEHOLDER]))
 
         bedrock_tool_config: ToolConfigBlock | None = None
         if len(bedrock_tools) > 0:
             bedrock_tool_config = ToolConfigBlock(
                 tools=bedrock_tools,
             )
-            if tool_choice_values is not None and not tools_ride_beside_tool_config:
+            if tool_choice_values is not None and not sends_tool_choice_beside_the_tools:
                 bedrock_tool_config["toolChoice"] = tool_choice_values
                 self._drop_tool_choice_type_conflicting_with_tool_config(additional_request_params)
 

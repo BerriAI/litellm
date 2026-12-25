@@ -1273,14 +1273,7 @@ def is_bedrock_application_inference_profile_arn(model: str) -> bool:
     return ":application-inference-profile/" in model
 
 
-UNNAMED_ARN_CLAUDE_TOOLSET_REMEDY: Final = (
-    "An application inference profile ARN does not name its model, so set `model_info.base_model` on the deployment "
-    "to the Claude model the profile points at, or pass `base_model` on a direct SDK call. "
-)
-
-
-def claude_toolset_remedy(model: str) -> str:
-    return UNNAMED_ARN_CLAUDE_TOOLSET_REMEDY if is_bedrock_application_inference_profile_arn(model) else ""
+CONVERSE_PLACEHOLDER_TOOL_NAME: Final = "unused_placeholder"
 
 
 def bedrock_capability_model(model: str, base_model: object) -> str:
