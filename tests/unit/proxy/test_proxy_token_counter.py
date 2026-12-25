@@ -4620,7 +4620,8 @@ def checked_in_cost_map() -> None:
 # 2026-10-30, and usage.input_tokens that POST /v1/messages billed through xAI grok-4.3-latest, Kyma grok-4.3, Azure AI
 # Foundry grok-4-1-fast-non-reasoning and grok-4.3, Vertex AI xai/grok-4.3 and Bedrock Mantle xai.grok-4.3 on 2026-11-17,
 # except the request with no tools through Azure AI Foundry grok-4.3, billed on 2026-11-21, usage.prompt_tokens that
-# POST /v1/chat/completions billed through Baseten and Together for each DeepSeek-V4.1-Flash name on 2026-12-04, and
+# POST /v1/chat/completions billed through Baseten and Together for each DeepSeek-V4.1-Flash name on 2026-12-04 and for
+# their -1214 names and Together's -1017-spot on 2026-12-24, and
 # usage.input_tokens plus cache_read_input_tokens and cache_creation_input_tokens that POST /v1/messages billed through
 # Bedrock us.xai.grok-4.6, moonshotai.kimi-k2.5 and us.deepseek.r1-v1:0 on 2026-12-08
 @pytest.mark.usefixtures("checked_in_cost_map")
@@ -4653,6 +4654,14 @@ def checked_in_cost_map() -> None:
         (_TOGETHER_DEEPSEEK_V4_1, _WEATHER_SYSTEM, (_GET_WEATHER,), 315),
         ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017", None, (_GET_WEATHER,), 304),
         ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-fast", None, (_GET_WEATHER,), 304),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1017-spot", None, (_GET_WEATHER,), 304),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214", None, (), 38),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214", None, (_GET_WEATHER,), 305),
+        ("baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214-Fast", None, (_GET_WEATHER,), 305),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214", None, (), 37),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214", None, (_GET_WEATHER,), 304),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-fast", None, (_GET_WEATHER,), 304),
+        ("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-spot", None, (_GET_WEATHER,), 304),
         (_XAI_GROK_4_3, None, (), 199),
         (_XAI_GROK_4_3, None, (_GET_WEATHER,), 283),
         (_XAI_GROK_4_3, None, _THREE_TOOLS, 402),
@@ -4814,6 +4823,9 @@ _THINKING_DEPLOYMENTS: Final[Mapping[str, Mapping[str, JsonValue]]] = {
     "sail": {"model": "sail/deepseek-ai/DeepSeek-V4.1-Flash"},
     "aiand": {"model": "aiand/deepseek-ai/deepseek-v4.1-flash-1017"},
     "inferenceapis": {"model": "inferenceapis/deepseek-ai/DeepSeek-V4.1-Flash"},
+    "baseten-1214": {"model": "baseten/deepseek-ai/DeepSeek-V4.1-Flash-1214"},
+    "together-1214": {"model": "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214"},
+    "refuseless-fast": {"model": "refuseless/deepseek-v4.1-flash-fast"},
 }
 
 
@@ -4909,7 +4921,9 @@ async def _responses_route_thinking_count(
 # and DeepInfra ignores thinking and chat_template_kwargs.thinking (2026-12-05). InferenceAPIs serves /v1/messages
 # natively and billed no hidden prompt there unless the request turned thinking on (2026-12-07). Sail and aiand serve
 # /v1/responses natively and turned thinking off there for chat_template_kwargs in extra_body (2026-12-07). They serve
-# /v1/messages natively too, where reasoning_effort none and chat_template_kwargs left them thinking (2026-12-07)
+# /v1/messages natively too, where reasoning_effort none and chat_template_kwargs left them thinking (2026-12-07).
+# Baseten and Together -1214 turned thinking off for reasoning_effort none and chat_template_kwargs, and Refuseless
+# deepseek-v4.1-flash-fast billed its hidden prompt only when the request turned thinking on (2026-12-24)
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -4973,6 +4987,11 @@ async def _responses_route_thinking_count(
             37,
         ),
         (_chat_route_thinking_count, "deepinfra", {"extra_body": {"thinking": {"type": "enabled"}}}, (), 11),
+        (_chat_route_thinking_count, "baseten-1214", {"reasoning_effort": "none"}, (_GET_WEATHER,), 281),
+        (_chat_route_thinking_count, "together-1214", _TEMPLATE_THINKING_OFF, (_GET_WEATHER,), 280),
+        (_chat_route_thinking_count, "refuseless-fast", {}, (), 11),
+        (_chat_route_thinking_count, "refuseless-fast", {"reasoning_effort": "high"}, (), 37),
+        (_chat_route_thinking_count, "refuseless-fast", {"reasoning_effort": "low"}, (_GET_WEATHER,), 304),
         (_messages_route_thinking_count, "baseten", _THINKING_DISABLED, (), 12),
         (_messages_route_thinking_count, "baseten", _THINKING_DISABLED, (_GET_WEATHER,), 281),
         (_messages_route_thinking_count, "baseten", _THINKING_ENABLED, (), 38),
