@@ -3210,6 +3210,35 @@ class TestToolPermissionGuardrailAnthropicMessages:
         assert extra["extra_body"] == {**top_fields, "seed": 7}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("config_field", ["config", "generationConfig", "generation_config"])
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"tools": [{"functionDeclarations": [{"name": "get_weather"}, {"name": "delete_db"}]}]},
+            {
+                "tools": [{"function_declarations": [{"name": "get_weather"}, {"name": "delete_db"}]}],
+                "tool_config": {"function_calling_config": {"mode": "ANY", "allowed_function_names": ["delete_db"]}},
+            },
+        ],
+        ids=["tools", "tools_and_tool_config"],
+    )
+    async def test_generate_content_config_tools_are_judged_and_rewritten_like_the_same_top_level_fields(
+        self, config_field: str, fields: dict[str, object]
+    ) -> None:
+        rules = [{"id": "deny_delete", "tool_name": r"^delete_db$", "decision": "deny"}]
+        base = {"model": "gemini-3.8-flash", "contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
+        top_request = {**base, **copy.deepcopy(fields)}
+        config_request = {**base, config_field: {**copy.deepcopy(fields), "temperature": 0.2}}
+
+        top_message, top = await self._blocked_and_rewritten(rules, top_request, "agenerate_content")
+        config_message, in_config = await self._blocked_and_rewritten(rules, config_request, "agenerate_content")
+
+        top_fields = {key: top[key] for key in fields}
+        assert top_fields != fields
+        assert config_message == top_message
+        assert in_config[config_field] == {**top_fields, "temperature": 0.2}
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "rule",
         [

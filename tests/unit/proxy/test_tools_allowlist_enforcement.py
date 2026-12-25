@@ -539,6 +539,25 @@ async def test_generate_content_allowed_declaration_passes_under_either_spelling
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ("config", "generationConfig", "generation_config", "extra_body"))
+async def test_generate_content_forbidden_declaration_sent_inside_a_nested_field_raises(field: str) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await check_tools_allowlist(
+            request_body={
+                "tools": [{"functionDeclarations": [{"name": "get_weather"}]}],
+                field: {"tools": [{"function_declarations": [{"name": "delete_db"}]}]},
+            },
+            valid_token=_token(metadata={"allowed_tools": ["get_weather"]}),
+            team_object=None,
+            route=_GENERATE_CONTENT_ROUTE,
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.tool_access_denied
+    assert "delete_db" in str(exc_info.value.message)
+    assert "get_weather" not in str(exc_info.value.message)
+
+
 _STREAM_GENERATE_CONTENT_ROUTES: Final = (
     "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
     "/models/gemini-2.5-flash:streamGenerateContent",

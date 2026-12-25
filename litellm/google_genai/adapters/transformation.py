@@ -136,6 +136,10 @@ _TOOL_PARAMETERS_KEYS: Final = ("parametersJsonSchema", "parameters")
 _JSON_MIME_TYPE: Final = "application/json"
 _TEXT_MIME_TYPE: Final = "text/plain"
 _RESPONSE_FORMAT_CONFIG_KEYS: Final = frozenset({*_RESPONSE_MIME_TYPE_KEYS, *_RESPONSE_SCHEMA_KEYS})
+_SYSTEM_INSTRUCTION_KEYS: Final = ("systemInstruction", "system_instruction")
+_TOOL_CONFIG_KEYS: Final = ("toolConfig", "tool_config")
+_ADAPTER_REQUEST_CONFIG_KEYS: Final = frozenset({*_SYSTEM_INSTRUCTION_KEYS, "tools", *_TOOL_CONFIG_KEYS})
+_CONTENT_KEYS: Final = frozenset({"parts", "role"})
 _GEMINI_ONLY_SCHEMA_KEYS: Final = frozenset({"propertyOrdering", "property_ordering"})
 _COMPLETION_PARAM_CONFIG_KEYS: Final = (
     ("temperature", ("temperature",)),
@@ -169,13 +173,34 @@ def adapter_untranslated_generation_config(config: Mapping[str, object]) -> tupl
 def _adapter_honors(key: str, value: object, keeps_response_format: bool) -> bool:
     if key in _RESPONSE_FORMAT_CONFIG_KEYS:
         return keeps_response_format
-    return key in _ADAPTER_SCALAR_CONFIG_KEYS or (
-        key in _ADAPTER_DEFAULT_GENERATION_CONFIG and _ADAPTER_DEFAULT_GENERATION_CONFIG[key] == value
+    return (
+        key in _ADAPTER_SCALAR_CONFIG_KEYS
+        or key in _ADAPTER_REQUEST_CONFIG_KEYS
+        or (key in _ADAPTER_DEFAULT_GENERATION_CONFIG and _ADAPTER_DEFAULT_GENERATION_CONFIG[key] == value)
     )
 
 
 def _first_present(config: Mapping[str, object], keys: Sequence[str]) -> object | None:
     return next((config[key] for key in keys if config.get(key) is not None), None)
+
+
+def config_system_instruction(value: object) -> object:
+    if isinstance(value, str):
+        return {"parts": [{"text": value}]}
+    fields: Final = as_str_mapping(value)
+    if fields is not None:
+        return value if _CONTENT_KEYS & fields.keys() else {"parts": [fields]}
+    parts: Final = _validated(_GENAI_CONTENT_PARTS, value)
+    if parts is None:
+        return value
+    return {"parts": [{"text": part} if isinstance(part, str) else part for part in parts]}
+
+
+def _config_system_instruction(config: Mapping[str, object]) -> _GenAISystemInstruction | None:
+    content: Final = as_str_mapping(config_system_instruction(_first_present(config, _SYSTEM_INSTRUCTION_KEYS)))
+    parts: Final = _genai_message_parts(content.get("parts")) if content is not None else ()
+    texts: Final = tuple({"text": part["text"]} for part in parts if part["type"] == "text")
+    return _GenAISystemInstruction(parts=texts) if texts else None
 
 
 GOOGLE_GENAI_CONFIG_FIELDS: Final = ("config", "generationConfig", "generation_config")
@@ -649,10 +674,16 @@ class GoogleGenAIAdapter:
             Dict in OpenAI format
         """
 
-        # Extract top-level fields from kwargs
-        system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
-        tools: Final = kwargs.get("tools")
-        tool_config: Final = kwargs.get("toolConfig") or kwargs.get("tool_config")
+        config_fields: Final = _validated(_CONFIG_FIELDS, config) or {}
+        system_instruction: Final = (
+            kwargs.get("systemInstruction")
+            or kwargs.get("system_instruction")
+            or _config_system_instruction(config_fields)
+        )
+        tools: Final = kwargs.get("tools") or config_fields.get("tools")
+        tool_config: Final = (
+            kwargs.get("toolConfig") or kwargs.get("tool_config") or _first_present(config_fields, _TOOL_CONFIG_KEYS)
+        )
 
         # Normalize contents to list format
         contents_list: Final = [contents] if _is_single_content(contents) else contents
@@ -661,7 +692,6 @@ class GoogleGenAIAdapter:
         messages: Final = self._transform_contents_to_messages(contents_list, system_instruction=system_instruction)
 
         # Create base request as dict (which is compatible with ChatCompletionRequest)
-        config_fields: Final = _validated(_CONFIG_FIELDS, config) or {}
         completion_request: Final = _GenAICompletionRequest(
             model=model,
             messages=messages,

@@ -2520,3 +2520,295 @@ async def test_bridged_content_reports_the_cost_its_one_completion_log_billed(
     assert outer_logging.model_call_details["response_cost"] == pytest.approx(
         usage["prompt_tokens"] * 1e-06 + usage["completion_tokens"] * 2e-06
     )
+_SYSTEM_TEXT: Final = "Answer only in French"
+_SYSTEM_CONTENT: Final = MappingProxyType({"parts": ({"text": _SYSTEM_TEXT},)})
+_WEATHER_TOOL: Final = MappingProxyType(
+    {"functionDeclarations": ({"name": "get_weather", "parameters": {"type": "object"}},)}
+)
+_HARASSMENT_SETTING: Final = MappingProxyType({"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_ONLY_HIGH"})
+_CONFIG_REQUEST_FIELDS: Final = (
+    ({"system_instruction": _SYSTEM_TEXT}, "systemInstruction", {"parts": [{"text": _SYSTEM_TEXT}]}),
+    (
+        {"systemInstruction": {"parts": [{"text": _SYSTEM_TEXT}]}},
+        "systemInstruction",
+        {"parts": [{"text": _SYSTEM_TEXT}]},
+    ),
+    ({"system_instruction": {"text": _SYSTEM_TEXT}}, "systemInstruction", {"parts": [{"text": _SYSTEM_TEXT}]}),
+    (
+        {"system_instruction": [_SYSTEM_TEXT, {"text": "and be brief"}]},
+        "systemInstruction",
+        {"parts": [{"text": _SYSTEM_TEXT}, {"text": "and be brief"}]},
+    ),
+    (
+        types.GenerateContentConfig(system_instruction=_SYSTEM_TEXT),
+        "systemInstruction",
+        {"parts": [{"text": _SYSTEM_TEXT}]},
+    ),
+    ({"safety_settings": [dict(_HARASSMENT_SETTING)]}, "safetySettings", [dict(_HARASSMENT_SETTING)]),
+    (
+        types.GenerateContentConfig(safety_settings=[types.SafetySetting(**_HARASSMENT_SETTING)]),
+        "safetySettings",
+        [dict(_HARASSMENT_SETTING)],
+    ),
+    (
+        {"tools": [{"functionDeclarations": [{"name": "get_weather"}]}]},
+        "tools",
+        [{"functionDeclarations": [{"name": "get_weather"}]}],
+    ),
+    (
+        {"tool_config": {"function_calling_config": {"mode": "ANY"}}},
+        "toolConfig",
+        {"function_calling_config": {"mode": "ANY"}},
+    ),
+    (
+        {"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}},
+        "toolConfig",
+        {"functionCallingConfig": {"mode": "ANY"}},
+    ),
+    ({"labels": {"team": "search"}}, "labels", {"team": "search"}),
+    ({"cached_content": "cachedContents/abc123"}, "cachedContent", "cachedContents/abc123"),
+    ({"continuationToken": "dG9rLTE="}, "continuationToken", "dG9rLTE="),
+)
+_ENTRYPOINTS: Final = ("generate_content", "agenerate_content", "generate_content_stream", "agenerate_content_stream")
+_OBJECT_LIST: Final = TypeAdapter(Sequence[object])
+
+
+def _gemini_reply(request: httpx.Request) -> httpx.Response:
+    if ":streamGenerateContent" in str(request.url):
+        return httpx.Response(
+            200, text=f"data: {json.dumps(_GEMINI_REPLY)}\n\n", headers={"content-type": "text/event-stream"}
+        )
+    return httpx.Response(200, json=_GEMINI_REPLY)
+
+
+async def _send_through(entrypoint: str, request: Mapping[str, object]) -> None:
+    from litellm.google_genai.main import agenerate_content, generate_content
+
+    match entrypoint:
+        case "generate_content":
+            generate_content(**request)
+        case "agenerate_content":
+            await agenerate_content(**request)
+        case "generate_content_stream":
+            generate_content_stream(**request)
+        case "agenerate_content_stream":
+            async for _ in await agenerate_content_stream(**request):
+                pass
+
+
+async def _sent_gemini_body(entrypoint: str, **request: object) -> Mapping[str, object]:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            side_effect=_gemini_reply
+        )
+        await _send_through(
+            entrypoint,
+            {
+                "model": "gemini/gemini-3.8-flash",
+                "contents": [{"role": "user", "parts": [{"text": "What is the capital of Italy?"}]}],
+                "api_key": "test-key",
+                **request,
+            },
+        )
+    return _SENT_BODY.validate_json(route.calls.last.request.content)
+
+
+def _with_output_cap(config: object) -> object:
+    if isinstance(config, types.GenerateContentConfig):
+        return config.model_copy(update={"max_output_tokens": 16})
+    return {**_SENT_BODY.validate_python(config), "max_output_tokens": 16}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", _ENTRYPOINTS)
+@pytest.mark.parametrize(("config", "field", "sent"), _CONFIG_REQUEST_FIELDS)
+async def test_native_gemini_sends_a_config_request_field_at_the_top_level(
+    _httpx_transport: None, entrypoint: str, config: object, field: str, sent: object
+) -> None:
+    body: Final = await _sent_gemini_body(entrypoint, config=_with_output_cap(config))
+
+    assert body[field] == sent
+    assert body["generationConfig"] == {"maxOutputTokens": 16}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config_field", ["generationConfig", "generation_config"])
+async def test_native_gemini_lifts_request_fields_out_of_a_generation_config_body_field(
+    _httpx_transport: None, config_field: str
+) -> None:
+    body: Final = await _sent_gemini_body(
+        "agenerate_content", **{config_field: {"system_instruction": _SYSTEM_TEXT, "max_output_tokens": 16}}
+    )
+
+    assert body["systemInstruction"] == {"parts": [{"text": _SYSTEM_TEXT}]}
+    assert body["generationConfig"] == {"maxOutputTokens": 16}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("top_level", "config", "field", "sent"),
+    [
+        (
+            {"systemInstruction": {"parts": [{"text": "top"}]}},
+            {"system_instruction": "config"},
+            "systemInstruction",
+            {"parts": [{"text": "top"}]},
+        ),
+        (
+            {"tools": [{"functionDeclarations": [{"name": "top"}]}]},
+            {"tools": [dict(_WEATHER_TOOL)]},
+            "tools",
+            [{"functionDeclarations": [{"name": "top"}]}],
+        ),
+        (
+            {"safetySettings": [{"category": "top"}]},
+            {"safety_settings": [dict(_HARASSMENT_SETTING)]},
+            "safetySettings",
+            [{"category": "top"}],
+        ),
+        (
+            {"safetySettings": []},
+            {"safety_settings": [dict(_HARASSMENT_SETTING)]},
+            "safetySettings",
+            [dict(_HARASSMENT_SETTING)],
+        ),
+        (
+            {"tools": []},
+            {"tools": [{"functionDeclarations": [{"name": "get_weather"}]}]},
+            "tools",
+            [{"functionDeclarations": [{"name": "get_weather"}]}],
+        ),
+    ],
+    ids=[
+        "top_level_system_instruction_wins",
+        "top_level_tools_win",
+        "top_level_field_wins",
+        "empty_top_level_field_yields",
+        "empty_top_level_tools_yield",
+    ],
+)
+async def test_native_gemini_prefers_a_top_level_field_over_the_same_field_in_config(
+    _httpx_transport: None, top_level: Mapping[str, object], config: Mapping[str, object], field: str, sent: object
+) -> None:
+    body: Final = await _sent_gemini_body("agenerate_content", config=config, **top_level)
+
+    assert body[field] == sent
+
+
+@pytest.mark.asyncio
+async def test_native_gemini_treats_a_null_config_request_field_as_unset(_httpx_transport: None) -> None:
+    body: Final = await _sent_gemini_body(
+        "agenerate_content", config={"system_instruction": None, "safety_settings": None, "max_output_tokens": 16}
+    )
+
+    assert "systemInstruction" not in body
+    assert "safetySettings" not in body
+    assert body["generationConfig"] == {"maxOutputTokens": 16}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.parametrize(
+    ("config", "field", "sent"), _CONFIG_REQUEST_FIELDS[:1] + _CONFIG_REQUEST_FIELDS[5:6] + _CONFIG_REQUEST_FIELDS[7:8]
+)
+async def test_native_vertex_sends_a_config_request_field_at_the_top_level(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch, stream: bool, config: object, field: str, sent: object
+) -> None:
+    monkeypatch.setattr(
+        VertexAIGoogleGenAIConfig,
+        "_ensure_access_token_async",
+        _SignedInVertexGoogleGenAIConfig._ensure_access_token_async,
+    )
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__regex=r"https://us-central1-aiplatform\.googleapis\.com/.*").mock(
+            side_effect=_gemini_reply
+        )
+        await _send_through(
+            "agenerate_content_stream" if stream else "agenerate_content",
+            {
+                "model": "vertex_ai/gemini-3.8-flash",
+                "contents": [{"role": "user", "parts": [{"text": "What is the capital of Italy?"}]}],
+                "vertex_project": "proj",
+                "vertex_location": "us-central1",
+                "config": _with_output_cap(config),
+            },
+        )
+    body: Final = _SENT_BODY.validate_json(route.calls.last.request.content)
+
+    assert body[field] == sent
+    assert body["generationConfig"] == {"max_output_tokens": 16}
+
+
+def _sent_chat_body(route: respx.Route) -> Mapping[str, object]:
+    return _SENT_BODY.validate_json(route.calls.last.request.content)
+
+
+async def _sent_adapter_body(entrypoint: str, config: object) -> Mapping[str, object]:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
+        await _send_through(
+            entrypoint,
+            {
+                "model": "hosted_vllm/grok",
+                "contents": [{"role": "user", "parts": [{"text": "What is the weather in Paris?"}]}],
+                "api_base": _CHAT_UPSTREAM,
+                "api_key": "k",
+                "config": config,
+            },
+        )
+    return _sent_chat_body(route)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", _ENTRYPOINTS)
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"system_instruction": _SYSTEM_TEXT},
+        {"systemInstruction": {"parts": [{"text": _SYSTEM_TEXT}]}},
+        {"system_instruction": [_SYSTEM_TEXT]},
+        types.GenerateContentConfig(system_instruction=_SYSTEM_TEXT),
+    ],
+    ids=["text", "content", "list", "typed"],
+)
+async def test_adapter_path_sends_a_config_system_instruction_as_the_system_message(
+    _httpx_transport: None, entrypoint: str, config: object
+) -> None:
+    body: Final = await _sent_adapter_body(entrypoint, config)
+
+    assert _OBJECT_LIST.validate_python(body["messages"])[0] == {"role": "system", "content": _SYSTEM_TEXT}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entrypoint", _ENTRYPOINTS)
+async def test_adapter_path_sends_config_tools_and_tool_mode(_httpx_transport: None, entrypoint: str) -> None:
+    body: Final = await _sent_adapter_body(
+        entrypoint, {"tools": [dict(_WEATHER_TOOL)], "toolConfig": {"functionCallingConfig": {"mode": "ANY"}}}
+    )
+
+    tools: Final = _OBJECT_LIST.validate_python(body["tools"])
+    assert [_SENT_BODY.validate_python(tool)["function"] for tool in tools] == [
+        {"name": "get_weather", "parameters": {"type": "object"}}
+    ]
+    assert body["tool_choice"] == "required"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_custom_content_without_native_hook_accepts_config_request_fields(
+    native_content_handler: NativeContentLLM, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "native_image_test", "custom_handler": CompletionContentLLM()}]
+    )
+    request: Final = dict(
+        model="native_image_test/chat-model",
+        contents=[{"parts": [{"text": "hello"}]}],
+        config={
+            "system_instruction": _SYSTEM_TEXT,
+            "tools": [dict(_WEATHER_TOOL)],
+            "tool_config": {"functionCallingConfig": {"mode": "AUTO"}},
+        },
+    )
+    result: Final = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
+    assert result["candidates"][0]["content"]["parts"] == [{"text": "adapter result"}]

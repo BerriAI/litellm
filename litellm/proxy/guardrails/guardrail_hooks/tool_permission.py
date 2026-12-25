@@ -18,6 +18,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     without_tool_search_items_loading,
 )
 from litellm.exceptions import GuardrailRaisedException
+from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -449,10 +450,22 @@ def _grouped_values(pairs: Iterable[tuple[str, _GroupedT]]) -> Mapping[str, tupl
     return MappingProxyType({key: tuple(dict.fromkeys(value for _, value in group)) for key, group in groups})
 
 
-def _request_layers(data: object) -> tuple[Mapping[str, object], ...]:
+_REQUEST_LAYER_KEYS: Final = (*GOOGLE_GENAI_CONFIG_FIELDS, None, "extra_body")
+
+
+def _request_layer(fields: Mapping[str, object], key: str | None) -> Mapping[str, object] | None:
+    return fields if key is None else _object_mapping(fields.get(key))
+
+
+def _keyed_request_layers(data: object) -> tuple[tuple[str | None, Mapping[str, object]], ...]:
     fields: Final = _object_mapping(data)
-    extra_body: Final = _object_mapping(fields.get("extra_body")) if fields is not None else None
-    return tuple(layer for layer in (fields, extra_body) if layer is not None)
+    if fields is None:
+        return ()
+    return tuple((key, layer) for key in _REQUEST_LAYER_KEYS if (layer := _request_layer(fields, key)) is not None)
+
+
+def _request_layers(data: object) -> tuple[Mapping[str, object], ...]:
+    return tuple(layer for _, layer in _keyed_request_layers(data))
 
 
 def _layer_sent_tools(layer: Mapping[str, object]) -> tuple[object, ...]:
@@ -1616,9 +1629,8 @@ class ToolPermissionGuardrail(CustomGuardrail):
 
         denied_names: Final = frozenset(name for name, _ in denied_targets if name is not None)
         request: Final = _REQUEST_DATA.validate_python(data)
-        kept_layers: Final = tuple(
-            self._kept_layer(layer, denied_targets, denied_names) for layer in _request_layers(request)
-        )
+        keyed_layers: Final = _keyed_request_layers(request)
+        kept_layers: Final = tuple(self._kept_layer(layer, denied_targets, denied_names) for _, layer in keyed_layers)
 
         sent_tools: Final = _layer_sent_tools(_sent_fields(request))
         kept_sent: Final = reduce(_KeptLayer.overlaid_by, kept_layers)
@@ -1640,9 +1652,16 @@ class ToolPermissionGuardrail(CustomGuardrail):
             self._rewritten_layer_fields(kept, rewrite_choice, removed_names, "function" in kept_types)
             for kept in kept_layers
         )
-        data.update(rewritten[0])
-        if len(rewritten) > 1 and rewritten[1]:
-            data["extra_body"] = {**kept_layers[1].fields, **rewritten[1]}  # rebind-ok: rewrite mode edits in place
+        layer_keys: Final = tuple(key for key, _ in keyed_layers)
+        top_level_fields: Final = next(
+            (fields for key, fields in zip(layer_keys, rewritten, strict=True) if key is None), {}
+        )
+        nested_layers: Final = {
+            key: {**kept.fields, **fields}
+            for key, kept, fields in zip(layer_keys, kept_layers, rewritten, strict=True)
+            if key is not None and fields
+        }
+        data.update({**top_level_fields, **nested_layers})
 
         messages: Final = without_tool_search_items_loading(_REQUEST_DATA.validate_python(data), denied_names)
         if messages is not None:
