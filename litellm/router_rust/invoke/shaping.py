@@ -28,12 +28,13 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
 from litellm.litellm_core_utils.clientside_credential_handler import (
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     clientside_credential_keys,
     get_dynamic_litellm_params,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     is_clientside_credential,  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
     uses_claude_subscription,
     without_credential_and_endpoint_params,
-    without_fallback_entry_credentials,
+    without_fallback_entry_holdings,
 )
 from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
@@ -736,7 +737,10 @@ def attempt_target_params(
 
 
 def attempt_base_request(request: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
-    return without_fallback_entry_credentials(request) if _is_team_scoped(deployment) else request
+    if FALLBACK_ENTRY_CREDENTIALS_KWARG not in request:
+        return request
+    kept: Final = without_fallback_entry_holdings(request) if _is_team_scoped(deployment) else request
+    return without(kept, FALLBACK_ENTRY_CREDENTIALS_KWARG)
 
 
 def attempt_inherited_request(

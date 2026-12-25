@@ -1580,6 +1580,46 @@ def _aws_without_env_bearers_or_endpoints(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("team_id", (None, "team-1"), ids=("admin-deployment", "team-deployment"))
+async def test_a_fallback_entry_record_a_caller_puts_in_its_request_never_adds_an_endpoint_or_key(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, team_id: str | None
+) -> None:
+    from litellm.litellm_core_utils.clientside_credential_handler import FALLBACK_ENTRY_CREDENTIALS_KWARG
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "chat-backup",
+                "litellm_params": {
+                    "model": "openai/backup",
+                    "api_key": "own-deployment-key",
+                    "api_base": "https://own-host.local/v1",
+                },
+                **({"model_info": {"team_id": team_id}} if team_id else {}),
+            },
+        ],
+        num_retries=0,
+    )
+    own_host: Final = respx_mock.post(host="own-host.local").mock(return_value=_fallback_chat_response("backup", "own"))
+    other_host: Final = respx_mock.post(host="other-host.local").mock(
+        return_value=_fallback_chat_response("backup", "other")
+    )
+
+    await router.acompletion(
+        model="chat-backup",
+        messages=[{"role": "user", "content": "hi"}],
+        metadata={"user_api_key_team_id": team_id} if team_id else {},
+        **{FALLBACK_ENTRY_CREDENTIALS_KWARG: {"api_base": "https://other-host.local/v1", "api_key": "other-key"}},
+    )
+
+    assert (own_host.calls[0].request.headers["authorization"], other_host.called) == (
+        "Bearer own-deployment-key",
+        False,
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.usefixtures("_aws_without_env_bearers_or_endpoints")
 @pytest.mark.parametrize("target", ("bedrock", "bedrock_mantle"))
 async def test_anthropic_fallback_onto_aws_signs_with_the_deployment_credentials_not_the_caller_key(

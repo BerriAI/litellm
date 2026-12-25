@@ -74,6 +74,7 @@ from litellm.integrations.custom_logger_v2.dispatcher import RequestScope
 from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
+from litellm.litellm_core_utils.clientside_credential_handler import FALLBACK_ENTRY_CREDENTIALS_KWARG
 from litellm.litellm_core_utils.core_helpers import (
     apply_best_effort_alias,
     as_object_list,
@@ -3660,6 +3661,7 @@ def refresh_proxy_server_request_body_snapshot(
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
                 SENT_SESSION_ID_PARAM_KEY,
+                FALLBACK_ENTRY_CREDENTIALS_KWARG,
             }
         )
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS

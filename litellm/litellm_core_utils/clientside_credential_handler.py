@@ -11,8 +11,6 @@ If given, generate a unique model_id for the deployment.
 Ensures cooldowns are applied correctly.
 """
 
-import hashlib
-import json
 from collections.abc import Mapping, MutableMapping
 from types import MappingProxyType
 from typing import Final, cast  # noqa: TID251  # narrows the untyped request dict for mutation
@@ -21,6 +19,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.constants import INTERNAL_KWARG_PREFIX
 from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, sends_api_key_secret_reference
 from litellm.types.utils import LlmProviders, server_owned_wif_litellm_params
 
@@ -101,41 +100,73 @@ CREDENTIAL_AND_ENDPOINT_PARAMS: Final = UPSTREAM_BOUND_PARAMS | frozenset(
     )
 )
 FALLBACK_ENTRY_CREDENTIALS_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_entry_credentials"
-_FIELD_FINGERPRINTS: Final = TypeAdapter(dict[str, str])
+_ENTRY_HOLDINGS: Final = TypeAdapter(dict[str, tuple[str, ...] | None])
+_ABSENT: Final = object()
 
 
 def without_credential_and_endpoint_params(params: Mapping[str, object]) -> Mapping[str, object]:
     return MappingProxyType({key: value for key, value in params.items() if key not in CREDENTIAL_AND_ENDPOINT_PARAMS})
 
 
-def _value_fingerprint(value: object) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
-
-
-def with_fallback_entry_credentials_marked(
-    request: Mapping[str, object], entry: Mapping[str, object]
-) -> Mapping[str, object]:
-    marked: Final = {
-        name: _value_fingerprint(entry[name]) for name in CREDENTIAL_AND_ENDPOINT_PARAMS.intersection(entry)
-    }
-    return {**request, **entry, FALLBACK_ENTRY_CREDENTIALS_KWARG: marked} if marked else {**request, **entry}
-
-
-def _still_the_entry_value(request: Mapping[str, object], name: str, fingerprint: str) -> bool:
-    return (
-        name in CREDENTIAL_AND_ENDPOINT_PARAMS and name in request and _value_fingerprint(request[name]) == fingerprint
+def _entry_keys_still_held(
+    entry_value: Mapping[str, object], current: Mapping[str, object], caller_value: object
+) -> tuple[str, ...]:
+    caller_keys: Final = as_str_mapping(caller_value) or MappingProxyType({})
+    return tuple(
+        sorted(
+            key
+            for key in entry_value
+            if key in current and current[key] == entry_value[key] and caller_keys.get(key, _ABSENT) != entry_value[key]
+        )
     )
 
 
-def without_fallback_entry_credentials(request: Mapping[str, object]) -> Mapping[str, object]:
+def _entry_holding(
+    name: str, entry_value: object, request: Mapping[str, object], caller: Mapping[str, object]
+) -> tuple[str, tuple[str, ...] | None] | None:
+    current: Final = request.get(name, _ABSENT)
+    entry_keys: Final = as_str_mapping(entry_value)
+    current_keys: Final = as_str_mapping(current)
+    if entry_keys is not None and current_keys is not None:
+        keys: Final = _entry_keys_still_held(entry_keys, current_keys, caller.get(name))
+        return (name, keys) if keys else None
+    if current != entry_value or caller.get(name, _ABSENT) == entry_value:
+        return None
+    return (name, None)
+
+
+def with_fallback_entry_holdings(
+    request: Mapping[str, object], entry: Mapping[str, object], caller: Mapping[str, object]
+) -> Mapping[str, object]:
+    held: Final = tuple(
+        _entry_holding(name, entry[name], request, caller)
+        for name in CREDENTIAL_AND_ENDPOINT_PARAMS.intersection(entry)
+    )
+    holdings: Final = dict(holding for holding in held if holding is not None)
+    return {**request, FALLBACK_ENTRY_CREDENTIALS_KWARG: holdings} if holdings else request
+
+
+def _without_held_keys(value: object, keys: tuple[str, ...]) -> object:
+    mapping: Final = as_str_mapping(value)
+    return value if mapping is None else {key: item for key, item in mapping.items() if key not in keys}
+
+
+def without_fallback_entry_holdings(request: Mapping[str, object]) -> Mapping[str, object]:
     try:
-        marked: Final = _FIELD_FINGERPRINTS.validate_python(request.get(FALLBACK_ENTRY_CREDENTIALS_KWARG, {}))
+        holdings: Final = _ENTRY_HOLDINGS.validate_python(request.get(FALLBACK_ENTRY_CREDENTIALS_KWARG, {}))
     except ValidationError:
         return request
-    dropped: Final = frozenset(
-        name for name, fingerprint in marked.items() if _still_the_entry_value(request, name, fingerprint)
+    trimmed: Final = {
+        name: _without_held_keys(value, holdings[name] or ()) if name in holdings else value
+        for name, value in request.items()
+    }
+    return MappingProxyType(
+        {name: value for name, value in trimmed.items() if not _held_whole_or_emptied(name, value, holdings)}
     )
-    return MappingProxyType({key: value for key, value in request.items() if key not in dropped})
+
+
+def _held_whole_or_emptied(name: str, value: object, holdings: Mapping[str, tuple[str, ...] | None]) -> bool:
+    return name in holdings and (holdings[name] is None or value == {})
 
 
 def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
