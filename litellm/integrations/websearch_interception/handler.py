@@ -57,6 +57,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.internal_call_metadata import without_logging_record_ids_in_call_kwargs
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.reasoning_effort_capability import (
@@ -1890,7 +1891,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         if max_tokens is None:
             max_tokens = cast(int, kwargs.get("max_tokens", 1024))
 
-        patch_kwargs: Final = dict[str, object](request_patch.kwargs)
+        patch_kwargs: Final = without_logging_record_ids_in_call_kwargs(request_patch.kwargs)
         response: AnthropicMessagesResponse | AsyncIterator[object] = await anthropic_messages.acreate(
             max_tokens=max_tokens,
             messages=[dict(message) for message in request_patch.messages],
@@ -2423,7 +2424,7 @@ class WebSearchInterceptionLogger(CustomLogger):
             **{key: value for key, value in merged_params.items() if key != "tool_choice"},
             **_kept_allowed_tools_tool_choice(merged_params),
         }
-        patch_kwargs: Final = dict[str, object](request_patch.kwargs)
+        patch_kwargs: Final = without_logging_record_ids_in_call_kwargs(request_patch.kwargs)
         return await litellm.acompletion(
             model=request_patch.model or model,
             messages=request_patch.messages,

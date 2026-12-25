@@ -1751,3 +1751,86 @@ async def test_a_mirrored_call_does_not_carry_the_caller_s_otel_span_from_either
     shadow_params: Final = recording_logger.shadow_successes()[0]["litellm_params"]
     assert shadow_params["metadata"].get("litellm_parent_otel_span") is not span
     assert shadow_params["litellm_metadata"]["litellm_parent_otel_span"] is not span
+
+
+_CALLER_RECORD_IDS: Final = {"generation_id": "gen-1", "run_id": "run-1", "dotted_order": "20261224T000000000000Zrun-1"}
+_CALLER_TRACE: Final = {"trace_id": "trace-1", "parent_run_id": "parent-1"}
+
+
+def _record_and_trace_keys(metadata: Mapping[str, object]) -> dict[str, object]:
+    return {key: metadata.get(key) for key in (*_CALLER_RECORD_IDS, *_CALLER_TRACE)}
+
+
+@pytest.mark.asyncio
+async def test_a_mirrored_call_logs_under_its_own_record_id_beside_the_callers_request(
+    recording_logger: _RecordingLogger,
+) -> None:
+    router: Final = Router(model_list=_streaming_model_list("shadow-b"))
+    await router.acompletion(
+        model="primary-model",
+        messages=[{"role": "user", "content": "hi"}],
+        mock_response="pong",
+        metadata={**_CALLER_RECORD_IDS, **_CALLER_TRACE},
+        proxy_server_request={
+            "headers": {"langfuse_generation_id": "gen-header", "langfuse_trace_id": "trace-header", "x-team": "a"}
+        },
+    )
+    await _wait_for_all_successes(recording_logger, expected=2)
+
+    params_by_group: Final = {
+        call["standard_logging_object"]["model_group"]: call["litellm_params"]
+        for call in recording_logger.success_kwargs
+    }
+    primary: Final = params_by_group["primary-model"]
+    mirror: Final = params_by_group["shadow-b"]
+    assert _record_and_trace_keys(primary["metadata"]) == {**_CALLER_RECORD_IDS, **_CALLER_TRACE}
+    assert primary["proxy_server_request"]["headers"]["langfuse_generation_id"] == "gen-header"
+    assert _record_and_trace_keys(mirror["metadata"]) == {
+        **dict.fromkeys(_CALLER_RECORD_IDS),
+        **_CALLER_TRACE,
+    }
+    assert mirror["proxy_server_request"]["headers"] == {"langfuse_trace_id": "trace-header", "x-team": "a"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+async def test_a_generic_mirrored_call_logs_under_its_own_record_id_beside_the_callers_request(
+    respx_mock: respx.MockRouter,
+    recording_logger: _RecordingLogger,
+) -> None:
+    for name in ("primary", "shadow"):
+        respx_mock.post(f"https://{name}.example.test/v1/responses").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply("responses", name))
+        )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_base": f"https://{name}.example.test/v1",
+                    "api_key": f"{name}-test-key",
+                    **({"silent_model": "shadow"} if name == "primary" else {}),
+                },
+            }
+            for name in ("primary", "shadow")
+        ],
+        num_retries=0,
+    )
+    _ = await router.aresponses(
+        model="primary", input="hello", litellm_metadata={**_CALLER_RECORD_IDS, **_CALLER_TRACE}
+    )
+    _ = await asyncio.gather(
+        *(task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("_run_generic_silent"))
+    )
+    await _wait_for_all_successes(recording_logger, expected=2)
+
+    metadata_by_group: Final = {
+        call["standard_logging_object"]["model_group"]: call["litellm_params"]["litellm_metadata"]
+        for call in recording_logger.success_kwargs
+    }
+    assert _record_and_trace_keys(metadata_by_group["primary"]) == {**_CALLER_RECORD_IDS, **_CALLER_TRACE}
+    assert _record_and_trace_keys(metadata_by_group["shadow"]) == {
+        **dict.fromkeys(_CALLER_RECORD_IDS),
+        **_CALLER_TRACE,
+    }

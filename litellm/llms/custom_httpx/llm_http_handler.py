@@ -119,6 +119,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.litellm_core_utils.get_litellm_params import AWS_CREDENTIAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import get_provider_affinity_header
+from litellm.litellm_core_utils.internal_call_metadata import without_logging_record_ids_in_call_kwargs
 from litellm.litellm_core_utils.llm_request_utils import serialize_multipart_form_fields
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     rejects_encrypted_reasoning,
@@ -6864,13 +6865,13 @@ class BaseLLMHTTPHandler:
         internal_keys: Final = {"litellm_logging_obj"}
         kwargs_for_followup: Final = {
             k: v
-            for k, v in kwargs.items()
+            for k, v in without_logging_record_ids_in_call_kwargs(kwargs).items()
             if not k.startswith("_websearch_interception")
             and not k.startswith("_compression_interception")
             and k not in internal_keys
             and k not in optional_params
         }
-        kwargs_for_followup.update(patch.kwargs)
+        kwargs_for_followup.update(without_logging_record_ids_in_call_kwargs(patch.kwargs))
         kwargs_for_followup["_agentic_loop_depth"] = depth + 1
         kwargs_for_followup["max_agentic_loops"] = max_loops
         kwargs_for_followup["_agentic_loop_fingerprints"] = [*fingerprints, fingerprint]

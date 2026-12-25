@@ -20,6 +20,7 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import VectorStoreSearchError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.internal_call_metadata import without_logging_record_ids
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -277,7 +278,7 @@ class VectorStorePreCallHook(CustomLogger):
             litellm_logging_obj.model_call_details.get("litellm_params", {})
         )
         request_metadata: Final = (
-            request_litellm_params.get("metadata", {}) if isinstance(request_litellm_params, dict) else {}
+            (request_litellm_params.get("metadata") or {}) if isinstance(request_litellm_params, dict) else {}
         )
         search_function: Final = (
             cast(  # cast-ok: normalize router search callable
@@ -327,7 +328,7 @@ class VectorStorePreCallHook(CustomLogger):
                     "vector_store_id": vector_store_id,
                     "query": query,
                     "custom_llm_provider": custom_llm_provider,
-                    "metadata": request_metadata,
+                    "metadata": without_logging_record_ids(request_metadata),
                     **store_search_params(litellm_params_for_vector_store),
                 },
             )

@@ -64,3 +64,31 @@ def test_followup_kwargs_carry_the_loop_bookkeeping_without_touching_the_inputs(
     assert fingerprints == ["earlier"]
     assert request_kwargs == {"_agentic_loop_depth": 0, "max_agentic_loops": 9}
     assert patch_kwargs == {"_agentic_loop_fingerprints": ["stale"]}
+
+
+def test_followup_kwargs_log_under_their_own_record_id_beside_the_request():
+    """The follow-up logs as its own record, so it keeps the request's trace and identity but none of the log
+    record ids the request was sent with, in either metadata bucket or in a Langfuse request header."""
+    record_ids: Final = {"generation_id": "gen-1", "run_id": "run-1", "dotted_order": "20261224T000000000000Zrun-1"}
+    kept: Final = {"trace_id": "trace-1", "parent_run_id": "parent-1", "user_api_key_team_id": "team-a"}
+    request_kwargs: Final = {
+        "metadata": {**kept, **record_ids},
+        "proxy_server_request": {
+            "url": "http://proxy/v1/messages",
+            "headers": {"langfuse_generation_id": "gen-header", "langfuse_trace_id": "trace-header", "x-team": "a"},
+        },
+    }
+
+    followup: Final = _build(
+        request_kwargs=request_kwargs,
+        patch_kwargs={"litellm_metadata": {**kept, **record_ids, "_agentic_loop_marker": True}},
+        request_params=set(),
+    )
+
+    assert followup["metadata"] == kept
+    assert followup["litellm_metadata"] == {**kept, "_agentic_loop_marker": True}
+    assert followup["proxy_server_request"] == {
+        "url": "http://proxy/v1/messages",
+        "headers": {"langfuse_trace_id": "trace-header", "x-team": "a"},
+    }
+    assert request_kwargs["metadata"]["generation_id"] == "gen-1"

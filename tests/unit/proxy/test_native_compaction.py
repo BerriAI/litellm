@@ -226,3 +226,43 @@ async def test_cancelling_parent_cancels_and_drains_child(timeout: bool) -> None
         with pytest.raises(asyncio.CancelledError):
             await parent
     assert stopped.is_set() and compaction_executor.get() is None
+
+
+@pytest.mark.asyncio
+async def test_child_logs_under_its_own_record_id_beside_the_request() -> None:
+    """The compaction call logs as its own record, so it keeps the caller's Langfuse trace header but not the
+    headers that name the caller's own record."""
+    app: Final = FastAPI()
+    seen: Final[list[Mapping[str, str]]] = []
+
+    @app.post("/v1/chat/completions")
+    async def endpoint(request: Request) -> Mapping[str, object]:
+        seen.append(dict(request.headers))
+        return MappingProxyType({"summary": "compacted"})
+
+    request: Final = Request(
+        TypeAdapter(dict[str, object]).validate_python(
+            {
+                "type": "http",
+                "app": app,
+                "scheme": "https",
+                "server": ("proxy.test", 443),
+                "path": "/gateway/parent",
+                "root_path": "/gateway",
+                "query_string": b"",
+                "client": ("192.0.2.1", 4321),
+                "headers": (
+                    *_HEADERS,
+                    (b"langfuse_generation_id", b"gen-1"),
+                    (b"Langfuse_Generation_Name", b"caller-generation"),
+                    (b"langfuse_trace_id", b"trace-1"),
+                ),
+            }
+        )
+    )
+
+    assert (await with_proxy_compaction_executor(_child(), request))["summary"] == "compacted"
+    (child_headers,) = seen
+    assert "langfuse_generation_id" not in child_headers
+    assert "langfuse_generation_name" not in child_headers
+    assert child_headers["langfuse_trace_id"] == "trace-1"
