@@ -3480,3 +3480,48 @@ async def test_dashboard_session_customer_limit_reads_the_billed_teams_deploymen
     with pytest.raises(ProxyException) as denied:
         await check()
     assert denied.value.type == "customer_model_access_denied"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("teamless_copy_groups", "allowed"), [([], False), (["my-tag"], True)])
+async def test_dashboard_user_grant_reads_only_the_copies_the_dashboard_reaches(
+    teamless_copy_groups: list[str], allowed: bool
+) -> None:
+    from litellm.proxy._types import UI_TEAM_ID
+    from litellm.proxy.auth.auth_checks import can_personal_key_call_model_via_teams
+
+    router: Final = litellm.Router(
+        model_list=[
+            *(
+                {
+                    "model_name": "dup-name",
+                    "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                    "model_info": {"id": f"dup-name-{owner}", "team_id": owner, "access_groups": [group]},
+                }
+                for owner, group in (("team-x", "other-tag"), ("team-y", "my-tag"))
+            ),
+            {
+                "model_name": "dup-name",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"},
+                "model_info": {"id": "dup-name-teamless", "access_groups": teamless_copy_groups},
+            },
+        ]
+    )
+
+    def check() -> "asyncio.Future[Literal[True]]":
+        return can_personal_key_call_model_via_teams(
+            model="dup-name",
+            user_object=LiteLLM_UserTable(user_id="member", models=["my-tag"], teams=[]),
+            valid_token=UserAPIKeyAuth(user_id="member", team_id=UI_TEAM_ID, api_key="dashboard"),
+            llm_router=router,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=MagicMock(),
+        )
+
+    if allowed:
+        assert await check() is True
+        return
+    with pytest.raises(ProxyException) as denied:
+        await check()
+    assert denied.value.code == "403"

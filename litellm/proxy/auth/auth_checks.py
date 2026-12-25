@@ -6334,6 +6334,7 @@ def user_grant_allows_model(
     grant: "UserModelGrant",
     llm_router: RegistryReader | None,
     key_model_aliases: Mapping[str, str] | None = None,
+    team_id: str | None = None,
 ) -> bool:
     from litellm.proxy.auth.resolvers.grants import (
         RestrictedModelGrant,
@@ -6354,6 +6355,7 @@ def user_grant_allows_model(
                     model=model,
                     llm_router=llm_router,
                     models=list(models),
+                    team_id=team_id,
                     key_model_aliases=key_model_aliases,
                     object_type="user",
                 )
@@ -6526,6 +6528,7 @@ def _dashboard_user_grants_model(
         grant=read_user_model_grant(user_object),
         llm_router=llm_router,
         key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+        team_id=valid_token.team_id,
     )
 
 
