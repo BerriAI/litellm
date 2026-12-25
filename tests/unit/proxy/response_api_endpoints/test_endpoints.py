@@ -1962,7 +1962,10 @@ def _sse_events(text: str) -> tuple[Mapping[str, object], ...]:
 
 
 async def _read_through_proxy(
-    monkeypatch: pytest.MonkeyPatch, query: Mapping[str, str], upstream: httpx.Response
+    monkeypatch: pytest.MonkeyPatch,
+    query: Mapping[str, str] | tuple[tuple[str, str], ...],
+    upstream: httpx.Response,
+    body: Mapping[str, object] | None = None,
 ) -> tuple[httpx.Response, tuple[httpx.Request, ...]]:
     import litellm.proxy.proxy_server as ps
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1983,7 +1986,9 @@ async def _read_through_proxy(
     with respx.mock(assert_all_called=False) as transport:
         route: Final = transport.get(_RESUMED_UPSTREAM + "/responses/resp_read").mock(return_value=upstream)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://testserver") as client:
-            result: Final = await client.get(f"/v1/responses/{_proxy_issued_id('resp_read')}", params=query)
+            result: Final = await client.request(
+                "GET", f"/v1/responses/{_proxy_issued_id('resp_read')}", params=query, json=body
+            )
         return result, tuple(call.request for call in route.calls)
 
 
@@ -2059,6 +2064,48 @@ async def test_a_plain_read_through_the_proxy_still_answers_json(monkeypatch: py
     assert result.status_code == 200, result.text
     assert result.json()["id"] == _proxy_issued_id("resp_read")
     assert [dict(request.url.params) for request in upstream_requests] == [{}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query, body, forwarded",
+    [
+        ((("include", "message.output_text.logprobs"),), None, ["message.output_text.logprobs"]),
+        (
+            (("include", "message.output_text.logprobs"), ("include", "message.input_image.image_url")),
+            None,
+            ["message.output_text.logprobs", "message.input_image.image_url"],
+        ),
+        (
+            (("include[]", "message.input_image.image_url"), ("include", "message.output_text.logprobs")),
+            None,
+            ["message.output_text.logprobs", "message.input_image.image_url"],
+        ),
+        ((), {"extra_query": {"include": ["message.output_text.logprobs"]}}, ["message.output_text.logprobs"]),
+        (
+            (("include[]", "message.input_image.image_url"),),
+            {"extra_query": {"include": ["message.output_text.logprobs"]}},
+            ["message.output_text.logprobs", "message.input_image.image_url"],
+        ),
+    ],
+)
+async def test_a_read_through_the_proxy_sends_include_from_any_form_as_bracketed_items(
+    monkeypatch: pytest.MonkeyPatch,
+    query: tuple[tuple[str, str], ...],
+    body: Mapping[str, object] | None,
+    forwarded: list[str],
+):
+    result, upstream_requests = await _read_through_proxy(
+        monkeypatch,
+        query,
+        httpx.Response(200, json=_background_response("resp_read", "completed", 100).model_dump(mode="json")),
+        body,
+    )
+
+    assert result.status_code == 200, result.text
+    assert [request.url.params.multi_items() for request in upstream_requests] == [
+        [("include[]", value) for value in forwarded]
+    ]
 
 
 _PUBLIC_UPSTREAM: Final = "https://public.example/v1"

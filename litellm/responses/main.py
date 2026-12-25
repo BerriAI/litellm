@@ -179,10 +179,10 @@ from .input_items_query import (
     parse_input_items_query,
 )
 from .retrieve_stream_query import (
-    RETRIEVE_INCLUDE_QUERY_KEYS,
     InvalidRetrieveStreamQuery,
     RetrieveStreamQuery,
     parse_retrieve_stream_query,
+    retrieve_include_query,
 )
 from .streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
@@ -2789,18 +2789,22 @@ def get_responses(
         if responses_api_provider_config is None:
             _raise_unsupported_responses_operation("GET responses", custom_llm_provider, str_param(kwargs, "model"))
 
+        drop_malformed: Final = drops_unsupported_params(litellm_params.drop_params)
         stream_query: Final = _supported_retrieve_stream_query(
             requested=_requested_retrieve_stream_query(
                 stream=stream,
                 starting_after=starting_after,
                 extra_query=extra_query,
                 custom_llm_provider=custom_llm_provider,
-                drop_malformed=drops_unsupported_params(litellm_params.drop_params),
+                drop_malformed=drop_malformed,
             ),
             responses_api_provider_config=responses_api_provider_config,
             custom_llm_provider=custom_llm_provider,
             drop_params=litellm_params.drop_params,
         )
+        include_query: Final = retrieve_include_query(extra_query or {}, drop_malformed)
+        if isinstance(include_query, InvalidInputItemsQuery):
+            _raise_invalid_input_items_query(include_query, custom_llm_provider)
         litellm_metadata: Final = _STR_DICT.validate_python(kwargs.get("litellm_metadata") or {})
 
         local_vars.update(kwargs)
@@ -2827,9 +2831,7 @@ def get_responses(
             litellm_params=litellm_params,
             logging_obj=litellm_logging_obj,
             extra_headers=extra_headers,
-            extra_query={
-                key: value for key, value in (extra_query or {}).items() if key in RETRIEVE_INCLUDE_QUERY_KEYS
-            },
+            extra_query=include_query,
             extra_body=extra_body,
             stream=stream_query.stream,
             starting_after=stream_query.starting_after,

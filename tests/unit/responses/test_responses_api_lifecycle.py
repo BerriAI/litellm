@@ -380,7 +380,7 @@ async def _event_types(stream: object) -> tuple[str, ...]:
         ),
         (
             {"stream": True, "extra_query": {"include": "usage", "limit": "1", "api-version": "2020-01-01"}},
-            {"stream": "true", "include": "usage"},
+            {"stream": "true", "include[]": "usage"},
         ),
     ),
 )
@@ -420,6 +420,99 @@ async def test_retrieve_without_stream_still_returns_the_response_object(
 
     assert isinstance(retrieved, ResponsesAPIResponse)
     assert retrieved.status == "completed"
+    assert dict(call.request.url.params) == {}
+
+
+_IMAGE_URL: Final = "message.input_image.image_url"
+_LOGPROBS: Final = "message.output_text.logprobs"
+
+
+@pytest.mark.parametrize("sync_mode", (True, False))
+@pytest.mark.parametrize("provider", ("openai", "azure", "azure_ai"))
+@pytest.mark.parametrize(
+    ("extra_query", "expected_include"),
+    (
+        ({"include": [_LOGPROBS]}, [_LOGPROBS]),
+        ({"include": _LOGPROBS}, [_LOGPROBS]),
+        ({"include": f"{_LOGPROBS},{_IMAGE_URL}"}, [_LOGPROBS, _IMAGE_URL]),
+        ({"include": [_LOGPROBS], "include[]": [_IMAGE_URL]}, [_LOGPROBS, _IMAGE_URL]),
+        ({"include[]": _IMAGE_URL, "include": _LOGPROBS}, [_LOGPROBS, _IMAGE_URL]),
+        ({"include[]": [_LOGPROBS, _IMAGE_URL]}, [_LOGPROBS, _IMAGE_URL]),
+        ({"include": "", "include[]": ""}, []),
+    ),
+)
+@pytest.mark.asyncio
+async def test_retrieve_sends_every_include_value_as_a_bracketed_item(
+    provider: StreamProvider, sync_mode: bool, extra_query: dict[str, object], expected_include: list[str]
+) -> None:
+    with respx.mock() as mock_router:
+        route: Final = _retrieve_route(mock_router, provider).mock(
+            return_value=httpx.Response(200, json=_stored_response("completed"))
+        )
+        retrieved: Final = await _retrieve(sync_mode, extra_query=extra_query, **_retrieve_kwargs(provider))
+        (call,) = route.calls
+
+    assert isinstance(retrieved, ResponsesAPIResponse)
+    sent: Final = call.request.url.params
+    assert sent.get_list("include[]") == expected_include
+    assert "include" not in sent
+
+
+@pytest.mark.parametrize("sync_mode", (True, False))
+@pytest.mark.asyncio
+async def test_retrieve_keeps_include_obfuscation_beside_the_bracketed_include(sync_mode: bool) -> None:
+    with respx.mock() as mock_router:
+        route: Final = _retrieve_route(mock_router, "openai").mock(
+            return_value=httpx.Response(200, headers=_STREAM_HEADERS, content=_REPLAY_AFTER_3)
+        )
+        stream: Final = await _retrieve(
+            sync_mode,
+            stream=True,
+            extra_query={"include": _LOGPROBS, "include_obfuscation": "false"},
+            **_retrieve_kwargs("openai"),
+        )
+        await _event_types(stream)
+        (call,) = route.calls
+
+    assert sorted(call.request.url.params.multi_items()) == [
+        ("include[]", _LOGPROBS),
+        ("include_obfuscation", "false"),
+        ("stream", "true"),
+    ]
+
+
+@pytest.mark.parametrize("sync_mode", (True, False))
+@pytest.mark.parametrize("extra_query", ({"include": [_LOGPROBS, 1]}, {"include[]": {"value": _LOGPROBS}}))
+@pytest.mark.asyncio
+async def test_a_retrieve_include_that_is_not_strings_answers_400_naming_include(
+    sync_mode: bool, extra_query: dict[str, object]
+) -> None:
+    with respx.mock(assert_all_called=False) as mock_router:
+        route: Final = _retrieve_route(mock_router, "openai").mock(
+            return_value=httpx.Response(200, json=_stored_response("completed"))
+        )
+        with pytest.raises(litellm.BadRequestError, match="Invalid 'include'") as raised:
+            await _retrieve(sync_mode, extra_query=extra_query, **_retrieve_kwargs("openai"))
+
+    assert raised.value.status_code == 400
+    assert isinstance(raised.value.body, dict)
+    assert raised.value.body["param"] == "include"
+    assert route.calls.call_count == 0
+
+
+@pytest.mark.parametrize("sync_mode", (True, False))
+@pytest.mark.asyncio
+async def test_a_retrieve_include_that_is_not_strings_is_dropped_when_the_call_drops_params(sync_mode: bool) -> None:
+    with respx.mock() as mock_router:
+        route: Final = _retrieve_route(mock_router, "openai").mock(
+            return_value=httpx.Response(200, json=_stored_response("completed"))
+        )
+        retrieved: Final = await _retrieve(
+            sync_mode, extra_query={"include": [_LOGPROBS, 1]}, drop_params=True, **_retrieve_kwargs("openai")
+        )
+        (call,) = route.calls
+
+    assert isinstance(retrieved, ResponsesAPIResponse)
     assert dict(call.request.url.params) == {}
 
 

@@ -4,6 +4,8 @@ from typing import Final, Literal
 
 from pydantic import TypeAdapter
 
+from .input_items_query import InvalidInputItemsQuery, parsed_include
+
 RETRIEVE_STREAM_QUERY_KEYS: Final = frozenset({"stream", "starting_after"})
 RETRIEVE_INCLUDE_QUERY_KEYS: Final = frozenset({"include", "include[]", "include_obfuscation"})
 _QUERY_ADAPTER: Final = TypeAdapter(Mapping[str, object])
@@ -81,3 +83,13 @@ def without_retrieve_stream_defaults(
     if "response_id" not in request:
         return deployment_params
     return {key: value for key, value in deployment_params.items() if key not in RETRIEVE_STREAM_QUERY_KEYS}
+
+
+def retrieve_include_query(
+    extra_query: Mapping[str, object], drop_malformed: bool
+) -> Mapping[str, object] | InvalidInputItemsQuery:
+    include: Final = parsed_include(extra_query.get("include"), extra_query.get("include[]"), (), drop_malformed)
+    if isinstance(include, InvalidInputItemsQuery):
+        return include
+    obfuscation: Final = {key: value for key, value in extra_query.items() if key == "include_obfuscation"}
+    return {"include[]": include, **obfuscation} if include else obfuscation

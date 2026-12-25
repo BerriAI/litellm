@@ -90,7 +90,7 @@ def _comma_separated(value: object) -> tuple[object, ...]:
     return tuple(value.split(",")) if isinstance(value, str) else (value,)
 
 
-def _parsed_include(
+def parsed_include(
     include: object, bracketed_include: object, default: tuple[str, ...], drop_malformed: bool
 ) -> tuple[str, ...] | InvalidInputItemsQuery:
     split_include: Final = tuple(chain.from_iterable(map(_comma_separated, _include_values(include))))
@@ -114,7 +114,7 @@ def parse_input_items_query(
     before: Final = _parsed_cursor("before", query.get("before"), defaults.before, drop_malformed)
     if isinstance(before, InvalidInputItemsQuery):
         return before
-    include: Final = _parsed_include(query.get("include"), query.get("include[]"), defaults.include, drop_malformed)
+    include: Final = parsed_include(query.get("include"), query.get("include[]"), defaults.include, drop_malformed)
     if isinstance(include, InvalidInputItemsQuery):
         return include
     limit: Final = _parsed_limit(query.get("limit"), defaults.limit, drop_malformed)
