@@ -1,3 +1,4 @@
+from openai.types.responses import ResponseOutputMessage, ResponseReasoningItem, ResponseCustomToolCall
 """
 Handles transforming from Responses API -> LiteLLM completion  (Chat Completion API)
 """
@@ -4113,7 +4114,7 @@ class LiteLLMCompletionResponsesConfig:
                 elif is_custom_tool_call(tool_name, custom_tool_names):
                     # Build custom_tool_call output item
                     input_str = unwrap_custom_tool_arguments(tool_arguments)
-                    custom_item = CustomToolCallOutputItem(
+                    custom_item = ResponseCustomToolCall(
                         type="custom_tool_call",
                         call_id=tool_id,
                         id=openai_shaped_tool_call_item_id("custom_tool_call", tool_id),
@@ -4606,7 +4607,7 @@ class LiteLLMCompletionResponsesConfig:
     def _extract_reasoning_output_items(
         chat_completion_response: ModelResponse,
         choices: list[Choices],
-    ) -> list[GenericResponseOutputItem]:
+    ) -> list[ResponseReasoningItem]:
         for choice in choices:
             if hasattr(choice, "message") and choice.message:
                 message = choice.message
@@ -4623,20 +4624,11 @@ class LiteLLMCompletionResponsesConfig:
                 if reasoning_content or encrypted_content:
                     # Only check the first choice for reasoning content
                     return [
-                        GenericResponseOutputItem(
+                        ResponseReasoningItem(
                             type="reasoning",
                             id=mint_reasoning_item_id(),
                             status=LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice),
-                            role="assistant",
-                            content=[
-                                OutputText(
-                                    type="output_text",
-                                    text=text,
-                                    annotations=[],
-                                )
-                                for text in (reasoning_content,)
-                                if text
-                            ],
+                            summary=[{"type": "summary_text", "text": reasoning_content}] if reasoning_content else [],
                             encrypted_content=encrypted_content,
                         )
                     ]
@@ -4845,12 +4837,12 @@ class LiteLLMCompletionResponsesConfig:
                     continue
             if content := LiteLLMCompletionResponsesConfig._message_output_content(choice.message):
                 message_output_items.append(
-                    GenericResponseOutputItem(
+                    ResponseOutputMessage(
                         type="message",
                         id=f"msg_{uuid.uuid4()}",
                         status=LiteLLMCompletionResponsesConfig._responses_status_for_choice(choice),
                         role=choice.message.role,
-                        content=list(content),
+                        content=[part.model_dump() for part in content],
                     )
                 )
         return message_output_items
