@@ -2223,7 +2223,6 @@
         "input_cost_per_token_batches": 1.375e-05,
         "output_cost_per_token": 0.0001375,
         "output_cost_per_token_batches": 6.875e-05,
-        "bedrock_supports_converse_tool_result_status": true,
         "litellm_provider": "bedrock",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
@@ -96806,7 +96805,6 @@
         "supports_speech_metadata": true
     },
     "anthropic.claude-mythos-5-1": {
-        "bedrock_supports_converse_tool_result_status": true,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
@@ -96954,7 +96952,6 @@
         "token_count_model": {"model":"anthropic.claude-mythos-5","litellm_provider":"bedrock_mantle","region":"us-east-1"}
     },
     "us.anthropic.claude-mythos-5": {
-        "bedrock_supports_converse_tool_result_status": true,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
@@ -112648,7 +112645,6 @@
         "cache_read_input_token_cost_batches": 1e-07,
         "input_cost_per_token": 8e-06,
         "input_cost_per_token_batches": 4e-06,
-        "bedrock_supports_converse_tool_result_status": true,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
