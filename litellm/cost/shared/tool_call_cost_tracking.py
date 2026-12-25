@@ -4,6 +4,7 @@ Helper utilities for tracking the cost of built-in tools.
 
 import itertools
 from collections.abc import Iterable, Mapping, Sequence
+from functools import partial
 from typing import Final, Literal, cast
 
 from pydantic import ValidationError
@@ -431,27 +432,21 @@ class StandardBuiltInToolCostTracking:
             ("output_cost_per_token", output_details.text_tokens if output_details else 0),
             ("output_cost_per_image_token", output_details.image_tokens if output_details else 0),
         )
-        # Rust bills a token type the row lists no rate for at a neighbouring rate, Python at zero
-        rust_cost: Final = (
-            rust_image_tool_token_cost(tool_model, custom_llm_provider, *(count for _, count in counts))
-            if not deployment_rates
-            and custom_llm_provider is not None
-            and any(count for _, count in counts)
-            and all(count == 0 or model_info.get(field) for field, count in counts)
-            else None
-        )
-        if rust_cost is not None:
-            return rust_cost
 
         def rate(field: str) -> float:
             configured: Final = deployment_rates.get(field)
             return configured if configured is not None else cast(float, model_info.get(field) or 0)  # cast-ok: price
 
-        token_cost: Final = (
-            (input_details.text_tokens if input_details else 0) * rate("input_cost_per_token")
-            + (input_details.image_tokens if input_details else 0) * rate("input_cost_per_image_token")
-            + (output_details.image_tokens if output_details else 0) * rate("output_cost_per_image_token")
-            + (output_details.text_tokens if output_details else 0) * rate("output_cost_per_token")
+        input_text, input_image, output_text, output_image = (count if rate(field) else 0 for field, count in counts)
+        bill: Final = partial(
+            rust_image_tool_token_cost,
+            tool_model,
+            custom_llm_provider or "",
+            row={"litellm_provider": custom_llm_provider or "", **{field: rate(field) for field, _ in counts}},
+        )
+        # Two queries keep the order Python added the four token types in, so the last bit of the total is the same
+        token_cost: Final = (bill(input_text, input_image, 0, output_image) or 0.0) + (
+            bill(0, 0, output_text, 0) or 0.0
         )
         priced_at_zero: Final = bool(deployment_rates) and (input_details is not None or output_details is not None)
         return token_cost if token_cost > 0 or priced_at_zero else None

@@ -499,6 +499,7 @@ def rust_image_tool_token_cost(
     output_text_tokens: int,
     output_image_tokens: int,
     /,
+    row: Mapping[str, object] | None = None,
 ) -> float | None:
     """The Rust cost core's price for the tokens a Responses API image generation tool reports, each type at its own
     rate on the tool model's row. None when Rust bills nothing, so the caller's Python lookup decides."""
@@ -518,7 +519,12 @@ def rust_image_tool_token_cost(
     cost: Final = rust_image_cost(
         model,
         custom_llm_provider,
-        {"returned_images": 0, "tokens": {"usage": billed_usage(usage), "itemized": True}},
+        {
+            "returned_images": 0,
+            "tokens": {"usage": billed_usage(usage), "itemized": True},
+            "token_priced_row": row is not None,
+        },
+        row,
     )
     return cost if cost is not None and cost > 0 else None
 
