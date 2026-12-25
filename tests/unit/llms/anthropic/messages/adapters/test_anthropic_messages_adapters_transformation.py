@@ -7888,11 +7888,12 @@ _CHAT_WEB_FETCH: Final = {"type": "web_fetch_20250910", "name": "web_fetch"}
 
 
 def _chat_request(
-    model: str, provider: str, drop_params: bool, **fields: object
+    model: str, provider: str, drop_params: bool, api_base: str = "https://api.openai.com/v1", **fields: object
 ) -> dict[str, object]:
     translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
         {"model": model, "max_tokens": 64, "messages": [{"role": "user", "content": "List /tmp."}], **fields},
         custom_llm_provider=provider,
+        api_base=api_base,
         drop_params=drop_params,
     )
     return cast(dict[str, object], translated)
@@ -7983,3 +7984,33 @@ def test_the_chat_route_keeps_a_typed_tool_native_for_a_deployment_whose_base_mo
         drop_params=False,
     )
     assert translated["tools"] == [_CHAT_WEB_FETCH]
+
+
+def test_the_chat_route_keeps_a_typed_tool_native_for_an_openai_deployment_pointed_at_another_server():
+    request: Final = _chat_request(
+        "gateway-model", "openai", False, api_base="https://gateway.example.com/v1", tools=[_CHAT_WEB_FETCH, _CHAT_BASH]
+    )
+    assert request["tools"] == [_CHAT_WEB_FETCH, _CHAT_BASH]
+
+
+@pytest.mark.parametrize("route", ["chat", "responses"])
+def test_dropping_tools_through_additional_drop_params_also_drops_a_tool_choice_forcing_one(route: str):
+    from litellm.llms.anthropic.messages.adapters.handler import LiteLLMMessagesToCompletionTransformationHandler
+    from litellm.llms.anthropic.messages.responses_adapters.handler import _build_responses_kwargs
+
+    fields: Final = {
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "List /tmp."}],
+        "tools": [_CHAT_BASH],
+        "tool_choice": {"type": "tool", "name": "bash"},
+        "extra_kwargs": {"additional_drop_params": ["tools"]},
+    }
+    if route == "chat":
+        sent, _ = LiteLLMMessagesToCompletionTransformationHandler._prepare_completion_kwargs(
+            model="azure/gpt-6.1-sol", **{**fields, "extra_kwargs": {"custom_llm_provider": "azure", "additional_drop_params": ["tools"]}}
+        )
+    else:
+        sent = _build_responses_kwargs(
+            model="openai/gpt-6.2-sol", **{**fields, "extra_kwargs": {"custom_llm_provider": "openai", "additional_drop_params": ["tools"]}}
+        )
+    assert "tool_choice" not in sent

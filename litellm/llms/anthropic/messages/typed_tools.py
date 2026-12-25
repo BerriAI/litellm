@@ -35,7 +35,12 @@ _COMPUTER_ACTIONS_20250124: Final = (
 _COMPUTER_ACTIONS_20251124: Final = (*_COMPUTER_ACTIONS_20250124, "zoom")
 
 
-TYPED_TOOL_FUNCTION_PROVIDERS: Final = frozenset({"openai", "azure"})
+def chat_route_sends_typed_tools_as_functions(provider: str | None, api_base: str | None) -> bool:
+    """On chat completions an ``openai/`` deployment pointed at another server, a gateway in front of Claude say,
+    keeps Anthropic's native types for that server to read, since only OpenAI's own API is known to refuse them."""
+    from litellm.integrations.anthropic_cache_control_hook import targets_openai_api
+
+    return provider == "azure" or (provider == "openai" and targets_openai_api(api_base))
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,7 +217,7 @@ def typed_tool(tool: Mapping[str, object]) -> TypedTool | None:
     needs the schema spelled out, or has no tool to run them with."""
     tool_type: Final = tool.get("type")
     versioned: Final = _TYPED_TOOL.fullmatch(tool_type) if isinstance(tool_type, str) else None
-    if versioned is None or versioned["family"] in _HANDLED_ON_THEIR_OWN_PATH:
+    if versioned is None or versioned["family"] in _HANDLED_ON_THEIR_OWN_PATH or "input_schema" in tool:
         return None
     raw_name: Final = tool.get("name")
     name: Final = raw_name if isinstance(raw_name, str) else ""

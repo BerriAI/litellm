@@ -968,7 +968,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 model=model,
                 llm_provider=target_provider,
             )
-            if request_tools or not tools
+            if (request_tools or not tools) and "tools" not in drop_policy(provider_kwargs).additional_drop_params
             else None
         )
         if sent_tool_choice:

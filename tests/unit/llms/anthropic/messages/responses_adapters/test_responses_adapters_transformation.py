@@ -3369,6 +3369,10 @@ def test_the_computer_actions_follow_the_tool_version_and_its_zoom_setting(
             {"type": "custom", "name": "bash", "input_schema": {"type": "object", "properties": {"script": {}}}},
             id="custom",
         ),
+        pytest.param(
+            {"type": "my_lookup_20250101", "name": "lookup", "input_schema": {"type": "object", "properties": {"q": {}}}},
+            id="dated-with-its-own-schema",
+        ),
     ],
 )
 def test_a_client_tool_named_like_a_typed_tool_keeps_its_own_schema(tool: Dict[str, object]):

@@ -18149,11 +18149,17 @@ async def _count_request_tokens(
         and tool_section is not None
         and tool_section.renders_strict_only_when_true
     )
-    from litellm.llms.anthropic.messages.typed_tools import TYPED_TOOL_FUNCTION_PROVIDERS, tools_as_openai_sends
+    from litellm.llms.anthropic.messages.typed_tools import (
+        chat_route_sends_typed_tools_as_functions,
+        tools_as_openai_sends,
+    )
 
     sends_typed_tools_as_functions: Final = route == Target.RESPONSES or (
         route == Target.CHAT_COMPLETIONS
-        and _deployment_provider(deployment_view, request.model, responses_request) in TYPED_TOOL_FUNCTION_PROVIDERS
+        and chat_route_sends_typed_tools_as_functions(
+            _deployment_provider(deployment_view, request.model, responses_request),
+            _deployment_api_base(deployment_view, responses_request),
+        )
     )
     route_tools: Final = (
         tools_as_openai_sends(count_tools)

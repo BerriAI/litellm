@@ -281,8 +281,8 @@ from litellm.types.utils import Choices, LlmProviders, Message, ModelResponse, S
 from litellm.utils import supports_mid_conversation_system
 
 from ..typed_tools import (
-    TYPED_TOOL_FUNCTION_PROVIDERS,
     SchemaTool,
+    chat_route_sends_typed_tools_as_functions,
     has_openai_equivalent,
     sends_tool_choice,
     typed_tool,
@@ -1905,7 +1905,9 @@ class LiteLLMAnthropicMessagesAdapter:
             new_kwargs=new_kwargs,
         )
         ## CONVERT TOOLS
-        typed_tools_as_functions: Final = custom_llm_provider in TYPED_TOOL_FUNCTION_PROVIDERS and not any(
+        typed_tools_as_functions: Final = chat_route_sends_typed_tools_as_functions(
+            custom_llm_provider, api_base
+        ) and not any(
             self._is_claude_target(name, custom_llm_provider)
             for name in (anthropic_message_request["model"], deployment_base_model(deployment_model_info))
             if isinstance(name, str)
