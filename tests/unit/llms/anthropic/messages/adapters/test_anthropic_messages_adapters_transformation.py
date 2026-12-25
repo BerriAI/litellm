@@ -7881,3 +7881,66 @@ def test_response_puts_thinking_back_where_text_offset_says():
         {"type": "redacted_thinking", "data": "cmVkYWN0ZWQ="},
         {"type": "tool_use"},
     ]
+
+
+_CHAT_BASH: Final = {"type": "bash_20250124", "name": "bash"}
+_CHAT_WEB_FETCH: Final = {"type": "web_fetch_20250910", "name": "web_fetch"}
+
+
+def _chat_request(
+    model: str, provider: str, drop_params: bool, **fields: object
+) -> dict[str, object]:
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        {"model": model, "max_tokens": 64, "messages": [{"role": "user", "content": "List /tmp."}], **fields},
+        custom_llm_provider=provider,
+        drop_params=drop_params,
+    )
+    return cast(dict[str, object], translated)
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+def test_the_chat_route_sends_a_typed_tool_to_openai_models_as_a_function_with_its_schema(provider: str):
+    tools: Final = _chat_request("gpt-6.1-sol", provider, False, tools=[_CHAT_BASH])["tools"]
+    assert isinstance(tools, list) and len(tools) == 1
+    assert tools[0]["type"] == "function" and tools[0]["function"]["name"] == "bash"
+    assert "command" in tools[0]["function"]["parameters"]["properties"]
+
+
+@pytest.mark.parametrize(
+    ("model", "provider"),
+    [pytest.param("claude-opus-5-5", "azure", id="claude-on-azure"), pytest.param("gpt-6.1-sol", "bedrock", id="bedrock")],
+)
+def test_the_chat_route_keeps_a_typed_tool_native_where_openai_is_not_the_target(model: str, provider: str):
+    assert _chat_request(model, provider, False, tools=[_CHAT_BASH])["tools"] == [_CHAT_BASH]
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        pytest.param(_CHAT_WEB_FETCH, id="web-fetch"),
+        pytest.param({"type": "code_execution_20250825", "name": "code_execution"}, id="code-execution"),
+        pytest.param({**_CHAT_BASH, "strict": True}, id="strict-bash"),
+    ],
+)
+def test_the_chat_route_answers_400_for_a_typed_tool_openai_cannot_run(tool: dict[str, object]):
+    with pytest.raises(litellm.UnsupportedParamsError) as rejected:
+        _chat_request("gpt-6.1-sol", "azure", False, tools=[tool])
+    assert rejected.value.status_code == 400
+    assert str(tool["type"]) in rejected.value.message
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "expected"),
+    [
+        pytest.param({"type": "tool", "name": "web_fetch"}, None, id="forces-the-dropped-tool"),
+        pytest.param({"type": "tool", "name": "bash"}, {"type": "function", "function": {"name": "bash"}}, id="forces-bash"),
+    ],
+)
+def test_drop_params_on_the_chat_route_drops_the_tool_and_any_tool_choice_naming_it(
+    tool_choice: dict[str, object], expected: object
+):
+    request: Final = _chat_request(
+        "gpt-6.1-sol", "openai", True, tools=[_CHAT_WEB_FETCH, _CHAT_BASH], tool_choice=tool_choice
+    )
+    assert [tool["function"]["name"] for tool in request["tools"]] == ["bash"]
+    assert request.get("tool_choice") == expected

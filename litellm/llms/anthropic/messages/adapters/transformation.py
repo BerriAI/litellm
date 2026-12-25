@@ -126,6 +126,35 @@ _ANTHROPIC_TOOL_SCHEMA_KEYS: Final = frozenset(
 )
 
 
+def _unsupported_typed_tools_error(model: str, unsupported: Sequence[str]) -> litellm.UnsupportedParamsError:
+    pronoun: Final = "it" if len(unsupported) == 1 else "them"
+    return litellm.UnsupportedParamsError(
+        message=(
+            f"{model} is served through chat completions, which has no equivalent for {'; '.join(unsupported)}. "
+            f"To drop {pronoun}, set `litellm.drop_params=True`, or `drop_params: true` in the model's "
+            "`litellm_params` or under `litellm_settings` on the proxy"
+        ),
+        model=model,
+    )
+
+
+def _request_tools(request: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    return tuple(filter(None, map(as_str_mapping, as_object_list(request.get("tools")) or ())))
+
+
+def _keeps_chat_tool_choice(
+    request: Mapping[str, object], chat_request: Mapping[str, object], request_tools: Sequence[Mapping[str, object]]
+) -> bool:
+    requested_choice: Final = as_str_mapping(request.get("tool_choice"))
+    return (
+        requested_choice is None
+        or "tool_choice" not in chat_request
+        or sends_tool_choice(
+            requested_choice, without_openai_equivalent(request_tools), sends_tools="tools" in chat_request
+        )
+    )
+
+
 def _is_openai_function_tool(tool: Mapping[str, object]) -> bool:
     return tool.get("type") == "function" and "function" in tool
 
@@ -251,6 +280,15 @@ from litellm.types.llms.openai import (
 from litellm.types.utils import Choices, LlmProviders, Message, ModelResponse, StreamingChoices, Usage
 from litellm.utils import supports_mid_conversation_system
 
+from ..typed_tools import (
+    TYPED_TOOL_FUNCTION_PROVIDERS,
+    SchemaTool,
+    has_openai_equivalent,
+    sends_tool_choice,
+    typed_tool,
+    unsupported_typed_tools,
+    without_openai_equivalent,
+)
 from .streaming_iterator import AnthropicSSEStream, AnthropicStreamWrapper
 
 if TYPE_CHECKING:
@@ -1128,7 +1166,11 @@ class LiteLLMAnthropicMessagesAdapter:
                 return "none"
 
     def translate_anthropic_tools_to_openai(
-        self, tools: list[AllAnthropicToolsValues], model: str | None = None, keeps_deferral: bool = False
+        self,
+        tools: list[AllAnthropicToolsValues],
+        model: str | None = None,
+        keeps_deferral: bool = False,
+        typed_tools_as_functions: bool = False,
     ) -> tuple[list[ChatCompletionToolParam], dict[str, str]]:
         """
         Translate Anthropic tools to OpenAI format.
@@ -1157,6 +1199,21 @@ class LiteLLMAnthropicMessagesAdapter:
         ]
 
         for idx, tool in enumerate(json_copy_or_original(tool) for tool in tools):
+            typed = typed_tool(tool) if typed_tools_as_functions else None
+            if isinstance(typed, SchemaTool):
+                schema_tool = _chat_tool_param(
+                    ChatCompletionToolParamFunctionChunk(
+                        name=typed.name,
+                        description=typed.description,
+                        parameters=dict(typed.parameters),
+                        strict=False,
+                    ),
+                    tool,
+                    keeps_deferral,
+                )
+                self._add_cache_control_if_applicable(tool, schema_tool, model)
+                new_tools.append(schema_tool)
+                continue
             # Check if this is an Anthropic-native tool that should be kept as-is
             tool_type = tool.get("type", "")
             if any(tool_type.startswith(t.value) for t in ANTHROPIC_HOSTED_TOOLS):
@@ -1399,6 +1456,7 @@ class LiteLLMAnthropicMessagesAdapter:
         anthropic_message_request: AnthropicMessagesRequest,
         new_kwargs: ChatCompletionRequest,
         keeps_deferral: bool = False,
+        typed_tools_as_functions: bool = False,
     ) -> dict[str, str]:
         """Translate tools and extract web_search_options when needed."""
         if "tools" not in anthropic_message_request:
@@ -1412,6 +1470,8 @@ class LiteLLMAnthropicMessagesAdapter:
         regular_tools: Final[list[AllAnthropicToolsValues]] = []
         for tool in tools:
             cast_tool = cast(dict[str, object], tool)
+            if typed_tools_as_functions and not has_openai_equivalent(cast_tool):
+                continue
             if self._is_web_search_tool(cast_tool):
                 web_search_tools.append(cast(AllAnthropicToolsValues, tool))
             else:
@@ -1427,6 +1487,7 @@ class LiteLLMAnthropicMessagesAdapter:
             tools=regular_tools,
             model=new_kwargs.get("model"),
             keeps_deferral=keeps_deferral,
+            typed_tools_as_functions=typed_tools_as_functions,
         )
         new_kwargs["tools"] = translated_tools
         return tool_name_mapping
@@ -1841,6 +1902,13 @@ class LiteLLMAnthropicMessagesAdapter:
             new_kwargs=new_kwargs,
         )
         ## CONVERT TOOLS
+        typed_tools_as_functions: Final = custom_llm_provider in TYPED_TOOL_FUNCTION_PROVIDERS and not (
+            self._is_claude_target(anthropic_message_request["model"], custom_llm_provider)
+        )
+        request_tools: Final = _request_tools(anthropic_message_request)
+        unsupported_tools: Final = unsupported_typed_tools(request_tools) if typed_tools_as_functions else ()
+        if unsupported_tools and not drop_params:
+            raise _unsupported_typed_tools_error(anthropic_message_request["model"], unsupported_tools)
         tool_name_mapping = self._translate_tools_to_openai(
             anthropic_message_request=anthropic_message_request,
             new_kwargs=new_kwargs,
@@ -1848,7 +1916,12 @@ class LiteLLMAnthropicMessagesAdapter:
                 deployment_model_info, custom_llm_provider, anthropic_message_request["model"], api_base
             )
             == "passthrough",
+            typed_tools_as_functions=typed_tools_as_functions,
         )
+        if typed_tools_as_functions and not _keeps_chat_tool_choice(
+            anthropic_message_request, new_kwargs, request_tools
+        ):
+            del new_kwargs["tool_choice"]
         ## CONVERT THINKING
         self._translate_thinking_to_openai(
             anthropic_message_request=anthropic_message_request,

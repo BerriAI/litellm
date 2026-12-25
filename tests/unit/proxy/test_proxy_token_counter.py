@@ -10998,10 +10998,15 @@ async def test_azure_responses_count_estimates_the_instructions_generation_sends
 
 
 @pytest.mark.asyncio
-async def test_azure_responses_bridge_counts_a_typed_tool_with_the_schema_inference_sends_and_leaves_out_a_dropped_one(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("model", "model_info"),
+    [("azure/gpt-5.1-codex-2025-11-13", {"deferred_tools": "native"}), ("azure/gpt-4o", {})],
+    ids=["messages_to_responses_bridge", "messages_to_chat_bridge"],
+)
+async def test_azure_counts_a_typed_tool_with_the_schema_inference_sends_and_leaves_out_a_dropped_one(
+    monkeypatch: pytest.MonkeyPatch, model: str, model_info: Mapping[str, object]
 ) -> None:
-    deployment: Final = _azure_deployment("azure/gpt-5.1-codex-2025-11-13", {"deferred_tools": "native"})
+    deployment: Final = _azure_deployment(model, model_info)
     bash: Final = {"type": "bash_20250124", "name": "bash"}
     sent: Final = LiteLLMAnthropicToResponsesAPIAdapter().translate_tools_to_responses_api([bash])[0]
     same_schema: Final = {"name": "bash", "description": sent["description"], "input_schema": sent["parameters"]}

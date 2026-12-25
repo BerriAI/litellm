@@ -1,12 +1,11 @@
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import Final, TypeAlias
 
-_TYPED_TOOL: Final = re.compile(r"(?P<family>[a-z_]+?)_(?P<version>\d{8})")
-_HANDLED_ON_THEIR_OWN_PATH: Final = frozenset(
-    {"web_search", "tool_search_tool_regex", "tool_search_tool_bm25", "advisor"}
-)
+_TYPED_TOOL: Final = re.compile(r"(?P<family>[a-z0-9_]+?)_(?P<version>\d{8})")
+_HANDLED_ON_THEIR_OWN_PATH: Final = frozenset({"web_search", "advisor"})
 _TEXT_EDITOR_INSERT_TEXT_SINCE: Final = "20250429"
 _COMPUTER_MODIFIERS_SINCE: Final = "20250124"
 _COMPUTER_ZOOM_SINCE: Final = "20251124"
@@ -34,18 +33,32 @@ _COMPUTER_ACTIONS_20250124: Final = (
 _COMPUTER_ACTIONS_20251124: Final = (*_COMPUTER_ACTIONS_20250124, "zoom")
 
 
+TYPED_TOOL_FUNCTION_PROVIDERS: Final = frozenset({"openai", "azure"})
+
+
 @dataclass(frozen=True, slots=True)
 class SchemaTool:
-    function: Mapping[str, object]
+    name: str
+    description: str
+    parameters: Mapping[str, object]
+
+    def responses_function(self) -> dict[str, object]:  # mutable-ok: API tool payload
+        return {
+            "type": "function",
+            "name": self.name,
+            "strict": False,
+            "description": self.description,
+            "parameters": dict(self.parameters),
+        }
 
 
 @dataclass(frozen=True, slots=True)
-class NoResponsesEquivalent:
+class NoOpenAIEquivalent:
     name: str
     description: str
 
 
-TypedTool: TypeAlias = SchemaTool | NoResponsesEquivalent
+TypedTool: TypeAlias = SchemaTool | NoOpenAIEquivalent
 
 
 def _string(description: str) -> Mapping[str, object]:
@@ -72,13 +85,9 @@ def _enum(values: Sequence[str]) -> Mapping[str, object]:
 
 def _function(name: str, description: str, properties: Mapping[str, object], required: Sequence[str]) -> SchemaTool:
     return SchemaTool(
-        function={
-            "type": "function",
-            "name": name,
-            "strict": False,
-            "description": description,
-            "parameters": {"type": "object", "properties": dict(properties), "required": list(required)},
-        }
+        name=name,
+        description=description,
+        parameters={"type": "object", "properties": dict(properties), "required": list(required)},
     )
 
 
@@ -206,7 +215,7 @@ def typed_tool(tool: Mapping[str, object]) -> TypedTool | None:
         case "computer":
             return _computer(name, version, tool)
         case _:
-            return NoResponsesEquivalent(
+            return NoOpenAIEquivalent(
                 name=name, description=f"the {versioned.string} tool{f' {name!r}' if name else ''}"
             )
 
@@ -220,19 +229,42 @@ def strict_unsupported(tool: Mapping[str, object]) -> tuple[str, ...]:
 
 def _as_sent(tool: Mapping[str, object]) -> Mapping[str, object] | None:
     match typed_tool(tool):
-        case SchemaTool(function=function):
-            return {
-                "name": function["name"],
-                "description": function["description"],
-                "input_schema": function["parameters"],
-            }
-        case NoResponsesEquivalent():
+        case SchemaTool(name=name, description=description, parameters=parameters):
+            return {"name": name, "description": description, "input_schema": parameters}
+        case NoOpenAIEquivalent():
             return None
         case None:
             return tool
 
 
-def tools_as_responses_route_sends(tools: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    """The Anthropic tools a Responses-route request carries, each typed tool in the schema form inference sends it
+def tools_as_openai_sends(tools: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
+    """The Anthropic tools an OpenAI-bound request carries, each typed tool in the schema form inference sends it
     and every tool it drops left out, so a local token estimate counts what inference bills."""
     return tuple(sent for sent in map(_as_sent, tools) if sent is not None)
+
+
+def without_openai_equivalent(tools: Iterable[Mapping[str, object]]) -> tuple[NoOpenAIEquivalent, ...]:
+    return tuple(typed for typed in map(typed_tool, tools) if isinstance(typed, NoOpenAIEquivalent))
+
+
+def has_openai_equivalent(tool: Mapping[str, object]) -> bool:
+    return not isinstance(typed_tool(tool), NoOpenAIEquivalent)
+
+
+def unsupported_typed_tools(tools: Sequence[Mapping[str, object]]) -> tuple[str, ...]:
+    return (
+        *(tool.description for tool in without_openai_equivalent(tools)),
+        *chain.from_iterable(map(strict_unsupported, tools)),
+    )
+
+
+def sends_tool_choice(
+    tool_choice: Mapping[str, object], dropped: Sequence[NoOpenAIEquivalent], sends_tools: bool
+) -> bool:
+    """Once ``drop_params`` drops a tool OpenAI has no equivalent for, a ``tool_choice`` forcing it, or any
+    ``tool_choice`` left with no tools to pick from, would make OpenAI refuse the request."""
+    if not dropped:
+        return True
+    if not sends_tools:
+        return False
+    return tool_choice.get("type") != "tool" or tool_choice.get("name") not in {tool.name for tool in dropped}

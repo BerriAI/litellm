@@ -93,7 +93,14 @@ from litellm.types.llms.openai import (
     ResponsesAPIResponse,
 )
 
-from .typed_tools import NoResponsesEquivalent, SchemaTool, strict_unsupported, typed_tool
+from ..typed_tools import (
+    SchemaTool,
+    has_openai_equivalent,
+    sends_tool_choice,
+    typed_tool,
+    unsupported_typed_tools,
+    without_openai_equivalent,
+)
 
 REASONING_SUMMARY_PART_SEPARATOR: Final = "\n\n"
 RESPONSES_INCLUDE_ENCRYPTED_REASONING: Final = "reasoning.encrypted_content"
@@ -262,24 +269,8 @@ def _is_mcp_toolset(tool: Mapping[str, object]) -> bool:
     return tool.get("type") == _MCP_TOOLSET_TYPE
 
 
-def _no_responses_equivalent(tools: Iterable[Mapping[str, object]]) -> tuple[NoResponsesEquivalent, ...]:
-    return tuple(typed for typed in map(typed_tool, tools) if isinstance(typed, NoResponsesEquivalent))
-
-
 def _becomes_a_responses_tool(tool: Mapping[str, object]) -> bool:
-    return not _is_mcp_toolset(tool) and not isinstance(typed_tool(tool), NoResponsesEquivalent)
-
-
-def _sends_tool_choice(
-    tool_choice: Mapping[str, object], dropped: Sequence[NoResponsesEquivalent], sends_tools: bool
-) -> bool:
-    """Once ``drop_params`` drops a tool the Responses API has no equivalent for, a ``tool_choice`` forcing it, or
-    any ``tool_choice`` left with no tools to pick from, would make OpenAI refuse the request."""
-    if not dropped:
-        return True
-    if not sends_tools:
-        return False
-    return tool_choice.get("type") != "tool" or tool_choice.get("name") not in {tool.name for tool in dropped}
+    return not _is_mcp_toolset(tool) and has_openai_equivalent(tool)
 
 
 def _requested_mcp_servers(request: AnthropicMessagesRequest) -> Sequence[object]:
@@ -1137,7 +1128,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
             return {"type": "clock"}
         typed: Final = typed_tool(tool_dict)
         if isinstance(typed, SchemaTool):
-            return with_prompt_cache_breakpoint(dict(typed.function), tool_dict.get("prompt_cache_breakpoint"))
+            return with_prompt_cache_breakpoint(typed.responses_function(), tool_dict.get("prompt_cache_breakpoint"))
         tool_name: Final = tool_dict.get("name", "")
         # Responses turns strict mode on when `strict` is omitted, silently rewriting
         # `required` to every property. Anthropic tools are non-strict unless asked.
@@ -1210,8 +1201,7 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         return _Translation(
             fields={**({"tools": list(responses_tools)} if responses_tools else {}), **max_tool_calls.fields},
             unsupported=(
-                *(tool.description for tool in _no_responses_equivalent(tools)),
-                *chain.from_iterable(map(strict_unsupported, tools)),
+                *unsupported_typed_tools(tools),
                 *chain.from_iterable(_allowed_callers_unsupported(tool) for tool in tools),
                 *chain.from_iterable(server.unsupported for server in mcp_servers),
                 *_toolsets_naming_no_server(tools, requested_servers),
@@ -1530,9 +1520,9 @@ class LiteLLMAnthropicToResponsesAPIAdapter:
         if tool_choice:
             requested_choice: Final = cast(AnthropicMessagesToolChoice, tool_choice)
             responses_tool_choice: Final = self.translate_tool_choice_to_responses_api(requested_choice, request_tools)
-            if _sends_tool_choice(
+            if sends_tool_choice(
                 requested_choice,
-                _no_responses_equivalent(request_tools),
+                without_openai_equivalent(request_tools),
                 sends_tools="tools" in tool_translation.fields,
             ):
                 responses_kwargs["tool_choice"] = responses_tool_choice
