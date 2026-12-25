@@ -8,7 +8,7 @@ import pytest
 from openai.types.completion import Completion
 
 import litellm
-from litellm.exceptions import APIConnectionError
+from litellm.exceptions import APIConnectionError, MidStreamFallbackError
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.main import _async_streaming
@@ -126,7 +126,7 @@ def _completion_chunk(text: str, finish_reason: str | None, **choice_extras: obj
     )
 
 
-def _text_completion_stream(upstream: Sequence[Completion]) -> list[TextCompletionResponse]:
+def _text_completion_frames(upstream: Sequence[Completion]) -> TextCompletionStreamWrapper:
     logging_obj: Final = Logging(
         model="m",
         messages=[{"role": "user", "content": "1, 2, 3, 4"}],
@@ -142,7 +142,11 @@ def _text_completion_stream(upstream: Sequence[Completion]) -> list[TextCompleti
         custom_llm_provider="text-completion-openai",
         logging_obj=logging_obj,
     )
-    return list(TextCompletionStreamWrapper(completion_stream=chat_stream, model="m"))
+    return TextCompletionStreamWrapper(completion_stream=chat_stream, model="m")
+
+
+def _text_completion_stream(upstream: Sequence[Completion]) -> list[TextCompletionResponse]:
+    return list(_text_completion_frames(upstream))
 
 
 @pytest.mark.parametrize("final_text", [", 5, 6", ""], ids=["text-then-finish", "finish-only"])
@@ -349,6 +353,26 @@ def test_text_completion_stream_relays_vllm_prompt_token_ids_but_holds_back_toke
         if choice.get("prompt_token_ids") is not None
     ) == list(expected)
     assert [choice.get("token_ids") for choice in choices if choice.get("token_ids") is not None] == []
+    assert all(choice.get("text") for choice in choices if choice.get("prompt_token_ids") is not None)
+
+
+def _rejects_a_two(text: str) -> bool:
+    return "2" not in text
+
+
+def test_text_completion_stream_sends_nothing_before_a_post_call_rule_rejects_its_first_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "post_call_rules", [_rejects_a_two])
+    frames: Final = _text_completion_frames(
+        (
+            _completion_chunk("", None, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[11]),
+            _completion_chunk(" 2", "stop", prompt_token_ids=None, token_ids=[17]),
+        )
+    )
+
+    with pytest.raises(MidStreamFallbackError, match="post-call-rule"):
+        next(frames)
 
 
 @pytest.mark.parametrize(

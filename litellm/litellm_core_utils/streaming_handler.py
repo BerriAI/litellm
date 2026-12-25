@@ -1943,6 +1943,11 @@ class CustomStreamWrapper:
             return model_response
         elif self._has_special_delta_content(model_response):
             return self._handle_special_delta_content(model_response)
+        elif chunk_choice_fields and litellm.post_call_rules:
+            self.carried_chunk_choice_fields = MappingProxyType(
+                {**self.carried_chunk_choice_fields, _response_choice_index(response_obj): chunk_choice_fields}
+            )
+            return self._batched_sibling_chunk(model_response, response_obj)
         elif chunk_choice_fields:
             choice_fields_chunk: Final = _choice_fields_chunk(
                 model_response, _response_choice_index(response_obj), chunk_choice_fields
