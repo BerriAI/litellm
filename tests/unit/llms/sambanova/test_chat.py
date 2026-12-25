@@ -4,6 +4,7 @@ Unit tests for SambaNova chat message transformation
 
 import asyncio
 import importlib
+import logging
 from typing import Final
 
 import pytest
@@ -15,6 +16,31 @@ from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outco
 
 def _image(image_url: object) -> dict[str, object]:
     return {"type": "image_url", "image_url": image_url}
+
+
+_TEXT_PART: Final = {"type": "text", "text": "Compare these images."}
+_ACCEPTED_IMAGE: Final = _image({"url": "data:image/png;base64,aGVsbG8="})
+_UNACCEPTED_IMAGES: Final = [
+    _image({"url": "https://example.test/chart.png"}),
+    _image("data:image/gif;base64,aGVsbG8="),
+    _image(None),
+    {"type": "image_url"},
+]
+
+
+def _mixed_image_message(unaccepted_image: dict[str, object], unaccepted_first: bool) -> dict[str, object]:
+    images: Final = [unaccepted_image, _ACCEPTED_IMAGE] if unaccepted_first else [_ACCEPTED_IMAGE, unaccepted_image]
+    return {"role": "user", "content": [_TEXT_PART, *images]}
+
+
+def _sambanova_request(message: dict[str, object], drop_params: bool) -> dict[str, object]:
+    return SambanovaConfig().transform_request(
+        model="gemma-4-31B-it",
+        messages=[message],
+        optional_params={},
+        litellm_params={"drop_params": drop_params},
+        headers={},
+    )
 
 
 class TestSambanovaContentListHandling:
@@ -136,37 +162,45 @@ class TestSambanovaContentListHandling:
             },
         ]
 
-    @pytest.mark.parametrize("is_async", [False, True])
-    @pytest.mark.parametrize(
-        "unaccepted_image",
-        [
-            _image({"url": "https://example.test/chart.png"}),
-            _image("data:image/gif;base64,aGVsbG8="),
-            _image(None),
-            {"type": "image_url"},
-        ],
-    )
+    @pytest.mark.parametrize("unaccepted_image", _UNACCEPTED_IMAGES)
     @pytest.mark.parametrize("unaccepted_first", [False, True])
-    def test_accepted_images_are_still_sent_next_to_an_image_sambanova_does_not_accept(
-        self, is_async: bool, unaccepted_image: dict[str, object], unaccepted_first: bool
+    def test_an_image_sambanova_does_not_accept_next_to_an_accepted_one_is_refused(
+        self, unaccepted_image: dict[str, object], unaccepted_first: bool
     ):
-        text_part: Final = {"type": "text", "text": "Compare these images."}
-        accepted_image: Final = _image({"url": "data:image/png;base64,aGVsbG8="})
-        images: Final = [unaccepted_image, accepted_image] if unaccepted_first else [accepted_image, unaccepted_image]
+        with pytest.raises(litellm.BadRequestError, match="1 other image"):
+            _sambanova_request(_mixed_image_message(unaccepted_image, unaccepted_first), drop_params=False)
 
-        transformed: Final = SambanovaConfig().transform_messages(
-            messages=[{"role": "user", "content": [text_part, *images]}],
-            model="sambanova/gemma-4-31B-it",
-            is_async=is_async,
+    @pytest.mark.parametrize("unaccepted_image", _UNACCEPTED_IMAGES)
+    @pytest.mark.parametrize("unaccepted_first", [False, True])
+    def test_accepted_images_are_still_sent_when_drop_params_removes_the_image_sambanova_does_not_accept(
+        self, unaccepted_image: dict[str, object], unaccepted_first: bool, caplog: pytest.LogCaptureFixture
+    ):
+        with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            request: Final = _sambanova_request(
+                _mixed_image_message(unaccepted_image, unaccepted_first), drop_params=True
+            )
+
+        assert request["messages"] == [{"role": "user", "content": [_TEXT_PART, _ACCEPTED_IMAGE]}]
+        assert [r.getMessage() for r in caplog.records if "Dropping 1 other image part(s)" in r.getMessage()]
+
+    @pytest.mark.parametrize("drop_params", [False, True])
+    @pytest.mark.parametrize("unaccepted_image", _UNACCEPTED_IMAGES)
+    def test_a_message_whose_only_images_are_not_accepted_is_still_sent_as_a_string(
+        self, drop_params: bool, unaccepted_image: dict[str, object]
+    ):
+        request: Final = _sambanova_request(
+            {"role": "user", "content": [_TEXT_PART, unaccepted_image]}, drop_params=drop_params
         )
-        transformed_messages: Final = asyncio.run(transformed) if is_async else transformed
 
-        assert transformed_messages == [{"role": "user", "content": [text_part, accepted_image]}]
+        assert request["messages"] == [{"role": "user", "content": "Compare these images."}]
 
     @pytest.mark.parametrize("is_async", [False, True])
     @pytest.mark.parametrize("media_type", ["image/PNG", "image/Jpeg", "image/JPG", "image/WEBP"])
     def test_accepted_image_subtype_matches_in_any_letter_case(self, is_async: bool, media_type: str):
-        content: Final = [{"type": "text", "text": "What is this?"}, _image({"url": f"data:{media_type};base64,aGVsbG8="})]
+        content: Final = [
+            {"type": "text", "text": "What is this?"},
+            _image({"url": f"data:{media_type};base64,aGVsbG8="}),
+        ]
 
         transformed: Final = SambanovaConfig().transform_messages(
             messages=[{"role": "user", "content": content}], model="sambanova/gemma-4-31B-it", is_async=is_async
