@@ -16197,17 +16197,11 @@ async def _route_realtime_websocket_session(
             route_type="_arealtime",
         )
     except Exception as e:
-        if sideband_call_id is None and live_attach is None:
-            verbose_proxy_logger.exception("Realtime pre-call error")
-        else:
-            verbose_proxy_logger.warning("The proxy's sideband was not admitted to its call: %s", e)
-        await _reject_realtime_session(
+        await _reject_realtime_pre_call_failure(
             websocket,
             user_api_key_dict,
-            code=1011,
-            reason="Pre-call error",
-            error_message=str(e),
-            error_code=None if sideband_call_id is None and live_attach is None else SESSION_NOT_ADMITTED_CODE,
+            e,
+            proxy_sideband=sideband_call_id is not None or live_attach is not None,
         )
         return
     except BaseException:
@@ -16242,7 +16236,10 @@ async def _route_realtime_websocket_session(
         try:
             await websocket.close(
                 code=status.WS_1008_POLICY_VIOLATION if refused else status.WS_1011_INTERNAL_ERROR,
-                reason=websocket_close_reason(redacted_error, fallback="Internal server error"),
+                reason=websocket_close_reason(
+                    e.close_reason if isinstance(e, UnloadedCredentialError) else redacted_error,
+                    fallback="Internal server error",
+                ),
             )
         except Exception:  # noqa: BLE001  # the lower layer may have closed the socket already; closing twice is not an error
             verbose_proxy_logger.debug("Could not close realtime client websocket; it is already gone")
@@ -16251,6 +16248,30 @@ async def _route_realtime_websocket_session(
             await _release_realtime_budget_reservation(user_api_key_dict)
             if not litellm_logging_obj.model_call_details.get(REALTIME_SESSION_FAILURE_LOGGED_KEY):
                 await _release_realtime_max_parallel_slot(user_api_key_dict)
+
+
+async def _reject_realtime_pre_call_failure(
+    websocket: WebSocket,
+    user_api_key_dict: UserAPIKeyAuth,
+    error: Exception,
+    proxy_sideband: bool,
+) -> None:
+    refused: Final = error if isinstance(error, UnloadedCredentialError) else None
+    if proxy_sideband:
+        verbose_proxy_logger.warning("The proxy's sideband was not admitted to its call: %s", error)
+    elif refused is None:
+        verbose_proxy_logger.exception("Realtime pre-call error")
+    await _reject_realtime_session(
+        websocket,
+        user_api_key_dict,
+        code=status.WS_1011_INTERNAL_ERROR if refused is None else status.WS_1008_POLICY_VIOLATION,
+        reason="Pre-call error"
+        if refused is None
+        else websocket_close_reason(refused.close_reason, fallback="Pre-call error"),
+        error_message=str(error),
+        error_type="guardrail_error" if refused is None else "invalid_request_error",
+        error_code=SESSION_NOT_ADMITTED_CODE if proxy_sideband else None,
+    )
 
 
 async def _reject_invalid_live_session_start(

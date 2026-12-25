@@ -984,41 +984,60 @@ async def test_realtime_websocket_phase2_failure_sends_error_event_and_reasoned_
 
 
 @pytest.mark.asyncio
-async def test_realtime_websocket_on_an_unloaded_credential_names_it_as_a_client_error():
+@pytest.mark.parametrize(
+    ("credential_name", "deployment_params", "team_metadata"),
+    [
+        pytest.param(
+            "rt-deployment-gone",
+            {"model": "openai/gpt-realtime", "litellm_credential_name": "rt-deployment-gone"},
+            None,
+            id="deployment",
+        ),
+        pytest.param(
+            "rt-team-gone",
+            {"model": "openai/gpt-realtime", "api_key": "deployment-own-key"},
+            {"model_config": {"gpt-realtime": {"openai": {"litellm_credentials": "rt-team-gone"}}}},
+            id="team-model-config",
+        ),
+    ],
+)
+async def test_realtime_websocket_on_an_unloaded_credential_names_it_as_a_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+    credential_name: str,
+    deployment_params: Mapping[str, str],
+    team_metadata: Mapping[str, object] | None,
+) -> None:
     from litellm.proxy import proxy_server
-    from litellm.utils import unloaded_credential_error
 
-    events = []
-    websocket = MagicMock()
+    model_list: Final = [  # mutable-ok: Router takes a list of deployments
+        {"model_name": "gpt-realtime", "litellm_params": dict(deployment_params)}
+    ]
+    monkeypatch.setattr(litellm, "enable_model_config_credential_overrides", True)
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=model_list))
+    monkeypatch.setattr(proxy_server, "llm_model_list", model_list)
+    events: Final[list[tuple[str, object]]] = []  # mutable-ok: records what the client socket was sent, in order
+    websocket: Final = MagicMock()
     websocket.headers = {}
     websocket.scope = {"headers": []}
     websocket.accept = AsyncMock()
     websocket.send_text = AsyncMock(side_effect=lambda payload: events.append(("send_text", payload)))
     websocket.close = AsyncMock(side_effect=lambda **kwargs: events.append(("close", kwargs)))
-    mock_processor = MagicMock()
-    mock_processor.common_processing_pre_call_logic = AsyncMock(
-        return_value=({"model": "gpt-realtime"}, MagicMock())
+
+    await proxy_server.realtime_websocket_endpoint(
+        websocket=websocket,
+        model="gpt-realtime",
+        intent=None,
+        guardrails=None,
+        user_api_key_dict=UserAPIKeyAuth(models=["*"], team_metadata=dict(team_metadata or {})),
     )
-    refusal = unloaded_credential_error({"litellm_credential_name": "rt-nocred", "model": "openai/gpt-realtime"})
 
-    with (
-        patch("litellm.proxy.proxy_server.can_key_call_resolved_model", new=AsyncMock(return_value=None)),
-        patch("litellm.proxy.proxy_server.ProxyBaseLLMRequestProcessing", return_value=mock_processor),
-        patch("litellm.proxy.proxy_server.route_request", new=AsyncMock(side_effect=refusal)),
-    ):
-        await proxy_server.realtime_websocket_endpoint(
-            websocket=websocket,
-            model="gpt-realtime",
-            intent=None,
-            guardrails=None,
-            user_api_key_dict=UserAPIKeyAuth(models=["*"]),
-        )
-
-    error_event = json.loads(events[0][1])
-    close_kwargs = events[1][1]
+    assert [name for name, _ in events] == ["send_text", "close"]
+    error_event: Final = json.loads(str(events[0][1]))
+    close_kwargs: Final = events[1][1]
+    assert isinstance(close_kwargs, dict)
     assert (error_event["error"]["type"], close_kwargs["code"]) == ("invalid_request_error", 1008)
-    assert "rt-nocred" in error_event["error"]["message"]
-    assert "rt-nocred" in close_kwargs["reason"]
+    assert credential_name in error_event["error"]["message"]
+    assert close_kwargs["reason"] == f"No credential named {credential_name!r} is loaded"
 
 
 @pytest.mark.asyncio

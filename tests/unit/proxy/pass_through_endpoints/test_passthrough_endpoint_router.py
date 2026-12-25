@@ -191,6 +191,22 @@ def test_missing_credential_on_another_provider_keeps_the_env_key(monkeypatch):
     )
 
 
+def test_a_missing_credential_on_another_region_keeps_this_regions_env_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _flagged_deployment(
+                "assemblyai/best", litellm_credential_name="cred_deleted", api_base="https://api.eu.assemblyai.com"
+            )
+        ]
+    )
+    passthrough_router: Final = _passthrough_router(llm_router)
+    monkeypatch.setenv("ASSEMBLYAI_API_KEY", "assemblyai-env-key")
+
+    assert passthrough_router.get_credentials(custom_llm_provider="assemblyai", region_name=None) == "assemblyai-env-key"
+    with pytest.raises(UnloadedCredentialError, match="cred_deleted"):
+        passthrough_router.get_credentials(custom_llm_provider="assemblyai", region_name="eu")
+
+
 def test_deployment_for_other_provider_does_not_match():
     llm_router = litellm.Router(
         model_list=[_flagged_deployment("anthropic/claude-sonnet-4-5", api_key="sk-ant-inline")]
@@ -377,7 +393,50 @@ def test_a_vertex_project_known_only_from_a_deleted_credential_refuses_its_stale
 
     with pytest.raises(UnloadedCredentialError, match="cred_gone"):
         passthrough_router.get_vertex_credentials(project_id="proj-db", location="global")
-    assert passthrough_router.get_vertex_credentials(project_id="proj-other", location="global") is None
+
+
+def test_a_vertex_deployment_whose_project_lived_in_its_deleted_credential_refuses_the_default_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "credential_list", [])
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _vertex_deployment("gemini-pt", "vertex_ai/gemini-3.8-flash", litellm_credential_name="cred_gone")
+        ]
+    )
+    passthrough_router: Final = _passthrough_router(llm_router)
+    passthrough_router.set_default_vertex_config(
+        {"vertex_project": "proxy-default-proj", "vertex_location": "global", "vertex_credentials": "{}"}
+    )
+
+    with pytest.raises(UnloadedCredentialError, match="cred_gone"):
+        passthrough_router.get_vertex_credentials(project_id="proj-db", location="global")
+
+
+def test_a_missing_credential_on_a_vertex_deployment_pinned_to_another_project_keeps_the_default_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "credential_list", [])
+    llm_router: Final = litellm.Router(
+        model_list=[
+            _vertex_deployment(
+                "gemini-pt",
+                "vertex_ai/gemini-3.8-flash",
+                litellm_credential_name="cred_gone",
+                vertex_project="proj-pinned",
+                vertex_location="global",
+            )
+        ]
+    )
+    passthrough_router: Final = _passthrough_router(llm_router)
+    passthrough_router.set_default_vertex_config(
+        {"vertex_project": "proxy-default-proj", "vertex_location": "global", "vertex_credentials": "{}"}
+    )
+
+    resolved: Final = passthrough_router.get_vertex_credentials(project_id="proj-other", location="global")
+
+    assert resolved is not None
+    assert resolved.vertex_project == "proxy-default-proj"
 
 
 def test_a_vertex_project_served_by_a_loaded_deployment_ignores_a_sibling_naming_a_missing_credential():

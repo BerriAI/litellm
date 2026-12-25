@@ -24,6 +24,7 @@ from typing_extensions import TypedDict
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, LITELLM_PROXY_ADMIN_NAME
+from litellm.exceptions import UnloadedCredentialError
 from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook import (
     LiteLLM_ManagedVectorStore,
 )
@@ -1037,7 +1038,7 @@ async def rag_ingest(
     except Exception as e:
         verbose_proxy_logger.exception("RAG Ingest failed: %s", e)
         raise HTTPException(
-            status_code=_upstream_status_code(e),
+            status_code=400 if isinstance(e, UnloadedCredentialError) else 500,
             detail={"error": str(e)},
         )
 

@@ -2279,6 +2279,30 @@ def test_rag_ingest_naming_an_unloaded_credential_answers_400_naming_it(client_i
     assert upstream.calls.call_count == 0
 
 
+def test_rag_ingest_keeps_answering_500_when_the_embedding_provider_rejects_its_key(client_internal_user) -> None:
+    with (
+        patch(  # test-quality-ok: the provider's rejection is the outside event this test starts from
+            "litellm.proxy.rag_endpoints.endpoints.litellm.aingest",
+            new=AsyncMock(
+                side_effect=litellm.AuthenticationError(
+                    message="provider rejected the key", llm_provider="openai", model="text-embedding-3-small"
+                )
+            ),
+        ),
+        patch("litellm.vector_store_registry", None),  # test-quality-ok: proxy module global, no injection seam
+        patch(
+            "litellm.proxy.proxy_server.prisma_client", None
+        ),  # test-quality-ok: proxy module global, no injection seam
+    ):
+        response: Final = client_internal_user.post(
+            "/v1/rag/ingest",
+            **_ingest_form({"custom_llm_provider": "openai"}),
+        )
+
+    assert response.status_code == 500, response.text
+    assert "provider rejected the key" in response.json()["detail"]["error"]
+
+
 def test_rag_query_stream_returns_event_stream(client_internal_user):
     """
     A stream=true /v1/rag/query must return an SSE response. Returning the raw

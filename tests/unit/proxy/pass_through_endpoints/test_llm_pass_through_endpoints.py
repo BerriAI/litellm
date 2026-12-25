@@ -7402,13 +7402,13 @@ class TestVertexAILiveWebsocketPassthrough:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("query", [{"model": "gemini-live"}, {}])
     async def test_a_live_session_on_a_deployment_naming_a_missing_credential_closes_naming_it(
-        self, monkeypatch, query
-    ):
+        self, monkeypatch: pytest.MonkeyPatch, query: Mapping[str, str]
+    ) -> None:
         from litellm.proxy.pass_through_endpoints import (
             llm_passthrough_endpoints as passthrough_module,
         )
 
-        llm_router = litellm.Router(
+        llm_router: Final = litellm.Router(
             model_list=[
                 {
                     "model_name": "gemini-live",
@@ -7424,9 +7424,9 @@ class TestVertexAILiveWebsocketPassthrough:
         monkeypatch.setattr(litellm, "credential_list", [])
         monkeypatch.setattr(passthrough_module.passthrough_endpoint_router, "default_vertex_config", None)
         self._clear_vertex_env(monkeypatch)
-        websocket = self._websocket()
-        ensure_token = AsyncMock(return_value=("token-abc", "proj-env"))
-        ws_passthrough = AsyncMock()
+        websocket: Final = self._websocket()
+        ensure_token: Final = AsyncMock(return_value=("token-abc", "proj-env"))
+        ws_passthrough: Final = AsyncMock()
 
         with (
             patch.object(passthrough_module.vertex_llm_base, "ensure_access_token_async", ensure_token),
@@ -7438,10 +7438,9 @@ class TestVertexAILiveWebsocketPassthrough:
                 **query,
             )
 
-        close_kwargs = websocket.close.await_args.kwargs
+        close_kwargs: Final = websocket.close.await_args.kwargs
         assert close_kwargs["code"] == 1008
-        assert "No credential named 'vertex-cred-gone' is loaded" in close_kwargs["reason"]
-        assert len(close_kwargs["reason"].encode("utf-8")) <= 123
+        assert close_kwargs["reason"] == "No credential named 'vertex-cred-gone' is loaded"
         ensure_token.assert_not_awaited()
         ws_passthrough.assert_not_awaited()
 

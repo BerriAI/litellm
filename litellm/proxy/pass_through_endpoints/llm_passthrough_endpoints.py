@@ -4555,7 +4555,7 @@ async def openai_websocket_proxy_route(
             "error": {"type": "invalid_request_error", "message": str(refused)},
         }
         await websocket.send_text(json.dumps(unloaded_frame))
-        await websocket.close(code=1008, reason=truncated_close_reason(str(refused)))
+        await websocket.close(code=1008, reason=truncated_close_reason(refused.close_reason))
         return
     except (openai.OpenAIError, httpx.HTTPError, LiteLLMOpenAIError):
         verbose_proxy_logger.exception("OpenAI workload identity token exchange failed for websocket passthrough")
@@ -4642,7 +4642,7 @@ async def deepgram_listen_websocket_route(
     deepgram_api_key: Final = _deepgram_api_key_or_refusal()
     if isinstance(deepgram_api_key, UnloadedCredentialError):
         await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
-        await websocket.close(code=1008, reason=truncated_close_reason(str(deepgram_api_key)))
+        await websocket.close(code=1008, reason=truncated_close_reason(deepgram_api_key.close_reason))
         return
     if deepgram_api_key is None:
         await websocket.close(code=1011, reason=_DEEPGRAM_WS_MISSING_KEY_REASON)
@@ -4697,7 +4697,7 @@ async def deepgram_speak_websocket_route(
     deepgram_api_key: Final = _deepgram_api_key_or_refusal()
     if isinstance(deepgram_api_key, UnloadedCredentialError):
         await websocket.accept(subprotocol=_negotiated_websocket_subprotocol(websocket))
-        await websocket.close(code=1008, reason=truncated_close_reason(str(deepgram_api_key)))
+        await websocket.close(code=1008, reason=truncated_close_reason(deepgram_api_key.close_reason))
         return
     if deepgram_api_key is None:
         await websocket.close(code=1011, reason=_DEEPGRAM_WS_MISSING_KEY_REASON)
@@ -5329,7 +5329,7 @@ async def vertex_ai_live_websocket_passthrough(
         model=model,
     )
     if isinstance(live_target, UnloadedCredentialError):
-        await websocket.close(code=1008, reason=truncated_close_reason(str(live_target)))
+        await websocket.close(code=1008, reason=truncated_close_reason(live_target.close_reason))
         return
     allow_client_side_credentials: Final = _proxy_general_settings().get("allow_client_side_credentials") is True
     override_reason: Final = _live_target_override_reason(

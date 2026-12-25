@@ -890,10 +890,7 @@ def _credential_provider(kwargs: Mapping[str, object]) -> str | None:
 def unloaded_credential_error(kwargs: Mapping[str, object]) -> UnloadedCredentialError:
     model: Final = kwargs.get("model")
     return UnloadedCredentialError(
-        message=(
-            f"No credential named {kwargs.get('litellm_credential_name')!r} is loaded, so the request was not sent. "
-            "Create that credential or change the litellm_credential_name that names it."
-        ),
+        credential_name=kwargs.get("litellm_credential_name"),
         model=model if isinstance(model, str) else None,
         llm_provider=_credential_provider(kwargs),
     )

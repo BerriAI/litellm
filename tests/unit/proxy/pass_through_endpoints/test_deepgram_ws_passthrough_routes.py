@@ -3,7 +3,7 @@ target URL."""
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
 from typing import Final
@@ -697,9 +697,9 @@ def test_deepgram_speak_refuses_a_voice_the_key_is_not_allowed(query: str, monke
     ids=["listen", "speak"],
 )
 async def test_a_deepgram_session_whose_pass_through_credential_is_not_loaded_closes_naming_it(
-    serve, path, monkeypatch
-):
-    llm_router = litellm.Router(
+    serve: Callable[[_FakeWebSocket], Awaitable[_FakeRelay]], path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm_router: Final = litellm.Router(
         model_list=[
             {
                 "model_name": "nova",
@@ -714,12 +714,11 @@ async def test_a_deepgram_session_whose_pass_through_credential_is_not_loaded_cl
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
     monkeypatch.setattr(litellm, "credential_list", [])
     monkeypatch.setenv("DEEPGRAM_API_KEY", "dg-env-key")
-    websocket = _FakeWebSocket(path, "model=nova-3")
+    websocket: Final = _FakeWebSocket(path, "model=nova-3")
 
-    relay = await serve(websocket)
+    relay: Final = await serve(websocket)
 
     assert websocket.closed is not None
     assert websocket.closed[0] == 1008
-    assert "No credential named 'dg-gone' is loaded" in websocket.closed[1]
-    assert len(websocket.closed[1].encode("utf-8")) <= WEBSOCKET_CLOSE_REASON_MAX_BYTES
+    assert websocket.closed[1] == "No credential named 'dg-gone' is loaded"
     assert relay.calls == []

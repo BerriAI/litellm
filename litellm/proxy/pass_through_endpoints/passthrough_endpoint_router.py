@@ -2,6 +2,7 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlparse
 
@@ -81,9 +82,25 @@ def _is_under_api_base(called_url: str, api_base: str) -> bool:
     )
 
 
-def _get_str_value(values: dict[str, object] | None, key: str) -> str | None:
+def _get_str_value(values: Mapping[str, object] | None, key: str) -> str | None:
     value: Final = values.get(key) if values is not None else None
     return value if isinstance(value, str) else None
+
+
+def _may_target_vertex_project(
+    litellm_params: LiteLLMParamsTypedDict,
+    loaded: Mapping[str, Mapping[str, object]],
+    project_id: str,
+    location: str,
+) -> bool:
+    if _param(litellm_params, "use_in_pass_through") is not True:
+        return False
+    credential_name: Final = _param(litellm_params, "litellm_credential_name")
+    credential_values: Final = loaded.get(credential_name) if isinstance(credential_name, str) else None
+    return (
+        _get_str_value(credential_values, "vertex_project") or _param(litellm_params, "vertex_project"),
+        _get_str_value(credential_values, "vertex_location") or _param(litellm_params, "vertex_location"),
+    ) == (project_id, location)
 
 
 def _credential_identity(credentials: VERTEX_CREDENTIALS_TYPES | None) -> str | None:
@@ -146,7 +163,9 @@ class PassthroughEndpointRouter:
         )
         if deployment_credentials is not None:
             return _resolve_oidc_reference(deployment_credentials.api_key)
-        self._refuse_unloaded_credential(custom_llm_provider=custom_llm_provider, include_team_deployments=True)
+        self._refuse_unloaded_credential(
+            custom_llm_provider=custom_llm_provider, region_name=region_name, include_team_deployments=True
+        )
         verbose_router_logger.debug(
             "No pass-through deployment credentials found for %s, looking for env variable", custom_llm_provider
         )
@@ -162,7 +181,9 @@ class PassthroughEndpointRouter:
             include_team_deployments=False,
         )
         if deployment_credentials is None:
-            self._refuse_unloaded_credential(custom_llm_provider=custom_llm_provider, include_team_deployments=False)
+            self._refuse_unloaded_credential(
+                custom_llm_provider=custom_llm_provider, region_name=None, include_team_deployments=False
+            )
         api_key: Final = _resolve_oidc_reference(
             deployment_credentials.api_key
             if deployment_credentials is not None
@@ -184,7 +205,9 @@ class PassthroughEndpointRouter:
             include_team_deployments=False,
         )
         if deployment_credentials is None:
-            self._refuse_unloaded_credential(custom_llm_provider=custom_llm_provider, include_team_deployments=False)
+            self._refuse_unloaded_credential(
+                custom_llm_provider=custom_llm_provider, region_name=None, include_team_deployments=False
+            )
             return None
         api_key: Final = _resolve_oidc_reference(deployment_credentials.api_key)
         if not api_key:
@@ -236,17 +259,31 @@ class PassthroughEndpointRouter:
             None,
         )
 
-    def _refuse_unloaded_credential(self, custom_llm_provider: str, include_team_deployments: bool) -> None:
+    def _refuse_unloaded_credential(
+        self, custom_llm_provider: str, region_name: str | None, include_team_deployments: bool
+    ) -> None:
         unloaded: Final = next(
             (
                 deployment["litellm_params"]
                 for deployment in self._pass_through_deployments(include_team_deployments)
                 if self._names_unloaded_pass_through_credential(deployment["litellm_params"], custom_llm_provider)
+                and self._serves_region(deployment["litellm_params"], custom_llm_provider, region_name)
             ),
             None,
         )
         if unloaded is not None:
             raise unloaded_credential_error(unloaded)
+
+    def _serves_region(
+        self, litellm_params: LiteLLMParamsTypedDict, custom_llm_provider: str, region_name: str | None
+    ) -> bool:
+        api_base: Final = _param(litellm_params, "api_base")
+        return (
+            self._get_region_name_from_api_base(
+                custom_llm_provider=custom_llm_provider, api_base=api_base if isinstance(api_base, str) else None
+            )
+            == region_name
+        )
 
     def _names_unloaded_pass_through_credential(
         self, litellm_params: LiteLLMParamsTypedDict, custom_llm_provider: str
@@ -258,22 +295,22 @@ class PassthroughEndpointRouter:
         )
 
     def _names_unloaded_vertex_target(
-        self,
-        litellm_params: LiteLLMParamsTypedDict,
-        target: tuple[tuple[str, str | None], ...],
-        registered: bool,
+        self, litellm_params: LiteLLMParamsTypedDict, target: tuple[tuple[str, str | None], ...]
     ) -> bool:
         return all(
-            _param(litellm_params, key) == wanted or (registered and _param(litellm_params, key) is None)
-            for key, wanted in target
+            _param(litellm_params, key) in (wanted, None) for key, wanted in target
         ) and self._names_unloaded_pass_through_credential(litellm_params, "vertex_ai")
 
     def _live_vertex_credentials(self, project_id: str, location: str) -> VertexPassThroughCredentials | None:
+        loaded: Final = MappingProxyType(
+            {credential.credential_name: credential.credential_values for credential in litellm.credential_list}
+        )
         return next(
             (
                 credentials
                 for deployment in reversed(self._pass_through_deployments(include_team_deployments=True))
-                if (credentials := self._resolve_vertex_deployment_credentials(deployment["litellm_params"]))
+                if _may_target_vertex_project(deployment["litellm_params"], loaded, project_id, location)
+                and (credentials := self._resolve_vertex_deployment_credentials(deployment["litellm_params"]))
                 is not None
                 and (credentials.vertex_project, credentials.vertex_location) == (project_id, location)
             ),
@@ -542,13 +579,12 @@ class PassthroughEndpointRouter:
         live: Final = self._live_vertex_credentials(project_id, location)
         if live is not None:
             return live
-        registered: Final = deployment_key in self.deployment_key_to_vertex_credentials
         target: Final = (("vertex_project", project_id), ("vertex_location", location))
         unloaded: Final = next(
             (
                 deployment["litellm_params"]
                 for deployment in self._pass_through_deployments(include_team_deployments=True)
-                if self._names_unloaded_vertex_target(deployment["litellm_params"], target, registered)
+                if self._names_unloaded_vertex_target(deployment["litellm_params"], target)
             ),
             None,
         )

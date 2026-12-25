@@ -623,8 +623,10 @@ async def test_proxy_frame_model_gate_refuses_out_loud_when_auth_cannot_answer()
 
 
 @pytest.mark.asyncio
-async def test_an_openai_websocket_whose_pass_through_credential_is_not_loaded_closes_naming_it(monkeypatch):
-    llm_router = litellm.Router(
+async def test_an_openai_websocket_whose_pass_through_credential_is_not_loaded_closes_naming_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm_router: Final = litellm.Router(
         model_list=[
             {
                 "model_name": "realtime",
@@ -641,11 +643,11 @@ async def test_an_openai_websocket_whose_pass_through_credential_is_not_loaded_c
     monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
     websocket: Final = _FakeWebSocket("/openai/v1/realtime", "model=gpt-realtime-2.1", subprotocols="realtime")
 
-    served = await _serve(websocket, "v1/realtime", UserAPIKeyAuth(), ENABLED)
+    served: Final = await _serve(websocket, "v1/realtime", UserAPIKeyAuth(), ENABLED)
 
     assert "No credential named 'openai-gone' is loaded" in websocket.error_message()
     assert websocket.accepts == ["realtime"]
     assert websocket.closed is not None
     assert websocket.closed[0] == 1008
-    assert "openai-gone" in websocket.closed[1]
+    assert websocket.closed[1] == "No credential named 'openai-gone' is loaded"
     assert served.relay.calls == []
