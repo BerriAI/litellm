@@ -135,7 +135,14 @@ def test_set_active_span_tag_reports_false_for_a_span_that_takes_no_tags(monkeyp
 
 @pytest.mark.parametrize(
     "path",
-    ["/v1beta/models/m:generateContent", "/v1beta/models/m:generateContent#ref", "/v1beta/models/m:generateContent?ref"],
+    [
+        "/v1beta/models/m:generateContent",
+        "/v1beta/models/m:generateContent#ref",
+        "/v1beta/models/m:generateContent?ref",
+        "/v1beta/models/m:generateContent?ref=1",
+        "/v1beta/models/m:generateContent#ref=1",
+        "/v1beta/models/m:generateContent&ref=1",
+    ],
 )
 def test_dd_tracer_startup_masks_the_key_query_in_span_urls(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
     import ddtrace
@@ -161,14 +168,15 @@ def test_dd_tracer_startup_keeps_the_trace_processors_already_registered(monkeyp
     import ddtrace
     from ddtrace.trace import tracer as dd_global_tracer
 
+    from litellm.constants import REDACTED_HEADER_VALUE
     from litellm.proxy.proxy_server import ProxyStartupEvent
 
     @dataclass
     class _DropsHealthChecks:
-        seen: list[str]
+        seen: list[tuple[str, str]]
 
         def process_trace(self, trace):
-            self.seen.extend(span.name for span in trace)
+            self.seen.extend((span.name, str(span.get_tag("http.url"))) for span in trace)
             return trace
 
     operator_processor: Final = _DropsHealthChecks(seen=[])
@@ -184,6 +192,7 @@ def test_dd_tracer_startup_keeps_the_trace_processors_already_registered(monkeyp
     finally:
         dd_global_tracer.configure(trace_processors=[])
 
-    assert operator_processor.seen == ["fastapi.request"]
-    assert "query-key-of-the-caller" not in str(span.get_tag("http.url"))
+    masked: Final = f"http://proxy.test/v1beta/models/m:generateContent?key={REDACTED_HEADER_VALUE}"
+    assert operator_processor.seen == [("fastapi.request", masked)]
+    assert span.get_tag("http.url") == masked
 

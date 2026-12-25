@@ -1451,6 +1451,18 @@ def test_redact_key_query_suffix_masks_the_sent_query_whatever_the_path_holds(
             f"http://proxy.test/spend/logs?start=1&api_key={REDACTED_HEADER_VALUE}#x",
         ),
         ("http://proxy.test/key=kept/v1?apikey=kept&monkey=kept", "http://proxy.test/key=kept/v1?apikey=kept&monkey=kept"),
+        (
+            f"http://proxy.test/v1beta/models/m:generateContent?ref=1?key={_QUERY_KEY}",
+            f"http://proxy.test/v1beta/models/m:generateContent?ref=1?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://proxy.test/v1beta/models/m:generateContent#ref=1?key={_QUERY_KEY}",
+            f"http://proxy.test/v1beta/models/m:generateContent#ref=1?key={REDACTED_HEADER_VALUE}",
+        ),
+        (
+            f"http://proxy.test/v1beta/models/m:generateContent&ref=1?key={_QUERY_KEY}",
+            f"http://proxy.test/v1beta/models/m:generateContent&ref=1?key={REDACTED_HEADER_VALUE}",
+        ),
     ],
 )
 def test_redact_key_params_anywhere_masks_key_params_after_any_delimiter(url: str, logged: str) -> None:

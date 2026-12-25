@@ -188,5 +188,5 @@ def mask_key_queries_in_dd_traces() -> None:
     dd_global_tracer: Final[object] = getattr(importlib.import_module("ddtrace.trace"), "tracer", None)
     if has_attributes(dd_global_tracer, _TraceProcessorConfigurable, "configure"):
         dd_global_tracer.configure(
-            trace_processors=[*_registered_trace_processors(dd_global_tracer), KeyQueryMaskTraceFilter()]
+            trace_processors=[KeyQueryMaskTraceFilter(), *_registered_trace_processors(dd_global_tracer)]
         )

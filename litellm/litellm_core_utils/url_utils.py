@@ -140,7 +140,7 @@ def redact_key_query_param(url: str) -> str:
     return f"{base}?{masked}{hash_mark}{fragment}"
 
 
-_PARAM_AFTER_DELIMITER: Final = re.compile(r"(?<=[?&#])([^=&#?]*)=([^&#]*)")
+_PARAM_AFTER_DELIMITER: Final = re.compile(r"(?<=[?&#])([^=&#?]*)=([^&#?]*)")
 
 
 def redact_key_params_anywhere(url: str) -> str:
