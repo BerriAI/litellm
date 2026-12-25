@@ -388,6 +388,29 @@ def test_tool_config_transformation():
         assert completion_request["tool_choice"] == expected_choice
 
 
+@pytest.mark.parametrize("tool_config_field", ["toolConfig", "tool_config"])
+@pytest.mark.parametrize(
+    ("function_calling_config", "expected_choice"),
+    [
+        ({"function_calling_config": {"mode": "ANY"}}, "required"),
+        ({"function_calling_config": {"mode": "NONE"}}, "none"),
+        ({"functionCallingConfig": {"mode": "ANY"}, "function_calling_config": {"mode": "NONE"}}, "required"),
+    ],
+)
+def test_tool_mode_reaches_a_non_gemini_model_in_either_nested_spelling(
+    tool_config_field: str, function_calling_config: Mapping[str, object], expected_choice: str
+) -> None:
+    from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
+
+    completion_request = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-3.5-turbo",
+        contents={"role": "user", "parts": [{"text": "Test"}]},
+        **{tool_config_field: function_calling_config},
+    )
+
+    assert completion_request["tool_choice"] == expected_choice
+
+
 def test_function_call_message_transformation():
     """Test transformation of messages with function calls"""
     from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter

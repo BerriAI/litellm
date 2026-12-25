@@ -123,6 +123,7 @@ class _GenAIFunctionCallingConfig(TypedDict, total=False):
 
 class _GenAIToolConfig(TypedDict, total=False):
     functionCallingConfig: ReadOnly[_GenAIFunctionCallingConfig]
+    function_calling_config: ReadOnly[_GenAIFunctionCallingConfig]
 
 
 class _GenAISystemInstruction(TypedDict, total=False):
@@ -778,7 +779,9 @@ class GoogleGenAIAdapter:
         tool_config: _GenAIToolConfig,
     ) -> ChatCompletionToolChoiceValues | None:
         """Transform Google GenAI tool_config to OpenAI tool_choice"""
-        function_calling_config: Final = tool_config.get("functionCallingConfig", {})
+        function_calling_config: Final = (
+            tool_config.get("functionCallingConfig") or tool_config.get("function_calling_config") or {}
+        )
         mode: Final = function_calling_config.get("mode", "AUTO")
 
         mode_mapping: Final = {"AUTO": "auto", "ANY": "required", "NONE": "none"}
