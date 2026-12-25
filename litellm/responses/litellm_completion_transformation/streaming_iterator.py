@@ -381,9 +381,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if call_id not in self._done_tool_search_call_ids:
             self._done_tool_search_call_ids = self._done_tool_search_call_ids | {call_id}
             self._queue_tool_search_call_added(call_id, output_index, "", execution)
-            item: Final = build_tool_search_call(
+            built: Final = build_tool_search_call(
                 call_id, final_args or self._tool_args_by_call_id.get(call_id, ""), "completed", execution
-            ).model_copy(update={"id": self._tool_item_id_by_call_id[call_id]})
+            )
+            item: Final = (
+                built.model_copy(update={"id": self._tool_item_id_by_call_id[call_id]})
+                if call_id in self._joined_tool_call_ids
+                else built
+            )
             self._pending_tool_events.append(
                 OutputItemDoneEvent(
                     type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,

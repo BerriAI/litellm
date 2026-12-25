@@ -2007,6 +2007,42 @@ async def test_split_tool_search_call_whose_pieces_streamed_as_function_calls_fi
 
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
+async def test_tool_search_call_whose_name_arrives_split_finishes_with_one_item_id(sync_mode: bool) -> None:
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [
+                _tool_call_piece_chunk("call_9f2c", "tool_", ""),
+                _tool_call_piece_chunk("", "search", '{"query": "weather"}'),
+                _chunk("", finish_reason="tool_calls"),
+            ]
+        ),
+        request_input="What is the weather in Paris?",
+        responses_api_request={"tools": [{"type": "tool_search", "execution": "client"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    finished: Final = [
+        (event.item.id, event.item.call_id)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+        and getattr(event.item, "type", None) == "tool_search_call"
+    ]
+    completed: Final = next(
+        event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    )
+    assert [
+        (item.id, item.call_id)
+        for item in completed.response.output
+        if getattr(item, "type", None) == "tool_search_call"
+    ] == finished
+    assert [call_id for _, call_id in finished] == ["call_9f2c"]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
 async def test_id_split_into_repeated_pieces_finishes_on_an_item_the_client_saw_open(sync_mode: bool) -> None:
     iterator: Final = _build_iterator(
         [
