@@ -5,12 +5,14 @@ from openai.types.chat import ChatCompletionStreamOptionsParam
 from typing_extensions import TypedDict
 
 import litellm
+from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.hidden_params import (
     fireworks_provider_headers,
     fireworks_provider_headers_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.routing_common_utils import ROUTER_ONLY_CALL_KWARGS
 from litellm.llms.base_llm.google_genai.transformation import GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
@@ -65,12 +67,22 @@ def _mark_failure_logged_by_inner_completion(adapter_kwargs: Mapping[str, object
         outer_logging_obj.mark_logging_complete(event_type="async_failure")
 
 
-def _provider_specific_params(extra_kwargs: Mapping[str, object]) -> Mapping[str, object]:
-    return {
-        key: value
-        for key, value in get_non_default_completion_params(extra_kwargs).items()
-        if key not in _GENERATE_CONTENT_ONLY_KWARGS
-    }
+def _proxy_request_fields(extra_kwargs: Mapping[str, object]) -> frozenset[str]:
+    proxy_request: Final = object_mapping(extra_kwargs.get("proxy_server_request"))
+    body: Final = object_mapping(proxy_request.get("body")) if proxy_request is not None else None
+    return frozenset(body) if body is not None else frozenset()
+
+
+def _provider_specific_params(
+    extra_kwargs: Mapping[str, object], translated: Mapping[str, object]
+) -> Mapping[str, object]:
+    kept_out: Final = (
+        _GENERATE_CONTENT_ONLY_KWARGS
+        | ROUTER_ONLY_CALL_KWARGS
+        | _proxy_request_fields(extra_kwargs)
+        | translated.keys()
+    )
+    return {key: value for key, value in get_non_default_completion_params(extra_kwargs).items() if key not in kept_out}
 
 
 def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsParam | None:
@@ -137,7 +149,7 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
-            completion_kwargs.update(_provider_specific_params(extra_kwargs))
+            completion_kwargs.update(_provider_specific_params(extra_kwargs, completion_request))
 
         if isinstance(custom_logging_obj, LiteLLMLoggingObj):
             completion_kwargs["litellm_logging_obj"] = custom_logging_obj

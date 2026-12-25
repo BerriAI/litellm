@@ -875,6 +875,8 @@ async def test_generate_content_adapter_sends_provider_params_but_not_gemini_req
             api_base="http://upstream.test/v1",
             api_key="k",
             top_k=40,
+            messages=[{"role": "user", "content": "Not from contents"}],
+            include_fallback_errors=True,
             **_GEMINI_ONLY_REQUEST_FIELDS,
         )
         if stream:
@@ -883,5 +885,48 @@ async def test_generate_content_adapter_sends_provider_params_but_not_gemini_req
     body: Final = json.loads(route.calls.last.request.content)
     assert body["top_k"] == 40
     assert body.keys().isdisjoint(_GEMINI_ONLY_REQUEST_FIELDS)
-    assert body.keys().isdisjoint({"agenerate_content", "agenerate_content_stream", "contents"})
+    assert body.keys().isdisjoint(
+        {"agenerate_content", "agenerate_content_stream", "contents", "include_fallback_errors"}
+    )
     assert body["messages"][-1] == {"role": "user", "content": "Hello"}
+    assert "Not from contents" not in json.dumps(body)
+
+
+_PROXY_CALLER_FIELDS: Final = {
+    "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+    "messages": [{"role": "user", "content": "Not from contents"}],
+    "system": "Not from systemInstruction",
+    "unknown_field": "x",
+    "top_k": 9,
+}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_deployment_params_but_no_caller_body_field(
+    _httpx_transport: None, stream: bool
+):
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=(
+                httpx.Response(200, text=_CHAT_SSE, headers={"content-type": "text/event-stream"})
+                if stream
+                else httpx.Response(200, json=_CHAT_BODY)
+            )
+        )
+        entrypoint: Final = agenerate_content_stream if stream else agenerate_content
+        response: Final = await entrypoint(
+            model="hosted_vllm/grok",
+            api_base="http://upstream.test/v1",
+            api_key="k",
+            repetition_penalty=1.1,
+            proxy_server_request={"url": "http://proxy.test", "method": "POST", "body": _PROXY_CALLER_FIELDS},
+            **_PROXY_CALLER_FIELDS,
+        )
+        if stream:
+            await _drain(response)
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["repetition_penalty"] == 1.1
+    assert body.keys().isdisjoint({"system", "unknown_field", "top_k"})
+    assert body["messages"] == [{"role": "user", "content": "Hello"}]
