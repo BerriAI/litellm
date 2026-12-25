@@ -927,3 +927,16 @@ def test_a_reasoning_item_is_counted_without_its_null_fields() -> None:
     body: Final = native_count_request(request, "gpt-5.6", policy)
 
     assert body["input"] == [reasoning]
+
+
+def test_counting_sends_a_typed_tool_with_its_schema_and_leaves_out_a_tool_openai_cannot_run() -> None:
+    _, _, tools, _ = OpenAICountTokensConfig.anthropic_messages_to_responses_input(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "List /tmp."}],
+        system=None,
+        tools=[{"type": "bash_20250124", "name": "bash"}, {"type": "web_fetch_20250910", "name": "web_fetch"}],
+    )
+
+    assert tools is not None
+    assert [tool["name"] for tool in tools] == ["bash"]
+    assert "command" in tools[0]["parameters"]["properties"]

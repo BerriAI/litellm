@@ -1,0 +1,209 @@
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Final, TypeAlias
+
+_TYPED_TOOL: Final = re.compile(r"(?P<family>[a-z_]+?)_(?P<version>\d{8})")
+_NO_RESPONSES_EQUIVALENT: Final = frozenset({"code_execution", "web_fetch", "computer_toolset", "browser_toolset"})
+_TEXT_EDITOR_INSERT_TEXT_SINCE: Final = "20250429"
+_COMPUTER_MODIFIERS_SINCE: Final = "20250124"
+_COMPUTER_ZOOM_SINCE: Final = "20251124"
+_COMPUTER_ACTIONS_20241022: Final = (
+    "key",
+    "type",
+    "mouse_move",
+    "left_click",
+    "left_click_drag",
+    "right_click",
+    "middle_click",
+    "double_click",
+    "screenshot",
+    "cursor_position",
+)
+_COMPUTER_ACTIONS_20250124: Final = (
+    *_COMPUTER_ACTIONS_20241022,
+    "left_mouse_down",
+    "left_mouse_up",
+    "scroll",
+    "hold_key",
+    "wait",
+    "triple_click",
+)
+_COMPUTER_ACTIONS_20251124: Final = (*_COMPUTER_ACTIONS_20250124, "zoom")
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaTool:
+    function: Mapping[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class NoResponsesEquivalent:
+    name: str
+    description: str
+
+
+TypedTool: TypeAlias = SchemaTool | NoResponsesEquivalent
+
+
+def _string(description: str) -> Mapping[str, object]:
+    return {"type": "string", "description": description}
+
+
+def _integer(description: str) -> Mapping[str, object]:
+    return {"type": "integer", "description": description}
+
+
+def _integers(count: int, description: str) -> Mapping[str, object]:
+    return {
+        "type": "array",
+        "items": {"type": "integer"},
+        "minItems": count,
+        "maxItems": count,
+        "description": description,
+    }
+
+
+def _enum(values: Sequence[str]) -> Mapping[str, object]:
+    return {"type": "string", "enum": list(values)}
+
+
+def _function(name: str, description: str, properties: Mapping[str, object], required: Sequence[str]) -> SchemaTool:
+    return SchemaTool(
+        function={
+            "type": "function",
+            "name": name,
+            "strict": False,
+            "description": description,
+            "parameters": {"type": "object", "properties": dict(properties), "required": list(required)},
+        }
+    )
+
+
+def _bash(name: str) -> SchemaTool:
+    return _function(
+        name,
+        "Run a command in a persistent bash session. The working directory, environment, and files carry over "
+        "between calls.",
+        {
+            "command": _string("The bash command to run. Required unless restart is true."),
+            "restart": {"type": "boolean", "description": "Set to true to restart the bash session."},
+        },
+        (),
+    )
+
+
+def _text_editor(name: str, version: str) -> SchemaTool:
+    takes_insert_text: Final = version >= _TEXT_EDITOR_INSERT_TEXT_SINCE
+    commands: Final = ("view", "create", "str_replace", "insert", *(() if takes_insert_text else ("undo_edit",)))
+    shared: Final[Mapping[str, object]] = {
+        "command": _enum(commands),
+        "path": _string("Absolute path to the file or directory."),
+        "view_range": _integers(2, "Optional [start, end] line numbers for view. An end of -1 reads to the end."),
+        "file_text": _string("Content of the new file, for create."),
+        "old_str": _string("Exact text to replace, for str_replace. It must match exactly one place in the file."),
+        "insert_line": _integer("Line number to insert after, for insert. 0 inserts at the start of the file."),
+    }
+    inserted_text: Final[Mapping[str, object]] = (
+        {"new_str": _string("Replacement text, for str_replace."), "insert_text": _string("Text to add, for insert.")}
+        if takes_insert_text
+        else {"new_str": _string("Replacement text for str_replace, or the text to add for insert.")}
+    )
+    return _function(
+        name,
+        "View, create, and edit text files. view lists a directory or shows a file with line numbers.",
+        {**shared, **inserted_text},
+        ("command", "path"),
+    )
+
+
+def _memory(name: str) -> SchemaTool:
+    return _function(
+        name,
+        "Read and write files in the /memories directory, which persists between conversations. View it before "
+        "starting a task, and record progress and learnings as you work.",
+        {
+            "command": _enum(("view", "create", "str_replace", "insert", "delete", "rename")),
+            "path": _string("Path under /memories, for every command but rename."),
+            "view_range": _integers(2, "Optional [start, end] line numbers for view."),
+            "file_text": _string("Content of the new file, for create."),
+            "old_str": _string("Exact text to replace, for str_replace."),
+            "new_str": _string("Replacement text, for str_replace. Leave it out to delete old_str."),
+            "insert_line": _integer("Line number to insert after, for insert."),
+            "insert_text": _string("Text to add, for insert."),
+            "old_path": _string("Current path, for rename."),
+            "new_path": _string("New path, for rename."),
+        },
+        ("command",),
+    )
+
+
+def _computer_properties(version: str, zoom: bool) -> Mapping[str, object]:
+    pointer: Final[Mapping[str, object]] = {
+        "text": _string("Text to type for type, or keys to press for key, such as ctrl+s."),
+        "coordinate": _integers(2, "[x, y] pixel position for a click, mouse_move, or the end of left_click_drag."),
+        "start_coordinate": _integers(2, "[x, y] pixel position where left_click_drag starts."),
+    }
+    if version < _COMPUTER_MODIFIERS_SINCE:
+        return {"action": _enum(_COMPUTER_ACTIONS_20241022), **pointer}
+    modifiers: Final[Mapping[str, object]] = {
+        **pointer,
+        "text": _string(
+            "Text to type for type, keys to press for key and hold_key, such as ctrl+s, or a modifier key to hold "
+            "during scroll, such as shift."
+        ),
+        "scroll_direction": _enum(("up", "down", "left", "right")),
+        "scroll_amount": _integer("Number of scroll steps, for scroll."),
+        "duration": {"type": "number", "description": "Seconds to wait for wait, or to hold the keys for hold_key."},
+        "key": _string("Modifier key to hold during a click, such as shift."),
+    }
+    if not zoom:
+        return {"action": _enum(_COMPUTER_ACTIONS_20250124), **modifiers}
+    return {
+        "action": _enum(_COMPUTER_ACTIONS_20251124),
+        **modifiers,
+        "region": _integers(4, "[x0, y0, x1, y1] screen region to show at full resolution, for zoom."),
+    }
+
+
+def _computer(name: str, version: str, tool: Mapping[str, object]) -> SchemaTool:
+    width: Final = tool.get("display_width_px")
+    height: Final = tool.get("display_height_px")
+    display: Final = (
+        f"a {width}x{height} pixel display" if isinstance(width, int) and isinstance(height, int) else "a display"
+    )
+    return _function(
+        name,
+        f"Control {display} with the mouse and keyboard, and take screenshots to see it. Coordinates are pixels "
+        "from the top left.",
+        _computer_properties(version, zoom=version >= _COMPUTER_ZOOM_SINCE and tool.get("enable_zoom") is True),
+        ("action",),
+    )
+
+
+def typed_tool(tool: Mapping[str, object]) -> TypedTool | None:
+    """Anthropic's versioned tools carry no ``input_schema``, since Claude knows their inputs, so the Responses API
+    needs the schema spelled out, or has no tool to run them with."""
+    tool_type: Final = tool.get("type")
+    versioned: Final = _TYPED_TOOL.fullmatch(tool_type) if isinstance(tool_type, str) else None
+    if versioned is None:
+        return None
+    raw_name: Final = tool.get("name")
+    name: Final = raw_name if isinstance(raw_name, str) else ""
+    family: Final = versioned["family"]
+    version: Final = versioned["version"]
+    match family:
+        case "bash":
+            return _bash(name)
+        case "text_editor":
+            return _text_editor(name, version)
+        case "memory":
+            return _memory(name)
+        case "computer":
+            return _computer(name, version, tool)
+        case _ if family in _NO_RESPONSES_EQUIVALENT:
+            return NoResponsesEquivalent(
+                name=name, description=f"the {versioned.string} tool{f' {name!r}' if name else ''}"
+            )
+        case _:
+            return None

@@ -3295,6 +3295,131 @@ def test_a_function_tool_keeps_its_prompt_cache_breakpoint():
     ]
 
 
+BASH_TOOL: Final = {"type": "bash_20250124", "name": "bash"}
+WEB_FETCH_TOOL: Final = {"type": "web_fetch_20250910", "name": "web_fetch"}
+
+
+def _sent_function(tool: Mapping[str, object]) -> Mapping[str, Any]:
+    sent: Final = _translate(False, tools=[tool])["tools"]
+    assert isinstance(sent, list) and len(sent) == 1
+    return sent[0]
+
+
+@pytest.mark.parametrize(
+    ("tool", "argument"),
+    [
+        pytest.param(BASH_TOOL, "command", id="bash"),
+        pytest.param({"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"}, "path", id="editor"),
+        pytest.param({"type": "text_editor_20250124", "name": "str_replace_editor"}, "path", id="older-editor"),
+        pytest.param({"type": "memory_20250818", "name": "memory"}, "command", id="memory"),
+        pytest.param({"type": "computer_20250124", "name": "computer"}, "action", id="computer"),
+    ],
+)
+def test_an_anthropic_typed_tool_goes_out_as_a_function_with_the_arguments_its_client_runs(
+    tool: Dict[str, object], argument: str
+):
+    function: Final = _sent_function(tool)
+    assert (function["type"], function["name"], function["strict"]) == ("function", tool["name"], False)
+    assert function["parameters"]["type"] == "object"
+    assert argument in function["parameters"]["properties"]
+    assert set(function["parameters"]["required"]) <= set(function["parameters"]["properties"])
+
+
+@pytest.mark.parametrize(
+    ("version", "offers_undo"),
+    [pytest.param("20241022", True), pytest.param("20250124", True), pytest.param("20250728", False)],
+)
+def test_the_text_editor_schema_follows_the_tool_version_the_client_sent(version: str, offers_undo: bool):
+    properties: Final = _sent_function({"type": f"text_editor_{version}", "name": "editor"})["parameters"][
+        "properties"
+    ]
+    assert ("undo_edit" in properties["command"]["enum"]) is offers_undo
+    assert ("insert_text" in properties) is not offers_undo
+
+
+@pytest.mark.parametrize(
+    ("tool", "scrolls", "zooms"),
+    [
+        pytest.param({"type": "computer_20241022"}, False, False, id="20241022"),
+        pytest.param({"type": "computer_20250124"}, True, False, id="20250124"),
+        pytest.param({"type": "computer_20251124"}, True, False, id="20251124-zoom-off"),
+        pytest.param({"type": "computer_20251124", "enable_zoom": True}, True, True, id="20251124-zoom-on"),
+    ],
+)
+def test_the_computer_actions_follow_the_tool_version_and_its_zoom_setting(
+    tool: Dict[str, object], scrolls: bool, zooms: bool
+):
+    function: Final = _sent_function({**tool, "name": "computer", "display_width_px": 1280, "display_height_px": 800})
+    actions: Final = function["parameters"]["properties"]["action"]["enum"]
+    assert ("scroll" in actions) is scrolls
+    assert ("zoom" in actions) is zooms
+    assert "1280x800" in function["description"]
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        pytest.param({"name": "bash", "input_schema": {"type": "object", "properties": {"script": {}}}}, id="untyped"),
+        pytest.param(
+            {"type": "custom", "name": "bash", "input_schema": {"type": "object", "properties": {"script": {}}}},
+            id="custom",
+        ),
+    ],
+)
+def test_a_client_tool_named_like_a_typed_tool_keeps_its_own_schema(tool: Dict[str, object]):
+    assert _sent_function(tool)["parameters"] == tool["input_schema"]
+
+
+def test_a_typed_tool_keeps_its_prompt_cache_breakpoint():
+    breakpoint: Final = {"mode": "explicit", "ttl": "12h"}
+    function: Final = _sent_function({**BASH_TOOL, "prompt_cache_breakpoint": breakpoint})
+    assert function["prompt_cache_breakpoint"] == breakpoint
+    assert "command" in function["parameters"]["properties"]
+
+
+TOOLS_WITHOUT_A_RESPONSES_EQUIVALENT: Final = [
+    pytest.param({"type": "code_execution_20250825", "name": "code_execution"}, id="code-execution"),
+    pytest.param({"type": "code_execution_20260521", "name": "code_execution"}, id="newer-code-execution"),
+    pytest.param(WEB_FETCH_TOOL, id="web-fetch"),
+    pytest.param({"type": "web_fetch_20260318", "name": "web_fetch"}, id="newer-web-fetch"),
+    pytest.param({"type": "computer_toolset_20260801"}, id="computer-toolset"),
+    pytest.param({"type": "browser_toolset_20260801"}, id="browser-toolset"),
+]
+
+
+@pytest.mark.parametrize("tool", TOOLS_WITHOUT_A_RESPONSES_EQUIVALENT)
+def test_a_tool_the_responses_api_cannot_run_answers_400_naming_it(tool: Dict[str, object]):
+    assert f"no equivalent for the {tool['type']} tool" in _unsupported_message(tools=[LOOKUP_TOOL, tool])
+
+
+@pytest.mark.parametrize("tool", TOOLS_WITHOUT_A_RESPONSES_EQUIVALENT)
+def test_drop_params_drops_a_tool_the_responses_api_cannot_run_and_keeps_the_rest(tool: Dict[str, object]):
+    assert _translate(True, tools=[LOOKUP_TOOL, tool, BASH_TOOL])["tools"] == _translate(
+        False, tools=[LOOKUP_TOOL, BASH_TOOL]
+    )["tools"]
+
+
+@pytest.mark.parametrize(
+    ("tools", "tool_choice", "expected"),
+    [
+        pytest.param([WEB_FETCH_TOOL, LOOKUP_TOOL], {"type": "tool", "name": "web_fetch"}, None, id="forces-dropped"),
+        pytest.param([WEB_FETCH_TOOL], {"type": "any"}, None, id="any-with-every-tool-dropped"),
+        pytest.param([WEB_FETCH_TOOL], {"type": "auto"}, None, id="auto-with-every-tool-dropped"),
+        pytest.param([WEB_FETCH_TOOL, LOOKUP_TOOL], {"type": "any"}, "required", id="any-with-a-tool-left"),
+        pytest.param(
+            [WEB_FETCH_TOOL, BASH_TOOL],
+            {"type": "tool", "name": "bash"},
+            {"type": "function", "name": "bash"},
+            id="forces-a-kept-typed-tool",
+        ),
+    ],
+)
+def test_drop_params_sends_no_tool_choice_that_names_a_dropped_tool_or_has_no_tool_left(
+    tools: List[Dict[str, object]], tool_choice: Dict[str, object], expected: object
+):
+    assert _translate(True, tools=tools, tool_choice=tool_choice).get("tool_choice") == expected
+
+
 class TestTranslateChatBridgedResponse:
     @staticmethod
     def _bridged(message: Message, finish_reason: str) -> ResponsesAPIResponse:
