@@ -10,12 +10,15 @@ import respx
 
 import litellm
 from litellm import ChatCompletionUsageBlock, stream_chunk_builder
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import (
     ChunkProcessor,
     stream_chunk_builder_text_completion,
 )
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+from litellm.proxy.hooks.responses_id_security import ResponsesIDSecurity
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageToolCall,
@@ -2565,7 +2568,10 @@ def _usage_free_stream_completion_tokens(respx_mock: respx.MockRouter, field: st
             200,
             text=_openai_sse(
                 {"choices": [{"index": 0, "delta": {"role": "assistant", field: ""}, "finish_reason": None}]},
-                *({"choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}]} for piece in _REFUSAL_PIECES),
+                *(
+                    {"choices": [{"index": 0, "delta": {field: piece}, "finish_reason": None}]}
+                    for piece in _REFUSAL_PIECES
+                ),
                 {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
             ),
             headers={"content-type": "text/event-stream"},
@@ -3704,6 +3710,62 @@ def test_rebuilt_chat_stream_a_guardrail_may_rewrite_has_no_logprobs() -> None:
 
     assert rebuilt.choices[0].message.content == "Yes sure"
     assert getattr(rebuilt.choices[0], "logprobs", None) is None
+
+
+class _GuardrailReplayingACopy(CustomGuardrail):
+    pass
+
+
+class _CallbackRewritingTheStream(CustomLogger):
+    async def async_post_call_streaming_iterator_hook(self, user_api_key_dict, response, request_data):
+        async for chunk in response:
+            yield chunk
+
+
+class _CallbackRewritingEachChunk(CustomLogger):
+    async def async_post_call_streaming_hook(self, user_api_key_dict, response):
+        return response
+
+
+class _CallbackRewritingTheReply(CustomLogger):
+    async def async_post_call_success_hook(self, data, user_api_key_dict, response):
+        return response
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [
+        _GuardrailReplayingACopy(guardrail_name="mask"),
+        _CallbackRewritingTheStream(),
+        _CallbackRewritingEachChunk(),
+        _CallbackRewritingTheReply(),
+    ],
+    ids=lambda callback: type(callback).__name__,
+)
+def test_rebuilt_chat_stream_has_no_logprobs_while_a_callback_that_can_rewrite_replies_is_registered(
+    monkeypatch: pytest.MonkeyPatch, callback: CustomLogger
+) -> None:
+    from litellm.llms.base_llm.base_model_iterator import convert_model_response_to_streaming
+
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+
+    rebuilt: Final = _rebuilt_yes_sure()
+    rebuilt.choices[0].message.content = "<MASKED>"
+    replayed_copy: Final = convert_model_response_to_streaming(litellm.ModelResponse(**rebuilt.model_dump()))
+
+    assert replayed_copy.choices[0].delta.content == "<MASKED>"
+    assert getattr(replayed_copy.choices[0], "logprobs", None) is None
+
+
+@pytest.mark.parametrize(
+    "callback", [CustomLogger(), ResponsesIDSecurity()], ids=lambda callback: type(callback).__name__
+)
+def test_rebuilt_chat_stream_keeps_logprobs_beside_a_logger_and_a_hook_litellm_ships(
+    monkeypatch: pytest.MonkeyPatch, callback: CustomLogger
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+
+    assert [entry.token for entry in _rebuilt_yes_sure().choices[0].logprobs.content] == ["Yes", " sure"]
 
 
 def _rebuilt_yes_sure() -> litellm.ModelResponse:

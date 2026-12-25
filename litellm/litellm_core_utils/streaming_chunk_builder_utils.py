@@ -16,6 +16,8 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
@@ -2167,6 +2169,30 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
         yield "provider_specific_fields", combined_provider_fields
 
 
+_LITELLM_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
+_REPLY_REWRITING_HOOKS: Final = (
+    "async_post_call_streaming_iterator_hook",
+    "async_post_call_streaming_hook",
+    "async_post_call_success_hook",
+)
+
+
+def _can_rewrite_replies(callback: CustomLogger) -> bool:
+    if isinstance(callback, CustomGuardrail):
+        return True
+    ships_with_litellm: Final = type(callback).__module__.partition(".")[0] in _LITELLM_PACKAGES
+    return not ships_with_litellm and any(
+        subclass_overrides_hook(type(callback), hook) for hook in _REPLY_REWRITING_HOOKS
+    )
+
+
+def _a_callback_can_rewrite_replies() -> bool:
+    """A rebuilt reply's logprobs spell the provider's text, and a copy a guardrail masks and replays cannot be told
+    from one read back from a cache, so they are kept only while no guardrail and no callback of the caller's own
+    that hooks the reply is registered"""
+    return any(_can_rewrite_replies(callback) for callback in litellm.callbacks if isinstance(callback, CustomLogger))
+
+
 def stream_chunk_builder(
     chunks: list,
     messages: Sequence | None = None,
@@ -2176,9 +2202,13 @@ def stream_chunk_builder(
     count_prompt_tokens: Callable[[], int] | None = None,
 ) -> ModelResponse | TextCompletionResponse | None:
     response: Final = _assembled_stream_response(chunks, messages, logging_obj, count_prompt_tokens)
-    if response is not None and getattr(logging_obj, "drops_stream_token_ids", False) is True:
+    if response is None:
+        return None
+    drops_token_ids: Final = getattr(logging_obj, "drops_stream_token_ids", False) is True
+    if drops_token_ids or _a_callback_can_rewrite_replies():
         for choice in response.choices:
-            drop_token_ids(choice)
+            if drops_token_ids:
+                drop_token_ids(choice)
             if isinstance(choice, Choices) and getattr(choice, "logprobs", None) is not None:
                 choice.logprobs = None
     return response
