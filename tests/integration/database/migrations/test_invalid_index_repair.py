@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import Final
 
 import pytest
+from litellm_proxy_extras.migration_data_checks import MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR
 from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY
 from litellm_proxy_extras.request_log_indexes import REQUEST_LOG_INDEXES
 from litellm_proxy_extras.utils import INDEX_REPAIR_ADVISORY_LOCK_KEY, ProxyExtrasDBManager, _InvalidIndex
@@ -124,26 +125,59 @@ def test_repair_rebuilds_invalid_litellm_indexes_and_leaves_lookalike_tables_alo
 def test_repair_leaves_invalid_request_log_indexes_to_their_builder(scratch_schema: str, partitioned: bool) -> None:
     table: Final = "LiteLLM_DifferentlyNamedLeaf" if partitioned else "LiteLLM_SpendLogs"
     builder_owned: Final = CALL_ID_INDEX.partition_index_name(table)
-    operator_index: Final = f"{table}_model_idx"
+    operator_index: Final = f"{table}_api_key_date_idx"
     with psycopg.connect(_base_url(), autocommit=True) as conn:
         conn.execute(
             f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" (api_key TEXT, "startTime" TIMESTAMPTZ, '
-            "litellm_call_id TEXT, session_id TEXT, request_id TEXT, model TEXT)"
+            "litellm_call_id TEXT, session_id TEXT, request_id TEXT)"
             + (' PARTITION BY RANGE ("startTime")' if partitioned else "")
         )
         if partitioned:
             conn.execute(
-                f'CREATE TABLE "{scratch_schema}"."{table}" PARTITION OF "{scratch_schema}"."LiteLLM_SpendLogs" '
+                f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs_middle" PARTITION OF '
+                f'"{scratch_schema}"."LiteLLM_SpendLogs" FOR VALUES FROM (MINVALUE) TO (MAXVALUE) '
+                'PARTITION BY RANGE ("startTime")'
+            )
+            conn.execute(
+                f'CREATE TABLE "{scratch_schema}"."{table}" PARTITION OF "{scratch_schema}"."LiteLLM_SpendLogs_middle" '
                 "FOR VALUES FROM (MINVALUE) TO (MAXVALUE)"
             )
     _leave_invalid_index(scratch_schema, table, builder_owned, "litellm_call_id")
-    _leave_invalid_index(scratch_schema, table, operator_index, "model")
+    _leave_invalid_index(scratch_schema, table, operator_index, "api_key")
 
     assert ProxyExtrasDBManager.repair_invalid_indexes() is True
     assert _index_validity(scratch_schema) == {builder_owned: False, operator_index: True}
 
     assert ProxyExtrasDBManager.build_request_log_indexes() is True
     assert _index_validity(scratch_schema)[builder_owned] is True
+
+
+@requires_db
+def test_the_background_build_rebuilds_an_invalid_index_in_place_when_its_entries_cannot_be_checked_in_time(
+    scratch_schema: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with psycopg.connect(_base_url(), autocommit=True) as conn:
+        conn.execute(
+            f'CREATE TABLE "{scratch_schema}"."LiteLLM_SpendLogs" (api_key TEXT, "startTime" TIMESTAMPTZ, '
+            "litellm_call_id TEXT, session_id TEXT, request_id TEXT)"
+        )
+        conn.execute(
+            f'INSERT INTO "{scratch_schema}"."LiteLLM_SpendLogs" (litellm_call_id) '
+            "SELECT md5(i::text) || repeat('a', 200) FROM generate_series(1, 300000) AS i"
+        )
+        for index in REQUEST_LOG_INDEXES:
+            if index.table == "LiteLLM_SpendLogs" and index != CALL_ID_INDEX:
+                conn.execute(
+                    f'CREATE INDEX "{index.name}" ON "{scratch_schema}"."LiteLLM_SpendLogs" {index.definition}'
+                )
+    _leave_invalid_index(scratch_schema, "LiteLLM_SpendLogs", CALL_ID_INDEX.name, "litellm_call_id")
+    monkeypatch.setenv(MIGRATION_DATA_CHECK_TIMEOUT_ENV_VAR, "0.01")
+
+    assert ProxyExtrasDBManager.repair_invalid_indexes() is True
+    assert _index_validity(scratch_schema)[CALL_ID_INDEX.name] is False
+
+    assert ProxyExtrasDBManager.build_request_log_indexes() is True
+    assert _index_validity(scratch_schema)[CALL_ID_INDEX.name] is True
 
 
 @requires_db

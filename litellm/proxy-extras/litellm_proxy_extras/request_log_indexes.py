@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Final
 
 from litellm_proxy_extras._logging import logger
 from litellm_proxy_extras.migration_data_checks import (
+    CouldNotVerify,
     checks_for_index,
     find_blockers,
     migration_data_check_timeout_seconds,
@@ -432,10 +433,11 @@ def _build_leaf_index(
     """Build one plain table's or partition's index with CONCURRENTLY so writes keep
     flowing. The catalog is read under the migration lock, so a replica that saw an
     invalid index before the lock finds the valid one another replica just built and
-    leaves it. An invalid index left by an interrupted build is dropped and rebuilt; a
-    valid index of the same definition under another name is renamed rather than
-    duplicated; an index of that name on another table is a collision this code will
-    not touch."""
+    leaves it. An invalid index left by an interrupted build is dropped and rebuilt, or
+    rebuilt in place when its entry sizes cannot be checked in time, since dropping it
+    would leave the table with no index until the check can finish; a valid index of the
+    same definition under another name is renamed rather than duplicated; an index of
+    that name on another table is a collision this code will not touch."""
     from psycopg import sql
 
     def build() -> bool:
@@ -447,14 +449,22 @@ def _build_leaf_index(
             return False
         if existing is not None and existing.valid:
             return True
-        if existing is not None:
-            logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
-            connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
-        elif _adopt_equivalent_index(connection, schema, table, name, index):
+        if existing is None and _adopt_equivalent_index(connection, schema, table, name, index):
             return True
         blockers: Final = find_blockers(
             connection, schema, checks_for_index(table, name, index.columns), migration_data_check_timeout_seconds()
         )
+        unverified: Final = bool(blockers) and all(isinstance(blocker, CouldNotVerify) for blocker in blockers)
+        if existing is not None and unverified:
+            logger.warning(
+                "Could not check the entries of the invalid index %s on %s in time, rebuilding it in place", name, table
+            )
+            connection.execute(sql.SQL("REINDEX INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
+            rebuilt: Final = _index_state(connection, schema, name)
+            return rebuilt is not None and rebuilt.valid
+        if existing is not None:
+            logger.info("Dropping the invalid index %s left by an interrupted build on %s", name, table)
+            connection.execute(sql.SQL("DROP INDEX CONCURRENTLY {}").format(sql.Identifier(schema, name)))
         if blockers:
             logger.warning("Not building index %s on %s. %s", name, table, report(blockers))
             return False
