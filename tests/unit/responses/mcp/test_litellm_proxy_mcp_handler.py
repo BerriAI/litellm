@@ -3479,11 +3479,14 @@ async def test_an_entrys_allowed_tools_keep_a_tool_whose_server_name_is_another_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("called", "server_id"), [("kb-lookup", "srv-5"), ("docs-lookup", "srv-6")])
-async def test_a_call_runs_on_the_server_that_listed_it_when_one_servers_name_is_anothers_alias(
-    monkeypatch: pytest.MonkeyPatch, called: str, server_id: str
+@pytest.mark.parametrize(
+    ("held", "called", "server_id"),
+    [(("srv-5", "srv-6"), "kb-lookup", "srv-5"), (("srv-6",), "kb-lookup", None), (("srv-6",), "docs-lookup", None)],
+)
+async def test_a_call_runs_only_on_a_server_the_key_holds_when_one_servers_name_is_anothers_alias(
+    monkeypatch: pytest.MonkeyPatch, held: tuple[str, ...], called: str, server_id: str | None
 ):
-    user: Final = _key_holding("srv-5", "srv-6")
+    user: Final = _key_holding(*held)
     async with _serving_the_gateway(
         monkeypatch,
         user,
@@ -3498,16 +3501,20 @@ async def test_a_call_runs_on_the_server_that_listed_it_when_one_servers_name_is
         manager: Final = mcp_server_manager.global_mcp_server_manager
         call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="found")]))
         monkeypatch.setattr(manager, "call_tool", call_tool)
-        await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+        results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
             tool_server_map=tool_server_map,
             tool_calls=[{"id": "call-1", "function": {"name": called, "arguments": "{}"}}],
             user_api_key_auth=user,
         )
-        assert call_tool.await_args is not None
-        routed: Final = manager.get_mcp_server_by_name(call_tool.await_args.kwargs["server_name"])
+        ran_on: Final = tuple(
+            routed.server_id
+            for call in call_tool.await_args_list
+            for routed in (manager.server_for_tool_call(call.kwargs["server_name"], call.kwargs["name"]),)
+            if routed is not None
+        )
 
-    assert routed is not None
-    assert (routed.server_id, call_tool.await_args.kwargs["name"]) == (server_id, "lookup")
+    assert ran_on == (() if server_id is None else (server_id,))
+    assert [result["result"] == "found" for result in results] == [server_id is not None]
 
 
 NOTES_SHOWING_FIND_AS_CALC_ADD: Final = MCPServer(
@@ -3669,6 +3676,35 @@ async def test_an_entrys_allowed_tools_keep_its_own_servers_tool_when_another_se
         )
 
     assert [(tool.name, tool.description) for tool in tools] == [("calc-add", None)]
+
+
+@pytest.mark.asyncio
+async def test_a_call_refused_because_it_would_run_on_a_server_the_key_does_not_hold_is_logged_as_a_403_failure(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    user: Final = _key_holding("srv-6", "srv-3")
+    failure_hook: Final = AsyncMock()
+    async with _serving_the_gateway(
+        monkeypatch,
+        user,
+        _no_toolset_grants,
+        servers=(SERVER_NAMED_LIKE_ANOTHERS_ALIAS, SERVER_ALIASED_LIKE_ANOTHERS_NAME, CLOCK_SHOWING_TIME_AS_WEATHER),
+    ):
+        _tools, tool_server_map = await LiteLLM_Proxy_MCP_Handler.process_mcp_tools_without_openai_transform(
+            user, [_entry("litellm_proxy")]
+        )
+        monkeypatch.setattr(
+            "litellm.proxy.proxy_server.proxy_logging_obj", types.SimpleNamespace(post_call_failure_hook=failure_hook)
+        )
+        results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+            tool_server_map=tool_server_map,
+            tool_calls=[{"id": "call-1", "function": {"name": "docs-lookup", "arguments": "{}"}}],
+            user_api_key_auth=user,
+        )
+
+    assert [result["result"] for result in results] == ["Tool call failed: User not allowed to call this tool."]
+    assert failure_hook.await_args is not None
+    assert failure_hook.await_args.kwargs["original_exception"].status_code == 403
 
 
 @pytest.mark.asyncio

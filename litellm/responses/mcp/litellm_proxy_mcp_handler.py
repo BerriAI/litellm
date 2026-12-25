@@ -175,19 +175,6 @@ def _bare_tool_name(listed_name: str, server: MCPServer | None) -> str:
     return strip_known_server_prefix(resolved_tool_name, server)
 
 
-def _server_the_call_runs_on(
-    server_name: str, tool_name: str, sanitized_tool_name: str, checked: MCPServer | None
-) -> MCPServer | None:
-    from litellm.proxy.mcp_server.mcp_server_manager import (
-        global_mcp_server_manager,
-    )
-
-    runs_on: Final = global_mcp_server_manager.server_for_tool_call(server_name, sanitized_tool_name)
-    if checked is not None and runs_on is not None and runs_on.server_id != checked.server_id:
-        raise ValueError(f"Tool {tool_name} names more than one MCP server")
-    return runs_on or checked
-
-
 def _routing_name(listed_name: str, server: MCPServer) -> str:
     """The name a call to ``listed_name`` resolves back to ``server``: the prefix it was listed under, which names one
     server, else (a display name carries no prefix) the alias first, since get_mcp_server_by_name matches aliases
@@ -1153,16 +1140,18 @@ class LiteLLM_Proxy_MCP_Handler:
                 server_name = tool_server_map[tool_name]
 
                 mcp_server, sanitized_tool_name = _served_tool(tool_name, server_name)
+                logged_server = (
+                    global_mcp_server_manager.server_for_tool_call(server_name, sanitized_tool_name) or mcp_server
+                )
                 # A dashboard session calls as the signed-in user, the identity its tools were listed for
                 if typed_user_api_key_auth is not None and (
-                    mcp_server is None
-                    or mcp_server.server_id
+                    logged_server is None
+                    or logged_server.server_id
                     not in await global_mcp_server_manager.get_allowed_mcp_servers(
                         await acting_user_auth(typed_user_api_key_auth)
                     )
                 ):
                     raise HTTPException(status_code=403, detail="User not allowed to call this tool.")
-                logged_server = _server_the_call_runs_on(server_name, tool_name, sanitized_tool_name, mcp_server)
 
                 start_time = datetime.now()
                 logging_input: Sequence[Mapping[str, object]] = [
