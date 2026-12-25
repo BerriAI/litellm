@@ -12,7 +12,10 @@ from typing_extensions import assert_never
 
 import litellm
 from litellm._logging import CALLER_ERROR_LOG_EXTRA, verbose_logger
+from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import (
     without_unrendered_blocks,
@@ -58,6 +61,9 @@ _RUNTIME_FALLBACK_STATUSES: Final = frozenset({400, 404})
 _MODEL_INFO: Final = TypeAdapter(dict[str, object])
 _NO_OPTIONS: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _COUNTED_MESSAGES: Final = TypeAdapter(list[dict[str, JsonValue]])
+_SENT_TOOL_PARAMS: Final = TypeAdapter(dict[str, object])
+_SENT_TOOLS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_SENT_CHAT_PARAMS: Final = TypeAdapter(Mapping[str, JsonValue])
 
 
 class _CountTokensReply(LiteLLMPydanticObjectBase):
@@ -81,6 +87,12 @@ class CountTokensFailure:
 
 
 CountTokensOutcome = CountedTokens | CountTokensFailure
+
+
+@dataclass(frozen=True, slots=True)
+class _InferenceToolParams:
+    tools: Sequence[Mapping[str, object]] | None
+    chat_params: Mapping[str, JsonValue]
 
 
 def _deployment_route(litellm_params: Mapping[str, object]) -> tuple[str, LlmProviders] | None:
@@ -121,6 +133,35 @@ def _inference_capability_model(litellm_params: Mapping[str, object], counted_mo
     return bedrock_capability_model(
         strip_bedrock_routing_prefix(deployment_model) if isinstance(deployment_model, str) else counted_model,
         litellm_params.get("base_model"),
+    )
+
+
+def _tool_params_inference_sends(
+    tools: Sequence[Mapping[str, object]] | None,
+    chat_params: Mapping[str, JsonValue],
+    litellm_params: Mapping[str, object],
+    counted_model: str,
+) -> _InferenceToolParams | ChatCountTranslationError:
+    route: Final = _deployment_route(litellm_params)
+    model, provider = (counted_model, LlmProviders.BEDROCK) if route is None else route
+    chat_config: Final = None if route is None else litellm.ProviderConfigManager.get_provider_chat_config(*route)
+    sent: Final = _SENT_TOOL_PARAMS.validate_python({**chat_params, "tools": list(tools or ())})
+    try:
+        kept: Final = tool_params_without_hosted_mcp(
+            sent,
+            model=model,
+            route=provider.value,
+            drop_params=drops_unsupported_params(chat_params.get("drop_params"))
+            or drops_unsupported_params(litellm_params.get("drop_params")),
+            handling="drops" if chat_config is None else chat_config.hosted_mcp_tool_handling(model),
+        )
+    except BadRequestError as e:
+        return ChatCountTranslationError(message=e.message)
+    if kept is sent:
+        return _InferenceToolParams(tools=tools, chat_params=chat_params)
+    return _InferenceToolParams(
+        tools=_SENT_TOOLS.validate_python(kept.get("tools") or ()) or None,
+        chat_params=_SENT_CHAT_PARAMS.validate_python({name: value for name, value in kept.items() if name != "tools"}),
     )
 
 
@@ -290,6 +331,13 @@ class BedrockTokenCounter(BaseTokenCounter):
         counted_model: Final = model_to_use.removeprefix("bedrock_mantle/")
         resolved_model: Final = get_bedrock_base_model(counted_model)
         primary_tokenizer: Final = MANTLE_TOKENIZER_TYPE if use_mantle else RUNTIME_TOKENIZER_TYPE
+        sent: Final = (
+            _tool_params_inference_sends(tools, chat_params, litellm_params, counted_model)
+            if messages_format == "openai"
+            else _InferenceToolParams(tools=tools, chat_params=chat_params)
+        )
+        if isinstance(sent, ChatCountTranslationError):
+            return sent.response(request_model, model_to_use, primary_tokenizer)
         claude: Final = is_mantle_claude_model(resolved_model)
         deployment_config: Final = _deployment_chat_config(litellm_params) if claude else None
         chat_config: Final = deployment_config if isinstance(deployment_config, AnthropicConfig) else None
@@ -306,8 +354,8 @@ class BedrockTokenCounter(BaseTokenCounter):
             else _converse_messages_as_sent(
                 converse_config,
                 rendered_messages,
-                tools,
-                chat_params,
+                sent.tools,
+                sent.chat_params,
                 _inference_capability_model(litellm_params, counted_model),
                 _deployment_model_info(deployment),
                 litellm_params,
@@ -320,10 +368,10 @@ class BedrockTokenCounter(BaseTokenCounter):
                 counted_model,
                 counted_input,
                 system,
-                tools,
+                sent.tools,
                 messages_format,
                 chat_config or AnthropicConfig(),
-                chat_params,
+                sent.chat_params,
                 messages_are_converse_turns=converse_config is not None,
                 translate_contentless_turns=chat_config is not None,
             )
@@ -355,7 +403,7 @@ class BedrockTokenCounter(BaseTokenCounter):
             **_request_data(
                 model_to_use,
                 tuple(map(_invoke_model_message, counted_messages)) if native_context_management else counted_messages,
-                tools if translated is None else translated.tools,
+                sent.tools if translated is None else translated.tools,
                 system if translated is None else translated.system,
             ),
             **native_context_management,

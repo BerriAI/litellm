@@ -2209,3 +2209,188 @@ async def test_bedrock_mantle_deployments_runtime_count_model_never_counts_on_it
     assert result is not None
     assert (result.error, result.total_tokens, result.tokenizer_type) == (False, 193, "bedrock_api")
     assert bedrock.posted_hosts() == (expected_host,)
+
+
+_HOSTED_MCP_TOOL: Final = {
+    "type": "mcp",
+    "server_label": "deepwiki",
+    "server_url": "https://mcp.deepwiki.com/mcp",
+    "require_approval": "never",
+}
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}
+_FORCED_MCP_CHOICE: Final = {"type": "mcp", "server_label": "deepwiki"}
+_HOSTED_MCP_DEPLOYMENTS: Final = (
+    ("bedrock/converse/us.amazon.nova-2-lite-v1:0", "us.amazon.nova-2-lite-v1:0", _CONVERSE_REPLY),
+    ("bedrock/converse/us.anthropic.claude-sonnet-4-6", "us.anthropic.claude-sonnet-4-6", _CONVERSE_REPLY),
+    ("bedrock/invoke/us.anthropic.claude-sonnet-4-6", "us.anthropic.claude-sonnet-4-6", _CLAUDE_REPLY),
+)
+_HOSTED_MCP_DEPLOYMENT_IDS: Final = ("nova_converse", "claude_converse", "claude_invoke")
+
+
+def _tool_name(tool: JsonValue) -> JsonValue:
+    if not isinstance(tool, dict):
+        return None
+    spec: Final = tool.get("toolSpec")
+    return spec.get("name") if isinstance(spec, dict) else tool.get("name")
+
+
+def _sent_tool_names(body: Mapping[str, JsonValue]) -> tuple[JsonValue, ...]:
+    tool_config: Final = body.get("toolConfig")
+    tools: Final = tool_config.get("tools") if isinstance(tool_config, dict) else body.get("tools")
+    return tuple(map(_tool_name, tools if isinstance(tools, list) else []))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_model", "model_to_use", "reply"), _HOSTED_MCP_DEPLOYMENTS, ids=_HOSTED_MCP_DEPLOYMENT_IDS
+)
+@pytest.mark.parametrize(
+    ("tools", "tool_choice"),
+    (
+        ([_HOSTED_MCP_TOOL], None),
+        ([_HOSTED_MCP_TOOL, _WEATHER_TOOL], None),
+        ([_HOSTED_MCP_TOOL, _WEATHER_TOOL], _FORCED_MCP_CHOICE),
+    ),
+    ids=("mcp_alone", "mcp_beside_a_function", "forced_mcp_choice"),
+)
+@pytest.mark.parametrize("drop_params_set_on", ("deployment", "request"))
+async def test_count_under_drop_params_sends_bedrock_the_tools_inference_sends_without_the_hosted_mcp_tool(
+    deployment_model: str,
+    model_to_use: str,
+    reply: dict[str, JsonValue],
+    tools: list[dict[str, JsonValue]],
+    tool_choice: dict[str, JsonValue] | None,
+    drop_params_set_on: str,
+) -> None:
+    credentials: Final = DEPLOYMENT["litellm_params"]
+    choice: Final[dict[str, JsonValue]] = {} if tool_choice is None else {"tool_choice": tool_choice}
+    inference: Final = _Bedrock(runtime=(200, reply), mantle=(200, reply))
+    await litellm.acompletion(
+        model=deployment_model,
+        messages=MESSAGES,
+        tools=tools,
+        max_tokens=8,
+        drop_params=True,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(inference)),
+        **choice,
+        **credentials,
+    )
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 31}), mantle=(200, {"input_tokens": 31}))
+    drop_params: Final[dict[str, JsonValue]] = {"drop_params": True}
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **credentials,
+                "model": deployment_model,
+                **(drop_params if drop_params_set_on == "deployment" else {}),
+            }
+        },
+        request_model=model_to_use,
+        tools=tools,
+        messages_format="openai",
+        chat_params={**choice, **(drop_params if drop_params_set_on == "request" else {})},
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens) == (False, 31)
+    inference_tool_names: Final = _sent_tool_names(_JSON_BODY.validate_json(inference.requests[0].content))
+    assert _sent_tool_names(_counted_body(bedrock.requests[0])) == inference_tool_names
+    assert inference_tool_names == tuple(tool["function"]["name"] for tool in tools if tool["type"] == "function")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_model", "model_to_use", "reply"), _HOSTED_MCP_DEPLOYMENTS, ids=_HOSTED_MCP_DEPLOYMENT_IDS
+)
+@pytest.mark.parametrize("tool_choice", (None, _FORCED_MCP_CHOICE), ids=("no_tool_choice", "forced_mcp_choice"))
+async def test_count_without_drop_params_answers_the_400_inference_raises_for_a_hosted_mcp_tool(
+    deployment_model: str,
+    model_to_use: str,
+    reply: dict[str, JsonValue],
+    tool_choice: dict[str, JsonValue] | None,
+) -> None:
+    credentials: Final = DEPLOYMENT["litellm_params"]
+    choice: Final[dict[str, JsonValue]] = {} if tool_choice is None else {"tool_choice": tool_choice}
+    tools: Final = [_HOSTED_MCP_TOOL, _WEATHER_TOOL]
+    inference: Final = _Bedrock(runtime=(200, reply), mantle=(200, reply))
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await litellm.acompletion(
+            model=deployment_model,
+            messages=MESSAGES,
+            tools=tools,
+            max_tokens=8,
+            client=AsyncHTTPHandler(transport=httpx.MockTransport(inference)),
+            **choice,
+            **credentials,
+        )
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 31}), mantle=(200, {"input_tokens": 31}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=model_to_use,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**credentials, "model": deployment_model}},
+        request_model=model_to_use,
+        tools=tools,
+        messages_format="openai",
+        chat_params=choice,
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
+    assert result.error_message == raised.value.message
+    assert bedrock.posted_hosts() == () and inference.requests == ()
+
+
+_MANTLE_CHAT_REPLY: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "openai.gpt-oss-120b",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+}
+
+
+@pytest.mark.asyncio
+async def test_count_keeps_a_hosted_mcp_tool_for_a_deployment_whose_inference_forwards_it() -> None:
+    credentials: Final = DEPLOYMENT["litellm_params"]
+    deployment_model: Final = "bedrock_mantle/openai.gpt-oss-120b"
+    inference: Final = _Bedrock(runtime=(200, _MANTLE_CHAT_REPLY), mantle=(200, _MANTLE_CHAT_REPLY))
+    await litellm.acompletion(
+        model=deployment_model,
+        messages=MESSAGES,
+        tools=[_HOSTED_MCP_TOOL],
+        max_tokens=8,
+        drop_params=True,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(inference)),
+        **credentials,
+    )
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 9}), mantle=(200, {"input_tokens": 9}))
+
+    result: Final = await _counter(bedrock).count_tokens(
+        model_to_use=deployment_model,
+        messages=MESSAGES,
+        contents=None,
+        deployment={"litellm_params": {**credentials, "model": deployment_model, "drop_params": True}},
+        request_model=deployment_model,
+        tools=[_HOSTED_MCP_TOOL],
+        messages_format="openai",
+        chat_params={"drop_params": True},
+    )
+
+    assert result is not None
+    assert (result.error, result.total_tokens) == (False, 9)
+    inference_tools: Final = _JSON_BODY.validate_json(inference.requests[0].content)["tools"]
+    assert _JSON_BODY.validate_json(bedrock.requests[0].content)["tools"] == inference_tools == [_HOSTED_MCP_TOOL]
