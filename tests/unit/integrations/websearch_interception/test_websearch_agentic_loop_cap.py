@@ -2784,6 +2784,45 @@ async def test_azure_and_chatgpt_responses_api_web_search_makes_no_unbilled_last
     assert len(responses_route.calls) == _model_calls_in_a_turn_that_reaches_the_cap(1) - 1
 
 
+BEDROCK_MANTLE_RESPONSES_URL: Final = "https://bedrock-mantle.us-east-1.api.aws/openai/v1/responses"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streamed", "streamed"])
+@pytest.mark.parametrize(
+    "deployment_model_info",
+    [{}, {"model_info": {"mode": "chat"}}],
+    ids=["served on responses", "pinned to mode chat"],
+)
+async def test_bedrock_mantle_gpt_5_web_search_options_turn_stops_at_the_agentic_loop_cap(
+    deployment_model_info: dict[str, object],
+    stream: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock_mantle"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(BEDROCK_MANTLE_RESPONSES_URL).mock(
+        side_effect=_responses_reply_asking_for_another_search_until_enough_results
+    )
+
+    await _answer_text(
+        await litellm.acompletion(
+            model="bedrock_mantle/openai.gpt-5.6-sol",
+            messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+            web_search_options={},
+            max_agentic_loops=1,
+            api_key="mantle-test-key",
+            aws_region_name="us-east-1",
+            stream=stream,
+            **deployment_model_info,
+        )
+    )
+
+    assert perplexity_search.call_count == 1
+
+
 def _tool_names(tools: Sequence[Mapping[str, object]]) -> list[object]:
     return [tool["function"]["name"] if "function" in tool else tool.get("type") for tool in tools]
 
@@ -2796,8 +2835,17 @@ def _tool_names(tools: Sequence[Mapping[str, object]]) -> list[object]:
         ("chatgpt", {"model": "chatgpt/gpt-5.6"}, False),
         ("openai", {"model": "openai/gpt-5.6", "model_info": {"mode": "responses"}}, False),
         ("openai", {"model": "openai/gpt-5.6"}, True),
+        ("bedrock_mantle", {"model": "bedrock_mantle/openai.gpt-5.6-sol"}, False),
+        ("bedrock_mantle", {"model": "bedrock_mantle/openai.gpt-5.6-sol", "model_info": {"mode": "chat"}}, False),
     ],
-    ids=["azure responses model", "chatgpt", "deployment pinned to mode responses", "route_all_chat_openai_to_responses"],
+    ids=[
+        "azure responses model",
+        "chatgpt",
+        "deployment pinned to mode responses",
+        "route_all_chat_openai_to_responses",
+        "bedrock mantle gpt-5",
+        "bedrock mantle gpt-5 pinned to mode chat",
+    ],
 )
 async def test_chat_completion_ending_in_a_responses_api_turns_web_search_options_into_the_search_tool(
     provider: str,
@@ -2824,10 +2872,15 @@ async def test_chat_completion_ending_in_a_responses_api_turns_web_search_option
 
 
 @pytest.mark.asyncio
-async def test_chat_completion_that_stays_on_chat_keeps_its_web_search_options():
-    converted: Final = await WebSearchInterceptionLogger(enabled_providers=["openai"]).async_pre_call_deployment_hook(
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [("openai", "openai/gpt-5.6"), ("bedrock_mantle", "bedrock_mantle/openai.gpt-oss-120b")],
+)
+async def test_chat_completion_that_stays_on_chat_keeps_its_web_search_options(provider: str, model: str):
+    converted: Final = await WebSearchInterceptionLogger(enabled_providers=[provider]).async_pre_call_deployment_hook(
         {
-            "model": "openai/gpt-5.6",
+            "model": model,
+            "custom_llm_provider": provider,
             "messages": [{"role": "user", "content": "Who won the last World Cup?"}],
             "web_search_options": {},
             "allowed_openai_params": ["web_search_options"],
@@ -2894,7 +2947,6 @@ async def test_web_search_options_follow_the_reasoning_effort_the_deployment_is_
 @pytest.mark.parametrize(
     ("provider", "model"),
     [
-        ("bedrock_mantle", "bedrock_mantle/openai.gpt-5.4"),
         ("bedrock", "bedrock/in.openai.gpt-5.6-luna"),
         ("databricks", "databricks/databricks-gpt-5-5"),
         ("github_copilot", "github_copilot/gpt-5.3-codex"),

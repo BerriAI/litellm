@@ -313,7 +313,12 @@ _PROVIDERS_VERIFIED_TO_ANSWER_CHAT_WITHOUT_SEARCH: Final = _PROVIDERS_VERIFIED_T
 )
 
 _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS: Final = frozenset(
-    {LlmProviders.OPENAI.value, LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
+    {
+        LlmProviders.OPENAI.value,
+        LlmProviders.AZURE.value,
+        LlmProviders.CHATGPT.value,
+        LlmProviders.BEDROCK_MANTLE.value,
+    }
 )
 
 
@@ -563,6 +568,7 @@ def _searches_through_web_search_options_on_the_responses_api(
         reasoning_summary=peek_reasoning_summary_aliases(kwargs),
         api_base=api_base,
         base_model=_optional_str(kwargs.get("base_model")),
+        web_search_options=str_keyed_mapping(kwargs.get("web_search_options")),
     ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider)
 
 

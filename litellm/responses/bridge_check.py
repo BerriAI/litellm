@@ -37,7 +37,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import Ver
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.anthropic import AnthropicThinkingParam
-from litellm.types.llms.openai import ChatCompletionUserMessage, OpenAIWebSearchOptions
+from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager, catalog_entry, get_model_info_helper, model_cost_registration_row
 
@@ -493,7 +493,7 @@ def serves_only_responses(model: str, custom_llm_provider: str) -> bool:
 def responses_api_bridge_check(
     model: str,
     custom_llm_provider: str,
-    web_search_options: OpenAIWebSearchOptions | None = None,
+    web_search_options: Mapping[str, object] | None = None,
     tools: Sequence[Mapping[str, object]] | None = None,
     reasoning_effort: str | Mapping[str, object] | None = None,
     reasoning_summary: object | None = None,
@@ -673,13 +673,14 @@ def chat_completion_ends_in_responses_api(
     reasoning_summary: object | None = None,
     api_base: str | None = None,
     base_model: str | None = None,
+    web_search_options: Mapping[str, object] | None = None,
 ) -> bool:
     """Whether chat completion for this model is served by a Responses API.
 
     Encrypted reasoning can be replayed only there. A normal chat provider cannot
     verify the block, so the messages adapter strips it. ``chatgpt``, a ``responses/``
-    model, a deployment pinned to ``mode: responses``, and a request whose tools or
-    reasoning effort the bridge sends to Responses keep it.
+    model, a deployment pinned to ``mode: responses``, and a request whose tools,
+    reasoning effort, or web search options the bridge sends to Responses keep it.
     """
     if not model:
         return False
@@ -692,6 +693,7 @@ def chat_completion_ends_in_responses_api(
     model_info, _resolved = responses_api_bridge_check(
         model=resolved_model,
         custom_llm_provider=provider,
+        web_search_options=web_search_options,
         tools=tools,
         reasoning_effort=reasoning_effort,
         reasoning_summary=reasoning_summary,
