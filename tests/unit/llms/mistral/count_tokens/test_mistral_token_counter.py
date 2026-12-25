@@ -523,6 +523,31 @@ async def test_count_tokens_sends_the_key_and_base_chat_resolves(
     assert route.calls.last.request.headers["authorization"] == f"Bearer {chat_key}"
 
 
+@pytest.mark.parametrize("host_key", ["api_base", "base_url"])
+@pytest.mark.asyncio
+async def test_count_tokens_goes_to_the_deployment_host_whichever_key_names_it(
+    monkeypatch: pytest.MonkeyPatch, host_key: str
+):
+    _set_mistral_env(monkeypatch, {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        route: Final = respx.post("https://mistral-gateway.example.com/v1/responses/input_tokens").mock(
+            return_value=httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 7})
+        )
+        result: Final = await MistralTokenCounter().count_tokens(
+            model_to_use="mistral-large-4",
+            messages=[{"role": "user", "content": "Hello"}],
+            contents=None,
+            deployment={
+                "litellm_params": {"api_key": "deployment-key", host_key: "https://mistral-gateway.example.com/v1"}
+            },
+            request_model="mistral/mistral-large-4",
+        )
+    assert result is not None
+    assert result.total_tokens == 7
+    assert route.calls.last.request.headers["authorization"] == "Bearer deployment-key"
+
+
 @pytest.mark.parametrize(
     "env",
     [

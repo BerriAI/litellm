@@ -11,6 +11,7 @@ from pydantic import JsonValue, TypeAdapter
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.asyncify import asyncify
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import api_base_or_base_url
 from litellm.llms.anthropic.common_utils import (
     AnthropicError,
     strip_encrypted_reasoning_blocks_from_anthropic_messages,
@@ -134,7 +135,7 @@ class DeepSeekTokenCounter(BaseTokenCounter):
         count_options: Mapping[str, JsonValue] = MappingProxyType({}),
     ) -> TokenCountResponse | None:
         litellm_params: Final = deployment_litellm_params(deployment)
-        api_base: Final = deepseek_anthropic_base(optional_str(litellm_params.get("api_base")))
+        api_base: Final = deepseek_anthropic_base(api_base_or_base_url(litellm_params))
         if not messages or httpx.URL(api_base).host != DEEPSEEK_API_HOST:
             return None
 

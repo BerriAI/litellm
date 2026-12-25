@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import api_base_or_base_url
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     is_encrypted_reasoning_block,
@@ -675,7 +676,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         """
         model: Final = completion_kwargs.get("model")
         custom_llm_provider: Final = completion_kwargs.get("custom_llm_provider")
-        api_base: Final = completion_kwargs.get("api_base")
+        api_base: Final = api_base_or_base_url(completion_kwargs)
         if not isinstance(model, str) or thinking is None:
             return
         if not openai_thinking_routes_to_responses(
@@ -683,7 +684,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             custom_llm_provider if isinstance(custom_llm_provider, str) else None,
             thinking,
             model_info_with_request_base_model(completion_kwargs),
-            api_base if isinstance(api_base, str) else None,
+            api_base,
         ):
             return
 
@@ -924,7 +925,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         base_model: Final = provider_kwargs.get("base_model")
         custom_llm_provider: Final = provider_kwargs.get("custom_llm_provider")
         target_provider: Final = custom_llm_provider if isinstance(custom_llm_provider, str) else None
-        api_base: Final = provider_kwargs.get("api_base")
+        api_base: Final = api_base_or_base_url(provider_kwargs)
         drop_params: Final = drops_unsupported_params(provider_kwargs.get("drop_params"))
         strips_mcp_servers: Final = target_provider in ROUTES_WITHOUT_MCP_SERVERS
         request_tools: Final = (
@@ -946,7 +947,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 model,
                 base_model if isinstance(base_model, str) else None,
                 custom_llm_provider=target_provider,
-                api_base=api_base if isinstance(api_base, str) else None,
+                api_base=api_base,
             ),
             "max_tokens": max_tokens,
         }
@@ -1010,7 +1011,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         ) = ANTHROPIC_ADAPTER.translate_completion_input_params_with_tool_mapping(
             request_data,
             custom_llm_provider=target_provider,
-            api_base=api_base if isinstance(api_base, str) else None,
+            api_base=api_base,
             deployment_model_info=deployment_model_info,
             reasoning_summary=peek_reasoning_summary_aliases(provider_kwargs),
             drop_params=drop_params,
@@ -1152,7 +1153,7 @@ class LiteLLMMessagesToCompletionTransformationHandler:
                 ChatRouteInputs(
                     tools=openai_request.get("tools"),
                     reasoning_effort=openai_request.get("reasoning_effort"),
-                    api_base=api_base if isinstance(api_base, str) else None,
+                    api_base=api_base,
                     thinking=thinking,
                     reasoning_summary=peek_reasoning_summary_aliases(provider_kwargs),
                 ),
