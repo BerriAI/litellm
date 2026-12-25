@@ -6,7 +6,7 @@ scoring, message stubbing, and retrieval tool injection.
 import json
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from functools import partial, reduce
+from functools import cache, partial, reduce
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeAlias, cast
@@ -619,6 +619,12 @@ def _block_text(block: Mapping[str, object]) -> str | None:
             return None
 
 
+@cache
+def _message_overhead_tokens(model: str) -> int:
+    message_tokens: Final = token_counter(model=model, messages=[{"role": "user", "content": "x"}])
+    return message_tokens - token_counter(model=model, text="x")
+
+
 def _exchange_message_tokens(model: str, message: Mapping[str, object]) -> int:
     try:
         blocks: Final = _MAPPING_LIST.validate_python(message.get("content"))
@@ -627,7 +633,7 @@ def _exchange_message_tokens(model: str, message: Mapping[str, object]) -> int:
     texts: Final = tuple(text for text in map(_block_text, blocks) if text is not None)
     if len(texts) != len(blocks):
         return token_counter(model=model, messages=[dict(message)])
-    return token_counter(model=model, text=" ".join(texts))
+    return _message_overhead_tokens(model) + token_counter(model=model, text=" ".join(texts))
 
 
 def _tool_exchange_costs(
