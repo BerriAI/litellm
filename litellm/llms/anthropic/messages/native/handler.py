@@ -1139,4 +1139,4 @@ def serves_messages_natively(model: str, kwargs: Mapping[str, object]) -> bool:
         )
     except litellm.BadRequestError:
         return False
-    return _native_messages_config(resolved_model, resolved_provider, kwargs.get("model_info"), api_base) is not None
+    return native_messages_config(resolved_model, resolved_provider, kwargs.get("model_info"), api_base) is not None
