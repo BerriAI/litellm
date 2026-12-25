@@ -485,19 +485,30 @@ def test_streaming_create_forwards_the_event_stream_without_rewriting_ids(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("continuation", [False, True])
+@pytest.mark.parametrize(
+    ("group", "model", "requested"),
+    [("stream-group", f"vertex_ai/{_MODEL}", "alias"), ("vertex_ai/*", "vertex_ai/*", f"vertex_ai/{_MODEL}")],
+)
 async def test_streaming_interaction_keeps_its_deployment_busy_until_the_stream_ends(
-    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+    proxy: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    continuation: bool,
+    group: str,
+    model: str,
+    requested: str,
 ) -> None:
     deployments: Final = ("first", "second")
     router: Final = litellm.Router(
         routing_strategy="least-busy",
-        model_group_alias={"alias": "stream-group"},
+        model_group_alias={"alias": group},
         model_list=[
             {
-                "model_name": "stream-group",
+                "model_name": group,
                 "model_info": {"id": deployment},
                 "litellm_params": {
-                    "model": f"vertex_ai/{_MODEL}",
+                    "model": model,
                     "litellm_credential_name": "named",
                     "use_in_pass_through": True,
                 },
@@ -507,9 +518,11 @@ async def test_streaming_interaction_keeps_its_deployment_busy_until_the_stream_
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(litellm, "_async_success_callback", list(litellm.callbacks))
+    secret: Final = uuid4().hex
+    monkeypatch.setenv("LITELLM_SALT_KEY", secret)
+    previous: Final = InteractionIdCodec(secret.encode()).encode("origin", "global", _RAW)
     opened: Final = asyncio.Event()
     release: Final = asyncio.Event()
-
     during_second: Final[set[str]] = set()
 
     async def stream(first: bool) -> AsyncIterator[bytes]:
@@ -522,7 +535,7 @@ async def test_streaming_interaction_keeps_its_deployment_busy_until_the_stream_
         yield b"data: [DONE]\n\n"
 
     def active() -> set[str]:
-        return {d for d in deployments if router.health().store.get_cache(f"stream-group_request_count:{d}")}
+        return {d for d in deployments if router.health().store.get_cache(f"{group}_request_count:{d}")}
 
     respx_mock.post(_UPSTREAM).mock(
         side_effect=[
@@ -534,8 +547,9 @@ async def test_streaming_interaction_keeps_its_deployment_busy_until_the_stream_
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://test"
         ) as client:
-            body: Final = {"model": "alias", "stream": True}
-            request: Final = asyncio.create_task(client.post(_SHORT, json=body))
+            body: Final = {"model": requested, "stream": True}
+            first: Final = {**body, "previous_interaction_id": previous} if continuation else body
+            request: Final = asyncio.create_task(client.post(_SHORT, json=first))
             try:
                 await asyncio.wait_for(opened.wait(), timeout=5)
                 busy: Final = active()
