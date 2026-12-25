@@ -553,6 +553,58 @@ def test_user_config_with_literal_credentials_is_allowed_with_client_side_opt_in
     )
 
 
+_CALLER_DEPLOYMENT: Final = {
+    "model_list": [{"model_name": "caller-model", "litellm_params": {"model": "openai/gpt-4o"}}]
+}
+
+
+@pytest.mark.parametrize(
+    "user_config",
+    (
+        {**_CALLER_DEPLOYMENT, "redis_host": "redis.caller.example", "redis_port": 6379},
+        {**_CALLER_DEPLOYMENT, "redis_url": "redis://redis.caller.example:6379"},
+        {**_CALLER_DEPLOYMENT, "redis_password": "caller-chosen"},
+        {**_CALLER_DEPLOYMENT, "redis_db": 0},
+        json.dumps({**_CALLER_DEPLOYMENT, "cache_responses": True, "redis_host": "redis.caller.example"}),
+    ),
+    ids=("host_and_port", "url", "password", "db", "json_text"),
+)
+def test_user_config_naming_a_redis_setting_is_rejected_despite_client_side_opt_in(
+    user_config: Mapping[str, object] | str,
+) -> None:
+    with pytest.raises(ValueError, match=r"user_config\.redis_\w+ is not allowed in the request body"):
+        is_request_body_safe(
+            request_body={"model": "caller-model", "user_config": user_config},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="caller-model",
+            route="/v1/chat/completions",
+        )
+
+
+def test_user_config_with_unset_redis_settings_and_cache_responses_is_allowed_with_client_side_opt_in() -> None:
+    user_config: Final = {
+        **_CALLER_DEPLOYMENT,
+        "redis_url": None,
+        "redis_host": None,
+        "redis_port": None,
+        "redis_password": None,
+        "cache_responses": True,
+        "cache_kwargs": {},
+    }
+
+    assert (
+        is_request_body_safe(
+            request_body={"model": "caller-model", "user_config": user_config},
+            general_settings={"allow_client_side_credentials": True},
+            llm_router=None,
+            model="caller-model",
+            route="/v1/chat/completions",
+        )
+        is True
+    )
+
+
 @pytest.mark.parametrize(
     "param",
     sorted(ANTHROPIC_WIF_KWARGS_KEYS | OPENAI_WIF_KWARGS_KEYS | set(oauth_token_exchange_litellm_params)),

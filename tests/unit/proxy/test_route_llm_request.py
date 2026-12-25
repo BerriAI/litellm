@@ -3995,7 +3995,6 @@ async def _user_config_answer(
     return _answer_text(answer)
 
 
-
 @pytest.mark.asyncio
 async def test_a_user_config_response_cache_never_stores_another_callers_answer(
     monkeypatch: pytest.MonkeyPatch, fake_redis_port: int
