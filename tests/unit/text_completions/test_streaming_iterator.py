@@ -225,6 +225,74 @@ def test_text_completion_stream_keeps_each_choices_text_and_token_ids_on_its_own
     } == {0: (" 5, 6", [20, 11, 21, 11, 220]), 1: (" 7, 8", [22, 11, 220, 23])}
 
 
+_SAY_HI_PROMPT_IDS: Final = [45764, 15588, 13]
+_COUNT_PROMPT_IDS: Final = [2507, 311, 2326, 25]
+
+
+@pytest.mark.parametrize(
+    ("upstream", "expected"),
+    [
+        (
+            (
+                _completion_chunk(" What", None, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk(" is", "length", prompt_token_ids=None, token_ids=[374]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS)],
+        ),
+        (
+            (_completion_chunk(" What", "length", prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),),
+            [(0, _SAY_HI_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk("", None, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk(" 5", "stop", prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk(" What", None, index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk(" 1", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[220]),
+                _completion_chunk(" is", "length", index=0, prompt_token_ids=None, token_ids=[374]),
+                _completion_chunk(",", "length", index=1, prompt_token_ids=None, token_ids=[16]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+        (
+            (
+                _completion_chunk(" What", "length", index=0, prompt_token_ids=_SAY_HI_PROMPT_IDS, token_ids=[3555]),
+                _completion_chunk("", None, index=1, prompt_token_ids=_COUNT_PROMPT_IDS, token_ids=[11]),
+                _completion_chunk(" 5", "stop", index=1, prompt_token_ids=None, token_ids=[20]),
+            ),
+            [(0, _SAY_HI_PROMPT_IDS), (1, _COUNT_PROMPT_IDS)],
+        ),
+        (
+            (_completion_chunk(" What", None, token_ids=[3555]), _completion_chunk(" is", "length", token_ids=[374])),
+            [],
+        ),
+    ],
+    ids=[
+        "first-text-chunk",
+        "first-chunk-also-finishes",
+        "token-only-first-chunk",
+        "two-prompts-interleaved",
+        "second-choice-starts-after-the-first-finishes",
+        "not-asked-for",
+    ],
+)
+def test_text_completion_stream_puts_vllm_prompt_token_ids_on_each_choices_first_frame_once(
+    upstream: Sequence[Completion], expected: Sequence[tuple[int, Sequence[int]]]
+) -> None:
+    choices: Final = tuple(chain.from_iterable(response.choices for response in _text_completion_stream(upstream)))
+
+    assert sorted(
+        (choice.index, choice.get("prompt_token_ids"))
+        for choice in choices
+        if choice.get("prompt_token_ids") is not None
+    ) == list(expected)
+
+
 @pytest.mark.parametrize(
     "upstream",
     [

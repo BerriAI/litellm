@@ -14,7 +14,12 @@ from typing_extensions import TypedDict as ExtraItemsTypedDict
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
+from litellm.constants import (
+    STREAM_USAGE_METRICS_FIELD,
+    VLLM_CHOICE_FIELDS,
+    VLLM_PROMPT_CHOICE_FIELDS,
+    VLLM_STREAM_PROMPT_FIELDS,
+)
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
@@ -1786,6 +1791,10 @@ def _choice_extras(choice: object) -> Mapping[str, object]:
     return object_mapping(choice) or {}
 
 
+def _first_sent(values: Iterable[object]) -> object:
+    return next((value for value in values if value is not None), None)
+
+
 def _streamed_vllm_choice_fields(choices: Iterable[object]) -> Mapping[str, object]:
     extras: Final = tuple(map(_choice_extras, choices))
     token_id_runs: Final = tuple(object_items(fields.get("token_ids")) for fields in extras)
@@ -1795,6 +1804,7 @@ def _streamed_vllm_choice_fields(choices: Iterable[object]) -> Mapping[str, obje
         {
             "token_ids": list(chain.from_iterable(token_id_runs)) if has_token_ids else None,
             "stop_reason": stop_reasons[-1] if stop_reasons else None,
+            **{field: _first_sent(fields.get(field) for fields in extras) for field in VLLM_PROMPT_CHOICE_FIELDS},
         }
     )
     present_fields: Final = frozenset(chain.from_iterable(fields.keys() for fields in extras))

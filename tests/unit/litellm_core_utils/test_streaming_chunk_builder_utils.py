@@ -3340,6 +3340,66 @@ def test_stream_chunk_builder_keeps_null_vllm_fields_and_adds_none_for_other_pro
     assert {"stop_reason", "token_ids"}.isdisjoint(other_built.model_dump()["choices"][0])
 
 
+_SAY_HI_PROMPT_IDS: Final = [45764, 15588, 13]
+_COUNT_PROMPT_IDS: Final = [2507, 311, 2326, 25]
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected"),
+    [
+        (
+            (
+                _vllm_chat_chunk(0, " What", token_ids=[3555], prompt_token_ids=_SAY_HI_PROMPT_IDS),
+                _vllm_chat_chunk(0, " is", "length", token_ids=[374], prompt_token_ids=None),
+            ),
+            [_SAY_HI_PROMPT_IDS],
+        ),
+        (
+            (
+                _vllm_chat_chunk(0, " What", token_ids=[3555], prompt_token_ids=_SAY_HI_PROMPT_IDS),
+                _vllm_chat_chunk(1, " 1", token_ids=[220], prompt_token_ids=_COUNT_PROMPT_IDS),
+                _vllm_chat_chunk(0, " is", "length", token_ids=[374], prompt_token_ids=None),
+                _vllm_chat_chunk(1, ",", "length", token_ids=[16], prompt_token_ids=None),
+            ),
+            [_SAY_HI_PROMPT_IDS, _COUNT_PROMPT_IDS],
+        ),
+    ],
+    ids=["one-choice", "two-choices"],
+)
+def test_stream_chunk_builder_keeps_each_choices_vllm_prompt_token_ids_from_its_first_chunk(
+    chunks: Sequence[ModelResponseStream], expected: Sequence[Sequence[int]]
+) -> None:
+    built: Final = stream_chunk_builder(chunks=list(chunks))
+
+    assert built is not None
+    assert [choice["prompt_token_ids"] for choice in built.model_dump()["choices"]] == list(expected)
+
+
+def test_stream_chunk_builder_text_completion_keeps_each_choices_vllm_prompt_token_ids() -> None:
+    def text_chunk(index: int, text: str, **fields: object) -> TextCompletionResponse:
+        return TextCompletionResponse(
+            id="cmpl-1",
+            object="text_completion",
+            created=1,
+            model="qwen3",
+            choices=[TextChoices(index=index, text=text, **fields)],
+        )
+
+    built: Final = stream_chunk_builder_text_completion(
+        chunks=[
+            text_chunk(0, " What", token_ids=[3555], prompt_token_ids=_SAY_HI_PROMPT_IDS),
+            text_chunk(1, " 1", token_ids=[220], prompt_token_ids=_COUNT_PROMPT_IDS),
+            text_chunk(0, " is", token_ids=[374], prompt_token_ids=None),
+            text_chunk(1, ",", token_ids=[16], prompt_token_ids=None),
+        ]
+    )
+
+    assert [(choice["index"], choice["prompt_token_ids"]) for choice in built.model_dump()["choices"]] == [
+        (0, _SAY_HI_PROMPT_IDS),
+        (1, _COUNT_PROMPT_IDS),
+    ]
+
+
 def test_stream_chunk_builder_text_completion_keeps_each_choices_vllm_stop_reason_and_token_ids() -> None:
     def text_chunk(index: int, text: str, **fields: object) -> TextCompletionResponse:
         return TextCompletionResponse(
