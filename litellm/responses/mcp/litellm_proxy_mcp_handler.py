@@ -175,6 +175,19 @@ def _bare_tool_name(listed_name: str, server: MCPServer | None) -> str:
     return strip_known_server_prefix(resolved_tool_name, server)
 
 
+def _server_the_call_runs_on(
+    server_name: str, tool_name: str, sanitized_tool_name: str, checked: MCPServer | None
+) -> MCPServer | None:
+    from litellm.proxy.mcp_server.mcp_server_manager import (
+        global_mcp_server_manager,
+    )
+
+    runs_on: Final = global_mcp_server_manager.server_for_tool_call(server_name, sanitized_tool_name)
+    if checked is not None and runs_on is not None and runs_on.server_id != checked.server_id:
+        raise ValueError(f"Tool {tool_name} names more than one MCP server")
+    return runs_on or checked
+
+
 def _routing_name(listed_name: str, server: MCPServer) -> str:
     """The name a call to ``listed_name`` resolves back to ``server``: the prefix it was listed under, which names one
     server, else (a display name carries no prefix) the alias first, since get_mcp_server_by_name matches aliases
@@ -1149,9 +1162,7 @@ class LiteLLM_Proxy_MCP_Handler:
                     )
                 ):
                     raise HTTPException(status_code=403, detail="User not allowed to call this tool.")
-                runs_on: Final = global_mcp_server_manager.server_for_tool_call(server_name, sanitized_tool_name)
-                if mcp_server is not None and runs_on is not None and runs_on.server_id != mcp_server.server_id:
-                    raise ValueError(f"Tool {tool_name} names more than one MCP server")
+                logged_server = _server_the_call_runs_on(server_name, tool_name, sanitized_tool_name, mcp_server)
 
                 start_time = datetime.now()
                 logging_input: Sequence[Mapping[str, object]] = [
@@ -1247,7 +1258,6 @@ class LiteLLM_Proxy_MCP_Handler:
                     except Exception:
                         verbose_logger.exception("Failed to run pre_call for MCP tool logging")
 
-                logged_server = runs_on or mcp_server
                 standard_logging_mcp_tool_call: StandardLoggingMCPToolCall = {
                     "name": sanitized_tool_name,
                     "arguments": parsed_arguments,
