@@ -15,7 +15,6 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
@@ -77,8 +76,8 @@ def openrouter_model_supports_cache_control(model: str) -> bool:
 
 
 class OpenrouterConfig(OpenAIGPTConfig):
-    def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
-        return "drops"
+    def chat_request_keeps_hosted_mcp_tools(self, model: str) -> bool:
+        return False
 
     def get_supported_openai_params(self, model: str) -> list[str]:
         """

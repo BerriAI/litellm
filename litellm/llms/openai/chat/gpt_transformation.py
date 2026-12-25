@@ -889,7 +889,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             **optional_params,
             **self._sanitized_tools_update_for_openai(optional_params, litellm_params),
         }
-        if self.hosted_mcp_tool_handling(model) != "drops":
+        if self.chat_request_keeps_hosted_mcp_tools(model):
             return request
         return tool_params_without_hosted_mcp(
             request,
@@ -898,6 +898,9 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             drop_params=_drops_params(request_litellm_params),
             handling="drops",
         )
+
+    def chat_request_keeps_hosted_mcp_tools(self, model: str) -> bool:
+        return True
 
     def _flattens_content_lists(self) -> bool:
         return False

@@ -19,7 +19,6 @@ from litellm.integrations.anthropic_cache_control_hook import (
     declared_prompt_cache_breakpoint,
     routed_model_info,
 )
-from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -419,9 +418,6 @@ class AzureAIStudioConfig(OpenAIConfig):
             llm_provider="azure_ai",
         )
 
-    def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
-        return "drops"
-
     def get_supported_openai_params(self, model: str) -> list[str]:
         model_supports_tool_choice = True  # azure ai supports this by default
         if not supports_tool_choice(model=f"azure_ai/{model}"):
@@ -790,7 +786,7 @@ class AzureAIStudioConfig(OpenAIConfig):
                     model=model,
                     route="azure_ai",
                     drop_params=drops_unsupported_params(litellm_params.get("drop_params")),
-                    handling=self.hosted_mcp_tool_handling(model),
+                    handling="drops",
                 )
             ),
         }

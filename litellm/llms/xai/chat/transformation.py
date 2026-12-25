@@ -14,7 +14,6 @@ from litellm.cost.chat.providers.xai import (
     apply_server_side_tool_usage_details_to_usage,
 )
 from litellm.exceptions import AuthenticationError
-from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     filter_value_from_dict,
@@ -77,8 +76,8 @@ class XAIChatConfig(OpenAIGPTConfig):
     def custom_llm_provider(self) -> str | None:
         return "xai"
 
-    def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
-        return "drops"
+    def chat_request_keeps_hosted_mcp_tools(self, model: str) -> bool:
+        return False
 
     def _get_openai_compatible_provider_info(
         self, api_base: str | None, api_key: str | None

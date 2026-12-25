@@ -17,7 +17,6 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.exceptions import UnsupportedParamsError
-from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.prompt_templates.common_utils import strip_litellm_response_only_fields
 from litellm.litellm_core_utils.reasoning_effort_capability import declared_reasoning_efforts_for_model
 from litellm.types.llms.openai import AllMessageValues
@@ -180,8 +179,8 @@ def _without_litellm_internal_fields(message: AllMessageValues) -> AllMessageVal
 
 
 class TogetherAIChatConfig(OpenAIGPTConfig):
-    def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
-        return "drops"
+    def chat_request_keeps_hosted_mcp_tools(self, model: str) -> bool:
+        return False
 
     @overload
     def _transform_messages(

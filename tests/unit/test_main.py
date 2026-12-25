@@ -1007,7 +1007,10 @@ def _capturing_transport(requests: queue.SimpleQueue[httpx.Request]) -> httpx.Mo
 @pytest.mark.parametrize(
     ("model", "route"),
     [
+        ("openrouter/openai/gpt-6.2-sol", "openrouter"),
         ("groq/openai/gpt-oss-120b", "groq"),
+        ("xai/grok-4.20-reasoning-gv2", "xai"),
+        ("mistral/mistral-medium-3.5", "mistral"),
     ],
 )
 def test_drop_params_keeps_the_400_for_a_forced_hosted_mcp_server_on_a_route_that_forwards_hosted_mcp_tools(
@@ -1056,7 +1059,14 @@ def _captured_chat_body(model: str, route_kwargs: Mapping[str, object], **reques
     return json.loads(requests.get_nowait().content)
 
 
-@pytest.mark.parametrize("tool_choice", [pytest.param({}, id="no-tool-choice"), pytest.param({"tool_choice": "auto"}, id="auto")])
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        pytest.param({}, id="no-tool-choice"),
+        pytest.param({"tool_choice": "auto"}, id="auto"),
+        pytest.param({"tool_choice": {"type": "function", "function": {"name": "deepwiki"}}}, id="names-the-server"),
+    ],
+)
 @pytest.mark.parametrize(("model", "route_kwargs"), _CHAT_ROUTES_THAT_CANNOT_RUN_HOSTED_MCP)
 def test_drop_params_drops_an_unforced_hosted_mcp_tool_and_keeps_the_function_tools_on_chat_routes_that_cannot_run_it(
     monkeypatch: pytest.MonkeyPatch, model: str, route_kwargs: Mapping[str, object], tool_choice: Mapping[str, object]
@@ -1089,18 +1099,46 @@ def test_drop_params_sends_no_tool_fields_when_the_hosted_mcp_tool_was_the_only_
     assert {"tools", "tool_choice", "parallel_tool_calls"}.isdisjoint(sent)
 
 
-@pytest.mark.parametrize(("model", "route_kwargs"), _CHAT_ROUTES_THAT_CANNOT_RUN_HOSTED_MCP)
-def test_drop_params_drops_a_forced_hosted_mcp_server_and_its_choice_on_chat_routes_that_cannot_run_it(
-    monkeypatch: pytest.MonkeyPatch, model: str, route_kwargs: Mapping[str, object]
+@pytest.mark.parametrize(
+    ("model", "route", "route_kwargs"),
+    [
+        pytest.param("together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214", "together_ai", {}, id="together_ai"),
+        pytest.param("fireworks_ai/accounts/fireworks/models/glm-5p4", "fireworks_ai", {}, id="fireworks_ai"),
+        pytest.param(
+            "azure_ai/grok-4.7", "azure_ai", {"api_base": "https://qa-foundry.services.ai.azure.com"}, id="azure_ai"
+        ),
+        pytest.param(
+            "hosted_vllm/Qwen/Qwen3-0.6B", "hosted_vllm", {"api_base": "http://127.0.0.1:8000/v1"}, id="hosted_vllm"
+        ),
+        pytest.param(
+            "vertex_ai/mistral-medium-3",
+            "vertex_ai",
+            {"vertex_project": "qa-project", "vertex_location": "us-central1"},
+            id="vertex_ai-mistral",
+        ),
+        pytest.param("xai/grok-4.7-latest", "xai", {"web_search_options": {}}, id="xai-bridged-to-responses"),
+    ],
+)
+def test_drop_params_keeps_the_400_for_a_forced_hosted_mcp_server_on_routes_that_drop_an_unforced_one(
+    model: str, route: str, route_kwargs: Mapping[str, object]
 ):
-    monkeypatch.setattr(litellm, "drop_params", False)
+    requests: Final[queue.SimpleQueue[httpx.Request]] = queue.SimpleQueue()
 
-    sent: Final = _captured_chat_body(
-        model, route_kwargs, tools=[_DEEPWIKI_HOSTED_MCP_TOOL, *_TWO_TOOLS], tool_choice=_FORCE_DEEPWIKI, drop_params=True
-    )
+    with pytest.raises(litellm.BadRequestError, match=r"tool_choice type 'mcp'.*only supported for") as exc:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+            tools=[_DEEPWIKI_HOSTED_MCP_TOOL, *_TWO_TOOLS],
+            tool_choice=_FORCE_DEEPWIKI,
+            drop_params=True,
+            api_key="fake_api_key",
+            client=HTTPHandler(client=httpx.Client(transport=_capturing_transport(requests))),
+            **route_kwargs,
+        )
 
-    assert [tool["function"]["name"] for tool in sent["tools"]] == ["get_time", "get_weather"]
-    assert "tool_choice" not in sent
+    assert exc.value.status_code == 400
+    assert f"LiteLLM cannot force a hosted MCP tool on {route}." in exc.value.message
+    assert requests.empty()
 
 
 @pytest.mark.parametrize(("model", "route_kwargs"), _CHAT_ROUTES_THAT_CANNOT_RUN_HOSTED_MCP)
