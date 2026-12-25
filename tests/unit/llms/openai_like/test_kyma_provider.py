@@ -227,10 +227,11 @@ def test_unusable_cost_from_kyma_falls_back_to_the_catalog_price(reported_cost: 
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_deployment_base_model_overrides_the_cost_kyma_reports():
+def test_cost_kyma_reports_is_billed_over_a_deployment_base_model():
+    reported_cost: Final = 0.00721
     with respx.mock() as upstream:
         upstream.post(_CHAT_URL).respond(
-            200, json=_kyma_chat_body({"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7, "cost": 0.00721})
+            200, json=_kyma_chat_body({"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7, "cost": reported_cost})
         )
         response: Final = litellm.completion(
             model="kyma/sonar",
@@ -239,7 +240,7 @@ def test_deployment_base_model_overrides_the_cost_kyma_reports():
             base_model="kyma/qwen3.7-flash",
         )
 
-    assert response._hidden_params["response_cost"] == pytest.approx(_catalog_price("kyma/qwen3.7-flash", 4, 3))
+    assert response._hidden_params["response_cost"] == pytest.approx(reported_cost)
 
 
 def test_interaction_on_kyma_is_billed_at_the_cost_kyma_reports():

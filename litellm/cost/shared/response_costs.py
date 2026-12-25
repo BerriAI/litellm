@@ -3,9 +3,10 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
+from litellm.cost.shared.constants import IMAGE_CALL_TYPES, VIDEO_CALL_TYPES
 from litellm.cost.shared.pricing_bridge import adjusted_cost
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
-from litellm.cost.shared.utils import get_token_type_cost_breakdown
+from litellm.cost.shared.token_cost import get_token_type_cost_breakdown
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import response_ms_since_logging_start
 from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
 from litellm.types.utils import ModelInfo, Usage
@@ -13,6 +14,40 @@ from litellm.utils import CostPerToken
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
+
+
+def provider_stated_cost_is_overridden(
+    *,
+    custom_pricing: bool | None,
+    custom_cost_per_token: CostPerToken | None,
+    custom_cost_per_second: float | None,
+    requested_model_info_override: ModelInfo | None,
+    request_set_prices: bool,
+    router_model_id: str | None,
+    call_type: str | None,
+) -> bool:
+    """A price passed for this one request always beats the total the provider stated, even one equal to the Router
+    deployment's price. A deployment's custom price beats it only with
+    ``litellm.custom_pricing_overrides_provider_returned_cost`` on. A custom price on a call no Router deployment served
+    was passed for that request, and an image or video call keeps its deployment's price."""
+    # Read on every call: the proxy sets it on the package after this module is imported.
+    from litellm import custom_pricing_overrides_provider_returned_cost
+
+    return (
+        custom_cost_per_token is not None
+        or custom_cost_per_second is not None
+        or requested_model_info_override is not None
+        or request_set_prices
+        or (
+            bool(custom_pricing)
+            and (
+                router_model_id is None
+                or custom_pricing_overrides_provider_returned_cost is True
+                or call_type in IMAGE_CALL_TYPES
+                or call_type in VIDEO_CALL_TYPES
+            )
+        )
+    )
 
 
 def without_provider_stated_cost(usage: Usage | None) -> Usage | None:
@@ -39,12 +74,18 @@ def response_time_ms_for_cost(
     return litellm_logging_obj.get_response_ms()
 
 
-def model_is_none_error(completion_response_text: str, litellm_logging_obj: LitellmLoggingObject | None) -> ValueError:
+def _response_text(completion_response: object) -> str:
+    if isinstance(completion_response, (bytes, bytearray)):
+        return f"<{len(completion_response)} bytes>"
+    return str(completion_response)
+
+
+def model_is_none_error(completion_response: object, litellm_logging_obj: LitellmLoggingObject | None) -> ValueError:
     message: Final = "Model is None and does not exist in passed completion_response."
     model_call_details: Final = {} if litellm_logging_obj is None else litellm_logging_obj.model_call_details
     if should_redact_message_logging(model_call_details) or model_call_details.get("query_image") is not None:
         return ValueError(message)
-    return ValueError(f"{message} Passed completion_response={completion_response_text}, model=None")
+    return ValueError(f"{message} Passed completion_response={_response_text(completion_response)}, model=None")
 
 
 def breakdown_total(litellm_logging_obj: LitellmLoggingObject | None) -> float | None:
@@ -58,8 +99,9 @@ def billed_flat_cost(
     custom_llm_provider: str | None,
     model: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
+    region_name: str | None = None,
 ) -> float:
-    adjusted: Final = adjusted_cost(base_cost, custom_llm_provider, model)
+    adjusted: Final = adjusted_cost(base_cost, custom_llm_provider, model, region_name)
     _store_cost_breakdown_in_logging_obj(
         litellm_logging_obj=litellm_logging_obj,
         prompt_tokens_cost_usd_dollar=None,
@@ -97,6 +139,7 @@ def adjusted_stored_cost(
     bedrock_model_info: ModelInfo | None,
     api_base: str | None,
     api_key: str | None,
+    completion_window: str | None = None,
 ) -> float:
     adjusted: Final = adjusted_cost(original_cost, custom_llm_provider, discount_model, region_name)
     token_breakdown: Final = (
@@ -111,6 +154,7 @@ def adjusted_stored_cost(
             model_info=bedrock_model_info,
             api_base=api_base,
             api_key=api_key,
+            completion_window=completion_window,
         )
         if litellm_logging_obj is not None and usage is not None and model
         else None

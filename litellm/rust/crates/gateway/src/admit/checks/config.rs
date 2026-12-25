@@ -61,7 +61,7 @@ const LAYERED: [&str; 11] = [
     "litellm_settings.autorouter_presets_url",
 ];
 
-pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
+pub(super) fn settings(admit: &Admit, request: &Parts) -> Option<Reason> {
     match admit.stored {
         StoredConfig::Unavailable | StoredConfig::Unread => {
             return Some(Reason::new(Refused::DbConfigNotLoaded, STORE_MODEL_IN_DB));
@@ -71,12 +71,27 @@ pub(super) fn settings(admit: &Admit, _: &Parts) -> Option<Reason> {
         }
         StoredConfig::Unused | StoredConfig::Loaded(_) => {}
     }
-    unhonored_settings(&admit.config, &admit.environment, admit.companion)
+    let asked = match admit.config.general_settings.spend() {
+        Ok(asked) => asked,
+        Err(unread) => return Some(spend_setting(unread)),
+    };
+    if let Some(differs) = asked.differs_on(&admit.spend) {
+        return Some(spend_setting(differs));
+    }
+    let buffered = asked.buffered
+        && admit.companion == Companion::Python
+        && matches!(request.uri.path(), "/messages" | "/v1/messages");
+    unhonored_settings(&admit.config, &admit.environment, admit.companion, buffered)
         .chain(admit.unserved_exclusion.map(Box::from))
         .chain(stored_objects(admit))
         .chain(forwarded_mcp_headers(admit))
         .next()
         .map(|over| Reason::new(Refused::Settings, over))
+}
+
+/// A spend setting the running spend log writer does not carry out as the config writes it.
+fn spend_setting(key: &str) -> Reason {
+    Reason::new(Refused::Settings, format!("general_settings.{key}"))
 }
 
 /// Each kind of stored object the database holds that the proxy loads beside the stored config and
@@ -133,10 +148,11 @@ fn unhonored_settings<'a>(
     config: &'a Config,
     environment: &Environment,
     companion: Companion,
+    buffered: bool,
 ) -> impl Iterator<Item = Box<str>> + 'a {
     unread(config)
         .chain(variables(environment))
-        .chain(general(config, companion))
+        .chain(general(config, companion, buffered))
         .chain(unenforced(config, companion))
         .chain(router(&config.router_settings))
         .chain(litellm(config))
@@ -181,6 +197,8 @@ fn variables(environment: &Environment) -> impl Iterator<Item = Box<str>> + use<
         spend_log_queue_max_bytes: _,
         spend_log_write_batch_max_bytes: _,
         spend_log_write_batch_max_rows: _,
+        redis_transaction_buffer_max_len: _,
+        redis_transaction_buffer_ttl_seconds: _,
         anthropic_messages_detached_stream_drain_timeout_seconds: _,
         anthropic_messages_max_detached_stream_drains: _,
         legacy_multi_instance_rate_limiting,
@@ -249,13 +267,18 @@ fn set_by_its_variable(config: &Config) -> bool {
 /// The database settings are read as the proxy reads them, and what the proxy holds in its
 /// database beyond keys is not checked here. `store_model_in_db` and `supported_db_objects` are
 /// honored, since boot layers the stored config in, and [`find_settings`] checks what it could not
-/// load. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
+/// load. `coordination_redis` is the Redis `redis::plan` builds the coordination client from, as
+/// the proxy does. `encryption_algorithm` only picks the format Python writes a secret in, and the at-rest
 /// crate reads either format. The JWT settings shape only a caller whose token is a JWT, and the public routes only one
 /// who sends no key. `allowed_ips`, `use_x_forwarded_for` and `allowed_routes` are
 /// `middleware::request_allowlist`, and `head::forwarded_for` names the address the Rust app
 /// cannot resolve as Python does. The settings that start the spend log cleanup jobs are
 /// [`unenforced`], and the interval and the `maximum_spend_logs_cleanup_*` keys only tune those jobs.
-fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<str>> + '_ {
+fn general(
+    config: &Config,
+    companion: Companion,
+    buffered: bool,
+) -> impl Iterator<Item = Box<str>> + '_ {
     let GeneralSettings {
         master_key: _,
         litellm_license: _,
@@ -299,6 +322,9 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
         background_health_checks,
         store_model_in_db: _,
         disable_error_logs,
+        use_redis_transaction_buffer,
+        use_spend_logs_ledger,
+        disable_spend_logs,
         store_prompts_in_spend_logs,
         maximum_spend_logs_retention_period: _,
         maximum_spend_logs_retention_interval: _,
@@ -312,7 +338,7 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
         infer_model_from_keys,
         dangerously_permit_weak_or_unset_master_key,
         plugins,
-        coordination_redis,
+        coordination_redis: _,
         pass_through_endpoints,
         enable_oauth2_auth,
         enable_oauth2_proxy_auth,
@@ -328,6 +354,10 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
         additional_fields,
         database_url: _,
     } = &config.general_settings;
+    // `false` reads as unset: the gateway settles what it serves from deliveries either way.
+    let ledger_written_off = use_spend_logs_ledger
+        .as_ref()
+        .is_some_and(|written| written.valid() == Some(&false));
     let supervised_search_tools = companion == Companion::Python
         && additional_fields
             .get("search_tools")
@@ -344,7 +374,6 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
             max_response_size_mb,
             disable_error_logs,
             plugins,
-            coordination_redis,
             enable_oauth2_auth,
             enable_oauth2_proxy_auth,
             allow_client_side_credentials,
@@ -372,6 +401,17 @@ fn general(config: &Config, companion: Companion) -> impl Iterator<Item = Box<st
     .chain(
         set!("general_settings.", [pass_through_endpoints])
             .filter(move |_| companion == Companion::Alone),
+    )
+    .chain(
+        set!(
+            "general_settings.",
+            [disable_spend_logs, use_redis_transaction_buffer]
+        )
+        .filter(move |_| !buffered),
+    )
+    .chain(
+        set!("general_settings.", [use_spend_logs_ledger])
+            .filter(move |_| !buffered && !ledger_written_off),
     )
     .chain(other(
         "general_settings.",
@@ -509,6 +549,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
         prometheus_exclude_labels: _,
         enable_redis_auth_cache: _,
         store_audit_logs: _,
+        strip_base64_files_from_logs,
         use_chat_completions_url_for_anthropic_messages: _,
         route_all_chat_openai_to_responses: _,
         gemini_live_defer_setup: _,
@@ -548,6 +589,7 @@ fn litellm(config: &Config) -> impl Iterator<Item = Box<str>> + '_ {
             prometheus_initialize_budget_metrics => |flag: &Option<Lenient<bool>>| {
                 flag.as_ref().is_some_and(|value| value.valid() != Some(&false))
             },
+            strip_base64_files_from_logs => |flag: &bool| *flag,
             prometheus_emit_stream_label => |flag: &Option<IsTrueFlag>| {
                 flag.is_some_and(IsTrueFlag::is_on_only_by_lax_bool)
             },
@@ -643,13 +685,100 @@ mod tests {
     use crate::McpServers;
 
     fn found(config: &Config) -> Vec<String> {
-        unhonored_settings(config, &Environment::default(), Companion::Python)
+        unhonored_settings(config, &Environment::default(), Companion::Python, false)
             .map(String::from)
             .collect()
     }
 
     fn written(yaml: &str) -> Vec<String> {
         found(&Config::from_yaml(yaml).unwrap())
+    }
+
+    #[rstest]
+    #[case::messages("/v1/messages", "", true)]
+    #[case::alias("/messages", "", true)]
+    #[case::other_endpoint("/v1/responses", "", false)]
+    #[case::ledger_written_off("/v1/messages", "  use_spend_logs_ledger: false", true)]
+    #[case::unsupported_ledger_value("/v1/messages", "  use_spend_logs_ledger: 'false'", false)]
+    #[case::unsupported_log_value("/v1/messages", "  disable_spend_logs: null", false)]
+    #[case::other_setting("/v1/messages", "  custom_auth: my.auth", false)]
+    fn buffered_accounting_only_admits_messages_the_writer_can_handle(
+        #[case] path: &str,
+        #[case] extra: &str,
+        #[case] admitted: bool,
+    ) {
+        let yaml = format!("general_settings:\n  use_redis_transaction_buffer: true\n{extra}");
+        let config = Config::from_yaml(&yaml).unwrap();
+        let admit = Admit {
+            spend: config.general_settings.spend().unwrap_or_default(),
+            companion: Companion::Python,
+            ..Admit::over(&config, vec![])
+        };
+        let (request, ()) = axum::http::Request::builder()
+            .uri(path)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(settings(&admit, &request).is_none(), admitted);
+    }
+
+    #[rstest]
+    #[case::unset("{}", true)]
+    #[case::written_off("{use_spend_logs_ledger: false}", true)]
+    #[case::written_on("{use_spend_logs_ledger: true}", false)]
+    fn an_unbuffered_ledger_flag_written_off_reads_as_unset(
+        #[case] asked: &str,
+        #[case] admitted: bool,
+    ) {
+        let config = Config::from_yaml(&format!("general_settings: {asked}")).unwrap();
+        let admit = Admit {
+            spend: config.general_settings.spend().unwrap(),
+            companion: Companion::Python,
+            ..Admit::over(&config, vec![])
+        };
+        let (request, ()) = axum::http::Request::post("/v1/messages")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(settings(&admit, &request).is_none(), admitted);
+    }
+
+    #[rstest]
+    #[case::unread_ledger_flag(
+        "{use_redis_transaction_buffer: true, use_spend_logs_ledger: 'false'}",
+        "{use_redis_transaction_buffer: true}",
+        "general_settings.use_spend_logs_ledger"
+    )]
+    #[case::buffer_the_writer_lacks(
+        "{use_redis_transaction_buffer: true}",
+        "{}",
+        "general_settings.use_redis_transaction_buffer"
+    )]
+    #[case::logs_turned_off_by_a_reload(
+        "{use_redis_transaction_buffer: true, disable_spend_logs: true}",
+        "{use_redis_transaction_buffer: true}",
+        "general_settings.disable_spend_logs"
+    )]
+    fn a_spend_setting_the_writer_does_not_carry_out_is_refused_by_its_own_key(
+        #[case] asked: &str,
+        #[case] running: &str,
+        #[case] over: &str,
+    ) {
+        let config = Config::from_yaml(&format!("general_settings: {asked}")).unwrap();
+        let running = Config::from_yaml(&format!("general_settings: {running}")).unwrap();
+        let admit = Admit {
+            spend: running.general_settings.spend().unwrap(),
+            companion: Companion::Python,
+            ..Admit::over(&config, vec![])
+        };
+        let (request, ()) = axum::http::Request::post("/v1/messages")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert_eq!(
+            settings(&admit, &request),
+            Some(Reason::new(Refused::Settings, over))
+        );
     }
 
     #[rstest]
@@ -740,6 +869,14 @@ mod tests {
         "litellm_settings:\n  prometheus_emit_stream_label: 1\n",
         "litellm_settings.prometheus_emit_stream_label"
     )]
+    #[case::metrics_pushed_over_otlp(
+        "litellm_settings:\n  prometheus_metrics_export_mode: otlp\n",
+        "litellm_settings.prometheus_metrics_export_mode"
+    )]
+    #[case::metrics_pushed_and_scraped(
+        "litellm_settings:\n  prometheus_metrics_export_mode: both\n",
+        "litellm_settings.prometheus_metrics_export_mode"
+    )]
     #[case::use_redis_transaction_buffer_is_false(
         "general_settings:\n  use_redis_transaction_buffer: false\n",
         "general_settings.use_redis_transaction_buffer"
@@ -783,6 +920,10 @@ mod tests {
     #[case::the_raw_model_name_opt_out(
         "general_settings:\n  return_raw_model_name: true\n",
         "general_settings.return_raw_model_name"
+    )]
+    #[case::files_stripped_from_the_logging_payload(
+        "litellm_settings:\n  strip_base64_files_from_logs: true\n",
+        "litellm_settings.strip_base64_files_from_logs"
     )]
     #[case::a_flag_the_config_spells_as_text(
         "litellm_settings:\n  modify_params: \"true\"\n",
@@ -910,7 +1051,7 @@ mod tests {
 
     #[rstest]
     fn a_flag_written_off_is_not_named() {
-        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
+        let yaml = "litellm_settings:\n  cache: false\n  modify_params: false\n  strip_base64_files_from_logs: false\n  use_chat_completions_url_for_anthropic_messages: false\n  prometheus_emit_stream_label: \"false\"\ngeneral_settings:\n  enable_oauth2_auth: false\n  enforce_rbac: false\n  cancel_on_disconnect: false\n  return_raw_model_name: false\n";
 
         assert_eq!(
             (
@@ -954,6 +1095,7 @@ mod tests {
                 &config,
                 &Environment::read(&lookup).unwrap(),
                 Companion::Python,
+                false,
             )
             .map(String::from)
             .collect::<Vec<_>>(),
@@ -1089,7 +1231,8 @@ mod tests {
             unhonored_settings(
                 &Config::from_yaml(yaml).unwrap(),
                 &Environment::default(),
-                companion
+                companion,
+                false,
             )
             .map(String::from)
             .collect::<Vec<_>>(),
@@ -1122,6 +1265,7 @@ mod tests {
                 &Config::from_yaml(yaml).unwrap(),
                 &environment,
                 Companion::Python,
+                false,
             )
             .map(String::from)
             .collect::<Vec<_>>(),

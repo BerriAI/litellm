@@ -126,6 +126,9 @@ class BaseRealtimeConfig(ABC):
     ) -> RealtimeSessionUpdateRejection | None:
         return None
 
+    def record_accepted_session_update(self, session: Mapping[str, object]) -> None:
+        """Called once per client session.update the proxy accepts, never for a rejected one."""
+
     def unbilled_usage_on_session_close(self, model: str) -> RealtimeInputAudioTranscriptionUsage | None:
         return None
 
@@ -140,6 +143,24 @@ class BaseRealtimeConfig(ABC):
 
     def client_event_starts_response(self, client_event: Mapping[str, object]) -> bool:
         return client_event.get("type") == "response.create"
+
+    def client_event_ends_turn(self, client_event: Mapping[str, object]) -> bool:
+        return True
+
+    def has_assistant_turn(self) -> bool:
+        return True
+
+    def accepts_transcription_intent(self) -> bool:
+        return True
+
+    def ends_sessions_with_normal_close(self) -> bool:
+        return False
+
+    def note_client_message(self) -> None:
+        return None
+
+    def cancels_responses_locally(self) -> bool:
+        return False
 
     def cancel_response_locally(
         self,

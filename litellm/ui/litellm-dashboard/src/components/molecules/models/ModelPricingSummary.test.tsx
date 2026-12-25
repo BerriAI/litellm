@@ -47,6 +47,36 @@ describe("ModelPricingSummary", () => {
     expect(screen.queryByText("Output: $0.00/1M tokens")).not.toBeInTheDocument();
   });
 
+  it("shows the input per-second rate for a model priced only per second of input", () => {
+    render(<ModelPricingSummary model={{ input_cost: null, output_cost: null, input_cost_per_second: 0.000075 }} />);
+    expect(screen.getByText("Input: $0.000075/s")).toBeInTheDocument();
+    expect(screen.queryByText("-")).not.toBeInTheDocument();
+  });
+
+  it("shows only the output per-second rate of a transcription model, the one it is billed", () => {
+    const pricedBothWays = {
+      input_cost: null,
+      output_cost: null,
+      input_cost_per_second: 0.0001,
+      output_cost_per_second: 0.0002,
+    };
+    const { rerender } = render(
+      <ModelPricingSummary model={{ ...pricedBothWays, model_info: { mode: "audio_transcription" } }} />,
+    );
+    expect(screen.getByText("Output: $0.0002/s")).toBeInTheDocument();
+    expect(screen.queryByText("Input: $0.0001/s")).not.toBeInTheDocument();
+
+    rerender(<ModelPricingSummary model={{ ...pricedBothWays, model_info: { mode: "realtime" } }} />);
+    expect(screen.getByText("Input: $0.0001/s")).toBeInTheDocument();
+    expect(screen.getByText("Output: $0.0002/s")).toBeInTheDocument();
+  });
+
+  it("shows one input price for a model with both a token price and an input per-second rate", () => {
+    render(<ModelPricingSummary model={{ input_cost: "2.50", output_cost: "10.00", input_cost_per_second: 0.0001 }} />);
+    expect(screen.getByText("Input: $2.50/1M tokens")).toBeInTheDocument();
+    expect(screen.queryByText("Input: $0.0001/s")).not.toBeInTheDocument();
+  });
+
   it("renders a dash when the model has no pricing at all", () => {
     render(<ModelPricingSummary model={{ input_cost: null, output_cost: null }} />);
     expect(screen.getByText("-")).toBeInTheDocument();

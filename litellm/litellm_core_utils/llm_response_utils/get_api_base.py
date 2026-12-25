@@ -1,4 +1,5 @@
-from typing import Final
+from collections.abc import Mapping
+from typing import Final, NamedTuple
 
 from typing_extensions import TypedDict
 
@@ -7,6 +8,7 @@ from litellm import verbose_logger
 from litellm.exceptions import BadRequestError
 
 from ...litellm_core_utils.core_helpers import json_contains, keyword_arguments
+from ...litellm_core_utils.credential_accessor import CredentialAccessor
 from ...litellm_core_utils.get_llm_provider_logic import (
     declared_authenticating_provider,
     get_llm_provider,
@@ -34,6 +36,28 @@ def configured_api_base(params: LiteLLM_Params) -> str | None:
     extra_params: Final = params.model_extra
     base_url_alias: Final = extra_params.get("base_url") if extra_params is not None else None
     return base_url_alias if isinstance(base_url_alias, str) and base_url_alias else params.api_base
+
+
+class ModelServer(NamedTuple):
+    api_base: str | None = None
+    api_key: str | None = None
+
+
+def deployment_server(litellm_params: Mapping[str, object]) -> ModelServer:
+    """The server a deployment is served from and its key, or neither when it names no server of its own.
+    A stored credential the deployment names fills in whichever of the two it leaves unset."""
+    named: Final = litellm_params.get("litellm_credential_name")
+    credential: Final = CredentialAccessor.get_credential_values(named) if isinstance(named, str) else {}
+    api_base: Final = (
+        litellm_params.get("api_base")
+        or litellm_params.get("base_url")
+        or credential.get("api_base")
+        or credential.get("base_url")
+    )
+    api_key: Final = litellm_params.get("api_key") or credential.get("api_key")
+    if not isinstance(api_base, str) or not api_base:
+        return ModelServer()
+    return ModelServer(api_base, api_key if isinstance(api_key, str) else None)
 
 
 def _api_base_without_login(provider: str) -> str | None:

@@ -28,7 +28,9 @@ from litellm.integrations.SlackAlerting.ms_teams import (
 )
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the router path
+    blank_request_credentials_over_configured,
     clientside_credential_keys,
+    is_blank_credential,
 )
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
@@ -98,6 +100,7 @@ from litellm.proxy.middleware.admission_control_middleware import (
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     get_in_flight_requests,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 from litellm.repositories.database import Database
 from litellm.router import Router
@@ -192,11 +195,16 @@ def _request_inherits_config_credentials(
     requested_credential: Final = request_params.get("litellm_credential_name")
     if requested_credential and requested_credential != config_params.get("litellm_credential_name"):
         return False
-    if not selected_by_id and request_params.get("api_key"):
+    if not selected_by_id and not is_blank_credential(request_params.get("api_key")):
         return False
     if allow_client_side_credentials:
         return True
-    return not any(param in request_params for param in _BANNED_CONNECTION_PARAMS)
+    set_params: Final = frozenset(
+        key
+        for key, value in request_params.items()
+        if key not in clientside_credential_keys or not is_blank_credential(value)
+    )
+    return not any(param in set_params for param in _BANNED_CONNECTION_PARAMS)
 
 
 def _admin_api_key_from_request(
@@ -620,6 +628,25 @@ async def health_services_endpoint(
 
         if service == "slack" or service == "slack_budget_alerts":
             if "slack" in general_settings.get("alerting", []):
+                slack_alerting: Final = proxy_logging_obj.slack_alerting_instance
+                tested_alert_types: Final = (
+                    tuple(
+                        alert_type
+                        for alert_type in slack_alerting.alert_to_webhook_url
+                        if alert_type in slack_alerting.alert_types
+                    )
+                    if slack_alerting.alert_to_webhook_url is not None
+                    else (AlertType.budget_alerts,)
+                )
+                without_webhook: Final = tuple(
+                    alert_type for alert_type in tested_alert_types if not slack_alerting.has_slack_webhook(alert_type)
+                )
+                if without_webhook:
+                    missing_slack_webhook_detail: Final[_ServiceTestErrorDetail] = {
+                        "error": "Missing SLACK_WEBHOOK_URL / ALERTING_WEBHOOK_URL from environment, needed for "
+                        f"{', '.join(without_webhook)}. Unable to test this."
+                    }
+                    raise HTTPException(status_code=422, detail=missing_slack_webhook_detail)
                 # test_message = f"""\n🚨 `ProjectedLimitExceededError` 💸\n\n`Key Alias:` litellm-ui-test-alert \n`Expected Day of Error`: 28th March \n`Current Spend`: $100.00 \n`Projected Spend at end of month`: $1000.00 \n`Soft Limit`: $700"""
                 # check if user has opted into unique_alert_webhooks
                 if proxy_logging_obj.slack_alerting_instance.alert_to_webhook_url is not None:
@@ -1837,7 +1864,12 @@ async def health_check_history_endpoint(
         )
 
 
-@router.get("/health/latest", tags=["health"], dependencies=[Depends(user_api_key_auth)])
+@router.get(
+    "/health/latest",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
+    tags=["health"],
+    dependencies=[Depends(user_api_key_auth)],
+)
 async def latest_health_checks_endpoint(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
 ):
@@ -2050,11 +2082,13 @@ async def _database_status(database: Database) -> Literal["connected", "disconne
 
 @router.get(
     "/settings",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
 @router.get(
     "/active/callbacks",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -2185,16 +2219,29 @@ async def _show_no_redis_warning() -> bool:
     return await no_redis_on_multiple_workers()
 
 
-def env_credential_login_enabled() -> bool:
-    from litellm.proxy.auth.login_utils import is_env_credential_login_enabled
+def _proxy_general_settings() -> Mapping[str, object]:
     from litellm.proxy.proxy_server import general_settings
 
-    return is_env_credential_login_enabled(general_settings)
+    return general_settings  # pyright: ignore[reportUnknownVariableType]  # proxy_server.general_settings is untyped dict
+
+
+def env_credential_login_enabled() -> bool:
+    from litellm.proxy.auth.login_utils import is_env_credential_login_enabled
+
+    return is_env_credential_login_enabled(_proxy_general_settings(), allow_secret_manager=False)
+
+
+async def async_env_credential_login_enabled() -> bool:
+    from litellm.proxy.auth.login_utils import async_is_env_credential_login_enabled
+
+    return await async_is_env_credential_login_enabled(_proxy_general_settings())
 
 
 async def _get_health_readiness_details(
     database: Database | None,
     response: Response | None = None,
+    *,
+    allow_secret_manager: bool = True,
 ) -> dict[str, object]:
     """
     Detailed health payload for authenticated diagnostics.
@@ -2234,7 +2281,11 @@ async def _get_health_readiness_details(
         log_level_name: Final = logging.getLevelName(verbose_logger.getEffectiveLevel())
         is_detailed_debug: Final = verbose_logger.isEnabledFor(logging.DEBUG)
         show_no_redis_warning: Final = await _show_no_redis_warning()
-        show_env_credential_login_warning: Final = env_credential_login_enabled()
+        # The public probe keeps its environment-based warning so a remote
+        # Microsoft secret lookup cannot delay its readiness response.
+        show_env_credential_login_warning: Final = (
+            await async_env_credential_login_enabled() if allow_secret_manager else env_credential_login_enabled()
+        )
 
         # check DB
         if database is not None:
@@ -2359,6 +2410,7 @@ async def _resolve_public_readiness_db(database: Database | None, response: Resp
 
 @router.get(
     "/health/readiness",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
 )
 async def health_readiness(response: Response, database: DatabaseDep):
@@ -2374,7 +2426,7 @@ async def health_readiness(response: Response, database: DatabaseDep):
         return {"status": "shutting_down"}
 
     if _allow_public_health_readiness_details():
-        return await _get_health_readiness_details(database, response=response)
+        return await _get_health_readiness_details(database, response=response, allow_secret_manager=False)
 
     db_status: Final = await _resolve_public_readiness_db(database, response=response)
     return {"status": "healthy", "db": db_status}
@@ -2418,6 +2470,7 @@ async def health_backlog():
 
 @router.get(
     "/health/drain",
+    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
     tags=["health"],
 )
 async def health_drain(request: Request):
@@ -2465,11 +2518,17 @@ async def health_drain(request: Request):
 
 
 @router.get(
-    "/health/liveliness",  # Historical LiteLLM name; doesn't match k8s terminology but kept for backwards compatibility
+    "/health/liveliness",
+    openapi_extra=route_category(
+        RouteCategory.MANAGEMENT
+    ),  # Historical LiteLLM name; doesn't match k8s terminology but kept for backwards compatibility
     tags=["health"],
 )
 @router.get(
-    "/health/liveness",  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
+    "/health/liveness",
+    openapi_extra=route_category(
+        RouteCategory.MANAGEMENT
+    ),  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
     tags=["health"],
 )
 async def health_liveliness(response: Response):
@@ -2487,6 +2546,7 @@ async def health_liveliness(response: Response):
 
 @router.options(
     "/health/readiness",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
 )
 async def health_readiness_options():
@@ -2503,10 +2563,14 @@ async def health_readiness_options():
 
 @router.options(
     "/health/liveliness",
+    openapi_extra=route_category(RouteCategory.MANAGEMENT),
     tags=["health"],
 )
 @router.options(
-    "/health/liveness",  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
+    "/health/liveness",
+    openapi_extra=route_category(
+        RouteCategory.MANAGEMENT
+    ),  # Kubernetes has "liveness" probes (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#define-a-liveness-command)
     tags=["health"],
 )
 async def health_liveliness_options():
@@ -2523,6 +2587,7 @@ async def health_liveliness_options():
 
 @router.post(
     "/health/test_connection",
+    openapi_extra=route_category(RouteCategory.CONNECTION_TEST),
     tags=["health"],
     dependencies=[Depends(user_api_key_auth)],
 )
@@ -2704,16 +2769,21 @@ async def test_model_connection(
             )
         )
         # Merge: config params (from proxy config) as base, request params override
-        litellm_params = {
-            **_config_base_for_health_check(
-                config_litellm_params,
-                request_litellm_params,
-                allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
-                selected_by_id=selected_by_id,
-            ),
-            **CustomPricingLiteLLMParams.strip_custom_pricing_fields(
+        config_base: Final = _config_base_for_health_check(
+            config_litellm_params,
+            request_litellm_params,
+            allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
+            selected_by_id=selected_by_id,
+        )
+        request_params: Final = _OBJECT_MAPPING.validate_python(
+            CustomPricingLiteLLMParams.strip_custom_pricing_fields(
                 dict(_OBJECT_MAPPING.validate_python(request_litellm_params))
-            ),
+            )
+        )
+        blank_credentials: Final = blank_request_credentials_over_configured(request_params, config_base)
+        litellm_params = {
+            **config_base,
+            **{key: value for key, value in request_params.items() if key not in blank_credentials},
         }
 
         resolved_model_info: Final = loaded_model_info if loaded_model_info is not None else model_info

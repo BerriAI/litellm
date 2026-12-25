@@ -1,6 +1,7 @@
 import os
 from collections.abc import Mapping
 from typing import Final
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -734,6 +735,66 @@ class TestRepelloAIPostCall:
             '{"secret": "blocked output in function_call"}'
             in captured["json"]["scan_data"]["response"]
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool_call",
+        (
+            {"type": "function_call", "arguments": "blocked tool text"},
+            {"type": "custom_tool_call", "input": "blocked tool text"},
+        ),
+        ids=("function", "custom"),
+    )
+    async def test_tool_call_beside_a_message_in_a_responses_api_reply_is_scanned(
+        self, monkeypatch: pytest.MonkeyPatch, tool_call: dict[str, str]
+    ) -> None:
+        guardrail: Final = _guardrail(event_hook="post_call")
+        before, after = (
+            {
+                "type": "message",
+                "id": f"msg_{text}",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text, "annotations": []}],
+            }
+            for text in ("Running", " it.")
+        )
+        call: Final = {"id": "call_item", "call_id": "call_1", "name": "exec", "status": "completed", **tool_call}
+        post: Final = AsyncMock(return_value=_verdict_response("passed", "https://argus.test/analyze/response"))
+        monkeypatch.setattr(guardrail.async_handler, "post", post)
+
+        await guardrail.async_post_call_success_hook(
+            data={"input": "q"},
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=ResponsesAPIResponse(id="resp_1", created_at=0, output=[before, call, after]),
+        )
+
+        assert post.call_args.kwargs["json"]["scan_data"] == {"response": "Running it.\nblocked tool text"}
+
+    @pytest.mark.asyncio
+    async def test_responses_api_output_is_scanned_with_extra_provider_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        guardrail: Final = _guardrail(event_hook="post_call")
+        message: Final = {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "output text", "annotations": []}],
+        }
+        post: Final = AsyncMock(return_value=_verdict_response("passed", "https://argus.test/analyze/response"))
+        monkeypatch.setattr(guardrail.async_handler, "post", post)
+
+        await guardrail.async_post_call_success_hook(
+            data={"input": "q"},
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=ResponsesAPIResponse(
+                id="resp_1", created_at=0, output=[message], choices=[{"message": {"content": "extra text"}}]
+            ),
+        )
+
+        assert post.call_args.kwargs["json"]["scan_data"] == {"response": "extra text\noutput text"}
 
     @pytest.mark.asyncio
     async def test_multi_choice_joined(self, monkeypatch):

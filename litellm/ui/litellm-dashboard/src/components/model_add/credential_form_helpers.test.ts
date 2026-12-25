@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Providers } from "../provider_info_helpers";
 import {
   buildCredential,
+  buildNewCredential,
   displayNameChange,
   initialFormValues,
   resetCredentialFormOnProviderChange,
@@ -125,6 +126,22 @@ describe("buildCredential", () => {
     expect(credential.credential_name).toBe("openai-prod");
     expect(credential.display_name).toBe("Prod OpenAI");
     expect(credential.credential_values).toEqual(credentialValues);
+  });
+});
+
+describe("a credential name with surrounding whitespace", () => {
+  const padded = {
+    credential_name: " Openrouter 11/08 ",
+    custom_llm_provider: "openai",
+    credential_values: { api_key: "value" },
+  };
+
+  it("is trimmed for a new credential, matching the name the proxy stores", () => {
+    expect(buildNewCredential(padded).credential_name).toBe("Openrouter 11/08");
+  });
+
+  it("is kept exactly for an update, which the proxy rejects as a rename otherwise", () => {
+    expect(buildCredential(padded, padded.credential_values).credential_name).toBe(" Openrouter 11/08 ");
   });
 });
 

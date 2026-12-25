@@ -36,7 +36,11 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     REASONING_EFFORT_ADVERTISEMENT_ORDER,
     declared_reasoning_efforts,
 )
-from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning, warn_dropped_reasoning_params
+from litellm.litellm_core_utils.reasoning_effort_utils import (
+    REASONING_PARAMS,
+    warn_dropped_reasoning,
+    warn_dropped_reasoning_params,
+)
 from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.azure_ai.common_utils import (
     CHAT_COMPLETIONS_PATH,
@@ -52,7 +56,10 @@ from litellm.llms.azure_ai.common_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.fireworks_ai.common_utils import AZURE_FOUNDRY_FIREWORKS_MODEL_ID_PREFIX
-from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
+from litellm.llms.openai.chat.gpt_reasoning_transformation import (
+    OpenAIGPT5Config,
+    refuses_tool_choice_without_the_flag,
+)
 from litellm.llms.openai.common_utils import drop_params_from_unprocessable_entity_error
 from litellm.llms.openai.openai import OpenAIChatCompletionResponseIterator, OpenAIConfig
 from litellm.llms.xai.chat.transformation import XAIChatConfig
@@ -172,6 +179,7 @@ def _deployment_reads_breakpoints(model: str, litellm_params: Mapping[str, objec
 
 
 _REASONING_CONTENT_MODEL_PREFIXES: Final = (AZURE_FOUNDRY_FIREWORKS_MODEL_ID_PREFIX.casefold(), "kimi-")
+_MISTRAL_MODEL_PREFIXES: Final = ("mistral", "ministral", "codestral", "pixtral", "magistral", "devstral")
 
 
 def _capability_models(model: str, base_model: str | None) -> tuple[str, ...]:
@@ -225,6 +233,35 @@ def _catalog_row(key: str) -> Mapping[str, object] | None:
     if catalog_row is None or registered_row is None:
         return registered_row if catalog_row is None else catalog_row
     return {**catalog_row, **registered_row}
+
+
+def _lacks_capability(model: str, base_model: str | None, capability: str) -> bool:
+    name: Final = (base_model or model).removeprefix("azure_ai/").removeprefix("azure/")
+    row: Final = _catalog_row(f"azure_ai/{name}")
+    declared: Final = row.get(capability) if row is not None else None
+    if isinstance(declared, bool):
+        return not declared
+    return not name.startswith("model_router/") and name.rsplit("/", 1)[-1].casefold().startswith(
+        _MISTRAL_MODEL_PREFIXES
+    )
+
+
+def _without_rejected_params(
+    mapped_params: Mapping[str, object], model: str, base_model: str | None
+) -> dict[str, object]:  # mutable-ok: returned as required by OpenAIConfig
+    sendable: Final = {
+        param: value
+        for param, value in mapped_params.items()
+        if param != "stream_options" or not _lacks_capability(model, base_model, "supports_stream_options")
+    }
+    if "max_completion_tokens" not in sendable or not _lacks_capability(
+        model, base_model, "supports_max_completion_tokens"
+    ):
+        return sendable
+    return {
+        **{param: value for param, value in sendable.items() if param != "max_completion_tokens"},
+        "max_tokens": sendable["max_completion_tokens"],
+    }
 
 
 def _catalog_levels(model: str) -> tuple[str, ...] | None:
@@ -385,7 +422,11 @@ class AzureAIStudioConfig(OpenAIConfig):
         if not supports_tool_choice(model=f"azure_ai/{model}"):
             model_supports_tool_choice = False
         supported_params = (
-            azureAIGPT5Config.get_supported_openai_params(model)
+            list(
+                azureAIGPT5Config.supported_openai_params(
+                    model, refuses_tool_choice=refuses_tool_choice_without_the_flag
+                )
+            )
             if azureAIGPT5Config.is_model_gpt_5_model(model)
             else _with_reasoning_effort(
                 cast(  # cast-ok: OpenAIConfig returns parameter names but leaves the list elements untyped
@@ -436,7 +477,7 @@ class AzureAIStudioConfig(OpenAIConfig):
             level_check_waived=bool(declared_reasoning_efforts) or _REASONING_EFFORT in allowed_openai_params,
             drop_params=drop_params or litellm.drop_params is True,
         )
-        mapped_params: Final[dict[str, object]] = {  # mutable-ok: returned as required by OpenAIConfig
+        openai_params: Final[dict[str, object]] = {  # mutable-ok: OpenAIConfig.map_openai_params returns a dict
             **super().map_openai_params(
                 non_default_params=non_default_params,
                 optional_params=optional_params,
@@ -448,7 +489,12 @@ class AzureAIStudioConfig(OpenAIConfig):
             ),
             **foundry_effort,
         }
-        if "gpt-5-chat" not in model.rsplit("/", 1)[-1] or "max_tokens" not in mapped_params:
+        mapped_params: Final = _without_rejected_params(openai_params, model, base_model)
+        if (
+            "gpt-5-chat" not in model.rsplit("/", 1)[-1]
+            or "max_tokens" not in mapped_params
+            or _lacks_capability(model, base_model, "supports_max_completion_tokens")
+        ):
             return mapped_params
         return {
             **{param: value for param, value in mapped_params.items() if param != "max_tokens"},
@@ -797,6 +843,27 @@ class AzureAIStudioConfig(OpenAIConfig):
     def _error_has_tool_level_extra_fields(self, error_text: str) -> bool:
         return bool(re.search(r"tools\[\d+\]\.", error_text))
 
+    def get_http_error_retry_trigger(self, e: httpx.HTTPStatusError) -> str:
+        error_text: Final = e.response.text
+        has_tool_extra_fields: Final = self._error_has_tool_level_extra_fields(error_text)
+        triggers: Final = tuple(
+            name
+            for name, matched in (
+                ("tool_call_index_strip", "unknown field: parameter index is not a valid field" in error_text),
+                (
+                    "extra_params_drop",
+                    AzureFoundryErrorStrings.SET_EXTRA_PARAMETERS_TO_PASS_THROUGH.value in error_text,
+                ),
+                ("tool_extra_fields_drop", "Extra inputs are not permitted" in error_text and has_tool_extra_fields),
+                (
+                    "unprocessable_entity_param_drop",
+                    "Extra inputs are not permitted" in error_text and not has_tool_extra_fields,
+                ),
+            )
+            if matched
+        )
+        return ",".join(triggers) if triggers else super().get_http_error_retry_trigger(e=e)
+
     @property
     def max_retry_on_unprocessable_entity_error(self) -> int:
         return 2
@@ -826,11 +893,21 @@ class AzureAIStudioConfig(OpenAIConfig):
     def _drop_tool_level_extra_fields(self, request_data: dict[str, object], error_text: str) -> dict[str, object]:
         fields_to_drop: Final[Collection[str]] = set(re.findall(r"tools\[\d+\]\.([\w-]+)", error_text))
         tools: Final = request_data.get("tools")
+        dropped_fields: Final[list[str]] = []  # mutable-ok: local collection of dropped field names
         if fields_to_drop and isinstance(tools, list):
             for tool in tools:
                 if isinstance(tool, dict):
                     for field in fields_to_drop:
-                        tool.pop(field, None)
+                        if field in tool:
+                            tool.pop(field, None)
+                            dropped_fields.append(field)
+        if dropped_fields:
+            request: Final = _REQUEST_BODY.validate_python(request_data)
+            verbose_logger.warning(
+                "Dropping tool fields %s for model=%r because Azure AI rejected extra tool inputs.",
+                ", ".join(sorted(set(dropped_fields))),
+                _request_model(request),
+            )
         return request_data
 
     def _drop_extra_params_from_request_data(
@@ -838,17 +915,26 @@ class AzureAIStudioConfig(OpenAIConfig):
     ) -> dict[str, object]:
         params_to_drop: Final = self._extract_params_to_drop_from_error_text(error_text)
         if params_to_drop:
+            dropped_params: Final = [param for param in params_to_drop if param in request_data]
             request: Final = _REQUEST_BODY.validate_python(request_data)
+            model: Final = _request_model(request)
             warn_dropped_reasoning_params(
-                params_to_drop,
+                dropped_params,
                 request,
-                _request_model(request),
+                model,
                 "Azure AI rejected it as an extra parameter its deployment does not pass through.",
                 drop_params_gated=False,
             )
-            for param in params_to_drop:
-                if param in request_data:
-                    request_data.pop(param, None)
+            dropped_non_reasoning: Final = [param for param in dropped_params if param not in REASONING_PARAMS]
+            if dropped_non_reasoning:
+                verbose_logger.warning(
+                    "Dropping %s for model=%r because Azure AI rejected them as extra parameters "
+                    "its deployment does not pass through.",
+                    ", ".join(dropped_non_reasoning),
+                    model,
+                )
+            for param in dropped_params:
+                request_data.pop(param, None)
         return request_data
 
     def _extract_params_to_drop_from_error_text(self, error_text: str) -> list[str] | None:
