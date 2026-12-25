@@ -1253,6 +1253,38 @@ def test_an_ollama_check_sees_a_price_row_replaced_in_place(monkeypatch: pytest.
     assert (owned_before, OllamaModelInfo.is_in_loaded_cost_map(f"ollama/{name}")) == (False, True)
 
 
+def test_proxy_model_info_keeps_asking_the_server_when_a_sibling_deployment_sets_a_model_info_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+
+    from litellm.proxy.proxy_server import get_litellm_model_info
+
+    show_response: Final = {"capabilities": ["completion", "tools"], "model_info": {"llama.context_length": 8192}}
+    monkeypatch.setattr(
+        "litellm.module_level_client.post",
+        lambda url, json, headers=None, timeout=None: DummyResponse(show_response, status_code=200),
+    )
+    litellm_params: Final = {
+        "model": f"unlisted-{uuid.uuid4().hex}",
+        "custom_llm_provider": "ollama_chat",
+        "api_base": "https://ollama.test",
+    }
+    litellm.Router(
+        model_list=[
+            {"model_name": "edited", "litellm_params": dict(litellm_params), "model_info": {"tpm": 7}},
+            {"model_name": "untouched", "litellm_params": dict(litellm_params)},
+        ]
+    )
+    litellm.get_model_info.cache_clear()
+    try:
+        model_info: Final = get_litellm_model_info({"litellm_params": litellm_params, "model_info": {}})
+    finally:
+        litellm.get_model_info.cache_clear()
+
+    assert (model_info.get("max_input_tokens"), model_info.get("supports_function_calling")) == (8192, True)
+
+
 def test_a_registered_ollama_row_without_a_provider_answers_without_asking_the_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

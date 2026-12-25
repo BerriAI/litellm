@@ -65,10 +65,11 @@ def _is_row_of(row: object) -> bool:
     return fields is not None and fields.get("litellm_provider") in _STATIC_ROW_PROVIDERS
 
 
-def _holds_a_value(row: object) -> bool:
+def _holds_a_loaded_value(row: object) -> bool:
     fields: Final = as_str_mapping(row)
+    written: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
     return fields is not None and any(
-        value is not None for name, value in fields.items() if name not in _ROW_IDENTITY_FIELDS
+        value is not None for name, value in fields.items() if name not in _ROW_IDENTITY_FIELDS | written
     )
 
 
@@ -306,10 +307,7 @@ class OllamaModelInfo(BaseLLMModelInfo):
     def is_in_loaded_cost_map(model: str) -> bool:
         """Whether the loaded cost map has a row for the model. A row that holds only what a router or
         ``register_model`` wrote does not count."""
-        return any(
-            _holds_a_value(row) and (not isinstance(row, AliasedCostEntry) or row.keys() - row.registered_fields)
-            for row in OllamaModelInfo._static_rows(model)
-        )
+        return any(_holds_a_loaded_value(row) for row in OllamaModelInfo._static_rows(model))
 
     def look_up_server_reported_model_info(
         self, model: str, api_base: str | None, api_key: str | None

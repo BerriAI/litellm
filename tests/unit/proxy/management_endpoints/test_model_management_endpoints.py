@@ -4276,9 +4276,10 @@ def test_model_info_page_shows_and_does_not_pin_limits_read_from_the_provider(
     }
 
 
+@pytest.mark.parametrize("sibling_model_info", [None, {"tpm": 7}], ids=["alone", "beside-an-edited-sibling"])
 @pytest.mark.parametrize("provider", ["ollama", "ollama_chat"])
 def test_saving_the_model_info_page_does_not_pin_what_the_ollama_server_reported_for_a_dashboard_model(
-    provider: str, monkeypatch: pytest.MonkeyPatch
+    provider: str, sibling_model_info: Mapping[str, object] | None, monkeypatch: pytest.MonkeyPatch
 ):
     from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
 
@@ -4298,9 +4299,20 @@ def test_saving_the_model_info_page_does_not_pin_what_the_ollama_server_reported
             "model_info": {"id": "m1"},
         }
     )
+    siblings: Final = (
+        ()
+        if sibling_model_info is None
+        else (
+            {
+                "model_name": "edited",
+                "litellm_params": dict(deployment["litellm_params"]),
+                "model_info": {"id": "m0", **sibling_model_info},
+            },
+        )
+    )
     with httpx.Client(transport=httpx.MockTransport(answer)) as client:
         monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
-        router: Final = Router(model_list=[json.loads(json.dumps(dict(deployment)))])
+        router: Final = Router(model_list=[*siblings, json.loads(json.dumps(dict(deployment)))])
         shown: Final = _enrich_model_info_with_litellm_data(
             json.loads(json.dumps(dict(deployment))), llm_router=router
         )["model_info"]
