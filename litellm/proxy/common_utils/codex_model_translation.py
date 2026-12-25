@@ -127,9 +127,9 @@ def tier_price_keys() -> tuple[str, ...]:
     """The input price key of every service tier cost tracking prices. Cost tracking is imported on first use
     because `lite codex` imports this module before the SDK is initialized, and cost tracking imports the rest
     of the SDK."""
-    from litellm.cost.shared.rate_keys import SERVICE_TIER_COST_KEY_SUFFIXES
+    from litellm.cost.shared.rate_keys import REQUESTED_SERVICE_TIER_COST_KEY_SUFFIXES
 
-    return tuple(f"{TOKEN_PRICE_KEY}{suffix}" for suffix in SERVICE_TIER_COST_KEY_SUFFIXES)
+    return tuple(f"{TOKEN_PRICE_KEY}{suffix}" for suffix in REQUESTED_SERVICE_TIER_COST_KEY_SUFFIXES)
 
 
 def no_priced_deployment_lacks_tier(tier_id: str, deployments: Sequence[CodexDeploymentCapabilities]) -> bool:

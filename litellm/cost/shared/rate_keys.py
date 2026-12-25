@@ -65,20 +65,27 @@ _SERVICE_TIER_SUFFIXES: Final[tuple[str, ...]] = tuple(
 )
 
 
-_SERVICE_TIER_TO_COST_KEY_SUFFIX: Final[Mapping[str, str]] = MappingProxyType(
+_REQUESTED_SERVICE_TIER_TO_COST_KEY_SUFFIX: Final[Mapping[str, str]] = MappingProxyType(
     {
         ServiceTier.FLEX.value: ServiceTier.FLEX.value,
         ServiceTier.BALANCED.value: ServiceTier.BALANCED.value,
         ServiceTier.PRIORITY.value: ServiceTier.PRIORITY.value,
         ServiceTier.FAST.value: ServiceTier.PRIORITY.value,
         ServiceTier.ULTRAFAST.value: ServiceTier.ULTRAFAST.value,
-        LATENCY_OPTIMIZED_SERVICE_TIER: LATENCY_OPTIMIZED_SERVICE_TIER,
     }
+)
+
+_SERVICE_TIER_TO_COST_KEY_SUFFIX: Final[Mapping[str, str]] = MappingProxyType(
+    {**_REQUESTED_SERVICE_TIER_TO_COST_KEY_SUFFIX, LATENCY_OPTIMIZED_SERVICE_TIER: LATENCY_OPTIMIZED_SERVICE_TIER}
 )
 
 
 SERVICE_TIER_COST_KEY_SUFFIXES: Final[tuple[str, ...]] = tuple(
     sorted(frozenset(f"_{suffix}" for suffix in _SERVICE_TIER_TO_COST_KEY_SUFFIX.values()))
+)
+
+REQUESTED_SERVICE_TIER_COST_KEY_SUFFIXES: Final[tuple[str, ...]] = tuple(
+    sorted(frozenset(f"_{suffix}" for suffix in _REQUESTED_SERVICE_TIER_TO_COST_KEY_SUFFIX.values()))
 )
 
 

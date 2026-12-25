@@ -71,6 +71,7 @@ from litellm.cost.shared.model_resolution import (
 )
 from litellm.cost.shared.rate_keys import (
     FLAT_CACHE_RATE_KEYS,
+    REQUESTED_SERVICE_TIER_COST_KEY_SUFFIXES,
     SERVICE_TIER_COST_KEY_SUFFIXES,
     is_threshold_variant_of_set_cache_rate,
 )
@@ -404,7 +405,9 @@ def _inherited_service_tier_pricing(
     return {
         field: copy.deepcopy(value)
         for field, value in backend_entry.items()
-        if field.endswith(SERVICE_TIER_COST_KEY_SUFFIXES) and model_info.get(field) is None and value is not None
+        if field.endswith(REQUESTED_SERVICE_TIER_COST_KEY_SUFFIXES)
+        and model_info.get(field) is None
+        and value is not None
     }
 
 

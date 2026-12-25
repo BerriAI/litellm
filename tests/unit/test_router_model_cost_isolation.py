@@ -5135,10 +5135,8 @@ def test_deployment_model_cost_payload_includes_builtin_service_tier_pricing() -
         assert payload["input_cost_per_token_ultrafast"] == _TIER_BACKEND_ENTRY["input_cost_per_token_ultrafast"]
         assert payload["output_cost_per_token_ultrafast"] == _TIER_BACKEND_ENTRY["output_cost_per_token_ultrafast"]
         assert payload["input_cost_per_token_balanced"] == _TIER_BACKEND_ENTRY["input_cost_per_token_balanced"]
-        assert (
-            payload["output_cost_per_token_latency_optimized"]
-            == _TIER_BACKEND_ENTRY["output_cost_per_token_latency_optimized"]
-        )
+        assert "input_cost_per_token_latency_optimized" not in payload
+        assert "output_cost_per_token_latency_optimized" not in payload
         assert payload["input_cost_per_token"] == _CUSTOM_STANDARD_INPUT_RATE
         assert payload["output_cost_per_token"] == _CUSTOM_STANDARD_OUTPUT_RATE
     finally:
@@ -6637,3 +6635,86 @@ def test_a_price_removed_from_a_deployment_is_not_billed_after_the_update(price_
 
     assert with_the_output_price == pytest.approx(3 * 0.02)
     assert billed() == pytest.approx(100 * 0.01), "the removed output price is still billed"
+
+
+_LATENCY_ROW_KEY: Final = "us.amazon.nova-pro-v1:0"
+_LATENCY_ROW: Final = {
+    "litellm_provider": "bedrock_converse",
+    "mode": "chat",
+    "input_cost_per_token": 0.001,
+    "output_cost_per_token": 0.002,
+    "input_cost_per_token_latency_optimized": 0.003,
+    "output_cost_per_token_latency_optimized": 0.004,
+}
+
+
+@pytest.mark.parametrize("served_latency", ("optimized", None))
+@pytest.mark.parametrize(
+    ("deployment_prices", "optimized_rates", "standard_rates"),
+    (
+        pytest.param(
+            {"input_cost_per_token": 0.0005, "output_cost_per_token": 0.0007},
+            (0.0005, 0.0007),
+            (0.0005, 0.0007),
+            id="own-standard-prices",
+        ),
+        pytest.param(
+            {"input_cost_per_token_latency_optimized": 0.006, "output_cost_per_token_latency_optimized": 0.008},
+            (0.006, 0.008),
+            (0.001, 0.002),
+            id="own-latency-prices-only",
+        ),
+        pytest.param(
+            {
+                "input_cost_per_token": 0.0005,
+                "output_cost_per_token": 0.0007,
+                "input_cost_per_token_latency_optimized": 0.006,
+                "output_cost_per_token_latency_optimized": 0.008,
+            },
+            (0.006, 0.008),
+            (0.0005, 0.0007),
+            id="own-standard-and-latency-prices",
+        ),
+    ),
+)
+def test_a_custom_priced_bedrock_deployment_bills_latency_optimized_calls_at_its_own_prices(
+    monkeypatch: pytest.MonkeyPatch,
+    served_latency: str | None,
+    deployment_prices: dict[str, float],
+    optimized_rates: tuple[float, float],
+    standard_rates: tuple[float, float],
+) -> None:
+    from litellm.cost.entry import completion_cost
+    from litellm.types.utils import ModelResponse, Usage
+
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, _LATENCY_ROW_KEY: dict(_LATENCY_ROW)})
+    model_id: Final = "latency-custom-priced"
+    Router(
+        model_list=[
+            Deployment(
+                model_name="latency-custom-priced",
+                litellm_params=LiteLLM_Params(model=f"bedrock/{_LATENCY_ROW_KEY}", aws_region_name="us-east-2"),
+                model_info=ModelInfo(**{"id": model_id, **deployment_prices}),
+            ).to_json(exclude_none=True)
+        ]
+    )
+    response: Final = ModelResponse(
+        model=_LATENCY_ROW_KEY, usage=Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    )
+    response.hidden_params = {
+        "custom_llm_provider": "bedrock",
+        **(
+            {"provider_specific_fields": {"performance_config_latency": served_latency}}
+            if served_latency is not None
+            else {}
+        ),
+    }
+    input_rate, output_rate = optimized_rates if served_latency == "optimized" else standard_rates
+
+    assert completion_cost(
+        model=f"bedrock/{_LATENCY_ROW_KEY}",
+        completion_response=response,
+        custom_llm_provider="bedrock",
+        custom_pricing=True,
+        router_model_id=model_id,
+    ) == pytest.approx(100 * input_rate + 10 * output_rate)
