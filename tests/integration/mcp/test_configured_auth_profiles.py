@@ -210,7 +210,7 @@ def test_strict_scope_blocks_an_open_server_grant_outside_the_team_list(
                 "POST", "/key/generate", {"team_id": team, "object_permission": _permission(_PLAIN, "default")}
             )
             assert response.status_code == 400, response.text
-            assert "accessible config server ID" in response.text
+            assert "accessible server ID" in response.text
             assert _row_counts(strict) == before
 
 
@@ -261,7 +261,7 @@ def test_profile_grant_respects_inherited_scope(inherited_scope: Gateway, person
             "POST", "/key/generate", {**fields, "object_permission": _permission(_PLAIN, "default")}
         )
         assert result.status_code == 400, result.status_code
-        assert "accessible config server ID" in result.text
+        assert "accessible server ID" in result.text
         assert _row_counts(gateway) == before
         key: Final = scenario.key(**fields, object_permission=_permission(_SERVER, "default"))
         response: Final = call_tool(gateway, key, _SERVER, "tickets-add", {"a": 2, "b": 3})
@@ -474,3 +474,66 @@ def test_missing_last_profile_stops_dispatch_even_when_the_server_has_a_working_
             assert refused.status_code == 500, refused.text
             assert "Reader" in refused.text and "does not exist" in refused.text
             assert not tool_calls(peer.drain())
+
+
+_OTHER_DEFAULTS: Final = {
+    "open": {"auth_type": "none"},
+    "header": {"auth_type": "bearer_token", "auth_value": "default-bearer"},
+    "delegate": {"auth_type": "oauth_delegate"},
+    "upstream": {
+        "auth_type": "oauth2",
+        "delegate_auth_to_upstream": True,
+        "oauth2_flow": "authorization_code",
+        "authorization_url": "https://issuer.invalid/authorize",
+        "token_url": "https://issuer.invalid/token",
+    },
+    "interactive": {
+        "auth_type": "oauth2",
+        "oauth2_flow": "authorization_code",
+        "client_id": "interactive",
+        "client_secret": "os.environ/TEST_INTERACTIVE_SECRET",
+        "authorization_url": "https://issuer.invalid/authorize",
+        "token_url": "https://issuer.invalid/token",
+    },
+}
+
+
+def test_every_default_auth(tmp_path: Path) -> None:
+    config: Final = tmp_path / "config.yaml"
+    with mcp_peer() as peer, oauth_server() as issuer, gateway_from_environment() as gateway:
+        machine: Final = {
+            "id": "machine",
+            "auth_type": "oauth2",
+            "oauth2_flow": "client_credentials",
+            "client_id": "reader",
+            "client_secret": "os.environ/TEST_MACHINE_SECRET",
+            "token_url": issuer.issuer + "/token",
+        }
+        static: Final = {"id": "static", "auth_type": "bearer_token", "authentication_token": "stub-static"}
+        servers: Final = {
+            name: {
+                **peer.registration(),
+                **default,
+                "server_id": f"{name}-stable",
+                "alias": name,
+                "additional_auth": [machine, static],
+            }
+            for name, default in _OTHER_DEFAULTS.items()
+        }
+        config.write_text(_DEFAULTS.read_text() + "\n" + yaml.safe_dump({"mcp_servers": servers}))
+        with issuer.lock:
+            issuer.clients["reader"] = _ENV["TEST_MACHINE_SECRET"]
+        with owned_proxy(gateway, tmp_path, _ENV, config=config) as active, active.scenario() as scenario:
+            for name in servers:
+                server = f"{name}-stable"
+                for profile in ("static", "machine"):
+                    key = scenario.key(object_permission=_permission(server, profile))
+                    peer.drain()
+                    response = call_tool(active, key, server, f"{name}-add", {"a": 2, "b": 3})
+                    assert response.status_code == 200, (name, profile, response.text)
+                    if profile == "machine":
+                        assert _upstream_client(peer, issuer) == "reader"
+                        continue
+                    (call,) = tool_calls(peer.drain())
+                    headers = TypeAdapter(dict[bytes, bytes]).validate_python(call["headers"])
+                    assert headers[b"authorization"] == b"Bearer stub-static"

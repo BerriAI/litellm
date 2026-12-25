@@ -2,7 +2,8 @@ import asyncio
 import json
 import os
 import threading
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -19,6 +20,18 @@ from litellm.caching.llm_caching_handler import LLMClientCache
 from litellm.integrations.langsmith import LangsmithLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.integrations.langsmith import LangsmithQueueObject
+
+CALLER_RUN_ID: Final = "6f9619ff-8b86-4011-b42d-00c04fc964ff"
+OTHER_RUN_ID: Final = "0b8a2a5e-2f0b-4c0e-9f43-5d6c1b7a9e21"
+
+
+class OtherLibraryUuid:
+    """A UUID from a library such as uuid_utils, which the LangSmith SDK uses and which is no uuid.UUID subclass."""
+
+    hex: Final = CALLER_RUN_ID.replace("-", "")
+
+    def __str__(self) -> str:
+        return CALLER_RUN_ID
 
 
 @pytest.fixture
@@ -633,13 +646,101 @@ class TestLangsmithRootRunIdConsistency:
             {
                 "trace_id": "trace-1",
                 "parent_run_id": "parent-1",
-                "run_id": "child-1",
+                "run_id": CALLER_RUN_ID,
             }
         )
 
         assert data["trace_id"] == "trace-1"
-        assert data["id"] == "child-1"
+        assert data["id"] == CALLER_RUN_ID
         assert data["parent_run_id"] == "parent-1"
+
+    @pytest.mark.parametrize(
+        "run_ids",
+        [
+            {"run_id": "my-request-42"},
+            {"run_id": 42},
+            {"id": ["a"]},
+            {"run_id": CALLER_RUN_ID + "-extra"},
+            {"run_id": int("1" * 32)},
+            {"id": "my-request-42", "run_id": "my-request-43"},
+            {"run_id": " " + CALLER_RUN_ID.replace("-", "")[1:]},
+            {"run_id": "+" + CALLER_RUN_ID.replace("-", "")[1:]},
+            {"run_id": CALLER_RUN_ID.replace("-", "")[:4] + "_" + CALLER_RUN_ID.replace("-", "")[5:]},
+            {"id": "", "run_id": CALLER_RUN_ID},
+            {"id": None, "run_id": CALLER_RUN_ID},
+        ],
+        ids=[
+            "not-a-uuid",
+            "int",
+            "list",
+            "uuid-with-a-suffix",
+            "32-digit-int",
+            "malformed-id-and-run-id",
+            "space-and-31-hex-digits",
+            "plus-and-31-hex-digits",
+            "underscore-in-31-hex-digits",
+            "empty-id-beside-a-valid-run-id",
+            "null-id-beside-a-valid-run-id",
+        ],
+    )
+    def test_a_caller_run_id_langsmith_would_refuse_is_replaced_with_a_minted_root_run(
+        self, run_ids: Mapping[str, object]
+    ) -> None:
+        """LangSmith answers 422 and stores no run of the batch when one run's id is not a UUID."""
+        data: Final = self._prepare(run_ids)
+
+        assert str(uuid.UUID(data["id"])) == data["id"]
+        assert data["id"] != self._prepare(run_ids)["id"]
+        assert data["trace_id"] == data["id"]
+        assert data["dotted_order"].endswith(data["id"])
+
+    @pytest.mark.parametrize(
+        "run_ids, expected",
+        [
+            ({"run_id": CALLER_RUN_ID.upper()}, CALLER_RUN_ID),
+            ({"run_id": CALLER_RUN_ID.replace("-", "")}, CALLER_RUN_ID.replace("-", "")),
+            ({"run_id": "{" + CALLER_RUN_ID + "}"}, CALLER_RUN_ID),
+            ({"run_id": "urn:uuid:" + CALLER_RUN_ID}, CALLER_RUN_ID),
+            ({"run_id": uuid.UUID(CALLER_RUN_ID)}, CALLER_RUN_ID),
+            ({"run_id": OtherLibraryUuid()}, CALLER_RUN_ID),
+            ({"id": CALLER_RUN_ID, "run_id": OTHER_RUN_ID}, CALLER_RUN_ID),
+            ({"id": "my-request-42", "run_id": CALLER_RUN_ID}, CALLER_RUN_ID),
+        ],
+        ids=[
+            "uppercase",
+            "undashed",
+            "braced",
+            "urn",
+            "uuid-object",
+            "other-library-uuid-object",
+            "id-wins-over-run-id",
+            "malformed-id-falls-back-to-run-id",
+        ],
+    )
+    def test_a_caller_run_id_langsmith_takes_names_the_run(self, run_ids: Mapping[str, object], expected: str) -> None:
+        data: Final = json.loads(json.dumps(self._prepare(run_ids), default=str))
+
+        assert data["id"] == expected
+        assert data["trace_id"] == expected
+        assert data["dotted_order"].endswith(expected)
+
+    @pytest.mark.parametrize("value", [42, ["not", "a", "string"]], ids=["int", "list"])
+    @pytest.mark.parametrize("key, field", [("run_name", "name"), ("project_name", "session_name")])
+    def test_a_caller_name_langsmith_would_refuse_falls_back_to_the_default(
+        self, key: str, field: str, value: object
+    ) -> None:
+        assert self._prepare({key: value})[field] == self._prepare({})[field]
+
+    def test_a_null_project_name_still_reaches_langsmith_as_null(self) -> None:
+        """LangSmith stores a run whose session_name is null in its default project, but refuses a null name."""
+        assert self._prepare({"project_name": None})["session_name"] is None
+
+    def test_a_null_run_name_falls_back_to_the_default(self) -> None:
+        assert self._prepare({"run_name": None})["name"] == self._prepare({})["name"]
+
+    @pytest.mark.parametrize("key, field", [("run_name", "name"), ("project_name", "session_name")])
+    def test_a_caller_name_reaches_the_run(self, key: str, field: str) -> None:
+        assert self._prepare({key: "checkout-agent"})[field] == "checkout-agent"
 
     def test_caller_supplied_dotted_order_and_trace_id_are_untouched(self):
         dotted = "20260820T000000000000Ztrace-1.20260820T000001000000Zrun-1"

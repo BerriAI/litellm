@@ -1587,6 +1587,8 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
+    # Raw JSON, so that only the accounts parser reads it and no validation error repeats a secret.
+    additional_auth: JsonValue = Field(default=None, exclude=True, repr=False)
     # BYOM submission fields — set by the endpoint, not by the caller.
     # Any caller-provided values are silently overridden before persistence.
     approval_status: str | None = Field(
@@ -1710,6 +1712,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
+    additional_auth: JsonValue = Field(default=None, exclude=True, repr=False)
 
     @model_validator(mode="after")
     def validate_protocol_transport(self) -> "UpdateMCPServerRequest":
@@ -3935,7 +3938,9 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     allowed_openai_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
+    reasoning: JsonValue = None
     reasoning_effort: JsonValue = None
+    chat_template_kwargs: JsonValue = None
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None
@@ -5906,6 +5911,8 @@ class SpendUpdateQueueItem(TypedDict, total=False):
     entity_type: Litellm_EntityType
     entity_id: str
     response_cost: float | None
+    billed_at: ReadOnly[datetime | None]
+    charges: ReadOnly[tuple[tuple[datetime | None, float], ...]]
 
 
 class ToolDiscoveryQueueItem(TypedDict, total=False):
