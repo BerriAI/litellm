@@ -6,7 +6,7 @@
 ######################################################################
 import asyncio
 import os
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast
@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.core_helpers import attribute_or_none, has_attri
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.llms.openai.workload_identity import resolve_openai_workload_identity_config
 from litellm.proxy._types import *
+from litellm.proxy.auth.auth_checks import tag_max_budget_check_for_tags
 from litellm.proxy.auth.auth_utils import enforce_team_s3_bucket_allowlist
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.batches_endpoints.common_utils import validate_batch_list_limit
@@ -51,6 +52,7 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_query,
 )
 from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the_file_or_batch_create_may_exist
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     BATCH_CREATE_HIDDEN_PARAM,
@@ -120,8 +122,23 @@ def _require_batch_response(response: LLMResponseTypes) -> LiteLLMBatch:
     return response
 
 
+def _tag_budget_check(
+    prisma_client: PrismaClient, user_api_key_cache: UserApiKeyCache, proxy_logging_obj: ProxyLogging
+) -> Callable[[Sequence[str], UserAPIKeyAuth], Awaitable[None]]:
+    async def check(tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth) -> None:
+        await tag_max_budget_check_for_tags(
+            tags=tags,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            valid_token=user_api_key_dict,
+        )
+
+    return check
+
+
 def _litellm_executed_batch_runner(llm_router: Router, proxy_logging_obj: ProxyLogging) -> LiteLLMExecutedBatchRunner:
-    from litellm.proxy.proxy_server import general_settings, prisma_client
+    from litellm.proxy.proxy_server import general_settings, prisma_client, user_api_key_cache
 
     managed_files: Final = proxy_logging_obj.get_proxy_hook("managed_files")
     if prisma_client is None or not isinstance(managed_files, ManagedBatchStore):
@@ -136,6 +153,7 @@ def _litellm_executed_batch_runner(llm_router: Router, proxy_logging_obj: ProxyL
         batches=ManagedBatchRepository(prisma_client),
         proxy_logging_obj=proxy_logging_obj,
         general_settings=general_settings,
+        check_tag_budgets=_tag_budget_check(prisma_client, user_api_key_cache, proxy_logging_obj),
     )
 
 

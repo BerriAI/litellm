@@ -56,9 +56,16 @@ from litellm.constants import (
     UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY,
 )
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_BudgetTable,
+    LiteLLM_TagTable,
+    LitellmUserRoles,
+    ProxyException,
+    UserAPIKeyAuth,
+)
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.openai_files_endpoints.common_utils import (
     encode_file_id_with_model,
 )
@@ -4210,3 +4217,23 @@ def test_a_rejected_batches_request_logs_the_batches_call_type(
 
     assert response.status_code == 400, response.text
     assert failed_spend_row() == ("failure", call_type)
+
+
+@pytest.mark.asyncio
+async def test_the_executed_batch_runners_tag_budget_check_refuses_a_tag_over_its_max_budget(
+    rust_auth_stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budget: Final = LiteLLM_BudgetTable(max_budget=1.0)
+    rust_auth_stores.tag.seed(
+        "paid-tag", LiteLLM_TagTable(tag_name="paid-tag", spend=0.0, models=[], litellm_budget_table=budget)
+    )
+
+    async def current_spend(counter_key: str, fallback_spend: float, max_budget: float | None = None, **_: object) -> float:
+        return 1.5 if counter_key == "spend:tag:paid-tag" else fallback_spend
+
+    monkeypatch.setattr(proxy_server, "get_current_spend", current_spend)
+    check: Final = endpoints._tag_budget_check(MagicMock(), UserApiKeyCache(), ProxyLogging(user_api_key_cache=None))
+
+    with pytest.raises(litellm.BudgetExceededError) as refused:
+        await check(("paid-tag", "free-tag"), UserAPIKeyAuth(token="test-token"))
+    assert refused.value.entity_id == "paid-tag"

@@ -374,6 +374,20 @@ class FakeResultFileUploader:
         )
 
 
+class FakeTagBudgets:
+    def __init__(self, spent: frozenset[str] = frozenset()) -> None:
+        self.spent = spent
+        self.checked: list[tuple[str, ...]] = []
+
+    async def __call__(self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth) -> None:
+        self.checked.append(tuple(tags))
+        over_budget: Final = [tag for tag in tags if tag in self.spent]
+        if over_budget:
+            raise litellm.BudgetExceededError(
+                current_cost=1.0, max_budget=0.5, message=f"Budget has been exceeded! Tag={over_budget[0]}"
+            )
+
+
 @dataclass(frozen=True, slots=True)
 class Harness:
     runner: LiteLLMExecutedBatchRunner
@@ -384,6 +398,7 @@ class Harness:
     storage_factory: FakeStorageBackendFactory
     prisma: FakePrismaClient
     user: UserAPIKeyAuth
+    tag_budgets: FakeTagBudgets
     cache_partition: str | None = None
 
     async def create(self, endpoint: str = CHAT_ENDPOINT) -> LiteLLMBatch:
@@ -422,6 +437,7 @@ def make_runner(
     completion_window_seconds: float = 24 * 60 * 60,
     user: UserAPIKeyAuth | None = None,
     cache_partition: str | None = None,
+    tag_budgets: FakeTagBudgets | None = None,
 ) -> Harness:
     store = store_factory({INPUT_FILE_ID: managed_input_file()} if files is None else files)
     router = FakeRouter()
@@ -432,6 +448,7 @@ def make_runner(
     user = user or UserAPIKeyAuth(
         api_key="sk-batch-key", user_id="user-1", team_id="team-1", key_alias="alias-1", user_email="user@example.com"
     )
+    checked_budgets = tag_budgets or FakeTagBudgets()
     runner = LiteLLMExecutedBatchRunner(
         llm_router=cast("Router", router),
         prisma_client=cast("PrismaClient", prisma),
@@ -439,13 +456,14 @@ def make_runner(
         batches=ManagedBatchRepository(prisma),
         proxy_logging_obj=MagicMock(spec=ProxyLogging),
         general_settings=general_settings,
+        check_tag_budgets=checked_budgets,
         concurrency=concurrency,
         heartbeat_seconds=heartbeat_seconds,
         completion_window_seconds=completion_window_seconds,
         storage_backend_factory=storage_factory,
         upload_result_file=uploads,
     )
-    return Harness(runner, store, router, uploads, storage, storage_factory, prisma, user, cache_partition)
+    return Harness(runner, store, router, uploads, storage, storage_factory, prisma, user, checked_budgets, cache_partition)
 
 
 def seeded_batch(
@@ -1474,6 +1492,42 @@ async def test_a_rows_own_system_tag_is_never_charged_as_its_team_tag(monkeypatc
     assert await router.select(
         BATCH_MODEL, {"metadata": {"tags": [other_teams_tool_tag]}}, messages=[{"role": "user", "content": "hi"}]
     )
+
+
+async def test_a_row_naming_a_tag_whose_tag_budget_is_spent_fails_before_the_provider_is_called() -> None:
+    rows: Final = (
+        chat_row("row-spent", "over budget", litellm_metadata={"tags": ["premium"]}),
+        chat_row("row-ok", "within budget", litellm_metadata={"tags": ["fast"]}),
+    )
+    harness: Final = make_runner(content=jsonl(*rows), tag_budgets=FakeTagBudgets(spent=frozenset({"premium"})))
+    await harness.create_and_finish()
+
+    lines: Final = {custom_id: line for call in harness.uploads.calls for custom_id, line in call.lines().items()}
+    assert "Budget has been exceeded! Tag=premium" in str(lines["row-spent"]["response"])
+    assert lines["row-ok"]["response"]["status_code"] == 200
+    assert [call.kwargs["messages"][0]["content"] for call in harness.router.acompletion.await_args_list] == [
+        "within budget"
+    ]
+
+
+@pytest.mark.parametrize("litellm_metadata", [[], 5, True, "not json", '["fast"]'])
+async def test_a_row_whose_litellm_metadata_is_not_an_object_fails_with_a_direct_calls_400_before_the_provider(
+    litellm_metadata: object,
+) -> None:
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi", litellm_metadata=litellm_metadata)))
+    await harness.create_and_finish()
+
+    response: Final = harness.uploads.calls[0].lines()["row-1"]["response"]
+    assert "Invalid type for 'litellm_metadata': expected an object" in str(response)
+    assert harness.router.acompletion.await_count == 0
+
+
+async def test_a_row_whose_litellm_metadata_is_a_json_object_string_counts_its_own_tags() -> None:
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi", litellm_metadata='{"tags": ["fast"]}')))
+    await harness.create_and_finish()
+
+    assert harness.tag_budgets.checked == [("fast",)]
+    assert harness.uploads.calls[0].lines()["row-1"]["response"]["status_code"] == 200
 
 
 @ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS

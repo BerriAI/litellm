@@ -33,7 +33,7 @@ from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, normalized_metadata_object
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
 from litellm.proxy.openai_files_endpoints.storage_backend_service import StorageBackendFileService
 from litellm.proxy.utils import PrismaClient, ProxyLogging
@@ -125,10 +125,12 @@ class BatchInputLine(LiteLLMBaseModel):
 
 
 def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, object]:
-    claimed: Final = as_str_mapping(body.get("litellm_metadata"))
+    claimed: Final = body.get("litellm_metadata")
     if claimed is None:
-        return body
-    caller: Final = LiteLLMProxyRequestSetup.caller_metadata(dict(claimed))
+        return without(body, "litellm_metadata")
+    caller: Final = LiteLLMProxyRequestSetup.caller_metadata(
+        dict(normalized_metadata_object("litellm_metadata", claimed))
+    )
     return {**body, "litellm_metadata": _without_system_tags(caller)}
 
 
@@ -140,8 +142,6 @@ def _without_system_tags(metadata: Mapping[str, object]) -> Mapping[str, object]
 
 
 def _with_batch_request_tags(params: Mapping[str, object], batch_tags: Sequence[str]) -> Mapping[str, object]:
-    if "litellm_metadata" in params and params["litellm_metadata"] is None:
-        return without(params, "litellm_metadata")
     own: Final = as_str_mapping(params.get("litellm_metadata"))
     if own is None or get_tag_metadata_variable_name_from_kwargs(params) != "litellm_metadata":
         return params
@@ -227,6 +227,10 @@ class _ResultFileUploader(Protocol):
         user_api_key_dict: UserAPIKeyAuth,
         prisma_client: PrismaClient | None = None,
     ) -> Awaitable[OpenAIFileObject]: ...
+
+
+class _TagBudgetCheck(Protocol):
+    def __call__(self, tags: Sequence[str], user_api_key_dict: UserAPIKeyAuth, /) -> Awaitable[None]: ...
 
 
 @runtime_checkable
@@ -465,6 +469,7 @@ class LiteLLMExecutedBatchRunner:
         batches: ManagedBatchRepository,
         proxy_logging_obj: ProxyLogging,
         general_settings: Mapping[str, object],
+        check_tag_budgets: _TagBudgetCheck,
         concurrency: int = LITELLM_EXECUTED_BATCH_CONCURRENCY,
         heartbeat_seconds: float = _HEARTBEAT_SECONDS,
         completion_window_seconds: float = _COMPLETION_WINDOW_SECONDS,
@@ -477,6 +482,7 @@ class LiteLLMExecutedBatchRunner:
         self.batches = batches
         self.proxy_logging_obj = proxy_logging_obj
         self.general_settings = general_settings
+        self.check_tag_budgets = check_tag_budgets
         self.concurrency = concurrency
         self.heartbeat_seconds = heartbeat_seconds
         self.completion_window_seconds = completion_window_seconds
@@ -689,10 +695,18 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
+        body: Final = _without_proxy_owned_metadata(line.body)
+        own_tags: Final = tuple(
+            tag
+            for tag in get_tags_from_request_kwargs(body, metadata_variable_name="litellm_metadata")
+            if tag not in run.request_tags
+        )
+        if own_tags:
+            await self.check_tag_budgets(own_tags, run.user_api_key_dict)
         params: Final = MappingProxyType(
             _with_batch_request_tags(
                 {
-                    **_without_proxy_owned_metadata(line.body),
+                    **body,
                     "model": run.model,
                     "metadata": self._row_metadata(run),
                     "disable_fallbacks": True,
