@@ -2155,15 +2155,16 @@ def get_vertex_model_id_from_url(url: str) -> str | None:
     return match.group(1) if match else None
 
 
+_INTERACTIONS_ROUTE: Final = re.compile(r"(?:^|/)interactions(?:/([^/?:]+)(?::cancel|/cancel)?)?/?$")
+
+
 def is_vertex_interactions_route(url: str) -> bool:
-    return re.search(r"/interactions(?:/[^/]+)?(?::[^/]+)?(?:\?.*)?$", url) is not None
+    return _INTERACTIONS_ROUTE.search(urlsplit(url).path) is not None
 
 
 def get_vertex_interaction_id_from_url(url: str) -> str | None:
-    match: Final = re.search(r"/interactions/([^/?:]+)(?::[^/]+)?(?:\?.*)?$", url)
-    if not match:
-        return None
-    return match.group(1)
+    match: Final = _INTERACTIONS_ROUTE.search(urlsplit(url).path)
+    return match.group(1) if match else None
 
 
 def replace_project_and_location_in_route(requested_route: str, vertex_project: str, vertex_location: str) -> str:

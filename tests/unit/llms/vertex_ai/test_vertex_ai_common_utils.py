@@ -4386,3 +4386,15 @@ class TestVertexInteractionsUrlClassification:
 
     def test_get_interaction_id_none_for_short_form_create(self):
         assert get_vertex_interaction_id_from_url("v1beta1/interactions") is None
+
+    @pytest.mark.parametrize("prefix", ["v1beta1", "/vertex_ai/v1/projects/p/locations/global"])
+    @pytest.mark.parametrize("suffix", ["/cancel", "/cancel?alt=json", ":cancel", ":cancel?alt=json"])
+    def test_cancel_identifies_only_the_interaction_id(self, prefix: str, suffix: str) -> None:
+        url = f"{prefix}/interactions/video-abc{suffix}"
+        assert is_vertex_interactions_route(url)
+        assert get_vertex_interaction_id_from_url(url) == "video-abc"
+
+    @pytest.mark.parametrize("url", ["v1/interactions/id/other", "v1/models/test?next=/interactions/id/cancel"])
+    def test_other_routes_cannot_supply_an_interaction_id(self, url: str) -> None:
+        assert not is_vertex_interactions_route(url)
+        assert get_vertex_interaction_id_from_url(url) is None

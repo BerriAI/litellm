@@ -1,630 +1,262 @@
+import base64
 import json
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from collections.abc import Iterator
+from typing import Final
+from uuid import uuid4
 
 import pytest
-from fastapi import Response
+import responses
+import respx
+from fastapi import Request, Response
+from fastapi.testclient import TestClient
 
-from litellm.llms.vertex_ai.interactions_passthrough.id_codec import decode, encode
+import litellm
+from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
+from litellm.proxy import proxy_server
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     _encode_interaction_response,
-    _relay_vertex_call,
     _resolve_interactions_input_routing,
+    passthrough_endpoint_router,
 )
-from litellm.types.passthrough_endpoints.pass_through_endpoints import (
-    LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
-)
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY
+from litellm.types.utils import CredentialItem
+
+_MODEL: Final = "gemini-omni-flash-preview"
+_SHORT: Final = "/vertex_ai/v1beta1/interactions"
+_FULL: Final = "/vertex-ai/v1beta1/projects/placeholder/locations/global/interactions"
+_UPSTREAM: Final = "https://aiplatform.googleapis.com/v1beta1/projects/origin/locations/global/interactions"
+_RAW: Final = "video-abc"
+_TOKEN: Final = uuid4().hex
 
 
-def _mock_request(method: str, body: dict | None):
-    request = MagicMock()
-    request.method = method
-    request.headers = {}
-    state = MagicMock()
-    request.state = state
-    request.json = AsyncMock(return_value=(body or {}))
-    return request, state
-
-
-def _mock_router(vertex_project, vertex_location):
-    router = MagicMock()
-    router.get_available_deployment_for_pass_through.return_value = {
-        "litellm_params": {
-            "vertex_project": vertex_project,
-            "vertex_location": vertex_location,
-            "model": "vertex_ai/gemini-omni-flash-preview",
-        }
-    }
-    return router
-
-
-def _make_response(payload: dict) -> Response:
-    return Response(content=json.dumps(payload), status_code=200, media_type="application/json")
-
-
-@pytest.mark.asyncio
-async def test_create_auto_routes_and_encodes_id():
-    request, state = _mock_request("POST", {"model": "gemini-omni-flash-preview", "background": True})
-    fastapi_response = MagicMock()
-    handler = MagicMock()
-    handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
-    router = _mock_router("real-proj", "global")
-
-    captured = {}
-
-    def fake_create_pass_through_route(endpoint, target, custom_headers, is_streaming_request, **kwargs):
-        captured["target"] = target
-
-        async def endpoint_func(request, fastapi_response, user_api_key_dict):
-            return _make_response({"id": "video-abc", "status": "in_progress"})
-
-        return endpoint_func
-
-    async def _echo_prep_headers(**kwargs):
-        return (
-            {},
-            False,
-            kwargs["vertex_project"],
-            kwargs["vertex_location"],
-        )
-
-    endpoint = "/vertex_ai/v1beta1/projects/PLACEHOLDER/locations/global/interactions"
-
-    with (
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
-        ) as mock_pt_router,
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            side_effect=fake_create_pass_through_route,
-        ),
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
-            new=AsyncMock(side_effect=_echo_prep_headers),
-        ),
-    ):
-        mock_pt_router.get_vertex_credentials.return_value = MagicMock()
-        result = await _relay_vertex_call(
-            endpoint=endpoint,
-            request=request,
-            fastapi_response=fastapi_response,
-            get_vertex_pass_through_handler=handler,
-            llm_router=router,
-            general_settings={"vertex_interactions_passthrough_auto_routing": True},
-            user_api_key_dict=MagicMock(),
-            router_credentials=None,
-            call_id="test-call",
-        )
-
-    assert "projects/real-proj/" in captured["target"]
-    payload = json.loads(bytes(result.body))
-    decoded = decode(payload["id"])
-    assert decoded is not None
-    assert (decoded.project, decoded.location, decoded.raw_id) == ("real-proj", "global", "video-abc")
-
-
-@pytest.mark.asyncio
-async def test_create_short_form_url_without_project_auto_routes():
-    # Short form like generateContent: no projects/locations in the URL at all.
-    request, state = _mock_request("POST", {"model": "gemini-omni-flash-preview", "background": True})
-    fastapi_response = MagicMock()
-    handler = MagicMock()
-    handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
-    router = _mock_router("real-proj", "global")
-
-    captured = {}
-
-    def fake_create_pass_through_route(endpoint, target, custom_headers, is_streaming_request, **kwargs):
-        captured["target"] = target
-
-        async def endpoint_func(request, fastapi_response, user_api_key_dict):
-            return _make_response({"id": "video-abc", "status": "in_progress"})
-
-        return endpoint_func
-
-    async def _echo_prep_headers(**kwargs):
-        return (
-            {},
-            False,
-            kwargs["vertex_project"],
-            kwargs["vertex_location"],
-        )
-
-    endpoint = "v1beta1/interactions"
-
-    with (
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
-        ) as mock_pt_router,
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            side_effect=fake_create_pass_through_route,
-        ),
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
-            new=AsyncMock(side_effect=_echo_prep_headers),
-        ),
-    ):
-        mock_pt_router.get_vertex_credentials.return_value = MagicMock()
-        result = await _relay_vertex_call(
-            endpoint=endpoint,
-            request=request,
-            fastapi_response=fastapi_response,
-            get_vertex_pass_through_handler=handler,
-            llm_router=router,
-            general_settings={"vertex_interactions_passthrough_auto_routing": True},
-            user_api_key_dict=MagicMock(),
-            router_credentials=None,
-            call_id="test-call",
-        )
-
-    # litellm filled in the resolved project/location for the projectless URL.
-    assert "projects/real-proj/locations/global/interactions" in captured["target"]
-    payload = json.loads(bytes(result.body))
-    decoded = decode(payload["id"])
-    assert decoded is not None
-    assert (decoded.project, decoded.location, decoded.raw_id) == ("real-proj", "global", "video-abc")
-
-
-@pytest.mark.asyncio
-async def test_get_short_form_url_routes_back_via_opaque_id():
-    # Short form get: no projects/locations; the opaque id supplies them.
-    opaque = encode("real-proj", "global", "video-abc")
-    request, state = _mock_request("GET", None)
-    fastapi_response = MagicMock()
-    handler = MagicMock()
-    handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
-
-    captured = {}
-
-    def fake_create_pass_through_route(endpoint, target, custom_headers, is_streaming_request, **kwargs):
-        captured["target"] = target
-
-        async def endpoint_func(request, fastapi_response, user_api_key_dict):
-            return _make_response({"id": "video-abc", "status": "completed"})
-
-        return endpoint_func
-
-    async def _echo_prep_headers(**kwargs):
-        return (
-            {},
-            False,
-            kwargs["vertex_project"],
-            kwargs["vertex_location"],
-        )
-
-    endpoint = f"v1beta1/interactions/{opaque}"
-
-    with (
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
-        ) as mock_pt_router,
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            side_effect=fake_create_pass_through_route,
-        ),
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
-            new=AsyncMock(side_effect=_echo_prep_headers),
-        ),
-    ):
-        mock_pt_router.get_vertex_credentials.return_value = MagicMock()
-        result = await _relay_vertex_call(
-            endpoint=endpoint,
-            request=request,
-            fastapi_response=fastapi_response,
-            get_vertex_pass_through_handler=handler,
-            llm_router=MagicMock(),
-            general_settings={"vertex_interactions_passthrough_auto_routing": True},
-            user_api_key_dict=MagicMock(),
-            router_credentials=None,
-            call_id="test-call",
-        )
-
-    # Routed to the decoded project with the raw id, project filled in by litellm.
-    assert "projects/real-proj/locations/global/interactions/video-abc" in captured["target"]
-    payload = json.loads(bytes(result.body))
-    assert payload["id"] == opaque
-
-
-@pytest.mark.asyncio
-async def test_get_routes_back_via_opaque_id_ignoring_url_project():
-    opaque = encode("real-proj", "global", "video-abc")
-    request, state = _mock_request("GET", None)
-    fastapi_response = MagicMock()
-    handler = MagicMock()
-    handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
-
-    captured = {}
-
-    def fake_create_pass_through_route(endpoint, target, custom_headers, is_streaming_request, **kwargs):
-        captured["target"] = target
-
-        async def endpoint_func(request, fastapi_response, user_api_key_dict):
-            return _make_response({"id": "video-abc", "status": "completed"})
-
-        return endpoint_func
-
-    async def _echo_prep_headers(**kwargs):
-        return (
-            {},
-            False,
-            kwargs["vertex_project"],
-            kwargs["vertex_location"],
-        )
-
-    endpoint = f"/vertex_ai/v1beta1/projects/PLACEHOLDER/locations/global/interactions/{opaque}"
-
-    with (
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
-        ) as mock_pt_router,
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            side_effect=fake_create_pass_through_route,
-        ),
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
-            new=AsyncMock(side_effect=_echo_prep_headers),
-        ),
-    ):
-        mock_pt_router.get_vertex_credentials.return_value = MagicMock()
-        result = await _relay_vertex_call(
-            endpoint=endpoint,
-            request=request,
-            fastapi_response=fastapi_response,
-            get_vertex_pass_through_handler=handler,
-            llm_router=MagicMock(),
-            general_settings={"vertex_interactions_passthrough_auto_routing": True},
-            user_api_key_dict=MagicMock(),
-            router_credentials=None,
-            call_id="test-call",
-        )
-
-    assert "projects/real-proj/" in captured["target"]
-    assert "interactions/video-abc" in captured["target"]
-    payload = json.loads(bytes(result.body))
-    assert payload["id"] == opaque
-
-
-@pytest.mark.asyncio
-async def test_flag_off_leaves_url_untouched():
-    request, state = _mock_request("POST", {"model": "gemini-omni-flash-preview"})
-    fastapi_response = MagicMock()
-    handler = MagicMock()
-    handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
-    router = _mock_router("real-proj", "global")
-
-    captured = {}
-
-    def fake_create_pass_through_route(endpoint, target, custom_headers, is_streaming_request, **kwargs):
-        captured["target"] = target
-
-        async def endpoint_func(request, fastapi_response, user_api_key_dict):
-            return _make_response({"id": "video-abc", "status": "in_progress"})
-
-        return endpoint_func
-
-    async def _echo_prep_headers(**kwargs):
-        return (
-            {},
-            False,
-            kwargs["vertex_project"],
-            kwargs["vertex_location"],
-        )
-
-    endpoint = "/vertex_ai/v1beta1/projects/PLACEHOLDER/locations/global/interactions"
-
-    with (
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
-        ) as mock_pt_router,
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            side_effect=fake_create_pass_through_route,
-        ),
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
-            new=AsyncMock(side_effect=_echo_prep_headers),
-        ),
-    ):
-        mock_pt_router.get_vertex_credentials.return_value = MagicMock()
-        result = await _relay_vertex_call(
-            endpoint=endpoint,
-            request=request,
-            fastapi_response=fastapi_response,
-            get_vertex_pass_through_handler=handler,
-            llm_router=router,
-            general_settings={},
-            user_api_key_dict=MagicMock(),
-            router_credentials=None,
-            call_id="test-call",
-        )
-
-    assert "projects/PLACEHOLDER/" in captured["target"]
-    payload = json.loads(bytes(result.body))
-    assert payload["id"] == "video-abc"
-    assert decode(payload["id"]) is None
-
-
-@pytest.mark.asyncio
-async def test_create_response_preserves_upstream_headers():
-    request, state = _mock_request("POST", {"model": "gemini-omni-flash-preview"})
-    fastapi_response = MagicMock()
-    handler = MagicMock()
-    handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
-    router = _mock_router("real-proj", "global")
-
-    def fake_create_pass_through_route(endpoint, target, custom_headers, is_streaming_request, **kwargs):
-        async def endpoint_func(request, fastapi_response, user_api_key_dict):
-            return Response(
-                content=json.dumps({"id": "video-abc", "status": "in_progress"}),
-                status_code=200,
-                media_type="application/json",
-                headers={"x-goog-request-id": "trace-123"},
+@pytest.fixture
+def proxy(monkeypatch: pytest.MonkeyPatch, httpx_transport: None) -> Iterator[TestClient]:
+    monkeypatch.setenv("LITELLM_SALT_KEY", uuid4().hex)
+    monkeypatch.setattr(proxy_server, "master_key", None)
+    monkeypatch.setitem(proxy_server.general_settings, "vertex_interactions_passthrough_auto_routing", True)
+    monkeypatch.setattr(passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
+    monkeypatch.setattr(passthrough_endpoint_router, "default_vertex_config", None)
+    credentials: Final = json.dumps(
+        {"type": "authorized_user", "client_id": "example", "client_secret": uuid4().hex, "refresh_token": uuid4().hex}
+    )
+    origin: Final = {"vertex_project": "origin", "vertex_location": "global", "vertex_credentials": credentials}
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="named", credential_info={}, credential_values=origin)],
+    )
+    params: Final = {"model": f"vertex_ai/{_MODEL}", "use_in_pass_through": True}
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": _MODEL, "litellm_params": {**params, **origin}},
+            {"model_name": "named-model", "litellm_params": {**params, "litellm_credential_name": "named"}},
+            {
+                "model_name": "other",
+                "litellm_params": {**params, **origin, "vertex_project": "other", "vertex_location": "us-central1"},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    client: Final = TestClient(proxy_server.app)
+    try:
+        with responses.RequestsMock(assert_all_requests_are_fired=False) as oauth:
+            oauth.post(
+                "https://oauth2.googleapis.com/token",
+                json={"access_token": _TOKEN, "expires_in": 3600, "token_type": "Bearer"},
             )
-
-        return endpoint_func
-
-    async def _echo_prep_headers(**kwargs):
-        return (
-            {},
-            False,
-            kwargs["vertex_project"],
-            kwargs["vertex_location"],
-        )
-
-    endpoint = "/vertex_ai/v1beta1/projects/PLACEHOLDER/locations/global/interactions"
-
-    with (
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
-        ) as mock_pt_router,
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            side_effect=fake_create_pass_through_route,
-        ),
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
-            new=AsyncMock(side_effect=_echo_prep_headers),
-        ),
-    ):
-        mock_pt_router.get_vertex_credentials.return_value = MagicMock()
-        result = await _relay_vertex_call(
-            endpoint=endpoint,
-            request=request,
-            fastapi_response=fastapi_response,
-            get_vertex_pass_through_handler=handler,
-            llm_router=router,
-            general_settings={"vertex_interactions_passthrough_auto_routing": True},
-            user_api_key_dict=MagicMock(),
-            router_credentials=None,
-            call_id="test-call",
-        )
-
-    assert result.headers["x-goog-request-id"] == "trace-123"
-    assert int(result.headers["content-length"]) == len(bytes(result.body))
-    payload = json.loads(bytes(result.body))
-    assert decode(payload["id"]) is not None
+            yield client
+    finally:
+        client.close()
+        router.retire()
 
 
-@pytest.mark.asyncio
-async def test_get_round_trip_through_real_prepare_auth_headers():
-    from litellm.types.passthrough_endpoints.vertex_ai import (
-        VertexPassThroughCredentials,
+def _create(proxy: TestClient, upstream: respx.MockRouter, path: str = _SHORT, model: str = _MODEL) -> str:
+    route: Final = upstream.post(_UPSTREAM).respond(
+        json={"id": _RAW, "status": "completed"}, headers={"x-goog-request-id": "trace"}
     )
-
-    opaque = encode("real-proj", "global", "video-abc")
-    request, state = _mock_request("GET", None)
-    fastapi_response = MagicMock()
-    handler = MagicMock()
-    handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
-
-    captured = {}
-
-    def fake_create_pass_through_route(endpoint, target, custom_headers, is_streaming_request, **kwargs):
-        captured["target"] = target
-
-        async def endpoint_func(request, fastapi_response, user_api_key_dict):
-            return _make_response({"id": "video-abc", "status": "completed"})
-
-        return endpoint_func
-
-    endpoint = f"/vertex_ai/v1beta1/projects/PLACEHOLDER/locations/global/interactions/{opaque}"
-
-    with (
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
-        ) as mock_pt_router,
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            side_effect=fake_create_pass_through_route,
-        ),
-        patch(
-            "litellm.llms.vertex_ai.vertex_llm_base.VertexBase.ensure_access_token_async",
-            new=AsyncMock(side_effect=lambda credentials, project_id, custom_llm_provider: ("tok", project_id)),
-        ),
-        patch(
-            "litellm.llms.vertex_ai.vertex_llm_base.VertexBase.get_token_and_url",
-            new=MagicMock(return_value=("tok", "https://aiplatform.googleapis.com")),
-        ),
-    ):
-        # A credential registered for the decoded project: its vertex_project
-        # equals the lookup key, so _prepare_vertex_auth_headers is idempotent.
-        mock_pt_router.get_vertex_credentials.return_value = VertexPassThroughCredentials(
-            vertex_project="real-proj",
-            vertex_location="global",
-            vertex_credentials="/fake/creds.json",
-        )
-        result = await _relay_vertex_call(
-            endpoint=endpoint,
-            request=request,
-            fastapi_response=fastapi_response,
-            get_vertex_pass_through_handler=handler,
-            llm_router=MagicMock(),
-            general_settings={"vertex_interactions_passthrough_auto_routing": True},
-            user_api_key_dict=MagicMock(),
-            router_credentials=None,
-            call_id="test-call",
-        )
-
-    # Credentials were looked up by the DECODED project, not the placeholder URL.
-    assert mock_pt_router.get_vertex_credentials.call_args.kwargs["project_id"] == "real-proj"
-    # Routed to the decoded project with the raw id, through the real auth-header path.
-    assert "projects/real-proj/" in captured["target"]
-    assert "interactions/video-abc" in captured["target"]
-    # Response re-encodes to the SAME opaque id the caller sent (stable polling).
-    payload = json.loads(bytes(result.body))
-    assert payload["id"] == opaque
+    body: Final = {"model": model, "input": "a red balloon"}
+    result: Final = proxy.post(path, json=body)
+    assert result.status_code == 200, result.text
+    assert result.headers["x-goog-request-id"] == "trace"
+    assert int(result.headers["content-length"]) == len(result.content)
+    assert route.calls.last.request.headers["authorization"] == " ".join(("Bearer", _TOKEN))
+    assert json.loads(route.calls.last.request.content) == body
+    opaque: Final = result.json()["id"]
+    assert opaque and opaque != _RAW
+    return opaque
 
 
-@pytest.mark.asyncio
-async def test_streaming_create_response_passes_through_untouched():
-    from fastapi.responses import StreamingResponse
-
-    request, state = _mock_request("POST", {"model": "gemini-omni-flash-preview", "stream": True})
-    fastapi_response = MagicMock()
-    handler = MagicMock()
-    handler.get_default_base_target_url.return_value = "https://aiplatform.googleapis.com"
-    router = _mock_router("real-proj", "global")
-
-    captured = {}
-    sentinel = StreamingResponse(iter([b"data: {}\n\n"]), media_type="text/event-stream")
-
-    def fake_create_pass_through_route(endpoint, target, custom_headers, is_streaming_request, **kwargs):
-        captured["target"] = target
-
-        async def endpoint_func(request, fastapi_response, user_api_key_dict):
-            return sentinel
-
-        return endpoint_func
-
-    async def _echo_prep_headers(**kwargs):
-        return (
-            {},
-            False,
-            kwargs["vertex_project"],
-            kwargs["vertex_location"],
-        )
-
-    endpoint = "/vertex_ai/v1beta1/projects/PLACEHOLDER/locations/global/interactions"
-
-    with (
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.passthrough_endpoint_router"
-        ) as mock_pt_router,
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.create_pass_through_route",
-            side_effect=fake_create_pass_through_route,
-        ),
-        patch(
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints._prepare_vertex_auth_headers",
-            new=AsyncMock(side_effect=_echo_prep_headers),
-        ),
-    ):
-        mock_pt_router.get_vertex_credentials.return_value = MagicMock()
-        result = await _relay_vertex_call(
-            endpoint=endpoint,
-            request=request,
-            fastapi_response=fastapi_response,
-            get_vertex_pass_through_handler=handler,
-            llm_router=router,
-            general_settings={"vertex_interactions_passthrough_auto_routing": True},
-            user_api_key_dict=MagicMock(),
-            router_credentials=None,
-            call_id="test-call",
-        )
-
-    # Input-side model resolution still applied for a streaming create.
-    assert "projects/real-proj/" in captured["target"]
-    # A StreamingResponse has no `.body`, so the output encode degrades to a
-    # no-op and the streaming response is returned untouched (never buffered).
-    assert result is sentinel
+@pytest.mark.parametrize(("path", "model"), [(_SHORT, _MODEL), (_FULL, _MODEL), (_SHORT, "named-model")])
+def test_create_and_poll_use_the_deployment_credentials(
+    proxy: TestClient, respx_mock: respx.MockRouter, path: str, model: str
+) -> None:
+    opaque: Final = _create(proxy, respx_mock, path, model)
+    upstream: Final = respx_mock.get(f"{_UPSTREAM}/{_RAW}").respond(json={"id": _RAW, "status": "completed"})
+    result: Final = proxy.get(f"{path}/{opaque}")
+    assert result.status_code == 200, result.text
+    assert result.json() == {"id": opaque, "status": "completed"}
+    assert upstream.calls.last.request.headers["authorization"] == " ".join(("Bearer", _TOKEN))
 
 
-def test_encode_response_noop_for_non_response_return():
-    obj = object()
-    assert _encode_interaction_response(obj, "proj", "global") is obj
+@pytest.mark.parametrize(("method", "suffix"), [("POST", "/cancel"), ("POST", ":cancel"), ("DELETE", "")])
+def test_item_actions_forward_the_provider_id_and_preserve_the_suffix(
+    proxy: TestClient, respx_mock: respx.MockRouter, method: str, suffix: str
+) -> None:
+    opaque: Final = _create(proxy, respx_mock)
+    upstream: Final = respx_mock.request(method, f"{_UPSTREAM}/{_RAW}{suffix}").respond(json={"id": _RAW})
+    result: Final = proxy.request(method, f"{_FULL}/{opaque}{suffix}")
+    assert result.status_code == 200, result.text
+    assert upstream.called
+    assert result.json() == {"id": opaque}
 
 
-def test_encode_response_noop_for_non_json_body():
-    resp = Response(content=b"not json", status_code=200, media_type="text/plain")
-    assert _encode_interaction_response(resp, "proj", "global") is resp
+def test_continuation_uses_the_previous_project_even_when_the_model_resolves_elsewhere(
+    proxy: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    opaque: Final = _create(proxy, respx_mock)
+    upstream: Final = respx_mock.post(_UPSTREAM).respond(json={"id": "next"})
+    result: Final = proxy.post(_FULL, json={"model": "other", "input": "continue", "previous_interaction_id": opaque})
+    assert result.status_code == 200, result.text
+    assert json.loads(upstream.calls.last.request.content) == {
+        "model": "other",
+        "input": "continue",
+        "previous_interaction_id": _RAW,
+    }
+    assert result.json()["id"] not in ("next", opaque)
 
 
-def test_encode_response_noop_for_non_dict_json_body():
-    resp = Response(content=json.dumps([1, 2, 3]), status_code=200, media_type="application/json")
-    assert _encode_interaction_response(resp, "proj", "global") is resp
-
-
-def test_encode_response_noop_when_no_id_field():
-    resp = Response(content=json.dumps({"status": "in_progress"}), status_code=200, media_type="application/json")
-    assert _encode_interaction_response(resp, "proj", "global") is resp
-
-
-@pytest.mark.asyncio
-async def test_resolve_input_routing_body_read_error_falls_back_to_url():
-    request = MagicMock()
-    request.method = "POST"
-    request.state = SimpleNamespace()
-    request.json = AsyncMock(side_effect=ValueError("bad body"))
-    endpoint = "/vertex_ai/v1beta1/projects/url-proj/locations/global/interactions"
-
-    new_endpoint, project, location = await _resolve_interactions_input_routing(
-        endpoint=endpoint,
-        request=request,
-        vertex_project="url-proj",
-        vertex_location="global",
-        llm_router=MagicMock(),
+@pytest.mark.parametrize("previous", [True, False])
+def test_unsigned_routing_id_is_rejected_before_forwarding(
+    proxy: TestClient, respx_mock: respx.MockRouter, previous: bool
+) -> None:
+    unsigned: Final = (
+        base64.urlsafe_b64encode(b"litellm_proxy:vertex_interaction;project,origin;location,global;raw_id,video-abc")
+        .decode()
+        .rstrip("=")
     )
-    assert new_endpoint == endpoint
-    assert (project, location) == ("url-proj", "global")
+    result: Final = (
+        proxy.post(_SHORT, json={"previous_interaction_id": unsigned})
+        if previous
+        else proxy.get(f"{_SHORT}/{unsigned}")
+    )
+    assert result.status_code == 400, result.text
+    assert not respx_mock.calls
+
+
+@pytest.mark.parametrize("previous", [True, False])
+def test_changed_signature_is_rejected_for_items_and_continuations(
+    proxy: TestClient, respx_mock: respx.MockRouter, previous: bool
+) -> None:
+    opaque: Final = _create(proxy, respx_mock)
+    changed: Final = opaque[:-1] + ("A" if opaque[-1] != "A" else "B")
+    respx_mock.reset()
+    result: Final = (
+        proxy.post(_SHORT, json={"model": _MODEL, "previous_interaction_id": changed})
+        if previous
+        else proxy.post(f"{_SHORT}/{changed}/cancel")
+    )
+    assert result.status_code == 400, result.text
+    assert not respx_mock.calls
+
+
+def test_cannot_issue_unsigned_ids_without_a_proxy_secret(
+    proxy: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("LITELLM_SALT_KEY")
+    result: Final = proxy.post(_SHORT, json={"model": _MODEL})
+    assert result.status_code == 503, result.text
+    assert not respx_mock.calls
+
+
+@pytest.mark.parametrize("enabled", [False, "false", None])
+def test_disabled_routing_preserves_the_url_and_raw_id_without_a_signing_key(
+    proxy: TestClient, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, enabled: str | bool | None
+) -> None:
+    monkeypatch.delenv("LITELLM_SALT_KEY")
+    monkeypatch.setitem(proxy_server.general_settings, "vertex_interactions_passthrough_auto_routing", enabled)
+    respx_mock.post(_UPSTREAM).respond(json={"id": _RAW})
+    result: Final = proxy.post(_FULL.replace("placeholder", "origin"), json={"model": "other"})
+    assert result.status_code == 200, result.text
+    assert result.json() == {"id": _RAW}
+
+
+def test_raw_id_and_unknown_model_still_use_the_url(proxy: TestClient, respx_mock: respx.MockRouter) -> None:
+    path: Final = _FULL.replace("placeholder", "origin")
+    body: Final = {"model": "unknown", "previous_interaction_id": "raw"}
+    upstream: Final = respx_mock.post(_UPSTREAM).respond(json={"id": _RAW})
+    result: Final = proxy.post(path, json=body)
+    assert result.status_code == 200, result.text
+    assert json.loads(upstream.calls.last.request.content) == body
+    respx_mock.get(f"{_UPSTREAM}/{_RAW}").respond(json={"id": _RAW})
+    assert proxy.get(f"{path}/{_RAW}").json() == result.json()
+
+
+def test_origin_cannot_fall_back_to_a_different_default_project(
+    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opaque: Final = _create(proxy, respx_mock)
+    other: Final = passthrough_endpoint_router.get_vertex_credentials("other", "us-central1")
+    assert other is not None
+    monkeypatch.setattr(passthrough_endpoint_router, "default_vertex_config", other)
+    monkeypatch.setattr(passthrough_endpoint_router, "deployment_key_to_vertex_credentials", {})
+    respx_mock.reset()
+    result: Final = proxy.get(f"{_SHORT}/{opaque}")
+    assert result.status_code == 400, result.text
+    assert not respx_mock.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [b"not-json", b"[]"])
+async def test_unreadable_or_non_object_create_does_not_override_the_request(body: bytes) -> None:
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = Request({"type": "http", "method": "POST"}, receive)
+    route: Final = await _resolve_interactions_input_routing(
+        _FULL, request, "placeholder", "global", None, "call", InteractionIdCodec(uuid4().bytes)
+    )
+    assert (route.endpoint, route.project, route.location) == (_FULL, "placeholder", "global")
     assert not hasattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY)
+    assert await request.body() == body
 
 
-@pytest.mark.asyncio
-async def test_resolve_input_routing_non_post_non_id_url_is_untouched():
-    request = MagicMock()
-    request.method = "DELETE"
-    request.state = MagicMock()
-    # A DELETE on the collection-level URL (no id): neither branch applies, values pass through.
-    endpoint = "/vertex_ai/v1beta1/projects/url-proj/locations/global/interactions"
+@pytest.mark.parametrize("body", [b"data: done\n\n", b"[]", b'{"status":"cancelled"}'])
+def test_responses_without_an_interaction_id_pass_through_unchanged(body: bytes) -> None:
+    response: Final = Response(content=body)
+    assert _encode_interaction_response(response, InteractionIdCodec(uuid4().bytes), "origin", "global") is response
 
-    new_endpoint, project, location = await _resolve_interactions_input_routing(
-        endpoint=endpoint,
-        request=request,
-        vertex_project="url-proj",
-        vertex_location="global",
-        llm_router=MagicMock(),
+
+def test_streaming_create_forwards_the_event_stream_without_rewriting_ids(
+    proxy: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    events: Final = b'data: {"id":"video-abc"}\n\ndata: [DONE]\n\n'
+    upstream: Final = respx_mock.post(_UPSTREAM).respond(content=events, headers={"content-type": "text/event-stream"})
+    result: Final = proxy.post(_SHORT, json={"model": _MODEL, "stream": True})
+    assert result.status_code == 200, result.text
+    assert json.loads(upstream.calls.last.request.content)["stream"] is True
+    assert result.content == events
+
+
+def test_same_model_continuation_stays_at_origin_after_the_named_credential_changes(
+    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opaque: Final = _create(proxy, respx_mock, model="named-model")
+    changed: Final = CredentialItem(
+        credential_name="named",
+        credential_info={},
+        credential_values={"vertex_project": "other", "vertex_location": "us-central1"},
     )
-    assert new_endpoint == endpoint
-    assert (project, location) == ("url-proj", "global")
-
-
-@pytest.mark.asyncio
-async def test_create_forwards_decoded_previous_interaction_id_upstream():
-    # A caller passes back an opaque previous_interaction_id it received earlier.
-    # The body forwarded upstream must carry the DECODED raw id, not the opaque
-    # string, or Vertex cannot parse it. The rewritten body is stashed on
-    # request.state under LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, which is what
-    # pass_through_request forwards.
-    prev_opaque = encode("real-proj", "global", "video-prev")
-    request, state = _mock_request(
-        "POST",
-        {"model": "gemini-omni-flash-preview", "previous_interaction_id": prev_opaque},
+    monkeypatch.setattr(litellm, "credential_list", [changed])
+    regional: Final = (
+        "https://us-central1-aiplatform.googleapis.com/v1beta1/projects/other/locations/us-central1/interactions"
     )
+    respx_mock.post(regional).respond(json={"id": "new-id"})
+    fresh: Final = proxy.post(_SHORT, json={"model": "named-model", "input": "new"})
+    assert fresh.status_code == 200, fresh.text
+    assert respx_mock.calls.last.request.url == regional
 
-    new_endpoint, project, location = await _resolve_interactions_input_routing(
-        endpoint="v1beta1/interactions",
-        request=request,
-        vertex_project=None,
-        vertex_location=None,
-        llm_router=_mock_router("real-proj", "global"),
-    )
-
-    # The body handed to pass_through_request carries the raw id, not the opaque one.
-    forwarded_body = getattr(state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY)
-    assert forwarded_body["previous_interaction_id"] == "video-prev"
-    assert forwarded_body["previous_interaction_id"] != prev_opaque
-    # Model resolution still drives project/location on create.
-    assert (project, location) == ("real-proj", "global")
+    result: Final = proxy.post(_SHORT, json={"model": "named-model", "previous_interaction_id": opaque})
+    assert result.status_code == 200, result.text
+    request: Final = respx_mock.calls.last.request
+    assert request.url == _UPSTREAM
+    assert json.loads(request.content) == {"model": "named-model", "previous_interaction_id": _RAW}

@@ -254,6 +254,8 @@ from .passthrough_endpoint_router import PassthroughEndpointRouter
 if TYPE_CHECKING:
     from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
     from litellm.llms.opensearch.vector_stores.index_passthrough import IndexOperation, IndexRefusal
+    from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
+    from litellm.llms.vertex_ai.interactions_passthrough.routing import InteractionRoute
     from litellm.proxy.proxy_server import ProxyConfig as _ProxyConfig
     from litellm.router import Router
     from litellm.vector_stores.fallbacks import VectorStoreTarget
@@ -3863,6 +3865,7 @@ async def _prepare_vertex_auth_headers(
 
 def _encode_interaction_response(
     received_value: object,
+    codec: InteractionIdCodec,
     vertex_project: str | None,
     vertex_location: str | None,
 ) -> object:
@@ -3884,7 +3887,7 @@ def _encode_interaction_response(
     if not isinstance(payload, dict):
         return received_value
     typed_payload: Final = cast("dict[str, object]", payload)  # cast-ok: isinstance dict above
-    new_payload: Final = encode_interaction_response_id(typed_payload, vertex_project, vertex_location)
+    new_payload: Final = encode_interaction_response_id(typed_payload, vertex_project, vertex_location, codec)
     if new_payload is payload:
         return received_value
     preserved_headers: Final = MappingProxyType(
@@ -3898,43 +3901,64 @@ def _encode_interaction_response(
     )
 
 
+def _interaction_id_codec(endpoint: str, settings: Mapping[str, object]) -> InteractionIdCodec | None:
+    from litellm.llms.vertex_ai.common_utils import is_vertex_interactions_route
+
+    setting: Final = settings.get("vertex_interactions_passthrough_auto_routing")
+    enabled: Final = str_to_bool(setting) if isinstance(setting, str) else setting
+    if enabled is not True or not is_vertex_interactions_route(endpoint):
+        return None
+
+    from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import get_salt_key
+
+    secret: Final = get_salt_key()
+    if not secret:
+        raise HTTPException(
+            status_code=503, detail="Vertex interaction routing requires LITELLM_SALT_KEY or a proxy master key."
+        )
+    return InteractionIdCodec(secret.encode())
+
+
+async def _interaction_create_body(request: Request, endpoint: str) -> Mapping[str, object] | None:
+    from litellm.llms.vertex_ai.common_utils import get_vertex_interaction_id_from_url
+
+    if request.method != "POST" or get_vertex_interaction_id_from_url(endpoint) is not None:
+        return None
+    try:
+        body: Final = cast(object, await request.json())  # cast-ok: request.json() is Any
+    except (ValueError, RuntimeError):
+        return None
+    return as_str_mapping(body)
+
+
 async def _resolve_interactions_input_routing(
     endpoint: str,
     request: Request,
     vertex_project: str | None,
     vertex_location: str | None,
     llm_router: litellm.Router | None,
-) -> tuple[str, str | None, str | None]:
-    from litellm.llms.vertex_ai.common_utils import get_vertex_interaction_id_from_url
-    from litellm.llms.vertex_ai.interactions_passthrough.routing import (
-        resolve_create_project_location,
-        rewrite_interaction_input,
+    call_id: str,
+    codec: InteractionIdCodec,
+) -> InteractionRoute:
+    from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InvalidInteractionId
+    from litellm.llms.vertex_ai.interactions_passthrough.routing import resolve_interaction_route
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY
+
+    route: Final = await resolve_interaction_route(
+        endpoint,
+        vertex_project,
+        vertex_location,
+        await _interaction_create_body(request, endpoint),
+        llm_router,
+        call_id,
+        codec,
     )
-    from litellm.types.passthrough_endpoints.pass_through_endpoints import (
-        LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
-    )
-
-    if get_vertex_interaction_id_from_url(endpoint) is not None:
-        rewrite: Final = rewrite_interaction_input(endpoint, vertex_project, vertex_location)
-        return rewrite.endpoint, rewrite.project, rewrite.location
-
-    if request.method == "POST":
-        try:
-            body: Final = cast(object, await request.json())  # cast-ok: request.json() is Any
-        except Exception:  # noqa: BLE001 - unreadable/invalid body falls back to URL values without modifying the body
-            return endpoint, vertex_project, vertex_location
-        if isinstance(body, dict):
-            typed_body: Final = cast("dict[str, object]", body)  # cast-ok: isinstance dict above
-            resolved: Final = resolve_create_project_location(
-                body=typed_body,
-                url_project=vertex_project,
-                url_location=vertex_location,
-                llm_router=llm_router,
-            )
-            setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, resolved.body)
-            return endpoint, resolved.project, resolved.location
-
-    return endpoint, vertex_project, vertex_location
+    if isinstance(route, InvalidInteractionId):
+        raise HTTPException(status_code=400, detail=route.detail)
+    if route.body is not None:
+        setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, dict(route.body))
+    return route
 
 
 async def _base_vertex_proxy_route(
@@ -3997,7 +4021,6 @@ async def _relay_vertex_call(
         get_vertex_location_from_url,
         get_vertex_model_id_from_url,
         get_vertex_project_id_from_url,
-        is_vertex_interactions_route,
     )
 
     encoded_endpoint = httpx.URL(endpoint).path
@@ -4047,27 +4070,29 @@ async def _relay_vertex_call(
                     request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY, resolved_deployment.model_name
                 )
 
-    interactions_auto_routing: Final = bool(
-        general_settings.get("vertex_interactions_passthrough_auto_routing", False)
-    ) and is_vertex_interactions_route(endpoint)
-
-    routed_endpoint, routed_project, routed_location = (
+    codec: Final = _interaction_id_codec(endpoint, general_settings)
+    route: Final = (
         await _resolve_interactions_input_routing(
-            endpoint=endpoint,
-            request=request,
-            vertex_project=vertex_project,
-            vertex_location=vertex_location,
-            llm_router=llm_router,
+            endpoint, request, vertex_project, vertex_location, llm_router, call_id, codec
         )
-        if interactions_auto_routing
-        else (endpoint, vertex_project, vertex_location)
+        if codec is not None
+        else None
     )
-    routed_encoded_endpoint: Final = httpx.URL(routed_endpoint).path if interactions_auto_routing else encoded_endpoint
+    routed_endpoint: Final = route.endpoint if route else endpoint
+    routed_project: Final = route.project if route else vertex_project
+    routed_location: Final = route.location if route else vertex_location
+    routed_encoded_endpoint: Final = httpx.URL(routed_endpoint).path if route else encoded_endpoint
 
     vertex_credentials: Final = passthrough_endpoint_router.get_vertex_credentials(
         project_id=routed_project,
         location=routed_location,
     )
+    if (
+        route
+        and vertex_credentials is not None
+        and not route.accepts_credentials(vertex_credentials.vertex_project, vertex_credentials.vertex_location)
+    ):
+        raise HTTPException(status_code=400, detail="The originating Vertex deployment is no longer available.")
 
     # Prepare authentication headers
     (
@@ -4139,8 +4164,8 @@ async def _relay_vertex_call(
             e.message = f"No credentials found on proxy for project_name={vertex_project} + location={vertex_location}, check `/model/info` for allowed project + region combinations with `use_in_pass_through: true`. Headers were passed through directly but request failed with error: {e.message}"
         raise e
 
-    if interactions_auto_routing and not is_streaming_request:
-        return _encode_interaction_response(received_value, vertex_project, vertex_location)
+    if codec is not None and not is_streaming_request:
+        return _encode_interaction_response(received_value, codec, vertex_project, vertex_location)
 
     return received_value
 
