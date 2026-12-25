@@ -4,7 +4,6 @@ Support for gpt model family
 
 import asyncio
 import json
-import os
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
 from contextvars import ContextVar
 from types import MappingProxyType
@@ -127,7 +126,7 @@ def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: st
     if custom_llm_provider != "openai":
         return False
     resolved_api_base: Final = (
-        api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+        api_base or litellm.api_base or get_secret_str("OPENAI_BASE_URL") or get_secret_str("OPENAI_API_BASE")
     )
     if not resolved_api_base:
         return True

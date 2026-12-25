@@ -12,7 +12,6 @@ Supported for both `v1/chat/completions` (via the prompt-management hook) and
 import bisect
 import copy
 import itertools
-import os
 import re
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache
@@ -44,6 +43,7 @@ from litellm.llms.anthropic.common_utils import (
     supports_anthropic_cache_control,
     tool_call_is_rebuilt_as_server_tool_use,
 )
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     GATEWAY_INJECTED_FOR_EVERY_DEPLOYMENT,
@@ -559,10 +559,8 @@ def _sends_openai_shaped_chat(model: str, custom_llm_provider: str) -> bool:
 def targets_openai_api(api_base: object) -> bool:
     import litellm
 
-    resolved: Final = next(
-        (value for value in (api_base, litellm.api_base, *map(os.getenv, OPENAI_API_BASE_ENV_VARS)) if value),
-        None,
-    )
+    candidates: Final = itertools.chain((api_base, litellm.api_base), map(get_secret_str, OPENAI_API_BASE_ENV_VARS))
+    resolved: Final = next((value for value in candidates if value), None)
     if not isinstance(resolved, str):
         return True
     host: Final = urlparse(resolved).hostname

@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict
 import litellm
 from litellm import Router
 from litellm._logging import verbose_logger
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.integrations.anthropic_cache_control_hook import (
     CARRY_UNMATCHED_MESSAGE_POINTS,
     EXTERNAL_BREAKPOINTS_STAMP,
@@ -33,6 +34,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionAssistantToolCall
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 from litellm.types.utils import ChatCompletionMessageToolCall, LlmProviders, Message
 from litellm.utils import ProviderConfigManager
 
@@ -42,6 +44,32 @@ def _no_openai_api_base_override(monkeypatch):
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_API_BASE", raising=False)
     monkeypatch.setattr(litellm, "api_base", None)
+
+
+class _StoredSecrets(CustomSecretManager):
+    def __init__(self, secrets: Mapping[str, str]) -> None:
+        super().__init__(secret_manager_name="stored-secrets")
+        self.secrets: Final = secrets
+        self.reads: list[str] = []
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        return self.sync_read_secret(secret_name, optional_params, timeout)
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        self.reads.append(secret_name)
+        return self.secrets.get(secret_name)
+
+
+def _use_secret_manager(monkeypatch: pytest.MonkeyPatch, secrets: Mapping[str, str]) -> _StoredSecrets:
+    manager: Final = _StoredSecrets(secrets)
+    monkeypatch.setattr(litellm, "secret_manager_client", manager)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+    return manager
 
 
 def _rendered_log_message(call):
@@ -4129,6 +4157,25 @@ class TestChatPathProviderStamp:
         out, params = self._seed_and_run("gpt-5.6", None)
         assert out[0] == self.ANTHROPIC_STYLE
         assert "prompt_cache_options" not in params
+
+    @pytest.mark.parametrize("secret_name", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+    def test_secret_manager_api_base_override_keeps_anthropic_style_markers(self, monkeypatch, secret_name):
+        _use_secret_manager(monkeypatch, {secret_name: self.CUSTOM_API_BASE})
+        out, params = self._seed_and_run("gpt-5.6", None)
+        assert out[0] == self.ANTHROPIC_STYLE
+        assert "prompt_cache_options" not in params
+
+    def test_secret_manager_openai_api_base_uses_openai_dialect(self, monkeypatch):
+        _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://eu.api.openai.com/v1"})
+        out, params = self._seed_and_run("gpt-5.6", None)
+        assert out[0]["content"] == self.OPENAI_STYLE
+        assert params["prompt_cache_options"] == {"mode": "implicit"}
+
+    def test_request_api_base_asks_the_secret_manager_nothing(self, monkeypatch):
+        manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": self.CUSTOM_API_BASE})
+        out, _ = self._seed_and_run("gpt-5.6", None, api_base="https://api.openai.com/v1")
+        assert out[0]["content"] == self.OPENAI_STYLE
+        assert {"OPENAI_BASE_URL", "OPENAI_API_BASE"}.isdisjoint(manager.reads)
 
     def test_global_litellm_api_base_keeps_anthropic_style_markers(self, monkeypatch):
         monkeypatch.setattr(litellm, "api_base", self.CUSTOM_API_BASE)

@@ -6,7 +6,7 @@ import base64
 import copy
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final
 
 import httpx
@@ -15,6 +15,7 @@ import respx
 from httpx import Request, Response
 
 import litellm
+from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     TOOL_RESULT_IMAGE_BOUNDARY,
     TOOL_RESULT_MEDIA_BOUNDARY,
@@ -36,6 +37,9 @@ from litellm.llms.openai_like.dynamic_config import create_config_class
 from litellm.llms.openai_like.json_loader import SimpleProviderConfig
 from litellm.llms.sambanova.chat import SambanovaConfig
 from litellm.llms.vertex_ai.vertex_gemma_models.transformation import VertexGemmaConfig
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+from litellm.types.utils import LlmProviders
+from litellm.utils import ProviderConfigManager
 from tests.thinking_after_text import FORWARDED_TURN, assistant_turn_sent_upstream
 
 
@@ -817,6 +821,22 @@ class TestGPT5ReasoningEffortPreservation:
         assert non_default_params.get("reasoning_effort") == "none"
 
 
+class _StoredSecrets(CustomSecretManager):
+    def __init__(self, secrets: Mapping[str, str]) -> None:
+        super().__init__(secret_manager_name="stored-secrets")
+        self.secrets: Final = secrets
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        return self.secrets.get(secret_name)
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: Mapping[str, object] | None = None, timeout: object = None
+    ) -> str | None:
+        return self.secrets.get(secret_name)
+
+
 class TestCacheControlPreservationForCustomEndpoint:
     """
     Regression tests for https://github.com/BerriAI/litellm/issues/30319
@@ -932,6 +952,26 @@ class TestCacheControlPreservationForCustomEndpoint:
     def test_transform_request_strips_for_real_openai(self):
         body = self._transform("openai", None)
         assert all("cache_control" not in m for m in body["messages"])
+
+    @pytest.mark.parametrize("model", ["claude-sonnet-4", "gpt-5.6"])
+    @pytest.mark.parametrize("secret_name", ["OPENAI_BASE_URL", "OPENAI_API_BASE"])
+    def test_transform_request_preserves_for_custom_api_base_kept_in_a_secret_manager(
+        self, monkeypatch, model, secret_name
+    ):
+        monkeypatch.setattr(litellm, "secret_manager_client", _StoredSecrets({secret_name: "http://localhost:4000/v1"}))
+        monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+        monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+        config = ProviderConfigManager.get_provider_chat_config(model=model, provider=LlmProviders.OPENAI)
+
+        body = config.transform_request(
+            model=model,
+            messages=self._cache_controlled_messages(),
+            optional_params={},
+            litellm_params={"custom_llm_provider": "openai", "api_base": None},
+            headers={},
+        )
+
+        assert body["messages"] == self._cache_controlled_messages()
 
     def test_transform_request_strips_for_non_openai_provider(self):
         body = self._transform("fireworks_ai", "https://api.fireworks.ai/inference/v1")
