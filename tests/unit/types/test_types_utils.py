@@ -110,7 +110,6 @@ def test_text_completion_response_hidden_params_setter_preserves_identity() -> N
     assert response.hidden_params["model_id"] == "replacement"
 
 
-@pytest.mark.parametrize("stream", (False, True))
 @pytest.mark.parametrize(
     "supplied, expected",
     (
@@ -120,16 +119,15 @@ def test_text_completion_response_hidden_params_setter_preserves_identity() -> N
             [TextChoices(index=0, text="Hi"), {"index": 1, "text": "Hey", "finish_reason": "stop"}],
             [(0, "Hi", None), (1, "Hey", "stop")],
         ),
-        ([CompletionChoice(index=2, text="Hello", finish_reason="length")], [(2, "Hello", "length")]),
-        ((TextChoices(index=2, text="Hello", finish_reason="length"),), [(2, "Hello", "length")]),
         ([], []),
         (None, [(0, None, None)]),
     ),
-    ids=("instance", "dict", "several", "openai_choice", "tuple", "empty", "omitted"),
+    ids=("instance", "dict", "several", "empty", "omitted"),
 )
+@pytest.mark.parametrize("stream", (False, True))
 def test_text_completion_response_keeps_supplied_choices(
     stream: bool,
-    supplied: Sequence[TextChoices | CompletionChoice | dict[str, object]] | None,
+    supplied: list[TextChoices | dict[str, object]] | None,
     expected: list[tuple[int, str | None, str | None]],
 ) -> None:
     response: Final = TextCompletionResponse(model="model", choices=supplied, stream=stream)
@@ -138,14 +136,46 @@ def test_text_completion_response_keeps_supplied_choices(
     assert response.object == ("text_completion.chunk" if stream else "text_completion")
 
 
-@pytest.mark.parametrize("as_dict", (False, True))
-def test_text_completion_chunk_from_chat_choices_has_one_blank_text_choice(as_dict: bool) -> None:
-    chat_choice: Final = StreamingChoices(index=2, delta=Delta(content="Hello"), finish_reason="length")
-    supplied: Final = chat_choice.model_dump() if as_dict else chat_choice
+@pytest.mark.parametrize(
+    "supplied",
+    (
+        [CompletionChoice(index=2, text="Hello", finish_reason="length")],
+        (TextChoices(index=2, text="Hello", finish_reason="length"),),
+        [{"index": 2, "text": "Hello", "finish_reason": "length", "logprobs": {"tokens": ["Hello"]}}],
+    ),
+    ids=("openai_choice", "tuple", "partial_logprobs"),
+)
+def test_text_completion_chunk_keeps_text_of_other_choice_shapes(supplied: Sequence[object]) -> None:
+    response: Final = TextCompletionResponse(model="model", choices=supplied, stream=True)
 
-    response: Final = TextCompletionResponse(model="model", choices=[supplied], stream=True)
+    assert [choice.model_dump(exclude_none=True) for choice in response.choices] == [
+        {"index": 2, "text": "Hello", "finish_reason": "length"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "supplied",
+    (
+        [StreamingChoices(index=0, delta=Delta(content="Hi")), StreamingChoices(index=1, delta=Delta(content="Hey"))],
+        [StreamingChoices(index=0, delta=Delta(content="Hi")).model_dump()],
+        [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "finish_reason": "stop"}],
+        [None],
+    ),
+    ids=("chat_choices", "chat_choice_dict", "chat_message_dict", "none"),
+)
+def test_text_completion_chunk_without_text_choices_has_one_blank_choice(supplied: Sequence[object]) -> None:
+    response: Final = TextCompletionResponse(model="model", choices=supplied, stream=True)
 
     assert [choice.model_dump(exclude_none=True) for choice in response.choices] == [{"index": 0}]
+
+
+def test_editing_a_text_completion_chunk_leaves_the_supplied_choice_alone() -> None:
+    supplied: Final = TextChoices(text="Hello")
+    response: Final = TextCompletionResponse(model="model", choices=[supplied], stream=True)
+
+    response.choices[0].text = "edited"
+
+    assert supplied.text == "Hello"
 
 
 def test_image_response_hidden_params_setter_preserves_identity() -> None:

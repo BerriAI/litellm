@@ -2727,14 +2727,26 @@ class TextChoices(OpenAIObject):
             return self.dict()
 
 
-def _as_text_choice(choice: object, stream: bool) -> TextChoices | None:
+def _as_streaming_text_choice(choice: object) -> TextChoices | None:
     if isinstance(choice, TextChoices):
-        return choice
+        return choice.model_copy()
     if isinstance(choice, CompletionChoice):
         return TextChoices(**choice.model_dump())
-    if isinstance(choice, dict) and not (stream and "delta" in choice):
+    if not isinstance(choice, dict) or "delta" in choice or "message" in choice:
+        return None
+    try:
         return TextChoices(**choice)
-    return TextChoices() if stream else None
+    except ValidationError:
+        return TextChoices(**{**choice, "logprobs": None})
+
+
+def _streaming_text_choices(choices: object) -> Sequence[TextChoices]:
+    if not isinstance(choices, list | tuple):
+        return [TextChoices()]
+    text_choices: Final = [
+        text_choice for text_choice in map(_as_streaming_text_choice, choices) if text_choice is not None
+    ]
+    return text_choices if text_choices or not choices else [TextChoices()]
 
 
 class TextCompletionResponse(OpenAIObject):
@@ -2785,11 +2797,25 @@ class TextCompletionResponse(OpenAIObject):
         object=None,
         **params,
     ) -> None:
-        text_choices: Final = (
-            [_as_text_choice(choice, stream) for choice in choices]
-            if isinstance(choices, list | tuple)
-            else [TextChoices()]
-        )
+        if stream:
+            object = "text_completion.chunk"
+            choices = _streaming_text_choices(choices)
+        else:
+            object = "text_completion"
+            if choices is not None and isinstance(choices, list):
+                new_choices: Final = []
+                for choice in choices:
+                    _new_choice = None
+                    if isinstance(choice, TextChoices):
+                        _new_choice = choice
+                    elif isinstance(choice, dict):
+                        _new_choice = TextChoices(**choice)
+                    new_choices.append(_new_choice)
+                choices = new_choices
+            else:
+                choices = [TextChoices()]
+        if object is not None:
+            object = object
         if id is None:
             id = generate_id()
         else:
@@ -2807,10 +2833,10 @@ class TextCompletionResponse(OpenAIObject):
 
         super().__init__(
             id=id,
-            object="text_completion.chunk" if stream else "text_completion",
+            object=object,
             created=created,
             model=model,
-            choices=text_choices,
+            choices=choices,
             usage=usage,
             **params,
         )
