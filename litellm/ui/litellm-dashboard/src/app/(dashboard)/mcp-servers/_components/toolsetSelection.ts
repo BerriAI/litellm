@@ -61,3 +61,9 @@ export const selectionState = (
   if (count === 0) return "none";
   return count === tools.length ? "all" : "some";
 };
+
+export const pickableServers = <T extends { server_id: string }>(
+  servers: readonly T[],
+  addableServerIds: ReadonlySet<string> | null,
+): readonly T[] =>
+  addableServerIds === null ? servers : servers.filter((server) => addableServerIds.has(server.server_id));
