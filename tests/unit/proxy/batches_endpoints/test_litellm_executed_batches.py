@@ -1195,8 +1195,18 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
             {"order": "row-1"},
         ),
         ({"metadata": json.dumps({"order": "row-1"})}, {"order": "row-1"}),
+        (
+            {"metadata": {"order": "row-1", "_litellm_itpm_reserved": -1000000, "_litellm_itpm_counter": "other"}},
+            {"order": "row-1"},
+        ),
     ],
-    ids=["row-sets-metadata", "row-without-metadata", "row-metadata-names-another-key", "row-metadata-as-json-string"],
+    ids=[
+        "row-sets-metadata",
+        "row-without-metadata",
+        "row-metadata-names-another-key",
+        "row-metadata-as-json-string",
+        "row-metadata-sets-internal-rate-limit-keys",
+    ],
 )
 async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
     row_metadata: Mapping[str, object],

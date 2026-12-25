@@ -20,6 +20,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
 from litellm.constants import (
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    INTERNAL_KWARG_PREFIX,
     LITELLM_EXECUTED_BATCH_CONCURRENCY,
     LITELLM_TRACE_CONTROL_METADATA_FIELDS,
     LOGGING_INTEGRATION_ID_METADATA_KEYS,
@@ -140,6 +141,10 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
 
 def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:
     return {} if value is None else normalized_metadata_object(slot, value)
+
+
+def _without_internal_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if not key.startswith(INTERNAL_KWARG_PREFIX)}
 
 
 def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
@@ -729,7 +734,7 @@ class LiteLLMExecutedBatchRunner:
         if metadata_variable_name_for_route(run.endpoint) == "metadata":
             return {"metadata": self._row_metadata(run)}
         caller: Final = _row_metadata_object("litellm_metadata", body.get("litellm_metadata"))
-        own: Final = _row_metadata_object("metadata", body.get("metadata"))
+        own: Final = _without_internal_keys(_row_metadata_object("metadata", body.get("metadata")))
         caller_fields: Final = _row_caller_fields(caller, own)
         row_tags: Final = _caller_tags(caller)
         routing_tags: Final = {ROUTING_REQUEST_TAGS_METADATA_KEY: list(row_tags)} if row_tags else {}
