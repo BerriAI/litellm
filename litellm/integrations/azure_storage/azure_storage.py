@@ -508,7 +508,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         started: Final = loop.time()
         try:
             await asyncio.wait_for(sign_in, timeout=left)
-        except TimeoutError:
+        except asyncio.TimeoutError:
             if left_after_a_failure is not None:
                 _ = _cold_storage_sign_in_wait_left.set(0.0)
             raise
