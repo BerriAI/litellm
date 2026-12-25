@@ -24,6 +24,7 @@ import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+from litellm.responses.litellm_completion_transformation.reasoning_items import decode_thinking_blocks
 from litellm.responses.litellm_completion_transformation.streaming_iterator import (
     LiteLLMCompletionStreamingIterator,
 )
@@ -2878,7 +2879,12 @@ async def test_thinking_streamed_after_text_opens_a_new_reasoning_item_after_the
     done_items: Final = [event.item for event in events if event.type == "response.output_item.done"]
     completed: Final = next(event.response.output for event in events if event.type == "response.completed")
     assert [
-        (item.type, json.loads(item.encrypted_content) if item.type == "reasoning" else item.content[0].text)
+        (
+            item.type,
+            list(decode_thinking_blocks(item.encrypted_content) or ())
+            if item.type == "reasoning"
+            else item.content[0].text,
+        )
         for item in completed
     ] == [
         ("reasoning", [{"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"}]),
