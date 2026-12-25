@@ -495,6 +495,19 @@ def _discounts_an_own_cache_rate(field: str, rates: Mapping[str, object], backen
     return rates.get(real_time) != backend_entry.get(real_time)
 
 
+def _prices_any(tier: Mapping[str, object], fields: tuple[str, ...]) -> bool:
+    return any(tier.get(field) is not None for field in fields)
+
+
+def _tiers_price_a_cache_rate_left_unset(tiers: object, model_info: Mapping[str, object]) -> bool:
+    """Whether a cost map tier table prices a cache rate the entry leaves unset, which its flat input and output rates
+    do not stand in for"""
+    if not isinstance(tiers, list):
+        return False
+    unset: Final = tuple(field for field in _TIER_CACHE_RATE_FIELDS if model_info.get(field) is None)
+    return any(_prices_any(tier, unset) for tier in _RATE_TIERS_ADAPTER.validate_python(tiers))
+
+
 def _inherited_unset_prices(
     host: "PythonHost", model_info: Mapping[str, object], backend_model: str, provider: str | None
 ) -> Mapping[str, object]:
@@ -543,7 +556,10 @@ def _inherited_unset_prices(
                 and not field.startswith(modality_rates_of_set_directions)
                 and not (field.endswith("_batches") and field.startswith(batch_rates_of_set_directions))
             )
-            or (field == "tiered_pricing" and not sets_both_flat_rates)
+            or (
+                field == "tiered_pricing"
+                and (not sets_both_flat_rates or _tiers_price_a_cache_rate_left_unset(value, model_info))
+            )
         },
         model_info,
     )
