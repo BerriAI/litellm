@@ -2233,13 +2233,18 @@ def stream_chunk_builder(
     if response is None:
         return None
     drops_token_ids: Final = getattr(logging_obj, "drops_stream_token_ids", False) is True
-    if drops_token_ids or a_callback_can_rewrite_replies():
+    if drops_token_ids:
         for choice in response.choices:
-            if drops_token_ids:
-                drop_token_ids(choice)
-            if isinstance(choice, Choices) and getattr(choice, "logprobs", None) is not None:
-                choice.logprobs = None
-    return response
+            drop_token_ids(choice)
+    if not (drops_token_ids or a_callback_can_rewrite_replies()):
+        return response
+    return response.model_copy(update={"choices": [_without_logprobs(choice) for choice in response.choices]})
+
+
+def _without_logprobs(choice: object) -> object:
+    if isinstance(choice, Choices) and getattr(choice, "logprobs", None) is not None:
+        return choice.model_copy(update={"logprobs": None})
+    return choice
 
 
 def _assembled_stream_response(
