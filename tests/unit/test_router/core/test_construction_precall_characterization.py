@@ -13,16 +13,23 @@ from collections.abc import Callable, Generator, Mapping
 from typing import Final
 
 import pytest
+import redis
+import redis.asyncio
+from fakeredis import FakeRedis, FakeServer
+from fakeredis.aioredis import FakeConnection
+from redis.asyncio import BlockingConnectionPool
 
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.caching.dual_cache import DualCache
 from litellm.caching.redis_cache import RedisCache
-from litellm.router import Router
+from litellm.router import Router, router_arguments
 from litellm.router_api import ChangeSet, router_init_args
+from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_core import RouterCore
 from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
 from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import PromptCachingDeploymentCheck
+from litellm.scheduler import FlowItem
 from litellm.types.router import (
     AlertingConfig,
     AllowedFailsPolicy,
@@ -35,6 +42,7 @@ from tests.unit.test_router.core.construction_precall_helpers import (
     collect_other_routers,
     host_callback_names,
 )
+from tests.unit.test_router.core.gaps_l11100_helpers import TIERS, complexity_marker
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rust_core
 
 MakeCore = Callable[..., RouterCore]
@@ -321,16 +329,14 @@ def test_default_fallbacks_given_as_a_string_raise_type_error(make_core: MakeCor
         _one(make_core, default_fallbacks="b")
 
 
-def test_default_fallbacks_are_appended_to_the_process_fallbacks_list_itself(
+def test_default_fallbacks_follow_the_process_fallbacks_without_changing_the_process_list(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
-    """Oddity: with no ``fallbacks`` argument the router adopts the process list object and appends the
-    star entry to it, so the process setting is changed too."""
     process_fallbacks: Final[list[object]] = [{"g": ["e"]}]
     host.set_dynamic(fallbacks=process_fallbacks)
     core: Final = _one(make_core, default_fallbacks=["c"])
     assert core.settings().fallbacks == [{"g": ["e"]}, {"*": ["c"]}]
-    assert process_fallbacks == [{"g": ["e"]}, {"*": ["c"]}]
+    assert process_fallbacks == [{"g": ["e"]}]
 
 
 # --- validation --------------------------------------------------------------------------------
@@ -539,6 +545,17 @@ def test_mid_stream_fallback_continuation_accepts_a_bool_or_a_bool_string(
     )  # pyright: ignore[reportAttributeAccessIssue]
 
 
+@pytest.mark.parametrize(
+    ("position", "name"),
+    [(57, "enable_mid_stream_fallback_continuation"), (62, "session_affinity_repin_on_failover")],
+)
+def test_a_positional_argument_binds_where_it_always_has(make_core: MakeCore, position: int, name: str) -> None:
+    defaults: Final = [parameter.default for parameter in inspect.signature(Router).parameters.values()]
+    positional: Final = [[deployment("g", "a")], *defaults[1:position], True]
+    core: Final = make_core(**router_arguments(*positional))
+    assert getattr(core, name) is True
+
+
 # --- logging level -------------------------------------------------------------------------
 
 
@@ -618,6 +635,41 @@ def test_applying_a_redis_cache_attaches_it_to_the_routing_state_and_the_pins(ma
     core.apply(ChangeSet(redis_cache=redis_cache))
     assert core.health().store.redis_cache is redis_cache
     assert core.registry().plugins("prompt_caching_pins").redis_cache is redis_cache
+
+
+@pytest.fixture
+def shared_redis(monkeypatch: pytest.MonkeyPatch) -> FakeServer:
+    server: Final = FakeServer()
+
+    class Pool(BlockingConnectionPool):
+        def __init__(self, **kwargs: object) -> None:  # kwargs-ok: forwarded to the redis pool
+            super().__init__(connection_class=FakeConnection, server=server, **kwargs)
+
+    monkeypatch.setattr(redis, "Redis", FakeRedis)
+    monkeypatch.setattr(redis.asyncio, "BlockingConnectionPool", Pool)
+    return server
+
+
+async def test_two_workers_on_one_redis_share_the_priority_queue(make_core: MakeCore, shared_redis: FakeServer) -> None:
+    first: Final = _one(make_core, redis_host="scheduler-shared", redis_port=6399)
+    second: Final = _one(make_core, redis_host="scheduler-shared", redis_port=6399)
+    await first.scheduler.add_request(FlowItem(priority=0, request_id="urgent", model_name="g"))  # pyright: ignore[reportAttributeAccessIssue]
+    waiter: Final = FlowItem(priority=5, request_id="waiter", model_name="g")
+    await second.scheduler.add_request(waiter)  # pyright: ignore[reportAttributeAccessIssue]
+
+    assert not await second.scheduler.poll(waiter, [])  # pyright: ignore[reportAttributeAccessIssue]
+    await first.scheduler.remove_request("urgent", "g")  # pyright: ignore[reportAttributeAccessIssue]
+    assert await second.scheduler.poll(waiter, [])  # pyright: ignore[reportAttributeAccessIssue]
+
+
+async def test_without_redis_each_worker_keeps_its_own_queue(make_core: MakeCore) -> None:
+    first: Final = _one(make_core)
+    second: Final = _one(make_core)
+    await first.scheduler.add_request(FlowItem(priority=0, request_id="urgent", model_name="g"))  # pyright: ignore[reportAttributeAccessIssue]
+    waiter: Final = FlowItem(priority=5, request_id="waiter", model_name="g")
+    await second.scheduler.add_request(waiter)  # pyright: ignore[reportAttributeAccessIssue]
+
+    assert await second.scheduler.poll(waiter, [])  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def test_cache_responses_installs_a_local_response_cache_on_the_host(make_core: MakeCore, host: ScriptedHost) -> None:
@@ -808,6 +860,30 @@ def test_model_group_affinity_config_adds_an_affinity_callback_with_every_global
         callback.enable_session_id_affinity,
     ) == (False, False, False)
     assert callback.model_group_affinity_config == {"g": ["deployment_affinity"]}
+
+
+@pytest.mark.asyncio
+async def test_a_group_affinity_config_pins_responses_follow_ups_beside_a_complexity_router_with_affinity(
+    make_core: MakeCore,
+) -> None:
+    group: Final = [deployment("g", "a"), deployment("g", "b")]
+    core: Final = make_core(
+        model_list=[
+            *group,
+            complexity_marker(config={"tiers": {tier: "g" for tier in TIERS}, "deployment_affinity": True}),
+        ],
+        model_group_affinity_config={"g": ["responses_api_deployment_check"]},
+        deployment_affinity_ttl_seconds=60,
+    )
+    (callback,) = core.optional_callbacks  # pyright: ignore[reportAttributeAccessIssue]
+    created_by_b: Final = ResponsesAPIRequestUtils._build_responses_api_response_id("openai", "b", "resp_1")  # pyright: ignore[reportPrivateUsage]  # the id a response from "b" carries
+
+    candidates: Final = await callback.async_filter_deployments(
+        "g", group, None, {"previous_response_id": created_by_b}
+    )
+
+    assert [candidate["model_info"]["id"] for candidate in candidates] == ["b"]
+    assert callback.ttl_seconds == 60
 
 
 def test_model_group_encrypted_content_affinity_adds_both_affinity_callbacks(

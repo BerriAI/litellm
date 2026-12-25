@@ -9,7 +9,7 @@ import litellm
 from litellm import Router
 from litellm.constants import ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.litellm_core_utils.routing_common_utils import (
     _deployment_supports_web_search,
     add_model_file_id_mappings,
@@ -19,7 +19,6 @@ from litellm.litellm_core_utils.routing_common_utils import (
     format_fallback_outcome_message,
     provider_for_generic_call,
     resolve_model_group_alias,
-    resolve_served_model,
     truncate_fallback_error_detail,
     PROVIDER_SCOPED_CREDENTIAL_PARAMS,
     warn_on_provider_credential_mismatch,
@@ -53,6 +52,24 @@ class TestFilterTeamBasedModels:
             {"model_info": {"id": "deployment-1"}},
             {"model_info": {"id": "deployment-2"}},
         ]
+
+    def test_an_admin_without_a_team_gets_a_400_for_a_model_name_two_teams_share(self) -> None:
+        deployments: Final = [
+            {"model_name": "shared-gpt", "model_info": {"id": "deployment-a", "team_id": "team-a"}},
+            {"model_name": "shared-gpt", "model_info": {"id": "deployment-b", "team_id": "team-b"}},
+        ]
+        request_kwargs: Final = {
+            "model": "shared-gpt",
+            "metadata": {"user_api_key_auth": UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)},
+        }
+
+        with pytest.raises(
+            litellm.BadRequestError, match="'shared-gpt' matches deployments from multiple teams"
+        ) as error:
+            filter_team_based_models(deployments, request_kwargs)
+
+        assert error.value.model == "shared-gpt"
+        assert error.value.status_code == 400
 
     def test_filter_team_based_models_none_request_kwargs(self, sample_deployments_with_teams):
         """Test that when request_kwargs is None, all deployments are returned unchanged"""
@@ -284,6 +301,35 @@ class TestFilterWebSearchDeployments:
             sample_deployments, {"tools": [{"type": tool_type}, {"type": "function"}]}
         )
         assert result == sample_deployments
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            {"type": "web_search_20250305", "name": "web_search", "max_uses": 1},
+            {"type": "web_search_20260301", "name": "web_search"},
+            {"googleSearch": {}},
+            {"google_search": {}},
+        ],
+        ids=["anthropic_versioned", "anthropic_newer_version", "gemini_camel_case", "gemini_snake_case"],
+    )
+    def test_a_provider_native_web_search_tool_filters_unsupported(
+        self, sample_deployments: list[dict[str, object]], tool: dict[str, object]
+    ) -> None:
+        result: Final = filter_web_search_deployments(sample_deployments, {"tools": [{"type": "function"}, tool]})
+        assert [d["model_info"]["id"] for d in result] == ["deployment-1", "deployment-2"]
+
+    @pytest.mark.parametrize(
+        "tool",
+        [
+            {"type": "function", "function": {"name": "web_search"}},
+            {"codeExecution": {}},
+        ],
+        ids=["function_named_web_search", "gemini_code_execution"],
+    )
+    def test_a_tool_that_is_no_web_search_keeps_every_deployment(
+        self, sample_deployments: list[dict[str, object]], tool: dict[str, object]
+    ) -> None:
+        assert filter_web_search_deployments(sample_deployments, {"tools": [tool]}) == sample_deployments
 
     def test_web_search_preview_filters_unsupported(self, sample_deployments):
         """web_search_preview type should also trigger filtering"""
@@ -550,25 +596,6 @@ class TestResolveModelGroupAlias:
         assert router.get_model_from_alias("group-b") is None
 
 
-@pytest.mark.parametrize(
-    "model, model_alias_map, key_aliases, model_group_alias, expected",
-    [
-        pytest.param("a", {"a": "b"}, {"b": "c"}, {"c": "d"}, "d", id="global-key-router-order"),
-        pytest.param("a", {}, ["a", "b"], {}, "a", id="non-mapping-key-aliases-ignored"),
-        pytest.param("a", {}, {}, {"a": {"model": "x"}}, "x", id="router-item-entry"),
-        pytest.param("a", {}, {}, {}, "a", id="no-alias"),
-    ],
-)
-def test_resolves_served_model_aliases_in_order(
-    model: str,
-    model_alias_map: object,
-    key_aliases: object,
-    model_group_alias: object,
-    expected: str,
-) -> None:
-    assert resolve_served_model(model, model_alias_map, key_aliases, model_group_alias) == expected
-
-
 class TestTruncateFallbackErrorDetail:
     def test_short_detail_is_returned_unchanged(self):
         assert truncate_fallback_error_detail("boom") == "boom"
@@ -633,6 +660,23 @@ def test_format_fallback_outcome_uses_plural_for_multiple_over_budget_skips() ->
     )
 
     assert "Fallback to paid-one, paid-two was skipped because the caller is over budget for them." in message
+
+
+def test_format_fallback_outcome_names_every_group_skipped_for_its_configured_mode() -> None:
+    message: Final = format_fallback_outcome_message(
+        "document-ocr",
+        ("chat-one", "chat-two", "reachable"),
+        "boom",
+        skipped=(
+            SkippedFallbackTarget("chat-one", FallbackSkipReason.MODE_INCOMPATIBLE),
+            SkippedFallbackTarget("chat-two", FallbackSkipReason.MODE_INCOMPATIBLE),
+        ),
+    )
+
+    assert message.endswith(
+        "Fallback to reachable also failed: boom "
+        "Fallback to chat-one, chat-two was skipped because they cannot serve this call type."
+    )
 
 
 def test_format_fallback_outcome_preserves_attempted_failure_wording_without_skips() -> None:
@@ -710,6 +754,28 @@ class TestWarnOnProviderCredentialMismatch:
         assert warning is not None
         assert "vertex_ai/claude-sonnet-5" in warning
         assert "bedrock" not in warning
+
+    def test_silent_when_claude_on_google_cloud_reads_the_google_credentials(self):
+        assert (
+            warn_on_provider_credential_mismatch(
+                model_name="claude-gcp",
+                litellm_params={
+                    "model": "anthropic_google_cloud/claude-haiku-5-5",
+                    "vertex_credentials": "/path/to/service-account.json",
+                    "vertex_project": "my-project",
+                },
+            )
+            is None
+        )
+
+    def test_vertex_location_still_warns_on_claude_on_google_cloud(self):
+        warning = warn_on_provider_credential_mismatch(
+            model_name="claude-gcp",
+            litellm_params={"model": "anthropic_google_cloud/claude-haiku-5-5", "vertex_location": "us-east5"},
+        )
+
+        assert warning is not None
+        assert "vertex_location" in warning
 
     def test_silent_for_a_model_litellm_cannot_classify(self):
         """An unresolvable model must not warn and must not raise: this runs on
@@ -932,3 +998,63 @@ def test_router_warns_once_and_serves_no_flag_for_a_deployment_synced_from_the_d
     assert len(capability_warnings) == 1, capability_warnings
     assert "db-model" in capability_warnings[0]
     assert "supports_max_reasoning_effort" not in router.get_model_list()[0]["litellm_params"]
+
+
+_PRICING: Final = {"input_cost_per_token": 7.2e-08, "output_cost_per_token": 1.44e-07}
+
+
+def _nested_model_info_warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "model_info under litellm_params" in r.getMessage()]
+
+
+def test_router_warns_only_for_model_info_nested_under_litellm_params(caplog):
+    model: Final = "deepinfra/example-org/house-model"
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(
+            model_list=[
+                {"model_name": "pricing-nested", "litellm_params": {"model": model, "model_info": _PRICING}},
+                {"model_name": "pricing-beside", "litellm_params": {"model": model}, "model_info": _PRICING},
+                {"model_name": "empty-nested", "litellm_params": {"model": model, "model_info": {}}},
+            ]
+        )
+
+    warnings: Final = _nested_model_info_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "'pricing-nested'" in warnings[0]
+    assert str(sorted(_PRICING)) in warnings[0]
+
+
+def test_router_warns_once_for_nested_model_info_on_a_deployment_synced_from_the_db(caplog):
+    router: Final = Router(model_list=[])
+    db_deployment: Final = Deployment(
+        model_name="db-model",
+        litellm_params=LiteLLM_Params(model="deepinfra/example-org/house-model", model_info=_PRICING),
+        model_info=ModelInfo(id="db-model-nested-pricing"),
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router.upsert_deployment(db_deployment)
+        router.upsert_deployment(db_deployment)
+
+    warnings: Final = _nested_model_info_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "'db-model'" in warnings[0]
+
+
+def test_router_registers_a_deployment_whose_nested_model_info_has_mixed_key_types(caplog):
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "mixed-keys",
+                    "litellm_params": {
+                        "model": "deepinfra/example-org/house-model",
+                        "model_info": {1: "one", "mode": "chat"},
+                    },
+                }
+            ]
+        )
+
+    assert router.get_model_names() == ["mixed-keys"]
+    warnings: Final = _nested_model_info_warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert "['1', 'mode']" in warnings[0]

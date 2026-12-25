@@ -14,47 +14,30 @@ Flow:
 import json
 import time
 import uuid
-from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
+from collections.abc import Iterable, Mapping, Sequence
+from itertools import chain
+from typing import Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
 
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from pydantic import TypeAdapter
 
 from litellm._internal_context import is_internal_call
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.types.llms.openai import ResponseOutputItem, ResponsesAPIResponse
 from litellm.types.vector_stores import VectorStoreSearchResult
-
-if TYPE_CHECKING:
-    from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 
 # Keep ToolParam broad so we stay compatible with both dict and Pydantic forms
 ToolParam: TypeAlias = object
 
 FILE_SEARCH_FUNCTION_NAME: Final = "litellm_file_search"
 
-
-class FileSearchToolCallArgs(TypedDict):
-    queries: ReadOnly[NotRequired[object]]
-    query: ReadOnly[NotRequired[object]]
-    vector_store_id: ReadOnly[NotRequired[object]]
+_DECODED_JSON: Final = TypeAdapter(object)
 
 
 # ---------------------------------------------------------------------------
 # Detection
 # ---------------------------------------------------------------------------
-
-
-def should_use_emulated_file_search(
-    tools: Iterable[object] | None,
-    provider_config: "BaseResponsesAPIConfig | None",
-) -> bool:
-    """Return True when there is a file_search tool and the provider can't handle it natively."""
-    if not tools:
-        return False
-    has_fs: Final = any(isinstance(t, dict) and t.get("type") == "file_search" for t in tools)
-    if not has_fs:
-        return False
-    return provider_config is None or not provider_config.supports_native_file_search()
 
 
 # ---------------------------------------------------------------------------
@@ -328,18 +311,22 @@ def _build_message_output(
     }
 
 
+def _output_texts(item: object) -> Iterable[str]:
+    if _get_field(item, "type") != "message":
+        return
+    for block in parts_of(_get_field(item, "content")):
+        if _get_field(block, "type") == "output_text":
+            raw = _get_field(block, "text")
+            yield "" if raw is None else str(raw)
+
+
 def _extract_text_from_responses_output(response: ResponsesAPIResponse) -> str:
-    """Pull the assistant's text from the provider's response."""
-    for item in response.output:
-        item_type = item.get("type") if isinstance(item, dict) else getattr(item, "type", None)
-        if item_type == "message":
-            content = item.get("content") if isinstance(item, dict) else getattr(item, "content", [])
-            for block in content or []:
-                block_type = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
-                if block_type == "output_text":
-                    raw = block.get("text") if isinstance(block, dict) else getattr(block, "text", "")
-                    return str(raw) if raw is not None else ""
-    return ""
+    """
+    Pull the assistant's text from the provider's response. A model that thinks
+    between sentences gets one message item per stretch of text, so the answer
+    is every message item's text in order.
+    """
+    return "".join(chain.from_iterable(map(_output_texts, parts_of(response.output))))
 
 
 def _synthesize_responses_api_response(
@@ -389,7 +376,7 @@ def _synthesize_responses_api_response(
 # ---------------------------------------------------------------------------
 
 
-async def _call_aresponses(input, model, tools, **kwargs):  # pragma: no cover – thin wrapper for patching in tests
+async def _call_aresponses(input, model: str, tools, **kwargs):  # pragma: no cover – thin wrapper for patching in tests
     from litellm.responses.main import aresponses  # noqa: TID251  # inner call must not re-enter file-search emulation
 
     return await aresponses(input=input, model=model, tools=tools, **kwargs)
@@ -425,7 +412,7 @@ def _extract_tool_call_fields(tool_call: object, fallback_call_id: str) -> tuple
     return call_id, raw_args
 
 
-def _resolve_queries_from_args(args: FileSearchToolCallArgs, input: object) -> list[str]:
+def _resolve_queries_from_args(args: Mapping[str, object], input: object) -> list[str]:
     """Pull the queries list out of parsed tool-call arguments, with backward-compat fallbacks."""
     queries_from_call: Final = args.get("queries")
     if not queries_from_call:
@@ -452,7 +439,11 @@ async def _execute_file_search_tool_calls(
         call_id, raw_args = _extract_tool_call_fields(tool_call, fallback_call_id=file_search_call_id)
 
         try:
-            args: FileSearchToolCallArgs = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            args: Mapping[str, object] = (
+                require_attributes(_DECODED_JSON.validate_python(json.loads(raw_args)), dict[str, object], "get")
+                if isinstance(raw_args, str)
+                else raw_args
+            )
         except json.JSONDecodeError:
             args = {}
 

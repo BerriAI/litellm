@@ -177,7 +177,8 @@ class TestNadirCostAttribution:
     def test_reported_cost_wins_over_model_pricing(self):
         res = _transform(_payload(nadir_metadata={"cost": {"total_cost_usd": 0.00123}}))
         assert _logged_cost(res) == pytest.approx(0.00123)
-        assert _logged_cost(res) != _cost(res, "anthropic")
+        assert _cost(res, "nadir") == pytest.approx(0.00123)
+        assert _cost(_transform(_payload()), "anthropic") != pytest.approx(0.00123)
 
     def test_routed_model_is_preserved(self):
         res = _transform(_payload(nadir_metadata={"cost": {"total_cost_usd": 0.001}}))

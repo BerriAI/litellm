@@ -1,5 +1,5 @@
 #### What this does ####
-#    On success + failure, log events to Supabase
+#    On success + failure, log events to DynamoDB
 
 import os
 import traceback
@@ -11,6 +11,7 @@ import litellm
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.internal_call_metadata import logged_event_key
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 
 
 class _DynamoTable(Protocol):
@@ -49,7 +50,14 @@ class DyanmoDBLogger:
 
     _async_log_event = async_log_event
 
-    def log_event(self, kwargs: Mapping[str, object], response_obj, start_time, end_time, print_verbose):
+    def log_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj,
+        start_time: datetime,
+        end_time: datetime,
+        print_verbose: Callable[[str], object],
+    ):
         try:
             print_verbose(f"DynamoDB Logging - Enters logging function for model {kwargs}")
 
@@ -57,7 +65,7 @@ class DyanmoDBLogger:
             # follows the same params as langfuse.py
             litellm_params: Final = as_str_mapping(kwargs.get("litellm_params")) or {}
             metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
-            messages: Final = kwargs.get("messages")
+            messages: Final = logged_request_messages(kwargs.get("messages"))
             optional_params: Final = kwargs.get("optional_params", {})
             call_type: Final = kwargs.get("call_type", "litellm.completion")
             usage: Final = response_obj["usage"]

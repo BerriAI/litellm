@@ -10,7 +10,7 @@ from litellm.anthropic_interface.exceptions.exception_mapping_utils import Anthr
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import ProxyException
 from litellm.types.token_count import TokenCountProvider, TokenCountSourceFields, TokenCountTokenizer
-from litellm.types.utils import TokenCountResponse
+from litellm.types.utils import LlmProviders, TokenCountResponse
 
 CANNOT_COUNT_MODEL_STATUSES: Final = frozenset({400, 404})
 REGION_DENIED_STATUSES: Final = frozenset({401, 403})
@@ -140,6 +140,8 @@ def _count_provider(value: object) -> TokenCountProvider | None:
             return "bedrock"
         case "bedrock_mantle":
             return "bedrock_mantle"
+        case "xai":
+            return "xai"
         case _:
             return None
 
@@ -152,7 +154,8 @@ def _count_model(value: Mapping[str, object], configured: bool) -> TokenCountMod
         else TokenCountModel(
             model=model,
             region=_non_blank(value.get("region")),
-            litellm_provider=_count_provider(value.get("litellm_provider")),
+            litellm_provider=_count_provider(value.get("litellm_provider"))
+            or ("xai" if model.startswith(f"{LlmProviders.XAI.value}/") else None),
             configured=configured,
         )
     )
@@ -176,17 +179,16 @@ def _within_deployment_geography(
 
 
 def _resolved_count_model(
-    configured: object, default: object, deployment_region: Callable[[], str]
+    configured: object, default: object, deployment_region: Callable[[], str], counts_in_deployment_region: bool
 ) -> TokenCountModel | None:
     configured_mapping: Final = as_str_mapping(configured)
     if configured_mapping is not None:
         return _count_model(configured_mapping, configured=True)
     default_mapping: Final = as_str_mapping(default)
-    return (
-        None
-        if default_mapping is None
-        else _within_deployment_geography(_count_model(default_mapping, configured=False), deployment_region)
-    )
+    default_model: Final = None if default_mapping is None else _count_model(default_mapping, configured=False)
+    if counts_in_deployment_region and default_model is not None:
+        return replace(default_model, region=None)
+    return _within_deployment_geography(default_model, deployment_region)
 
 
 def _tokenizer(value: object) -> TokenCountTokenizer | None:
@@ -198,12 +200,18 @@ def _tokenizer(value: object) -> TokenCountTokenizer | None:
 
 
 def resolve_token_count_settings(
-    configured: Mapping[str, object], default: Mapping[str, object], deployment_region: Callable[[], str]
+    configured: Mapping[str, object],
+    default: Mapping[str, object],
+    deployment_region: Callable[[], str],
+    counts_in_deployment_region: bool = False,
 ) -> TokenCountSettings:
     return TokenCountSettings(
         framing=_configured_framing(configured, default, "token_count_framing"),
         count_model=_resolved_count_model(
-            configured.get("token_count_model"), default.get("token_count_model"), deployment_region
+            configured.get("token_count_model"),
+            default.get("token_count_model"),
+            deployment_region,
+            counts_in_deployment_region,
         ),
         tokenizer=_tokenizer(default.get("token_count_tokenizer")),
         tool_framing=_configured_framing(configured, default, "token_count_tool_framing"),

@@ -3,7 +3,6 @@
 from typing import Final
 
 from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile
-from fastapi.responses import ORJSONResponse
 from pydantic import TypeAdapter
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -14,6 +13,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
 )
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_body,
     get_custom_llm_provider_from_request_headers,
@@ -22,13 +22,13 @@ from litellm.proxy.common_utils.openai_endpoint_utils import (
 from litellm.proxy.image_endpoints.endpoints import batch_to_bytesio
 from litellm.proxy.video_endpoints.utils import (
     VideoRequestRoute,
+    authorized_video_model,
     encode_character_id_in_response,
     encode_video_id_in_response,
     extract_model_from_target_model_names,
     fallback_requested_model,
     get_custom_provider_from_data,
     routable_model_name,
-    video_model_group,
     video_reference_to_id,
 )
 from litellm.types.videos.utils import (
@@ -43,13 +43,13 @@ _OPAQUE_VALUE_ADAPTER: Final = TypeAdapter(object)
 @router.post(
     "/v1/videos",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 @router.post(
     "/videos",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 async def video_generation(
@@ -138,13 +138,13 @@ async def video_generation(
 @router.get(
     "/v1/videos",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 @router.get(
     "/videos",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 async def video_list(
@@ -225,13 +225,13 @@ async def video_list(
 @router.get(
     "/v1/videos/{video_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 @router.get(
     "/videos/{video_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 async def video_status(
@@ -283,7 +283,7 @@ async def video_status(
     if custom_llm_provider:
         data["custom_llm_provider"] = custom_llm_provider
 
-    resolved_model: Final = video_model_group(decoded, llm_router)
+    resolved_model: Final = await authorized_video_model(decoded, llm_router, user_api_key_dict)
     if resolved_model:
         data["model"] = resolved_model
 
@@ -384,7 +384,7 @@ async def video_content(
     if custom_llm_provider:
         data["custom_llm_provider"] = custom_llm_provider
 
-    resolved_model: Final = video_model_group(decoded, llm_router)
+    resolved_model: Final = await authorized_video_model(decoded, llm_router, user_api_key_dict)
     if resolved_model:
         data["model"] = resolved_model
     # Process request using ProxyBaseLLMRequestProcessing
@@ -428,13 +428,13 @@ async def video_content(
 @router.post(
     "/v1/videos/{video_id}/remix",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 @router.post(
     "/videos/{video_id}/remix",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 async def video_remix(
@@ -490,7 +490,7 @@ async def video_remix(
     if custom_llm_provider:
         data["custom_llm_provider"] = custom_llm_provider
 
-    resolved_model: Final = video_model_group(decoded, llm_router)
+    resolved_model: Final = await authorized_video_model(decoded, llm_router, user_api_key_dict)
     if resolved_model:
         data["model"] = resolved_model
 
@@ -535,13 +535,13 @@ async def video_remix(
 @router.post(
     "/v1/videos/characters",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 @router.post(
     "/videos/characters",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 async def video_create_character(
@@ -640,13 +640,13 @@ async def video_create_character(
 @router.get(
     "/v1/videos/characters/{character_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 @router.get(
     "/videos/characters/{character_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 async def video_get_character(
@@ -748,13 +748,13 @@ async def video_get_character(
 @router.post(
     "/v1/videos/edits",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 @router.post(
     "/videos/edits",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 async def video_edit(
@@ -814,7 +814,7 @@ async def video_edit(
     )
     data["custom_llm_provider"] = custom_llm_provider
 
-    resolved_model: Final = video_model_group(decoded, llm_router)
+    resolved_model: Final = await authorized_video_model(decoded, llm_router, user_api_key_dict)
     if resolved_model:
         data["model"] = resolved_model
 
@@ -858,13 +858,13 @@ async def video_edit(
 @router.post(
     "/v1/videos/extensions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 @router.post(
     "/videos/extensions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["videos"],
 )
 async def video_extension(
@@ -917,7 +917,7 @@ async def video_extension(
     )
     data["custom_llm_provider"] = custom_llm_provider
 
-    resolved_model: Final = video_model_group(decoded, llm_router)
+    resolved_model: Final = await authorized_video_model(decoded, llm_router, user_api_key_dict)
     if resolved_model:
         data["model"] = resolved_model
 
