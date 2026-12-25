@@ -212,7 +212,10 @@ def _url_with_path(attributes: Mapping[str, object], path: str) -> str | None:
     )
     if url is None:
         return None
-    parts: Final = urlsplit(url)
+    try:
+        parts: Final = urlsplit(url)
+    except ValueError:
+        return path
     if not parts.scheme or not parts.netloc:
         return None
     return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
