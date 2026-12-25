@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from itertools import chain
@@ -14,14 +15,8 @@ from litellm.litellm_core_utils.attempt_settlement import release_in_background
 SELECTION_RESERVATION_TTL_SECONDS: Final = 30.0
 _T = TypeVar("_T")
 _SCRIPT_INDEX: Final = TypeAdapter(int)
-_REFUSALS_FOR_NOW: Final = (
-    "BUSY ",
-    "MASTERDOWN ",
-    "MISCONF ",
-    "NOREPLICAS ",
-    "OOM ",
-    "TRYAGAIN ",
-    "command not allowed when used memory > 'maxmemory'",
+_REFUSED_FOR_NOW: Final = re.compile(
+    r"(?:^|: -)(?:BUSY|MASTERDOWN|MISCONF|NOREPLICAS|OOM|TRYAGAIN) |command not allowed when used memory > 'maxmemory'"
 )
 
 # KEYS: each candidate's picks, a sorted set of pick tokens scored by expiry in ms, then each candidate's in-flight
@@ -112,8 +107,8 @@ def in_event_loop() -> bool:
 def _refused_by_redis_for_now(error: Exception) -> bool:
     """Redis itself refusing writes for a while (out of memory, busy with a script, cut off from its disk, primary,
     or replicas), which it answers the same way to every worker and lifts once it recovers. redis-py drops the OOM
-    code from that reply's message and keeps the others."""
-    return str(error).startswith(_REFUSALS_FOR_NOW)
+    code from that reply's message, and Redis 6 wraps a refusal inside a script as ``Error running script ...: -OOM``."""
+    return _REFUSED_FOR_NOW.search(str(error)) is not None
 
 
 def _refused_across_slots(answer: object) -> bool:

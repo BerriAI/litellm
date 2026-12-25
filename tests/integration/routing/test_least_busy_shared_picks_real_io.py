@@ -330,6 +330,10 @@ def test_a_refused_script_splits_picks_only_until_the_store_tries_one_call_again
     [
         OutOfMemoryError("command not allowed when used memory > 'maxmemory'."),
         ResponseError("BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSCRIPT."),
+        ResponseError(
+            "Error running script (call to f_bbf62851afdac4f76d00340c0767975f4d848d88): @user_script:1: "
+            "@user_script: 1: -OOM command not allowed when used memory > 'maxmemory'."
+        ),
     ],
 )
 def test_a_refusal_redis_gives_every_worker_fails_the_start_without_splitting_later_picks(
