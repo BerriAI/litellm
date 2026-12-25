@@ -22,6 +22,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.cost.shared.guardrail_cost import is_str_keyed_dict
 from litellm.exceptions import UnsupportedParamsError
+from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
 from litellm.litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
     as_object_list,
@@ -233,6 +234,9 @@ class MistralConfig(OpenAIGPTConfig):
     @property
     def custom_llm_provider(self) -> str:
         return "mistral"
+
+    def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
+        return "drops"
 
     def get_token_counter(self) -> "BaseTokenCounter | None":
         from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter

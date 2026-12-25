@@ -61,6 +61,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     with_only_content_part_prompt_cache_breakpoints,
     without_prompt_cache_breakpoints,
 )
+from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers, provider_oauth_token
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
@@ -882,12 +883,21 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         if not optional_params.get("tools") and not optional_params.get("functions"):
             optional_params.pop("tool_choice", None)
 
-        return {
+        request: Final[dict[str, object]] = {  # mutable-ok: the HTTP handler sends this dict as the request body
             "model": model,
             "messages": transformed_messages,
             **optional_params,
             **self._sanitized_tools_update_for_openai(optional_params, litellm_params),
         }
+        if self.hosted_mcp_tool_handling(model) != "drops":
+            return request
+        return tool_params_without_hosted_mcp(
+            request,
+            model=model,
+            route=custom_llm_provider or "this provider",
+            drop_params=_drops_params(request_litellm_params),
+            handling="drops",
+        )
 
     def _flattens_content_lists(self) -> bool:
         return False

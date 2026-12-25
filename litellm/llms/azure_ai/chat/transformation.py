@@ -19,7 +19,8 @@ from litellm.integrations.anthropic_cache_control_hook import (
     declared_prompt_cache_breakpoint,
     routed_model_info,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.allowed_tools_tool_choice import HostedMcpToolHandling
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     content_parts,
@@ -41,6 +42,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     warn_dropped_reasoning,
     warn_dropped_reasoning_params,
 )
+from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
 from litellm.llms.azure.common_utils import BaseAzureLLM
 from litellm.llms.azure_ai.common_utils import (
     CHAT_COMPLETIONS_PATH,
@@ -417,6 +419,9 @@ class AzureAIStudioConfig(OpenAIConfig):
             llm_provider="azure_ai",
         )
 
+    def hosted_mcp_tool_handling(self, model: str) -> HostedMcpToolHandling:
+        return "drops"
+
     def get_supported_openai_params(self, model: str) -> list[str]:
         model_supports_tool_choice = True  # azure ai supports this by default
         if not supports_tool_choice(model=f"azure_ai/{model}"):
@@ -779,7 +784,15 @@ class AzureAIStudioConfig(OpenAIConfig):
                 bool(litellm_params.get("drop_params") or litellm.drop_params),
                 base_model if isinstance(base_model, str) else None,
             ),
-            **_without_tool_choice_when_no_tools(optional_params),
+            **_without_tool_choice_when_no_tools(
+                tool_params_without_hosted_mcp(
+                    optional_params,
+                    model=model,
+                    route="azure_ai",
+                    drop_params=drops_unsupported_params(litellm_params.get("drop_params")),
+                    handling=self.hosted_mcp_tool_handling(model),
+                )
+            ),
         }
 
     def transform_response(
