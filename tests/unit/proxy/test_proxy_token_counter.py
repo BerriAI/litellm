@@ -4758,8 +4758,19 @@ async def test_a_custom_deployment_name_counts_like_the_base_model_it_names(
         {"model": "xai/grok-3-mini"},
         {"model": "grok-4-1-fast-reasoning-latest", "custom_llm_provider": "xai"},
         {"model": "openai/grok-4", "api_base": "https://api.x.ai/v1"},
+        {"model": "xai/grok-4-1-fast-reasoning", "base_model": "xai/grok-4-1-fast-reasoning"},
+        {"model": "openai/grok-4-1-fast-reasoning", "api_base": "https://api.x.ai/v1", "base_model": "xai/grok-3"},
     ],
-    ids=["grok-4-1", "grok-4-fast", "grok-4-0709", "grok-3-mini", "custom-provider-alias", "openai-compatible"],
+    ids=[
+        "grok-4-1",
+        "grok-4-fast",
+        "grok-4-0709",
+        "grok-3-mini",
+        "custom-provider-alias",
+        "openai-compatible",
+        "retired-base-model",
+        "openai-compatible-retired-base-model",
+    ],
 )
 @pytest.mark.parametrize("tools", [(), (_GET_WEATHER,), _THREE_TOOLS, (_FILL_FORM,)])
 @pytest.mark.parametrize("tool_choice", [None, "required"])

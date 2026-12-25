@@ -17124,11 +17124,11 @@ def _token_count_settings_model(
     deployment: _TokenCountDeployment, request_model: str, xai_model: str | None
 ) -> tuple[str, str | None]:
     params: Final = deployment.get("litellm_params", {})
+    if xai_model is not None:
+        return xai_model, None
     base_model: Final = _deployment_base_model(deployment)
     if base_model is not None:
         return base_model, None
-    if xai_model is not None:
-        return xai_model, None
     model: Final = _non_empty_str(params.get("model"))
     if model is None:
         return request_model, None
@@ -17421,10 +17421,11 @@ def _deployment_served_model(
     return f"{served_by}/{model}"
 
 
-def _xai_count_model(served_model: str | None) -> str | None:
+def _xai_count_model(served_model: str | None, base_model: str | None) -> str | None:
     served_by, _, model = (served_model or "").partition("/")
-    served_as: Final = xai_served_model(model)
-    return f"xai/{served_as}" if served_by == "xai" and served_as != model else None
+    named: Final = model if base_model is None else base_model.rpartition("/")[2]
+    served_as: Final = xai_served_model(named)
+    return f"xai/{served_as}" if served_by == "xai" and served_as != named else None
 
 
 def _is_xai_api_base(api_base: str | None) -> bool:
@@ -18007,7 +18008,7 @@ async def _count_request_tokens(
         deployment or count_route.usable_deployment() or {}
     )
     served_model: Final = _deployment_served_model(deployment_view, request.model, responses_request)
-    xai_model: Final = _xai_count_model(served_model)
+    xai_model: Final = _xai_count_model(served_model, _deployment_base_model(deployment_view))
     cost_map_row: Final = await asyncify(cost_map_entry)(
         *_token_count_settings_model(deployment_view, request.model, xai_model)
     )
@@ -18182,7 +18183,7 @@ async def _count_request_tokens(
     )
     provider_carries_tools: Final = sends_function_tools(count_tools if counted_chat is None else counted_chat.tools)
     openai_model: Final = deployment_openai_model(deployment_view)
-    template_model: Final = openai_model or _deployment_base_model(deployment_view) or xai_model or model_to_use
+    template_model: Final = openai_model or xai_model or _deployment_base_model(deployment_view) or model_to_use
     tool_section: Final = chat_template_tool_section(template_model)
     strict_by_default: Final = (
         native_responses
