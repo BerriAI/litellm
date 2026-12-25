@@ -302,6 +302,74 @@ async def test_decisions_remote_images_reach_typesafe_inlined_as_assets(
     }
 
 
+_DESK_QUESTIONS: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "has_mug": {"type": "noul", "instructions": "Is there a mug on the desk?"},
+        "mug": {"type": "box", "instructions": "the mug on the desk"},
+    }
+)
+_TWO_IMAGE_ASSETS: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        "litellm_image_1": {"type": "image", "format": "png", "data_base64": "AA=="},
+        "litellm_image_2": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
+    }
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("state", "named_state"),
+    (
+        ("Desk photo", "Desk photo\n\nlitellm_image_1\n\nlitellm_image_2"),
+        ({"ticket": "Desk photo"}, {"ticket": "Desk photo", "images": "litellm_image_1\n\nlitellm_image_2"}),
+    ),
+    ids=("text_state", "json_state"),
+)
+async def test_systemone_images_reach_typesafe_as_assets_named_in_the_state(
+    state: str | Mapping[str, object], named_state: str | Mapping[str, object], respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_TYPESAFE_URL).respond(json=_BOX_RESPONSE)
+
+    response: Final = await litellm.asystemone(
+        model="typesafe/jev-1.14.0",
+        state=state,
+        questions=_DESK_QUESTIONS,
+        images=(_PNG_DATA_URL, {"content_type": "image/jpeg", "base64": "/9j/AA=="}),
+        api_key="caller-key",
+        extra_headers=_IMAGES_HEADER,
+    )
+
+    assert json.loads(route.calls.last.request.content) == {
+        "model": "jev-1.14.0",
+        "state": named_state,
+        "questions": dict(_DESK_QUESTIONS),
+        "assets": dict(_TWO_IMAGE_ASSETS),
+    }
+    assert isinstance(response, DecisionsResponse)
+    assert response.answers["mug"].model_dump(mode="json") == {"type": "box", "box": _MUG_BOX, "confidence": 0.84}
+
+
+@pytest.mark.parametrize("data", ("!!!not+base64!!!", "AA==\n"), ids=("not_base64", "line_break"))
+def test_a_systemone_image_typesafe_cannot_take_as_an_asset_answers_400_before_http(
+    data: str, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    route: Final = respx_mock.post(_TYPESAFE_URL).respond(json=_BOX_RESPONSE)
+
+    with pytest.raises(litellm.BadRequestError, match="base64") as caught:
+        litellm.systemone(
+            model="typesafe/jev-1.14.0",
+            state="Desk photo",
+            questions=_SYSTEMONE_QUESTIONS,
+            images=({"content_type": "image/png", "base64": data},),
+            api_key="caller-key",
+            extra_headers=_IMAGES_HEADER,
+        )
+
+    assert caught.value.status_code == 400
+    assert not route.called
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scoped_provider", "expected_headers"),
@@ -369,8 +437,21 @@ def test_typesafe_refuses_images_and_assets_before_http_without_the_images_heade
             api_key="caller-key",
             extra_headers=extra_headers,
         )
+    with pytest.raises(litellm.UnsupportedParamsError, match=r"\['images'\]") as systemone_image_refusal:
+        litellm.systemone(
+            model="typesafe/jev-1.14.0",
+            state="Desk photo",
+            images=(_PNG_DATA_URL,),
+            questions=_SYSTEMONE_QUESTIONS,
+            api_key="caller-key",
+            extra_headers=extra_headers,
+        )
 
-    assert (image_refusal.value.status_code, asset_refusal.value.status_code) == (400, 400)
+    assert (
+        image_refusal.value.status_code,
+        asset_refusal.value.status_code,
+        systemone_image_refusal.value.status_code,
+    ) == (400, 400, 400)
     assert not route.called
 
 
@@ -397,9 +478,23 @@ async def test_typesafe_drops_images_and_assets_without_the_images_header_under_
         drop_params=True,
     )
     systemone_body: Final = json.loads(route.calls.last.request.content)
+    await litellm.asystemone(
+        model="typesafe/jev-1.14.0",
+        state="Desk photo",
+        images=(_PNG_DATA_URL,),
+        questions=_SYSTEMONE_QUESTIONS,
+        api_key="caller-key",
+        drop_params=True,
+    )
+    systemone_image_body: Final = json.loads(route.calls.last.request.content)
 
     assert (decisions_body["state"], "assets" in decisions_body) == ("Desk photo:", False)
     assert "assets" not in systemone_body
+    assert {key: systemone_image_body.get(key) for key in ("state", "images", "assets")} == {
+        "state": "Desk photo",
+        "images": None,
+        "assets": None,
+    }
 
 
 _BOX_UNSUPPORTED: Final[tuple[tuple[str, Mapping[str, str]], ...]] = (

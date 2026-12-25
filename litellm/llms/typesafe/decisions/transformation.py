@@ -2,7 +2,11 @@ from collections.abc import Mapping
 from typing import Final
 
 from litellm.constants import TYPESAFE_DANGER_ZONE_HEADER_PREFIX
-from litellm.llms.base_llm.decisions.message_assets import IMAGE_ASSET_FORMATS, with_message_images_as_assets
+from litellm.llms.base_llm.decisions.message_assets import (
+    IMAGE_ASSET_FORMATS,
+    with_message_images_as_assets,
+    with_state_images_as_assets,
+)
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig, DecisionsInputLimits
 from litellm.types.decisions import (
     DecisionsIRMessages,
@@ -20,6 +24,7 @@ class TypeSafeDecisionsConfig(BaseDecisionsConfig):
     api_base_env = ("TYPESAFE_API_BASE",)
     image_media_types = frozenset(IMAGE_ASSET_FORMATS)
     inlines_remote_images = True
+    sends_images_as_assets = True
 
     def get_default_api_base(self) -> str | None:
         return "https://api.typesafe.ai"
@@ -37,7 +42,7 @@ class TypeSafeDecisionsConfig(BaseDecisionsConfig):
     def supports_images_in(
         self, decision_input: DecisionsIRState | DecisionsIRMessages, headers: Mapping[str, str]
     ) -> bool:
-        return isinstance(decision_input, DecisionsIRMessages) and self.supports_assets(headers)
+        return self.supports_assets(headers)
 
     def supports_assets(self, headers: Mapping[str, str]) -> bool:
         return any(
@@ -57,4 +62,6 @@ class TypeSafeDecisionsConfig(BaseDecisionsConfig):
         request: DecisionsIRRequest,
         custom_llm_provider: str,
     ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
-        return super().transform_decisions_request(model, with_message_images_as_assets(request), custom_llm_provider)
+        return super().transform_decisions_request(
+            model, with_state_images_as_assets(with_message_images_as_assets(request)), custom_llm_provider
+        )
