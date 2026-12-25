@@ -3148,12 +3148,11 @@ def test_a_citation_sent_after_reasoning_split_the_text_sits_on_the_message_it_c
         if item.type == "message"
     ]
     assert cited_spans_by_item == [["Austria. "], ["Danube"]]
-    assert all(
-        cite.end_index <= len(item.content[0].text)
+    assert [
+        max(cite.end_index for cite in item.content[0].annotations) <= len(item.content[0].text)
         for item in completed
         if item.type == "message"
-        for cite in item.content[0].annotations
-    )
+    ] == [True, True]
     assert [
         cited[event.annotation["start_index"] : event.annotation["end_index"]]
         for event in events
