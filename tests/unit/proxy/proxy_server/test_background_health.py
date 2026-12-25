@@ -1289,7 +1289,12 @@ _ONE_BAD_DEPLOYMENT: Final = [
 
 
 def _pod_reusing_health_checks_for_three_intervals(
-    monkeypatch: pytest.MonkeyPatch, *, redis: object, database: object, configured: bool | None
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    redis: object,
+    database: object,
+    configured: bool | None,
+    router_redis: "RedisCache | None" = None,
 ) -> tuple[litellm.Router, list[object]]:
     router: Final = litellm.Router(
         model_list=_ONE_BAD_DEPLOYMENT,
@@ -1304,6 +1309,8 @@ def _pod_reusing_health_checks_for_three_intervals(
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.setattr(proxy_server, "background_health_check_loop_active", False)
     monkeypatch.setattr(proxy_server, "llm_router", router)
+    if router_redis is not None:
+        router.update_redis_cache(cache=router_redis)
     monkeypatch.setattr(proxy_server, "llm_model_list", _ONE_BAD_DEPLOYMENT)
     monkeypatch.setattr(proxy_server, "health_check_results", {"healthy_endpoints": [], "unhealthy_endpoints": []})
     intervals: Final[list[object]] = []
@@ -1431,3 +1438,24 @@ async def test_background_health_check_with_redis_counts_another_pods_failed_pro
         model_id
         for model_id, _ in router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None)
     ] == cooled_down
+
+
+@pytest.mark.asyncio
+async def test_background_health_check_leaves_another_pods_failed_probe_to_that_pod_when_the_fleet_shares_one_counter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.conftest import redis_cache_double
+
+    router, _ = _pod_reusing_health_checks_for_three_intervals(
+        monkeypatch,
+        redis=_RedisWhereAnotherPodProbesEveryInterval(),
+        database=None,
+        configured=None,
+        router_redis=redis_cache_double(),
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert proxy_server.health_check_results["unhealthy_count"] == 1
+    assert router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None) == []

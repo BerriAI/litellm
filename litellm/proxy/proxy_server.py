@@ -4647,7 +4647,8 @@ def _counts_reused_verdicts(
     Whether a failed probe this worker read from another worker counts toward the deployment's allowed fails.
 
     Each probe counts once per worker, as it did when every worker probed. A fleet that set use_shared_health_check
-    to true never counted a reused probe, and keeps that.
+    to true never counted a reused probe, and keeps that. With router Redis the fleet shares one counter, and
+    _write_health_state_to_router_cache leaves the count to the worker that probed.
     """
     if redis_shared is not None:
         return use_shared_health_check is not True and not redis_shared.reused_an_already_reused_probe
@@ -4707,8 +4708,11 @@ def _write_health_state_to_router_cache(
         if not health_check_routing_enabled:
             return
 
+        fleet_shares_one_counter: Final = llm_router.health().cooldowns.cooldown_store.has_redis
         for endpoint in unhealthy_endpoints:
-            failure = _health_check_failure(endpoint, _exceptions, count_saved_verdicts=count_saved_verdicts)
+            failure = _health_check_failure(
+                endpoint, _exceptions, count_saved_verdicts=count_saved_verdicts and not fleet_shares_one_counter
+            )
             if failure is None:
                 continue
             model_id, original_exception, exception_status = failure
