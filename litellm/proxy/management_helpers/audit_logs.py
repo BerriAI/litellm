@@ -408,10 +408,11 @@ async def _insert_failure(insert: Callable[[], Awaitable[object]]) -> Exception 
 class _AuditWriteQueue:
     """Audit writes waiting for their turn at the database, oldest first."""
 
-    __slots__ = ("_entries",)
+    __slots__ = ("_entries", "_last_insert_can_be_retried")
 
     def __init__(self) -> None:
         self._entries: Final[deque[_QueuedAuditWrite]] = deque()  # mutable-ok: writes join and leave as they are stored
+        self._last_insert_can_be_retried = False  # mutable-ok: follows the outcome of each insert
 
     def add(self, entry: _QueuedAuditWrite) -> None:
         self._entries.append(entry)
@@ -419,8 +420,16 @@ class _AuditWriteQueue:
     def put_back(self, entries: Sequence[_QueuedAuditWrite]) -> None:
         self._entries.extendleft(reversed(entries))
 
+    def record_insert(self, failure: Exception | None) -> Exception | None:
+        self._last_insert_can_be_retried = failure is not None and _is_retryable_audit_failure(failure)
+        return failure
+
     def take_next(self) -> tuple[_QueuedAuditWrite, ...]:
-        """The oldest write plus those right behind it that fit in one insert."""
+        """The oldest write plus those right behind it that fit in one insert.
+
+        While the database is failing only the oldest is taken, so a failed insert uses up one write's attempt."""
+        if self._last_insert_can_be_retried:
+            return (self._entries.popleft(),)
         row_totals: Final = accumulate(len(entry.write.rows) for entry in self._entries)
         fitting: Final = sum(1 for _ in takewhile(lambda total: total <= _MAX_ROWS_PER_AUDIT_INSERT, row_totals))
         return tuple(self._entries.popleft() for _ in range(max(fitting, 1)))
@@ -431,7 +440,9 @@ async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_Qu
     try:
         if len(queued) > 1:
             rows: Final = tuple(chain.from_iterable(entry.write.rows for entry in queued))
-            failure: Final = await _insert_failure(lambda: _insert_audit_log_batch(queued[0].write.prisma_client, rows))
+            failure: Final = queue.record_insert(
+                await _insert_failure(lambda: _insert_audit_log_batch(queued[0].write.prisma_client, rows))
+            )
             if failure is None:
                 for entry in queued:
                     entry.outcome.set_result(None)
@@ -440,7 +451,7 @@ async def _insert_queued_audit_writes(queue: _AuditWriteQueue, queued: tuple[_Qu
                 queued[0].outcome.set_result(failure)
                 return
         for entry in queued:
-            entry.outcome.set_result(await _insert_failure(entry.write.insert))
+            entry.outcome.set_result(queue.record_insert(await _insert_failure(entry.write.insert)))
     finally:
         queue.put_back(tuple(entry for entry in queued if not entry.outcome.done()))
 
