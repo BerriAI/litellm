@@ -598,7 +598,7 @@ def test_a_caller_chosen_api_base_without_the_callers_own_aws_key_pair_sends_not
 ):
     sent: list[httpx.Request] = []
 
-    with pytest.raises(litellm.AuthenticationError, match="aws_access_key_id and aws_secret_access_key"):
+    with pytest.raises(litellm.BadRequestError, match="aws_access_key_id and aws_secret_access_key"):
         _rerank_to_api_base(sent, anthropic_disable_workload_identity_federation=True, **caller_credentials)
 
     assert sent == []

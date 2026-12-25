@@ -1038,18 +1038,26 @@ def _deployment_params(
     return as_dict(store_search_params(params)) if plan.host_op in _VECTOR_STORE_SEARCH_OPS else params
 
 
-_CALLER_CONNECTION_PARAMS: Final = UPSTREAM_BOUND_PARAMS | {"litellm_credential_name"}
-_BEDROCK_ENDPOINT_PARAMS: Final = ("api_base", "aws_bedrock_runtime_endpoint")
+def _proxy_caller_picks_bedrock_rerank_endpoint(
+    plan: Plan, data: Mapping[str, object], request: Mapping[str, object]
+) -> bool:
+    from litellm.llms.bedrock.base_aws_llm import configured_runtime_endpoint
+
+    if plan.kind != "rerank" or deployment_provider(data) != "bedrock" or "proxy_server_request" not in request:
+        return False
+    if not is_blank_credential(request.get("aws_bedrock_runtime_endpoint")):
+        return True
+    return not is_blank_credential(request.get("api_base")) and not configured_runtime_endpoint(
+        data.get("aws_bedrock_runtime_endpoint")
+    )
 
 
 def _caller_bedrock_rerank_connection(
     plan: Plan, data: Mapping[str, object], request: Mapping[str, object]
 ) -> Mapping[str, object] | None:
-    if plan.kind != "rerank" or deployment_provider(data) != "bedrock":
+    if not _proxy_caller_picks_bedrock_rerank_endpoint(plan, data, request):
         return None
-    if all(is_blank_credential(request.get(param)) for param in _BEDROCK_ENDPOINT_PARAMS):
-        return None
-    return {**only(request, *_CALLER_CONNECTION_PARAMS), DISABLE_WORKLOAD_IDENTITY_PARAM: True}
+    return {**only(request, *UPSTREAM_BOUND_PARAMS), DISABLE_WORKLOAD_IDENTITY_PARAM: True}
 
 
 def _with_only_caller_connection(
@@ -1057,7 +1065,7 @@ def _with_only_caller_connection(
 ) -> Mapping[str, object]:
     if caller_connection is None:
         return call
-    return {**without(call, *_CALLER_CONNECTION_PARAMS), **caller_connection}
+    return {**without(call, *UPSTREAM_BOUND_PARAMS, "litellm_credential_name"), **caller_connection}
 
 
 def _validate_decisions_connection(plan: Plan, data: Mapping[str, object], request: Mapping[str, object]) -> None:

@@ -139,7 +139,7 @@ def test_a_caller_chosen_api_base_on_bedrock_rerank_is_signed_only_with_the_call
             }
 
             refused: Final = candidate.request("POST", "/v1/rerank", body)
-            assert refused.status_code == 401, refused.text
+            assert refused.status_code == 400, refused.text
             assert "aws_access_key_id and aws_secret_access_key" in refused.text
             assert wire.drain() == ()
 

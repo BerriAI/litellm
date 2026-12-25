@@ -29,9 +29,9 @@ if TYPE_CHECKING:
 
 _JSON_DICT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
 _CALLER_ENDPOINT_WITHOUT_OWN_KEYS: Final = (
-    "A Bedrock rerank request that sets its own api_base or aws_bedrock_runtime_endpoint must also send its own "
-    "aws_access_key_id and aws_secret_access_key, so the proxy's AWS credentials never sign a request to an "
-    "endpoint the request chose."
+    "Rejected Request: a Bedrock rerank request that sets its own api_base or aws_bedrock_runtime_endpoint must "
+    "also send its own aws_access_key_id and aws_secret_access_key, so the model's and the proxy's AWS credentials "
+    "never sign a request to an endpoint the request chose."
 )
 
 
@@ -168,8 +168,8 @@ class BedrockRerankHandler(BaseAWSLLM):
     def _caller_signing_target(self, model: str, optional_params: Mapping[str, object]) -> Boto3CredentialsInfo:
         credentials: Final = _caller_key_pair(optional_params)
         if credentials is None:
-            raise litellm.AuthenticationError(
-                message=_CALLER_ENDPOINT_WITHOUT_OWN_KEYS, llm_provider="bedrock", model=model
+            raise litellm.BadRequestError(
+                message=_CALLER_ENDPOINT_WITHOUT_OWN_KEYS, model=model, llm_provider="bedrock"
             )
         return Boto3CredentialsInfo.model_validate(
             {

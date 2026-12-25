@@ -298,6 +298,9 @@ def _aws_identity(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     return {key: kwargs[key] for key in AWS_AUTH_PARAM_KEYS if kwargs.get(key) is not None}
 
 
+_PROXY_REQUEST: Final = {"proxy_server_request": {"url": "http://proxy.example/v1/rerank", "body": {}}}
+
+
 @pytest.mark.parametrize(
     ("deployment_params", "router_defaults", "caller_request"),
     [
@@ -312,7 +315,13 @@ def _aws_identity(kwargs: Mapping[str, object]) -> Mapping[str, object]:
             {"litellm_credential_name": "stored-aws-keys"},
             {},
             {"api_base": "https://caller.example"},
-            id="stored credential",
+            id="deployment stored credential",
+        ),
+        pytest.param(
+            {},
+            {},
+            {"api_base": "https://caller.example", "litellm_credential_name": "stored-aws-keys"},
+            id="caller names a stored credential",
         ),
         pytest.param({}, _DEPLOYMENT_AWS_IDENTITY, {"api_base": "https://caller.example"}, id="router default keys"),
         pytest.param(
@@ -323,7 +332,7 @@ def _aws_identity(kwargs: Mapping[str, object]) -> Mapping[str, object]:
         ),
     ],
 )
-async def test_a_bedrock_rerank_whose_caller_picks_the_endpoint_carries_only_the_callers_connection(
+async def test_a_bedrock_rerank_whose_proxy_caller_picks_the_endpoint_carries_only_the_callers_connection(
     make_core: MakeCore,
     host: ScriptedHost,
     deployment_params: dict[str, str],
@@ -335,7 +344,7 @@ async def test_a_bedrock_rerank_whose_caller_picks_the_endpoint_carries_only_the
         default_litellm_params=router_defaults,
     )
 
-    await core.arerank(model="g", query="q", documents=["a"], **caller_request)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    await core.arerank(model="g", query="q", documents=["a"], **caller_request, **_PROXY_REQUEST)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
 
     sent: Final = host.calls_to("arerank")[0].kwargs
     assert _aws_identity(sent) == _aws_identity(caller_request)
@@ -345,12 +354,24 @@ async def test_a_bedrock_rerank_whose_caller_picks_the_endpoint_carries_only_the
     assert sent["anthropic_disable_workload_identity_federation"] is True
 
 
-async def test_a_bedrock_rerank_on_the_deployments_own_endpoint_keeps_its_aws_identity(
-    make_core: MakeCore, host: ScriptedHost
+@pytest.mark.parametrize(
+    ("deployment_params", "caller_request"),
+    [
+        pytest.param(_DEPLOYMENT_AWS_IDENTITY, {}, id="no endpoint"),
+        pytest.param(_DEPLOYMENT_AWS_IDENTITY, {"api_base": "https://caller.example"}, id="sdk router api_base"),
+        pytest.param(
+            {**_DEPLOYMENT_AWS_IDENTITY, "aws_bedrock_runtime_endpoint": "https://deployment-endpoint.example"},
+            {"api_base": "https://caller.example", **_PROXY_REQUEST},
+            id="deployment runtime endpoint outranks the caller api_base",
+        ),
+    ],
+)
+async def test_a_bedrock_rerank_that_still_goes_to_the_operators_endpoint_keeps_the_deployments_aws_identity(
+    make_core: MakeCore, host: ScriptedHost, deployment_params: dict[str, str], caller_request: dict[str, object]
 ):
-    core: Final = _one_group(make_core, model="bedrock/cohere.rerank-v3-5:0", **_DEPLOYMENT_AWS_IDENTITY)
+    core: Final = _one_group(make_core, model="bedrock/cohere.rerank-v3-5:0", **deployment_params)
 
-    await core.arerank(model="g", query="q", documents=["a"])  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    await core.arerank(model="g", query="q", documents=["a"], **caller_request)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
 
     sent: Final = host.calls_to("arerank")[0].kwargs
     assert _aws_identity(sent) == _DEPLOYMENT_AWS_IDENTITY
