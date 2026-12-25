@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from queue import SimpleQueue
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import litellm
 import pytest
+import respx
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
@@ -625,8 +628,15 @@ _QUEUED_STREAM_SCOPE: Final = {
 }
 
 
-def _queued_stream_request(after_body: Callable[[], Awaitable[Message]]) -> Request:
-    body: Final = json.dumps({"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], "stream": True})
+_QUEUED_STREAM_BODY: Final = MappingProxyType(
+    {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+)
+
+
+def _queued_stream_request(
+    after_body: Callable[[], Awaitable[Message]], payload: Mapping[str, object] = _QUEUED_STREAM_BODY
+) -> Request:
+    body: Final = json.dumps(dict(payload))
     body_read: Final = asyncio.Event()
 
     async def receive() -> Message:
@@ -751,3 +761,91 @@ async def test_a_queued_call_cancelled_before_it_answers_gives_back_its_budget_h
 
     assert auth.budget_reservation is not None
     assert auth.budget_reservation.get("finalized") is True
+
+
+_PROVIDER_API_BASE: Final = "https://queue-usage.openai.example/v1"
+_PROVIDER_USAGE: Final = MappingProxyType({"prompt_tokens": 50, "completion_tokens": 2000, "total_tokens": 2050})
+
+
+def _provider_stream(request: httpx.Request) -> httpx.Response:
+    sent: Final = json.loads(request.content)
+    stream_options: Final = sent.get("stream_options") or {}
+    chunk: Final = {"id": "chatcmpl-queue", "object": "chat.completion.chunk", "created": 0, "model": "gpt-4o"}
+    deltas: Final = (
+        {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": None}]},
+        {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    )
+    usage: Final = ({**chunk, "choices": [], "usage": dict(_PROVIDER_USAGE)},)
+    frames: Final = deltas + usage if stream_options.get("include_usage") is True else deltas
+    body: Final = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n"
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+
+
+class _QueueBilledTokensLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.billed: Final = SimpleQueue[tuple[object, object]]()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        logged: Final = kwargs.get("standard_logging_object")
+        assert isinstance(logged, dict)
+        self.billed.put((logged.get("prompt_tokens"), logged.get("completion_tokens")))
+        self.logged.set()
+
+
+@pytest.mark.parametrize(
+    ("stream_options", "client_reads_usage"),
+    [(None, False), ({"include_usage": False}, False), ({"include_usage": True}, True)],
+)
+async def test_a_queued_stream_bills_the_usage_the_provider_reported(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    stream_options: Mapping[str, bool] | None,
+    client_reads_usage: bool,
+) -> None:
+    respx_mock.post(f"{_PROVIDER_API_BASE}/chat/completions").mock(side_effect=_provider_stream)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "openai/gpt-4o", "api_base": _PROVIDER_API_BASE, "api_key": "queue-key"},
+            }
+        ]
+    )
+    logger: Final = _QueueBilledTokensLogger()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=MagicMock()))
+    queued: Final = {**_QUEUED_STREAM_BODY, "priority": 0}
+    payload: Final = {**queued, "stream_options": dict(stream_options)} if stream_options is not None else queued
+    request: Final = _queued_stream_request(_still_connected, payload)
+
+    response: Final = await proxy_server.async_queue_request(
+        request=request, fastapi_response=Response(), user_api_key_dict=UserAPIKeyAuth(api_key="sk-queue")
+    )
+    assert isinstance(response, StreamingResponse)
+    delivered: Final = SimpleQueue[bytes]()
+
+    async def collect(message: Message) -> None:
+        if message["type"] == "http.response.body":
+            delivered.put(bytes(message["body"]))
+
+    await response(_QUEUED_STREAM_SCOPE, request.receive, collect)
+    await asyncio.wait_for(logger.logged.wait(), timeout=5)
+
+    sent: Final = b"".join(delivered.get_nowait() for _ in range(delivered.qsize()))
+    frames: Final = [
+        json.loads(line.removeprefix("data: "))
+        for line in sent.decode().splitlines()
+        if line.startswith("data: {")
+    ]
+    client_usage: Final = [frame["usage"] for frame in frames if frame.get("usage")]
+    assert logger.billed.get_nowait() == (50, 2000)
+    assert [(usage["prompt_tokens"], usage["completion_tokens"]) for usage in client_usage] == (
+        [(50, 2000)] if client_reads_usage else []
+    )

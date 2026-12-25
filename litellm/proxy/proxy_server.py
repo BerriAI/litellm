@@ -597,6 +597,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     first_stream_frame_refused,
     is_azure_model_router_request,
     log_llm_api_exception,
+    model_deployments_support_stream_options,
     open_sse_before_first_byte,
     proxy_exception_from_http_exception,
     proxy_exception_from_route_error,
@@ -606,6 +607,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     saved_router_weights,
     should_return_raw_model_name,
     sse_error_payload,
+    stream_usage_tracking_updates,
     ttft_keepalive_interval,
     withheld_provider_output,
 )
@@ -21745,6 +21747,16 @@ async def async_queue_request(
             raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
         router: Final = llm_router
 
+        data.update(
+            stream_usage_tracking_updates(
+                data=data,
+                general_settings=general_settings_view(),
+                route_type="acompletion",
+                supports_stream_options=lambda: model_deployments_support_stream_options(
+                    model=data.get("model"), llm_router=router, team_id=user_api_key_dict.team_id
+                ),
+            )
+        )
         data.update(
             router.health().priority_header_fields(
                 model=request_body["model"], kwargs=data, header=request.headers.get(SCHEDULER_PRIORITY_HEADER)
