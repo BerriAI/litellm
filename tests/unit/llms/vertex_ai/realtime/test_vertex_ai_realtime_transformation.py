@@ -1061,6 +1061,24 @@ def test_vertex_session_ignores_thinking_levels_listed_only_for_google_ai_studio
     assert "thinkingConfig" not in json.loads(messages[0])["setup"]["generationConfig"]
 
 
+def test_vertex_session_update_forwards_context_window_compression() -> None:
+    session_update: Final = {
+        "type": "session.update",
+        "session": {
+            "context_window_compression": {"trigger_tokens": 25600, "sliding_window": {"target_tokens": 12800}}
+        },
+    }
+
+    messages: Final = _vertex_config().transform_realtime_request(
+        json.dumps(session_update), _NATIVE_AUDIO_MODEL, session_configuration_request=None
+    )
+
+    assert json.loads(messages[0])["setup"]["contextWindowCompression"] == {
+        "triggerTokens": 25600,
+        "slidingWindow": {"targetTokens": 12800},
+    }
+
+
 class _LiveTranslateGenerationConfig(TypedDict):
     translationConfig: ReadOnly[dict[str, str]]
 
