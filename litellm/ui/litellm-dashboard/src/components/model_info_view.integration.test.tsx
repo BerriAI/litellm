@@ -2515,6 +2515,20 @@ describe("ModelInfoView", () => {
       });
     });
 
+    it("saves a cleared cache read cost as 0 when the input cost is 0", async () => {
+      const user = userEvent.setup();
+      await enterEditMode(user);
+      setInputCost("0");
+      const cacheRead = screen.getByPlaceholderText("Defaults to the cost map cache read rate, else Input Cost");
+      fireEvent.change(cacheRead, { target: { value: "1" } });
+      fireEvent.change(cacheRead, { target: { value: "" } });
+
+      const payload = await save(user);
+
+      expect(payload.litellm_params.input_cost_per_token).toBe(0);
+      expect(payload.litellm_params.cache_read_input_token_cost).toBe(0);
+    });
+
     it("sends an explicit null for a cleared cache read cost instead of falling back to the input cost", async () => {
       const user = userEvent.setup();
       await enterEditMode(user);

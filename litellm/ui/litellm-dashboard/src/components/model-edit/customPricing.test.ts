@@ -188,6 +188,33 @@ describe("buildPricingPatch", () => {
     expect(patch).toEqual({ set: { input_cost_per_token: 0, cache_read_input_token_cost: 0 }, remove: [] });
   });
 
+  it.each([
+    ["the input price changes to 0", touched("input_cost", "cache_read_cost")],
+    ["the input price is already 0", touched("cache_read_cost")],
+  ])("saves a cleared cache read price as 0 when %s", (_case, isFieldTouched) => {
+    const edit = {
+      customPricing: true,
+      values: { ...blankValues, input_cost: 0 },
+      isFieldTouched,
+      stored,
+    };
+    const patch = buildPricingPatch(edit);
+
+    expect(patch.set.cache_read_input_token_cost).toBe(0);
+  });
+
+  it("leaves the cache read price alone when a free model's other prices change", () => {
+    const edit = {
+      customPricing: true,
+      values: { ...blankValues, input_cost: 0, output_cost: 0.000001 },
+      isFieldTouched: touched("output_cost"),
+      stored,
+    };
+    const patch = buildPricingPatch(edit);
+
+    expect(patch).toEqual({ set: { output_cost_per_token: 0.000001 }, remove: [] });
+  });
+
   it.each([0.00000025, 0])("saves a changed cache read price of %s next to a changed input price", (cacheRead) => {
     const edit = {
       customPricing: true,

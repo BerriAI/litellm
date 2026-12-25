@@ -84,8 +84,7 @@ export const buildPricingPatch = ({
     .filter((field) => isFieldTouched(field))
     .map((field): [string, number | null] => [BASE_PRICING_PARAMS[field], values[field]]);
   const cacheReadFollowsFreeInput =
-    !isFieldTouched("cache_read_cost") &&
-    isFieldTouched("input_cost") &&
+    (isFieldTouched("input_cost") || isFieldTouched("cache_read_cost")) &&
     values.input_cost === 0 &&
     values.cache_read_cost === null;
   const longContextEntries = Object.entries(values.long_context_costs ?? {}).filter(
