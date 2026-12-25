@@ -37,6 +37,10 @@ pub(in crate::admit) fn fields(_: &Admit, fields: &Map<String, Value>) -> Option
             "metadata",
             sent("metadata").is_some_and(|metadata| !is_a_user_id(metadata)),
         ),
+        (
+            "additional_drop_params",
+            sent("additional_drop_params").is_some_and(|paths| !is_a_list_of_text(paths)),
+        ),
         ("hosted_tool", names_a_hosted_tool(fields)),
     ]
     .into_iter()
@@ -72,6 +76,12 @@ fn is_a_user_id(metadata: &Value) -> bool {
     })
 }
 
+fn is_a_list_of_text(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(Value::is_string))
+}
+
 #[cfg(test)]
 mod tests {
     use litellm_config::Config;
@@ -103,6 +113,8 @@ mod tests {
     #[case::the_requests_messages_settings(
         r#","drop_params":"yes","additional_drop_params":["metadata.user_id"]"#
     )]
+    #[case::an_empty_additional_drop_params_list(r#","additional_drop_params":[]"#)]
+    #[case::additional_drop_params_sent_as_null(r#","additional_drop_params":null"#)]
     fn a_body_of_messages_params_is_kept(#[case] rest: &str) {
         assert_eq!(named_with(rest), None);
     }
@@ -124,6 +136,26 @@ mod tests {
     #[case::the_advisor(
         r#","tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-opus-5-5"}]"#,
         "hosted_tool"
+    )]
+    #[case::additional_drop_params_as_a_number(
+        r#","additional_drop_params":7"#,
+        "additional_drop_params"
+    )]
+    #[case::additional_drop_params_as_a_flag(
+        r#","additional_drop_params":true"#,
+        "additional_drop_params"
+    )]
+    #[case::additional_drop_params_as_text(
+        r#","additional_drop_params":"temperature""#,
+        "additional_drop_params"
+    )]
+    #[case::additional_drop_params_as_an_object(
+        r#","additional_drop_params":{"temperature":true}"#,
+        "additional_drop_params"
+    )]
+    #[case::additional_drop_params_with_a_number_in_the_list(
+        r#","additional_drop_params":["temperature",5]"#,
+        "additional_drop_params"
     )]
     fn a_body_with_something_the_proxy_reads_is_named(#[case] rest: &str, #[case] over: &str) {
         assert_eq!(named_with(rest).as_deref(), Some(over));

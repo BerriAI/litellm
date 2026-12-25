@@ -1,6 +1,7 @@
 # The messages settings a request, its deployment and litellm_settings set, each read by the
 # Rust call as Python reads it. A deployment timeout Python keeps and the Rust call does not
-# sends its group to Python.
+# sends its group to Python, and a request's additional_drop_params that is not a list of names
+# goes to Python, which answers it.
 config:
   model_list:
     - model_name: claude
@@ -36,6 +37,13 @@ requests:
     headers: {authorization: Bearer gateway-key}
     body: {model: claude, max_tokens: 16, messages: [], additional_drop_params: [temperature]}
     expect: rust
+
+  - name: the request's additional_drop_params as a number, not a list of names
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: [], additional_drop_params: 7}
+    expect: python
+    reason: body
+    over: additional_drop_params
 
   - name: the request's stream cost header
     headers: {authorization: Bearer gateway-key, x-litellm-include-cost-in-streaming-usage: "true"}

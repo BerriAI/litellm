@@ -123,12 +123,134 @@ async def test_malformed_tools_answer_400_when_the_served_deployment_keeps_tools
     )
 
 
+@pytest.mark.parametrize("field", ["tools", "additional_drop_params"])
 @pytest.mark.asyncio
-async def test_a_request_drop_params_false_overrides_a_deployment_that_drops() -> None:
+async def test_a_request_drop_params_false_overrides_a_deployment_that_drops(field: str) -> None:
     router: Final = Router(model_list=[_deployment("drops", drop_params=True)])
 
-    with pytest.raises(litellm.BadRequestError):
-        await router.acompletion(**_proxy_request("drops", tools=5, drop_params=False))
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await router.acompletion(**_proxy_request("drops", drop_params=False, **{field: 5}))
+
+    assert raised.value.param == field
+
+
+_MALFORMED_DROP_PARAM_NAMES: Final = (
+    7,
+    True,
+    "temperature",
+    {"temperature": True},
+    ["temperature", 5],
+    ["temperature", None],
+)
+_CALLS: Final = pytest.mark.parametrize("call", ["acompletion", "aembedding"])
+
+
+def _embedding_deployment(name: str, **params: object) -> Mapping[str, object]:
+    return {
+        "model_name": name,
+        "litellm_params": {
+            "model": "openai/text-embedding-3-large",
+            "api_key": "sk-test",
+            "mock_response": [0.1, 0.2],
+            **params,
+        },
+    }
+
+
+def _router(call: str, served: str, *fallbacks: str, **deployment_params: Mapping[str, object]) -> Router:
+    build: Final = _embedding_deployment if call == "aembedding" else _deployment
+    return Router(
+        model_list=[
+            {**build(name, **deployment_params.get(name, {})), "model_info": {"id": name}}
+            for name in (served, *fallbacks)
+        ],
+        fallbacks=[{served: list(fallbacks)}] if fallbacks else [],
+    )
+
+
+def _proxy_embedding_request(model: str, **fields: object) -> Mapping[str, object]:
+    chat_request: Final = _proxy_request(model, "aembedding", input=["weather in Paris?"], **fields)
+    return {key: value for key, value in chat_request.items() if key != "messages"}
+
+
+async def _served_by(router: Router, call: str, model: str, **fields: object) -> object:
+    response: Final = (
+        await router.aembedding(**_proxy_embedding_request(model, **fields))
+        if call == "aembedding"
+        else await router.acompletion(**_proxy_request(model, **fields))
+    )
+    return response._hidden_params["model_id"]
+
+
+@pytest.mark.parametrize("additional_drop_params", _MALFORMED_DROP_PARAM_NAMES)
+@_CALLS
+@pytest.mark.asyncio
+async def test_malformed_additional_drop_params_answer_400_naming_the_field(
+    call: str, additional_drop_params: object
+) -> None:
+    router: Final = _router(call, "keeps")
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await _served_by(router, call, "keeps", additional_drop_params=additional_drop_params)
+
+    assert (raised.value.status_code, raised.value.param, raised.value.type) == (
+        400,
+        "additional_drop_params",
+        "invalid_request_error",
+    )
+    assert "additional_drop_params must be a list of parameter names" in raised.value.message
+
+
+@pytest.mark.parametrize("additional_drop_params", _MALFORMED_DROP_PARAM_NAMES)
+@_CALLS
+@pytest.mark.asyncio
+async def test_drop_params_drops_malformed_additional_drop_params_and_serves_the_call(
+    call: str, additional_drop_params: object
+) -> None:
+    router: Final = _router(call, "drops")
+
+    served_by: Final = await _served_by(
+        router, call, "drops", drop_params=True, additional_drop_params=additional_drop_params
+    )
+
+    assert served_by == "drops"
+
+
+@pytest.mark.parametrize("additional_drop_params", _MALFORMED_DROP_PARAM_NAMES)
+@_CALLS
+@pytest.mark.asyncio
+async def test_malformed_additional_drop_params_fall_back_to_a_deployment_that_drops_them(
+    call: str, additional_drop_params: object
+) -> None:
+    router: Final = _router(call, "primary", "backup", backup={"drop_params": True})
+
+    served_by: Final = await _served_by(router, call, "primary", additional_drop_params=additional_drop_params)
+
+    assert served_by == "backup"
+
+
+@pytest.mark.parametrize(
+    ("additional_drop_params", "request_fields"),
+    [
+        (["temperature"], _proxy_request("keeps")),
+        ([], _proxy_request("keeps")),
+        (None, _proxy_request("keeps")),
+        (["temperature"], _proxy_embedding_request("keeps")),
+        (7, {key: value for key, value in _proxy_request("sdk").items() if key != "proxy_server_request"}),
+    ],
+    ids=["names", "empty", "null", "embedding_names", "sdk_call"],
+)
+@pytest.mark.asyncio
+async def test_additional_drop_params_the_check_accepts_reach_the_deployment_untouched(
+    additional_drop_params: object, request_fields: Mapping[str, object]
+) -> None:
+    route: Final = "aembedding" if "input" in request_fields else "acompletion"
+
+    sent: Final = await async_pre_call_deployment_hook(
+        {**request_fields, "additional_drop_params": additional_drop_params}, route
+    )
+
+    assert sent["additional_drop_params"] is additional_drop_params
 
 
 @pytest.mark.parametrize(

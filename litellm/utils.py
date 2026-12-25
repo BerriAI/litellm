@@ -161,7 +161,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import redact_credentials_
 from litellm.litellm_core_utils.tokenizer import strip_special_tokens
 from litellm.litellm_core_utils.tool_fields import (
     MalformedField,
-    resolve_deployment_tool_fields,
+    resolve_deployment_request_fields,
     tools_without_hosted_mcp,
 )
 from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
@@ -2241,7 +2241,7 @@ async def async_pre_call_deployment_hook(
     typed_call_type: Final = _DEPLOYMENT_HOOK_CALL_TYPES.get(call_type)
 
     route: Final[object] = getattr(kwargs.get("litellm_logging_obj"), "call_type", None)
-    resolved: Final = resolve_deployment_tool_fields(kwargs, route)
+    resolved: Final = resolve_deployment_request_fields(kwargs, route)
     if isinstance(resolved, MalformedField):
         model: Final = kwargs.get("model")
         raise MalformedRequestFieldError(
