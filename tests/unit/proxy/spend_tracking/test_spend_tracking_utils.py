@@ -1773,7 +1773,7 @@ def test_get_response_for_spend_logs_payload_keeps_a_long_compaction_summary_who
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in message["content"]
 
 
-def _stored_by_the_legacy_row_builder(
+def _stored_by_the_legacy_response_helper(
     request_body: Mapping[str, object], response: Mapping[str, object]
 ) -> tuple[str, str]:
     return (
@@ -1782,10 +1782,10 @@ def _stored_by_the_legacy_row_builder(
     )
 
 
-def _stored_by_the_default_row_builder(
+def _responses_turn_logging_kwargs(
     request_body: Mapping[str, object], response: Mapping[str, object]
-) -> tuple[str, str]:
-    kwargs: Final[dict[str, object]] = {
+) -> dict[str, object]:
+    return {
         "model": "claude-sonnet-5-5",
         "litellm_params": {"proxy_server_request": {"body": request_body}, "metadata": {}},
         "standard_logging_object": {
@@ -1795,16 +1795,36 @@ def _stored_by_the_default_row_builder(
             "response": response,
         },
     }
+
+
+def _stored_by_the_legacy_row_builder(
+    request_body: Mapping[str, object], response: Mapping[str, object]
+) -> tuple[str, str]:
     now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
-    row: Final = get_logging_payload(kwargs, litellm.ModelResponse(choices=[]), now, now)
+    row: Final = get_logging_payload(
+        _responses_turn_logging_kwargs(request_body, response), litellm.ModelResponse(choices=[]), now, now
+    )
+    return row["proxy_server_request"], row["response"]
+
+
+def _stored_by_the_rust_row_builder(
+    request_body: Mapping[str, object], response: Mapping[str, object]
+) -> tuple[str, str]:
+    from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust
+
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    row: Final = spendlogs_payload_rust(
+        _responses_turn_logging_kwargs(request_body, response), litellm.ModelResponse(choices=[]), now, now, None
+    )
     return row["proxy_server_request"], row["response"]
 
 
 @pytest.mark.parametrize(
     "stored_request_and_response",
     [
+        pytest.param(_stored_by_the_legacy_response_helper, id="legacy_response_helper"),
         pytest.param(_stored_by_the_legacy_row_builder, id="legacy_row_builder"),
-        pytest.param(_stored_by_the_default_row_builder, id="default_row_builder"),
+        pytest.param(_stored_by_the_rust_row_builder, id="rust_row_builder"),
     ],
 )
 def test_stored_response_keeps_an_anthropic_web_search_ciphertext_whole_for_previous_response_id_replay(
