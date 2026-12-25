@@ -809,8 +809,26 @@ _Sent = TypeVar("_Sent")
 _FOLLOW_UP_SEARCH_ERRORS: Final = (httpx.HTTPStatusError, BaseLLMException, openai.APIError)
 
 
-def _time_left(timeout: float | httpx.Timeout | None, started: float) -> float | httpx.Timeout | None:
-    return timeout - (time.monotonic() - started) if isinstance(timeout, (int, float)) else timeout
+def _less(seconds: float | None, elapsed: float) -> float | None:
+    return None if seconds is None else seconds - elapsed
+
+
+def _time_left(timeout: float | httpx.Timeout | None, elapsed: float) -> float | httpx.Timeout | None:
+    if isinstance(timeout, (int, float)):
+        return timeout - elapsed
+    if isinstance(timeout, httpx.Timeout):
+        return httpx.Timeout(
+            connect=_less(timeout.connect, elapsed),
+            read=_less(timeout.read, elapsed),
+            write=_less(timeout.write, elapsed),
+            pool=_less(timeout.pool, elapsed),
+        )
+    return timeout
+
+
+def _time_spent(left: float | httpx.Timeout | None) -> bool:
+    phases: Final = (left.connect, left.read, left.write, left.pool) if isinstance(left, httpx.Timeout) else (left,)
+    return any(seconds is not None and seconds <= 0 for seconds in phases)
 
 
 def _follow_up_send(
@@ -818,8 +836,8 @@ def _follow_up_send(
     timeout: float | httpx.Timeout | None,
     started: float,
 ) -> Callable[[VectorStoreSearchOptionalRequestParams], _Sent] | None:
-    left: Final = _time_left(timeout, started)
-    if isinstance(left, float) and left <= 0:
+    left: Final = _time_left(timeout, time.monotonic() - started)
+    if _time_spent(left):
         return None
     return lambda params: send(params, left)
 
@@ -858,6 +876,7 @@ def _search_with_follow_up(
     except _FOLLOW_UP_SEARCH_ERRORS as error:
         verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
         return page
+    logging_obj.record_recovered_provider_errors(())
     return _fuller_page(page, follow_up, again.keep)
 
 
@@ -880,6 +899,7 @@ async def _asearch_with_follow_up(
     except _FOLLOW_UP_SEARCH_ERRORS as error:
         verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
         return page
+    logging_obj.record_recovered_provider_errors(())
     return _fuller_page(page, follow_up, again.keep)
 
 

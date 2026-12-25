@@ -1397,14 +1397,22 @@ async def test_text_search_follow_up_logs_the_request_the_caller_sent(asynchrono
     logged: Final = logging_obj.model_call_details["additional_args"]["complete_input_dict"]
     logged_search: Final = (json.loads(logged) if isinstance(logged, str) else logged)["retrievalConfiguration"]
     assert logged_search == {"vectorSearchConfiguration": {"numberOfResults": 2}}
+    assert logging_obj.model_call_details["retried_request_body"]["retrievalConfiguration"] == {
+        "vectorSearchConfiguration": {"numberOfResults": 2, "filter": TEXT_ONLY_FILTER}
+    }
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("timeout", [5, httpx.Timeout(5)], ids=["seconds", "httpx_timeout"])
 @pytest.mark.asyncio
-async def test_text_search_follow_up_only_gets_the_time_left_of_the_callers_timeout(asynchronous: bool) -> None:
+async def test_text_search_follow_up_only_gets_the_time_left_of_the_callers_timeout(
+    asynchronous: bool, timeout: float | httpx.Timeout
+) -> None:
     knowledge_base: Final = _MultimodalKnowledgeBase("IIITT", first_answer_seconds=0.3)
 
-    hits: Final = await _search_multimodal_knowledge_base(asynchronous, knowledge_base, max_num_results=2, timeout=5)
+    hits: Final = await _search_multimodal_knowledge_base(
+        asynchronous, knowledge_base, max_num_results=2, timeout=timeout
+    )
 
     assert hits == ["text at rank 3", "text at rank 4"]
     assert knowledge_base.read_timeouts[0] == 5
