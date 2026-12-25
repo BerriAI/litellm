@@ -246,6 +246,13 @@ pub(crate) const REDACTED_RERANK_REQUEST_FIELDS: [&str; 10] = [
     "task",
 ];
 
+/// `_VECTOR_STORE_SEARCH_CALL_TYPES` from `redact_messages.py`.
+pub(crate) const VECTOR_STORE_SEARCH_CALL_TYPES: [&str; 2] =
+    ["avector_store_search", "vector_store_search"];
+
+/// `_REDACTED_VECTOR_STORE_SEARCH_REQUEST_FIELDS` from `redact_messages.py`.
+pub(crate) const REDACTED_VECTOR_STORE_SEARCH_REQUEST_FIELDS: [&str; 1] = ["query"];
+
 /// `_NESTED_REQUEST_FIELDS` from `redact_messages.py`.
 pub(crate) const NESTED_REQUEST_FIELDS: [&str; 3] =
     ["extra_body", "additional_args", "complete_input_dict"];
@@ -362,6 +369,14 @@ mod tests {
     #[case::redacted_rerank_request_fields(
         "_REDACTED_RERANK_REQUEST_FIELDS",
         &REDACTED_RERANK_REQUEST_FIELDS
+    )]
+    #[case::vector_store_search_call_types(
+        "_VECTOR_STORE_SEARCH_CALL_TYPES",
+        &VECTOR_STORE_SEARCH_CALL_TYPES
+    )]
+    #[case::redacted_vector_store_search_request_fields(
+        "_REDACTED_VECTOR_STORE_SEARCH_REQUEST_FIELDS",
+        &REDACTED_VECTOR_STORE_SEARCH_REQUEST_FIELDS
     )]
     #[case::nested_request_fields("_NESTED_REQUEST_FIELDS", &NESTED_REQUEST_FIELDS)]
     #[case::web_action_text_fields("_WEB_ACTION_TEXT_FIELDS", &WEB_ACTION_TEXT_FIELDS)]

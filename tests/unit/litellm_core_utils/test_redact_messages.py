@@ -4338,6 +4338,67 @@ def test_one_callback_opting_out_redacts_a_query_image_only_for_itself() -> None
     assert SECRET in json.dumps(details, default=str)
 
 
+def _vector_store_search_query_details(call_type: str, query: str | list[str]) -> dict[str, object]:
+    return {
+        "call_type": call_type,
+        "optional_params": {"vector_store_id": "vs_1", "query": query, "max_num_results": 2},
+        "litellm_params": {"proxy_server_request": {"body": {"query": query, "max_num_results": 2}}},
+        "additional_args": {"complete_input_dict": {"query": query, "max_num_results": 2}},
+        "standard_logging_object": {
+            "call_type": call_type,
+            "model_parameters": {"vector_store_id": "vs_1", "query": query, "max_num_results": 2},
+            "messages": [],
+            "response": {},
+        },
+    }
+
+
+_VECTOR_STORE_SEARCH_QUERIES: Final = pytest.mark.parametrize("query", [SECRET, [SECRET, SECRET]], ids=["text", "list"])
+
+
+@pytest.mark.parametrize("call_type", ["vector_store_search", "avector_store_search"])
+@_VECTOR_STORE_SEARCH_QUERIES
+def test_redaction_removes_a_vector_store_search_query_from_every_logged_copy(
+    call_type: str, query: str | list[str]
+) -> None:
+    details: Final = _vector_store_search_query_details(call_type, query)
+
+    perform_redaction(details, result=None)
+
+    assert SECRET not in json.dumps(details, default=str)
+    assert (
+        details["optional_params"],
+        details["additional_args"]["complete_input_dict"],
+        details["standard_logging_object"]["model_parameters"],
+    ) == (
+        {"vector_store_id": "vs_1", "query": REDACTED_BY_LITELLM, "max_num_results": 2},
+        {"query": REDACTED_BY_LITELLM, "max_num_results": 2},
+        {"vector_store_id": "vs_1", "query": REDACTED_BY_LITELLM, "max_num_results": 2},
+    )
+
+
+@_VECTOR_STORE_SEARCH_QUERIES
+def test_one_callback_opting_out_redacts_a_vector_store_search_query_only_for_itself(query: str | list[str]) -> None:
+    details: Final = _vector_store_search_query_details("avector_store_search", query)
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _vector_store_search_query_details("avector_store_search", query)
+
+
+@_VECTOR_STORE_SEARCH_QUERIES
+def test_logger_that_turned_off_message_logging_receives_no_vector_store_search_query(query: str | list[str]) -> None:
+    details: Final = _vector_store_search_query_details("avector_store_search", query)
+
+    redacted: Final = CustomLogger(
+        turn_off_message_logging=True
+    ).redact_standard_logging_payload_from_model_call_details(details)
+
+    assert SECRET not in json.dumps(redacted, default=str)
+    assert details == _vector_store_search_query_details("avector_store_search", query)
+
+
 def _rerank_request() -> dict[str, object]:
     return {"query": SECRET, "documents": [SECRET, {"text": SECRET}], "instruction": SECRET, "top_n": 3}
 
@@ -4468,7 +4529,7 @@ def test_redaction_reads_the_payload_call_type_when_the_request_one_is_unusable(
     }
 
 
-@pytest.mark.parametrize("call_type", ["asearch", "avector_store_search", "aocr"])
+@pytest.mark.parametrize("call_type", ["asearch", "aocr"])
 def test_redaction_keeps_query_and_documents_on_calls_that_are_not_rerank(call_type: str) -> None:
     details: Final = _logged_request_details(call_type, _rerank_request())
 
