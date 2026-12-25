@@ -552,13 +552,14 @@ _MAX_REQUEST_REPAIRS: Final = 2
 
 
 _TIMEOUT_STATUSES: Final = frozenset({408, 504})
-_RESEND_FAILURES_THE_CALLER_KEEPS: Final = _REQUEST_REJECTION_STATUSES | _TIMEOUT_STATUSES
+_RATE_LIMITED_STATUS: Final = 429
+_SERVER_ERROR_STATUS_FLOOR: Final = 500
 
 
 def _caller_keeps_the_resend_failure(failure: AnthropicError | Timeout) -> bool:
-    return isinstance(failure, Timeout) or (
-        failure.status_code < 400 or failure.status_code in _RESEND_FAILURES_THE_CALLER_KEEPS
-    )
+    if isinstance(failure, Timeout) or failure.status_code in _TIMEOUT_STATUSES:
+        return True
+    return failure.status_code != _RATE_LIMITED_STATUS and failure.status_code < _SERVER_ERROR_STATUS_FLOOR
 
 
 def _log_failed_guess(target: _RequestTarget, error: AnthropicError, failure: AnthropicError | Timeout) -> None:
