@@ -77,7 +77,6 @@ from litellm.integrations.custom_logger_v2.host import enter_request_scope
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.selection import RequestSelection
 from litellm.litellm_core_utils.clientside_credential_handler import (
-    UPSTREAM_BOUND_PARAMS,
     is_blank_configurable_credential,
     is_blank_credential,
     is_whitespace_only,
@@ -233,7 +232,6 @@ _CREDENTIAL_HEADER_NAMES: Final = SpecialHeaders.litellm_credential_header_names
     {"cookie", "proxy-authorization", "x-amz-security-token"}
 )
 _TRANSPORT_ONLY_CREDENTIAL_KEYS: Final = frozenset({"provider_specific_header", "headers", "api_key"})
-_CALLER_CREDENTIAL_CARRIER_KEYS: Final = UPSTREAM_BOUND_PARAMS | frozenset({"user_config"})
 _REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
@@ -3632,12 +3630,6 @@ class LiteLLMProxyRequestSetup:
         )
 
 
-def _with_caller_credentials_masked(body: Mapping[str, object]) -> Mapping[str, object]:
-    carriers: Final = {key: value for key, value in body.items() if key in _CALLER_CREDENTIAL_CARRIER_KEYS}
-    masked: Final = as_str_mapping(mask_credentials_in_payload(carriers)) or {}
-    return {**body, **{key: value for key, value in masked.items() if value != carriers[key]}}
-
-
 def refresh_proxy_server_request_body_snapshot(
     data: MutableMapping[str, object],
     *,
@@ -3683,9 +3675,11 @@ def refresh_proxy_server_request_body_snapshot(
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS
         | _CALLBACK_CREDENTIAL_KEYS
     )
-    body: Final = _with_caller_credentials_masked(
-        {k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude}
-    )
+    body: Final = {
+        k: mask_credentials_in_payload(v) if k == "user_config" else v
+        for k, v in without_server_streaming_classification(data).items()
+        if k not in _body_snapshot_exclude
+    }
     proxy_server_request["body"] = body
     blank_fields: Final = frozenset(key for key, value in body.items() if is_blank_configurable_credential(key, value))
     if blank_fields:

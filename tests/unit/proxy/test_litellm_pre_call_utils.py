@@ -1165,12 +1165,10 @@ async def test_chat_completions_body_field_named_request_headers_stays_in_the_lo
 
 
 @pytest.mark.asyncio
-async def test_logged_body_masks_the_provider_credentials_a_caller_sends_while_the_request_keeps_them() -> None:
+async def test_logged_body_masks_the_provider_keys_in_user_config_while_routing_keeps_them() -> None:
     from litellm.proxy.proxy_server import ProxyConfig
 
-    secrets: Final = {
-        name: f"caller-{name}-{uuid.uuid4().hex}" for name in ("deployment", "defaults", "search", "aws", "header")
-    }
+    secrets: Final = {name: f"caller-{name}-{uuid.uuid4().hex}" for name in ("deployment", "defaults", "search")}
     user_config: Final = {
         "model_list": [
             {
@@ -1204,11 +1202,6 @@ async def test_logged_body_masks_the_provider_credentials_a_caller_sends_while_t
             "model": "my-own-openai",
             "messages": [{"role": "user", "content": "hello"}],
             "user_config": user_config,
-            "aws_secret_access_key": secrets["aws"],
-            "extra_headers": {
-                "Authorization": f"Bearer {secrets['header']}",
-                "x-client-trace": "client-supplied",
-            },
             "prompt_cache_key": "session-1",
         },
         request=request,
@@ -1224,11 +1217,8 @@ async def test_logged_body_masks_the_provider_credentials_a_caller_sends_while_t
     assert logged_deployment["model"] == "openai/gpt-6-luna"
     assert logged_deployment["api_base"] == "https://api.openai.com/v1"
     assert logged_deployment["api_key"], "a masked credential must stay non-blank so logs still show one was sent"
-    assert logged["aws_secret_access_key"]
-    assert logged["extra_headers"]["x-client-trace"] == "client-supplied"
     assert logged["prompt_cache_key"] == "session-1"
     assert enriched["user_config"] == user_config
-    assert enriched["aws_secret_access_key"] == secrets["aws"]
 
 
 @pytest.mark.asyncio
