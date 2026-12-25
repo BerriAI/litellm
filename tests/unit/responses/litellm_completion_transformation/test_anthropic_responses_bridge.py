@@ -17,6 +17,7 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
+from litellm.responses.litellm_completion_transformation.reasoning_items import decode_late_hosted_tool_results
 from litellm.responses.litellm_completion_transformation.session_handler import StoredTurns
 from litellm.responses.litellm_completion_transformation.tool_search import anthropic_tool_search_chat_tool
 from litellm.responses.litellm_completion_transformation.transformation import (
@@ -2359,9 +2360,23 @@ def _search_calls(output: Sequence[BaseModel]) -> list[tuple[str, str, str]]:
     return [(item.type, item.status, item.action.query) for item in output if item.type == "web_search_call"]
 
 
+def _carried_search_results(output: Sequence[BaseModel]) -> list[Mapping[str, object]]:
+    return list(
+        chain.from_iterable(
+            decode_late_hosted_tool_results(getattr(item, "encrypted_content", None))
+            for item in output
+            if item.type == "reasoning"
+        )
+    )
+
+
 def _reasoning_and_message_statuses(output: Sequence[BaseModel]) -> tuple[list[str], list[str]]:
     return (
-        [item.status for item in output if item.type == "reasoning"],
+        [
+            item.status
+            for item in output
+            if item.type == "reasoning" and not decode_late_hosted_tool_results(getattr(item, "encrypted_content", None))
+        ],
         [item.status for item in output if item.type == "message"],
     )
 
@@ -2417,6 +2432,7 @@ def test_responses_over_anthropic_report_a_paused_turn_as_completed_with_its_pen
     assert _status_and_incomplete_details(response) == (expected_status, expected_incomplete_details)
     assert _search_calls(response.output) == _EXPECTED_PAUSED_OUTPUT
     assert _reasoning_and_message_statuses(response.output) == ([expected_status], [expected_status])
+    assert _carried_search_results(response.output) == [_RAN_SEARCH_RESULT]
     assert _last_item(response.output) == ("web_search_call", "in_progress")
 
 
@@ -2508,6 +2524,7 @@ def test_streamed_responses_over_anthropic_complete_a_paused_turn_with_its_pendi
     assert _status_and_incomplete_details(finished.response) == (expected_status, expected_incomplete_details)
     assert _search_calls(finished.response.output) == _EXPECTED_PAUSED_OUTPUT
     assert _reasoning_and_message_statuses(finished.response.output) == ([expected_status], [expected_status])
+    assert _carried_search_results(finished.response.output) == [_RAN_SEARCH_RESULT]
     assert _last_item(finished.response.output) == ("web_search_call", "in_progress")
     assert [
         getattr(event.item, "status", None)

@@ -4748,7 +4748,7 @@ class LiteLLMCompletionResponsesConfig:
         if hosted_tool_results_provider is None:
             return kept_output
         hosted_tool_results: Final = LiteLLMCompletionResponsesConfig._hosted_tool_results_by_search_id(
-            choices, server_tool_call_ids
+            choices, LiteLLMCompletionResponsesConfig._claimed_call_ids(choices)
         )
         return list(
             chain.from_iterable(
@@ -4772,16 +4772,20 @@ class LiteLLMCompletionResponsesConfig:
     def _unclaimed_web_search_calls(
         chat_completion_response: ModelResponse, choices: Sequence[Choices]
     ) -> tuple[ResponseFunctionWebSearch, ...]:
-        claimed_call_ids: Final = frozenset(
+        claimed_call_ids: Final = LiteLLMCompletionResponsesConfig._claimed_call_ids(choices)
+        web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
+            chat_completion_response
+        )
+        return tuple(call for call_id, call in web_search_calls.items() if call_id not in claimed_call_ids)
+
+    @staticmethod
+    def _claimed_call_ids(choices: Sequence[Choices]) -> frozenset[str]:
+        return frozenset(
             tool_call.id
             for tool_call in chain.from_iterable(
                 (*anthropic_server_tool_calls(choice.message), *(choice.message.tool_calls or ())) for choice in choices
             )
         )
-        web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
-            chat_completion_response
-        )
-        return tuple(call for call_id, call in web_search_calls.items() if call_id not in claimed_call_ids)
 
     @staticmethod
     def _server_tool_call_ids(choices: Sequence[Choices]) -> frozenset[str]:
