@@ -135,15 +135,14 @@ def test_is_pure_asgi_not_base_http_middleware():
             "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/datasets:rawPredict",
             (BillableCategory.LLM, "/vertex_ai"),
         ),
-        # the pass-through decodes the path again before forwarding it
+        # the pass-through decodes an escape again before forwarding
         ("/anthropic/v1/files/%2E%2E/messages", (BillableCategory.LLM, "/anthropic")),
         ("/anthropic/v1/files/..%2Fmessages", (BillableCategory.LLM, "/anthropic")),
         ("/openai_passthrough/responses/compact", (BillableCategory.LLM, "/openai_passthrough")),
-        # RAG ingestion counts like /rag/ingest
-        (
-            "/gemini/upload/v1beta/fileSearchStores/store_abc:uploadToFileSearchStore",
-            (BillableCategory.LLM, "/gemini"),
-        ),
+        # a path the pass-through could forward elsewhere than it reads keeps counting
+        ("/anthropic/v1/messages/../files", (BillableCategory.LLM, "/anthropic")),
+        # a grader run can call a model
+        ("/azure/openai/v1/fine_tuning/alpha/graders/run", (BillableCategory.LLM, "/azure")),
         # the pass-through ends the forwarded path at a decoded ? or #
         ("/anthropic/v1/messages?/files", (BillableCategory.LLM, "/anthropic")),
         ("/anthropic/v1/messages#/batches", (BillableCategory.LLM, "/anthropic")),
@@ -261,7 +260,10 @@ def test_classify_non_billable_returns_none(path: str):
         "/mistral/v1/batch/jobs/job_abc/cancel",
         "/cohere/v1/datasets",
         "/assemblyai/v2/upload",
-        "/anthropic/v1/messages/../files",
+        "/openai_passthrough/v1/containers/cntr_abc/files",
+        "/mistral/v1/libraries/lib_abc/documents",
+        "/gemini/upload/v1beta/fileSearchStores/store_abc:uploadToFileSearchStore",
+        "/vertex_ai/v1/projects/p/locations/us-central1/ragCorpora/c/ragFiles:import",
         "/cohere/v1/embed-jobs",
         "/cohere/v1/embed-jobs/job_abc/cancel",
         "/openai_passthrough/v1/files",
@@ -341,9 +343,8 @@ def test_classify_get_reads_are_not_billable(path: str):
 
 
 _PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
-_PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS: Final = (
-    *((prefix, None) for prefix in billable_route_passthrough_prefixes() if prefix.count("/") == 1),
-    ("/mcp", (BillableCategory.MCP, "/mcp")),
+_ONE_SEGMENT_PASSTHROUGH_PREFIXES: Final = tuple(
+    prefix for prefix in billable_route_passthrough_prefixes() if prefix.count("/") == 1
 )
 
 
@@ -360,34 +361,46 @@ async def _load_lazy_features_below(app: FastAPI, prefix: str) -> None:
             await _force_load(app, feature)
 
 
-@pytest.mark.parametrize("prefix, catch_all_classification", _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS)
-def test_provider_scoped_routes_count_like_the_route_that_serves_them(
-    prefix: str, catch_all_classification: tuple[BillableCategory, str] | None
-) -> None:
-    from litellm.proxy.proxy_server import app as proxy_app
-
-    asyncio.run(_load_lazy_features_below(proxy_app, prefix))
-    provider_scoped_routes: Final = tuple(
+def _provider_scoped_posts(app: FastAPI) -> tuple[tuple[APIRoute, ...], frozenset[str]]:
+    routes: Final = tuple(
         route
-        for route in proxy_app.routes
+        for route in app.routes
         if isinstance(route, APIRoute) and route.path.startswith("/{provider}/") and "POST" in route.methods
     )
     unscoped_post_paths: Final = frozenset(
-        _PATH_PARAM.sub("batch_abc", route.path.removeprefix("/{provider}")) for route in provider_scoped_routes
+        _PATH_PARAM.sub("batch_abc", route.path.removeprefix("/{provider}")) for route in routes
     )
-
-    paths_and_their_neighbours: Final = frozenset(
+    assert {"/v1/files", "/v1/batches", "/v1/batches/batch_abc/cancel"} <= unscoped_post_paths
+    return routes, frozenset(
         chain.from_iterable((path, f"{path}/", f"{path}/file_abc") for path in unscoped_post_paths)
     )
 
-    assert {"/v1/files", "/v1/batches", "/v1/batches/batch_abc/cancel"} <= unscoped_post_paths
-    assert {path: classify_billable_request(f"{prefix}{path}") for path in paths_and_their_neighbours} == {
+
+def test_provider_scoped_routes_below_mcp_count_like_the_route_that_serves_them() -> None:
+    from litellm.proxy.proxy_server import app as proxy_app
+
+    asyncio.run(_load_lazy_features_below(proxy_app, "/mcp"))
+    provider_scoped_routes, paths_and_their_neighbours = _provider_scoped_posts(proxy_app)
+
+    assert {path: classify_billable_request(f"/mcp{path}") for path in paths_and_their_neighbours} == {
         path: (
             classify_billable_request(path)
-            if _first_route_serving(proxy_app, f"{prefix}{path}") in provider_scoped_routes
-            else catch_all_classification
+            if _first_route_serving(proxy_app, f"/mcp{path}") in provider_scoped_routes
+            else (BillableCategory.MCP, "/mcp")
         )
         for path in paths_and_their_neighbours
+    }
+
+
+@pytest.mark.parametrize("prefix", _ONE_SEGMENT_PASSTHROUGH_PREFIXES)
+def test_provider_scoped_file_and_batch_spellings_never_count_below_a_pass_through_prefix(prefix: str) -> None:
+    from litellm.proxy.proxy_server import app as proxy_app
+
+    asyncio.run(_load_lazy_features_below(proxy_app, prefix))
+    _, paths_and_their_neighbours = _provider_scoped_posts(proxy_app)
+
+    assert {path: classify_billable_request(f"{prefix}{path}") for path in paths_and_their_neighbours} == {
+        path: None for path in paths_and_their_neighbours
     }
 
 

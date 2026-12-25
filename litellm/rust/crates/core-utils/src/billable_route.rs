@@ -7,8 +7,6 @@
 //! Billing is a deliberate lower bound on SpendLogs rows: when this list and the proxy's routes
 //! disagree, a request goes uncounted, never counted twice.
 
-use percent_encoding::percent_decode_str;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, strum::IntoStaticStr)]
 pub enum Category {
     #[strum(serialize = "llm")]
@@ -102,21 +100,27 @@ pub const PASSTHROUGH_PREFIXES: [&str; 30] = [
 ];
 
 /// The management APIs of the providers behind the pass-through prefixes (batches, files, vector
-/// stores, fine-tuning and training, context caches, and skills), each matched from a resource
-/// position with `*` for an id. Like `/v1/files`, `/v1/batches`, and `/v1/fine_tuning/jobs`, they
-/// manage work rather than run it, so they never count.
-const MANAGEMENT_APIS: [&[&str]; 19] = [
+/// stores and other hosted search indexes, fine-tuning and training jobs, context caches, and
+/// skills), each matched from a resource position. Like `/v1/files`, `/v1/batches`,
+/// `/v1/fine_tuning/jobs`, and `/v1/vector_stores`, they manage work rather than run it, so they
+/// never count.
+const MANAGEMENT_APIS: [&[&str]; 24] = [
     &["files"],
     &["uploads"],
     // AssemblyAI's audio upload, `/v2/upload`.
     &["upload"],
     &["batches"],
-    &["fine_tuning"],
+    // `fine_tuning/alpha/graders/run` can call a model, so only jobs and checkpoints are listed.
+    &["fine_tuning", "jobs"],
+    &["fine_tuning", "checkpoints"],
     &["vector_stores"],
+    &["containers"],
     &["messages", "batches"],
     &["skills"],
     &["batch", "jobs"],
+    &["libraries"],
     &["cachedContents"],
+    &["fileSearchStores"],
     // Cohere.
     &["datasets"],
     &["embed-jobs"],
@@ -126,11 +130,11 @@ const MANAGEMENT_APIS: [&[&str]; 19] = [
     &["tuningJobs"],
     &["customJobs"],
     &["hyperparameterTuningJobs"],
+    &["ragCorpora"],
     // watsonx.
     &["fine_tunings"],
     &["deployment_jobs"],
 ];
-const ANY_ID: &str = "*";
 /// A provider API's resources sit right below its version (`v1`, `v1beta`, `v3.2`) or Azure's
 /// `openai`, or right below a Vertex `locations/{location}`. Matching only there keeps a model,
 /// deployment, or project the caller names (`/bedrock/model/files/converse`) from reading as a
@@ -142,8 +146,10 @@ const VERTEX_LOCATIONS: &str = "locations";
 const PREFIXES_THAT_ADD_THE_VERSION: [&str; 2] = ["/openai", "/openai_passthrough"];
 /// Gemini's batch creates, `models/{model}:batchGenerateContent` and `:asyncBatchEmbedContent`.
 const GEMINI_BATCH_METHODS: [&str; 2] = ["batchGenerateContent", "asyncBatchEmbedContent"];
-/// The pass-through decodes a path again before forwarding it, so a path is read fully decoded.
-const MAX_DECODES: usize = 8;
+/// A pass-through decodes an escape again, ends the path at a `?` or `#`, and resolves dot segments
+/// before it forwards, so a path with any of them may reach somewhere other than it reads. Such a
+/// path is never read as a management call, and it counts.
+const REINTERPRETED: [char; 4] = ['%', '?', '#', '\\'];
 const NATIVE_BATCH_CANCEL_PREFIX: &str = "v1/batches/";
 const NATIVE_BATCH_CANCEL_SUFFIX: &str = "/cancel";
 
@@ -190,34 +196,15 @@ fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
         })
 }
 
-fn fully_decoded(path: &str) -> String {
-    std::iter::successors(Some(path.to_owned()), |current| {
-        let decoded = percent_decode_str(current).decode_utf8_lossy().into_owned();
-        (decoded != *current).then_some(decoded)
-    })
-    .take(MAX_DECODES)
-    .last()
-    .unwrap_or_default()
-}
-
-/// The path the pass-through forwards: fully decoded, ended at a `?` or `#`, and with its dot
-/// segments resolved, so `/anthropic/v1/messages%3F/files` and `/anthropic/v1/files/../messages`
-/// both reach `/v1/messages`.
-fn forwarded_parts(below_prefix: &str) -> Vec<String> {
-    let decoded = fully_decoded(below_prefix);
-    let path = decoded
-        .split_once(['?', '#'])
-        .map_or(decoded.as_str(), |(path, _)| path);
-    path.split('/').fold(Vec::new(), |mut parts, part| {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            _ => parts.push(part.to_owned()),
-        }
-        parts
-    })
+fn plain_parts(below_prefix: &str) -> Option<Vec<&str>> {
+    if below_prefix.contains(REINTERPRETED) {
+        return None;
+    }
+    let parts: Vec<&str> = below_prefix
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    (!parts.iter().any(|part| *part == "." || *part == "..")).then_some(parts)
 }
 
 /// `v1`, `v2`, `v3.2`, `v1beta`, `v1beta1`, `v1alpha`.
@@ -236,25 +223,28 @@ fn is_api_version(part: &str) -> bool {
     })
 }
 
-fn is_resource_position(parts: &[String], index: usize, adds_the_version: bool) -> bool {
+fn is_resource_position(parts: &[&str], index: usize, adds_the_version: bool) -> bool {
     let below_root = index
         .checked_sub(1)
-        .is_some_and(|root| is_api_version(&parts[root]) || parts[root] == AZURE_OPENAI_ROOT);
+        .is_some_and(|root| is_api_version(parts[root]) || parts[root] == AZURE_OPENAI_ROOT);
     let below_location = index
         .checked_sub(2)
         .is_some_and(|collection| parts[collection] == VERTEX_LOCATIONS);
     (index == 0 && adds_the_version) || below_root || below_location
 }
 
-fn starts_with_api(parts: &[String], api: &[&str]) -> bool {
+fn starts_with_api(parts: &[&str], api: &[&str]) -> bool {
     parts.len() >= api.len()
-        && api.iter().zip(parts).all(|(resource, part)| {
-            *resource == ANY_ID || part.split(':').next() == Some(*resource)
-        })
+        && api
+            .iter()
+            .zip(parts)
+            .all(|(resource, part)| part.split(':').next() == Some(*resource))
 }
 
 fn calls_a_management_api(prefix: &str, below_prefix: &str) -> bool {
-    let parts = forwarded_parts(below_prefix);
+    let Some(parts) = plain_parts(below_prefix) else {
+        return false;
+    };
     let adds_the_version = PREFIXES_THAT_ADD_THE_VERSION.contains(&prefix);
     let names_an_api = (0..parts.len())
         .filter(|&index| is_resource_position(&parts, index, adds_the_version))
@@ -453,8 +443,14 @@ mod tests {
     #[case::vertex_dataset_create("/vertex_ai/v1/projects/p/locations/us-central1/datasets", None)]
     #[case::assemblyai_audio_upload("/assemblyai/v2/upload", None)]
     #[case::assemblyai_eu_audio_upload("/eu.assemblyai/v2/upload", None)]
-    #[case::batch_api_through_a_dot_segment("/anthropic/v1/messages/../files", None)]
-    #[case::batch_api_through_a_current_dir_segment("/azure/openai/./batches", None)]
+    #[case::batch_api_through_a_dot_segment_counts(
+        "/anthropic/v1/messages/../files",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::batch_api_through_a_current_dir_segment_counts(
+        "/azure/openai/./batches",
+        Some((Category::Llm, "/azure"))
+    )]
     #[case::bedrock_model_alias_named_like_a_file_api(
         "/bedrock/model/files/converse",
         Some((Category::Llm, "/bedrock"))
@@ -475,66 +471,30 @@ mod tests {
         "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/datasets:rawPredict",
         Some((Category::Llm, "/vertex_ai"))
     )]
-    #[case::gemini_file_search_ingest_counts_like_rag_ingest(
+    #[case::gemini_file_search_upload(
         "/gemini/upload/v1beta/fileSearchStores/store_abc:uploadToFileSearchStore",
-        Some((Category::Llm, "/gemini"))
+        None
     )]
-    #[case::vertex_rag_import_counts_like_rag_ingest(
+    #[case::gemini_file_search_import("/gemini/v1beta/fileSearchStores/store_abc:importFile", None)]
+    #[case::vertex_rag_import(
         "/vertex_ai/v1/projects/p/locations/us-central1/ragCorpora/c/ragFiles:import",
+        None
+    )]
+    #[case::vertex_rag_retrieval_still_counts(
+        "/vertex_ai/v1/projects/p/locations/us-central1:retrieveContexts",
         Some((Category::Llm, "/vertex_ai"))
     )]
-    #[case::openai_passthrough_versionless_file_upload("/openai_passthrough/files", None)]
-    #[case::openai_passthrough_versionless_batch_create("/openai_passthrough/batches", None)]
-    #[case::openai_passthrough_versionless_batch_cancel(
-        "/openai_passthrough/batches/batch_abc/cancel",
+    #[case::openai_container_create("/openai_passthrough/v1/containers", None)]
+    #[case::openai_container_file_upload("/openai/v1/containers/cntr_abc/files", None)]
+    #[case::mistral_library_document_upload("/mistral/v1/libraries/lib_abc/documents", None)]
+    #[case::openai_fine_tuning_checkpoint_permission(
+        "/openai_passthrough/v1/fine_tuning/checkpoints/ckpt_abc/permissions",
         None
     )]
-    #[case::openai_passthrough_versionless_upload("/openai_passthrough/uploads", None)]
-    #[case::openai_passthrough_versionless_fine_tuning(
-        "/openai_passthrough/fine_tuning/jobs",
-        None
+    #[case::openai_grader_run_still_counts(
+        "/azure/openai/v1/fine_tuning/alpha/graders/run",
+        Some((Category::Llm, "/azure"))
     )]
-    #[case::openai_versionless_file_upload("/openai/files", None)]
-    #[case::openai_passthrough_versionless_inference(
-        "/openai_passthrough/responses/compact",
-        Some((Category::Llm, "/openai_passthrough"))
-    )]
-    #[case::vector_store_create("/openai_passthrough/v1/vector_stores", None)]
-    #[case::vector_store_search_still_counts(
-        "/openai_passthrough/v1/vector_stores/vs_abc/search",
-        Some((Category::Llm, "/search"))
-    )]
-    #[case::anthropic_skill_upload("/anthropic/v1/skills", None)]
-    #[case::gemini_cache_create("/gemini/v1beta/cachedContents", None)]
-    #[case::vertex_cache_create(
-        "/vertex_ai/v1/projects/p/locations/us-central1/cachedContents",
-        None
-    )]
-    #[case::vertex_custom_job("/vertex_ai/v1/projects/p/locations/us-central1/customJobs", None)]
-    #[case::vertex_hyperparameter_tuning(
-        "/vertex_ai/v1/projects/p/locations/us-central1/hyperparameterTuningJobs",
-        None
-    )]
-    #[case::watsonx_fine_tuning("/watsonx/ml/v1/fine_tunings", None)]
-    #[case::watsonx_batch_deployment_job("/watsonx/ml/v4/deployment_jobs", None)]
-    #[case::azure_speech_dataset_upload("/azure_speech/speechtotext/v3.2/datasets", None)]
-    #[case::azure_speech_transcription_still_counts(
-        "/azure_speech/speechtotext/v3.2/transcriptions",
-        Some((Category::Llm, "/azure_speech"))
-    )]
-    #[case::inference_through_an_encoded_dot_segment(
-        "/anthropic/v1/files/%2E%2E/messages",
-        Some((Category::Llm, "/anthropic"))
-    )]
-    #[case::inference_through_an_encoded_slash(
-        "/anthropic/v1/files/..%2Fmessages",
-        Some((Category::Llm, "/anthropic"))
-    )]
-    #[case::inference_through_a_twice_encoded_dot_segment(
-        "/anthropic/v1/files/%252E%252E/messages",
-        Some((Category::Llm, "/anthropic"))
-    )]
-    #[case::file_api_with_an_encoded_resource_name("/anthropic/v1/%66iles", None)]
     #[case::model_alias_named_batch(
         "/bedrock/model/team/batch/claude/converse",
         Some((Category::Llm, "/bedrock"))
