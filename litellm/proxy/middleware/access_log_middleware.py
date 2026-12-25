@@ -1,10 +1,12 @@
 """One structured access log record per HTTP request or WebSocket connection, written on the access logging facility."""
 
 import asyncio
+import functools
 import logging
 import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from http import HTTPStatus
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias, overload
 from urllib.parse import quote
@@ -20,8 +22,9 @@ from litellm._logging import (
     verbose_access_logger,
     verbose_proxy_logger,
 )
-from litellm.proxy.auth.network import TrustedProxyConfig, resolve_client_ip
+from litellm.proxy.auth.network import TrustedProxyConfig, parse_trusted_proxy_ranges, resolve_client_ip
 from litellm.proxy.auth.trusted_proxy_utils import get_trusted_proxy_cidrs
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -34,6 +37,7 @@ _WEBSOCKET_HANDSHAKE_METHOD: Final = "GET"
 _RESPONSE_START_TYPES: Final = frozenset({"http.response.start", "websocket.http.response.start"})
 _WEBSOCKET_HANDSHAKE_STATUS: Final = MappingProxyType({"websocket.accept": 101, "websocket.close": 403})
 _CLIENT_CLOSED_REQUEST: Final = 499
+_NO_STATE: Final[Mapping[str, object]] = MappingProxyType({})
 
 Headers: TypeAlias = Sequence[tuple[bytes, bytes]]
 
@@ -47,6 +51,9 @@ class _ScopeFields(Protocol):
 
     @overload
     def get(self, key: Literal["route"], default: None, /) -> object: ...
+
+    @overload
+    def get(self, key: Literal["state"], default: Mapping[str, object], /) -> Mapping[str, object]: ...
 
 
 class _MessageFields(Protocol):
@@ -115,14 +122,32 @@ def _route_template(route: object) -> str | None:
     return template if isinstance(template, str) else None
 
 
-def _status_of(response: "_ObservedResponse", failure: BaseException | None) -> int:
+def unhandled_exception_status(failure: BaseException) -> int:
+    if PrismaDBExceptionHandler.is_database_outage_in_chain(failure):
+        return HTTPStatus.SERVICE_UNAVAILABLE.value
+    return HTTPStatus.INTERNAL_SERVER_ERROR.value
+
+
+def _state_call_id(scope: _ScopeFields) -> str | None:
+    call_id: Final = scope.get("state", _NO_STATE).get("litellm_call_id")
+    return call_id if isinstance(call_id, str) else None
+
+
+@functools.lru_cache(maxsize=8)
+def _valid_trusted_proxy_cidrs(cidrs: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(str(network) for network in parse_trusted_proxy_ranges(cidrs))
+
+
+def _status_of(
+    response: "_ObservedResponse", failure: BaseException | None, escaped_status: Callable[[BaseException], int]
+) -> int:
     if response.client_left_ns is not None:
         return _CLIENT_CLOSED_REQUEST
     if response.status is not None:
         return response.status
     if isinstance(failure, asyncio.CancelledError):
         return _CLIENT_CLOSED_REQUEST
-    return 500 if failure is not None else 0
+    return escaped_status(failure) if failure is not None else 0
 
 
 def _error_type(status: int, failure: BaseException | None) -> str | None:
@@ -208,11 +233,13 @@ class AccessLogMiddleware:
         logger: logging.Logger = verbose_access_logger,
         trusted_proxy_cidrs: Callable[[], Sequence[str]] = get_trusted_proxy_cidrs,
         clock: Callable[[], int] = time.perf_counter_ns,
+        escaped_status: Callable[[BaseException], int] = unhandled_exception_status,
     ) -> None:
         self.app: Final = app
         self.logger: Final = logger
         self.trusted_proxy_cidrs: Final = trusted_proxy_cidrs
         self.clock: Final = clock
+        self.escaped_status: Final = escaped_status
 
     def _is_logged(self, scope: _ScopeFields) -> bool:
         if (
@@ -258,7 +285,7 @@ class AccessLogMiddleware:
             raise failure
 
     def _client_ip(self, scope: Scope) -> str | None:
-        cidrs: Final = self.trusted_proxy_cidrs()
+        cidrs: Final = _valid_trusted_proxy_cidrs(tuple(self.trusted_proxy_cidrs()))
         return resolve_client_ip(
             HTTPConnection(scope), TrustedProxyConfig(use_forwarded_for=bool(cidrs), trusted_proxy_cidrs=cidrs)
         )[0]
@@ -272,7 +299,7 @@ class AccessLogMiddleware:
         duration_ms: float,
     ) -> None:
         fields: Final = _scope_fields(scope)
-        status: Final = _status_of(response, failure)
+        status: Final = _status_of(response, failure, self.escaped_status)
         raw_caller: Final = tuple(_caller_fields(auth))
         supplied: Final = _scrubbed(
             {
@@ -280,7 +307,7 @@ class AccessLogMiddleware:
                 "method": fields.get("method", _WEBSOCKET_HANDSHAKE_METHOD),
                 "path": fields.get("path", ""),
                 "user_agent": _header(fields.get("headers", ()), _USER_AGENT_HEADER),
-                "call_id": response.call_id,
+                "call_id": response.call_id or _state_call_id(fields),
                 **{name: value for name, value in raw_caller if name != _KEY_HASH_FIELD},
             }
         )

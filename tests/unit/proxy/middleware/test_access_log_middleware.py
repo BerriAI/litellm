@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Final
 
 import pytest
-from fastapi import Depends, FastAPI, WebSocket
+from fastapi import Depends, FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 from opentelemetry.sdk.trace import TracerProvider
@@ -20,6 +20,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from litellm._logging import AccessRecordFilter, JsonFormatter
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.middleware.access_log_middleware import AccessLogMiddleware
 from litellm.proxy.middleware.request_body_decompression_middleware import RequestBodyDecompressionMiddleware
 from litellm.proxy.request_auth_context import REQUEST_AUTH, set_request_auth
@@ -113,6 +114,15 @@ def _app(
     @app.get("/cancelled")
     async def cancelled() -> JSONResponse:
         raise asyncio.CancelledError
+
+    @app.get("/db-down")
+    async def db_down(request: Request) -> JSONResponse:
+        request.state.litellm_call_id = "call-db"
+        raise DBLookupDeadlineExceeded("key", 2.0)
+
+    @app.exception_handler(Exception)
+    async def unhandled(_: Request, exc: Exception) -> JSONResponse:
+        return JSONResponse({}, status_code=503 if isinstance(exc, DBLookupDeadlineExceeded) else 500)
 
     app.router.routes.sort(key=lambda route: getattr(route, "path", "") == "/{rest:path}")
     if decompress_requests:
@@ -307,6 +317,45 @@ async def test_an_escaping_exception_is_logged_as_500_with_its_class_and_still_p
 
     assert response.status_code == 500
     assert [(line["status"], line["error_type"]) for line in lines.lines] == [(500, "RuntimeError")]
+
+
+@pytest.mark.asyncio
+async def test_a_database_outage_the_catch_all_handler_answers_is_logged_with_its_503_and_call_id():
+    logger, lines = _access_logger()
+    async with _client(_app(logger)) as client:
+        response: Final = await client.get("/db-down")
+
+    assert response.status_code == 503
+    assert [(line["status"], line["error_type"], line["call_id"]) for line in lines.lines] == [
+        (503, "DBLookupDeadlineExceeded", "call-db")
+    ]
+
+
+class _Warnings(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_trusted_proxy_range_is_warned_about_once_and_the_valid_ones_still_apply():
+    logger, lines = _access_logger()
+    invalid: Final = "not-a-cidr-in-the-access-log-test"
+    warnings: Final = _Warnings()
+    proxy_logger: Final = logging.getLogger("LiteLLM Proxy")
+    proxy_logger.addHandler(warnings)
+    try:
+        async with _client(_app(logger, trusted_proxy_cidrs=lambda: (invalid, "198.51.100.0/24"))) as client:
+            for _ in range(3):
+                await client.get("/key/abc", headers={"x-forwarded-for": "203.0.113.9"})
+    finally:
+        proxy_logger.removeHandler(warnings)
+
+    assert len([message for message in warnings.messages if invalid in message]) == 1, warnings.messages
+    assert [line["client_ip"] for line in lines.lines] == ["203.0.113.9"] * 3
 
 
 @pytest.mark.asyncio
