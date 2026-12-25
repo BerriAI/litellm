@@ -1148,7 +1148,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
                     "Error": {
                         "Code": "AccessDenied",
                         "Message": (
-                            f"{error.get('Message', '')} An external id is set (aws_external_id or "
+                            f"{error.get('Message', '').rstrip('.')}. An external id is set (aws_external_id or "
                             "AWS_EXTERNAL_ID) but is never sent, since web identity logins cannot carry one, so if "
                             "this role's trust policy requires sts:ExternalId, no web identity login can pass it."
                         ),

@@ -3758,12 +3758,12 @@ def _web_identity_login(
 
 
 @pytest.mark.parametrize(
-    ("deployment_external_id", "env_external_id"),
-    [("litellm-external-id", None), (None, "litellm-external-id-from-env")],
-    ids=["deployment-param", "env-var"],
+    ("deployment_external_id", "env_external_id", "warns"),
+    [("litellm-external-id", None, True), (None, "litellm-external-id-from-env", True), (None, "", False)],
+    ids=["deployment-param", "env-var", "empty-env-var"],
 )
-def test_web_identity_login_succeeds_with_external_id_set(
-    deployment_external_id: str | None, env_external_id: str | None, caplog: pytest.LogCaptureFixture
+def test_web_identity_login_succeeds_and_warns_only_for_a_real_external_id(
+    deployment_external_id: str | None, env_external_id: str | None, warns: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     """STS AssumeRoleWithWebIdentity has no ExternalId, so a configured one must not stop the login before STS."""
     sts, stubber = _stubbed_sts_client()
@@ -3792,7 +3792,7 @@ def test_web_identity_login_succeeds_with_external_id_set(
 
     stubber.assert_no_pending_responses()
     assert credentials.access_key == "web-identity-key"
-    assert any("AWS_EXTERNAL_ID" in record.getMessage() for record in caplog.records)
+    assert any("AWS_EXTERNAL_ID" in record.getMessage() for record in caplog.records) is warns
 
 
 @pytest.mark.parametrize(
@@ -3816,7 +3816,7 @@ def test_web_identity_access_denied_names_the_unsendable_external_id(
         _web_identity_login(sts, deployment_external_id, env_external_id)
 
     assert raised.value.response["Error"]["Code"] == "AccessDenied"
-    assert "Not authorized to perform sts:AssumeRoleWithWebIdentity" in str(raised.value)
+    assert "Not authorized to perform sts:AssumeRoleWithWebIdentity. An external id is set" in str(raised.value)
     assert "AWS_EXTERNAL_ID" in str(raised.value)
 
 
