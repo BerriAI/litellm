@@ -36,12 +36,20 @@ def _admin_model(request: Mapping[str, object]) -> object:
     return request.get("model") or metadata.get("model_group") or litellm_metadata.get("model_group")
 
 
-def _scope_models(auth: object) -> tuple[tuple[str, ...], ...]:
+def _reaching(scope: tuple[str, ...], sent: str | None, rewritten: str | None) -> tuple[str, ...]:
+    return (*scope, rewritten) if sent in scope and rewritten is not None and rewritten not in scope else scope
+
+
+def _scope_models(auth: object, routed_model: object, request: Mapping[str, object]) -> tuple[tuple[str, ...], ...]:
+    """The auth's scope lists, each naming the model name the client sent also naming what the request was rewritten
+    to (a team alias, a key alias, ``model_alias_map``) when ``routed_model`` is the request's own model."""
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
     if not isinstance(auth, UserAPIKeyAuth):
         return ()
-    return tuple(sorted(frozenset(tuple(sorted(frozenset(scope))) for scope in auth.model_scopes)))
+    rewritten: Final = routed_model if isinstance(routed_model, str) and routed_model == request.get("model") else None
+    reaching: Final = (_reaching(scope, auth.client_model, rewritten) for scope in auth.model_scopes)
+    return tuple(sorted(frozenset(tuple(sorted(frozenset(scope))) for scope in reaching)))
 
 
 def caller_fields(
@@ -54,7 +62,7 @@ def caller_fields(
         return {}
     key: Final = sorted({*_names(getattr(auth, "models", None))})
     allowed: Final = sorted({*key, *_names(getattr(auth, "team_models", None))})
-    listed_scopes: Final = _scope_models(auth)
+    listed_scopes: Final = _scope_models(auth, routed_model, request)
     scopes: Final = (
         wildcard_scope_grants(routed_model, listed_scopes, get_request_team_id(request), registry) or listed_scopes
     )

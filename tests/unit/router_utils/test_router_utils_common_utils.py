@@ -536,7 +536,7 @@ def test_the_routable_lookup_sees_a_pattern_reaching_the_model_as_calls_do() -> 
 
 
 @pytest.mark.asyncio
-async def test_a_model_list_naming_a_router_alias_reaches_every_deployment_of_its_target() -> None:
+async def test_a_scope_naming_a_router_alias_reaches_its_targets_deployments_and_a_key_does_not() -> None:
     router: Final = Router(
         model_list=[
             {
@@ -552,23 +552,18 @@ async def test_a_model_list_naming_a_router_alias_reaches_every_deployment_of_it
         ],
         model_group_alias={"fast": "gpub"},
     )
-    metadata: Final = {"user_api_key_auth": _auth_held_to(("fast", "G"))}
+    scoped: Final = {"user_api_key_auth": _auth_held_to(("fast", "G"))}
+    keyed: Final = {"user_api_key_auth": UserAPIKeyAuth(api_key="hashed-key", models=["fast", "G"])}
 
-    healthy: Final = await router.select("fast", {"model": "fast", "metadata": metadata}, kind="healthy")
+    scoped_healthy: Final = await router.select("fast", {"model": "fast", "metadata": scoped}, kind="healthy")
+    keyed_healthy: Final = await router.select("fast", {"model": "fast", "metadata": keyed}, kind="healthy")
 
-    assert {deployment["model_info"]["id"] for deployment in healthy} == {"open", "grouped"}
+    assert {deployment["model_info"]["id"] for deployment in scoped_healthy} == {"open", "grouped"}
+    assert {deployment["model_info"]["id"] for deployment in keyed_healthy} == {"grouped"}
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "auth",
-    [
-        pytest.param(_auth_held_to(("G",)), id="end-user-or-project"),
-        pytest.param(UserAPIKeyAuth(api_key="hashed-key", models=["G"]), id="key"),
-    ],
-)
-async def test_a_wildcard_routed_name_is_kept_to_the_callers_group(auth: UserAPIKeyAuth) -> None:
-    router: Final = Router(
+def _wildcard_router() -> Router:
+    return Router(
         model_list=[
             {
                 "model_name": "openai/*",
@@ -583,18 +578,29 @@ async def test_a_wildcard_routed_name_is_kept_to_the_callers_group(auth: UserAPI
         ]
     )
 
-    served: Final = {
-        (
-            await router.acompletion(
-                model="openai/gpt-6-luna",
-                messages=[{"role": "user", "content": "hi"}],
-                metadata={"user_api_key_auth": auth},
-            )
-        )._hidden_params["model_id"]
-        for _ in range(10)
-    }
 
-    assert served == {"grouped"}
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth", "expected"),
+    [
+        pytest.param(_auth_held_to(("G",)), {"grouped"}, id="end-user-kept-to-its-group"),
+        pytest.param(_auth_held_to(("G", "openai/*")), {"open", "grouped"}, id="end-user-with-the-pattern"),
+        pytest.param(UserAPIKeyAuth(api_key="hashed-key", models=["G"]), {"open", "grouped"}, id="key-as-on-main"),
+        pytest.param(
+            UserAPIKeyAuth(api_key="hashed-key", models=["G", "openai/*"]),
+            {"open", "grouped"},
+            id="key-with-the-pattern-as-on-main",
+        ),
+    ],
+)
+async def test_a_wildcard_route_is_narrowed_by_model_scopes_only(auth: UserAPIKeyAuth, expected: set[str]) -> None:
+    healthy: Final = await _wildcard_router().select(
+        "openai/gpt-6-luna",
+        {"model": "openai/gpt-6-luna", "metadata": {"user_api_key_auth": auth}},
+        kind="healthy",
+    )
+
+    assert {deployment["model_info"]["id"] for deployment in healthy} == expected
 
 
 @pytest.mark.asyncio

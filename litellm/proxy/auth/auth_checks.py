@@ -1700,8 +1700,8 @@ async def common_checks(
                     valid_token=valid_token,
                 )
 
-    if _model and valid_token is not None and personal_key_team_model_access_applies(valid_token):
-        await can_personal_key_call_model_via_teams(
+    personal_key_scope: Final = (
+        await personal_key_teams_model_scope(
             model=(
                 *((_model,) if isinstance(_model, str) else _model),
                 *request_fallback_model_names(_typed_request_body(request_body)),
@@ -1713,6 +1713,9 @@ async def common_checks(
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
         )
+        if _model and valid_token is not None and personal_key_team_model_access_applies(valid_token)
+        else ()
+    )
 
     # 1.1 - 2.2 - 3.0.2 - 3.0.3: Project checks (blocked, model access, budget)
     with tracer.trace("litellm.proxy.auth.common_checks.run_project_checks"):
@@ -1732,6 +1735,7 @@ async def common_checks(
             _non_empty_scopes(
                 team_scope,
                 member_scope,
+                personal_key_scope,
                 *agent_scopes,
                 tuple(end_user_object.models) if end_user_object is not None else (),
                 tuple(project_object.models) if project_object is not None else (),
@@ -7116,6 +7120,23 @@ async def can_personal_key_call_model_via_teams(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
 ) -> Literal[True]:
+    _ = await personal_key_teams_model_scope(
+        model, user_object, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+    )
+    return True
+
+
+async def personal_key_teams_model_scope(
+    model: str | Sequence[str],
+    user_object: LiteLLM_UserTable | None,
+    valid_token: UserAPIKeyAuth,
+    llm_router: RegistryReader | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> tuple[str, ...]:
+    """``can_personal_key_call_model_via_teams``, returning the combined model list of the owner's teams as one
+    routing scope: none when the owner's own grant admitted the model or a team reaches every model."""
     requested_models: Final = (model,) if isinstance(model, str) else tuple(model)
     teams: Final = (
         await _load_personal_key_teams(
@@ -7151,7 +7172,18 @@ async def can_personal_key_call_model_via_teams(
                 param="model",
                 code=status.HTTP_403_FORBIDDEN,
             )
-    return True
+    if any(_dashboard_user_grants_model(name, valid_token, user_object, llm_router) for name in requested_models):
+        return ()
+    team_lists: Final = await asyncio.gather(
+        *(
+            team_list_scope(team, prisma_client, user_api_key_cache, proxy_logging_obj)
+            for team in teams
+            if team is not None
+        )
+    )
+    if not team_lists or not all(team_lists):
+        return ()
+    return tuple(sorted(frozenset(chain.from_iterable(team_lists))))
 
 
 def _search_tool_names_from_object_permission(

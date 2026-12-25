@@ -498,17 +498,22 @@ pub fn resolve_request(
         )?;
         filter_reserved_deployments(model, allowed, caller, now)
     };
-    let narrow_to_own_groups = |model: &str, deployments: Vec<Arc<Deployment>>| {
+    let narrow_to_own_groups = |model: &str, deployments: Vec<Arc<Deployment>>, by_caller: bool| {
         let groups: BTreeSet<String> = deployments
             .iter()
             .flat_map(|d| d.model_info.access_groups.iter().cloned())
             .collect();
+        let (key_models, allowed_models) = if by_caller {
+            (caller.key_models, caller.allowed_models)
+        } else {
+            (&[][..], &[][..])
+        };
         filter_by_access_groups(
             model,
             name,
             deployments,
-            caller.key_models,
-            caller.allowed_models,
+            key_models,
+            allowed_models,
             caller.scope_models,
             || groups,
         )
@@ -521,7 +526,7 @@ pub fn resolve_request(
         }
         .filter(|deployments| !deployments.is_empty());
         if let Some(deployments) = early {
-            let allowed = narrow_to_own_groups(model, deployments)?;
+            let allowed = narrow_to_own_groups(model, deployments, true)?;
             let kept = filter_reserved_deployments(model, allowed, caller, now)?;
             let served = filled_from_own_patterns(kept, name, caller.wildcard_request);
             return resolved(ResolveKind::Group, model, served);
@@ -542,14 +547,14 @@ pub fn resolve_request(
                 let pattern = public.unwrap_or(request);
                 routed_wildcard(pattern, request, std::slice::from_ref(deployment))
             });
-            let allowed = narrow_to_own_groups(model, routed.collect())?;
+            let allowed = narrow_to_own_groups(model, routed.collect(), false)?;
             let kept = filter_reserved_deployments(model, allowed, caller, now)?;
             return resolved(ResolveKind::Wildcard, model, kept);
         }
         if let Some((pattern, deployments)) =
             wildcard_route(registry, model, caller.wildcard_request)
         {
-            let allowed = narrow_to_own_groups(model, deployments)?;
+            let allowed = narrow_to_own_groups(model, deployments, false)?;
             let kept = filter_reserved_deployments(model, allowed, caller, now)?;
             return resolved(ResolveKind::Wildcard, &pattern, kept);
         }
@@ -928,11 +933,11 @@ mod tests {
 
     #[rstest]
     #[case::an_unrestricted_caller(None, &[], vec![], &["open", "grouped"])]
-    #[case::a_key_kept_to_a_group(None, &["G"], vec![], &["grouped"])]
+    #[case::a_key_kept_to_a_group_is_not_narrowed_on_a_wildcard_route(None, &["G"], vec![], &["open", "grouped"])]
+    #[case::a_key_with_a_group_and_the_pattern_is_not_narrowed(None, &["G", "openai/*"], vec![], &["open", "grouped"])]
     #[case::a_scope_kept_to_a_group(None, &[], vec![vec!["G"]], &["grouped"])]
-    #[case::a_key_naming_the_model(None, &["G", "openai/gpt-6-luna"], vec![], &["open", "grouped"])]
     #[case::a_teams_own_wildcard_kept_to_a_scopes_group(Some("T"), &[], vec![vec!["G"]], &["team-grouped"])]
-    fn a_wildcard_routed_name_is_kept_to_the_callers_groups(
+    fn a_wildcard_routed_name_is_kept_to_a_scopes_group_and_not_a_keys(
         #[case] team_id: Option<&str>,
         #[case] key: &[&str],
         #[case] scopes: Vec<Vec<&str>>,
@@ -969,9 +974,9 @@ mod tests {
 
     #[rstest]
     #[case::a_scope_naming_the_alias(&[], vec![vec!["fast", "G"]], &["open", "grouped"])]
-    #[case::a_key_naming_the_alias(&["fast", "G"], vec![], &["open", "grouped"])]
+    #[case::a_key_naming_the_alias_stays_kept_to_its_group(&["fast", "G"], vec![], &["grouped"])]
     #[case::a_scope_naming_only_the_group(&[], vec![vec!["G"]], &["grouped"])]
-    fn a_list_naming_an_alias_reaches_every_deployment_of_its_target(
+    fn a_scope_naming_an_alias_reaches_every_deployment_of_its_target_and_a_key_does_not(
         #[case] key: &[&str],
         #[case] scopes: Vec<Vec<&str>>,
         #[case] expected: &[&str],
