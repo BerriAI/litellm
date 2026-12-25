@@ -1083,6 +1083,132 @@ async def test_non_list_tools_left_untouched_when_injecting(guardrail: CompresrG
     assert result["tools"] is odd_tools
 
 
+
+CHAT_ALLOWED_TOOLS_CHOICE: Final = {
+    "type": "allowed_tools",
+    "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "web_search"}}]},
+}
+RESPONSES_ALLOWED_TOOLS_CHOICE: Final = {
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": [{"type": "function", "name": "web_search"}],
+}
+NO_CALLER_SCOPE: Final = SimpleNamespace(
+    litellm_call_id="call-id-1", model_call_details={"litellm_params": {"metadata": {}}}
+)
+
+
+async def _apply_with_tool_choice(
+    guardrail: CompresrGuardrail,
+    tool_choice: object,
+    logging_obj: object,
+    compressed_context: str = "compressed summary",
+    tools: object = None,
+) -> tuple[GenericGuardrailAPIInputs, dict[str, object]]:
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "tool_choice": json.loads(json.dumps(tool_choice))}
+    inputs: Final = GenericGuardrailAPIInputs(
+        structured_messages=[dict(m) for m in AGENT_MESSAGES], **({} if tools is None else {"tools": tools})
+    )
+    mock_post: Final = AsyncMock(return_value=_make_single_compress_response(compressed_context=compressed_context))
+    with patch.object(guardrail.async_handler, "post", mock_post):
+        result: Final = await guardrail.apply_guardrail(
+            inputs=inputs,
+            request_data=request_data,
+            input_type="request",
+            logging_obj=logging_obj,
+        )
+    return result, request_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "expected"),
+    [
+        pytest.param(
+            CHAT_ALLOWED_TOOLS_CHOICE,
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "required",
+                    "tools": [
+                        {"type": "function", "function": {"name": "web_search"}},
+                        {"type": "function", "function": {"name": COMPRESR_RETRIEVE_TOOL_NAME}},
+                    ],
+                },
+            },
+            id="chat_layout",
+        ),
+        pytest.param(
+            RESPONSES_ALLOWED_TOOLS_CHOICE,
+            {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [
+                    {"type": "function", "name": "web_search"},
+                    {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME},
+                ],
+            },
+            id="responses_layout",
+        ),
+    ],
+)
+async def test_allowed_tools_choice_lets_the_model_call_the_retrieve_tool(
+    guardrail: CompresrGuardrail, tool_choice: object, expected: dict[str, object]
+):
+    result, request_data = await _apply_with_tool_choice(guardrail, tool_choice, _logging_obj("call-id-1"))
+
+    assert has_compresr_retrieve_tool(result["tools"])
+    assert request_data["tool_choice"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        "auto",
+        "none",
+        "required",
+        {"type": "function", "function": {"name": "web_search"}},
+        {"type": "function", "name": "web_search"},
+    ],
+)
+async def test_tool_choice_other_than_allowed_tools_is_sent_as_is(guardrail: CompresrGuardrail, tool_choice: object):
+    result, request_data = await _apply_with_tool_choice(guardrail, tool_choice, _logging_obj("call-id-1"))
+
+    assert has_compresr_retrieve_tool(result["tools"])
+    assert request_data["tool_choice"] == tool_choice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guardrail_kwargs", "logging_obj", "compressed_context", "tools"),
+    [
+        pytest.param({"enable_retrieval": False}, _logging_obj("call-id-1"), "compressed summary", None, id="recovery_off"),
+        pytest.param({}, NO_CALLER_SCOPE, "compressed summary", None, id="no_caller_scope"),
+        pytest.param({}, _logging_obj("call-id-1"), TOOL_OUTPUT, None, id="nothing_compressed"),
+        pytest.param(
+            {},
+            _logging_obj("call-id-1"),
+            "compressed summary",
+            {"type": "function", "function": {"name": "web_search"}},
+            id="tools_not_a_list",
+        ),
+    ],
+)
+async def test_allowed_tools_choice_is_untouched_when_no_retrieve_tool_goes_out(
+    guardrail_kwargs: dict[str, bool], logging_obj: object, compressed_context: str, tools: object
+):
+    result, request_data = await _apply_with_tool_choice(
+        _make_guardrail(**guardrail_kwargs),
+        CHAT_ALLOWED_TOOLS_CHOICE,
+        logging_obj,
+        compressed_context=compressed_context,
+        tools=tools,
+    )
+
+    assert not has_compresr_retrieve_tool(result.get("tools"))
+    assert request_data["tool_choice"] == CHAT_ALLOWED_TOOLS_CHOICE
+
 def test_extract_compresr_tool_calls_tolerates_missing_keys():
     # A retrieve call missing id/arguments must not KeyError in the post-call
     # hook; it extracts with safe defaults and resolves to a rejection later.

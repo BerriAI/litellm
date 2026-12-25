@@ -38,6 +38,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.allowed_tools_tool_choice import allowed_tools_tool_choice_with_function
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
     get_attribute_or_key,
@@ -1068,6 +1069,10 @@ class CompresrGuardrail(CustomGuardrail):
         merged_tools: Final = _merge_retrieve_tool(inputs.get("tools"))
         if merged_tools is not None:
             compressed_inputs["tools"] = merged_tools
+            if "tool_choice" in request_data:
+                request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
+                    request_data["tool_choice"], COMPRESR_RETRIEVE_TOOL_NAME
+                )
         return compressed_inputs  # pyright: ignore[reportReturnType]  # plain dicts satisfy AllMessageValues at runtime
 
     async def async_should_run_agentic_loop(

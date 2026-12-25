@@ -4472,3 +4472,151 @@ async def test_configured_guardrail_sends_the_gateway_turn_only_when_turned_on(
     await _compress_conversation(configured_guardrail)
 
     assert [sent["config"]["mode"] for sent in received] == modes
+
+
+_CHAT_ALLOWED_TOOLS_CHOICE: Final = {
+    "type": "allowed_tools",
+    "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "get_weather"}}]},
+}
+_RESPONSES_ALLOWED_TOOLS_CHOICE: Final = {
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": [{"type": "function", "name": "get_weather"}],
+}
+_CHAT_CHOICE_WITH_RETRIEVE: Final = {
+    "type": "allowed_tools",
+    "allowed_tools": {
+        "mode": "required",
+        "tools": [
+            {"type": "function", "function": {"name": "get_weather"}},
+            {"type": "function", "function": {"name": HEADROOM_RETRIEVE_TOOL_NAME}},
+        ],
+    },
+}
+_RESPONSES_CHOICE_WITH_RETRIEVE: Final = {
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": [{"type": "function", "name": "get_weather"}, {"type": "function", "name": HEADROOM_RETRIEVE_TOOL_NAME}],
+}
+
+
+def _row_compressing_headroom(ccr_hashes: list[str], **config: object) -> HeadroomGuardrail:
+    answer: Final = httpx.Response(
+        200,
+        json={
+            "messages": COMPRESSED_MESSAGES_WITH_HASH,
+            "tokens_before": 1000,
+            "tokens_after": 100,
+            "ccr_hashes": ccr_hashes,
+        },
+    )
+    guardrail, _ = _headroom(answer, **{"gateway_turn": False, **config})
+    return guardrail
+
+
+async def _apply_with_tool_choice(
+    guardrail: HeadroomGuardrail, tool_choice: object
+) -> tuple[GenericGuardrailAPIInputs, dict[str, object]]:
+    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "tool_choice": json.loads(json.dumps(tool_choice))}
+    result: Final = await guardrail.apply_guardrail(
+        inputs=GenericGuardrailAPIInputs(
+            texts=["A" * 5000], structured_messages=json.loads(json.dumps(ORIGINAL_MESSAGES))
+        ),
+        request_data=request_data,
+        input_type="request",
+    )
+    return result, request_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "expected"),
+    [
+        pytest.param(_CHAT_ALLOWED_TOOLS_CHOICE, _CHAT_CHOICE_WITH_RETRIEVE, id="chat_layout"),
+        pytest.param(_RESPONSES_ALLOWED_TOOLS_CHOICE, _RESPONSES_CHOICE_WITH_RETRIEVE, id="responses_layout"),
+    ],
+)
+async def test_allowed_tools_choice_lets_the_model_call_the_retrieve_tool(
+    tool_choice: object, expected: dict[str, object]
+) -> None:
+    result, request_data = await _apply_with_tool_choice(_row_compressing_headroom([CCR_HASH]), tool_choice)
+
+    assert has_headroom_retrieve_tool(result["tools"])
+    assert request_data["tool_choice"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        "auto",
+        "none",
+        "required",
+        {"type": "function", "function": {"name": "get_weather"}},
+        {"type": "function", "name": "get_weather"},
+    ],
+)
+async def test_tool_choice_other_than_allowed_tools_is_sent_as_is(tool_choice: object) -> None:
+    result, request_data = await _apply_with_tool_choice(_row_compressing_headroom([CCR_HASH]), tool_choice)
+
+    assert has_headroom_retrieve_tool(result["tools"])
+    assert request_data["tool_choice"] == tool_choice
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ccr_hashes", "config"),
+    [
+        pytest.param([], {}, id="no_hashes"),
+        pytest.param([CCR_HASH], {"ccr_retrieval": False}, id="ccr_retrieval_off"),
+    ],
+)
+async def test_allowed_tools_choice_is_untouched_when_no_retrieve_tool_goes_out(
+    ccr_hashes: list[str], config: dict[str, object]
+) -> None:
+    result, request_data = await _apply_with_tool_choice(
+        _row_compressing_headroom(ccr_hashes, **config), _CHAT_ALLOWED_TOOLS_CHOICE
+    )
+
+    assert not has_headroom_retrieve_tool(result.get("tools"))
+    assert request_data["tool_choice"] == _CHAT_ALLOWED_TOOLS_CHOICE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handler_path", "request_fields", "expected"),
+    [
+        pytest.param(
+            "litellm.llms.openai.chat.guardrail_translation.handler.OpenAIChatCompletionsHandler",
+            {"messages": ORIGINAL_MESSAGES, "tools": [_WEATHER_TOOL], "tool_choice": _CHAT_ALLOWED_TOOLS_CHOICE},
+            _CHAT_CHOICE_WITH_RETRIEVE,
+            id="chat_completions",
+        ),
+        pytest.param(
+            "litellm.llms.openai.responses.guardrail_translation.handler.OpenAIResponsesHandler",
+            {
+                "instructions": ORIGINAL_MESSAGES[0]["content"],
+                "input": ORIGINAL_MESSAGES[1:],
+                "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {}}}],
+                "tool_choice": _RESPONSES_ALLOWED_TOOLS_CHOICE,
+            },
+            _RESPONSES_CHOICE_WITH_RETRIEVE,
+            id="responses",
+        ),
+    ],
+)
+async def test_allowed_tools_request_goes_upstream_allowing_the_retrieve_tool_it_carries(
+    handler_path: str, request_fields: dict[str, object], expected: dict[str, object]
+) -> None:
+    import importlib
+
+    module_name, class_name = handler_path.rsplit(".", 1)
+    handler: Final = getattr(importlib.import_module(module_name), class_name)()
+    data: Final = {"model": "gpt-5.6", **json.loads(json.dumps(request_fields))}
+
+    result: Final = await handler.process_input_messages(
+        data=data, guardrail_to_apply=_row_compressing_headroom([CCR_HASH])
+    )
+
+    assert has_headroom_retrieve_tool(result["tools"])
+    assert result["tool_choice"] == expected

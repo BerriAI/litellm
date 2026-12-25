@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
+from litellm.litellm_core_utils.allowed_tools_tool_choice import allowed_tools_tool_choice_with_function
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
     get_attribute_or_key,
@@ -1141,6 +1142,10 @@ class HeadroomGuardrail(CustomGuardrail):
         else:
             merged_tools = list(existing_tools) if isinstance(existing_tools, list) else [retrieve_tool]
 
+        if "tool_choice" in request_data:
+            request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
+                request_data["tool_choice"], HEADROOM_RETRIEVE_TOOL_NAME
+            )
         return {**inputs, "structured_messages": compressed, "tools": merged_tools}  # pyright: ignore[reportReturnType]
 
     async def async_pre_call_deployment_hook(
