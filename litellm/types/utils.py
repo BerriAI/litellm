@@ -2732,7 +2732,7 @@ def _as_streaming_text_choice(choice: object) -> TextChoices | None:
         return choice.model_copy()
     if isinstance(choice, CompletionChoice):
         return TextChoices(**choice.model_dump())
-    if not isinstance(choice, dict) or "delta" in choice or "message" in choice:
+    if not isinstance(choice, dict) or ("text" not in choice and ("delta" in choice or "message" in choice)):
         return None
     try:
         return TextChoices(**choice)

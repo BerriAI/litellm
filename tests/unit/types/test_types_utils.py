@@ -169,6 +169,17 @@ def test_text_completion_chunk_without_text_choices_has_one_blank_choice(supplie
     assert [choice.model_dump(exclude_none=True) for choice in response.choices] == [{"index": 0}]
 
 
+@pytest.mark.parametrize("chat_field", ("delta", "message"))
+def test_text_completion_chunk_keeps_text_of_a_dict_with_a_chat_field(chat_field: str) -> None:
+    supplied: Final = {"index": 2, "text": "Hello", "finish_reason": "length", chat_field: None}
+
+    response: Final = TextCompletionResponse(model="model", choices=[supplied], stream=True)
+
+    assert [(choice.index, choice.text, choice.finish_reason) for choice in response.choices] == [
+        (2, "Hello", "length")
+    ]
+
+
 def test_editing_a_text_completion_chunk_leaves_the_supplied_choice_alone() -> None:
     supplied: Final = TextChoices(text="Hello")
     response: Final = TextCompletionResponse(model="model", choices=[supplied], stream=True)
