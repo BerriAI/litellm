@@ -1,4 +1,5 @@
-from collections.abc import Callable, Mapping
+import secrets
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -76,11 +77,44 @@ def _anthropic_config_max_tokens() -> int | None:
     return litellm.AnthropicConfig.max_tokens
 
 
+_GUARDRAIL_IDENTIFIER_HEADER: Final = "x-amzn-bedrock-guardrailidentifier"
+
+
+def _new_guard_tag_suffix() -> str:
+    return secrets.token_hex(8)
+
+
+def _is_guarded_part(part: object) -> bool:
+    return message_field(part, "type") == "guarded_text"
+
+
+def _has_guarded_part(message: object) -> bool:
+    return any(map(_is_guarded_part, parts_of(message_field(message, "content"))))
+
+
+def _is_guarded_user_turn(message: object) -> bool:
+    return message_field(message, "role") == "user" and _has_guarded_part(message)
+
+
 def _is_non_string_guarded_part(part: object) -> bool:
-    return message_field(part, "type") == "guarded_text" and not isinstance(message_field(part, "text"), str)
+    return _is_guarded_part(part) and not isinstance(message_field(part, "text"), str)
 
 
-def _with_guarded_parts_as_text(message: AllMessageValues, model: str) -> AllMessageValues:
+def _carries_guardrail(headers: Mapping[str, object]) -> bool:
+    return any(name.lower() == _GUARDRAIL_IDENTIFIER_HEADER for name in headers)
+
+
+def _guard_tagged(tag_suffix: str) -> Callable[[str], str]:
+    def tagged(text: str) -> str:
+        if not text.strip():
+            return text
+        tag: Final = f"amazon-bedrock-guardrails-guardContent_{tag_suffix}"
+        return f"<{tag}>{text}</{tag}>"
+
+    return tagged
+
+
+def _with_guarded_parts_as_text(message: AllMessageValues, model: str, tag_suffix: str | None) -> AllMessageValues:
     malformed: Final = next(filter(_is_non_string_guarded_part, parts_of(message_field(message, "content"))), None)
     if malformed is not None:
         raise BadRequestError(
@@ -88,7 +122,9 @@ def _with_guarded_parts_as_text(message: AllMessageValues, model: str) -> AllMes
             model=model,
             llm_provider="bedrock",
         )
-    return message_with_guarded_text_as_text(message)
+    if tag_suffix is None:
+        return message_with_guarded_text_as_text(message)
+    return message_with_guarded_text_as_text(message, _guard_tagged(tag_suffix))
 
 
 def _bedrock_tool_search_tool(tool: Mapping[str, object]) -> Mapping[str, object]:
@@ -125,10 +161,12 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         self,
         model_info: Mapping[str, object] | None = None,
         read_configured_max_tokens: Callable[[], int | None] = _anthropic_config_max_tokens,
+        new_guard_tag_suffix: Callable[[], str] = _new_guard_tag_suffix,
     ) -> None:
         super().__init__()
         self._deployment_model_info: Final = model_info
         self._read_configured_max_tokens: Final = read_configured_max_tokens
+        self._new_guard_tag_suffix: Final = new_guard_tag_suffix
 
     @classmethod
     def get_config(
@@ -375,6 +413,32 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
                     DEFAULT_ANTHROPIC_CHAT_MAX_TOKENS,
                 )
 
+    def applies_bedrock_guardrail_headers(self) -> bool:
+        return True
+
+    def _guard_tag_suffix(
+        self,
+        model: str,
+        messages: Sequence[AllMessageValues],
+        litellm_params: Mapping[str, object],
+        headers: Mapping[str, object],
+    ) -> str | None:
+        if not any(map(_has_guarded_part, messages)):
+            return None
+        if self.applies_bedrock_guardrail_headers() and _carries_guardrail(headers):
+            return self._new_guard_tag_suffix() if any(map(_is_guarded_user_turn, messages)) else None
+        if litellm.drop_params is True or litellm_params.get("drop_params") is True:
+            return None
+        raise BadRequestError(
+            message=(
+                "guarded_text parts need a Bedrock guardrail to check them, and none applies to this request. "
+                "Add `guardrailConfig` to a `bedrock/invoke/` deployment (Bedrock Mantle applies no guardrail), "
+                "or set `drop_params` to send them as plain text."
+            ),
+            model=model,
+            llm_provider="bedrock",
+        )
+
     def _build_bedrock_anthropic_request_base(
         self,
         model: str,
@@ -401,14 +465,17 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
             normalized_params if default_max_tokens is None else {**normalized_params, "max_tokens": default_max_tokens}
         )
 
+        guard_tag_suffix: Final = self._guard_tag_suffix(model, messages, litellm_params, headers)
         anthropic_request: Final = AnthropicConfig.transform_request(
             self,
             model=model,
-            messages=[_with_guarded_parts_as_text(message, model) for message in messages],
+            messages=[_with_guarded_parts_as_text(message, model, guard_tag_suffix) for message in messages],
             optional_params=request_params,
             litellm_params=litellm_params,
             headers=headers,
         )
+        if guard_tag_suffix is not None:
+            anthropic_request["amazon-bedrock-guardrailConfig"] = {"tagSuffix": guard_tag_suffix}
 
         anthropic_request.pop("model", None)
         anthropic_request.pop("stream", None)

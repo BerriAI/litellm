@@ -2543,27 +2543,17 @@ def test_bedrock_invoke_claude_extra_body_answers_400_for_guarded_keys_without_d
         _bedrock_invoke_claude_with_extra_body(_GUARDED_EXTRA_BODY, drop_params=False)
 
 
-_GUARDED_TEXT_CONVERSATIONS: Final = MappingProxyType(
+
+_INVOKE_CLAUDE_MODEL: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+_GUARDRAIL_CONFIG: Final = MappingProxyType({"guardrailIdentifier": "gr-qa", "guardrailVersion": "1"})
+_TAG_SUFFIX: Final = "t3st5uffix"
+
+_CONVERSATIONS_WITHOUT_A_GUARDED_USER_TURN: Final = MappingProxyType(
     {
         "assistant turn": (
             {"role": "user", "content": "Pick a fruit."},
             {"role": "assistant", "content": [{"type": "guarded_text", "text": "I pick banana."}]},
             {"role": "user", "content": "Which fruit did you pick?"},
-        ),
-        "user part beside text": (
-            {
-                "role": "user",
-                "content": [
-                    {"type": "guarded_text", "text": "My secret fruit is banana."},
-                    {"type": "text", "text": "What is my secret fruit?"},
-                ],
-            },
-        ),
-        "guarded-only user turn with cache_control": (
-            {
-                "role": "user",
-                "content": [{"type": "guarded_text", "text": "What is 2+2?", "cache_control": {"type": "ephemeral"}}],
-            },
         ),
         "leading system": (
             {"role": "system", "content": [{"type": "guarded_text", "text": "Always answer in French."}]},
@@ -2582,57 +2572,173 @@ _GUARDED_TEXT_CONVERSATIONS: Final = MappingProxyType(
     }
 )
 
+_CONVERSATIONS_WITH_A_GUARDED_USER_TURN: Final = MappingProxyType(
+    {
+        "user part beside text": (
+            {
+                "role": "user",
+                "content": [
+                    {"type": "guarded_text", "text": "My secret fruit is banana."},
+                    {"type": "text", "text": "What is my secret fruit?"},
+                ],
+            },
+        ),
+        "guarded-only user turn with cache_control": (
+            {
+                "role": "user",
+                "content": [{"type": "guarded_text", "text": "What is 2+2?", "cache_control": {"type": "ephemeral"}}],
+            },
+        ),
+        "guarded system, assistant, and user parts with a blank one": (
+            {"role": "system", "content": [{"type": "guarded_text", "text": "Be brief."}]},
+            {"role": "user", "content": "Pick a fruit."},
+            {"role": "assistant", "content": [{"type": "guarded_text", "text": "I pick banana."}]},
+            {
+                "role": "user",
+                "content": [{"type": "guarded_text", "text": "  "}, {"type": "guarded_text", "text": "Which one?"}],
+            },
+        ),
+    }
+)
 
-def _with_guarded_parts_as_plain_text(messages: tuple[dict, ...]) -> list[dict]:
+_ALL_GUARDED_CONVERSATIONS: Final = MappingProxyType(
+    {**_CONVERSATIONS_WITHOUT_A_GUARDED_USER_TURN, **_CONVERSATIONS_WITH_A_GUARDED_USER_TURN}
+)
+
+_GUARDED_TEXT_ROUTES: Final = (
+    pytest.param(AmazonAnthropicClaudeConfig, _INVOKE_CLAUDE_MODEL, id="invoke"),
+    pytest.param(AmazonMantleConfig, "anthropic.claude-haiku-4-5", id="mantle"),
+)
+
+
+def _guarded_parts_rewritten(messages: tuple[dict, ...], text_of: Callable[[str], str]) -> list[dict]:
+    def rewritten(part: dict) -> dict:
+        if part.get("type") != "guarded_text":
+            return part
+        return {**part, "type": "text", "text": text_of(part["text"])}
+
     return [
-        {
-            **message,
-            "content": [
-                {**part, "type": "text"} if part.get("type") == "guarded_text" else part for part in message["content"]
-            ],
-        }
+        {**message, "content": [rewritten(part) for part in message["content"]]}
         if isinstance(message["content"], list)
         else message
         for message in messages
     ]
 
 
-_GUARDED_TEXT_ROUTES: Final = (
-    pytest.param(AmazonAnthropicClaudeConfig, "us.anthropic.claude-haiku-4-5-20251001-v1:0", id="invoke"),
-    pytest.param(AmazonMantleConfig, "anthropic.claude-haiku-4-5", id="mantle"),
+def _guard_tagged(text: str) -> str:
+    if not text.strip():
+        return text
+    return (
+        f"<amazon-bedrock-guardrails-guardContent_{_TAG_SUFFIX}>{text}</amazon-bedrock-guardrails-guardContent_{_TAG_SUFFIX}>"
+    )
+
+
+def _invoke_claude_request(
+    config: AmazonAnthropicClaudeConfig,
+    model: str,
+    messages: list[dict],
+    guardrail_config: Mapping[str, object] | None = _GUARDRAIL_CONFIG,
+    litellm_params: Mapping[str, object] = MappingProxyType({}),
+) -> dict[str, object]:
+    headers: Final = config.validate_environment(
+        headers={},
+        model=model,
+        messages=copy.deepcopy(messages),
+        optional_params={} if guardrail_config is None else {"guardrailConfig": dict(guardrail_config)},
+        litellm_params={},
+    )
+    return config.transform_request(
+        model=model,
+        messages=copy.deepcopy(messages),
+        optional_params={},
+        litellm_params=dict(litellm_params),
+        headers=headers,
+    )
+
+
+@pytest.mark.parametrize(
+    "messages", _CONVERSATIONS_WITHOUT_A_GUARDED_USER_TURN.values(), ids=_CONVERSATIONS_WITHOUT_A_GUARDED_USER_TURN.keys()
 )
+def test_bedrock_invoke_claude_sends_guarded_parts_as_plain_text_when_no_user_turn_is_guarded(messages):
+    config: Final = AmazonAnthropicClaudeConfig(new_guard_tag_suffix=lambda: _TAG_SUFFIX)
 
+    guarded: Final = _invoke_claude_request(config, _INVOKE_CLAUDE_MODEL, list(messages))
 
-@pytest.mark.parametrize(("config_class", "model"), _GUARDED_TEXT_ROUTES)
-@pytest.mark.parametrize("messages", _GUARDED_TEXT_CONVERSATIONS.values(), ids=_GUARDED_TEXT_CONVERSATIONS.keys())
-def test_bedrock_invoke_claude_sends_a_guarded_text_part_as_the_text_part_it_carries(config_class, model, messages):
-    def transformed(request_messages: list[dict]) -> dict[str, object]:
-        return config_class().transform_request(
-            model=model,
-            messages=copy.deepcopy(request_messages),
-            optional_params={},
-            litellm_params={},
-            headers={},
-        )
-
-    guarded: Final = transformed(list(messages))
-
-    assert guarded == transformed(_with_guarded_parts_as_plain_text(messages))
+    assert guarded == _invoke_claude_request(
+        config, _INVOKE_CLAUDE_MODEL, _guarded_parts_rewritten(messages, lambda text: text)
+    )
     assert "guarded_text" not in json.dumps(guarded)
+    assert "amazon-bedrock-guardrailConfig" not in guarded
+
+
+@pytest.mark.parametrize(
+    "messages", _CONVERSATIONS_WITH_A_GUARDED_USER_TURN.values(), ids=_CONVERSATIONS_WITH_A_GUARDED_USER_TURN.keys()
+)
+def test_bedrock_invoke_claude_tags_every_guarded_part_for_the_guardrail_when_a_user_turn_is_guarded(messages):
+    config: Final = AmazonAnthropicClaudeConfig(new_guard_tag_suffix=lambda: _TAG_SUFFIX)
+
+    tagged: Final = _invoke_claude_request(config, _INVOKE_CLAUDE_MODEL, list(messages))
+
+    assert tagged == {
+        **_invoke_claude_request(config, _INVOKE_CLAUDE_MODEL, _guarded_parts_rewritten(messages, _guard_tagged)),
+        "amazon-bedrock-guardrailConfig": {"tagSuffix": _TAG_SUFFIX},
+    }
+
+
+def test_bedrock_invoke_claude_draws_a_new_tag_suffix_bedrock_accepts_for_every_request():
+    messages: Final = list(_CONVERSATIONS_WITH_A_GUARDED_USER_TURN["user part beside text"])
+    config: Final = AmazonAnthropicClaudeConfig()
+
+    suffixes: Final = [
+        _invoke_claude_request(config, _INVOKE_CLAUDE_MODEL, messages)["amazon-bedrock-guardrailConfig"]["tagSuffix"]
+        for _ in range(2)
+    ]
+
+    assert suffixes[0] != suffixes[1]
+    assert all(suffix.isalnum() and 1 <= len(suffix) <= 20 for suffix in suffixes)
 
 
 @pytest.mark.parametrize(("config_class", "model"), _GUARDED_TEXT_ROUTES)
+@pytest.mark.parametrize("messages", _ALL_GUARDED_CONVERSATIONS.values(), ids=_ALL_GUARDED_CONVERSATIONS.keys())
+def test_bedrock_invoke_claude_answers_400_for_guarded_text_no_guardrail_checks(config_class, model, messages):
+    guardrail_config: Final = _GUARDRAIL_CONFIG if config_class is AmazonMantleConfig else None
+
+    with pytest.raises(litellm.BadRequestError, match="guarded_text parts need a Bedrock guardrail"):
+        _invoke_claude_request(config_class(), model, list(messages), guardrail_config=guardrail_config)
+
+
+@pytest.mark.parametrize(("config_class", "model"), _GUARDED_TEXT_ROUTES)
+@pytest.mark.parametrize("messages", _ALL_GUARDED_CONVERSATIONS.values(), ids=_ALL_GUARDED_CONVERSATIONS.keys())
+def test_bedrock_invoke_claude_sends_guarded_parts_as_plain_text_under_drop_params_when_no_guardrail_checks(
+    config_class, model, messages
+):
+    guardrail_config: Final = _GUARDRAIL_CONFIG if config_class is AmazonMantleConfig else None
+    drop_params: Final = MappingProxyType({"drop_params": True})
+
+    guarded: Final = _invoke_claude_request(
+        config_class(), model, list(messages), guardrail_config=guardrail_config, litellm_params=drop_params
+    )
+
+    assert guarded == _invoke_claude_request(
+        config_class(),
+        model,
+        _guarded_parts_rewritten(messages, lambda text: text),
+        guardrail_config=guardrail_config,
+        litellm_params=drop_params,
+    )
+    assert "amazon-bedrock-guardrailConfig" not in guarded
+
+
+@pytest.mark.parametrize("role", ["user", "assistant", "system"])
 @pytest.mark.parametrize("text", [5, None, ["I pick banana."]])
-def test_bedrock_invoke_claude_answers_400_for_a_guarded_text_part_whose_text_is_not_a_string(config_class, model, text):
+def test_bedrock_invoke_claude_answers_400_for_a_guarded_text_part_whose_text_is_not_a_string(role, text):
     with pytest.raises(litellm.BadRequestError, match="string `text` in every guarded_text part"):
-        config_class().transform_request(
-            model=model,
-            messages=[
+        _invoke_claude_request(
+            AmazonAnthropicClaudeConfig(),
+            _INVOKE_CLAUDE_MODEL,
+            [
                 {"role": "user", "content": "Pick a fruit."},
-                {"role": "assistant", "content": [{"type": "guarded_text", "text": text}]},
+                {"role": role, "content": [{"type": "guarded_text", "text": text}]},
                 {"role": "user", "content": "Which fruit did you pick?"},
             ],
-            optional_params={},
-            litellm_params={},
-            headers={},
         )

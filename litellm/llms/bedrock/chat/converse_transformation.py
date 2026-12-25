@@ -7,7 +7,7 @@ import json
 import re
 import time
 import types
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import accumulate, chain, takewhile
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
@@ -557,23 +557,29 @@ def _is_guarded_turn_outside_user_turns(message: object) -> bool:
     return message_field(message, "role") in ("system", "assistant") and _has_guarded_text(message)
 
 
-def _guarded_text_as_text(part: object) -> object:
+def _same_text(text: str) -> str:
+    return text
+
+
+def _guarded_text_as_text(part: object, text_of: Callable[[str], str] = _same_text) -> object:
     match part:
         case {"type": "guarded_text", "text": str() as text}:
             cache_control: Final = message_field(part, "cache_control")
             if cache_control is None:
-                return {"type": "text", "text": text}
-            return {"type": "text", "text": text, "cache_control": cache_control}
+                return {"type": "text", "text": text_of(text)}
+            return {"type": "text", "text": text_of(text), "cache_control": cache_control}
         case _:
             return part
 
 
-def message_with_guarded_text_as_text(message: AllMessageValues) -> AllMessageValues:
+def message_with_guarded_text_as_text(
+    message: AllMessageValues, text_of: Callable[[str], str] = _same_text
+) -> AllMessageValues:
     if not _has_guarded_text(message):
         return message
     parts: Final = parts_of(message_field(message, "content"))
     return cast(  # cast-ok: only the content parts change, so the message keeps its role's shape
-        AllMessageValues, {**message, "content": [_guarded_text_as_text(part) for part in parts]}
+        AllMessageValues, {**message, "content": [_guarded_text_as_text(part, text_of) for part in parts]}
     )
 
 

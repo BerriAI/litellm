@@ -1179,7 +1179,8 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                     "supports_native_structured_output": bedrock_batch_record_takes_native_output(
                         _invoke_route_model(model), optional_params.get("response_format"), model_info
                     )
-                }
+                },
+                "drop_params": drop_params,
             }
             mapped_params = get_optional_params(
                 model=_invoke_route_model(model),

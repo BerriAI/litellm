@@ -164,6 +164,38 @@ class TestBedrockFilesTransformation:
 
         assert result[0]["modelInput"]["system"] == [{"text": "be brief"}]
 
+    @pytest.mark.parametrize("drop_params", [True, False])
+    def test_claude_row_drop_params_decides_whether_a_guarded_assistant_part_goes_as_text_or_fails(
+        self, drop_params: bool
+    ):
+        row: Final = {
+            "custom_id": "claude-guarded-1",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {
+                "model": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "messages": [
+                    {"role": "user", "content": "Pick a fruit."},
+                    {"role": "assistant", "content": [{"type": "guarded_text", "text": "I pick banana."}]},
+                    {"role": "user", "content": "Which fruit did you pick?"},
+                ],
+                "max_tokens": 10,
+                "drop_params": drop_params,
+            },
+        }
+
+        if not drop_params:
+            with pytest.raises(litellm.BadRequestError, match="guarded_text parts need a Bedrock guardrail"):
+                BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content([row])
+            return
+
+        result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content([row])
+
+        assert result[0]["modelInput"]["messages"][1] == {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "I pick banana."}],
+        }
+
     @pytest.mark.parametrize("tier", ["ultrafast", "reserved"])
     def test_deployment_drop_params_drops_the_service_tier_from_the_uploaded_nova_rows(self, tier: str):
         request: Final = BedrockFilesConfig().transform_create_file_request(
