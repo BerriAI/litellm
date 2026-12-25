@@ -16661,3 +16661,59 @@ async def test_pass_through_logs_the_upstream_url_with_its_key_query_masked(
 
     assert logged.urls == [(logged_api_base, logged_payload_url)]
 
+
+@pytest.mark.asyncio
+async def test_websocket_passthrough_logs_its_target_with_the_query_key_masked(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from starlette.websockets import WebSocketState
+
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _LoggedUrls(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.urls: list[tuple[object, object]] = []
+
+        def log_pre_api_call(self, model, messages, kwargs):
+            self.urls.append((kwargs["additional_args"]["api_base"], kwargs["passthrough_logging_payload"]["url"]))
+
+    logged: Final = _LoggedUrls()
+    monkeypatch.setattr(litellm, "input_callback", [logged])
+    upstream_ws: Final = FakeUpstreamWebSocket("{}")
+    websocket: Final = MagicMock()
+    websocket.state.iap_authenticated = False
+    websocket.accept = AsyncMock()
+    websocket.send_text = AsyncMock()
+    websocket.send_bytes = AsyncMock()
+    websocket.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
+    websocket.close = AsyncMock()
+    websocket.headers = {}
+    websocket.client_state = WebSocketState.CONNECTED
+    websocket.application_state = WebSocketState.CONNECTED
+    mock_proxy_logging: Final = MagicMock()
+    mock_proxy_logging.pre_call_hook = AsyncMock(return_value={})
+    mock_proxy_logging.post_call_success_hook = AsyncMock()
+    mock_proxy_logging.post_call_failure_hook = AsyncMock()
+    mock_proxy_logging.arelease_responses_websocket_slot = AsyncMock()
+    mock_worker: Final = MagicMock()
+    mock_worker.ensure_initialized_and_enqueue = MagicMock(side_effect=lambda async_coroutine: async_coroutine.close())
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", mock_proxy_logging)
+    monkeypatch.setattr(
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints.connect",
+        lambda target, additional_headers: FakeUpstreamConnect(upstream_ws),
+    )
+    monkeypatch.setattr("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER", mock_worker)
+
+    await websocket_passthrough_request(
+        websocket=websocket,
+        target="wss://upstream.example.test/v1/realtime?model=gpt-realtime&key=query-key-of-the-caller",
+        custom_headers={},
+        user_api_key_dict=UserAPIKeyAuth(),
+        forward_headers=False,
+        endpoint="/realtime",
+        accept_websocket=True,
+    )
+
+    masked: Final = f"wss://upstream.example.test/v1/realtime?model=gpt-realtime&key={REDACTED_HEADER_VALUE}"
+    assert logged.urls == [(masked, masked)]
+

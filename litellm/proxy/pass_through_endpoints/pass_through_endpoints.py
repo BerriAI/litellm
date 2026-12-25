@@ -3955,7 +3955,7 @@ async def websocket_passthrough_request(
 
     def new_call_payload() -> PassthroughStandardLoggingPayload:
         return PassthroughStandardLoggingPayload(
-            url=target,
+            url=redact_key_query_param(target),
             request_body={},
             request_method="WEBSOCKET",
             cost_per_request=cost_per_request,
@@ -4014,7 +4014,7 @@ async def websocket_passthrough_request(
             api_key="",
             additional_args={
                 "complete_input_dict": {},
-                "api_base": target,
+                "api_base": redact_key_query_param(target),
                 "headers": upstream_headers,
             },
         )
