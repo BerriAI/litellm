@@ -159,7 +159,6 @@ from litellm.llms.base_llm.batches.transformation import (
     FINISHED_BATCH_STATUSES,
     BaseBatchesCancelConfig,
     BaseBatchesConfig,
-    BaseBatchesListConfig,
     BatchCancelRequest,
     BatchHttpRequest,
 )
@@ -272,7 +271,6 @@ from litellm.types.utils import (
     EmbeddingResponse,
     FileTypes,
     LiteLLMBatch,
-    OpenAIBatchListResponse,
     StandardLoggingRecoveredProviderError,
     TranscriptionResponse,
 )
@@ -5634,55 +5632,6 @@ class BaseLLMHTTPHandler:
             raw_response=batch_response,
             logging_obj=logging_obj,
             litellm_params=litellm_params,
-        )
-
-    def list_batches(
-        self,
-        after: str | None,
-        limit: int | None,
-        litellm_params: Mapping[str, object],
-        provider_config: BaseBatchesListConfig,
-        logging_obj: "LiteLLMLoggingObj",
-        _is_async: bool = False,
-        client: HTTPHandler | AsyncHTTPHandler | None = None,
-        timeout: float | httpx.Timeout | None = None,
-        model: str | None = None,
-    ) -> OpenAIBatchListResponse | Coroutine[object, object, OpenAIBatchListResponse]:
-        request: Final = provider_config.transform_list_batches_request(
-            after=after, limit=limit, litellm_params=litellm_params
-        )
-        if _is_async:
-            return self.async_list_batches(
-                request=request,
-                litellm_params=litellm_params,
-                provider_config=provider_config,
-                logging_obj=logging_obj,
-                client=client,
-                timeout=timeout,
-                model=model,
-            )
-        raw_response: Final = self._send_batch_http_request(
-            request=request, provider_config=provider_config, logging_obj=logging_obj, client=client, timeout=timeout
-        )
-        return provider_config.transform_list_batches_response(
-            model=model, raw_response=raw_response, logging_obj=logging_obj, litellm_params=litellm_params
-        )
-
-    async def async_list_batches(
-        self,
-        request: BatchHttpRequest,
-        litellm_params: Mapping[str, object],
-        provider_config: BaseBatchesListConfig,
-        logging_obj: "LiteLLMLoggingObj",
-        client: HTTPHandler | AsyncHTTPHandler | None = None,
-        timeout: float | httpx.Timeout | None = None,
-        model: str | None = None,
-    ) -> OpenAIBatchListResponse:
-        raw_response: Final = await self._async_send_batch_http_request(
-            request=request, provider_config=provider_config, logging_obj=logging_obj, client=client, timeout=timeout
-        )
-        return provider_config.transform_list_batches_response(
-            model=model, raw_response=raw_response, logging_obj=logging_obj, litellm_params=litellm_params
         )
 
     def cancel_batch(

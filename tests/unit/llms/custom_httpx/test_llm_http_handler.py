@@ -4730,90 +4730,6 @@ async def _maybe_await(value):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
-async def test_list_batches_sends_provider_list_request_and_maps_page(is_async):
-    """The generic handler sends the provider config's fully-formed list request (GET,
-    query, auth) and hands the raw page back to the config, whose result is returned as-is.
-    The provider key travels on the wire but never into the raw request log."""
-    from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
-
-    provider_key = "mistral-s3cret-provider-key-123456"
-    client, sent_requests = _mock_batch_client(
-        lambda request: httpx.Response(
-            200,
-            json={
-                "object": "list",
-                "total": 5,
-                "data": [_mistral_job("job-c", "RUNNING"), _mistral_job("job-d", "SUCCESS")],
-            },
-            request=request,
-        ),
-        is_async,
-    )
-    logging_obj = _mistral_batch_logging_obj("batch_list")
-
-    result = await _maybe_await(
-        BaseLLMHTTPHandler().list_batches(
-            after="1",
-            limit=2,
-            litellm_params={"api_key": provider_key},
-            provider_config=MistralBatchesConfig(),
-            logging_obj=logging_obj,
-            _is_async=is_async,
-            client=client,
-            model="mistral/mistral-ocr-latest",
-        )
-    )
-
-    assert sent_requests[0].method == "GET"
-    assert str(sent_requests[0].url) == "https://api.mistral.ai/v1/batch/jobs?page=1&page_size=2"
-    assert sent_requests[0].headers["Authorization"] == f"Bearer {provider_key}"
-    assert [b.id for b in result.data] == ["job-c", "job-d"]
-    assert result.has_more is True
-    assert result.next_page_token == "2"
-    raw_request_body = logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_body"]
-    assert provider_key not in json.dumps(raw_request_body)
-
-
-def test_list_batches_masks_read_only_auth_headers_in_raw_request_log():
-    """BatchHttpRequest types headers as any Mapping, so a provider config handing back a
-    read-only mapping must get the same masking as a dict before the request is logged."""
-    from types import MappingProxyType
-
-    from litellm.llms.base_llm.batches.transformation import BatchHttpRequest
-    from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
-
-    class ReadOnlyHeadersConfig(MistralBatchesConfig):
-        def transform_list_batches_request(self, after, limit, litellm_params):
-            request = super().transform_list_batches_request(after, limit, litellm_params)
-            return BatchHttpRequest(
-                method=request["method"], url=request["url"], headers=MappingProxyType(dict(request["headers"]))
-            )
-
-    provider_key = "mistral-s3cret-provider-key-123456"
-    client, sent_requests = _mock_batch_client(
-        lambda request: httpx.Response(200, json={"object": "list", "total": 0, "data": []}, request=request),
-        False,
-    )
-    logging_obj = _mistral_batch_logging_obj("batch_list")
-
-    BaseLLMHTTPHandler().list_batches(
-        after=None,
-        limit=2,
-        litellm_params={"api_key": provider_key},
-        provider_config=ReadOnlyHeadersConfig(),
-        logging_obj=logging_obj,
-        _is_async=False,
-        client=client,
-        model="mistral/mistral-ocr-latest",
-    )
-
-    assert sent_requests[0].headers["Authorization"] == f"Bearer {provider_key}"
-    raw_request_body = logging_obj.model_call_details["raw_request_typed_dict"]["raw_request_body"]
-    assert provider_key not in json.dumps(raw_request_body, default=dict)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("is_async", [False, True])
 async def test_cancel_batch_posts_provider_cancel_request_and_maps_job(is_async):
     from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
 
@@ -4948,8 +4864,7 @@ async def test_cancel_batch_raises_the_provider_error_and_skips_the_read_after_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize("operation", ["list_batches", "cancel_batch"])
-async def test_batch_list_and_cancel_map_provider_errors_through_config(is_async, operation):
+async def test_cancel_batch_maps_provider_errors_through_config(is_async):
     """A non-2xx provider reply (a GET never raises on its own in HTTPHandler) becomes the
     config's error class with the provider's status and body, not a parse failure."""
     from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
@@ -4958,12 +4873,11 @@ async def test_batch_list_and_cancel_map_provider_errors_through_config(is_async
     client, _ = _mock_batch_client(
         lambda request: httpx.Response(404, json={"detail": "job not found"}, request=request), is_async
     )
-    call_kwargs = {"after": None, "limit": None} if operation == "list_batches" else {"batch_id": "job-missing"}
 
     with pytest.raises(MistralError) as excinfo:
         await _maybe_await(
-            getattr(BaseLLMHTTPHandler(), operation)(
-                **call_kwargs,
+            BaseLLMHTTPHandler().cancel_batch(
+                batch_id="job-missing",
                 litellm_params={"api_key": "sk-test"},
                 provider_config=MistralBatchesConfig(),
                 logging_obj=_mistral_batch_logging_obj("batch_error"),
@@ -4979,34 +4893,17 @@ async def test_batch_list_and_cancel_map_provider_errors_through_config(is_async
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
-async def test_batch_list_and_cancel_send_through_the_shared_client_when_none_is_injected(
+async def test_cancel_batch_sends_through_the_shared_client_when_none_is_injected(
     is_async: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
 
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    list_route: Final = respx_mock.get("https://api.mistral.ai/v1/batch/jobs").mock(
-        return_value=httpx.Response(
-            200, json={"object": "list", "total": 1, "data": [_mistral_job("job-1", "RUNNING")]}
-        )
-    )
     cancel_route: Final = respx_mock.post("https://api.mistral.ai/v1/batch/jobs/job-1/cancel").mock(
         return_value=httpx.Response(200, json=_mistral_job("job-1", "CANCELLATION_REQUESTED"))
     )
-    handler: Final = BaseLLMHTTPHandler()
-
-    listed = await _maybe_await(
-        handler.list_batches(
-            after=None,
-            limit=None,
-            litellm_params={"api_key": "sk-test"},
-            provider_config=MistralBatchesConfig(),
-            logging_obj=_mistral_batch_logging_obj("batch_list"),
-            _is_async=is_async,
-        )
-    )
     cancelled = await _maybe_await(
-        handler.cancel_batch(
+        BaseLLMHTTPHandler().cancel_batch(
             batch_id="job-1",
             litellm_params={"api_key": "sk-test"},
             provider_config=MistralBatchesConfig(),
@@ -5015,9 +4912,7 @@ async def test_batch_list_and_cancel_send_through_the_shared_client_when_none_is
         )
     )
 
-    assert [b.id for b in listed.data] == ["job-1"]
     assert cancelled.status == "cancelling"
-    assert list_route.call_count == 1
     assert cancel_route.call_count == 1
 
 

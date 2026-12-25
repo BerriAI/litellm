@@ -11,7 +11,7 @@ from litellm.types.llms.openai import (
     AllMessageValues,
     CreateBatchRequest,
 )
-from litellm.types.utils import LiteLLMBatch, LlmProviders, OpenAIBatchListResponse
+from litellm.types.utils import LiteLLMBatch, LlmProviders
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -233,32 +233,9 @@ class BatchCancelRequest(TypedDict):
     read: NotRequired[ReadOnly[BatchHttpRequest]]
 
 
-class BaseBatchesListConfig(BaseBatchesConfig):
-    """Opt-in list capability: ``litellm.list_batches`` routes a provider here when its
-    batches config implements it, so a provider without a list endpoint carries no stub."""
-
-    @abstractmethod
-    def transform_list_batches_request(
-        self,
-        after: str | None,
-        limit: int | None,
-        litellm_params: Mapping[str, object],
-    ) -> BatchHttpRequest:
-        """Build the provider's list-jobs request from the OpenAI ``after``/``limit`` page params."""
-
-    @abstractmethod
-    def transform_list_batches_response(
-        self,
-        model: str | None,
-        raw_response: httpx.Response,
-        logging_obj: LiteLLMLoggingObj,
-        litellm_params: Mapping[str, object],
-    ) -> OpenAIBatchListResponse:
-        """Map the provider's job page onto the OpenAI batch list shape."""
-
-
 class BaseBatchesCancelConfig(BaseBatchesConfig):
-    """Opt-in cancel capability, the same way as :class:`BaseBatchesListConfig`."""
+    """Opt-in cancel capability: ``litellm.cancel_batch`` routes a provider here when its
+    batches config implements it, so a provider without a cancel endpoint carries no stub."""
 
     @abstractmethod
     def transform_cancel_batch_request(

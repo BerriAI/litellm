@@ -44,7 +44,6 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 import litellm.batches.main as bm
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.gemini.batches.transformation import GeminiBatchesConfig
 from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
 from litellm.types.utils import LiteLLMBatch, admin_api_key_secret_reference
@@ -403,47 +402,6 @@ def test_list__unsupported_provider_raises_badrequest(seams):
 
     assert "anthropic for 'list_batches'" in exc_info.value.message
     assert exc_info.value.response.request.method.lower() == "list_batches"
-
-    for m in _all_seam_methods(seams, "list_batches"):
-        m.assert_not_called()
-
-
-def test_list__unknown_provider_string_raises_badrequest_not_valueerror(seams):
-    with pytest.raises(litellm.exceptions.BadRequestError):
-        bm.list_batches(custom_llm_provider="not-a-provider")
-
-    for m in _all_seam_methods(seams, "list_batches"):
-        m.assert_not_called()
-
-
-def test_list__provider_config_with_list_capability_routes_to_base_http_handler(seams):
-    """mistral has no per-provider batches instance: its config implements the list
-    capability, so list_batches hands it to the generic base_llm_http_handler."""
-    result = bm.list_batches(custom_llm_provider="mistral", after="1", limit=5)
-
-    assert result is seams.base_http.list_batches.return_value
-    _assert_only(seams.base_http.list_batches, seams, "list_batches")
-
-    kw = seams.base_http.list_batches.call_args.kwargs
-    assert isinstance(kw["provider_config"], MistralBatchesConfig)
-    assert kw["after"] == "1"
-    assert kw["limit"] == 5
-    assert kw["_is_async"] is False
-    assert isinstance(kw["logging_obj"], LiteLLMLoggingObj)
-    assert kw["logging_obj"].model_call_details["custom_llm_provider"] == "mistral"
-
-
-def test_list__provider_config_async_flag_propagates_is_async(seams):
-    bm.list_batches(custom_llm_provider="mistral", alist_batches=True)
-
-    assert seams.base_http.list_batches.call_args.kwargs["_is_async"] is True
-
-
-def test_list__provider_config_without_list_capability_keeps_legacy_dispatch(seams):
-    """bedrock has a batches config too, but one that cannot list, so the config-first
-    lookup must fall through to the legacy switch (which rejects bedrock for list)."""
-    with pytest.raises(litellm.exceptions.BadRequestError):
-        bm.list_batches(custom_llm_provider="bedrock")
 
     for m in _all_seam_methods(seams, "list_batches"):
         m.assert_not_called()
@@ -845,13 +803,6 @@ def test_list__vertex_credentials_passthrough(seams):
         "vertex_location": "loc-user",
         "vertex_credentials": "cred-user",
     }
-
-
-def test_list__mistral_credentials_passthrough(seams):
-    bm.list_batches(custom_llm_provider="mistral", api_key="sk-user-mistral", api_base="https://mistral.user.test")
-
-    litellm_params = seams.base_http.list_batches.call_args.kwargs["litellm_params"]
-    assert (litellm_params["api_key"], litellm_params["api_base"]) == ("sk-user-mistral", "https://mistral.user.test")
 
 
 # ---- cancel_batch ---------------------------------------------------------- #

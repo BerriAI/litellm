@@ -14,7 +14,6 @@ import asyncio
 import contextvars
 import datetime
 import os
-import uuid
 from collections.abc import Coroutine, Mapping
 from functools import partial
 from typing import Final, Literal, Protocol, cast
@@ -33,7 +32,6 @@ from litellm.llms.azure.common_utils import resolve_azure_api_key
 from litellm.llms.base_llm.batches.transformation import (
     BaseBatchesCancelConfig,
     BaseBatchesConfig,
-    BaseBatchesListConfig,
 )
 from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
@@ -822,31 +820,6 @@ def list_batches(
             timeout = 600.0
 
         _is_async: Final = kwargs.pop("alist_batches", False) is True
-        provider_config: Final = _provider_batches_config(custom_llm_provider)
-        if isinstance(provider_config, BaseBatchesListConfig):
-            batch_kwargs: Final = _BATCH_KWARGS.validate_python(kwargs)
-            batch_litellm_params: Final = _BATCH_KWARGS.validate_python(litellm_params)
-            model: Final = batch_kwargs.get("model")
-            model_name: Final = model if isinstance(model, str) else None
-            return base_llm_http_handler.list_batches(
-                after=after,
-                limit=limit,
-                litellm_params=batch_litellm_params,
-                provider_config=provider_config,
-                logging_obj=_batch_logging_obj(
-                    batch_kwargs,
-                    model=model_name,
-                    custom_llm_provider=custom_llm_provider,
-                    call_type="batch_list",
-                    call_id=f"batch_list_{uuid.uuid4()}",
-                    optional_params=optional_params,
-                    litellm_params=batch_litellm_params,
-                ),
-                _is_async=_is_async,
-                client=_batch_http_client(batch_kwargs),
-                timeout=timeout,
-                model=model_name,
-            )
         if custom_llm_provider == LlmProviders.XAI.value:
             return xai_batches_instance.list_batches(
                 _is_async=_is_async,
