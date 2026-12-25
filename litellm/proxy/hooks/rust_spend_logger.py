@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Coroutine, Mapping, Sequence
 from contextlib import ExitStack
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
 
@@ -44,6 +44,7 @@ from litellm.proxy.spend_tracking.rust_spend_counters import (
 )
 from litellm.proxy.spend_tracking.rust_spend_log_inputs import SpendLogCall, spend_log_document
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_request_model_access_groups
+from litellm.proxy.spend_tracking.tag_spend_start import tags_counting_spend
 from litellm.redis.stores._route import post_call_request
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.rust_bridge._rust import RustSpendLog, RustSpendLogWriter, SpendCounters
@@ -97,6 +98,31 @@ def _started_at(kwargs: Mapping[str, object]) -> datetime | None:
         return started
     logged: Final = getattr(kwargs.get("litellm_logging_obj"), "start_time", None)
     return logged if isinstance(logged, datetime) else None
+
+
+def _finished_at(kwargs: Mapping[str, object]) -> datetime:
+    finished: Final = kwargs.get("end_time")
+    return finished if isinstance(finished, datetime) else datetime.now(timezone.utc)
+
+
+async def _counted_tags(
+    tags: object, kwargs: Mapping[str, object]
+) -> list[str] | None:  # mutable-ok: update_cache takes a list
+    return await tags_counting_spend(None if tags is None else _texts(tags), _finished_at(kwargs))
+
+
+async def _add_spend_to_cached_objects(request: Mapping[str, object], kwargs: Mapping[str, object]) -> None:
+    from litellm.proxy.proxy_server import update_cache
+
+    await update_cache(
+        token=_text(request.get("token")),
+        user_id=_text(request.get("user_id")),
+        end_user_id=_text(request.get("end_user_id")),
+        response_cost=_cost(request.get("response_cost")),
+        team_id=_text(request.get("team_id")),
+        parent_otel_span=get_parent_otel_span_from_kwargs(dict(kwargs)),
+        tags=await _counted_tags(request.get("tags"), kwargs),
+    )
 
 
 def _response() -> object:
@@ -244,6 +270,7 @@ class SpendLogHost:
                 )
             ),
             "chains_through_db": row is not None and _turn_chains_through_the_db(row, router),
+            "counted_tags": await _counted_tags(request.get("tags"), kwargs) if charges else None,
         }
 
     def after_write(self, request: Mapping[str, object]) -> None:
@@ -265,23 +292,14 @@ class SpendLogHost:
         )
 
     def after_charge(self, request: Mapping[str, object]) -> None:
-        from litellm.proxy.proxy_server import proxy_logging_obj, update_cache
+        from litellm.proxy.proxy_server import proxy_logging_obj
 
         token: Final = _text(request.get("token"))
         end_user_id: Final = _text(request.get("end_user_id"))
         response_cost: Final = _cost(request.get("response_cost"))
-        tags: Final = request.get("tags")
         max_budget: Final = request.get("end_user_max_budget")
         _spawn(
-            update_cache(
-                token=token,
-                user_id=_text(request.get("user_id")),
-                end_user_id=end_user_id,
-                response_cost=response_cost,
-                team_id=_text(request.get("team_id")),
-                parent_otel_span=get_parent_otel_span_from_kwargs(dict(_row_kwargs(0))),
-                tags=None if tags is None else list(_texts(tags)),
-            ),
+            _add_spend_to_cached_objects(request, _row_kwargs(0)),
             "update cache",
         )
         _spawn(

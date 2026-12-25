@@ -1,15 +1,23 @@
+import hashlib
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Final, Literal
 
 import httpx
 import pytest
+import yaml
 from integration._support.client import Gateway, eventually, object_value, string_value
 from integration._support.database import read_rows
-from integration._support.process import owned_proxy
+from integration._support.process import OwnedState, owned_proxy
 from pydantic import JsonValue
 from redis import Redis
+
+
+def _counted_spend(tag: str) -> float:
+    with Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"])) as cache:
+        return float(cache.get(f"spend:tag:{tag}") or 0)
 
 
 def _untracked_tag(tag: str) -> str:
@@ -122,11 +130,56 @@ def test_spend_over_a_tag_max_budget_rejects_the_next_request(gateway: Gateway) 
 def test_tag_new_counts_spend_from_creation_not_before(gateway: Gateway) -> None:
     tag: Final = f"tag-created-late-{uuid.uuid4().hex}"
 
+    earlier: Final = f"tag-created-early-{uuid.uuid4().hex}"
+
+    def delete_tag(name: str) -> None:
+        gateway.post("/tag/delete", {"name": name})
+
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model(input_cost_per_token=0.01, output_cost_per_token=0.01)
+
+        gateway.post("/tag/new", {"name": earlier})
+        scenario.cleanups.callback(delete_tag, earlier)
+
+        def tagged(text: str, *tags: str) -> httpx.Response:
+            return gateway.request(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": f"{text} {uuid.uuid4().hex}"}],
+                    "metadata": {"tags": [tag, *tags]},
+                },
+            )
+
+        untracked: Final = tagged("spend before the tag exists", earlier)
+        assert untracked.status_code == 200, untracked.text
+        counted: Final = eventually(lambda: _counted_spend(earlier), lambda spend: spend > 0.0001, seconds=70)
+        assert counted > 0.0001, counted
+        gateway.post("/tag/new", {"name": tag, "max_budget": 0.0001})
+        scenario.cleanups.callback(delete_tag, tag)
+        admitted: Final = tagged("first request under the new budget")
+        counter_after: Final = _counted_spend(tag)
+        row_after: Final = read_rows('SELECT spend FROM "LiteLLM_TagTable" WHERE tag_name=%s', (tag,))
+        assert admitted.status_code == 200, (
+            f"{admitted.text} with the Redis counter at {counter_after!r} and the tag row at {row_after!r}"
+        )
+        blocked: Final = eventually(
+            lambda: tagged("budget probe"), lambda response: response.status_code != 200, seconds=70
+        )
+        assert blocked.status_code == 422, blocked.text
+        assert "budget" in blocked.text.lower(), blocked.text
+
+
+def test_tag_new_admits_its_first_request_after_older_spend_is_written_to_the_database(gateway: Gateway) -> None:
+    tag: Final = f"tag-created-late-{uuid.uuid4().hex}"
+
     def delete_tag() -> None:
         gateway.post("/tag/delete", {"name": tag})
 
     with gateway.scenario() as scenario:
         model: Final = scenario.model(input_cost_per_token=0.01, output_cost_per_token=0.01)
+        key: Final = scenario.key()
 
         def tagged(text: str) -> httpx.Response:
             return gateway.request(
@@ -137,26 +190,77 @@ def test_tag_new_counts_spend_from_creation_not_before(gateway: Gateway) -> None
                     "messages": [{"role": "user", "content": f"{text} {uuid.uuid4().hex}"}],
                     "metadata": {"tags": [tag]},
                 },
+                key=key,
             )
 
         untracked: Final = tagged("spend before the tag exists")
         assert untracked.status_code == 200, untracked.text
-        with Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"])) as cache:
-            counted: Final = eventually(
-                lambda: float(cache.get(f"spend:tag:{tag}") or 0),
-                lambda spend: spend > 0.0001,
-                seconds=70,
-            )
-        assert counted > 0.0001, counted
         gateway.post("/tag/new", {"name": tag, "max_budget": 0.0001})
         scenario.cleanups.callback(delete_tag)
+        key_hash: Final = hashlib.sha256(key.encode()).hexdigest()
+        eventually(
+            lambda: read_rows('SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=%s', (key_hash,)),
+            lambda rows: float(str(rows[0]["spend"])) > 0,
+            seconds=70,
+        )
         admitted: Final = tagged("first request under the new budget")
         assert admitted.status_code == 200, admitted.text
-        blocked: Final = eventually(
-            lambda: tagged("budget probe"), lambda response: response.status_code != 200, seconds=70
+
+
+@pytest.mark.parametrize("ledger", [False, True], ids=["queue", "ledger"])
+def test_tags_created_while_earlier_requests_are_still_being_counted_start_from_zero(
+    gateway: Gateway, tmp_path: Path, ledger: bool
+) -> None:
+    config: Final = tmp_path / "tag-race.yaml"
+    settings: Final = yaml.safe_load((Path(__file__).parents[1] / "proxy_config.yaml").read_text())
+    config.write_text(
+        yaml.safe_dump(
+            {**settings, "general_settings": {**settings["general_settings"], "use_spend_logs_ledger": ledger}}
         )
-        assert blocked.status_code == 422, blocked.text
-        assert "budget" in blocked.text.lower(), blocked.text
+    )
+    earlier: Final = f"tag-created-early-{uuid.uuid4().hex}"
+    late_tags: Final = tuple(f"tag-created-late-{uuid.uuid4().hex}" for _ in range(40))
+
+    def delete_tag(name: str) -> None:
+        candidate.post("/tag/delete", {"name": name})
+
+    with (
+        owned_proxy(
+            gateway, tmp_path, {}, config=config, workers=2, state=OwnedState.SHARED_WITH_WORKER
+        ) as candidate,
+        candidate.scenario() as scenario,
+        ThreadPoolExecutor(max_workers=8) as pool,
+    ):
+        model: Final = scenario.model(input_cost_per_token=0.01, output_cost_per_token=0.01)
+        candidate.post("/tag/new", {"name": earlier})
+        scenario.cleanups.callback(delete_tag, earlier)
+
+        def tagged(*tags: str) -> httpx.Response:
+            return candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": f"tag creation race {uuid.uuid4().hex}"}],
+                    "metadata": {"tags": list(tags)},
+                },
+            )
+
+        def spend_then_create(tag: str) -> int:
+            status: Final = tagged(earlier, tag).status_code
+            candidate.post("/tag/new", {"name": tag, "max_budget": 0.0001})
+            scenario.cleanups.callback(delete_tag, tag)
+            return status
+
+        assert tuple(pool.map(spend_then_create, late_tags)) == (200,) * len(late_tags)
+        eventually(
+            lambda: _counted_spend(earlier),
+            lambda spend: spend == pytest.approx(0.4 * len(late_tags)),
+            seconds=70,
+        )
+        assert {tag: spend for tag in late_tags if (spend := _counted_spend(tag))} == {}
+        refused: Final = tuple(response.text for response in pool.map(tagged, late_tags) if response.status_code != 200)
+        assert refused == ()
 
 
 def test_tag_object_rpm_limit_rejects_the_second_request_across_keys(gateway: Gateway) -> None:
