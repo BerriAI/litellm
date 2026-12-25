@@ -1060,6 +1060,7 @@ class _WrittenGroup:
     ordinal: int
     is_last_of_kind: bool
     follows_text: bool
+    ends_the_reply: bool
 
 
 _SERVER_STEP_POSITIONS: Final = TypeAdapter(dict[str, tuple[int, int]])
@@ -1134,6 +1135,7 @@ def _written_items(
                 message.model_copy(
                     update={
                         "id": message.id if group.ordinal == 0 else f"msg_{uuid.uuid4()}",
+                        "status": message.status if group.ends_the_reply else "completed",
                         "content": [
                             OutputText(
                                 type="output_text",
@@ -5193,6 +5195,7 @@ class LiteLLMCompletionResponsesConfig:
                         ordinal=kinds[:index].count(kind),
                         is_last_of_kind=kind not in kinds[index + 1 :],
                         follows_text="text" in kinds[:index],
+                        ends_the_reply=index == len(groups) - 1,
                     ),
                     reasoning,
                     message_items[0] if message_items else None,

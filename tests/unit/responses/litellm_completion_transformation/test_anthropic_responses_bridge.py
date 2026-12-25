@@ -4688,6 +4688,47 @@ def test_a_streamed_claude_reply_that_thinks_and_runs_code_streams_the_items_it_
     ], "a client that keeps the streamed items holds the same items as the completed response"
 
 
+def test_a_claude_reply_cut_off_after_a_code_step_marks_only_its_last_message_incomplete(
+    respx_mock: respx.MockRouter,
+) -> None:
+    respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_cut",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [
+                    _thinking("sig-1"),
+                    {"type": "text", "text": "Running it. "},
+                    _CODE_EXECUTION_USE,
+                    _CODE_EXECUTION_RESULT,
+                    {"type": "text", "text": "It printed 2**100 and"},
+                ],
+                "container": _CODE_EXECUTION_CONTAINER,
+                "stop_reason": "max_tokens",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 9, "output_tokens": 30},
+            },
+        )
+    )
+
+    response: Final = litellm.responses(
+        model=_MODEL,
+        input="Compute 2**100 and check it.",
+        tools=[_CODE_INTERPRETER],
+        reasoning={"effort": "high"},
+        api_key="mock_api_key",
+    )
+
+    assert [(item.type, getattr(item, "status", None)) for item in response.output if item.type != "reasoning"] == [
+        ("message", "completed"),
+        ("code_interpreter_call", "completed"),
+        ("message", "incomplete"),
+    ], "only the text the cut stopped is incomplete"
+
+
 def _stored_streamed_claude_turn(
     respx_mock: respx.MockRouter, tools: Sequence[Mapping[str, object]], content: Sequence[Mapping[str, object]]
 ) -> Mapping[str, object]:
