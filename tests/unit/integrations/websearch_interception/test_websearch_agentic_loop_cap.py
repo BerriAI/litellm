@@ -1776,6 +1776,81 @@ async def test_bedrock_turn_at_the_cap_ends_without_an_error_when_converse_would
     assert perplexity_search.call_count == 1
 
 
+BEDROCK_INVOKE_URL: Final = r"^https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.+/invoke$"
+BEDROCK_INVOKE_CLAUDE: Final = "bedrock/invoke/anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+def _invoke_claude_reply_calling_any_tool_it_may(request: httpx.Request) -> httpx.Response:
+    body: Final = json.loads(request.content)
+    tool_names: Final = [tool["name"] for tool in body.get("tools") or []]
+    callable_names: Final = [] if (body.get("tool_choice") or {}).get("type") == "none" else tool_names
+    called_name: Final = (
+        INTERNAL_TOOL_NAME if INTERNAL_TOOL_NAME in callable_names else next(iter(callable_names), None)
+    )
+    tool_call: Final = {
+        "type": "tool_use",
+        "id": f"toolu_{len(body['messages'])}",
+        "name": called_name,
+        "input": {"query": "world cup winner"},
+    }
+    return httpx.Response(
+        200,
+        json={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [{"type": "text", "text": WORLD_CUP_ANSWER} if called_name is None else tool_call],
+            "stop_reason": "end_turn" if called_name is None else "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5},
+        },
+    )
+
+
+async def _invoke_claude_chat_tool_calls_and_answer() -> tuple[list[str], str]:
+    response: Final = await litellm.acompletion(
+        model=BEDROCK_INVOKE_CLAUDE,
+        messages=[{"role": "user", "content": WORLD_CUP_QUESTION}],
+        tools=[{"type": "web_search"}],
+        max_agentic_loops=1,
+    )
+    message: Final = response.choices[0].message
+    return [call.function.name for call in message.tool_calls or []], message.content or ""
+
+
+async def _invoke_claude_responses_tool_calls_and_answer() -> tuple[list[str], str]:
+    response: Final = await litellm.aresponses(
+        model=BEDROCK_INVOKE_CLAUDE, input=WORLD_CUP_QUESTION, tools=[{"type": "web_search"}], max_agentic_loops=1
+    )
+    return [item.name for item in response.output if item.type == "function_call"], response.output_text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ask_invoke_claude",
+    [_invoke_claude_chat_tool_calls_and_answer, _invoke_claude_responses_tool_calls_and_answer],
+    ids=["chat", "responses"],
+)
+async def test_bedrock_invoke_claude_turn_at_the_agentic_loop_cap_never_hands_the_client_a_tool_it_did_not_declare(
+    ask_invoke_claude: Callable[[], Awaitable[tuple[list[str], str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    perplexity_search: respx.Route,
+):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(url__regex=BEDROCK_INVOKE_URL).mock(side_effect=_invoke_claude_reply_calling_any_tool_it_may)
+
+    tool_calls, answer = await ask_invoke_claude()
+
+    assert tool_calls == []
+    assert answer == WORLD_CUP_ANSWER
+    assert perplexity_search.call_count == 1
+
+
 def _chat_function_tool(name: str) -> dict[str, object]:
     return {"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}
 

@@ -247,8 +247,8 @@ the interceptor answers that search with a `max_uses_exceeded` result and makes 
 search tool, so the turn ends with an answer built from the results it already has. A `tool_choice` that forces
 some tool (`"required"`, `{"type": "any"}`, or `allowed_tools` in required mode) is relaxed to auto on that call,
 so the model is never pushed into a client tool instead of answering. A choice that names one client tool stays.
-Bedrock has no `tool_choice: none`, so when no client tool is left its last call carries no tools and no
-`tool_choice` at all.
+Bedrock Converse has no `tool_choice: none`, so when no client tool is left its last call carries no tools and no
+`tool_choice` at all. Claude on Bedrock Invoke does take `tool_choice: none` and keeps it.
 
 Every other case ends the turn at the ceiling. That covers the providers not listed above and a last call that
 still asks for a search. The client gets the last response back with the

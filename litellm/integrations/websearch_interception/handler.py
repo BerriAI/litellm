@@ -313,8 +313,6 @@ _PROVIDERS_VERIFIED_TO_ANSWER_CHAT_WITHOUT_SEARCH: Final = _PROVIDERS_VERIFIED_T
     {LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
 )
 
-_PROVIDERS_WITHOUT_TOOL_CHOICE_NONE: Final = frozenset({LlmProviders.BEDROCK.value})
-
 _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS: Final = frozenset(
     {LlmProviders.OPENAI.value, LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
 )
@@ -569,10 +567,16 @@ def _searches_through_web_search_options_on_the_responses_api(
     ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider)
 
 
-def _bedrock_rejects_hosted_web_search(model: str, custom_llm_provider: str) -> bool:
+def _is_bedrock_invoke_claude(model: str, custom_llm_provider: str) -> bool:
     resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
     return provider == LlmProviders.BEDROCK.value and isinstance(
         get_bedrock_chat_config(resolved_model), AmazonAnthropicClaudeConfig
+    )
+
+
+def _accepts_tool_choice_none(model: str, custom_llm_provider: object) -> bool:
+    return custom_llm_provider != LlmProviders.BEDROCK.value or _is_bedrock_invoke_claude(
+        model, LlmProviders.BEDROCK.value
     )
 
 
@@ -607,7 +611,7 @@ def _needs_interception_to_search_through_web_search_options(
         or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
     ):
         return False
-    return _bedrock_rejects_hosted_web_search(model, custom_llm_provider) or not _model_accepts_param(
+    return _is_bedrock_invoke_claude(model, custom_llm_provider) or not _model_accepts_param(
         "web_search_options", kwargs, model, custom_llm_provider
     )
 
@@ -777,18 +781,13 @@ class WebSearchInterceptionLogger(CustomLogger):
         is_search_tool: Callable[[Mapping[str, object]], bool],
         no_tools_choice: str | Mapping[str, str],
         auto_choice: str | Mapping[str, str],
-        custom_llm_provider: object,
+        accepts_no_tools_choice: bool,
     ) -> Mapping[str, object]:
         remaining_tools: Final = _tools_without_search(tools, is_search_tool)
         remaining_choice: Final = allowed_tools_tool_choice_without(tool_choice, is_search_tool)
         if not remaining_tools or remaining_choice == "none":
             return MappingProxyType(
-                {
-                    "tools": None,
-                    "tool_choice": None
-                    if custom_llm_provider in _PROVIDERS_WITHOUT_TOOL_CHOICE_NONE
-                    else no_tools_choice,
-                }
+                {"tools": None, "tool_choice": no_tools_choice if accepts_no_tools_choice else None}
             )
         return MappingProxyType(
             {
@@ -1808,7 +1807,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                         is_web_search_tool_responses,
                         "none",
                         "auto",
-                        call_kwargs.get("custom_llm_provider"),
+                        _accepts_tool_choice_none(full_model_name, call_kwargs.get("custom_llm_provider")),
                     ),
                 }
                 if capped
@@ -2006,7 +2005,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                         is_web_search_tool,
                         {"type": "none"},
                         {"type": "auto"},
-                        call_kwargs.get("custom_llm_provider"),
+                        _accepts_tool_choice_none(full_model_name, call_kwargs.get("custom_llm_provider")),
                     ),
                 }
                 if capped
@@ -2544,7 +2543,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                     is_web_search_tool_chat_completion,
                     "none",
                     "auto",
-                    kwargs.get("custom_llm_provider"),
+                    _accepts_tool_choice_none(full_model_name, kwargs.get("custom_llm_provider")),
                 )
             )
             if capped
