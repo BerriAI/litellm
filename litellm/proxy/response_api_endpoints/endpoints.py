@@ -72,12 +72,17 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
     get_team_object,
+    missing_user_param_error,
     requests_guardrail_modification,
     require_guardrail_modification_permission,
 )
-from litellm.proxy.auth.auth_utils import carries_client_side_overrides
+from litellm.proxy.auth.auth_exception_handler import (
+    _as_proxy_exception,  # pyright: ignore[reportPrivateUsage]  # one auth-failure mapping, shared with user_api_key_auth
+)
+from litellm.proxy.auth.auth_utils import carries_client_side_overrides, route_in_additonal_public_routes
 from litellm.proxy.auth.user_api_key_auth import (
     UserAPIKeyAuth,
+    is_no_auth_dev_mode,
     user_api_key_auth,
     user_api_key_auth_websocket,
 )
@@ -2347,12 +2352,34 @@ def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, objec
     return MappingProxyType({key: value for key, value in hints.items() if value is not None})
 
 
+_RESPONSES_WS_ROUTE: Final = "/v1/responses"
+
+
 def _responses_ws_failure_frame(failure: Exception) -> str:
     if isinstance(failure, EndpointNotSupportedByModelError):
         return responses_ws_error_frame(400, "invalid_request_error", failure.message.split("\n\n", 1)[0])
     proxy_exception: Final = handle_exception_on_proxy(failure)
     status: Final = int(proxy_exception.code) if str(proxy_exception.code).isdigit() else 500
     return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
+
+
+def _responses_ws_skips_common_checks() -> bool:
+    from litellm.proxy.proxy_server import master_key, user_custom_auth
+
+    general_settings: Final = _proxy_general_settings()
+    return is_no_auth_dev_mode(master_key, general_settings) or (
+        user_custom_auth is not None and not general_settings.get("custom_auth_run_common_checks", False)
+    )
+
+
+def _frame_user_refusal(route: str, frame_fields: Mapping[str, object]) -> ProxyException | None:
+    if route_in_additonal_public_routes(current_route=route) or _responses_ws_skips_common_checks():
+        return None
+    missing_user: Final = missing_user_param_error(_proxy_general_settings(), frame_fields)
+    return None if missing_user is None else _as_proxy_exception(missing_user)
+
+
+_versioned_route_user_refusal: Final = partial(_frame_user_refusal, _RESPONSES_WS_ROUTE)
 
 
 async def _enforce_responses_ws_first_frame_model_auth(
@@ -2365,22 +2392,11 @@ async def _enforce_responses_ws_first_frame_model_auth(
         enforce_key_and_fallback_model_access,
         run_centralized_common_checks,
     )
-    from litellm.proxy.proxy_server import (
-        general_settings,
-        llm_model_list,
-        master_key,
-        user_custom_auth,
-    )
+    from litellm.proxy.proxy_server import llm_model_list
 
     request_data: Final[dict[str, object]] = {"model": model}
-    route: Final = request.scope.get("path") or "/v1/responses"
-    if master_key is None and not (
-        general_settings.get("enable_jwt_auth", False)
-        or general_settings.get("enable_oauth2_auth", False)
-        or general_settings.get("enable_oauth2_proxy_auth", False)
-    ):
-        return
-    if user_custom_auth is not None and not general_settings.get("custom_auth_run_common_checks", False):
+    route: Final = request.scope.get("path") or _RESPONSES_WS_ROUTE
+    if _responses_ws_skips_common_checks():
         return
     await enforce_key_and_fallback_model_access(
         valid_token=user_api_key_dict,
@@ -2395,6 +2411,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
         request=request,
         request_data=request_data,
         route=route,
+        defer_user_param_check=True,
     )
 
 
@@ -2499,6 +2516,7 @@ def _responses_ws_frame_guard(
     refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_vector_stores_the_key_may_not_use
     ),
+    user_refusal: Callable[[Mapping[str, object]], Exception | None] = _versioned_route_user_refusal,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
@@ -2570,6 +2588,9 @@ def _responses_ws_frame_guard(
             },
             is_streaming=True,
         )
+        missing_user: Final = user_refusal(body)
+        if missing_user is not None:
+            raise await rejection(missing_user, failure_row(turn_data, started_at)) from missing_user
         try:
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
@@ -3034,6 +3055,8 @@ async def _responses_websocket_session(
         return
 
     proxy_logging_obj.leave_responses_websocket_reservation_to_close()
+    socket_path: Final = websocket.scope.get("path")
+    socket_route: Final = socket_path if isinstance(socket_path, str) and socket_path else _RESPONSES_WS_ROUTE
     refused_turns: Final = _RefusedTurns()
     unfinished_turn: Final = asyncio.Event()
     relay_crashed: Final = asyncio.Event()
@@ -3042,7 +3065,11 @@ async def _responses_websocket_session(
         **_socket_trace_id(data),
         user_api_key_dict=user_api_key_dict,
         responses_ws_frame_guard=_responses_ws_frame_guard(
-            data, user_api_key_dict, proxy_logging_obj, refused_turns.add
+            data,
+            user_api_key_dict,
+            proxy_logging_obj,
+            refused_turns.add,
+            user_refusal=partial(_frame_user_refusal, socket_route),
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
         **_routing_hints_from_first_ws_frame(first_message),

@@ -25,6 +25,7 @@ import respx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from httpx import Response
+from pydantic import TypeAdapter
 from starlette.datastructures import URL
 
 import litellm
@@ -3104,6 +3105,14 @@ def _key() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(api_key="hashed")
 
 
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+
+
+def _response_create_body(frame: Mapping[str, object]) -> Mapping[str, object]:
+    nested: Final = frame.get("response")
+    return _JSON_OBJECT.validate_python(nested) if isinstance(nested, dict) else frame
+
+
 class TestResponsesWSFirstFrameModelAuth:
     @pytest.mark.parametrize("query_model", [None, "gpt-6.1-sol"])
     @pytest.mark.parametrize("nested", [False, True])
@@ -3210,6 +3219,209 @@ class TestResponsesWSFirstFrameModelAuth:
             response: Final = ResponseCompletedEvent.model_validate_json(websocket.receive_text())
 
         assert ResponsesAPIRequestUtils.get_model_id_from_response_id(response.response.id) == deployment_id
+
+    @pytest.mark.parametrize("query_model", [None, "ws-user-model"])
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("opening_user", ["end-user-a", None])
+    def test_enforce_user_param_holds_every_turn_frame_to_user_and_refuses_it_like_http(
+        self, monkeypatch: pytest.MonkeyPatch, query_model: str | None, nested: bool, opening_user: str | None
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+        model: Final = "ws-user-model"
+        router: Final = litellm.Router(
+            model_list=[
+                {
+                    "model_name": model,
+                    "litellm_params": {"model": "openai/gpt-6.1-sol", "api_key": "fixture-key"},
+                }
+            ],
+            num_retries=0,
+        )
+        completed: Final = json.dumps(
+            {
+                "type": "response.completed",
+                "sequence_number": 1,
+                "response": ResponsesAPIResponse(
+                    id="resp_user",
+                    object="response",
+                    created_at=1,
+                    status="completed",
+                    model=model,
+                    output=[],
+                    parallel_tool_calls=True,
+                    tool_choice="auto",
+                    tools=[],
+                ).model_dump(mode="json"),
+            }
+        )
+        forwarded: Final[list[dict[str, object]]] = []
+
+        def provider_connect(*_args: object, **_kwargs: object) -> MagicMock:
+            replies: Final[asyncio.Queue[str]] = asyncio.Queue()
+
+            async def send(message: str) -> None:
+                forwarded.append(json.loads(message))
+                await replies.put(completed)
+
+            async def receive(**_kwargs: object) -> str:
+                return await replies.get()
+
+            peer: Final = MagicMock()
+            peer.send = AsyncMock(side_effect=send)
+            peer.recv = AsyncMock(side_effect=receive)
+            peer.close = AsyncMock()
+            connection: Final = MagicMock()
+            connection.__aenter__ = AsyncMock(return_value=peer)
+            connection.__aexit__ = AsyncMock(return_value=None)
+            return connection
+
+        def frame(text: str, user: str | None, frame_model: str = model) -> dict[str, object]:
+            body: Final = {"model": frame_model, "input": text, **({"user": user} if user is not None else {})}
+            return {"type": "response.create", "response": body} if nested else {"type": "response.create", **body}
+
+        monkeypatch.setattr(ps, "llm_router", router)
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+        monkeypatch.setattr(ps, "general_settings", {"enforce_user_param": True})
+        monkeypatch.setattr("websockets.connect", provider_connect)
+        client: Final = TestClient(app)
+        http_refusal: Final = client.post(
+            "/v1/responses", headers={"Authorization": f"Bearer {MASTER_KEY}"}, json={"model": model, "input": "hi"}
+        )
+        monkeypatch.setitem(
+            app.dependency_overrides, user_api_key_auth_websocket, lambda: UserAPIKeyAuth(api_key=MASTER_KEY)
+        )
+        path: Final = "/v1/responses" + (f"?model={query_model}" if query_model is not None else "")
+        with client.websocket_connect(path) as websocket:
+            websocket.send_json(frame("opening", opening_user))
+            opening: Final = websocket.receive_json()
+            websocket.send_json(frame("no user", None))
+            refused: Final = websocket.receive_json()
+            websocket.send_json(frame("other model, no user", None, frame_model="another-model"))
+            refused_other_model: Final = websocket.receive_json()
+            websocket.send_json({**frame("user beside the body", None), "user": "end-user-c"})
+            refused_beside_body: Final = websocket.receive_json() if nested else None
+            websocket.send_json(frame("last", "end-user-b"))
+            last: Final = websocket.receive_json()
+
+        http_error: Final = (http_refusal.status_code, http_refusal.json()["error"]["message"])
+        assert http_error[0] == 401
+        nested_refusals: Final = (refused_beside_body,) if refused_beside_body is not None else ()
+        for refusal in (refused, refused_other_model, *nested_refusals, *(() if opening_user else (opening,))):
+            assert (refusal["type"], refusal["status"], refusal["error"]["message"]) == ("error", *http_error)
+        assert last["type"] == "response.completed"
+        assert opening["type"] == ("response.completed" if opening_user else "error")
+        assert [_response_create_body(sent)["input"] for sent in forwarded] == [
+            *(("opening",) if opening_user else ()),
+            *(() if nested else ("user beside the body",)),
+            "last",
+        ]
+
+    @pytest.mark.parametrize(("path", "answered"), [("/responses", True), ("/v1/responses", False)])
+    def test_turn_without_user_is_answered_only_on_the_socket_route_the_operator_made_public(
+        self, monkeypatch: pytest.MonkeyPatch, path: str, answered: bool
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+        from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket
+
+        model: Final = "ws-user-model"
+        router: Final = litellm.Router(
+            model_list=[{"model_name": model, "litellm_params": {"model": "openai/gpt-6.1-sol", "api_key": "fixture-key"}}],
+            num_retries=0,
+        )
+        completed: Final = json.dumps(
+            {
+                "type": "response.completed",
+                "sequence_number": 1,
+                "response": ResponsesAPIResponse(
+                    id="resp_public",
+                    object="response",
+                    created_at=1,
+                    status="completed",
+                    model=model,
+                    output=[],
+                    parallel_tool_calls=True,
+                    tool_choice="auto",
+                    tools=[],
+                ).model_dump(mode="json"),
+            }
+        )
+
+        def provider_connect(*_args: object, **_kwargs: object) -> MagicMock:
+            replies: Final[asyncio.Queue[str]] = asyncio.Queue()
+
+            async def send(_message: str) -> None:
+                await replies.put(completed)
+
+            async def receive(**_kwargs: object) -> str:
+                return await replies.get()
+
+            peer: Final = MagicMock()
+            peer.send = AsyncMock(side_effect=send)
+            peer.recv = AsyncMock(side_effect=receive)
+            peer.close = AsyncMock()
+            connection: Final = MagicMock()
+            connection.__aenter__ = AsyncMock(return_value=peer)
+            connection.__aexit__ = AsyncMock(return_value=None)
+            return connection
+
+        monkeypatch.setattr(ps, "llm_router", router)
+        monkeypatch.setattr(ps, "master_key", MASTER_KEY)
+        monkeypatch.setattr(ps, "premium_user", True)
+        monkeypatch.setattr(ps, "general_settings", {"enforce_user_param": True, "public_routes": ["/responses"]})
+        monkeypatch.setattr("websockets.connect", provider_connect)
+        monkeypatch.setitem(
+            app.dependency_overrides, user_api_key_auth_websocket, lambda: UserAPIKeyAuth(api_key=MASTER_KEY)
+        )
+        with TestClient(app).websocket_connect(f"{path}?model={model}") as websocket:
+            websocket.send_json({"type": "response.create", "model": model, "input": "no user"})
+            reply: Final = websocket.receive_json()
+
+        assert (reply["type"], reply.get("status")) == (
+            ("response.completed", None) if answered else ("error", 401)
+        )
+
+    @pytest.mark.parametrize(
+        ("master_key", "general_settings", "user_custom_auth", "route", "refused"),
+        [
+            (None, {"enforce_user_param": True}, None, "/v1/responses", False),
+            (MASTER_KEY, {"enforce_user_param": True}, AsyncMock(), "/v1/responses", False),
+            (MASTER_KEY, {"enforce_user_param": False}, None, "/v1/responses", False),
+            (MASTER_KEY, {"enforce_user_param": True, "public_routes": ["/v1/responses"]}, None, "/v1/responses", False),
+            (MASTER_KEY, {"enforce_user_param": True, "public_routes": ["/responses"]}, None, "/responses", False),
+            (MASTER_KEY, {"enforce_user_param": True, "public_routes": ["/responses"]}, None, "/v1/responses", True),
+        ],
+        ids=[
+            "no-auth-dev-mode",
+            "custom-auth-without-common-checks",
+            "not-enforced",
+            "public-route",
+            "public-unversioned-route",
+            "other-route-public",
+        ],
+    )
+    def test_turn_frame_user_check_skips_exactly_where_http_skips(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        master_key: str | None,
+        general_settings: dict[str, object],
+        user_custom_auth: AsyncMock | None,
+        route: str,
+        refused: bool,
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+        from litellm.proxy.response_api_endpoints.endpoints import _frame_user_refusal
+
+        monkeypatch.setattr(ps, "master_key", master_key)
+        monkeypatch.setattr(ps, "general_settings", general_settings)
+        monkeypatch.setattr(ps, "user_custom_auth", user_custom_auth)
+        monkeypatch.setattr(ps, "premium_user", True)
+
+        refusal: Final = _frame_user_refusal(route, {"type": "response.create", "input": "hi"})
+
+        assert (refusal is not None) is refused
+        assert refusal is None or refusal.code == "401"
 
     @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):
@@ -5831,6 +6043,7 @@ class TestResponsesWSFirstFrameModelAuth:
             request=request,
             request_data={"model": "gpt-4o-mini"},
             route="/v1/responses",
+            defer_user_param_check=True,
         )
 
     @pytest.mark.asyncio
