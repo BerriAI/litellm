@@ -806,10 +806,17 @@ def _is_pdf_block(block: Mapping[str, object]) -> bool:
 
 
 def _cohere_data_uri_media_scope(model: str, custom_llm_provider: str, value: object) -> _DataUriMediaScope:
-    from litellm.llms.cohere.embed.transformation import sends_cohere_inputs
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_base64_data_uri
+    from litellm.llms.cohere.embed.transformation import is_cohere_embedding_image, sends_cohere_inputs
 
     items: Final = (value,) if isinstance(value, str) else value if isinstance(value, Sequence) else ()
-    return "per_item" if sends_cohere_inputs(model, items, custom_llm_provider) else "whole_batch"
+    data_uris: Final = (item for item in items if isinstance(item, str) and is_base64_data_uri(item))
+    every_data_uri_is_an_image: Final = all(map(is_cohere_embedding_image, data_uris))
+    return (
+        "per_item"
+        if every_data_uri_is_an_image and sends_cohere_inputs(model, items, custom_llm_provider)
+        else "whole_batch"
+    )
 
 
 def _bedrock_base_model(resolved_model: str) -> str:
