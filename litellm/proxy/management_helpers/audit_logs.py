@@ -412,7 +412,7 @@ class _AuditWriteQueue:
 
     def __init__(self) -> None:
         self._entries: Final[deque[_QueuedAuditWrite]] = deque()  # mutable-ok: writes join and leave as they are stored
-        self._last_insert_can_be_retried = False  # mutable-ok: follows the outcome of each insert
+        self._last_insert_can_be_retried = False
 
     def add(self, entry: _QueuedAuditWrite) -> None:
         self._entries.append(entry)
