@@ -110,6 +110,7 @@ from litellm.proxy.common_request_processing import (
     should_return_raw_model_name,
     sse_error_payload,
     ttft_keepalive_interval,
+    refuse_s3_media_the_key_may_not_read,
 )
 from litellm.proxy.common_utils.callback_utils import add_guardrail_to_applied_guardrails_header
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
@@ -358,6 +359,7 @@ def _gemini_camel_case_image(uri: str) -> dict[str, object]:
     return {"contents": [{"role": "user", "parts": [{"fileData": {"mimeType": "image/png", "fileUri": uri}}]}]}
 
 
+_UNLISTED_QUERY_IMAGE: Final = {"type": "url", "url": "s3://other-bucket/red.jpg"}
 _S3MediaRoute: TypeAlias = Literal["acompletion", "aresponses", "anthropic_messages", "agenerate_content"]
 _GEMINI_GENERATE_CONTENT_PATH: Final = "/v1beta/models/nova:generateContent"
 _S3_MEDIA_SURFACES: Final = (
@@ -1250,19 +1252,68 @@ class TestProxyBaseLLMRequestProcessing:
         assert refused.value.detail.count(_S3_OBJECT) == 1
 
     @pytest.mark.asyncio
-    async def test_a_query_image_field_a_chat_request_never_reads_is_not_refused(self) -> None:
+    @pytest.mark.parametrize("where", ["top-level", "metadata"])
+    async def test_a_query_image_field_a_chat_request_never_reads_is_not_refused(self, where: str) -> None:
+        query_image: Final = {"type": "url", "url": "s3://other-bucket/cat.png"}
         response: Final = await _send_s3_media(
             "acompletion",
             "/v1/chat/completions",
             {
                 "messages": [{"role": "user", "content": "hi"}],
-                "metadata": {"query_image": {"type": "url", "url": "s3://other-bucket/cat.png"}},
+                **({"query_image": query_image} if where == "top-level" else {"metadata": {"query_image": query_image}}),
             },
             LitellmUserRoles.INTERNAL_USER,
             {},
         )
 
         assert "a cat" in str(response)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            pytest.param({"query_image": _UNLISTED_QUERY_IMAGE}, id="top-level"),
+            pytest.param({"extra_body": {"query_image": _UNLISTED_QUERY_IMAGE}}, id="extra-body"),
+            pytest.param(
+                {"router_settings_override": {"fallbacks": [{"model": "kb", "query_image": _UNLISTED_QUERY_IMAGE}]}},
+                id="router-settings-override-fallback-target",
+            ),
+            pytest.param(
+                {
+                    "router_settings_override": {
+                        "fallbacks": [{"model": "kb", "extra_body": {"query_image": _UNLISTED_QUERY_IMAGE}}]
+                    }
+                },
+                id="router-settings-override-fallback-target-extra-body",
+            ),
+            pytest.param({"fallbacks": [{"model": "kb", "query_image": _UNLISTED_QUERY_IMAGE}]}, id="fallback-target"),
+            pytest.param(
+                {"user_config": {"default_litellm_params": {"query_image": _UNLISTED_QUERY_IMAGE}}},
+                id="user-config-defaults",
+            ),
+            pytest.param(
+                {"user_config": {"model_list": [{"litellm_params": {"query_image": _UNLISTED_QUERY_IMAGE}}]}},
+                id="user-config-deployment",
+            ),
+            pytest.param({"litellm_params": {"query_image": _UNLISTED_QUERY_IMAGE}}, id="litellm-params"),
+        ],
+    )
+    async def test_a_search_refuses_an_unlisted_s3_query_image_from_every_source_of_its_params(
+        self, body: dict[str, object]
+    ) -> None:
+        caller: Final = ProxyUserAPIKeyAuth(api_key="sk-test", user_id="user-a", user_role=LitellmUserRoles.INTERNAL_USER)
+        admin: Final = ProxyUserAPIKeyAuth(api_key="sk-admin", user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+        search: Final = {"query": "", **body}
+
+        with pytest.raises(HTTPException) as refused:
+            await refuse_s3_media_the_key_may_not_read(search, caller, {}, None, searches_by_query_image=True)
+        await refuse_s3_media_the_key_may_not_read(search, admin, {}, None, searches_by_query_image=True)
+        await refuse_s3_media_the_key_may_not_read(
+            search, caller, {"allowed_client_side_s3_buckets": ["other-bucket"]}, None, searches_by_query_image=True
+        )
+
+        assert refused.value.status_code == status.HTTP_403_FORBIDDEN
+        assert _UNLISTED_QUERY_IMAGE["url"] in refused.value.detail
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

@@ -1103,6 +1103,15 @@ def iter_request_fallback_targets(request_body: Mapping[str, object]) -> Iterato
         yield from _iter_fallback_targets(value, 0)
 
 
+def iter_request_param_sources(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    yield request_body
+    yield from (target for target in iter_request_fallback_targets(request_body) if isinstance(target, Mapping))
+    yield from _iter_user_config_litellm_params(request_body.get("user_config"))
+    litellm_params: Final = _coerce_metadata_to_dict(request_body.get("litellm_params"))
+    if litellm_params is not None:
+        yield litellm_params
+
+
 def fallback_target_model_name(target: object) -> str | None:
     if isinstance(target, str):
         return target

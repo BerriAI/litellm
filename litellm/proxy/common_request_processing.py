@@ -192,6 +192,7 @@ from litellm.proxy.auth.auth_utils import (
     client_side_s3_bucket_check,
     get_request_route,
     is_request_body_safe,
+    iter_request_param_sources,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.bug_report_config import build_proxy_bug_report
@@ -1728,21 +1729,28 @@ def _unlisted_s3_uri_check(general_settings: Mapping[str, object]) -> Callable[[
     return partial(names_an_unlisted_s3_bucket, is_listed=client_side_s3_bucket_check(general_settings))
 
 
+def _search_query_image_uris(data: Mapping[str, object]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(chain.from_iterable(map(search_query_image_uris, iter_request_param_sources(data)))))
+
+
 async def refuse_s3_media_the_key_may_not_read(
     data: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
     general_settings: Mapping[str, object],
     managed_files: object,
+    *,
+    searches_by_query_image: bool = False,
 ) -> None:
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return
-    if not s3_media_uris(data) and not search_query_image_uris(data):
+    query_image_uris: Final = _search_query_image_uris(data) if searches_by_query_image else ()
+    if not s3_media_uris(data) and not query_image_uris:
         return
     is_unlisted: Final = _unlisted_s3_uri_check(general_settings)
     readable_file_ids: Final = await _unified_file_ids_the_key_may_read(
         data, user_api_key_dict, managed_files, lambda uri: is_managed_s3_uri(uri) or is_unlisted(uri)
     )
-    s3_uris: Final = tuple(dict.fromkeys((*s3_media_uris(data, readable_file_ids), *search_query_image_uris(data))))
+    s3_uris: Final = tuple(dict.fromkeys((*s3_media_uris(data, readable_file_ids), *query_image_uris)))
     managed_uris: Final = tuple(filter(is_managed_s3_uri, s3_uris))
     if managed_uris:
         raise HTTPException(
@@ -4038,6 +4046,7 @@ class ProxyBaseLLMRequestProcessing:
                 user_api_key_dict,
                 _REQUEST_FIELDS.validate_python(general_settings),
                 proxy_logging_obj.get_proxy_hook("managed_files"),
+                searches_by_query_image=route_type == "avector_store_search",
             )
         self.data = await add_litellm_data_to_request(
             data=self.data,
