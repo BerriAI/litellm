@@ -267,7 +267,8 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
         except StopAsyncIteration:
             raise
         except Exception as error:
-            self.finished = True
+            if isinstance(error, httpx.HTTPError):
+                self.finished = True
             _ = self._with_deployment_debug_info(error)
             raise
 

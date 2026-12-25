@@ -15,6 +15,7 @@ from typing import Final
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -453,6 +454,31 @@ async def test_pending_stream_success_log_survives_gc_and_is_awaited_by_shutdown
         await drain_logging_tasks()
 
 
+def _routed_interactions_logging_obj() -> LitellmLogging:
+    logging_obj: Final = LitellmLogging(
+        model="gemini/gemini-3.8-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="ainteraction",
+        start_time=datetime(2026, 10, 9, 12, 0, 0),
+        litellm_call_id="interactions-cut",
+        function_id="interactions-cut",
+    )
+    logging_obj.update_environment_variables(
+        model="gemini/gemini-3.8-flash",
+        user="",
+        optional_params={},
+        litellm_params={
+            "litellm_metadata": {
+                "api_base": "https://relay.example/gemini",
+                "model_group": "interactions-alias",
+                "deployment": "gemini/gemini-3.8-flash",
+            }
+        },
+    )
+    return logging_obj
+
+
 class _CutStream(httpx.AsyncByteStream):
     def __init__(self, events: tuple[dict[str, object], ...], cut: Exception) -> None:
         self.events: Final = events
@@ -478,27 +504,7 @@ async def test_a_stream_cut_mid_way_raises_its_own_error_naming_the_deployment(
     make_cut: Callable[[], Exception],
 ) -> None:
     cut: Final = make_cut()
-    logging_obj: Final = LitellmLogging(
-        model="gemini/gemini-3.8-flash",
-        messages=[{"role": "user", "content": "hi"}],
-        stream=True,
-        call_type="ainteraction",
-        start_time=datetime(2026, 10, 9, 12, 0, 0),
-        litellm_call_id="interactions-cut",
-        function_id="interactions-cut",
-    )
-    logging_obj.update_environment_variables(
-        model="gemini/gemini-3.8-flash",
-        user="",
-        optional_params={},
-        litellm_params={
-            "litellm_metadata": {
-                "api_base": "https://relay.example/gemini",
-                "model_group": "interactions-alias",
-                "deployment": "gemini/gemini-3.8-flash",
-            }
-        },
-    )
+    logging_obj: Final = _routed_interactions_logging_obj()
     delta: Final = {"event_type": "step.delta", "id": "interaction-1", "delta": {"type": "text", "text": "Hel"}}
     iterator: Final = InteractionsAPIStreamingIterator(
         response=httpx.Response(200, stream=_CutStream((delta,), cut)),
@@ -519,3 +525,23 @@ async def test_a_stream_cut_mid_way_raises_its_own_error_naming_the_deployment(
     assert "API Base: `https://relay.example/gemini`" in debug_info
     assert "model_group: `interactions-alias`" in debug_info
     assert "deployment: `gemini/gemini-3.8-flash`" in debug_info
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_event_mid_stream_raises_and_the_next_event_still_arrives() -> None:
+    delta: Final = {"event_type": "step.delta", "id": "interaction-1", "delta": {"type": "text", "text": "Hel"}}
+    body: Final = f"data: {json.dumps({'event_type': 5})}\n\ndata: {json.dumps(delta)}\n\n".encode()
+    iterator: Final = InteractionsAPIStreamingIterator(
+        response=httpx.Response(200, content=body),
+        model="gemini/gemini-3.8-flash",
+        interactions_api_config=GoogleAIStudioInteractionsConfig(),
+        logging_obj=_routed_interactions_logging_obj(),
+        custom_llm_provider="gemini",
+    )
+
+    with pytest.raises(ValidationError):
+        _ = await iterator.__anext__()
+    after: Final = await iterator.__anext__()
+
+    assert after.delta == delta["delta"]
+

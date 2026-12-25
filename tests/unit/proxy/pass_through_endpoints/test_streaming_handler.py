@@ -703,9 +703,9 @@ class _CutUpstreamStream(httpx.AsyncByteStream):
         raise httpx.ReadError("Response payload is not completed")
 
 
-def _cut_stream_logging_obj(metadata: Mapping[str, object]) -> LiteLLMLoggingObj:
+def _cut_stream_logging_obj(metadata: Mapping[str, object], model: str = "unknown") -> LiteLLMLoggingObj:
     logging_obj: Final = LiteLLMLoggingObj(
-        model="unknown",
+        model=model,
         messages=[],
         stream=True,
         call_type="pass_through_endpoint",
@@ -714,7 +714,7 @@ def _cut_stream_logging_obj(metadata: Mapping[str, object]) -> LiteLLMLoggingObj
         function_id="cut-stream",
     )
     logging_obj.update_environment_variables(
-        model="unknown",
+        model=model,
         user="unknown",
         optional_params={},
         litellm_params={"metadata": dict(metadata)},
@@ -725,12 +725,15 @@ def _cut_stream_logging_obj(metadata: Mapping[str, object]) -> LiteLLMLoggingObj
 
 
 async def _relay_cut_stream(
-    metadata: Mapping[str, object], url_route: str, on_upstream_error: Callable[[Exception], object] | None = None
+    metadata: Mapping[str, object],
+    url_route: str,
+    on_upstream_error: Callable[[Exception], object] | None = None,
+    model: str = "unknown",
 ) -> httpx.ReadError:
     stream: Final = PassThroughStreamingHandler.chunk_processor(
         response=httpx.Response(200, stream=_CutUpstreamStream()),
         request_body={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
-        litellm_logging_obj=_cut_stream_logging_obj(metadata),
+        litellm_logging_obj=_cut_stream_logging_obj(metadata, model),
         endpoint_type=EndpointType.GEMINI,
         start_time=datetime(2026, 1, 1),
         passthrough_success_handler_obj=PassThroughEndpointLogging(),
@@ -783,3 +786,27 @@ async def test_a_pass_through_stream_cut_keeps_the_details_its_own_upstream_erro
     assert isinstance(debug_info, str)
     assert "API Base: `https://relay.example/anthropic`" in debug_info
     assert GEMINI_STREAM_URL not in debug_info
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("logged_model", "model_line", "keeps_model_group"),
+    [
+        ("claude-haiku-5-5", "Model: claude-haiku-5-5\n", True),
+        ("free text <with> spaces", "Model: gemini-3.8-flash\n", False),
+    ],
+    ids=["model-id", "free-text"],
+)
+async def test_a_pass_through_stream_cut_alert_names_only_well_formed_model_names(
+    logged_model: str, model_line: str, keeps_model_group: bool
+) -> None:
+    error: Final = await _relay_cut_stream(
+        {**CALLER_METADATA, "model_group": logged_model}, GEMINI_STREAM_URL, model=logged_model
+    )
+
+    debug_info: Final = getattr(error, "litellm_debug_info", None)
+    assert isinstance(debug_info, str)
+    assert model_line in debug_info
+    assert (f"model_group: `{logged_model}`" in debug_info) is keeps_model_group
+    assert "<with>" not in debug_info
+
