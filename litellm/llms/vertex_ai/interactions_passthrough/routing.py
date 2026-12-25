@@ -79,9 +79,12 @@ async def _select_deployment(model: str, router: Router, call_id: str, team_id: 
 
 def _pinned_deployment(route: InteractionRoute, model: str, router: Router, team_id: str | None) -> _Deployment | None:
     registry: Final = router.registry()
+    deployments: Final = registry.deployments(
+        model, source="routable", request={"metadata": {"user_api_key_team_id": team_id}}, call_type="pass_through"
+    )
     candidates: Final = tuple(
         target
-        for row in registry.deployments(model, team_id=team_id) or ()
+        for row in deployments
         if registry.includes(row, team_id=team_id) and (target := _vertex_deployment(row)) is not None
     )
     for candidate in candidates:
