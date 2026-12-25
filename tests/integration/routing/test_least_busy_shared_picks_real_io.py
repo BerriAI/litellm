@@ -5,7 +5,7 @@ import subprocess
 import threading
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Final
 
@@ -16,11 +16,16 @@ from integration._support.process import stop_child
 from integration._support.redis_process import OwnedRedis, owned_redis
 from integration._support.wire import Reply, Request, wire_server
 from redis import Redis
+from redis.crc import key_slot
+from redis.exceptions import ResponseError
 
 import litellm
 from litellm import Router
+from litellm.caching.caching import DualCache
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
+from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
 from litellm.router_strategy.least_busy_picks import Candidate, RedisPicks, reservations_key
 
 pytestmark = pytest.mark.timeout(240)
@@ -218,6 +223,76 @@ def test_on_a_cluster_counters_in_other_slots_count_and_a_started_pick_lingers_i
 
     assert picks.pick(_IDLE, counters, "") == 1
     assert eventually(lambda: picks.pick(_IDLE, counters, ""), lambda index: index == 0) == 0
+
+
+class OneEndpointShardedRedis(RedisCache):
+    """A sharded database behind one endpoint: it answers MGET across slots like one Redis but refuses
+    a script whose keys sit in more than one slot, as Redis Software does with clustering on."""
+
+    def run_sync_script(self, script: str, keys: Sequence[str], args: Sequence[str | int]) -> object:
+        _refuse_keys_across_slots(keys)
+        return super().run_sync_script(script, keys, args)
+
+    def async_register_script(self, script: str) -> Callable[..., Awaitable[object]]:
+        run: Final = super().async_register_script(script)
+
+        async def checked(
+            keys: Sequence[str], args: Sequence[str | bytes | int | float], client: object = None
+        ) -> object:
+            _refuse_keys_across_slots(keys)
+            return await run(keys, args, client)
+
+        return checked
+
+
+def _refuse_keys_across_slots(keys: Sequence[str]) -> None:
+    if len({key_slot(key.encode()) for key in keys}) > 1:
+        raise ResponseError("CROSSSLOT Keys in request don't hash to the same slot")
+
+
+def _worker(redis: RedisCache) -> LeastBusyLoggingHandler:
+    return LeastBusyLoggingHandler(router_cache=DualCache(in_memory_cache=InMemoryCache(), redis_cache=redis))
+
+
+_GROUP: Final = "least-busy-sharded"
+_DEPLOYMENTS: Final = ({"model_info": {"id": "dep-a"}}, {"model_info": {"id": "dep-b"}})
+
+
+def _started(deployment_id: str, call_id: str) -> dict[str, object]:
+    return {
+        "litellm_params": {"metadata": {"model_group": _GROUP}, "model_info": {"id": deployment_id}},
+        "litellm_call_id": call_id,
+    }
+
+
+async def test_a_sharded_server_behind_one_endpoint_still_spreads_picks_and_counts_started_calls(
+    redis_server: OwnedRedis,
+) -> None:
+    redis: Final = OneEndpointShardedRedis(host=redis_server.host, port=redis_server.port)
+    workers: Final = tuple(_worker(redis) for _ in range(4))
+
+    picks: Final = [
+        await worker.async_get_available_deployments(_GROUP, _DEPLOYMENTS, reserve=True, call_id=f"call-{index}")
+        for index, worker in enumerate(workers)
+    ]
+    assert [pick["model_info"]["id"] for pick in picks] == ["dep-a", "dep-b", "dep-a", "dep-b"]
+
+    workers[0].log_pre_api_call(model="m", messages=[], kwargs=_started("dep-a", "call-0"))
+    for index, worker in enumerate(workers[1:], 1):
+        await worker.async_log_failure_event(
+            _started(str(picks[index]["model_info"]["id"]), f"call-{index}"), None, None, None
+        )
+
+    lookup: Final = _worker(redis)
+    assert (
+        eventually(lambda: lookup.get_available_deployments(_GROUP, _DEPLOYMENTS), lambda pick: pick is _DEPLOYMENTS[1])
+        is _DEPLOYMENTS[1]
+    )
+    await workers[0].async_log_success_event(_started("dep-a", "call-0"), None, None, None)
+    assert (
+        eventually(lambda: lookup.get_available_deployments(_GROUP, _DEPLOYMENTS), lambda pick: pick is _DEPLOYMENTS[0])
+        is _DEPLOYMENTS[0]
+    )
 
 
 def _held_until_both_arrive(arrived: threading.Barrier) -> Callable[[Request], Reply]:

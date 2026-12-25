@@ -149,6 +149,20 @@ class SlowRedisPick(SharedRedisCounters):
         return self.pick(candidates, counter_keys, token)
 
 
+class ReplyNeverComes(SharedRedisCounters):
+    """Redis takes the pick and reserves it, but its reply does not arrive before the caller gives up."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reserved = asyncio.Event()
+
+    async def async_pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
+        index: Final = self.pick(candidates, counter_keys, token)
+        self.reserved.set()
+        await asyncio.Event().wait()
+        return index
+
+
 def _worker(
     shared: SharedRedisCounters | None, wall_clock: Callable[[], float] = time.time
 ) -> LeastBusyLoggingHandler:
@@ -249,6 +263,22 @@ async def test_a_started_pick_counts_once_for_other_workers_and_frees_its_deploy
     await calling.async_log_success_event(call, None, None, None)
 
     assert await picking.async_get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+@pytest.mark.asyncio
+async def test_a_pick_whose_caller_gives_up_before_redis_answers_is_freed_for_every_worker() -> None:
+    redis: Final = ReplyNeverComes()
+    giving_up, picking = _worker(redis), _worker(redis)
+    pick: Final = asyncio.ensure_future(
+        giving_up.async_get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1")
+    )
+    await redis.reserved.wait()
+
+    pick.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pick
+
+    assert picking.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
 
 
 def test_a_pick_its_request_never_started_is_freed_for_every_worker_when_the_request_ends() -> None:

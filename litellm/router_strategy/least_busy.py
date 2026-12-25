@@ -6,11 +6,11 @@ import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import chain
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeAlias
 
 from pydantic import InstanceOf, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
@@ -30,6 +30,9 @@ from litellm.router_strategy.least_busy_picks import (
     Candidate,
     RedisPicks,
     SharedPicks,
+    async_outcome,
+    in_event_loop,
+    outcome,
 )
 from litellm.types.utils import CallTypes
 
@@ -43,7 +46,6 @@ SELECTION_RESERVATION_MAX_KEYS: Final = 20_000
 _RESERVATIONS_LOCK: Final = threading.Lock()
 _PICK_RESERVES: Final[ContextVar[bool]] = ContextVar("least_busy_pick_reserves")
 _PICK_OWNER: Final[ContextVar[str | None]] = ContextVar("least_busy_pick_owner", default=None)
-_T = TypeVar("_T")
 
 
 @contextlib.contextmanager
@@ -270,21 +272,6 @@ def _least_busy_index(counts: tuple[int, ...]) -> int:
     return min(range(len(counts)), key=lambda index: counts[index])
 
 
-def _outcome(call: Callable[[], _T]) -> _T | Exception:
-    """A Redis call's answer, or the error it raised, which least-busy logs and routes around."""
-    try:
-        return call()
-    except Exception as e:
-        return e
-
-
-async def _async_outcome(call: Awaitable[_T]) -> _T | Exception:
-    try:
-        return await call
-    except Exception as e:
-        return e
-
-
 def _warn_unreadable(model_group: str, error: Exception) -> None:
     log_redis_failure(
         verbose_router_logger,
@@ -406,7 +393,7 @@ async def _async_count_shared(cache: DualCache, key: str, delta: int) -> None:
     redis_cache: Final = cache.redis_cache
     if redis_cache is None:
         return
-    counted: Final = await _async_outcome(
+    counted: Final = await async_outcome(
         redis_cache.async_increment_with_floor(key, delta, IN_FLIGHT_COUNT_TTL_SECONDS)
     )
     if isinstance(counted, Exception):
@@ -419,13 +406,13 @@ async def _async_uncount_shared(cache: DualCache, ref: tuple[str, str], buckets:
 
 
 def _release(pick: _SharedPick) -> None:
-    released: Final = _outcome(functools.partial(pick.picks.release, pick.deployment_id, pick.token))
+    released: Final = outcome(functools.partial(pick.picks.release, pick.deployment_id, pick.token))
     if isinstance(released, Exception):
         _warn_unreleased(pick.deployment_id, released)
 
 
 async def _async_release(pick: _SharedPick) -> None:
-    released: Final = await _async_outcome(pick.picks.async_release(pick.deployment_id, pick.token))
+    released: Final = await async_outcome(pick.picks.async_release(pick.deployment_id, pick.token))
     if isinstance(released, Exception):
         _warn_unreleased(pick.deployment_id, released)
 
@@ -436,20 +423,12 @@ async def _async_forget_shared(shared: tuple[_SharedPick, ...]) -> None:
         await _async_release(pick)
 
 
-def _in_event_loop() -> bool:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
-
-
 @with_service_target(ROUTER_USAGE_TARGET)
 def _forget_shared(shared: tuple[_SharedPick, ...]) -> None:
     """Drop picks from the shared store once they started or were given up, in the background when a loop runs."""
     if not shared:
         return
-    if _in_event_loop():
+    if in_event_loop():
         release_in_background(_async_forget_shared(shared))
         return
     for pick in shared:
@@ -518,6 +497,16 @@ class LeastBusyLoggingHandler(CustomLogger):
             else InMemoryCache(max_size_in_memory=SELECTION_RESERVATION_MAX_KEYS, clock=clock)
         )
         self._shared_picks: Final = shared_picks
+        self._picks: tuple[RedisCache, SharedPicks] | None = None
+
+    def _picks_for(self, redis_cache: RedisCache) -> SharedPicks:
+        """One store per Redis client, since it learns whether that server refuses a script across slots."""
+        cached: Final = self._picks
+        if cached is not None and cached[0] is redis_cache:
+            return cached[1]
+        picks: Final = self._shared_picks(redis_cache)
+        self._picks = (redis_cache, picks)
+        return picks
 
     def _live_reservations(self, deployment_id: str, now: float) -> tuple[_Pick, ...]:
         return _unexpired(_picks(self._reservations, deployment_id), now)
@@ -640,7 +629,7 @@ class LeastBusyLoggingHandler(CustomLogger):
         if taken is None:
             self._count_shared(key, 1)
             return
-        started: Final = _outcome(
+        started: Final = outcome(
             functools.partial(taken.picks.start, taken.deployment_id, taken.token, key, IN_FLIGHT_COUNT_TTL_SECONDS)
         )
         if isinstance(started, Exception):
@@ -715,9 +704,9 @@ class LeastBusyLoggingHandler(CustomLogger):
         redis_cache: Final = self.router_cache.redis_cache
         if redis_cache is None or not healthy_deployments:
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
-        picks: Final = self._shared_picks(redis_cache)
+        picks: Final = self._picks_for(redis_cache)
         token: Final = uuid.uuid4().hex if reserve else ""
-        index: Final = _outcome(
+        index: Final = outcome(
             lambda: picks.pick(self._candidates(deployment_ids, keys), self._shared_keys(refs), token)
         )
         if isinstance(index, Exception):
@@ -741,11 +730,18 @@ class LeastBusyLoggingHandler(CustomLogger):
         redis_cache: Final = self.router_cache.redis_cache
         if redis_cache is None or not healthy_deployments:
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
-        picks: Final = self._shared_picks(redis_cache)
+        picks: Final = self._picks_for(redis_cache)
         token: Final = uuid.uuid4().hex if reserve else ""
-        index: Final = await _async_outcome(
-            picks.async_pick(self._candidates(deployment_ids, keys), self._shared_keys(refs), token)
-        )
+        try:
+            index: Final = await async_outcome(
+                picks.async_pick(self._candidates(deployment_ids, keys), self._shared_keys(refs), token)
+            )
+        except asyncio.CancelledError:
+            if token:
+                _forget_shared(
+                    tuple(_SharedPick(picks, deployment_id, token) for deployment_id in frozenset(deployment_ids))
+                )
+            raise
         if isinstance(index, Exception):
             _warn_unreadable(model_group, index)
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
@@ -776,6 +772,6 @@ class LeastBusyLoggingHandler(CustomLogger):
         redis_cache: Final = self.router_cache.redis_cache
         if redis_cache is None:
             return
-        counted: Final = _outcome(lambda: redis_cache.increment_with_floor(key, delta, IN_FLIGHT_COUNT_TTL_SECONDS))
+        counted: Final = outcome(lambda: redis_cache.increment_with_floor(key, delta, IN_FLIGHT_COUNT_TTL_SECONDS))
         if isinstance(counted, Exception):
             _warn_unwritable(key, counted)
