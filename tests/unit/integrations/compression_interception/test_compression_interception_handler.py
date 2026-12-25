@@ -10,6 +10,7 @@ import pytest
 from pydantic import TypeAdapter
 
 from litellm.compression import compress
+from litellm.compression.message_stubbing import UNREADABLE_TOOL_RESULT_STUB
 from litellm.integrations.compression_interception.handler import (
     CompressionInterceptionLogger,
 )
@@ -1003,3 +1004,57 @@ async def test_an_unmapped_native_model_keeps_a_left_out_image_until_a_typical_w
     forwarded: Final = _MESSAGES.validate_python(sent["messages"])
     assert forwarded[4] != _LONG_SESSION[4]
     assert forwarded[0] == floor_plan
+
+
+@pytest.mark.asyncio
+async def test_a_session_of_only_screenshots_past_the_window_share_goes_out_with_them_stubbed() -> None:
+    screenshot: Final = {
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 4000},
+    }
+    session: Final = [
+        {"role": "user", "content": "Take a screenshot of each page."},
+        *(
+            turn
+            for page in range(6)
+            for turn in (
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": f"toolu_{page}", "name": "screenshot", "input": {"page": page}}
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": f"toolu_{page}", "content": [screenshot]}],
+                },
+            )
+        ),
+        {"role": "assistant", "content": "I took six screenshots."},
+        {"role": "user", "content": "Which month should I book the plumber for?"},
+    ]
+    logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
+
+    sent: Final = await logger.async_pre_call_deployment_hook(
+        kwargs={
+            "model": "anthropic/claude-haiku-4-5",
+            "model_info": {"max_input_tokens": 4000},
+            "messages": list(session),
+        },
+        call_type=CallTypes.anthropic_messages,
+    )
+
+    assert sent is not None
+    forwarded: Final = _MESSAGES.validate_python(sent["messages"])
+    assert forwarded[1] == session[1]
+    assert forwarded[2] == {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_0",
+                "content": [{"type": "text", "text": UNREADABLE_TOOL_RESULT_STUB}],
+            }
+        ],
+    }
+    assert "tools" not in sent

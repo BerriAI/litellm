@@ -243,12 +243,13 @@ class CompressionInterceptionLogger(CustomLogger):
         skip_reason: Final = compressed.get("compression_skipped_reason")
         compressed_tools: Final = compressed.get("tools", [])
 
-        # Only mutate kwargs when compression actually produced a result.
+        # Only mutate kwargs when compression actually produced a result, which
+        # can be stubbed images alone with nothing to read back and so no cache.
         # If compression was a no-op (below trigger, invalid tool sequence, etc.),
         # leave ``messages`` and ``tools`` untouched — injecting an empty
         # ``tools: []`` onto a request that originally had no tools breaks
         # Anthropic Messages requests.
-        if cache or compressed.get("replayed_thinking_dropped"):
+        if skip_reason is None:
             kwargs["messages"] = compressed["messages"]
             if compressed_tools:
                 kwargs["tools"] = self._merge_tools(
@@ -284,7 +285,7 @@ class CompressionInterceptionLogger(CustomLogger):
                 compressed.get("compressed_tokens"),
                 len(cache),
             )
-        elif skip_reason is not None:
+        else:
             verbose_logger.debug(
                 "CompressionInterception: compression skipped [reason=%s original=%d compressed=%d]",
                 skip_reason,
