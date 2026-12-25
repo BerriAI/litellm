@@ -2183,10 +2183,10 @@ def test_model_group_info_lists_batch_only_to_the_team_that_owns_the_batch_deplo
 
 
 def test_model_group_info_reports_no_description_for_a_configured_description_that_is_not_a_string(
-    client, auth_as, monkeypatch
-):
-    from litellm.proxy.agent_endpoints import model_list_helpers
-
+    client: TestClient,
+    auth_as: Callable[[], AbstractContextManager[object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     vllm: Final = {"model": "hosted_vllm/qa-local-coder", "api_base": "https://vllm.example/v1"}
     router: Final = litellm.Router(
         model_list=[
@@ -2195,17 +2195,11 @@ def test_model_group_info_reports_no_description_for_a_configured_description_th
         ]
     )
 
-    async def append_agents_to_model_group(*, model_groups, user_api_key_dict):
-        return model_groups
-
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
     monkeypatch.setattr(proxy_server, "user_model", None)
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(proxy_server, "prisma_client", None)
-    monkeypatch.setattr(
-        model_list_helpers, "append_agents_to_model_group", AsyncMock(side_effect=append_agents_to_model_group)
-    )
 
     with auth_as():
         response: Final = client.get("/model_group/info")
