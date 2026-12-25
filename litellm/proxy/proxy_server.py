@@ -6299,19 +6299,6 @@ def _with_config_file_pass_through_endpoints(
     )
 
 
-def _methods_served_with_auth(endpoint: Mapping[str, SettingsJsonValue]) -> tuple[str, ...]:
-    path: Final = endpoint.get("path")
-    if not isinstance(path, str):
-        return ()
-    # an entry can answer methods it does not list, so check every method a route answers on its path
-    answered: Final = InitPassThroughEndpointHelpers.registered_methods(path)
-    return tuple(
-        method
-        for method in sorted(answered | {"HEAD"} if "GET" in answered else answered)
-        if InitPassThroughEndpointHelpers.serves_with_auth(path, method)
-    )
-
-
 def _with_auth_kept_where_served_with_auth(
     endpoints: Sequence[SettingsJsonValue], paths: frozenset[object] | None = None
 ) -> tuple[SettingsJsonValue, ...]:
@@ -6320,15 +6307,22 @@ def _with_auth_kept_where_served_with_auth(
     A request is open only when no entry serving it requires auth, so those methods keep requiring a key
     while every other method keeps the auth its own entry sets.
     """
-    guarded: Final = (
-        (endpoint.get("path"), _methods_served_with_auth(endpoint))
-        for endpoint in endpoints
-        if isinstance(endpoint, dict) and (paths is None or endpoint.get("path") in paths)
+    guarded: Final = InitPassThroughEndpointHelpers.methods_served_with_auth(
+        path
+        for path in (endpoint.get("path") for endpoint in endpoints if isinstance(endpoint, dict))
+        if isinstance(path, str) and (paths is None or path in paths)
     )
     return (
         *endpoints,
-        *({"path": path, "methods": list(methods), "auth": True} for path, methods in guarded if methods),
+        *({"path": path, "methods": list(methods), "auth": True} for path, methods in guarded.items() if methods),
     )
+
+
+def _without_kept_auth_entries(endpoints: SettingsJsonValue) -> SettingsJsonValue:
+    """The saved endpoints, without the target-less auth entries ``_with_auth_kept_where_served_with_auth`` adds."""
+    if not isinstance(endpoints, list):
+        return endpoints
+    return [endpoint for endpoint in endpoints if not isinstance(endpoint, dict) or "target" in endpoint]
 
 
 def _reload_settings_store(
@@ -23882,7 +23876,7 @@ async def get_config_list(
                         field_description=field_info.description or "",
                         field_value=_redact_general_setting_value(
                             field_name,
-                            general_settings.get(field_name, None),
+                            _without_kept_auth_entries(general_settings.get(field_name, None)),
                             is_full_admin,
                         ),
                         stored_in_db=_stored_in_db,
