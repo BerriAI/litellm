@@ -9720,8 +9720,8 @@ def test_register_model_warns_when_priced_tokens_leave_the_cache_read_price_unse
             else [
                 f"register_model: model={key} has custom pricing but not in built-in cost map and no prefix/region "
                 "variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, "
-                "usually this model's input price (0 when it has none), and at least twice that for a 1-hour cache "
-                f"write. To price them separately, add {named_prices} to model_info"
+                "usually this model's input price (0 when it has none), and a higher rate for a 1-hour cache write "
+                f"unless cache writes are priced at 0. To price them separately, add {named_prices} to model_info"
             ]
         )
         assert warnings == expected

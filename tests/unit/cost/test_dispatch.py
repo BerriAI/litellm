@@ -16955,7 +16955,7 @@ _ROW_OUTPUT_RATE: Final = 5e-06
         pytest.param(0.0, None, 1.6 * _ROW_WRITE_RATE, id="free-input-bills-the-one-hour-premium-over-the-write-rate"),
     ],
 )
-def test_completion_cost_bills_a_one_hour_write_the_row_has_no_price_for_at_twice_its_input_rate(
+def test_completion_cost_bills_a_one_hour_write_the_row_has_no_price_for_at_the_published_premium(
     custom_llm_provider: str, input_rate: float, listed_one_hour_rate: float | None, billed_one_hour_rate: float
 ) -> None:
     model: Final = "litellm-test-claude-one-hour-write"

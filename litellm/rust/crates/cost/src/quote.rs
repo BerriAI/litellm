@@ -75,7 +75,7 @@ impl Quote<'_> {
             } => self
                 .long_lived_write(meter)
                 .map(Rate::own)
-                .or_else(|| self.one_hour_write_at_twice_input()),
+                .or_else(|| self.one_hour_write_at_the_published_premium()),
             Meter::CacheWrite {
                 kind: TokenKind::Text,
                 ttl: CacheTtl::TwelveHours,
@@ -196,7 +196,7 @@ impl Quote<'_> {
     /// https://platform.claude.com/docs/en/about-claude/pricing), so it never bills at the five-minute rate. The two
     /// agree on a row whose write is 1.25x its input, where float rounding must not flip the choice to the write. A
     /// row that lists writes as free keeps them free
-    fn one_hour_write_at_twice_input(&self) -> Option<Rate> {
+    fn one_hour_write_at_the_published_premium(&self) -> Option<Rate> {
         let write = self.fallback_rate(&Meter::CACHE_WRITE);
         let lists_writes_as_free = self
             .rate(&Meter::CACHE_WRITE)
@@ -521,7 +521,7 @@ mod tests {
         10,
         (2e-6, Some(INPUT))
     )]
-    fn a_one_hour_write_without_its_own_price_bills_twice_the_input(
+    fn a_one_hour_write_without_its_own_price_bills_the_published_premium(
         #[case] rates: &[(Meter, ServiceTier, Band, f64)],
         #[case] call: CallContext,
         #[case] prompt_tokens: u64,
