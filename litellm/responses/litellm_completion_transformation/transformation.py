@@ -99,6 +99,7 @@ from litellm.litellm_core_utils.tool_fields import (
     qualified_member_name,
 )
 from litellm.llms.anthropic.common_utils import (
+    AnthropicModelInfo,
     anthropic_server_tool_call_params,
     anthropic_server_tool_calls,
     carries_anthropic_server_state,
@@ -1932,6 +1933,9 @@ class LiteLLMCompletionResponsesConfig:
             keep_tool_references=chat_config_builds_anthropic_request(
                 _resolved_chat_config(model, custom_llm_provider)
             ),
+            target_binds_thinking_blocks=AnthropicModelInfo.supports_model_capability(
+                model, "supports_thinking_block_binding", custom_llm_provider or ""
+            ),
         )
         converted_messages: Final = (
             input_messages
@@ -2040,6 +2044,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool | None = None,
+        target_binds_thinking_blocks: bool = True,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2132,6 +2137,7 @@ class LiteLLMCompletionResponsesConfig:
                 if request_has_remote_mcp is None
                 else request_has_remote_mcp
             ),
+            target_binds_thinking_blocks=target_binds_thinking_blocks,
         )
         try:
             converted: Final = (
@@ -2372,6 +2378,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool = False,
+        target_binds_thinking_blocks: bool = True,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2385,6 +2392,10 @@ class LiteLLMCompletionResponsesConfig:
         tool. Claude returns no item for a remote MCP step, so the thinking
         blocks it wrote on both sides of that step arrive in one reasoning item
         and every turn is read as one that may hold such a step.
+
+        ``target_binds_thinking_blocks`` is off when the target model accepts a
+        turn with earlier thinking blocks left out, see
+        ``_merge_reasoning_only_assistant_messages``.
         """
         messages: list[
             AllMessageValues
@@ -2527,7 +2538,9 @@ class LiteLLMCompletionResponsesConfig:
                 messages.extend(chat_completion_messages)
         if not replay_reasoning:
             return messages
-        return LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(messages)
+        return LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
+            messages, target_binds_thinking_blocks
+        )
 
     @staticmethod
     def _reasoning_only_assistant_message(
@@ -2554,6 +2567,7 @@ class LiteLLMCompletionResponsesConfig:
             | ChatCompletionMessageToolCall
             | ChatCompletionResponseMessage
         ],
+        target_binds_thinking_blocks: bool = True,
     ) -> list[  # mutable-ok: fresh merged list
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2570,7 +2584,14 @@ class LiteLLMCompletionResponsesConfig:
         same way. A message that only calls client tools, with or without plain
         text, keeps every block in order, since Claude binds each block to the
         one before it and rejects a replay with a block missing from the middle
-        of the run. A plain text answer keeps only blocks whose place is known:
+        of the run. Only a target that binds blocks this way
+        (``target_binds_thinking_blocks``) needs them all. Any other target gets
+        just the newest block when the message has text and several blocks with
+        no text offsets, the shape of a turn recorded before offsets existed or
+        replayed from a cached stream. Claude may have written that text between
+        the blocks, and it rejects blocks sent side by side that it wrote apart,
+        while it accepts a turn with earlier blocks left out.
+        A plain text answer keeps only blocks whose place is known:
         all of them when their text offsets place them or they follow their
         own text item, else the blocks marked as written before any text, and
         none when several carry no marks, since its text parts arrive joined
@@ -2686,14 +2707,33 @@ class LiteLLMCompletionResponsesConfig:
                 return _opening_blocks(blocks)
             return blocks if len(blocks) <= 1 else ()
 
+        def _has_text(msg: object) -> bool:
+            content: Final = _content(msg)
+            return any(
+                isinstance(text, str) and bool(text.strip())
+                for text in (
+                    (content,)
+                    if isinstance(content, str)
+                    else (message_field(part, "text") for part in parts_of(content))
+                )
+            )
+
+        def _text_may_sit_between(
+            msg: object,
+            blocks: tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
+        ) -> bool:
+            return len(blocks) > 1 and not any(map(_written_after_text, blocks)) and _has_text(msg)
+
         def _kept_blocks(
             msg: object,
             blocks: tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
             continues_into_client_tool_calls: bool,
             follows_its_text: bool,
         ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
-            if continues_into_client_tool_calls or _calls_only_client_tools(msg):
+            if continues_into_client_tool_calls:
                 return blocks
+            if _calls_only_client_tools(msg):
+                return blocks if target_binds_thinking_blocks or not _text_may_sit_between(msg, blocks) else blocks[-1:]
             if blocks and _answers_in_plain_text(msg):
                 return _kept_on_text_answer(msg, blocks, follows_its_text)
             if len(blocks) <= _server_tool_steps(msg) + 1:

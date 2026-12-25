@@ -2612,6 +2612,46 @@ def test_create_follow_up_input_keeps_each_reasoning_item_before_its_function_ca
     ]
 
 
+def test_create_follow_up_input_keeps_text_between_the_reasoning_items_it_was_written_between():
+    """Claude rejects signed reasoning sent back on the other side of the text it was written next to."""
+    turn: Final = [
+        {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "blob-1"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Checking first."}]},
+        {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "blob-2"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Calling foo."}]},
+        {"type": "function_call", "call_id": "call-1", "name": "foo", "arguments": "{}"},
+    ]
+    follow_up: Final = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(
+        response=ResponsesAPIResponse(
+            id="resp_first",
+            created_at=1234567890,
+            model="claude-opus-4-6",
+            object="response",
+            status="completed",
+            output=[
+                {**item, "status": "completed"}
+                if item["type"] == "message"
+                else {**item, "id": "fc_1"}
+                if item["type"] == "function_call"
+                else item
+                for item in turn
+            ],
+            parallel_tool_calls=False,
+            tool_choice="auto",
+            tools=[],
+        ),
+        tool_results=[{"tool_call_id": "call-1", "name": "foo", "result": "done"}],
+        original_input="hi",
+        preserve_reasoning=True,
+    )
+
+    assert follow_up == [
+        {"type": "message", "role": "user", "content": "hi"},
+        *turn,
+        {"type": "function_call_output", "call_id": "call-1", "output": "done"},
+    ]
+
+
 def test_create_follow_up_input_omits_reasoning_when_stateful():
     """With store=true the provider still holds the reasoning item, so don't resend it."""
     follow_up = LiteLLM_Proxy_MCP_Handler.create_follow_up_input(

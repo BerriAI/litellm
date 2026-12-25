@@ -1450,8 +1450,8 @@ class LiteLLM_Proxy_MCP_Handler:
             else:
                 follow_up_input.append(original_input)
 
-        # Add the assistant message with function calls
-        assistant_message_content: Final[list[object]] = []
+        # Replay the assistant turn in the order the model wrote it: a provider that signs
+        # its reasoning rejects reasoning sent back on the other side of the text it sat next to
         turn_items: Final[list[Mapping[str, object]]] = []
 
         for output_item in response.output:
@@ -1477,24 +1477,17 @@ class LiteLLM_Proxy_MCP_Handler:
                 elif output_item.get("type") == "reasoning" and preserve_reasoning:
                     turn_items.append(output_item)
                 elif output_item.get("type") == "message":
-                    # Extract content from message
                     content = output_item.get("content", [])
-                    if isinstance(content, list):
-                        assistant_message_content.extend(content)
-                    else:
-                        assistant_message_content.append(content)
-
-        # Add assistant message only if there's actual content (not empty)
-        # For example, gemini requires that function call turns come immediately after user turns,
-        # so we should not add empty assistant messages
-        if assistant_message_content:
-            follow_up_input.append(
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": assistant_message_content,
-                }
-            )
+                    # For example, gemini requires that function call turns come immediately after user turns,
+                    # so we should not add empty assistant messages
+                    if content:
+                        turn_items.append(
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": content if isinstance(content, list) else [content],
+                            }
+                        )
 
         follow_up_input.extend(turn_items)
 
