@@ -1106,6 +1106,7 @@ async def _count_on_claude_platform(
     params: Mapping[str, object],
     respond: GatewayResponder = _fake_claude_platform_count_gateway,
     context_management: object = None,
+    model_to_use: str = "claude_platform/claude-sonnet-4-6",
 ):
     from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
     from litellm.types.utils import CountContextManagement, LlmProviders
@@ -1120,7 +1121,7 @@ async def _count_on_claude_platform(
         anthropic_count_tokens_handler, "get_async_httpx_client", return_value=_async_gateway_client(requests, respond)
     ):
         result: Final = await counter.count_tokens(
-            model_to_use="claude_platform/claude-sonnet-4-6",
+            model_to_use=model_to_use,
             messages=[{"role": "user", "content": "hello"}],
             contents=None,
             deployment={"litellm_params": {"model": "bedrock/claude_platform/claude-sonnet-4-6", **params}},
@@ -1242,7 +1243,23 @@ async def test_claude_platform_count_without_a_workspace_is_a_401_before_any_req
     result, requests = await _count_on_claude_platform(dict(SIGV4_KWARGS))
 
     assert (result.error, result.status_code, requests) == (True, 401, [])
-    assert result.error_message is not None and "Missing workspace ID" in result.error_message
+    assert result.error_message is not None and "ANTHROPIC_AWS_WORKSPACE_ID" in result.error_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+@pytest.mark.parametrize(
+    "model_to_use",
+    ["claude_platform/claude-opus-5-6", "bedrock/claude_platform/claude-opus-5-6"],
+    ids=["route_prefix", "provider_and_route_prefix"],
+)
+async def test_claude_platform_count_sends_the_bare_model_id_however_the_count_model_is_spelled(model_to_use):
+    result, requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS}, model_to_use=model_to_use
+    )
+
+    assert (result.error, result.total_tokens) == (False, 12)
+    assert requests[0]["body"]["model"] == "claude-opus-5-6"
 
 
 @pytest.mark.asyncio

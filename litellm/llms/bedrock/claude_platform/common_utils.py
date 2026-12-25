@@ -118,8 +118,9 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
         if workspace_id is None:
             raise litellm.AuthenticationError(
                 message=(
-                    "Missing workspace ID for Claude Platform on AWS. Pass "
-                    "`workspace_id` or configure the provider workspace setting."
+                    "Missing Claude Platform on AWS workspace_id - pass workspace_id or aws_workspace_id or "
+                    "anthropic-workspace-id or anthropic_workspace_id or set ANTHROPIC_AWS_WORKSPACE_ID or "
+                    "ANTHROPIC_WORKSPACE_ID"
                 ),
                 llm_provider="bedrock",
                 model=model,

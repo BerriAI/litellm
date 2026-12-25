@@ -119,7 +119,7 @@ class ClaudePlatformTokenCounter(BaseTokenCounter):
                 count_options,
             )
         return await self._counter.count_tokens(
-            BedrockModelInfo.get_claude_platform_model(model_to_use),
+            model_to_use.partition("claude_platform/")[2],
             messages,
             contents,
             deployment,
