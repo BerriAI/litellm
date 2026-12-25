@@ -20,7 +20,6 @@ from litellm.llms.base_llm.managed_resources.isolation import (
     resolve_resource_owner_id,
 )
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
-from litellm.types.utils import SpecialEnums
 
 MANAGED_RESOURCES_TARGET: Final = "managed_resources"
 
@@ -45,14 +44,6 @@ else:
 ResourceObjectType = TypeVar("ResourceObjectType")
 
 _UNTYPED_VALUE: Final = TypeAdapter(object)
-
-
-def _decoded_model_mappings(model_mappings: object) -> object:
-    return (
-        _UNTYPED_VALUE.validate_python(json.loads(model_mappings))
-        if isinstance(model_mappings, str)
-        else model_mappings
-    )
 
 
 @runtime_checkable
@@ -371,42 +362,6 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
     #                     MODEL MAPPING OPERATIONS
     # ============================================================================
 
-    async def get_model_resource_id_mapping(
-        self,
-        resource_ids: list[str],
-        litellm_parent_otel_span: Span,
-    ) -> dict[str, object]:
-        """
-        Get model-specific resource IDs for a list of unified resource IDs.
-
-        Args:
-            resource_ids: List of unified resource IDs
-            litellm_parent_otel_span: OpenTelemetry span for tracing
-
-        Returns:
-            Dictionary mapping unified_resource_id -> model_id -> provider_resource_id
-
-        Example:
-            {
-                "unified_resource_id_1": {
-                    "model_id_1": "provider_resource_id_1",
-                    "model_id_2": "provider_resource_id_2"
-                }
-            }
-        """
-        resource_id_mapping: Final[dict[str, object]] = {}
-
-        for resource_id in resource_ids:
-            # Get unified resource from cache/db
-            unified_resource_object = await self.get_unified_resource_id(resource_id, litellm_parent_otel_span)
-
-            if unified_resource_object:
-                resource_id_mapping[resource_id] = _decoded_model_mappings(
-                    unified_resource_object.get("model_mappings", {})
-                )
-
-        return resource_id_mapping
-
     # ============================================================================
     #                     RESOURCE CREATION OPERATIONS
     # ============================================================================
@@ -470,31 +425,6 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
 
         return base64_unified_id
 
-    def extract_model_mappings_from_responses(
-        self,
-        resource_objects: list[ResourceObjectType],
-    ) -> dict[str, str]:
-        """
-        Extract model mappings from resource objects.
-
-        Args:
-            resource_objects: List of resource objects from different models
-
-        Returns:
-            Dictionary mapping model_id -> provider_resource_id
-        """
-        model_mappings: Final[dict[str, str]] = {}
-
-        for resource_object in resource_objects:
-            # Get hidden params if available
-            hidden_params = getattr(resource_object, "_hidden_params", {}) or {}
-            model_resource_id_mapping = hidden_params.get("model_resource_id_mapping")
-
-            if model_resource_id_mapping and isinstance(model_resource_id_mapping, dict):
-                model_mappings.update(model_resource_id_mapping)
-
-        return model_mappings
-
     # ============================================================================
     #                     DEPLOYMENT FILTERING
     # ============================================================================
@@ -549,15 +479,6 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
     # ============================================================================
     #                     UTILITY METHODS
     # ============================================================================
-
-    def get_unified_id_prefix(self) -> str:
-        """
-        Get the prefix for unified IDs for this resource type.
-
-        Returns:
-            Prefix string (e.g., "litellm_proxy:")
-        """
-        return SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX.value
 
     async def list_user_resources(
         self,

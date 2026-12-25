@@ -181,12 +181,14 @@ def test_ui_serves_as_arbitrary_uid_read_only(ui_container: tuple[str, str]) -> 
         assert missing.stdout.strip() == "404", f"GET {path} must not fall back to HTML, got {missing.stdout!r}"
 
 
-def _assert_nginx_version_hidden(network: str, container: str) -> None:
+def _assert_nginx_version_hidden(
+    network: str, container: str, paths: tuple[str, ...] = ("/ui/login", "/ui/missing.txt", "/not-a-ui-route")
+) -> None:
     version_output: Final = _docker("exec", container, "nginx", "-v")
     nginx_version: Final = (version_output.stdout + version_output.stderr).strip().rsplit("/", 1)[-1]
     assert nginx_version[:1].isdigit(), f"could not read the nginx version from {version_output!r}"
 
-    for path in ("/ui/login", "/ui/missing.txt", "/not-a-ui-route"):
+    for path in paths:
         response = _docker(
             "run", "--rm", "--network", network, CURL_IMAGE,
             "--silent", "--show-error", "--max-time", "10", "--include",
@@ -208,3 +210,39 @@ def test_ui_boots_when_the_operator_already_set_server_tokens(
     network, container = ui_container_with_operator_server_tokens
     _wait_for_healthz(network, container)
     _assert_nginx_version_hidden(network, container)
+
+
+def test_operator_config_keeps_relative_paths_and_nginx_commands(tmp_path: Path) -> None:
+    """A config that sets server_tokens still resolves relative paths under /etc/nginx and passes nginx -t and reload."""
+    assert IMAGE is not None
+    shipped: Final = _docker("run", "--rm", "--entrypoint", "cat", IMAGE, "/etc/nginx/nginx.conf").stdout
+    patched: Final = (
+        shipped.replace("\nhttp {\n", "\nhttp {\n  server_tokens off;\n", 1)
+        .replace("include       /etc/nginx/mime.types;", "include       mime.types;", 1)
+        .replace("    server_name _;\n", "    server_name _;\n    include conf.d/*.conf;\n", 1)
+    )
+    assert "  server_tokens off;\n" in patched and "include       mime.types;" in patched and "conf.d/*.conf" in patched, (
+        f"the shipped nginx.conf has lost an anchor this test patches:\n{shipped[:800]}"
+    )
+    config: Final = tmp_path / "nginx.conf"
+    config.write_text(patched)
+    config.chmod(0o644)
+    conf_d: Final = tmp_path / "conf.d"
+    conf_d.mkdir()
+    conf_d.chmod(0o755)
+    (conf_d / "access.conf").write_text("location = /ui/login { deny all; }\n")
+    (conf_d / "access.conf").chmod(0o644)
+    tmp_path.chmod(0o755)
+
+    for network, container in _run_ui_container(
+        "--volume", f"{config}:/etc/nginx/nginx.conf:ro", "--volume", f"{conf_d}:/etc/nginx/conf.d:ro"
+    ):
+        _wait_for_healthz(network, container)
+        assert _probe(network, container, "/ui/login").stdout.strip() == "403", (
+            f"the access rule in the relative include was not applied.\n{_container_logs(container)}"
+        )
+        for command in (("nginx", "-t"), ("nginx", "-s", "reload")):
+            ran = _docker("exec", container, *command, check=False)
+            assert ran.returncode == 0, f"{' '.join(command)} failed in the running container.\n{ran.stderr}"
+        _wait_for_healthz(network, container)
+        _assert_nginx_version_hidden(network, container, paths=("/ui/missing.txt", "/not-a-ui-route"))

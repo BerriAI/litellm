@@ -73,6 +73,7 @@ from litellm.constants import (
     PROXY_REJECTED_BEFORE_ROUTING_KEY,
     REDACTED_BY_LITELLM,
     REDIS_SPEND_LOGS_BUFFER_DEQUEUE_COUNT,
+    SENT_SESSION_ID_PARAM_KEY,
     SPEND_LOG_QUEUE_MAX_BYTES,
     SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS,
     SPEND_LOG_WRITE_BATCH_MAX_BYTES,
@@ -245,6 +246,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     registered_model_info,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
@@ -3529,26 +3531,6 @@ class ProxyLogging:
             return list(global_callbacks)
         return list(dict.fromkeys(dynamic_success_callbacks + global_callbacks))
 
-    def _parse_pre_mcp_call_hook_response(
-        self,
-        response: MCPPreCallResponseObject,
-        original_request: MCPPreCallRequestObject,
-    ) -> Mapping[str, object]:
-        """
-        Parse the response from the pre_mcp_tool_call_hook
-
-        1. Check if the call should proceed
-        2. Apply any argument modifications
-        3. Handle validation errors
-        """
-        result: Final = {
-            "should_proceed": response.should_proceed,
-            "modified_arguments": response.modified_arguments or original_request.arguments,
-            "error_message": response.error_message,
-            "hidden_params": response.hidden_params,
-        }
-        return result
-
     def create_mcp_request_object_from_kwargs(self, kwargs: dict) -> "MCPPreCallRequestObject":
         """
         Helper function to create MCPPreCallRequestObject from kwargs for standard pre_call_hook.
@@ -5712,6 +5694,13 @@ class ProxyLogging:
                 **(
                     {"proxy_server_request": dict(logging_safe_proxy_server_request)}
                     if logging_safe_proxy_server_request is not None
+                    else {}
+                ),
+                **(
+                    sent_session_kwargs(
+                        {key: value for key, value in request_fields.items() if key != SENT_SESSION_ID_PARAM_KEY}
+                    )
+                    if error_type != ProxyErrorTypes.auth_error
                     else {}
                 ),
                 "metadata": {
@@ -11767,16 +11756,6 @@ def is_known_model(model: str | None, llm_router: Router | None) -> bool:
         is_in_list = True
 
     return is_in_list
-
-
-def is_known_vector_store_index(index_name: str) -> bool:
-    """
-    Returns True if the vector store index is in the llm_router vector store indexes
-    """
-
-    if litellm.vector_store_index_registry is None:
-        return False
-    return index_name in litellm.vector_store_index_registry.get_vector_store_indexes()
 
 
 def join_paths(base_path: str, route: str) -> str:

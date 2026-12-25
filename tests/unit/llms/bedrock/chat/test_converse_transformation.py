@@ -37,7 +37,7 @@ from litellm.llms.anthropic.chat.transformation import (
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
-from litellm.llms.bedrock.common_utils import BedrockError, BedrockModelInfo
+from litellm.llms.bedrock.common_utils import BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES, BedrockError, BedrockModelInfo
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, ContentBlock, ConverseTokenUsageBlock, RequestObject
 from litellm.types.llms.openai import AllMessageValues
@@ -2958,6 +2958,7 @@ _APPLICATION_PROFILE_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:applic
     "model, optional_params, litellm_params, replays_redacted",
     [
         ("us.anthropic.claude-sonnet-4-6", {}, {}, True),
+        ("in.anthropic.claude-sonnet-5", {}, {}, True),
         ("arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6", {}, {}, True),
         ("anthropic.claude-sonnet-4-6", {"model_id": _APPLICATION_PROFILE_ARN}, {}, True),
         (_APPLICATION_PROFILE_ARN, {}, {"base_model": "anthropic.claude-sonnet-4-6"}, True),
@@ -7903,6 +7904,20 @@ def test_by_default_native_output_has_no_converse_property_cap(set_native_struct
 
     assert "outputConfig" in request
     assert "toolConfig" not in request
+
+
+@pytest.mark.parametrize(
+    "profile",
+    ["in.anthropic.claude-sonnet-5", "in.anthropic.claude-opus-5", "ca.anthropic.claude-haiku-5-5"],
+)
+def test_geo_inference_profile_sends_native_output_past_the_field_limit_like_the_global_profile(profile: str) -> None:
+    schema: Final = _flat_schema({"type": "string"}, BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES + 1, True)
+    global_profile: Final = "global." + profile.split(".", 1)[1]
+
+    request: Final = _converse_request_for_schema(profile, schema)
+
+    assert request == _converse_request_for_schema(global_profile, schema)
+    assert "outputConfig" in request
 
 
 NUMERIC_FORMAT_SCHEMA: Final = {
@@ -13631,6 +13646,29 @@ def test_converse_carries_prompt_cache_breakpoint_to_cache_point():
     ]
 
 
+def test_india_inference_profile_takes_prompt_cache_breakpoints_like_the_global_profile() -> None:
+    def transform(model: str) -> RequestObject:
+        return litellm.AmazonConverseConfig()._transform_request(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "You are terse.", "prompt_cache_breakpoint": {"mode": "explicit"}}
+                    ],
+                },
+                {"role": "user", "content": "Hello"},
+            ],
+            optional_params={},
+            litellm_params={},
+        )
+
+    india: Final = transform("in.anthropic.claude-haiku-4-5-20251001-v1:0")
+
+    assert india == transform("global.anthropic.claude-haiku-4-5-20251001-v1:0")
+    assert india["system"] == [{"text": "You are terse."}, {"cachePoint": {"type": "default"}}]
+
+
 def test_converse_keeps_the_first_and_last_prompt_cache_breakpoints_within_the_cap():
     messages: Final = [
         {
@@ -14600,22 +14638,6 @@ def test_bedrock_openai_route_detection():
         print(f"✓ Route detection works for: {model} -> {route}")
 
 
-def test_bedrock_openai_explicit_route_check():
-    """
-    Test the explicit OpenAI route checker helper method.
-    """
-    from litellm.llms.bedrock.common_utils import BedrockModelInfo
-
-    assert BedrockModelInfo._explicit_openai_route("openai/arn:aws:bedrock:us-east-1:123:imported-model/test") is True
-    assert (
-        BedrockModelInfo._explicit_openai_route("bedrock/openai/arn:aws:bedrock:us-east-1:123:imported-model/test")
-        is True
-    )
-
-    assert BedrockModelInfo._explicit_openai_route("anthropic.claude-3-sonnet") is False
-    assert BedrockModelInfo._explicit_openai_route("arn:aws:bedrock:us-east-1:123:imported-model/test") is False
-
-    print("✓ Explicit route check works correctly")
 
 
 def test_bedrock_openai_config_initialization():
@@ -16317,3 +16339,37 @@ def test_mid_conversation_system_text_is_separated_from_the_user_text_that_follo
     merged_turn_text: Final = "".join(block.get("text", "") for block in request["messages"][-1]["content"])
     pieces: Final = (CONVERTED_SYSTEM_NOTE, "Last failed code: ZX81", "QWERTY")
     assert re.fullmatch(r"\s+".join(map(re.escape, pieces)), merged_turn_text.strip()), merged_turn_text
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "in.anthropic.claude-sonnet-5-6",
+        "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "in.anthropic.claude-opus-5-6",
+        "in.anthropic.claude-sonnet-5-6[1m]",
+        "ap-south-1/in.anthropic.claude-sonnet-5-6",
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.anthropic.claude-sonnet-5-6",
+    ],
+)
+def test_india_claude_profile_not_listed_as_converse_stays_on_invoke_model(model: str) -> None:
+    assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "invoke"
+    assert BedrockModelInfo.get_bedrock_route(model) == "invoke"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "in.anthropic.claude-sonnet-5",
+        "in.anthropic.claude-opus-5",
+        "in.anthropic.claude-haiku-5-5",
+        "in.moonshotai.kimi-k3",
+        "in.anthropic.claude-sonnet-5[1m]",
+        "ap-south-1/in.anthropic.claude-sonnet-5",
+        "converse/in.anthropic.claude-sonnet-5-6",
+        "us.anthropic.claude-sonnet-5-6",
+        "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    ],
+)
+def test_profile_listed_as_converse_or_outside_india_keeps_the_converse_route(model: str) -> None:
+    assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"

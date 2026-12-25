@@ -348,63 +348,11 @@ def filter_and_transform_beta_headers(
     return sorted(list(filtered_headers))
 
 
-def is_beta_header_supported(
-    beta_header: str,
-    provider: str,
-) -> bool:
-    """
-    Check if a specific beta header is supported by a provider.
-
-    Args:
-        beta_header: The Anthropic beta header value
-        provider: Provider name
-
-    Returns:
-        True if the header is in the mapping with a non-null value, False otherwise
-    """
-    config: Final = _load_beta_headers_config()
-    provider = get_provider_name(provider)
-    provider_mapping: Final = config.get(provider, {})
-
-    # Header is supported if it's in the mapping and has a non-null value
-    return beta_header in provider_mapping and provider_mapping[beta_header] is not None
-
-
 def is_beta_header_supported_by_bundled_config(beta_header: str, provider: str) -> bool:
     config: Final = _bundled_beta_headers_config()
     canonical_provider: Final = _beta_provider_name(provider, config.get("provider_aliases"))
     provider_mapping: Final = config.get(canonical_provider, {})
     return isinstance(provider_mapping, Mapping) and provider_mapping.get(beta_header) is not None
-
-
-def get_provider_beta_header(
-    anthropic_beta_header: str,
-    provider: str,
-) -> str | None:
-    """
-    Get the provider-specific beta header name for a given Anthropic beta header.
-
-    This function handles header transformations/mappings (e.g., advanced-tool-use -> tool-search-tool).
-
-    Args:
-        anthropic_beta_header: The Anthropic beta header value
-        provider: Provider name
-
-    Returns:
-        The provider-specific header name if supported, or None if unsupported/unknown
-    """
-    config: Final = _load_beta_headers_config()
-    provider = get_provider_name(provider)
-
-    # Get the header mapping for this provider
-    provider_mapping: Final = config.get(provider, {})
-
-    # Check if header is in the mapping
-    if anthropic_beta_header not in provider_mapping:
-        return None
-
-    # Return the mapped value (could be None if unsupported)
-    return provider_mapping[anthropic_beta_header]
 
 
 FOUNDRY_API_BASE_HOST_SUFFIXES: Final[tuple[str, ...]] = (

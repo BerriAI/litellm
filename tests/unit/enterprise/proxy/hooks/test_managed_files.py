@@ -7637,6 +7637,116 @@ async def test_responses_content_part_with_another_users_managed_file_is_denied(
     assert denied.value.status_code == 403
 
 
+def _audio_file_owned_by_user_a() -> LiteLLM_ManagedFileTable:
+    unified_file_id: Final = (
+        base64.urlsafe_b64encode(
+            b"litellm_proxy:audio/wav;unified_id,owned-by-user-a;target_model_names,gpt-6.3-astra"
+            b";llm_output_file_id,file-provider;llm_output_file_model_id,model-123"
+        )
+        .decode()
+        .rstrip("=")
+    )
+    return _team_a_output_row().model_copy(
+        update={
+            "unified_file_id": unified_file_id,
+            "created_by": "user-a",
+            "model_mappings": {"model-123": "file-provider"},
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_item_type", ["function_call_output", "custom_tool_call_output"])
+async def test_responses_tool_output_part_with_another_users_managed_file_is_denied(output_item_type: str) -> None:
+    row: Final = _audio_file_owned_by_user_a()
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    request: Final = {
+        "model": "gpt-6.3-astra",
+        "input": [
+            {
+                "type": output_item_type,
+                "call_id": "call_1",
+                "output": [{"type": "input_audio", "file_id": row.unified_file_id}],
+            }
+        ],
+    }
+
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(UserAPIKeyAuth(user_id="user-b"), DualCache(), request, "aresponses")
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_responses_computer_call_screenshot_with_another_users_managed_file_is_denied() -> None:
+    row: Final = _audio_file_owned_by_user_a()
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    request: Final = {
+        "model": "gpt-6.3-astra",
+        "input": [
+            {
+                "type": "computer_call_output",
+                "call_id": "call_1",
+                "output": {"type": "computer_screenshot", "file_id": row.unified_file_id},
+            }
+        ],
+    }
+
+    with pytest.raises(HTTPException) as denied:
+        await managed_files.async_pre_call_hook(UserAPIKeyAuth(user_id="user-b"), DualCache(), request, "aresponses")
+
+    assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_responses_computer_call_screenshot_with_the_callers_managed_file_gets_its_model_mapping() -> None:
+    row: Final = _audio_file_owned_by_user_a()
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    request: Final = {
+        "model": "gpt-6.3-astra",
+        "input": [
+            {
+                "type": "computer_call_output",
+                "call_id": "call_1",
+                "output": {"type": "computer_screenshot", "file_id": row.unified_file_id},
+            }
+        ],
+    }
+
+    result: Final = await managed_files.async_pre_call_hook(
+        UserAPIKeyAuth(user_id="user-a"), DualCache(), request, "aresponses"
+    )
+
+    assert isinstance(result, dict), result
+    assert result["model_file_id_mapping"] == {row.unified_file_id: {"model-123": "file-provider"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_item_type", ["function_call_output", "custom_tool_call_output"])
+async def test_responses_tool_output_part_with_the_callers_managed_file_gets_its_model_mapping(
+    output_item_type: str,
+) -> None:
+    row: Final = _audio_file_owned_by_user_a()
+    managed_files, _ = _managed_files_with_fake_prisma(row)
+    request: Final = {
+        "model": "gpt-6.3-astra",
+        "input": [
+            {
+                "type": output_item_type,
+                "call_id": "call_1",
+                "output": [{"type": "input_audio", "file_id": row.unified_file_id}],
+            }
+        ],
+    }
+
+    result: Final = await managed_files.async_pre_call_hook(
+        UserAPIKeyAuth(user_id="user-a"), DualCache(), request, "aresponses"
+    )
+
+    assert isinstance(result, dict), result
+    assert result["model_file_id_mapping"] == {row.unified_file_id: {"model-123": "file-provider"}}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["v1", "v1beta"])
 @pytest.mark.parametrize(("media_type", "field"), [("input_image", "image_url"), ("input_file", "file_url")])

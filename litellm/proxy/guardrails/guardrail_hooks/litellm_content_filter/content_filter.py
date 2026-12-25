@@ -33,6 +33,7 @@ from litellm.constants import (
     DEFAULT_MAX_RECURSE_DEPTH,
 )
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.api_route_to_call_types import is_responses_api_route
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.path_utils import is_within, try_safe_join
@@ -175,6 +176,16 @@ def _streamed_choices(item: object) -> Sequence[StreamingChoices | TextChoices]:
     if isinstance(item, (ModelResponseStream, TextCompletionResponse)):
         return item.choices
     return ()
+
+
+def _streamed_choice_index(choice: StreamingChoices | TextChoices) -> int:
+    index: Final = getattr(choice, "index", 0)
+    return index if isinstance(index, int) else 0
+
+
+async def _replayed(items: Sequence[_StreamItemT]) -> AsyncGenerator[_StreamItemT, None]:
+    for item in items:
+        yield item
 
 
 def _is_choiceless_chunk(item: object) -> bool:
@@ -1141,27 +1152,6 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         return "".join(digits) if digits else None
 
-    def _check_patterns(self, text: str) -> tuple[str, str, ContentFilterAction] | None:
-        """
-        Check text against all compiled regex patterns.
-
-        Args:
-            text: Text to check
-
-        Returns:
-            Tuple of (matched_text, pattern_name, action) if match found, None otherwise
-        """
-        for pattern_entry in self.compiled_patterns:
-            spans = self._find_pattern_spans(text, pattern_entry)
-            if spans:
-                start, end = spans[0]
-                matched_text = text[start:end]
-                pattern_name = pattern_entry["pattern_name"]
-                action = pattern_entry["action"]
-                verbose_proxy_logger.debug("Pattern '%s' matched: %s...", pattern_name, matched_text[:20])
-                return (matched_text, pattern_name, action)
-        return None
-
     def _check_conditional_categories(
         self, text: str, exceptions: list[str]
     ) -> tuple[str, str, str, ContentFilterAction] | None:
@@ -1724,20 +1714,6 @@ class ContentFilterGuardrail(CustomGuardrail):
         translating escaped '*' into '.?'.
         """
         return re.escape(keyword).replace(r"\*", ".?")
-
-    def _mask_content(self, text: str, pattern_name: str) -> str:
-        """
-        Mask sensitive content in text.
-
-        Args:
-            text: Text containing sensitive content
-            pattern_name: Name of the pattern that matched
-
-        Returns:
-            Text with sensitive content masked
-        """
-        redaction_tag: Final = self.pattern_redaction_format.format(pattern_name=pattern_name.upper())
-        return redaction_tag
 
     async def _process_images(self, images: list[str], detections: list[ContentFilterDetection]) -> None:
         """
@@ -2344,6 +2320,29 @@ class ContentFilterGuardrail(CustomGuardrail):
     def _merge_detections(detections: Sequence[ContentFilterDetection]) -> tuple[ContentFilterDetection, ...]:
         return tuple(detection for index, detection in enumerate(detections) if detection not in detections[:index])
 
+    async def _filtered_responses_stream(
+        self,
+        response: AsyncIterable[object],
+        request_data: dict[str, object],  # mutable-ok: the per-request state dict every guardrail hook shares
+        start_time: datetime,
+    ) -> tuple[object, ...]:
+        from litellm.llms.openai.responses.guardrail_translation.handler import rewrite_buffered_responses_stream
+
+        try:
+            events: Final = [event async for event in response]
+        except Exception as e:
+            self._log_guardrail_information(
+                request_data=request_data,
+                detections=[],
+                status="guardrail_failed_to_respond",
+                start_time=start_time,
+                masked_entity_count={},
+                exception_str=str(e),
+                duration=0.0,
+            )
+            raise
+        return await rewrite_buffered_responses_stream(_replayed(events), self, request_data)
+
     async def async_post_call_streaming_iterator_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
@@ -2355,6 +2354,7 @@ class ContentFilterGuardrail(CustomGuardrail):
 
         For BLOCK action: Raises HTTPException immediately when blocked content is detected.
         For MASK action: Content is buffered to handle patterns split across chunks.
+        A Responses API stream is held until all of it is scanned.
 
         At stream end (including when BLOCK raises HTTPException), write a
         standard_logging_guardrail_information entry into request_data["metadata"]
@@ -2362,10 +2362,15 @@ class ContentFilterGuardrail(CustomGuardrail):
         and the UI Request Lifecycle panel. Mirrors apply_guardrail's finally-block
         contract.
         """
+        start_time: Final = datetime.now()
+        if is_responses_api_route(user_api_key_dict.request_route):
+            for event in await self._filtered_responses_stream(response, request_data, start_time):
+                yield event
+            return
+
         state_by_choice: Final[dict[tuple[int, str], _StreamedChoiceState]] = {}
         plan: Final = self._streamed_scan_plan()
 
-        start_time: Final = datetime.now()
         scan_seconds: float = 0.0  # rebind-ok: accumulates per-chunk scan time across the stream
         detections: list[ContentFilterDetection] = []
         masked_entity_count: Final[dict[str, int]] = {}
@@ -2381,10 +2386,7 @@ class ContentFilterGuardrail(CustomGuardrail):
                 response, lambda last_item: _end_of_stream_chunk(last_item, state_by_choice)
             ):
                 for choice, field, new_content in _streamed_texts(item):
-                    choice_index = getattr(choice, "index", 0)
-                    if not isinstance(choice_index, int):
-                        choice_index = 0
-                    state_key = (choice_index, field)
+                    state_key = (_streamed_choice_index(choice), field)
 
                     is_final = stream_ended or bool(getattr(choice, "finish_reason", None))
                     if not new_content and not is_final:
