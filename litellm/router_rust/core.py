@@ -187,7 +187,6 @@ from litellm.router_rust.steps.access import (
     caller_fields,
     pinned_deployment_wildcard_grant,
     selection_refusal,
-    wildcard_scope_grants,
 )
 from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks, narrowed_for_custom_pick
 from litellm.router_rust.steps.plugins import SYNC_PATH_MESSAGE, candidate_models, run_plugins
@@ -1237,8 +1236,8 @@ def _request_start_fields(request: Mapping[str, object]) -> RequestStartFields:
         ) from None
 
 
-def _start_fields(request: Mapping[str, object]) -> Mapping[str, object]:
-    """The request fields the Rust core routes on."""
+def _start_fields(request: Mapping[str, object], model: object, registry: RouterRegistry) -> Mapping[str, object]:
+    """The request fields the Rust core routes on for a call for ``model``."""
     normalized: Final = _request_start_fields(request)
     excluded: Final = {
         name: True
@@ -1257,7 +1256,7 @@ def _start_fields(request: Mapping[str, object]) -> Mapping[str, object]:
     return {
         **request_retry_fields(request.get("num_retries")),
         **request_fields,
-        **caller_fields(request),
+        **caller_fields(request, model, registry),
     }
 
 
@@ -3101,23 +3100,27 @@ class RustCore(
             model,
             _document(
                 {
-                    **_start_fields(request),
+                    **_start_fields(request, model, self.registry()),
                     **({"endpoint": endpoint} if endpoint is not None else {}),
                     "wildcard_request": wildcard_request(model),
                 }
             ),
         )
 
-    def _routing_fields(self, request: Mapping[str, object], messages: object = None) -> Mapping[str, object]:
-        """The request fields the Rust core routes on, and whether its tag stage may apply: the
-        router's ``enable_tag_filtering``, the request's own, or a deployment's
+    def _routing_fields(
+        self, request: Mapping[str, object], messages: object = None, model: object = None
+    ) -> Mapping[str, object]:
+        """The request fields the Rust core routes on for ``model`` (the request's own by default), and whether its
+        tag stage may apply: the router's ``enable_tag_filtering``, the request's own, or a deployment's
         ``model_info.enable_tag_filtering`` (``get_deployments_for_tag``'s effective setting)."""
         filter_tags: Final = (
             self._resolved.enable_tag_filtering
             or request.get("enable_tag_filtering") is True
             or self._model_tag_filtering()
         )
-        fields: dict[str, object] = dict(_start_fields(request))  # mutable-ok: built up below  # rebind-ok: same
+        fields: dict[str, object] = dict(  # mutable-ok: built up below  # rebind-ok: same
+            _start_fields(request, request.get("model") if model is None else model, self.registry())
+        )
         fields.update(self._group_policy_fields(request))
         team_id: Final = get_request_team_id(request)
         pinned_grant: Final = pinned_deployment_wildcard_grant(
@@ -3125,11 +3128,6 @@ class RustCore(
         )
         if pinned_grant is not None:
             fields["allowed_models"] = list(pinned_grant)
-        pattern_scopes: Final = wildcard_scope_grants(
-            request.get("model"), fields.get("scope_models"), team_id, self.registry()
-        )
-        if pattern_scopes is not None:
-            fields["scope_models"] = pattern_scopes
         if filter_tags:
             fields["filter_tags"] = True
         if request_carries_image(messages, request):
@@ -3412,7 +3410,7 @@ class RustCore(
         routing: Final = _document(
             {
                 "model": _routed_model(request),
-                **_start_fields(request),
+                **_start_fields(request, _routed_model(request), self.registry()),
                 **self._group_policy_fields(request),
                 **self._retry_policy_raises(request),
             }
@@ -4563,7 +4561,7 @@ class _Selection:
         self._messages: Final = messages
         self._input: Final = input
         fields: Final = {
-            **core._routing_fields(request, messages),  # pyright: ignore[reportPrivateUsage]  # the selection serves its own core
+            **core._routing_fields(request, messages, self._model),  # pyright: ignore[reportPrivateUsage]  # the selection serves its own core
             **_narrowing_fields(request, kind),
         }  # pyright: ignore[reportPrivateUsage]  # the selection serves its own core
         # The pick's argument alone: a `specific_deployment` key in its request is no argument, and

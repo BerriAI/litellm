@@ -460,24 +460,18 @@ pub fn resolve_request(
     {
         let group = deployment.model_name.clone();
         let litellm_model = deployment.params.model.clone();
-        let names_id = |list: &[String]| list.iter().any(|m| m == name);
-        let (key_models, allowed_models) = if names_id(caller.allowed_models) {
+        let (key_models, allowed_models) = if caller.allowed_models.iter().any(|m| m == name) {
             (&[][..], &[][..])
         } else {
             (caller.key_models, caller.allowed_models)
         };
-        let scopes: Vec<Vec<String>> = caller
-            .scope_models
-            .iter()
-            .filter(|scope| !names_id(scope))
-            .cloned()
-            .collect();
         let accessible = filter_by_access_groups(
             &group,
+            name,
             vec![deployment],
             key_models,
             allowed_models,
-            &scopes,
+            caller.scope_models,
             || model_access_groups(registry, &group, team_id),
         )?;
         if accessible.is_empty() {
@@ -495,6 +489,7 @@ pub fn resolve_request(
     let narrow = |model: &str, deployments: Vec<Arc<Deployment>>| {
         let allowed = filter_by_access_groups(
             model,
+            name,
             deployments,
             caller.key_models,
             caller.allowed_models,
@@ -502,6 +497,21 @@ pub fn resolve_request(
             || model_access_groups(registry, model, team_id),
         )?;
         filter_reserved_deployments(model, allowed, caller, now)
+    };
+    let narrow_to_own_groups = |model: &str, deployments: Vec<Arc<Deployment>>| {
+        let groups: BTreeSet<String> = deployments
+            .iter()
+            .flat_map(|d| d.model_info.access_groups.iter().cloned())
+            .collect();
+        filter_by_access_groups(
+            model,
+            name,
+            deployments,
+            caller.key_models,
+            caller.allowed_models,
+            caller.scope_models,
+            || groups,
+        )
     };
     if routing_group.is_none() && !registry.has_name(model) {
         let early = match team_id {
@@ -511,18 +521,7 @@ pub fn resolve_request(
         }
         .filter(|deployments| !deployments.is_empty());
         if let Some(deployments) = early {
-            let groups: BTreeSet<String> = deployments
-                .iter()
-                .flat_map(|d| d.model_info.access_groups.iter().cloned())
-                .collect();
-            let allowed = filter_by_access_groups(
-                model,
-                deployments,
-                caller.key_models,
-                caller.allowed_models,
-                caller.scope_models,
-                || groups,
-            )?;
+            let allowed = narrow_to_own_groups(model, deployments)?;
             let kept = filter_reserved_deployments(model, allowed, caller, now)?;
             let served = filled_from_own_patterns(kept, name, caller.wildcard_request);
             return resolved(ResolveKind::Group, model, served);
@@ -543,13 +542,15 @@ pub fn resolve_request(
                 let pattern = public.unwrap_or(request);
                 routed_wildcard(pattern, request, std::slice::from_ref(deployment))
             });
-            let kept = filter_reserved_deployments(model, routed.collect(), caller, now)?;
+            let allowed = narrow_to_own_groups(model, routed.collect())?;
+            let kept = filter_reserved_deployments(model, allowed, caller, now)?;
             return resolved(ResolveKind::Wildcard, model, kept);
         }
         if let Some((pattern, deployments)) =
             wildcard_route(registry, model, caller.wildcard_request)
         {
-            let kept = filter_reserved_deployments(model, deployments, caller, now)?;
+            let allowed = narrow_to_own_groups(model, deployments)?;
+            let kept = filter_reserved_deployments(model, allowed, caller, now)?;
             return resolved(ResolveKind::Wildcard, &pattern, kept);
         }
         match default_deployment {
@@ -868,6 +869,7 @@ mod tests {
     #[case::a_scope_and_the_keys_group_keep_what_both_grant(&["A"], vec![vec!["B"]], "shared", &["ab"])]
     #[case::a_scope_pins_a_deployment_in_its_group(&[], vec![vec!["B"]], "ab", &["ab"])]
     #[case::a_scope_naming_the_deployment_id_pins_it(&[], vec![vec!["A", "open"]], "open", &["open"])]
+    #[case::a_key_that_alone_leaves_nothing_keeps_the_empty_result(&["B"], vec![vec!["A"]], "a", &[])]
     fn a_callers_scopes_each_narrow_to_their_access_groups(
         scoped_group: Registry,
         #[case] key: &[&str],
@@ -922,6 +924,83 @@ mod tests {
             matches!(&refused, Err(Error::NoPermittedDeployments { model }) if model == "inter"),
             "{refused:?}"
         );
+    }
+
+    #[rstest]
+    #[case::an_unrestricted_caller(None, &[], vec![], &["open", "grouped"])]
+    #[case::a_key_kept_to_a_group(None, &["G"], vec![], &["grouped"])]
+    #[case::a_scope_kept_to_a_group(None, &[], vec![vec!["G"]], &["grouped"])]
+    #[case::a_key_naming_the_model(None, &["G", "openai/gpt-6-luna"], vec![], &["open", "grouped"])]
+    #[case::a_teams_own_wildcard_kept_to_a_scopes_group(Some("T"), &[], vec![vec!["G"]], &["team-grouped"])]
+    fn a_wildcard_routed_name_is_kept_to_the_callers_groups(
+        #[case] team_id: Option<&str>,
+        #[case] key: &[&str],
+        #[case] scopes: Vec<Vec<&str>>,
+        #[case] expected: &[&str],
+    ) {
+        let registry = registry(json!([
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "open"}},
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"id": "grouped", "access_groups": ["G"]}},
+            {"model_name": "model_name_t_1", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team-open", "team_id": "T", "team_public_model_name": "openai/*"}},
+            {"model_name": "model_name_t_2", "litellm_params": {"model": "openai/*"},
+             "model_info": {"id": "team-grouped", "team_id": "T", "team_public_model_name": "openai/*", "access_groups": ["G"]}},
+        ]));
+        let key_models = owned(key);
+        let scope_models: Vec<Vec<String>> = scopes.iter().map(|scope| owned(scope)).collect();
+        let caller = Caller {
+            team_id,
+            key_models: &key_models,
+            allowed_models: &key_models,
+            scope_models: &scope_models,
+            ..Caller::default()
+        };
+        let resolved = resolve_request(
+            &registry,
+            "openai/gpt-6-luna",
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        );
+        assert_eq!(ids(resolved.unwrap()), expected);
+    }
+
+    #[rstest]
+    #[case::a_scope_naming_the_alias(&[], vec![vec!["fast", "G"]], &["open", "grouped"])]
+    #[case::a_key_naming_the_alias(&["fast", "G"], vec![], &["open", "grouped"])]
+    #[case::a_scope_naming_only_the_group(&[], vec![vec!["G"]], &["grouped"])]
+    fn a_list_naming_an_alias_reaches_every_deployment_of_its_target(
+        #[case] key: &[&str],
+        #[case] scopes: Vec<Vec<&str>>,
+        #[case] expected: &[&str],
+    ) {
+        let specs: Vec<DeploymentSpec> = serde_json::from_value(json!([
+            {"model_name": "gpub", "litellm_params": {"model": "openai/open"}, "model_info": {"id": "open"}},
+            {"model_name": "gpub", "litellm_params": {"model": "openai/grouped"}, "model_info": {"id": "grouped", "access_groups": ["G"]}},
+        ]))
+        .unwrap();
+        let aliases = BTreeMap::from([("fast".to_owned(), "gpub".to_owned())]);
+        let registry = Registry::build(specs, aliases, Vec::new()).unwrap();
+        let key_models = owned(key);
+        let scope_models: Vec<Vec<String>> = scopes.iter().map(|scope| owned(scope)).collect();
+        let caller = Caller {
+            key_models: &key_models,
+            allowed_models: &key_models,
+            scope_models: &scope_models,
+            ..Caller::default()
+        };
+        let resolved = resolve_request(
+            &registry,
+            "fast",
+            false,
+            caller,
+            None,
+            None,
+            Timestamp::now(),
+        );
+        assert_eq!(ids(resolved.unwrap()), expected);
     }
 
     #[rstest]

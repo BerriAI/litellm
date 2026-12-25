@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING, Final
 from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, request_user_api_key_auth
+from litellm.litellm_core_utils.routing_common_utils import (
+    get_request_team_id,
+    is_proxy_admin_request,
+    request_user_api_key_auth,
+)
 
 if TYPE_CHECKING:
     from litellm.router_api import RouterRegistry
@@ -40,15 +44,20 @@ def _scope_models(auth: object) -> tuple[tuple[str, ...], ...]:
     return tuple(sorted(frozenset(tuple(sorted(frozenset(scope))) for scope in auth.model_scopes)))
 
 
-def caller_fields(request: Mapping[str, object]) -> Mapping[str, object]:
+def caller_fields(
+    request: Mapping[str, object], routed_model: object, registry: RouterRegistry
+) -> Mapping[str, object]:
     """``proxy_admin``, ``allowed_models``, ``key_models``, ``scope_models`` and ``admin_model`` for the Rust request
-    document."""
+    document of a call for ``routed_model``."""
     auth: Final[object] = request_user_api_key_auth(request)
     if auth is None:
         return {}
     key: Final = sorted({*_names(getattr(auth, "models", None))})
     allowed: Final = sorted({*key, *_names(getattr(auth, "team_models", None))})
-    scopes: Final = _scope_models(auth)
+    listed_scopes: Final = _scope_models(auth)
+    scopes: Final = (
+        wildcard_scope_grants(routed_model, listed_scopes, get_request_team_id(request), registry) or listed_scopes
+    )
     admin: Final = is_proxy_admin_request(request)
     model: Final = _admin_model(request) if admin else None
     return {

@@ -527,6 +527,76 @@ async def test_a_model_list_reaching_a_pinned_deployment_through_a_pattern_keeps
     assert response._hidden_params["model_id"] == "open"
 
 
+def test_the_routable_lookup_sees_a_pattern_reaching_the_model_as_calls_do() -> None:
+    routable: Final = _shared_name_router().registry().deployments(
+        "gpub", source="routable", request={"metadata": {"user_api_key_auth": _auth_held_to(("G", "gp*"))}}
+    )
+
+    assert {deployment["model_info"]["id"] for deployment in routable} == {"open", "grouped"}
+
+
+@pytest.mark.asyncio
+async def test_a_model_list_naming_a_router_alias_reaches_every_deployment_of_its_target() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpub",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-1", "mock_response": "open"},
+                "model_info": {"id": "open"},
+            },
+            {
+                "model_name": "gpub",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-2", "mock_response": "grouped"},
+                "model_info": {"id": "grouped", "access_groups": ["G"]},
+            },
+        ],
+        model_group_alias={"fast": "gpub"},
+    )
+    metadata: Final = {"user_api_key_auth": _auth_held_to(("fast", "G"))}
+
+    healthy: Final = await router.select("fast", {"model": "fast", "metadata": metadata}, kind="healthy")
+
+    assert {deployment["model_info"]["id"] for deployment in healthy} == {"open", "grouped"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "auth",
+    [
+        pytest.param(_auth_held_to(("G",)), id="end-user-or-project"),
+        pytest.param(UserAPIKeyAuth(api_key="hashed-key", models=["G"]), id="key"),
+    ],
+)
+async def test_a_wildcard_routed_name_is_kept_to_the_callers_group(auth: UserAPIKeyAuth) -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "key-1", "mock_response": "open"},
+                "model_info": {"id": "open"},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "key-2", "mock_response": "grouped"},
+                "model_info": {"id": "grouped", "access_groups": ["G"]},
+            },
+        ]
+    )
+
+    served: Final = {
+        (
+            await router.acompletion(
+                model="openai/gpt-6-luna",
+                messages=[{"role": "user", "content": "hi"}],
+                metadata={"user_api_key_auth": auth},
+            )
+        )._hidden_params["model_id"]
+        for _ in range(10)
+    }
+
+    assert served == {"grouped"}
+
+
 @pytest.mark.asyncio
 async def test_an_auth_object_carrying_only_key_models_still_routes_by_them() -> None:
     auth: Final = SimpleNamespace(models=["G"], team_models=[])

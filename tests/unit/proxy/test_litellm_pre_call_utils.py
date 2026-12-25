@@ -397,6 +397,50 @@ async def test_stamped_auth_object_reflects_header_derived_identity():
 
 
 @pytest.mark.asyncio
+async def test_a_model_list_naming_the_team_alias_reaches_every_deployment_of_its_target() -> None:
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    request_mock: Final = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+    user_api_key_dict: Final = UserAPIKeyAuth(
+        api_key="hashed-key", team_id="team-1", team_model_aliases={"team-fast": "gpub"}, metadata={}, team_metadata={}
+    )
+    user_api_key_dict.apply_object_model_scopes((("team-fast", "G"),))
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "gpub", "litellm_params": {"model": "openai/gpt-6.3-astra"}, "model_info": {"id": "open"}},
+            {
+                "model_name": "gpub",
+                "litellm_params": {"model": "openai/gpt-6.3-astra"},
+                "model_info": {"id": "grouped", "access_groups": ["G"]},
+            },
+        ]
+    )
+
+    prepared: Final = await add_litellm_data_to_request(
+        data={"model": "team-fast"},
+        request=request_mock,
+        user_api_key_dict=user_api_key_dict,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+    healthy: Final = await router.select(
+        "gpub", {"model": prepared["model"], "metadata": prepared["metadata"]}, kind="healthy"
+    )
+
+    assert prepared["model"] == "gpub"
+    assert {deployment["model_info"]["id"] for deployment in healthy} == {"open", "grouped"}
+
+
+@pytest.mark.asyncio
 async def test_arrival_time_prefers_litellm_received_at_over_time_time():
     """LIT-6012: by the time this function runs, auth has already completed, so
     time.time() here would silently exclude the whole auth phase from the

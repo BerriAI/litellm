@@ -157,14 +157,17 @@ pub fn filter_reserved(
 }
 
 /// `_filter_deployments_by_model_access_groups`: a caller that reaches `model` only through access
-/// groups is kept to the deployments in those groups. A key's own `key_models` decide when they
+/// groups is kept to the deployments in those groups. A list naming `model` or the `requested`
+/// name it was resolved from reaches every deployment. A key's own `key_models` decide when they
 /// restrict the key and reach `model`; otherwise its `allowed_models` (`models` plus
 /// `team_models`) do. Each of `scope_models` then narrows the same way on its own, so a deployment
 /// stays only when every list that grants groups grants one of its own. `model_groups` are the
-/// access groups the rows listed for `model` carry. When the scopes leave none of `model`'s
-/// deployments the caller is refused with [`Error::NoPermittedDeployments`].
+/// access groups the rows listed for `model` carry. When the key and team narrowing keeps some of
+/// `model`'s deployments and the scopes then leave none, the caller is refused with
+/// [`Error::NoPermittedDeployments`].
 pub fn filter_by_access_groups(
     model: &str,
+    requested: &str,
     deployments: Vec<Arc<Deployment>>,
     key_models: &[String],
     allowed_models: &[String],
@@ -176,7 +179,9 @@ pub fn filter_by_access_groups(
             .any(|m| ModelEntry::of(m) == ModelEntry::Special(kind))
     };
     let whole = |list: &[String]| {
-        list.is_empty() || list.iter().any(|m| m == model) || special(list, SpecialModel::Every)
+        list.is_empty()
+            || list.iter().any(|m| m == model || m == requested)
+            || special(list, SpecialModel::Every)
     };
     let key =
         Some(key_models).filter(|key| !key.is_empty() && !special(key, SpecialModel::TeamModels));
@@ -214,18 +219,19 @@ pub fn filter_by_access_groups(
     if narrowing.is_empty() {
         return Ok(deployments);
     }
+    let in_groups = |d: &Arc<Deployment>, groups: &BTreeSet<&String>| {
+        d.model_info
+            .access_groups
+            .iter()
+            .any(|g| groups.contains(g))
+    };
+    let caller_keeps_any =
+        caller_groups.is_empty() || deployments.iter().any(|d| in_groups(d, &caller_groups));
     let kept: Vec<Arc<Deployment>> = deployments
         .into_iter()
-        .filter(|d| {
-            narrowing.iter().all(|groups| {
-                d.model_info
-                    .access_groups
-                    .iter()
-                    .any(|g| groups.contains(g))
-            })
-        })
+        .filter(|d| narrowing.iter().all(|groups| in_groups(d, groups)))
         .collect();
-    if kept.is_empty() && !scope_groups.is_empty() {
+    if kept.is_empty() && caller_keeps_any && !scope_groups.is_empty() {
         return Err(Error::NoPermittedDeployments {
             model: model.to_owned(),
         });
