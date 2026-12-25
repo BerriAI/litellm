@@ -304,6 +304,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._queued_web_search_call_ids: set[str] = set()  # mutable-ok: emitted call ids
         self._late_web_search_call_ids: set[str] = set()  # mutable-ok: calls an earlier response started
         self._arrived_web_search_call_ids: tuple[str, ...] = ()
+        self._finished_web_search_call_ids: tuple[str, ...] = ()
+        self._in_progress_web_search_call_ids: frozenset[str] = frozenset()
         self._tool_search = tool_search_routing(request_tools)
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
         self._tool_search_output_index_by_call_id: Mapping[str, int] = MappingProxyType({})
@@ -553,7 +555,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 output_index = self._get_or_assign_tool_output_index(call_id)
                 if isinstance(call_id, str) and call_id not in self._web_search_calls and status != "in_progress":
                     self._arrived_web_search_call_ids = (*self._arrived_web_search_call_ids, call_id)
+                elif status != "in_progress" and call_id in self._in_progress_web_search_call_ids:
+                    self._finished_web_search_call_ids = (*self._finished_web_search_call_ids, call_id)
                 self._web_search_calls[call_id] = item
+                self._in_progress_web_search_call_ids = (
+                    self._in_progress_web_search_call_ids | {call_id}
+                    if status == "in_progress"
+                    else self._in_progress_web_search_call_ids - {call_id}
+                )
                 if status == "in_progress":
                     self._pending_tool_events = [
                         event
@@ -767,9 +776,11 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if self._reasoning_active and not self._reasoning_done_emitted:
             return
         arrived: Final = self._arrived_web_search_call_ids
+        finished: Final = self._finished_web_search_call_ids
         self._arrived_web_search_call_ids = ()
-        for call_id in arrived:
-            if call_id in claimed or call_id in self._queued_web_search_call_ids:
+        self._finished_web_search_call_ids = ()
+        for call_id in (*(call_id for call_id in arrived if call_id not in claimed), *finished):
+            if call_id in self._queued_web_search_call_ids:
                 continue
             self._pending_response_events.extend(self._web_search_events(call_id, self._web_search_calls[call_id]))
             self._queued_web_search_call_ids.add(call_id)
@@ -1327,7 +1338,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             item=BaseLiteLLMOpenAIResponseObject(
                 **{
                     "id": self._cached_item_id,
-                    "status": "completed",
+                    "status": LiteLLMCompletionResponsesConfig.responses_status_for_choice(
+                        litellm_complete_object.choices[0]
+                    ),
                     "type": "message",
                     "role": "assistant",
                     "content": [*text_parts, *refusal_parts],

@@ -73,6 +73,7 @@ from litellm.constants import (
     PROXY_REJECTED_BEFORE_ROUTING_KEY,
     REDACTED_BY_LITELLM,
     REDIS_SPEND_LOGS_BUFFER_DEQUEUE_COUNT,
+    SENT_SESSION_ID_PARAM_KEY,
     SPEND_LOG_QUEUE_MAX_BYTES,
     SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS,
     SPEND_LOG_WRITE_BATCH_MAX_BYTES,
@@ -245,6 +246,7 @@ from litellm.litellm_core_utils.litellm_logging import (
     registered_model_info,
 )
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
+from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.redact_messages import (
     MESSAGE_REDACTION_ENABLE_HEADERS,
     TokenDataCheckedFields,
@@ -5692,6 +5694,13 @@ class ProxyLogging:
                 **(
                     {"proxy_server_request": dict(logging_safe_proxy_server_request)}
                     if logging_safe_proxy_server_request is not None
+                    else {}
+                ),
+                **(
+                    sent_session_kwargs(
+                        {key: value for key, value in request_fields.items() if key != SENT_SESSION_ID_PARAM_KEY}
+                    )
+                    if error_type != ProxyErrorTypes.auth_error
                     else {}
                 ),
                 "metadata": {

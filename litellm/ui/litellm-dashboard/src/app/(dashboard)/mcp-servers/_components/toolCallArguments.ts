@@ -145,71 +145,98 @@ export const hasNestedParamsSchema = (schema: InputSchema): boolean => {
   return params.type === "object" && params.properties !== undefined;
 };
 
-function buildArrayItems(items: InputSchemaProperty | InputSchemaProperty[] | undefined): unknown[] {
+interface SeedTracker {
+  missesRequiredValue: boolean;
+}
+
+function buildArrayItems(
+  items: InputSchemaProperty | InputSchemaProperty[] | undefined,
+  tracker?: SeedTracker,
+): unknown[] {
   if (!items) return [];
   if (Array.isArray(items)) {
-    const seeded = items.map((item) => buildDefaultValue(item));
-    return seeded.includes(undefined) ? [] : seeded;
+    const itemTracker: SeedTracker = { missesRequiredValue: false };
+    const seeded = items.map((item) => buildDefaultValue(item, undefined, itemTracker));
+    if (seeded.includes(undefined)) return [];
+    if (tracker && itemTracker.missesRequiredValue) tracker.missesRequiredValue = true;
+    return seeded;
   }
-  const itemDefault = buildDefaultValue(items);
+  const itemDefault = buildDefaultValue(items, undefined, tracker);
   return itemDefault === undefined ? [] : [itemDefault];
 }
 
-function buildObjectDefault(prop: InputSchemaProperty, effectiveDefault: unknown): Record<string, unknown> {
+function buildObjectDefault(
+  prop: InputSchemaProperty,
+  effectiveDefault: unknown,
+  tracker?: SeedTracker,
+): Record<string, unknown> {
   const base: Record<string, unknown> = isPlainObject(effectiveDefault) ? effectiveDefault : {};
   if (!prop.properties) return { ...base };
   return {
     ...base,
     ...Object.fromEntries(
       Object.entries(prop.properties)
-        .map(([childKey, childProp]) => [childKey, buildDefaultValue(childProp, base[childKey])] as const)
-        .filter(([, value]) => value !== undefined),
+        .map(([childKey, childProp]) => [childKey, buildDefaultValue(childProp, base[childKey], tracker)] as const)
+        .filter(([childKey, value]) => {
+          if (value === undefined && tracker && prop.required?.includes(childKey)) tracker.missesRequiredValue = true;
+          return value !== undefined;
+        }),
     ),
   };
 }
 
-function buildArrayDefault(prop: InputSchemaProperty, effectiveDefault: unknown): unknown {
+function buildArrayDefault(prop: InputSchemaProperty, effectiveDefault: unknown, tracker?: SeedTracker): unknown {
   if (Array.isArray(effectiveDefault)) {
     const itemSchema = prop.items;
     if (!itemSchema) return effectiveDefault;
     if (effectiveDefault.length === 0) {
-      const sample = buildArrayItems(itemSchema);
+      const sample = buildArrayItems(itemSchema, tracker);
       return sample.length > 0 ? sample : effectiveDefault;
     }
     if (Array.isArray(itemSchema)) {
       return effectiveDefault.map((value: unknown, index: number) =>
-        buildDefaultValue(itemSchema[index] ?? itemSchema[itemSchema.length - 1], value),
+        buildDefaultValue(itemSchema[index] ?? itemSchema[itemSchema.length - 1], value, tracker),
       );
     }
-    return effectiveDefault.map((value: unknown) => buildDefaultValue(itemSchema, value));
+    return effectiveDefault.map((value: unknown) => buildDefaultValue(itemSchema, value, tracker));
   }
   if (effectiveDefault !== undefined) return effectiveDefault;
-  return buildArrayItems(prop.items);
+  return buildArrayItems(prop.items, tracker);
 }
 
-function buildDefaultValue(declared: InputSchemaProperty | undefined, overrideDefault?: unknown): unknown {
+function buildDefaultValue(
+  declared: InputSchemaProperty | undefined,
+  overrideDefault?: unknown,
+  tracker?: SeedTracker,
+): unknown {
   if (!declared) return undefined;
   const prop = resolveSchemaProperty(declared);
   const effectiveDefault: unknown = overrideDefault !== undefined ? overrideDefault : prop.default;
   if (effectiveDefault === null) return null;
 
-  if (prop.type === "object") return buildObjectDefault(prop, effectiveDefault);
-  if (prop.type === "array") return buildArrayDefault(prop, effectiveDefault);
+  if (prop.type === "object") return buildObjectDefault(prop, effectiveDefault, tracker);
+  if (prop.type === "array") {
+    const seeded = buildArrayDefault(prop, effectiveDefault, tracker);
+    if (tracker && Array.isArray(seeded) && seeded.length < (prop.minItems ?? 0)) tracker.missesRequiredValue = true;
+    return seeded;
+  }
   if (effectiveDefault !== undefined) return effectiveDefault;
 
   return prop.type === "integer" || prop.type === "number" || prop.type === "boolean" ? undefined : "";
 }
 
 export const initialArgumentValues = (fields: readonly ToolArgumentField[]): unknown[] =>
-  fields.map(({ prop }) => {
+  fields.map(({ prop, required }) => {
     const resolved = resolveSchemaProperty(prop);
     if (resolved.type === "string" && resolved.enum && resolved.default === undefined) return null;
     if (resolved.default === undefined) {
       if (resolved.type === "boolean") return null;
       if (resolved.type === "integer" || resolved.type === "number") return "";
     }
-    const defaultValue = buildDefaultValue(resolved);
+    const tracker: SeedTracker = { missesRequiredValue: false };
+    const defaultValue = buildDefaultValue(resolved, undefined, tracker);
     if (isJsonField(resolved)) {
+      if (!required && tracker.missesRequiredValue) return "";
       return isBlank(defaultValue) ? "" : JSON.stringify(defaultValue, null, 2);
     }
     return defaultValue;

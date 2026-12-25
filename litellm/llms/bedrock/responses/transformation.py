@@ -266,14 +266,18 @@ def _web_search_type(tool: object) -> str | None:
     return tool_type if isinstance(tool_type, str) and tool_type.startswith("web_search") else None
 
 
-def _without_web_search_the_region_rejects(
-    params: Mapping[str, object], region: str, drop_params: object
-) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
+def _web_search_types_drop_params_may_drop(params: Mapping[str, object], drop_params: object) -> tuple[str, ...]:
     tools: Final = _as_object_sequence(params.get("tools"))
-    if region in BEDROCK_RUNTIME_WEB_SEARCH_REGIONS or not drops_unsupported_params(drop_params) or tools is None:
-        return dict(params)
-    dropped_types: Final = sorted({dropped for tool in tools if (dropped := _web_search_type(tool)) is not None})
-    if not dropped_types:
+    if tools is None or not drops_unsupported_params(drop_params):
+        return ()
+    return tuple(sorted({dropped for tool in tools if (dropped := _web_search_type(tool)) is not None}))
+
+
+def _without_web_search_the_region_rejects(
+    params: Mapping[str, object], region: str | None, dropped_types: Sequence[str]
+) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
+    tools: Final = _as_object_sequence(params.get("tools")) if dropped_types else None
+    if tools is None or region is None or region in BEDROCK_RUNTIME_WEB_SEARCH_REGIONS:
         return dict(params)
     return _without_tool_choice_the_dropped_tools_leave_unusable(
         _with_tools_dropped(
@@ -450,13 +454,17 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         headers: dict,  # mutable-ok: same
     ) -> dict[str, object]:  # mutable-ok: same
         inlined: Final = MappingProxyType({url: self.fetch_image(url) for url in collect_remote_image_urls(input)})
+        droppable_web_search: Final = _web_search_types_drop_params_may_drop(
+            response_api_optional_request_params, litellm_params.drop_params
+        )
         return self._transform_inlined_request(
             model=model,
             input=inline_remote_image_urls(input, inlined),
             response_api_optional_request_params=response_api_optional_request_params,
             litellm_params=litellm_params,
             headers=headers,
-            source_region=self._source_region(litellm_params),
+            source_region=self._source_region(litellm_params) if droppable_web_search else None,
+            droppable_web_search=droppable_web_search,
         )
 
     async def async_transform_responses_api_request(
@@ -469,13 +477,17 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     ) -> dict[str, object]:  # mutable-ok: same
         remote_urls: Final = collect_remote_image_urls(input)
         data_uris: Final = await asyncio.gather(*(self.async_fetch_image(url) for url in remote_urls))
+        droppable_web_search: Final = _web_search_types_drop_params_may_drop(
+            response_api_optional_request_params, litellm_params.drop_params
+        )
         return self._transform_inlined_request(
             model=model,
             input=inline_remote_image_urls(input, MappingProxyType(dict(zip(remote_urls, data_uris, strict=True)))),
             response_api_optional_request_params=response_api_optional_request_params,
             litellm_params=litellm_params,
             headers=headers,
-            source_region=await run_aws_signing(self._source_region, litellm_params),
+            source_region=await run_aws_signing(self._source_region, litellm_params) if droppable_web_search else None,
+            droppable_web_search=droppable_web_search,
         )
 
     def _transform_inlined_request(
@@ -485,7 +497,8 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         response_api_optional_request_params: dict[str, object],  # mutable-ok: signature fixed by the override contract
         litellm_params: GenericLiteLLMParams,
         headers: dict,  # mutable-ok: same
-        source_region: str,
+        source_region: str | None,
+        droppable_web_search: Sequence[str],
     ) -> dict[str, object]:  # mutable-ok: same
         normalized_input, rewritten_types = normalize_codex_input_items(
             input, keep_encrypted_agent_messages=self.supports_encrypted_agent_messages()
@@ -499,7 +512,7 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
             model=_without_chat_completions_route(model),
             input=normalized_input,
             response_api_optional_request_params=_without_web_search_the_region_rejects(
-                response_api_optional_request_params, source_region, litellm_params.drop_params
+                response_api_optional_request_params, source_region, droppable_web_search
             ),
             litellm_params=litellm_params,
             headers=headers,

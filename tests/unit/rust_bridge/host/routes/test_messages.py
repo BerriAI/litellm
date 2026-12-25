@@ -4559,6 +4559,59 @@ def test_body_params_send_an_advisor_tool_with_the_model_its_proxy_model_group_s
     assert advisor_tool["model"] == advisor_model, "the caller's tool must not be rewritten in place"
 
 
+@pytest.mark.parametrize(
+    ("advisor_model", "sent_model"),
+    [
+        ("anthropic/claude-opus-4-8", "claude-opus-4-8"),
+        ("anthropic/claude-advisor-1", "claude-opus-4-7"),
+        ("claude-opus-4-8", "claude-opus-4-8"),
+    ],
+)
+def test_body_params_resolve_a_provider_prefixed_advisor_model_another_deployment_registered_under_anthropic(
+    monkeypatch: pytest.MonkeyPatch, advisor_model: str, sent_model: str
+) -> None:
+    import litellm
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm import Router
+
+    monkeypatch.setattr(litellm, "anthropic_models", set(litellm.anthropic_models))
+    monkeypatch.setattr(litellm, "model_cost", dict(litellm.model_cost))
+    registered_under_anthropic: Final = {"litellm_provider": "anthropic"}
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "anthropic/*", "litellm_params": {"model": "anthropic/*"}},
+                {"model_name": "code/opus", "litellm_params": {"model": "anthropic/claude-opus-4-7"}},
+                {
+                    "model_name": "priced-opus",
+                    "litellm_params": {"model": "anthropic/claude-opus-4-8"},
+                    "model_info": registered_under_anthropic,
+                },
+                {
+                    "model_name": "priced-advisor",
+                    "litellm_params": {"model": "anthropic/claude-advisor-1"},
+                    "model_info": registered_under_anthropic,
+                },
+            ],
+            model_group_alias={"anthropic/claude-advisor-1": "code/opus"},
+        ),
+    )
+    advisor_tool: Final = {"type": "advisor_20260301", "name": "advisor", "model": advisor_model}
+    request: Final[dict[str, object]] = {
+        "model": "claude-sonnet-5",
+        "custom_llm_provider": "anthropic",
+        "messages": [{"role": "user", "content": "is 91 prime"}],
+        "max_tokens": 8,
+        "tools": [advisor_tool],
+    }
+
+    body: Final = messages_host.body_params(request, asynchronous=True)
+
+    assert body["tools"] == [{**advisor_tool, "model": sent_model}]
+
+
 @pytest.mark.parametrize("enable_prompt_caching", [False, True])
 @pytest.mark.parametrize("metadata_bucket", ["metadata", "litellm_metadata"])
 @pytest.mark.parametrize(
