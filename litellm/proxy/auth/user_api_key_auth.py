@@ -1913,14 +1913,49 @@ def get_api_key(
         passed_in_key = google_auth_key
         api_key = google_auth_key
     elif pass_through_endpoints is not None:
-        for endpoint in pass_through_serving_entries(pass_through_endpoints, route, request):
-            headers = endpoint.get("headers")
-            if isinstance(headers, dict):
-                header_key = _REQUEST_HEADERS_ADAPTER.validate_python(headers).get("litellm_user_api_key")
-                if isinstance(header_key, str) and header_key in request.headers:
-                    api_key = request.headers[header_key]
-                    passed_in_key = api_key
+        for header_key in _pass_through_key_header_names(pass_through_endpoints, route, request):
+            if header_key in request.headers:
+                api_key = request.headers[header_key]
+                passed_in_key = api_key
     return api_key, passed_in_key
+
+
+_MAPPED_ROUTE_KEY_HEADER: Final = "litellm_user_api_key"
+
+
+def _endpoint_key_header(endpoint: Mapping[str, object]) -> str | None:
+    headers: Final = endpoint.get("headers")
+    header_key: Final = (
+        _REQUEST_HEADERS_ADAPTER.validate_python(headers).get(_MAPPED_ROUTE_KEY_HEADER)
+        if isinstance(headers, dict)
+        else None
+    )
+    return header_key if isinstance(header_key, str) else None
+
+
+def _pass_through_key_header_names(
+    pass_through_endpoints: Sequence[object], route: str, request: HTTPConnection
+) -> tuple[str, ...]:
+    configured: Final = map(_endpoint_key_header, pass_through_serving_entries(pass_through_endpoints, route, request))
+    return tuple(header_key for header_key in configured if header_key is not None)
+
+
+def _route_reads_mapped_key_header(route: str) -> bool:
+    normalized_route: Final = normalize_route_for_root_path(route)
+    return normalized_route is not None and any(
+        normalized_route.startswith(prefix) for prefix in LiteLLMRoutes.mapped_pass_through_routes.value
+    )
+
+
+def caller_key_header_names_for(
+    request: HTTPConnection, route: str, pass_through_endpoints: Sequence[object] | None
+) -> frozenset[str]:
+    """Lowercased names of the headers, beyond the standard credential headers, this module reads the caller's key
+    from on this request: the serving pass-through endpoint's configured key header, and ``litellm_user_api_key``
+    under a mapped provider route."""
+    mapped: Final = (_MAPPED_ROUTE_KEY_HEADER,) if _route_reads_mapped_key_header(route) else ()
+    configured: Final = _pass_through_key_header_names(pass_through_endpoints or (), route, request)
+    return frozenset(name.lower() for name in (*mapped, *configured))
 
 
 def _route_pass_through_endpoints(
@@ -1957,12 +1992,8 @@ def pass_through_key(
 ) -> str:
     """The key a pass-through route authenticates: a ``litellm_user_api_key`` header on a mapped provider
     route, then each configured Langfuse endpoint's public key, else ``api_key``."""
-    normalized_route: Final = normalize_route_for_root_path(route)
     mapped_header: Final = (
-        request.headers.get("litellm_user_api_key")
-        if normalized_route is not None
-        and any(normalized_route.startswith(prefix) for prefix in LiteLLMRoutes.mapped_pass_through_routes.value)
-        else None
+        request.headers.get(_MAPPED_ROUTE_KEY_HEADER) if _route_reads_mapped_key_header(route) else None
     )
     return reduce(
         _endpoint_key,

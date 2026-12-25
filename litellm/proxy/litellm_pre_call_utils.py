@@ -131,8 +131,6 @@ from litellm.proxy.auth.auth_utils import (
     get_request_route,
     get_request_route_template,
     reject_unopted_credential_document,
-    request_dispatched_to_pass_through_endpoint,
-    request_dispatched_to_provider_pass_through,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, is_system_tag
@@ -2423,25 +2421,14 @@ def configured_proxy_key_header() -> str | None:
     return configured.lower() if isinstance(configured, str) else None
 
 
-_PASS_THROUGH_KEY_HEADER: Final = "litellm_user_api_key"
-
-
-def _pass_through_endpoint_key_header(endpoint: object) -> str | None:
-    headers: Final = as_str_mapping((as_str_mapping(endpoint) or {}).get("headers")) or {}
-    configured: Final = headers.get(_PASS_THROUGH_KEY_HEADER)
-    return configured.lower() if isinstance(configured, str) else None
-
-
-def caller_key_header_names() -> frozenset[str]:
-    """Header names, beyond the standard credential headers, that ``user_api_key_auth`` reads the caller's key from."""
+def _caller_key_headers_of(request: HTTPConnection) -> frozenset[str]:
     from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import caller_key_header_names_for
 
     settings: Final = as_str_mapping(attribute_or_none(proxy_server, "general_settings")) or {}
-    endpoint_headers: Final = map(
-        _pass_through_endpoint_key_header, as_object_list(settings.get("pass_through_endpoints")) or ()
+    return caller_key_header_names_for(
+        request, get_request_route(request), as_object_list(settings.get("pass_through_endpoints"))
     )
-    configured: Final = (configured_proxy_key_header(), *endpoint_headers)
-    return frozenset((_PASS_THROUGH_KEY_HEADER, *(name for name in configured if name is not None)))
 
 
 def _is_caller_key_header(header: str, key_headers: frozenset[str]) -> bool:
@@ -2475,16 +2462,16 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     }
 
 
-def _with_caller_key_headers_masked(headers: Mapping[str, str]) -> Mapping[str, str]:
-    key_headers: Final = caller_key_header_names()
+def _with_caller_key_headers_masked(request: HTTPConnection, headers: Mapping[str, str]) -> Mapping[str, str]:
+    key_headers: Final = _caller_key_headers_of(request)
     return {
         header: REDACTED_HEADER_VALUE if _is_caller_key_header(header, key_headers) else value
         for header, value in headers.items()
     }
 
 
-def redact_pass_through_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
-    return _with_caller_key_headers_masked(redact_credential_headers(headers))
+def redact_pass_through_headers(request: HTTPConnection, headers: Mapping[str, str]) -> Mapping[str, str]:
+    return _with_caller_key_headers_masked(request, redact_credential_headers(headers))
 
 
 def _without_subprotocol_api_keys(protocols: str) -> str:
@@ -3781,11 +3768,7 @@ def _logging_safe_headers_from(headers: Mapping[str, str]) -> Mapping[str, str]:
 
 
 def _logging_safe_headers_of_request(request: Request, headers: Mapping[str, str]) -> Mapping[str, str]:
-    logged: Final = _logging_safe_headers_from(headers)
-    dispatched_to_pass_through: Final = request_dispatched_to_provider_pass_through(
-        request
-    ) or request_dispatched_to_pass_through_endpoint(request)
-    return _with_caller_key_headers_masked(logged) if dispatched_to_pass_through else logged
+    return _with_caller_key_headers_masked(request, _logging_safe_headers_from(headers))
 
 
 def logging_safe_request_headers(

@@ -9626,7 +9626,12 @@ async def test_chat_logs_keep_a_header_that_only_shares_its_name_with_a_pass_thr
 
 
 @pytest.mark.asyncio
-async def test_a_router_model_pass_through_call_logs_its_litellm_user_api_key_header_masked(monkeypatch):
+@pytest.mark.parametrize(
+    "path",
+    ["/bedrock/model/bedrock-haiku/converse", "/openai/v1/responses", "/openai/deployments/gpt-5.4-nano/chat/completions"],
+    ids=["router-model-pass-through", "openai-responses", "openai-deployment-chat"],
+)
+async def test_a_provider_route_call_logs_its_litellm_user_api_key_header_masked(monkeypatch, path: str):
     from litellm.proxy import proxy_server
 
     monkeypatch.setattr(proxy_server, "general_settings", {})
@@ -9635,8 +9640,7 @@ async def test_a_router_model_pass_through_call_logs_its_litellm_user_api_key_he
         {
             "type": "http",
             "method": "POST",
-            "path": "/bedrock/model/bedrock-haiku/converse",
-            "path_params": {"endpoint": "model/bedrock-haiku/converse"},
+            "path": path,
             "headers": [(b"litellm_user_api_key", caller_key.encode()), (b"x-request-tag", b"kept")],
         }
     )

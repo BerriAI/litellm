@@ -23,6 +23,7 @@ from typing import (
 
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
+from starlette.requests import HTTPConnection
 
 import litellm
 from litellm import Router, constants, provider_list
@@ -42,7 +43,6 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -101,7 +101,7 @@ def pass_through_auth_enabled(endpoint: Mapping[str, object], *, default: bool) 
         return False
 
 
-def pass_through_entry_serves(endpoint: Mapping[str, object], route: str, request: Request) -> bool:
+def pass_through_entry_serves(endpoint: Mapping[str, object], route: str, request: HTTPConnection) -> bool:
     if endpoint.get("path", "") != route:
         return False
     methods: Final = endpoint.get("methods")
@@ -114,7 +114,7 @@ def pass_through_entry_serves(endpoint: Mapping[str, object], route: str, reques
 
 
 def pass_through_serving_entries(
-    endpoints: Sequence[object], route: str, request: Request
+    endpoints: Sequence[object], route: str, request: HTTPConnection
 ) -> tuple[Mapping[str, object], ...]:
     """The proxy falls back to GET when no route handles HEAD directly."""
     entries: Final = tuple(
@@ -1582,7 +1582,7 @@ def route_in_additonal_public_routes(current_route: str):
         return False
 
 
-def get_request_route(request: Request) -> str:
+def get_request_route(request: HTTPConnection) -> str:
     """
     Resolve the request route from the ASGI scope, with ``root_path`` stripped.
 
@@ -3090,9 +3090,7 @@ def request_dispatched_to_pass_through_endpoint(request: Request | None) -> bool
 
 def request_dispatched_to_provider_pass_through(request: Request) -> bool:
     """Built-in provider pass-through handlers (``/anthropic/{endpoint:path}``, ...) bind ``endpoint``."""
-    scope: Final = as_str_mapping(getattr(request, "scope", None))
-    path_params: Final = as_str_mapping(scope.get("path_params")) if scope is not None else None
-    return path_params is not None and "endpoint" in path_params
+    return "endpoint" in request.path_params
 
 
 def get_model_from_request(

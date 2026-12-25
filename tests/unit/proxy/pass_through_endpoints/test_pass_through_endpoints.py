@@ -16131,26 +16131,28 @@ async def test_passthrough_header_and_callback_share_finalized_cost(
         await client.aclose()
 
 
+_KEY_HEADER_ENDPOINTS: Final = (
+    {
+        "path": "/team-gateway",
+        "target": "http://key-header-upstream.invalid/v1/chat",
+        "headers": {"litellm_user_api_key": "X-Team-Gateway-Key"},
+    },
+    {
+        "path": "/other-gateway",
+        "target": "http://key-header-upstream.invalid/v1/chat",
+        "headers": {"litellm_user_api_key": "X-Other-Team-Key"},
+    },
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("key_header", "pass_through_endpoints"),
-    [
-        (
-            "x-team-gateway-key",
-            [
-                {
-                    "path": "/team-gateway",
-                    "target": "http://key-header-upstream.invalid/v1/chat",
-                    "headers": {"litellm_user_api_key": "X-Team-Gateway-Key"},
-                }
-            ],
-        ),
-        ("litellm_user_api_key", []),
-    ],
+    ("path", "key_header"),
+    [("/team-gateway", "x-team-gateway-key"), ("/openai/v1/chat/completions", "litellm_user_api_key")],
     ids=["endpoint-key-header", "mapped-route-key-header"],
 )
 async def test_pass_through_key_header_never_reaches_a_success_callback(
-    monkeypatch: pytest.MonkeyPatch, key_header: str, pass_through_endpoints: list[dict[str, object]]
+    monkeypatch: pytest.MonkeyPatch, path: str, key_header: str
 ) -> None:
     from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
     from litellm.proxy import proxy_server
@@ -16161,7 +16163,7 @@ async def test_pass_through_key_header_never_reaches_a_success_callback(
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
             observed.set_result(kwargs)
 
-    monkeypatch.setattr(proxy_server, "general_settings", {"pass_through_endpoints": pass_through_endpoints})
+    monkeypatch.setattr(proxy_server, "general_settings", {"pass_through_endpoints": list(_KEY_HEADER_ENDPOINTS)})
     monkeypatch.setattr(litellm, "_async_success_callback", [Observer()])
     monkeypatch.setattr(litellm, "success_callback", [])
     caller_key: Final = "-".join(("sk", uuid.uuid4().hex))
@@ -16175,8 +16177,12 @@ async def test_pass_through_key_header_never_reaches_a_success_callback(
             {
                 "type": "http",
                 "method": "GET",
-                "path": "/team-gateway",
-                "headers": [(key_header.encode(), caller_key.encode()), (b"x-request-tag", b"kept")],
+                "path": path,
+                "headers": [
+                    (key_header.encode(), caller_key.encode()),
+                    (b"x-other-team-key", b"team-a"),
+                    (b"x-request-tag", b"kept"),
+                ],
                 "query_string": b"",
                 "scheme": "http",
                 "server": ("test", 80),
@@ -16199,9 +16205,9 @@ async def test_pass_through_key_header_never_reaches_a_success_callback(
     logged_headers: Final = kwargs["litellm_params"]["proxy_server_request"]["headers"]
     custom_headers: Final = kwargs["standard_logging_object"]["metadata"]["requester_custom_headers"]
     assert logged_headers[key_header] == REDACTED_HEADER_VALUE
-    assert logged_headers["x-request-tag"] == "kept"
+    assert logged_headers["x-other-team-key"] == "team-a"
+    assert custom_headers["x-other-team-key"] == "team-a"
     assert custom_headers["x-request-tag"] == "kept"
-    assert caller_key not in json.dumps(custom_headers)
     assert caller_key not in json.dumps(kwargs["standard_logging_object"], default=str)
 
 
