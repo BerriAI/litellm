@@ -15848,6 +15848,8 @@ async def test_user_config_keeps_everything_but_proxy_owned_metadata() -> None:
                 ]
             },
             {"odd-group": "not-a-list"},
+            {"metadata": [{"model": "group-named-metadata", "metadata": {"user_api_key_user_id": "x"}}]},
+            {"user-config-chat": [{"model": "beside-a-note", "metadata": {"user_api_key_user_id": "x"}}], "note": 1},
         ],
         "context_window_fallbacks": "not-a-list",
     }
@@ -15885,6 +15887,8 @@ async def test_user_config_keeps_everything_but_proxy_owned_metadata() -> None:
                 ]
             },
             {"odd-group": "not-a-list"},
+            {"metadata": [{"model": "group-named-metadata"}]},
+            {"user-config-chat": [{"model": "beside-a-note"}], "note": 1},
         ],
         "context_window_fallbacks": "not-a-list",
     }
@@ -16048,26 +16052,54 @@ _FORGED_FALLBACK_TARGET: Final = MappingProxyType(
 )
 
 
+_PRIMARY_DOWN: Final = (500, MappingProxyType({"error": {"message": "primary down"}}))
+_PRIMARY_CONTEXT_WINDOW_EXCEEDED: Final = (
+    400,
+    MappingProxyType(
+        {
+            "error": {
+                "message": "This model's maximum context length is 8 tokens.",
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            }
+        }
+    ),
+)
+
+
 @pytest.mark.parametrize(
-    "fallback_list, fallbacks",
+    "fallback_list, fallbacks, primary_failure",
     [
-        pytest.param("fallbacks", [{"user-config-chat": [dict(_FORGED_FALLBACK_TARGET)]}], id="fallbacks"),
-        pytest.param("default_fallbacks", [dict(_FORGED_FALLBACK_TARGET)], id="default-fallbacks"),
+        pytest.param(
+            "fallbacks", [{"user-config-chat": [dict(_FORGED_FALLBACK_TARGET)]}], _PRIMARY_DOWN, id="fallbacks"
+        ),
+        pytest.param("default_fallbacks", [dict(_FORGED_FALLBACK_TARGET)], _PRIMARY_DOWN, id="default-fallbacks"),
         pytest.param(
             "fallbacks",
             [{"user-config-chat": [{"metadata": dict(_OTHER_PRINCIPAL_METADATA)}]}],
+            _PRIMARY_DOWN,
             id="same-group-retry-target",
         ),
         pytest.param(
             "fallbacks",
             [{"user-config-chat": [dict(_FORGED_FALLBACK_TARGET)], "metadata": {}}],
+            _PRIMARY_DOWN,
             id="group-with-stray-metadata",
+        ),
+        pytest.param(
+            "context_window_fallbacks",
+            [{"user-config-chat": [dict(_FORGED_FALLBACK_TARGET)], "note": "not-a-target-list"}],
+            _PRIMARY_CONTEXT_WINDOW_EXCEEDED,
+            id="context-window-group-with-a-non-list-key",
         ),
     ],
 )
 @pytest.mark.asyncio
 async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call_is_attributed_to(
-    monkeypatch: pytest.MonkeyPatch, fallback_list: str, fallbacks: list[object]
+    monkeypatch: pytest.MonkeyPatch,
+    fallback_list: str,
+    fallbacks: list[object],
+    primary_failure: tuple[int, Mapping[str, object]],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _CallbackMetadataRecorder()
@@ -16111,7 +16143,7 @@ async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call
         )
         with respx.mock(assert_all_called=False) as respx_mock:
             respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(
-                side_effect=[httpx.Response(500, json={"error": {"message": "primary down"}}), ok]
+                side_effect=[httpx.Response(primary_failure[0], json=dict(primary_failure[1])), ok]
             )
             respx_mock.post(f"{_USER_CONFIG_FALLBACK_API_BASE}/chat/completions").mock(return_value=ok)
             await (await route_request(updated, None, None, "acompletion"))

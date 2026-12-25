@@ -1293,20 +1293,20 @@ def _fallbacks_without_target_metadata(fallbacks: object, depth: int = 0) -> obj
     return [_fallback_entry_without_target_metadata(entry, depth) for entry in entries]
 
 
-def _is_fallback_group_map(fields: Mapping[str, object]) -> bool:
-    return bool(fields) and all(as_object_list(targets) is not None for targets in fields.values())
-
-
 def _fallback_entry_without_target_metadata(entry: object, depth: int) -> object:
     fields: Final = as_str_mapping(entry)
     if fields is None:
         return entry
-    kept: Final = {key: value for key, value in fields.items() if key not in _METADATA_SLOTS}
-    if _is_fallback_group_map(kept):
-        return {group: _fallbacks_without_target_metadata(targets, depth + 1) for group, targets in kept.items()}
+    if isinstance(fields.get("model"), str):
+        return {
+            key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value
+            for key, value in fields.items()
+            if key not in _METADATA_SLOTS
+        }
     return {
-        key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value
-        for key, value in kept.items()
+        key: value if as_object_list(value) is None else _fallbacks_without_target_metadata(value, depth + 1)
+        for key, value in fields.items()
+        if key not in _METADATA_SLOTS or as_object_list(value) is not None
     }
 
 
@@ -1369,8 +1369,10 @@ def _user_config_without_proxy_owned_metadata(user_config: object) -> Mapping[st
     """The router fills request metadata from a client ``user_config``'s defaults, deployments and fallback targets
     after the request's own metadata strip, so the names, guardrail results and system tags that strip drops are
     dropped from those slots too. A default ``litellm_metadata`` folds under the default ``metadata`` as the request's
-    own does, while a deployment's or a fallback target's metadata is dropped, since a deployment's reaches nothing but
-    a second logging bucket or, on generic routes, the provider, and a target's replaces the request's own."""
+    own does. A deployment's ``litellm_metadata`` is dropped and its ``metadata`` filtered, since the former reaches
+    nothing but a second logging bucket. A fallback target's metadata is dropped, since it replaces the request's own.
+    Like the auth check's walk, an entry with a string ``model`` is a target and any other entry also maps groups to
+    nested target lists through its list values."""
     fields: Final = as_str_mapping(user_config)
     if fields is None:
         return None
