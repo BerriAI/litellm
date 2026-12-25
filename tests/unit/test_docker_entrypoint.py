@@ -84,9 +84,10 @@ def _run_entrypoint(
     tmp_path: Path,
     use_ddtrace: str | None = None,
     *,
-    entrypoint: Path = DOCKER_ENTRYPOINT,
+    entrypoint: Path | None = None,
     **overrides: str | None,
 ) -> tuple[str, ...]:
+    entrypoint = entrypoint or _entrypoint_with_runtime_config(tmp_path)[0]
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True)
     _write_stubs(bin_dir, STUBBED_EXECUTABLES)
