@@ -100,6 +100,7 @@ from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
+    routes_to_snowflake,
     with_compaction_items_as_params,
 )
 from litellm.responses.mcp.request_context import MCPRequestContext, resolve_inference_mcp_auth
@@ -650,6 +651,7 @@ async def aresponses_api_with_mcp(
                         tool_results=tool_results,
                         original_input=input,
                         preserve_reasoning=not chains_on_first_round,
+                        text_before_reasoning=routes_to_snowflake(model, custom_llm_provider),
                     )
 
                     # Prepare parameters for follow-up call (restores original stream setting)

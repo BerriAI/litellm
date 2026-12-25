@@ -1435,6 +1435,19 @@ def target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) ->
     return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", resolved_provider)
 
 
+def routes_to_snowflake(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    try:
+        return (
+            resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=custom_llm_provider)[1]
+            == "snowflake"
+        )
+    except BadRequestError:
+        return False
+
+
 def target_writes_thinking_blocks_apart(model: str, custom_llm_provider: str | None) -> bool:
     return target_refuses_blank_text(model, custom_llm_provider) and not target_binds_thinking_blocks(
         model, custom_llm_provider
