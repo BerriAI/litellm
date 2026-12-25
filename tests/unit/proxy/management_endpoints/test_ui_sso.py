@@ -3813,7 +3813,7 @@ class TestCLIKeyRegenerationFlow:
                 "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
                 return_value=mock_user_info,
             ),
-            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.proxy_server.prisma_client", _cli_sso_prisma()),
             patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
             patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache),
         ):
@@ -3975,7 +3975,7 @@ class TestCLIKeyRegenerationFlow:
             "user_code_verified": False,
             "session_data": None,
         }
-        mock_prisma = MagicMock()
+        mock_prisma = _cli_sso_prisma()
         mock_prisma.db.litellm_teamtable.find_many = AsyncMock(
             return_value=[
                 MagicMock(
@@ -4067,7 +4067,7 @@ class TestCLIKeyRegenerationFlow:
             "session_data": None,
             **({CLI_SSO_BROWSER_TEAM_CHOICE: True} if browser_team_choice else {}),
         }
-        mock_prisma: Final = MagicMock()
+        mock_prisma: Final = _cli_sso_prisma()
         mock_prisma.db.litellm_teamtable.find_many = AsyncMock(
             return_value=[
                 MagicMock(model_dump=lambda team_id=team_id, alias=alias: {"team_id": team_id, "team_alias": alias})
@@ -8139,7 +8139,7 @@ class TestCliSsoAttributionMetadata:
                 "litellm.proxy.management_endpoints.ui_sso.get_user_info_from_db",
                 get_user_info_mock,
             ),
-            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+            patch("litellm.proxy.proxy_server.prisma_client", _cli_sso_prisma()),
             patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
             patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache),
             patch("litellm.proxy.proxy_server.user_custom_sso", None),
@@ -8246,7 +8246,7 @@ class TestCliSsoAttributionMetadata:
             "user_code_verified": False,
             "session_data": None,
         }
-        mock_prisma = MagicMock()
+        mock_prisma = _cli_sso_prisma()
         saved_metadata: Final = json.loads('{"level":' * 110 + '"recorded"' + '}' * 110)
         mock_prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=MagicMock(metadata=saved_metadata))
         mock_prisma.db.litellm_usertable.update_many = AsyncMock()
@@ -10177,7 +10177,7 @@ async def test_cli_completion_persists_assertion_under_db_user_id():
                 "user_role": None,
             },
             user_defined_values=None,
-            prisma_client=MagicMock(),
+            prisma_client=_cli_sso_prisma(),
             user_api_key_cache=MagicMock(),
             cli_sso_session_cache=MagicMock(),
             proxy_logging_obj=MagicMock(),
@@ -10419,7 +10419,7 @@ async def test_cli_funnel_reports_an_uncaptured_assertion(monkeypatch, caplog):
                     "user_role": None,
                 },
                 user_defined_values=None,
-                prisma_client=MagicMock(),
+                prisma_client=_cli_sso_prisma(),
                 user_api_key_cache=MagicMock(),
                 cli_sso_session_cache=MagicMock(),
                 proxy_logging_obj=MagicMock(),
@@ -10429,6 +10429,12 @@ async def test_cli_funnel_reports_an_uncaptured_assertion(monkeypatch, caplog):
     warnings = _id_jag_gap_warnings(caplog)
     assert len(warnings) == 1
     assert "no usable id_token" in str(warnings[0])
+
+
+def _cli_sso_prisma() -> MagicMock:
+    prisma = MagicMock()
+    prisma.writer_db.litellm_usertable.find_unique = AsyncMock(return_value=None)
+    return prisma
 
 
 def _cli_callback_kwargs(flow):
@@ -10443,7 +10449,7 @@ def _cli_callback_kwargs(flow):
             "user_role": None,
         },
         "user_defined_values": None,
-        "prisma_client": MagicMock(),
+        "prisma_client": _cli_sso_prisma(),
         "user_api_key_cache": MagicMock(),
         "cli_sso_session_cache": MagicMock(),
         "proxy_logging_obj": MagicMock(),
@@ -10785,7 +10791,7 @@ async def test_cli_sso_callback_completes_for_an_existing_user_when_custom_sso_r
     )
 
     with (
-        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.prisma_client", _cli_sso_prisma()),
         patch("litellm.proxy.proxy_server.user_api_key_cache", mock_cache),
         patch("litellm.proxy.proxy_server.cli_sso_session_cache", mock_cache),
         patch("litellm.proxy.proxy_server.user_custom_sso", custom_sso),

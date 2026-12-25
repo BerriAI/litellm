@@ -1008,16 +1008,17 @@ def test_auto_login_from_a_terminal_signs_in_to_the_team_env_var_without_a_team_
         assert TEAM_PROMPT not in printed, printed
 
 
+def _stored_key(home: Path) -> str:
+    return string_value(JSON_OBJECT.validate_json((home / ".litellm" / "token.json").read_bytes())["key"])
+
+
 def _lite_login_key(proxy: OwnedProxy, idp: Idp, home: Path, subject: str) -> str:
     home.mkdir()
     with _lite(proxy.gateway, home, ("login",), {}) as run:
         _sign_in_from_the_terminal(OneWorkerProxy(idp, proxy), run, subject)
         printed: Final = run.printed_once_exited()
     assert run.process.poll() == 0, printed
-    with _lite(proxy.gateway, home, ("auth", "print-token"), {}) as helper:
-        token: Final = helper.printed_once_exited().strip()
-    assert helper.process.poll() == 0, token
-    return token
+    return _stored_key(home)
 
 
 def _claude_code_key(proxy: OwnedProxy, idp: Idp, subject: str) -> str:
@@ -1076,3 +1077,59 @@ def test_a_login_key_stays_refused_once_its_user_is_deleted_and_created_again(
     assert [_message_status(proxy, first_key) for _ in range(4)] == [401] * 4
     assert provider.received() == ()
     _send_message(proxy, provider, second_key)
+
+
+def _dashboard_session_key(gateway: Gateway, scenario: Scenario, subject: str) -> str:
+    session: Final = _start_lite_login(gateway)
+    with _browser() as browser:
+        page: Final = browser.get(
+            _cli_link(gateway, session.login_id), cookies=_dashboard_cookies(gateway, scenario, subject)
+        )
+        done: Final = _complete_in_browser(browser, page, session.user_code)
+    assert done.status_code == 200 and CLI_SUCCESS_PAGE_TITLE in done.text, f"{done.status_code} {done.text}"
+    return _ready_key(gateway, session, subject=subject)
+
+
+def _pkce_key(gateway: Gateway, scenario: Scenario, subject: str, home: Path, team_id: str) -> str:
+    home.mkdir()
+    with _lite(gateway, home, ("login", "--pkce"), {}) as run:
+        _approve_consent(gateway, _authorize_url(run), _dashboard_cookies(gateway, scenario, subject), team_id)
+        printed: Final = run.printed_once_exited()
+    assert "Login successful!" in printed, printed
+    return _stored_key(home)
+
+
+def _browser_signed_in_key(
+    route: str, gateway: Gateway, scenario: Scenario, subject: str, home: Path, team: str
+) -> str:
+    match route:
+        case "dashboard-session":
+            return _dashboard_session_key(gateway, scenario, subject)
+        case _:
+            return _pkce_key(gateway, scenario, subject, home, team)
+
+
+@pytest.mark.parametrize("route", ("dashboard-session", "pkce"))
+def test_a_browser_approved_login_key_stays_refused_once_its_user_is_deleted_and_created_again(
+    gateway: Gateway, provider: SharedProvider, tmp_path: Path, route: str
+) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team(models=[MESSAGE_MODEL])
+        subject: Final = _subject_in_teams(gateway, scenario, (team,))
+        first_key: Final = _browser_signed_in_key(route, gateway, scenario, subject, tmp_path / "first", team)
+        _send_message(gateway, provider, first_key)
+
+        deleted: Final = gateway.request("POST", "/user/delete", {"user_ids": [subject]})
+        assert deleted.status_code == 200, deleted.text
+        assert eventually(lambda: _message_status(gateway, first_key), lambda status: status == 401, seconds=10) == 401
+        created: Final = gateway.request(
+            "POST",
+            "/user/new",
+            {"user_id": subject, "user_email": f"{subject}@example.com", "user_role": "internal_user", "teams": [team]},
+        )
+        assert created.status_code == 200, created.text
+        second_key: Final = _browser_signed_in_key(route, gateway, scenario, subject, tmp_path / "again", team)
+
+        assert [_message_status(gateway, first_key) for _ in range(4)] == [401] * 4
+        assert provider.received() == ()
+        _send_message(gateway, provider, second_key)
