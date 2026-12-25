@@ -3855,3 +3855,28 @@ def test_azure_v1_api_sends_the_calls_ad_token_over_the_deployments_username_and
     )
 
     assert route.calls.last.request.headers["authorization"] == "Bearer caller-token"
+
+
+@pytest.mark.parametrize("host_key_env", ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY"))
+@pytest.mark.parametrize(("call", "route_path", "upstream_body"), _DEPLOYMENT_CALLS.values(), ids=_DEPLOYMENT_CALLS.keys())
+def test_azure_hosts_username_and_password_win_over_the_hosts_own_api_key(
+    no_host_azure_credentials,
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+    host_key_env: str,
+    call: Callable[[str, str, Mapping[str, object]], object],
+    route_path: str,
+    upstream_body: Mapping[str, object],
+) -> None:
+    _use_host_entra("username_password", monkeypatch)
+    monkeypatch.setenv(host_key_env, "host-key")
+    host: Final = f"{uuid.uuid4().hex}.openai.azure.com"
+    route: Final = respx_mock.post(host=host, path=route_path).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    call(f"https://{host}", "2025-04-01-preview", {})
+
+    sent: Final = route.calls.last.request.headers
+    assert sent["authorization"] == "Bearer host-token"
+    assert "api-key" not in sent

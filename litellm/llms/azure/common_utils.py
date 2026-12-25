@@ -351,6 +351,16 @@ def has_explicit_azure_entra_credentials(params: SupportsGet | None) -> bool:
     )
 
 
+def _is_call_azure_api_key(api_key: str | None) -> bool:
+    host_api_keys: Final = (
+        litellm.api_key,
+        litellm.azure_key,
+        get_secret_str("AZURE_OPENAI_API_KEY"),
+        get_secret_str("AZURE_API_KEY"),
+    )
+    return bool(api_key) and api_key not in host_api_keys
+
+
 def resolve_azure_api_key(
     api_key: str | None,
     litellm_params: SupportsGet | None = None,
@@ -1004,8 +1014,8 @@ class BaseAzureLLM(BaseOpenAILLM):
         client_id: Final = self._resolve_env_var(litellm_params, "client_id", "AZURE_CLIENT_ID")
         client_secret: Final = self._resolve_env_var(litellm_params, "client_secret", "AZURE_CLIENT_SECRET")
         username_password: Final = self._resolve_username_password(litellm_params)
-        mints_username_password_token: Final = mints_host_token or (
-            username_password.set_by_deployment and not has_static_azure_ad_token
+        mints_username_password_token: Final = not has_static_azure_ad_token and (
+            username_password.set_by_deployment or not _is_call_azure_api_key(api_key)
         )
         scope = self._resolve_env_var(litellm_params, "azure_scope", "AZURE_SCOPE")
         if scope is None:
