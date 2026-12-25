@@ -25,7 +25,7 @@ The following arguments are supported:
 * `name` - (Required, Forces new resource) Unique name of the tag. Also used as the resource ID
 * `description` - (Optional) Description of the tag
 * `models` - (Optional) List of model IDs this tag applies to
-* `budget_id` - (Optional) Existing budget ID to associate with this tag. If omitted and budget fields are set, the proxy creates a budget and its ID is stored here. A limit set on a tag that links an existing budget is not written into that budget when the budget does not hold it; set the limit on the budget instead
+* `budget_id` - (Optional) Existing budget ID to associate with this tag. If omitted and budget fields are set, the proxy creates a budget and its ID is stored here. A limit set on a tag that links an existing budget is not written into that budget when the budget does not hold it; set the limit on the budget instead. A budget the proxy created for the tag stays the tag's own when its ID is later written here, so limits added to the tag still apply
 * `max_budget` - (Optional) Max budget in USD for this tag
 * `soft_budget` - (Optional) Soft budget in USD for this tag
 * `max_parallel_requests` - (Optional) Max concurrent requests allowed for this tag
@@ -39,6 +39,7 @@ The following arguments are supported:
 In addition to all arguments above, the following attributes are exported:
 
 * `id` - The tag name
+* `owns_budget` - Whether the proxy created the tag's budget from the tag's own limits. False when the tag links an existing budget through `budget_id`
 
 ## Import
 

@@ -389,6 +389,39 @@ class TestEncryptedReasoningRoundTrip:
         assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
         assert [len(message["tool_calls"]) for message in assistants] == [1]
 
+    @pytest.mark.parametrize(
+        ("model", "kept_blocks"),
+        [
+            pytest.param("claude-sonnet-5-6", 2, id="model_that_binds_thinking_blocks"),
+            pytest.param("claude-sonnet-4-6", 1, id="model_that_does_not"),
+        ],
+    )
+    def test_a_request_offering_remote_mcp_replays_every_block_to_a_model_that_binds_thinking_blocks(
+        self, model: str, kept_blocks: int
+    ) -> None:
+        blocks: Final = [
+            {"type": "thinking", "thinking": "", "signature": "sig-first"},
+            {"type": "thinking", "thinking": "", "signature": "sig-second"},
+        ]
+        request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input=[
+                {"role": "user", "content": "Count the solutions, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+            ],
+            responses_api_request={
+                "tools": [
+                    {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"},
+                    {"type": "function", "name": "record_result", "parameters": {"type": "object"}},
+                ]
+            },
+            custom_llm_provider="anthropic",
+        )
+        assistants: Final = [message for message in request["messages"] if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+
     @pytest.mark.parametrize("reasoning_after_answer", [False, True], ids=["reasoning_first", "reasoning_after"])
     def test_merge_keeps_the_newest_block_on_an_answer_carrying_claude_server_tool_state(
         self, reasoning_after_answer: bool
