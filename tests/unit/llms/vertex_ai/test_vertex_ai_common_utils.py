@@ -4333,7 +4333,7 @@ def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -
 
 
 _NAME_BRANCHES: Final = ({"properties": {"name": {"const": "People"}}}, {"properties": {"name": {"const": "Email"}}})
-_NAME_AS_ENUMS: Final = {"anyOf": [{"enum": ["People"]}, {"enum": ["Email"]}]}
+_NAME_AS_ENUMS: Final = {"enum": ["People", "Email"]}
 _UNION: Final = {"type": ["object", "null"], "anyOf": list(_NAME_BRANCHES), "required": ["name"]}
 
 
@@ -4633,6 +4633,26 @@ def test_build_json_schema_leaves_one_of_alternatives_no_value_tells_apart_as_se
     assert build_json_schema(schema, pin_consts=False) == schema
 
 
+def test_build_json_schema_copies_nothing_from_a_branch_an_all_of_arm_keeps_from_being_an_object() -> None:
+    schema: Final = {
+        "anyOf": [{**_NAME_BRANCHES[0], "allOf": [{"type": "null"}]}, _NAME_BRANCHES[1]],
+        "required": ["name"],
+    }
+
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["Email"]}}
+
+
+def test_build_json_schema_keeps_values_of_different_types_as_separate_alternatives() -> None:
+    schema: Final = {
+        "anyOf": [{"properties": {"name": {"const": 1}}}, {"properties": {"name": {"const": "People"}}}],
+        "required": ["name"],
+    }
+
+    assert build_json_schema(schema)["properties"] == {
+        "name": {"anyOf": [{"enum": [1], "type": "integer"}, {"enum": ["People"], "type": "string"}]}
+    }
+
+
 def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:
     schema: Final = {
         "anyOf": [{**branch, "required": ["name"]} for branch in _NAME_BRANCHES],
@@ -4652,7 +4672,7 @@ def test_build_json_schema_declares_names_that_vary_in_separate_branch_groups() 
     }
 
     assert build_json_schema(schema, pin_consts=False)["properties"] == {
-        "kind": {"anyOf": [{"enum": ["text"]}, {"enum": ["count"]}]},
+        "kind": {"enum": ["text", "count"]},
         "value": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
     }
 
@@ -4667,7 +4687,7 @@ def test_build_json_schema_declares_a_varying_name_beside_one_every_branch_defin
     }
 
     assert build_json_schema(schema, pin_consts=False)["properties"] == {
-        "kind": {"anyOf": [{"enum": ["text"]}, {"enum": ["count"]}]},
+        "kind": {"enum": ["text", "count"]},
         "value": {"type": "string"},
     }
 

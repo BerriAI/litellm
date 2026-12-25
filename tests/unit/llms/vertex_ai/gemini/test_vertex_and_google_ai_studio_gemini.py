@@ -613,7 +613,7 @@ def test_vertex_ai_response_json_schema_declares_required_names_from_branches():
         "type": ["object", "null"],
         "anyOf": [{"properties": {"name": people}}, {"properties": {"name": email}}],
         "required": ["name"],
-        "properties": {"name": {"anyOf": [people, email]}},
+        "properties": {"name": {"enum": ["People", "Email"], "type": "string"}},
     }
 
 

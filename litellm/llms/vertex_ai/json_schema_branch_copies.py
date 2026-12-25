@@ -48,6 +48,7 @@ _BRANCH_KEYWORDS_THE_COPY_KEEPS: Final = frozenset(
 )
 _EMPTY_SCHEMA: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _NO_NAMES: Final[frozenset[str]] = frozenset()
+_ENUM_AND_TYPE: Final = frozenset({"enum", "type"})
 _JsonSchemaChild = TypeVar("_JsonSchemaChild")
 
 
@@ -111,14 +112,22 @@ def _names_defined_in(schema: Mapping[str, JsonValue], names: frozenset[str]) ->
     return frozenset(name for name in names if isinstance(properties.get(name), dict))
 
 
-def _excludes_objects(schema: Mapping[str, JsonValue]) -> bool:
-    match schema.get("type"):
+def _type_excludes_objects(declared_type: JsonValue) -> bool:
+    match declared_type:
         case str() as json_type:
             return json_type.lower() != "object"
         case list() as json_types:
             return "object" not in (json_type.lower() for json_type in json_types if isinstance(json_type, str))
         case _:
             return False
+
+
+def _excludes_objects(schema: Mapping[str, JsonValue]) -> bool:
+    all_of: Final = schema.get("allOf")
+    arms: Final = all_of if isinstance(all_of, list) else ()
+    return _type_excludes_objects(schema.get("type")) or any(
+        isinstance(arm, dict) and _type_excludes_objects(arm.get("type")) for arm in arms
+    )
 
 
 def _branch_group_count(schema: Mapping[str, JsonValue]) -> int:
@@ -299,13 +308,37 @@ def _pins_values_gemini_ignores(definition: JsonValue) -> bool:
     return isinstance(enum, list) and not all(map(_gemini_enforces_enum_value, enum))
 
 
+def _single_value_enum(definition: JsonValue) -> bool:
+    return (
+        isinstance(definition, dict)
+        and frozenset(definition) <= _ENUM_AND_TYPE
+        and isinstance(enum := definition.get("enum"), list)
+        and len(enum) == 1
+    )
+
+
+def _enum_value(single: Mapping[str, JsonValue]) -> JsonValue:
+    enum: Final = single.get("enum")
+    return enum[0] if isinstance(enum, list) and enum else None
+
+
+def _one_enum(definitions: Sequence[JsonValue]) -> JsonValue:
+    singles: Final = tuple(definition for definition in definitions if isinstance(definition, dict))
+    declared_types: Final = frozenset(json.dumps(single.get("type"), default=str) for single in singles)
+    if len(singles) != len(definitions) or not all(map(_single_value_enum, singles)) or len(declared_types) != 1:
+        return {"anyOf": list(definitions)}
+    values: Final = [_enum_value(single) for single in singles]
+    declared_type: Final = singles[0].get("type")
+    return {"enum": values} if declared_type is None else {"enum": values, "type": declared_type}
+
+
 def _merged_definition(definitions: Sequence[JsonValue], *, conjoined: bool) -> _MergedDefinition:
     distinct: Final = {id(definition): definition for definition in definitions}
     as_enums: Final = map(_const_as_enum, distinct.values())
     by_content: Final = {json.dumps(definition, sort_keys=True, default=str): definition for definition in as_enums}
     unique: Final = tuple(by_content.values())
     return _MergedDefinition(
-        unique[0] if len(unique) == 1 else {"anyOf": list(unique)},
+        unique[0] if len(unique) == 1 else _one_enum(unique),
         sum(map(len, by_content)),
         (len(unique) > 1 and conjoined) or any(map(_pins_values_gemini_ignores, unique)),
         len(unique) > 1,
@@ -618,26 +651,25 @@ def _referenced_definitions(root: Mapping[str, JsonValue]) -> frozenset[int]:
 
 def declare_branch_required_names(parameters: Mapping[str, JsonValue]) -> JsonValue:
     """
-    Gemini answers 400 on a node whose `required` names are defined only in its anyOf, oneOf or allOf
-    branches, and once the node declares a name it enforces only the node's own `properties` and
-    `required`, ignoring every rule inside the branches. So those definitions are copied up to the node,
-    with `const` as a one-value `enum` because Gemini ignores `const`, and only when the copy allows
-    exactly what the branches allow: every alternative that can match an object must define the name, only
-    those alternatives' definitions are copied, several definitions become their `anyOf` only when they
-    are alternatives, and no alternative defines it beside another declared name whose definition also
-    differs between branches. A node gets no copy at all when a branch carries a rule the copy cannot
-    carry (`not`, `maxProperties`, a closed `additionalProperties`, a `required` name the node does not
-    require, or anything else outside _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares,
-    or sits in a `oneOf` whose alternatives no copied name's single value tells apart. A `const` or `enum`
-    holding a boolean, null, object or array is not copied, since Gemini enforces only string and number
-    enums. Copies follow the order of `required`. Gemini accepts a name an enclosing anyOf, oneOf or allOf
-    node declares, and a `$defs` or `definitions` entry no `$ref` reaches, so both stay as sent. A node
-    whose `additionalProperties` is `false` or a non-empty schema, or whose `properties` is not a map,
-    stays as sent, and so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past which Gemini answers
-    "Message too deep". A schema with `$id` or `$anchor` below its root stays as sent, since a copy would
-    move a reference or an identifier into another resource. A path stops copying after
-    _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET branch
-    entries per missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size.
+    Gemini answers 400 on a node whose `required` names are defined only in its anyOf, oneOf or allOf branches, and
+    once the node declares a name it enforces only the node's own `properties` and `required`, ignoring every rule
+    inside the branches. So those definitions are copied up to the node, with `const` as a one-value `enum` because
+    Gemini ignores `const`, and only when the copy allows exactly what the branches allow: every alternative that
+    can match an object must define the name, only those alternatives' definitions are copied, several definitions
+    merge only when they are alternatives (into one `enum` when each is a single value of one type, else into their
+    `anyOf`), and no alternative defines it beside another declared name whose definition also differs between
+    branches. A node gets no copy at all when a branch carries a rule the copy cannot carry (`not`, `maxProperties`,
+    a closed `additionalProperties`, a `required` name the node does not require, or anything else outside
+    _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, or sits in a `oneOf` whose alternatives no
+    copied name's single value tells apart. A `const` or `enum` holding a boolean, null, object or array is not
+    copied, since Gemini enforces only string and number enums. Copies follow the order of `required`. Gemini
+    accepts a name an enclosing anyOf, oneOf or allOf node declares, and a `$defs` or `definitions` entry no `$ref`
+    reaches, so both stay as sent. A node whose `additionalProperties` is `false` or a non-empty schema, or whose
+    `properties` is not a map, stays as sent, and so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past
+    which Gemini answers "Message too deep". A schema with `$id` or `$anchor` below its root stays as sent, since a
+    copy would move a reference or an identifier into another resource. A path stops copying after
+    _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET branch entries per
+    missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size.
     """
     schema: Final = dict(parameters)
     if not _has_hoist_candidate(schema):
