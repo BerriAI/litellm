@@ -112,6 +112,24 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
 _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_self_recorded", default=False
 )
+_fallback_entry_scan: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_fallback_entry_scan", default=False
+)
+
+
+@contextlib.contextmanager
+def fallback_entry_scan() -> Generator[None]:
+    token: Final = _fallback_entry_scan.set(True)
+    try:
+        yield
+    finally:
+        _fallback_entry_scan.reset(token)
+
+
+def in_fallback_entry_scan() -> bool:
+    """Whether this guardrail call checks one of the request's own fallbacks entries, so per-request state the
+    request's own call saved, such as a restore vault, should be reused rather than started again."""
+    return _fallback_entry_scan.get()
 
 
 def _infer_event_type_from_function_name(

@@ -20,6 +20,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
+    in_fallback_entry_scan,
     log_guardrail_information,
 )
 from litellm.litellm_core_utils.core_helpers import attribute_items, attribute_or_none, iter_items, require_attributes
@@ -282,15 +283,16 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
 
     @staticmethod
     def _mint_session_id(data: MutableRequest) -> str:
-        """Mints a vault id for this request, or reuses the one this process already minted for it.
+        """Mints a vault id for this request, overwriting anything already there.
 
         Redaction and restoration both happen inside one request/response pair, so
-        one id per request is all that is needed, and it is what keeps one caller
-        from reaching another caller's vault. A request's fallbacks entries are
-        redacted into the same vault, so whichever of them answers is restored.
+        a fresh id per request is all that is needed, and it is what keeps one
+        caller from reaching another caller's vault. A check of one of the request's
+        own fallbacks entries reuses the id the request's own call just minted, so
+        the reply is restored whichever of the primary or an entry answers.
         """
         existing: Final = LLMShieldProxyGuardrail._minted_session_id(data)
-        if existing is not None:
+        if existing is not None and in_fallback_entry_scan():
             return existing
         session_id: Final = f"{_VAULT_PREFIX}-{uuid.uuid4().hex}"
         metadata: Final = data.setdefault("litellm_metadata", {})

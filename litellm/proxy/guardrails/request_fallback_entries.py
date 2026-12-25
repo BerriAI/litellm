@@ -19,6 +19,7 @@ from litellm.integrations.custom_guardrail import (
     PRE_CALL_CONTENT_KEYS,
     _sync_guardrail_info_to_logging_obj,  # pyright: ignore[reportPrivateUsage]  # share the guardrail logging bridge
     add_guardrail_run_to_request_log,
+    fallback_entry_scan,
     guardrail_log_entries,
 )
 from litellm.litellm_core_utils.core_helpers import (
@@ -86,7 +87,6 @@ _GUARDRAIL_LOG_KEYS: Final = ("standard_logging_guardrail_information", PRE_CALL
 _TEMPLATE_FIELDS: Final = frozenset(
     {"prompt_id", "prompt_variables", "prompt_label", "prompt_version", "prompt_environment"}
 )
-_RENDER_KEEPS_ENTRY_FIELDS: Final = _TEMPLATE_FIELDS | {"model"}
 MAX_SCANNED_FALLBACK_ENTRIES: Final = 25
 _SNAPSHOT: Final = TypeAdapter(dict[str, object])
 
@@ -102,7 +102,7 @@ def _is_content(key: str, value: object) -> bool:
 
 
 def _carries_own_content(entry: Mapping[str, object]) -> bool:
-    return any(_is_content(key, value) for key, value in entry.items() if _overlaid(key))
+    return "prompt_id" in entry or any(_is_content(key, value) for key, value in entry.items() if _overlaid(key))
 
 
 def _extra_body_content(entry: Mapping[str, object]) -> Mapping[str, object]:
@@ -191,10 +191,6 @@ def has_content_fallback_entries(request: Mapping[str, object]) -> bool:
     return any(_needs_scan(target) for target in _request_fallback_targets(request))
 
 
-def has_fallback_entry_templates(request: Mapping[str, object]) -> bool:
-    return any("prompt_id" in target for target in _request_fallback_targets(request))
-
-
 def _mapped_target(target: object, mapper: EntryMapper) -> object:
     entry: Final = as_str_mapping(target)
     return target if entry is None else mapper(entry)
@@ -241,6 +237,7 @@ def map_request_fallback_targets(
 class _Scanned:
     scanned: Mapping[str, object]
     rerouted: Mapping[str, object]
+    rendered: Mapping[str, object] | None
 
 
 def _log_records_with_scan(
@@ -346,16 +343,31 @@ def _scan_input(
     return {**base, **content, **buckets, **_scan_logger(request), **copied}
 
 
+async def _rendered_content(
+    scan_input: dict[str, object],  # mutable-ok: the template step rewrites the payload it is handed
+    renderer: EntryRenderer,
+) -> Mapping[str, object] | None:
+    await renderer(scan_input)
+    if "prompt_id" in scan_input:
+        return None
+    return {key: copy.deepcopy(scan_input[key]) for key in PRE_CALL_CONTENT_KEYS if key in scan_input}
+
+
 async def _scan_once(
     request: dict[str, object],  # mutable-ok: the proxy request payload guardrails keep their state in
     overlay: Mapping[str, object],
     scanner: EntryScanner,
     left_out: frozenset[str] = frozenset(),
+    renderer: EntryRenderer | None = None,
 ) -> _Scanned:
     scan_input: Final = _scan_input(request, overlay, left_out)
+    rendered: Final = (
+        await _rendered_content(scan_input, renderer) if renderer is not None and "prompt_id" in overlay else None
+    )
     sent_model: Final = scan_input.get("model")
     try:
-        result: Final = await scanner(scan_input)
+        with fallback_entry_scan():
+            result: Final = await scanner(scan_input)
     except Exception:
         _adopt_scan_metadata(request, scan_input, with_log_records=True)
         _sync_guardrail_info_to_logging_obj(request, request.get("litellm_logging_obj"))
@@ -365,16 +377,27 @@ async def _scan_once(
     for run in guardrail_log_entries(scanned)[len(guardrail_log_entries(request)) :]:
         add_guardrail_run_to_request_log(request, run)
     rerouted: Final = {"model": scanned["model"]} if scanned.get("model", sent_model) != sent_model else {}
-    return _Scanned(scanned=scanned, rerouted=rerouted)
+    return _Scanned(scanned=scanned, rerouted=rerouted, rendered=rendered)
+
+
+def _entry_after_rendered_scan(
+    target: Mapping[str, object], scanned: Mapping[str, object], rendered: Mapping[str, object]
+) -> Mapping[str, object]:
+    if all(scanned.get(key) == value for key, value in rendered.items()):
+        return target
+    kept: Final = {key: value for key, value in target.items() if key not in _TEMPLATE_FIELDS}
+    return {**kept, **{key: scanned[key] for key in rendered if key in scanned}}
 
 
 @dataclass(frozen=True, slots=True)
 class _ScanState:
     request: dict[str, object]  # mutable-ok: the proxy request payload every scan keeps its guardrail state in
     entries: Mapping[int, Mapping[str, object]]
+    renderer: EntryRenderer | None
 
     def with_entry(self, target: Mapping[str, object], entry: Mapping[str, object]) -> "_ScanState":
-        return _ScanState(request=self.request, entries=MappingProxyType({**self.entries, id(target): entry}))
+        entries: Final = MappingProxyType({**self.entries, id(target): entry})
+        return _ScanState(request=self.request, entries=entries, renderer=self.renderer)
 
     async def after_own_content(
         self, target: Mapping[str, object], inherited: Mapping[str, object], scanner: EntryScanner
@@ -382,8 +405,13 @@ class _ScanState:
         if not _carries_own_content(target):
             return self.with_entry(target, target)
         overlay: Final = {**inherited, **{key: value for key, value in target.items() if _overlaid(key)}}
-        result: Final = await _scan_once(self.request, overlay, scanner)
-        return self.with_entry(target, {**_entry_after_scan(target, result.scanned), **result.rerouted})
+        result: Final = await _scan_once(self.request, overlay, scanner, renderer=self.renderer)
+        rebuilt: Final = (
+            _entry_after_scan(target, result.scanned)
+            if result.rendered is None
+            else _entry_after_rendered_scan(target, result.scanned, result.rendered)
+        )
+        return self.with_entry(target, {**rebuilt, **result.rerouted})
 
     async def after_extra_body_content(
         self, target: Mapping[str, object], inherited: Mapping[str, object], scanner: EntryScanner
@@ -445,39 +473,10 @@ def _malformed_messages() -> HTTPException:
     )
 
 
-async def _rendered_entry(
-    request: Mapping[str, object], target: Mapping[str, object], renderer: EntryRenderer
-) -> Mapping[str, object]:
-    render_input: Final = _scan_input(
-        request, {key: value for key, value in target.items() if _overlaid(key)}, frozenset()
-    )
-    before: Final = dict(render_input)
-    await renderer(render_input)
-    if "prompt_id" in render_input:
-        return target
-    kept: Final = {key: value for key, value in target.items() if key not in _TEMPLATE_FIELDS}
-    rendered: Final = {
-        key: value
-        for key, value in render_input.items()
-        if _overlaid(key) and key not in _RENDER_KEEPS_ENTRY_FIELDS and (key not in before or value != before[key])
-    }
-    return {**kept, **rendered}
-
-
-async def render_fallback_entry_templates(
-    request: dict[str, object],  # mutable-ok: the proxy request payload, returned as-is or replaced
-    renderer: EntryRenderer,
-) -> dict[str, object]:  # mutable-ok: the proxy request payload callers keep handing on
-    targets: Final = tuple(target for target in _request_fallback_targets(request) if "prompt_id" in target)
-    if not targets:
-        return request
-    rendered: Final = {id(target): await _rendered_entry(request, target, renderer) for target in targets}
-    return map_request_fallback_targets(request, lambda entry: rendered.get(id(entry), entry))
-
-
 async def scan_request_fallback_entries(
     request: dict[str, object],  # mutable-ok: the proxy request payload, returned as-is or replaced
     scanner: EntryScanner,
+    renderer: EntryRenderer | None = None,
 ) -> dict[str, object]:  # mutable-ok: the proxy request payload callers keep handing on
     targets: Final = tuple(target for target in _request_fallback_targets(request) if _needs_scan(target))
     if not targets:
@@ -486,7 +485,7 @@ async def scan_request_fallback_entries(
         raise _too_many_entries(len(targets))
     if any(not isinstance(messages, list) for messages in _entry_messages(targets)):
         raise _malformed_messages()
-    state: _ScanState = _ScanState(request, MappingProxyType({}))  # rebind-ok: each chain adds its entries
+    state: _ScanState = _ScanState(request, MappingProxyType({}), renderer)  # rebind-ok: each chain adds its entries
     for chain in _request_fallback_chains(request):
         state = await state.after_chain(chain, scanner)
     final: Final = state

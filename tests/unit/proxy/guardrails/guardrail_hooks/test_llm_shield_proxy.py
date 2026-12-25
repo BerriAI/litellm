@@ -8,6 +8,7 @@ import pytest
 from httpx import Request, Response
 
 import litellm
+from litellm.integrations.custom_guardrail import fallback_entry_scan
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import GuardrailRaisedException
@@ -294,10 +295,29 @@ class TestRedaction:
             "messages": [{"role": "user", "content": "c@d.com"}],
             "litellm_metadata": dict(data["litellm_metadata"]),
         }
-        await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=entry_scan, call_type="completion")
+        with fallback_entry_scan():
+            await guardrail.async_pre_call_hook(
+                user_api_key_dict=None, cache=None, data=entry_scan, call_type="completion"
+            )
 
         sessions = [call.kwargs["headers"]["X-Session-ID"] for call in mock.call_args_list]
         assert sessions == [guardrail._session_id(data)] * 2
+
+    @pytest.mark.asyncio
+    async def test_a_request_never_redacts_into_a_vault_id_it_arrived_with(self):
+        """Outside an entry scan a vault id already on the request, even one this process minted for another
+        request, is replaced, so a caller cannot reach another caller's vault."""
+        guardrail = _guardrail()
+        _mock_post(guardrail, {"texts": ["[EMAIL_1]"]}, {"texts": ["[EMAIL_1]"]})
+        earlier = {"messages": [{"role": "user", "content": "a@b.com"}]}
+        await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=earlier, call_type="completion")
+        data = {
+            "messages": [{"role": "user", "content": "c@d.com"}],
+            "litellm_metadata": dict(earlier["litellm_metadata"]),
+        }
+        await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+        assert guardrail._session_id(data) != guardrail._session_id(earlier)
 
 
 class TestRequestCoverage:

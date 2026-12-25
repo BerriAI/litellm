@@ -342,8 +342,6 @@ from litellm.proxy.guardrails.guardrail_hooks.unified_guardrail.unified_guardrai
 )
 from litellm.proxy.guardrails.request_fallback_entries import (
     has_content_fallback_entries,
-    has_fallback_entry_templates,
-    render_fallback_entry_templates,
     scan_request_fallback_entries,
 )
 from litellm.proxy.hooks import PROXY_HOOKS, get_proxy_hook
@@ -4320,9 +4318,7 @@ class ProxyLogging:
         call_type: CallTypesLiteral,
         endpoint_type: EndpointType,
     ) -> dict[str, object]:  # mutable-ok: the request payload the proxy keeps handing on
-        if not has_content_fallback_entries(data) and not has_fallback_entry_templates(data):
-            return data
-        if not self.request_has_pre_call_guardrails(data):
+        if not has_content_fallback_entries(data) or not self.request_has_pre_call_guardrails(data):
             return data
 
         async def scan_fallback_entry(
@@ -4337,10 +4333,11 @@ class ProxyLogging:
                 persist_reroute=False,
             )
 
-        rendered: Final = await render_fallback_entry_templates(
-            data, lambda entry_request: self._render_fallback_entry_template(entry_request, call_type)
+        return await scan_request_fallback_entries(
+            data,
+            scan_fallback_entry,
+            lambda entry_request: self._render_fallback_entry_template(entry_request, call_type),
         )
-        return await scan_request_fallback_entries(rendered, scan_fallback_entry)
 
     async def _render_fallback_entry_template(
         self,
@@ -5121,19 +5118,17 @@ class ProxyLogging:
             data, user_api_key_dict, call_type, include_v2=not guardrails_only, guardrails_only=guardrails_only
         )
         if not guardrails_only and self._checks_fallback_entries_during_call(data, caps):
-            rendered: Final = await render_fallback_entry_templates(
-                data, lambda entry_request: self._render_fallback_entry_template(entry_request, call_type)
-            )
             _ = await scan_request_fallback_entries(
-                rendered,
+                data,
                 lambda entry_request: self._run_during_call(
                     entry_request, user_api_key_dict, call_type, include_v2=False, guardrails_only=False
                 ),
+                lambda entry_request: self._render_fallback_entry_template(entry_request, call_type),
             )
         return data
 
     def _checks_fallback_entries_during_call(self, data: Mapping[str, object], caps: _CallbackCapabilities) -> bool:
-        if not has_content_fallback_entries(data) and not has_fallback_entry_templates(data):
+        if not has_content_fallback_entries(data):
             return False
         return caps.has_moderation_override or self.request_has_pre_call_guardrails(
             data, GuardrailEventHooks.during_call

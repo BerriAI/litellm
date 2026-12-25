@@ -7,6 +7,7 @@ from typing import Final
 import pytest
 from fastapi import HTTPException
 
+from litellm.integrations.custom_guardrail import in_fallback_entry_scan
 from litellm.proxy.guardrails.request_fallback_entries import MAX_SCANNED_FALLBACK_ENTRIES, scan_request_fallback_entries
 
 BLOCKED_WORD: Final = "pineapple"
@@ -635,3 +636,16 @@ async def test_an_entry_scan_keeps_the_state_a_guardrail_saved_for_the_primary()
     assert scanner.minted == ["vault-1", "vault-2"]
     assert rebuilt["metadata"]["vault_id"] == "vault-primary"
     assert rebuilt["metadata"]["first_seen_by_entry"] == "vault-1"
+
+
+@pytest.mark.asyncio
+async def test_guardrails_checking_an_entry_can_tell_they_run_for_a_fallbacks_entry() -> None:
+    seen: Final[list[bool]] = []  # mutable-ok: what each scan reported
+
+    async def scanner(scan_input: dict[str, object]) -> Mapping[str, object]:  # mutable-ok: payload
+        seen.append(in_fallback_entry_scan())
+        return scan_input
+
+    await scan_request_fallback_entries(_request(fallbacks=[_entry("backup", CLEAN_MESSAGES)]), scanner)
+    assert seen == [True]
+    assert in_fallback_entry_scan() is False
