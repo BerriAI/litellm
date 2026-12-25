@@ -11,15 +11,47 @@ from litellm.litellm_core_utils.hidden_params import (
     fireworks_provider_headers_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.base_llm.google_genai.transformation import GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import CustomPricingLiteLLMParams, ModelResponse
+from litellm.types.utils import CallTypes, CustomPricingLiteLLMParams, ModelResponse
+from litellm.utils import get_non_default_completion_params
 
 from .transformation import GoogleGenAIAdapter, GoogleGenAISSEStream
 
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
 CUSTOM_PRICING_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
+_GENERATE_CONTENT_ONLY_KWARGS: Final = frozenset(
+    {
+        *GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
+        CallTypes.generate_content.value,
+        CallTypes.agenerate_content.value,
+        CallTypes.generate_content_stream.value,
+        CallTypes.agenerate_content_stream.value,
+        "contents",
+        "model",
+        "config",
+        "generationConfig",
+        "generation_config",
+        "systemInstruction",
+        "system_instruction",
+        "tools",
+        "tool_config",
+        "safety_settings",
+        "cached_content",
+        "continuation_token",
+        "cacheControl",
+        "cache_control",
+        "serviceTier",
+        "service_tier",
+        "store",
+        "modelArmorConfig",
+        "model_armor_config",
+        "outputConfig",
+        "output_config",
+    }
+)
 
 
 class _TranslatedCompletionKwargs(TypedDict, total=False, extra_items=object):
@@ -31,6 +63,14 @@ def _mark_failure_logged_by_inner_completion(adapter_kwargs: Mapping[str, object
     if isinstance(outer_logging_obj, LiteLLMLoggingObj):
         outer_logging_obj.mark_logging_complete(event_type="sync_failure")
         outer_logging_obj.mark_logging_complete(event_type="async_failure")
+
+
+def _provider_specific_params(extra_kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        key: value
+        for key, value in get_non_default_completion_params(extra_kwargs).items()
+        if key not in _GENERATE_CONTENT_ONLY_KWARGS
+    }
 
 
 def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsParam | None:
@@ -97,6 +137,7 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
+            completion_kwargs.update(_provider_specific_params(extra_kwargs))
 
         if isinstance(custom_logging_obj, LiteLLMLoggingObj):
             completion_kwargs["litellm_logging_obj"] = custom_logging_obj

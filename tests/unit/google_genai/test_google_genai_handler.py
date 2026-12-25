@@ -14,6 +14,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.google_genai import agenerate_content, agenerate_content_stream
 from litellm.google_genai.adapters.handler import GenerateContentToCompletionHandler
 from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter, GoogleGenAIStreamWrapper
 from litellm.integrations.custom_logger import CustomLogger
@@ -119,8 +120,6 @@ async def test_bridged_stream_generate_content_sends_no_cost_headers_before_the_
 @pytest.mark.asyncio
 async def test_bridged_sdk_stream_supports_async_generator_protocol(_httpx_transport: None):
     from collections.abc import AsyncGenerator
-
-    from litellm.google_genai import agenerate_content_stream
 
     api_base: Final = "http://upstream.test/v1"
     with respx.mock() as upstream:
@@ -765,3 +764,124 @@ async def test_stream_generate_content_bridged_to_another_provider_adds_no_provi
 
     assert get_hidden_params_dict(stream) == {}
     assert [frame async for frame in stream] == []
+
+
+_GUARDRAIL_CONFIG: Final = {"guardrailIdentifier": "word-block", "guardrailVersion": "DRAFT", "trace": "disabled"}
+_LLAMA_INVOKE_BODY: Final = {
+    "generation": "blocked",
+    "prompt_token_count": 3,
+    "generation_token_count": 1,
+    "stop_reason": "stop",
+}
+_CONVERSE_BODY: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "blocked"}]}},
+    "stopReason": "guardrail_intervened",
+    "usage": {"inputTokens": 3, "outputTokens": 1, "totalTokens": 4},
+}
+
+
+def _sent_guardrail(request: httpx.Request) -> object:
+    if "/invoke" in request.url.path:
+        return {
+            "guardrailIdentifier": request.headers.get("X-Amzn-Bedrock-GuardrailIdentifier"),
+            "guardrailVersion": request.headers.get("X-Amzn-Bedrock-GuardrailVersion"),
+        }
+    return json.loads(request.content).get("guardrailConfig")
+
+
+@pytest.mark.parametrize(
+    ("model", "upstream_path", "upstream_body"),
+    [
+        (
+            "bedrock/invoke/us.meta.llama4-maverick-17b-instruct-v1:0",
+            "/model/us.meta.llama4-maverick-17b-instruct-v1:0/invoke",
+            _LLAMA_INVOKE_BODY,
+        ),
+        ("bedrock/us.anthropic.claude-haiku-5-5", "/model/us.anthropic.claude-haiku-5-5/converse", _CONVERSE_BODY),
+    ],
+    ids=["invoke", "converse"],
+)
+@pytest.mark.asyncio
+async def test_generate_content_on_bedrock_sends_the_deployment_guardrail(
+    _httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    upstream_path: str,
+    upstream_body: dict[str, object],
+):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "<AWS_ACCESS_KEY_ID>")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "<AWS_SECRET_ACCESS_KEY>")
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post(f"https://bedrock-runtime.us-east-1.amazonaws.com{upstream_path}").mock(
+            return_value=httpx.Response(200, json=upstream_body)
+        )
+        await agenerate_content(
+            model=model,
+            contents=[{"role": "user", "parts": [{"text": "Tell me about pineapple"}]}],
+            aws_region_name="us-east-1",
+            guardrailConfig=_GUARDRAIL_CONFIG,
+        )
+
+    sent: Final = _sent_guardrail(route.calls.last.request)
+    assert isinstance(sent, dict)
+    assert sent["guardrailIdentifier"] == "word-block"
+    assert sent["guardrailVersion"] == "DRAFT"
+
+
+_GEMINI_ONLY_REQUEST_FIELDS: Final = {
+    "systemInstruction": {"parts": [{"text": "Be brief"}]},
+    "system_instruction": {"parts": [{"text": "Be brief"}]},
+    "generationConfig": {"temperature": 0.2},
+    "generation_config": {"temperature": 0.2},
+    "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+    "tool_config": {"functionCallingConfig": {"mode": "AUTO"}},
+    "safetySettings": [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"}],
+    "safety_settings": [{"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"}],
+    "cachedContent": "cachedContents/abc",
+    "cached_content": "cachedContents/abc",
+    "labels": {"team": "search"},
+    "continuationToken": "page-2",
+    "continuation_token": "page-2",
+    "cacheControl": {"ttl": "60s"},
+    "cache_control": {"ttl": "60s"},
+    "serviceTier": "flex",
+    "service_tier": "flex",
+    "store": True,
+    "modelArmorConfig": {"promptTemplateName": "t"},
+    "model_armor_config": {"promptTemplateName": "t"},
+    "outputConfig": {"format": "text"},
+    "output_config": {"format": "text"},
+}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.asyncio
+async def test_generate_content_adapter_sends_provider_params_but_not_gemini_request_fields(
+    _httpx_transport: None, stream: bool
+):
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=(
+                httpx.Response(200, text=_CHAT_SSE, headers={"content-type": "text/event-stream"})
+                if stream
+                else httpx.Response(200, json=_CHAT_BODY)
+            )
+        )
+        entrypoint: Final = agenerate_content_stream if stream else agenerate_content
+        response: Final = await entrypoint(
+            model="hosted_vllm/grok",
+            contents=[{"role": "user", "parts": [{"text": "Hello"}]}],
+            api_base="http://upstream.test/v1",
+            api_key="k",
+            top_k=40,
+            **_GEMINI_ONLY_REQUEST_FIELDS,
+        )
+        if stream:
+            await _drain(response)
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["top_k"] == 40
+    assert body.keys().isdisjoint(_GEMINI_ONLY_REQUEST_FIELDS)
+    assert body.keys().isdisjoint({"agenerate_content", "agenerate_content_stream", "contents"})
+    assert body["messages"][-1] == {"role": "user", "content": "Hello"}
