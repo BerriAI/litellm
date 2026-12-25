@@ -1188,6 +1188,18 @@ _STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECT
 _STREAM_USAGE_TRACKED_ROUTES: Final = frozenset({"acompletion", "atext_completion"})
 
 
+_STREAM_OPTIONS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _turns_usage_off(stream_options: object) -> bool:
+    if stream_options is None:
+        return True
+    if not isinstance(stream_options, Mapping):
+        return False
+    include_usage: Final = _STREAM_OPTIONS.validate_python(stream_options).get("include_usage")
+    return include_usage is False or include_usage is None
+
+
 def stream_usage_tracking_updates(
     data: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -1208,6 +1220,8 @@ def stream_usage_tracking_updates(
                 "stream_options": {**stream_options, "include_usage": True},
                 STREAM_USAGE_INJECTED_FIELD: True,
             }
+        if not _turns_usage_off(data.get("stream_options")):
+            return scrub
     if always_include is False and route_type == "agenerate_content_stream" and "stream_options" not in data:
         return {**scrub, "stream_options": {"include_usage": False}}
     if always_include is False or route_type not in _STREAM_USAGE_TRACKED_ROUTES:

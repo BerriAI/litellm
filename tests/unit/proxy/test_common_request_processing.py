@@ -14867,6 +14867,25 @@ class TestApplyStreamUsageTracking:
         assert data["_litellm_strip_stream_usage"] is True
         assert data["_litellm_stream_usage_injected"] is True
 
+    @pytest.mark.parametrize(
+        "client_stream_options",
+        ["yes", [], {"include_usage": "true"}, {"include_usage": "false"}, {"include_usage": 0}],
+    )
+    def test_flag_true_forwards_malformed_client_stream_options_unchanged(
+        self, client_stream_options: str | list[object] | dict[str, str | int]
+    ):
+        data: Final = {"stream": True, "stream_options": client_stream_options}
+
+        _apply_stream_usage_tracking(
+            data=data,
+            general_settings={"always_include_stream_usage": True},
+            route_type="acompletion",
+        )
+
+        assert data["stream_options"] == client_stream_options
+        assert "_litellm_strip_stream_usage" not in data
+        assert "_litellm_stream_usage_injected" not in data
+
     def test_flag_true_leaves_a_client_opt_out_alone_on_routes_without_usage_tracking(self):
         data: Final = {"stream": True, "stream_options": {"include_usage": False}}
 
