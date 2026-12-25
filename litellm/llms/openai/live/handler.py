@@ -38,6 +38,7 @@ _LIVE_EVENT_FRAME_ADAPTER: Final = TypeAdapter(dict[str, object])
 _LIVE_USAGE_EVENT_TYPES: Final = frozenset({"session.usage.updated", "session.closed"})
 LIVE_WEBSOCKET_SCHEMES: Final = MappingProxyType({"https": "wss", "http": "ws"})
 _LIVE_SESSION_CLOSE_FRAME: Final = '{"type": "session.close"}'
+_STARTED_SESSION_READ_SECONDS: Final = 10.0
 
 
 class _LiveSessionModel(TypedDict):
@@ -296,6 +297,13 @@ def parse_live_session_start(first_message: str) -> LiveSessionStart | None:
     return LiveSessionStart(frame=MappingProxyType(frame), model=model)
 
 
+def _live_event(frame: str) -> Mapping[str, object] | None:
+    try:
+        return as_str_mapping(_LIVE_EVENT_FRAME_ADAPTER.validate_json(frame))
+    except ValidationError:
+        return None
+
+
 def _live_session_url(base_url: str, attach: LiveAttach | None, fork_of: str | None) -> str:
     if attach is not None:
         return f"{base_url}/{attach.session_id}/attach"
@@ -523,6 +531,24 @@ class OpenAILiveSessions(OpenAIRealtime):
             url=self._construct_live_url(api_base or self._get_default_api_base()),
             headers=self._get_additional_headers(api_key),
         )
+
+    async def started_session(self, upstream: LiveUpstream, session_id: str) -> Mapping[str, object] | None:
+        """The session as the provider reports it to a sideband that joins it, or None when it cannot be read."""
+        url: Final = f"{upstream.url}/{quote(session_id, safe='')}/attach"
+        try:
+            async with self._websocket_connector(
+                url,
+                additional_headers=upstream.headers,
+                max_size=REALTIME_WEBSOCKET_MAX_MESSAGE_SIZE_BYTES,
+                ssl=self._get_ssl_config(url),
+            ) as backend_websocket:
+                frame: Final = await asyncio.wait_for(backend_websocket.recv(), _STARTED_SESSION_READ_SECONDS)
+        except Exception:  # noqa: BLE001  # any failure means the proxy cannot read the session, which its caller refuses
+            return None
+        event: Final = _live_event(frame) if isinstance(frame, str) else None
+        if event is None or event.get("type") != "session.started":
+            return None
+        return as_str_mapping(event.get("session"))
 
     async def async_live_session(
         self,

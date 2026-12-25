@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, json_loaded
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
     header_value,
@@ -25,12 +25,7 @@ from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper, encrypt_value_helper
 from litellm.proxy.common_utils.http_parsing_utils import form_labelled_body_error
-from litellm.proxy.realtime_endpoints.live_delegation import (
-    RecordedDelegation,
-    authorize_live_delegation,
-    deployment_delegation,
-    recorded_delegation,
-)
+from litellm.proxy.realtime_endpoints.live_delegation import authorize_live_delegation, deployment_delegation
 from litellm.proxy.realtime_endpoints.sideband import join_sideband, webrtc_calls_are_metered
 from litellm.realtime_api.main import live_guardrails_configured, live_session_upstream
 from litellm.types.llms.custom_http import httpxSpecialProvider
@@ -54,7 +49,6 @@ class _LiveSession:
     session_id: str
     model: str
     deployment_id: str
-    delegation: RecordedDelegation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,33 +73,6 @@ class _AdmittedSession:
     provider_session: Mapping[str, object]
 
 
-def _delegation_payload(delegation: RecordedDelegation) -> Mapping[str, tuple[str, ...]]:
-    return {
-        "models": delegation.models,
-        "vector_store_ids": delegation.vector_store_ids,
-        "tool_names": delegation.tool_names,
-    }
-
-
-def _string_tuple(value: object) -> tuple[str, ...] | None:
-    items: Final = as_object_list(value)
-    if items is None or not all(isinstance(item, str) for item in items):
-        return None
-    return tuple(item for item in items if isinstance(item, str))
-
-
-def _recorded_delegation_from(payload: object) -> RecordedDelegation | None:
-    fields: Final = as_str_mapping(payload)
-    if fields is None:
-        return None
-    models: Final = _string_tuple(fields.get("models"))
-    vector_store_ids: Final = _string_tuple(fields.get("vector_store_ids"))
-    tool_names: Final = _string_tuple(fields.get("tool_names"))
-    if models is None or vector_store_ids is None or tool_names is None:
-        return None
-    return RecordedDelegation(models=models, vector_store_ids=vector_store_ids, tool_names=tool_names)
-
-
 def _session_owner(user_api_key_dict: UserAPIKeyAuth) -> str:
     """The caller a session token belongs to: its virtual key, or for a caller with no key (a JWT) its user."""
     if user_api_key_dict.token:
@@ -124,7 +91,6 @@ def _session_token(session: _LiveSession, user_api_key_dict: UserAPIKeyAuth, *, 
                 "deployment_id": session.deployment_id,
                 "key": _session_owner(user_api_key_dict),
                 "team": user_api_key_dict.team_id,
-                **({"delegation": _delegation_payload(session.delegation)} if session.delegation else {}),
                 "expires_at": now + _LIVE_SESSION_TOKEN_TTL_SECONDS,
                 **({"retained_until": now + _LIVE_SESSION_RETENTION_SECONDS} if stored else {}),
             },
@@ -159,14 +125,11 @@ def _owned_session(
     team_id: Final = payload.get("team") if "team" in payload else user_api_key_dict.team_id
     if team_id is not None and not isinstance(team_id, str):
         return None
-    delegation: Final = _recorded_delegation_from(payload["delegation"]) if "delegation" in payload else None
-    if "delegation" in payload and delegation is None:
-        return None
     token_key: Final = payload.get("key")
     if not token_key or (token_key != _session_owner(user_api_key_dict) and not any_owner):
         return None
     return _OwnedSession(
-        session=_LiveSession(session_id=session_id, model=model, deployment_id=deployment_id, delegation=delegation),
+        session=_LiveSession(session_id=session_id, model=model, deployment_id=deployment_id),
         expires_at=expires_at,
         retained_until=retained_until,
         team_id=team_id,
@@ -499,10 +462,7 @@ async def create_live_session(
         return _provider_answer(upstream_response, body)
     created, created_session, upstream_session_id = created_parts
     live_session: Final = _LiveSession(
-        session_id=upstream_session_id,
-        model=model,
-        deployment_id=deployment.deployment_id,
-        delegation=recorded_delegation(session),
+        session_id=upstream_session_id, model=model, deployment_id=deployment.deployment_id
     )
     stored: Final = session.get("store") is True
     refusal: Final = await _refusal_unless_metered(

@@ -1,6 +1,5 @@
 import asyncio
 import json
-from dataclasses import replace
 from collections.abc import AsyncIterator, Callable
 from typing import Final
 
@@ -20,7 +19,6 @@ from litellm.llms.openai.live.handler import OpenAILiveSessions
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_live_websocket
 from litellm.proxy.realtime_endpoints import live_endpoints, live_session_controls
-from litellm.proxy.realtime_endpoints.live_delegation import RecordedDelegation
 from litellm.proxy.realtime_endpoints.live_endpoints import (
     _LIVE_SESSION_RETENTION_SECONDS,
     _LIVE_SESSION_TOKEN_TTL_SECONDS,
@@ -59,6 +57,11 @@ _ClientFor = Callable[[UserAPIKeyAuth], TestClient]
 def _fixed_clock_and_salt_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-live-session-test-salt")
     monkeypatch.setattr(live_endpoints.time, "time", lambda: _NOW)
+
+
+@pytest.fixture(autouse=True)
+def _forks_read_as_started(monkeypatch: pytest.MonkeyPatch) -> None:
+    _relay_through(monkeypatch, (_STARTED,), speaks_first=True)
 
 
 @pytest.fixture
@@ -1007,18 +1010,28 @@ def test_a_session_from_a_former_team_never_reaches_that_teams_deployment(
     assert not upstream.called
 
 
-def _code_once_closed(socket: WebSocketTestSession) -> int:
-    with pytest.raises(WebSocketDisconnect) as closed:
-        _receive_until_closed(socket)
-    return closed.value.code
-
-
-def _receive_until_closed(socket: WebSocketTestSession) -> None:
+def _receive_into(socket: WebSocketTestSession, received: list[str]) -> None:
     while True:
-        socket.receive_text()
+        received.append(socket.receive_text())
 
 
-_DELEGATED: Final = RecordedDelegation(models=("delegated-model",), vector_store_ids=(), tool_names=())
+def _frames_until_closed(socket: WebSocketTestSession) -> tuple[tuple[str, ...], int]:
+    received: Final[list[str]] = []  # mutable-ok: collects each frame the client gets before the close
+    with pytest.raises(WebSocketDisconnect) as closed:
+        _receive_into(socket, received)
+    return tuple(received), closed.value.code
+
+
+_DELEGATING_STARTED: Final = json.dumps(
+    {
+        "type": "session.started",
+        "session": {
+            "id": "live_forked",
+            "model": "gpt-live-1",
+            "delegation": {"type": "responses", "responses": {"model": "delegated-model"}},
+        },
+    }
+)
 _LOST_DELEGATED_ACCESS: Final = _OWNER.model_copy(update={"models": ["live-group"]})
 _FORKED_ANSWER: Final = {"session": {"id": "live_forked"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
 
@@ -1037,66 +1050,53 @@ def test_a_fork_refuses_a_model_query_naming_another_model(
     assert started_sidebands == []
 
 
-@pytest.mark.parametrize(
-    ("caller", "body", "forked"),
-    [
-        (_OWNER, _FORK_BODY, True),
-        (_LOST_DELEGATED_ACCESS, _FORK_BODY, False),
-        (_LOST_DELEGATED_ACCESS, {**_FORK_BODY, "session": {"delegation": {"model": "live-group"}}}, True),
-    ],
-    ids=["still-allowed", "lost-access", "own-delegation"],
-)
-def test_a_fork_checks_the_delegation_its_source_session_recorded(
+@pytest.mark.parametrize(("caller", "forked"), [(_OWNER, True), (_LOST_DELEGATED_ACCESS, False)], ids=["allowed", "lost-access"])
+def test_a_fork_is_ended_when_the_provider_reports_a_delegation_the_caller_may_not_use(
     client_for: _ClientFor,
+    monkeypatch: pytest.MonkeyPatch,
     started_sidebands: list[_LiveSession],
     caller: UserAPIKeyAuth,
-    body: object,
     forked: bool,
 ) -> None:
-    token: Final = _session_token(replace(_SESSION, delegation=_DELEGATED), caller, stored=True)
+    connector: Final = _relay_through(monkeypatch, (_DELEGATING_STARTED,), speaks_first=True)
+    token: Final = _session_token(_SESSION, caller, stored=True)
 
     with respx.mock(assert_all_called=False) as provider:
-        fork: Final = provider.post(f"{_UPSTREAM}/live_upstream/fork").mock(
-            return_value=httpx.Response(201, json=_FORKED_ANSWER)
-        )
-        response: Final = client_for(caller).post(f"/v1/live/sessions/{token}/fork", json=body)
+        provider.post(f"{_UPSTREAM}/live_upstream/fork").mock(return_value=httpx.Response(201, json=_FORKED_ANSWER))
+        hangup: Final = provider.post(f"{_UPSTREAM}/live_forked/hangup").mock(return_value=httpx.Response(200))
+        response: Final = client_for(caller).post(f"/v1/live/sessions/{token}/fork", json=_FORK_BODY)
 
     assert (response.status_code == 201) is forked, response.text
-    assert fork.called is forked
+    assert connector.urls == ["wss://api.openai.com/v1/live/sessions/live_forked/attach"]
+    assert hangup.called is not forked
+    assert (started_sidebands == []) is not forked
 
 
-def test_a_created_session_token_records_what_the_session_delegated(
-    client_for: _ClientFor, started_sidebands: list[_LiveSession], respx_mock: respx.MockRouter
+def test_a_fork_whose_session_the_proxy_cannot_read_is_ended(
+    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch, started_sidebands: list[_LiveSession]
 ) -> None:
-    respx_mock.post(_UPSTREAM).mock(
-        return_value=httpx.Response(
-            201, json={"session": {"id": "live_upstream"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
-        )
-    )
-    delegation: Final = {"model": "live-group", "tools": [{"type": "function", "name": "lookup"}]}
+    _relay_through(monkeypatch, (), speaks_first=True)
+    token: Final = _session_token(_SESSION, _OWNER, stored=True)
 
-    response: Final = client_for(_OWNER).post(
-        "/v1/live/sessions",
-        json={"session": {"model": "live-group", "delegation": delegation}, "transport": {"type": "webrtc", "sdp": "v=0"}},
-    )
+    with respx.mock(assert_all_called=False) as provider:
+        provider.post(f"{_UPSTREAM}/live_upstream/fork").mock(return_value=httpx.Response(201, json=_FORKED_ANSWER))
+        hangup: Final = provider.post(f"{_UPSTREAM}/live_forked/hangup").mock(return_value=httpx.Response(200))
+        response: Final = client_for(_OWNER).post(f"/v1/live/sessions/{token}/fork", json=_FORK_BODY)
 
-    assert response.status_code == 201, response.text
-    opened: Final = _usable_session(response.json()["session"]["id"], _OWNER, retained=False)
-    assert opened is not None
-    assert opened.session.delegation == RecordedDelegation(
-        models=("live-group",), vector_store_ids=(), tool_names=("lookup",)
-    )
+    assert response.status_code == 503, response.text
+    assert hangup.called
+    assert started_sidebands == []
 
 
-def test_a_socket_fork_checks_the_delegation_its_source_session_recorded(
+def test_a_socket_fork_never_passes_on_a_delegation_the_caller_may_not_use(
     client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    connector: Final = _relay_through(monkeypatch, (_STARTED,))
-    token: Final = _session_token(replace(_SESSION, delegation=_DELEGATED), _LOST_DELEGATED_ACCESS, stored=True)
+    _relay_through(monkeypatch, (_DELEGATING_STARTED,))
+    token: Final = _session_token(_SESSION, _LOST_DELEGATED_ACCESS, stored=True)
 
     with client_for(_LOST_DELEGATED_ACCESS).websocket_connect(f"/v1/live/sessions/{token}/fork") as socket:
         socket.send_json({"type": "session.start", "session": {"instructions": "Continue"}})
-        code: Final = _code_once_closed(socket)
+        received, code = _frames_until_closed(socket)
 
     assert code == 1008
-    assert connector.urls == []
+    assert all("session.started" not in frame for frame in received)

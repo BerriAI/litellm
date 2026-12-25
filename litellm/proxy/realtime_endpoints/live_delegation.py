@@ -45,15 +45,6 @@ class LiveDelegation:
     vector_store_ids: tuple[str, ...]
 
 
-@dataclass(frozen=True, slots=True)
-class RecordedDelegation:
-    """What a session delegated, kept in its session token so a fork that inherits it is checked again."""
-
-    models: tuple[str, ...]
-    vector_store_ids: tuple[str, ...]
-    tool_names: tuple[str, ...]
-
-
 def _strings(value: JsonValue) -> Iterator[str]:
     if isinstance(value, str):
         yield value
@@ -163,9 +154,10 @@ async def refuse_model_over_budget(model: str, caller: UserAPIKeyAuth, *, refusa
             )
 
 
-async def _authorize_delegated_models_and_stores(delegation: LiveDelegation, caller: UserAPIKeyAuth) -> None:
+async def authorize_live_delegation(session: object, caller: UserAPIKeyAuth) -> None:
     from litellm.proxy import proxy_server
 
+    delegation: Final = live_delegation(session)
     for model in delegation.models:
         await can_key_call_resolved_model(
             model=model, valid_token=caller, llm_model_list=_proxy_model_list(), llm_router=proxy_server.llm_router
@@ -173,47 +165,9 @@ async def _authorize_delegated_models_and_stores(delegation: LiveDelegation, cal
         await refuse_model_over_budget(model, caller, refusal=f"this session cannot delegate to {model}")
     if delegation.vector_store_ids:
         await vector_store_access_check_for_caller(delegation.vector_store_ids, caller)
-
-
-async def authorize_live_delegation(session: object, caller: UserAPIKeyAuth) -> None:
-    await _authorize_delegated_models_and_stores(live_delegation(session), caller)
     for tool_request in _delegated_tool_requests(session):
         await check_tools_allowlist(
             request_body=dict(tool_request), valid_token=caller, team_object=None, route=_DELEGATED_TOOLS_ROUTE
-        )
-
-
-def recorded_delegation(session: object) -> RecordedDelegation | None:
-    from litellm.proxy.guardrails.tool_name_extraction import (  # noqa: PLC0415  # guardrail extraction imports the proxy stack
-        extract_request_tool_names,
-    )
-
-    delegation: Final = live_delegation(session)
-    tool_names: Final = tuple(
-        dict.fromkeys(
-            chain.from_iterable(
-                extract_request_tool_names(_DELEGATED_TOOLS_ROUTE, dict(tool_request))
-                for tool_request in _delegated_tool_requests(session)
-            )
-        )
-    )
-    if not delegation.models and not delegation.vector_store_ids and not tool_names:
-        return None
-    return RecordedDelegation(
-        models=delegation.models, vector_store_ids=delegation.vector_store_ids, tool_names=tool_names
-    )
-
-
-async def authorize_recorded_delegation(recorded: RecordedDelegation, caller: UserAPIKeyAuth) -> None:
-    await _authorize_delegated_models_and_stores(
-        LiveDelegation(models=recorded.models, vector_store_ids=recorded.vector_store_ids), caller
-    )
-    if recorded.tool_names:
-        await check_tools_allowlist(
-            request_body={"tools": [{"type": "function", "name": name} for name in recorded.tool_names]},
-            valid_token=caller,
-            team_object=None,
-            route=_DELEGATED_TOOLS_ROUTE,
         )
 
 
