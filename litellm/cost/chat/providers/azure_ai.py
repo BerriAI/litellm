@@ -6,6 +6,7 @@ Handles Azure AI Foundry Model Router flat cost and other Azure AI specific pric
 from typing import Final
 
 from litellm.cost.shared.model_resolution import is_azure_model_router
+from litellm.rust_bridge._rust import provider_tool_fee
 from litellm.utils import get_model_info
 
 ROUTER_FEE_ENTRY_NAMES: Final = frozenset({"model-router", "model_router"})
@@ -30,7 +31,10 @@ def calculate_azure_model_router_flat_cost(model: str, prompt_tokens: int) -> fl
     if not is_azure_model_router(model):
         return 0.0
     model_info: Final = get_model_info(model=_router_fee_entry_name(model), custom_llm_provider="azure_ai")
-    router_flat_cost_per_token: Final = model_info.get("input_cost_per_token", 0)
-    if router_flat_cost_per_token and router_flat_cost_per_token > 0:
-        return prompt_tokens * router_flat_cost_per_token
-    return 0.0
+    return provider_tool_fee(
+        {
+            "fee": "azure_model_router",
+            "prompt_tokens": prompt_tokens,
+            "per_token": model_info.get("input_cost_per_token"),
+        }
+    )

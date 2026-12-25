@@ -47,6 +47,16 @@ pub enum ProviderToolFee {
         per_song: Option<f64>,
         audio_only: bool,
     },
+    /// A Replicate model with no price row, billed on how long the GPU ran
+    ReplicateRuntime {
+        per_second: f64,
+        total_time_ms: f64,
+        runtime_seconds: f64,
+    },
+    AzureModelRouter {
+        prompt_tokens: f64,
+        per_token: Option<f64>,
+    },
 }
 
 impl ProviderToolFee {
@@ -77,6 +87,15 @@ impl ProviderToolFee {
                 per_song,
                 audio_only,
             } => generated_song_fee(*songs, *per_song, *audio_only),
+            Self::ReplicateRuntime {
+                per_second,
+                total_time_ms,
+                runtime_seconds,
+            } => replicate_runtime_fee(*per_second, *total_time_ms, *runtime_seconds),
+            Self::AzureModelRouter {
+                prompt_tokens,
+                per_token,
+            } => azure_model_router_fee(*prompt_tokens, *per_token),
         }
     }
 }
@@ -142,6 +161,23 @@ fn anthropic_web_search_fee(requests: f64, listed: Option<f64>) -> f64 {
 fn generated_song_fee(songs: f64, per_song: Option<f64>, audio_only: bool) -> f64 {
     match per_song {
         Some(rate) if rate != 0.0 && audio_only => rate * songs,
+        _ => 0.0,
+    }
+}
+
+/// The request's measured time when the host has one, else the run the response reports
+fn replicate_runtime_fee(per_second: f64, total_time_ms: f64, runtime_seconds: f64) -> f64 {
+    if total_time_ms != 0.0 {
+        per_second * total_time_ms / 1000.0
+    } else {
+        per_second * runtime_seconds
+    }
+}
+
+/// The Model Router's flat fee on every prompt token, on top of the routed model's own price
+fn azure_model_router_fee(prompt_tokens: f64, per_token: Option<f64>) -> f64 {
+    match per_token {
+        Some(rate) if rate > 0.0 => prompt_tokens * rate,
         _ => 0.0,
     }
 }
@@ -214,5 +250,32 @@ mod tests {
     #[case::a_row_that_also_returns_images(false, 0.0)]
     fn generated_song(#[case] audio_only: bool, #[case] expected: f64) {
         assert_eq!(generated_song_fee(2.0, Some(0.5), audio_only), expected);
+    }
+
+    #[rstest]
+    #[case::measured_time_wins(0.0014, 2000.0, 9.0, 0.0014 * 2000.0 / 1000.0)]
+    #[case::reported_run(0.0014, 0.0, 9.0, 0.0014 * 9.0)]
+    fn replicate_bills_the_measured_time_before_the_reported_run(
+        #[case] per_second: f64,
+        #[case] total_time_ms: f64,
+        #[case] runtime_seconds: f64,
+        #[case] expected: f64,
+    ) {
+        assert_eq!(
+            replicate_runtime_fee(per_second, total_time_ms, runtime_seconds),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::listed(Some(1e-7), 1000.0 * 1e-7)]
+    #[case::unlisted(None, 0.0)]
+    #[case::free(Some(0.0), 0.0)]
+    #[case::negative(Some(-1e-7), 0.0)]
+    fn the_model_router_fee_needs_a_positive_rate(
+        #[case] per_token: Option<f64>,
+        #[case] expected: f64,
+    ) {
+        assert_eq!(azure_model_router_fee(1000.0, per_token), expected);
     }
 }
