@@ -3749,9 +3749,8 @@ def test_rebuilt_chat_stream_has_no_logprobs_while_a_callback_that_can_rewrite_r
 
     monkeypatch.setattr(litellm, "callbacks", [callback])
 
-    rebuilt: Final = _rebuilt_yes_sure()
-    rebuilt.choices[0].message.content = "<MASKED>"
-    replayed_copy: Final = convert_model_response_to_streaming(litellm.ModelResponse(**rebuilt.model_dump()))
+    masked: Final = _masked(_rebuilt_yes_sure())
+    replayed_copy: Final = convert_model_response_to_streaming(litellm.ModelResponse(**masked.model_dump()))
 
     assert replayed_copy.choices[0].delta.content == "<MASKED>"
     assert getattr(replayed_copy.choices[0], "logprobs", None) is None
@@ -3777,13 +3776,16 @@ def _rebuilt_yes_sure() -> litellm.ModelResponse:
     )
 
 
+def _masked(response: litellm.ModelResponse) -> litellm.ModelResponse:
+    choice: Final = response.choices[0]
+    message: Final = choice.message.model_copy(update={"content": "<MASKED>"})
+    return response.model_copy(update={"choices": [choice.model_copy(update={"message": message})]})
+
+
 def test_rebuilt_logprobs_are_not_replayed_as_a_stream_whose_text_may_have_been_rewritten() -> None:
     from litellm.llms.base_llm.base_model_iterator import convert_model_response_to_streaming
 
-    rebuilt: Final = _rebuilt_yes_sure()
-    rebuilt.choices[0].message.content = "<MASKED>"
-
-    replayed: Final = convert_model_response_to_streaming(rebuilt)
+    replayed: Final = convert_model_response_to_streaming(_masked(_rebuilt_yes_sure()))
 
     assert replayed.choices[0].delta.content == "<MASKED>"
     assert getattr(replayed.choices[0], "logprobs", None) is None
