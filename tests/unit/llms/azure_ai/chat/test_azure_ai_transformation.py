@@ -559,6 +559,13 @@ def test_azure_openai_v1_base_ignores_the_dated_azure_api_version_the_proxy_cli_
             id="project-ignores-env-scope",
         ),
         pytest.param(
+            "https://example-resource.cognitiveservices.azure.com/api/projects/example-project",
+            None,
+            "https://cognitiveservices.azure.com/.default",
+            AZURE_AI_AGENTS_SCOPE,
+            id="cognitiveservices-host-project-ignores-env-scope",
+        ),
+        pytest.param(
             "https://example-resource.services.ai.azure.us/api/projects/example-project",
             None,
             "https://ai.azure.us/.default",

@@ -1509,6 +1509,12 @@ async def test_aresponses_streams_answers_from_foundry_without_an_agents_own_ins
             "api://custom-app/.default",
         ),
         (
+            "https://res.cognitiveservices.azure.com/api/projects/proj",
+            None,
+            "https://cognitiveservices.azure.com/.default",
+            AZURE_AI_AGENTS_SCOPE,
+        ),
+        (
             "https://res.services.ai.azure.us/api/projects/proj",
             None,
             "https://ai.azure.us/.default",
