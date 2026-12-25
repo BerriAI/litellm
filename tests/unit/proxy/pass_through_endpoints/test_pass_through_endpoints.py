@@ -13456,6 +13456,50 @@ async def test_soniox_upstream_connection_uses_the_proxy_tls_configuration() -> 
     assert session.usage().response_cost > 0
 
 
+@pytest.mark.asyncio
+async def test_soniox_upgrade_without_a_required_session_id_gets_a_json_400_without_a_second_content_length() -> None:
+    from starlette.websockets import WebSocket
+
+    from litellm.llms.soniox.realtime.passthrough import SonioxPassthroughSession
+
+    async def configure() -> SonioxPassthroughSession:
+        raise AssertionError("a refused upgrade never prepares a Soniox session")
+
+    send: Final = AsyncMock()
+    client: Final = WebSocket(
+        {
+            "type": "websocket",
+            "path": "/soniox",
+            "scheme": "ws",
+            "server": ("localhost", 4000),
+            "query_string": b"",
+            "headers": [(b"authorization", b"Bearer qa-key")],
+            "extensions": {"websocket.http.response": {}},
+        },
+        receive=AsyncMock(return_value={"type": "websocket.connect"}),
+        send=send,
+    )
+    with (
+        _patched_websocket_passthrough_environment(RecordingUpstreamWebSocket()),
+        patch("litellm.proxy.proxy_server.general_settings_view", return_value={"missing_session_id": "reject"}),
+    ):
+        await websocket_passthrough_request(
+            websocket=client,
+            target="wss://provider.example/transcribe-websocket",
+            custom_headers={},
+            user_api_key_dict=UserAPIKeyAuth(),
+            endpoint="/soniox",
+            accept_websocket=False,
+            model="soniox/stt-rt-v5",
+            prepare_session=configure,
+        )
+
+    start, body = (sent.args[0] for sent in send.await_args_list)
+    assert (start["type"], start["status"]) == ("websocket.http.response.start", 400)
+    assert dict(start["headers"]) == {b"content-type": b"application/json"}
+    assert json.loads(body["body"]) == {"detail": "Send an x-litellm-session-id header"}
+
+
 async def _run_websocket_connect_failure(
     failure_kind: str, target: str, builtin_provider_route: bool, model: str | None = None
 ) -> _RecordedFailure:

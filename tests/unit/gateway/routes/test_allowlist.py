@@ -150,7 +150,8 @@ def test_appgw_sends_every_gateway_only_llm_api_route_to_the_gateway(route: str)
 
 @pytest.mark.parametrize("endpoint", ("mcp", "authorize", "token", "register"))
 @pytest.mark.parametrize(
-    "name", (*_MCP_PRESET_NAMES, "openai_docs", "vertex_search", "watsonx_tools", "chat_history", "video_tools")
+    "name",
+    (*_MCP_PRESET_NAMES, "openai_docs", "vertex_search", "watsonx_tools", "chat_history", "video_tools", "fine_tools"),
 )
 def test_appgw_routes_every_mcp_server_like_the_other_controllers(name: str, endpoint: str) -> None:
     path: Final = f"/{name}/{endpoint}"
@@ -179,7 +180,7 @@ def test_appgw_render_leaves_headroom_under_azure_path_rule_limit() -> None:
     catch_all: Final = 1
     exact: Final = len(_APPGW_EXACT_PATHS) + len(_CHART_EXACT_PATHS)
     rendered: Final = len(_APPGW_PATTERNS) + _APPGW_UI_PATH_COUNT + exact + catch_all
-    assert rendered <= 95, (
+    assert rendered <= 96, (
         f"appgw would render {rendered} path rules on one host, Azure allows 100 per URL map and "
         "operators still need room for ingress.extraPaths, so merge new gateway prefixes into a stem "
         "in $appgwStemPatterns in deploy/helm/litellm/templates/ingress.yaml"

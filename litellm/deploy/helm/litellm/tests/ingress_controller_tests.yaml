@@ -220,13 +220,13 @@ tests:
       ingress.controller: appgw
     asserts:
       - notExists:
-          path: spec.rules[0].http.paths[95]
-      # 5 ui + 13 gateway exact + 76 gateway patterns + the backend catch-all.
+          path: spec.rules[0].http.paths[96]
+      # 5 ui + 13 gateway exact + 77 gateway patterns + the backend catch-all.
       # A dropped or doubled render of any prefix changes this count, so update it only
       # together with $gatewayPrefixGroups, $appgwExactPaths, or $appgwStemPatterns.
       - lengthEqual:
           path: spec.rules[0].http.paths
-          count: 95
+          count: 96
 
   - it: ends a gateway prefix with a slash on appgw, so its open-ended match misses an MCP server like /azure_devops/mcp
     set:

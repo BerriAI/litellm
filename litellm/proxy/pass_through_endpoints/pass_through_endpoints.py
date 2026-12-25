@@ -54,7 +54,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.routing import BaseRoute, Match, Route
 from starlette.types import Scope
 from starlette.websockets import WebSocketState
-from typing_extensions import NotRequired, ReadOnly
+from typing_extensions import NotRequired, ReadOnly, override
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import (
     ConnectionClosedError,
@@ -3845,11 +3845,16 @@ async def _reject_oversized_client_frame(
     return True
 
 
-async def _deny_websocket_upgrade(websocket: WebSocket, detail: str, *, status_code: int) -> None:
-    denial: Final = JSONResponse({"detail": detail}, status_code=status_code)
+class _HandshakeDenialResponse(JSONResponse):
     # The WebSocket handshake server supplies its own Content-Length for denials.
-    del denial.headers["content-length"]
-    await websocket.send_denial_response(denial)
+    @override
+    def init_headers(self, headers: Mapping[str, str] | None = None) -> None:
+        super().init_headers(headers)
+        self.raw_headers = [header for header in self.raw_headers if header[0] != b"content-length"]
+
+
+async def _deny_websocket_upgrade(websocket: WebSocket, detail: str, *, status_code: int) -> None:
+    await websocket.send_denial_response(_HandshakeDenialResponse({"detail": detail}, status_code=status_code))
 
 
 async def _relay_client_frame(

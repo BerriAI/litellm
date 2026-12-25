@@ -135,7 +135,7 @@
 {{- $appgwStemPatterns := list
     "/v1/a2a" "/v1/au" "/v1/b" "/v1/chat" "/v1/co" "/v1/d" "/v1/e" "/v1/f" "/v1/i" "/v1/live/sessions" "/v1/me"
     "/v1/models" "/v1/moder" "/v1/o" "/v1/ra" "/v1/re" "/v1/s" "/v1/v" "/v2/rerank"
-    "/files/" "/fine" "/batches" "/comprehendmedical" "/containers" "/health" "/interactions" "/live/sessions" "/messages"
+    "/files/" "/batches" "/comprehendmedical" "/containers" "/health" "/interactions" "/live/sessions" "/messages"
     "/metrics" "/models" "/realtime" "/responses" "/search" "/transcribe" "/vector_stores" "/videos"
 -}}
 {{- $appgwPrefixes := list -}}
