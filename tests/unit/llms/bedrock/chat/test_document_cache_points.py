@@ -9,6 +9,7 @@ import respx
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.llms.bedrock.common_utils import get_bedrock_base_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.llms.bedrock import RequestObject
 
@@ -420,6 +421,16 @@ def test_a_nested_cost_map_flag_on_a_nova_row_decides(
     body: Final = _completion_body(respx_mock, [{"role": "user", "content": [_QUESTION, _file("text/plain")]}], _NOVA)
 
     assert _block_kinds(body) == [["text", "document"]]
+
+
+def test_a_flag_on_the_base_model_row_decides_for_a_cross_region_claude_id(
+    respx_mock: respx.MockRouter, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost[get_bedrock_base_model(_CLAUDE)], _FLAG, True)
+
+    body: Final = _completion_body(respx_mock, [{"role": "user", "content": [_QUESTION, _file("text/plain")]}])
+
+    assert _block_kinds(body) == [["text", "document", "cachePoint"]]
 
 
 def test_a_deployment_flag_written_as_a_string_is_read_as_a_boolean(
