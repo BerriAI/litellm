@@ -800,3 +800,29 @@ def test_sync_stream_cut_by_the_max_streaming_duration_closes_its_response(
     assert body.closed
     with pytest.raises(litellm.Timeout):
         _ = next(stream)
+
+
+class _BodyWhoseCloseFails(_BodyThatRecordsClose):
+    def close(self) -> None:
+        self.closed = True
+        raise RuntimeError("close failed")
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_sync_stream_cut_by_the_max_streaming_duration_raises_the_timeout_even_when_closing_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm.constants, "LITELLM_MAX_STREAMING_DURATION_SECONDS", 0)
+    body: Final = _BodyWhoseCloseFails(tuple(_token_frame(f"token{i}") for i in range(5)))
+    respx_mock.post(
+        "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/my-endpoint/invocations-response-stream"
+    ).mock(return_value=httpx.Response(200, stream=body))
+    stream: Final = litellm.completion(**_STREAM_REQUEST)
+    assert isinstance(stream, litellm.CustomStreamWrapper)
+
+    with pytest.raises(litellm.Timeout):
+        _ = next(stream)
+
+    assert body.closed
+

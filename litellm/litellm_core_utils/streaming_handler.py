@@ -3050,7 +3050,10 @@ class CustomStreamWrapper:
         try:
             self._check_max_streaming_duration()
         except litellm.Timeout:
-            close_if_supported(cast(object, self.completion_stream))  # cast-ok: completion_stream is untyped
+            try:
+                close_if_supported(cast(object, self.completion_stream))  # cast-ok: completion_stream is untyped
+            except Exception as e:  # noqa: BLE001  # best-effort cleanup; the Timeout is what the caller must see
+                verbose_logger.debug("CustomStreamWrapper: error closing completion_stream after max duration: %s", e)
             raise
         try:
             if self.completion_stream is None:
