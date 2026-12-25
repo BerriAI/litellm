@@ -88,9 +88,9 @@ _INPUT_SIZE_FIELDS: Final = (
 )
 
 _DECISIONS_TEXT_FIELDS: Final = ("input", "state", "questions")
-_DECISIONS_UNSIZED_MEDIA_FIELDS: Final = ("images", "assets", "audio", "videos", "documents")
-_DECISIONS_UNSIZED_PART_TYPES: Final = frozenset({"input_image", "input_file"})
-_DECISIONS_UNSIZED_BLOCK_TYPES: Final = frozenset({"image", "audio", "video", "document"})
+_DECISIONS_MEDIA_FIELDS: Final = ("images", "assets", "audio", "videos", "documents")
+_DECISIONS_MEDIA_PART_TYPES: Final = frozenset({"input_image", "input_file"})
+_DECISIONS_MEDIA_BLOCK_TYPES: Final = frozenset({"image", "audio", "video", "document"})
 
 
 def _approximate_input_size(request_body: Mapping[str, object]) -> int:
@@ -112,7 +112,7 @@ async def count_input_tokens(
     """Input-token count per model, sharing one native count across models that
     select the same tokenizer. Inline Gemini audio counts at the highest audio rate of
     `served_models`, the models routing can send it to, else of the counted model. ``decisions`` marks a
-    Decisions or SystemOne body, counted by its judged text and questions."""
+    text-only Decisions or SystemOne body, counted by its judged text and questions."""
     tokenizers: Final[tuple[tuple[str, RustTokenizer | None], ...]] = tuple(
         (model, rust_tokenizer(model)) for model in models
     )
@@ -383,11 +383,9 @@ def _sized_by_chat_counter(part: Mapping[str, object]) -> bool:
     return part.get("type") == "text" or _is_inline_pdf_file(part)
 
 
-def _count_decisions_tokens(request_body: Mapping[str, object], model: str) -> int | None:
+def _count_decisions_tokens(request_body: Mapping[str, object], model: str) -> int:
     """Tokens of the text a Decisions or SystemOne body is judged on and of its questions, each counted as the JSON
-    the provider is sent. ``None`` when the body carries media, which has no size here."""
-    if any(map(request_body.get, _DECISIONS_UNSIZED_MEDIA_FIELDS)) or _holds_unsized_part(request_body.get("input")):
-        return None
+    the provider is sent."""
     return sum(
         _count_text_tokens(model=model, text=value if isinstance(value, str) else json.dumps(value))
         for value in map(request_body.get, _DECISIONS_TEXT_FIELDS)
@@ -395,14 +393,18 @@ def _count_decisions_tokens(request_body: Mapping[str, object], model: str) -> i
     )
 
 
+def decisions_body_holds_media(request_body: Mapping[str, object]) -> bool:
+    return any(map(request_body.get, _DECISIONS_MEDIA_FIELDS)) or _holds_media_part(request_body.get("input"))
+
+
 _JSON_ARRAY: Final = TypeAdapter(Sequence[object])
 
 
-def _holds_unsized_part(decisions_input: object) -> bool:
+def _holds_media_part(decisions_input: object) -> bool:
     blocks: Final = tuple(str_keyed(block) for block in (_json_array(decisions_input) or (decisions_input,)))
     parts: Final = chain.from_iterable(_json_array(block.get("content")) for block in blocks)
-    return any(block.get("type") in _DECISIONS_UNSIZED_BLOCK_TYPES for block in blocks) or any(
-        str_keyed(part).get("type") in _DECISIONS_UNSIZED_PART_TYPES for part in parts
+    return any(block.get("type") in _DECISIONS_MEDIA_BLOCK_TYPES for block in blocks) or any(
+        str_keyed(part).get("type") in _DECISIONS_MEDIA_PART_TYPES for part in parts
     )
 
 

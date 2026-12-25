@@ -18,6 +18,7 @@ from litellm.proxy.spend_tracking.input_tokens import (
     _count_text_tokens,
     count_input_tokens,
     count_input_tokens_for_model,
+    decisions_body_holds_media,
     models_counted_for,
 )
 from litellm.router import Router
@@ -779,12 +780,12 @@ async def test_a_decisions_body_counts_the_judged_text_and_its_questions(
 
 @pytest.mark.parametrize("body", [SYSTEMONE_BODY, DECISIONS_BODY])
 @pytest.mark.parametrize("media_field", ["images", "assets", "audio", "videos", "documents"])
-def test_a_decisions_body_with_media_this_counter_cannot_size_is_left_uncounted(
+def test_a_decisions_body_with_a_media_field_is_seen_as_holding_media(
     body: dict[str, object], media_field: str
 ) -> None:
     with_media: Final = {**body, media_field: [{"content_type": "application/octet-stream", "base64": "AAAA"}]}
 
-    assert count_input_tokens_for_model(request_body=with_media, model=CL100K_MODEL, decisions=True) is None
+    assert decisions_body_holds_media(with_media)
 
 
 @pytest.mark.parametrize(
@@ -819,7 +820,7 @@ def test_a_json_state_counts_as_the_json_text_the_provider_is_sent() -> None:
     ) == _sent_tokens(state) + _sent_tokens(SYSTEMONE_BODY["questions"])
 
 
-def test_json_data_that_names_a_type_of_its_own_is_counted_as_text() -> None:
+def test_json_data_that_names_a_type_of_its_own_is_not_seen_as_media() -> None:
     body: Final = {
         **DECISIONS_BODY,
         "input": [
@@ -832,9 +833,7 @@ def test_json_data_that_names_a_type_of_its_own_is_counted_as_text() -> None:
         ],
     }
 
-    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL, decisions=True) == _sent_tokens(
-        body["input"]
-    ) + _sent_tokens(body["questions"])
+    assert not decisions_body_holds_media(body)
 
 
 @pytest.mark.parametrize(
@@ -844,18 +843,18 @@ def test_json_data_that_names_a_type_of_its_own_is_counted_as_text() -> None:
         {"type": "input_file", "file_url": "https://example.com/receipt.pdf"},
     ],
 )
-def test_a_decisions_input_holding_an_image_or_file_part_is_left_uncounted(part: dict[str, object]) -> None:
+def test_a_decisions_input_with_an_image_or_file_part_is_seen_as_holding_media(part: dict[str, object]) -> None:
     body: Final = {
         **DECISIONS_BODY,
         "input": [{"role": "user", "content": [{"type": "input_text", "text": "is this a refund?"}, part]}],
     }
 
-    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL, decisions=True) is None
+    assert decisions_body_holds_media(body)
 
 
 @pytest.mark.parametrize("media_type", ["image", "audio", "video", "document"])
 @pytest.mark.parametrize("as_list", [True, False])
-def test_a_google_format_decisions_input_holding_a_media_block_is_left_uncounted(
+def test_a_google_format_decisions_input_with_a_media_block_is_seen_as_holding_media(
     media_type: str, as_list: bool
 ) -> None:
     media: Final = {"type": media_type, "uri": "https://example.com/receipt"}
@@ -864,7 +863,7 @@ def test_a_google_format_decisions_input_holding_a_media_block_is_left_uncounted
         "input": [{"type": "text", "text": "is this a refund?"}, media] if as_list else media,
     }
 
-    assert count_input_tokens_for_model(request_body=body, model=CL100K_MODEL, decisions=True) is None
+    assert decisions_body_holds_media(body)
 
 
 def test_a_google_format_decisions_input_of_text_blocks_is_counted() -> None:

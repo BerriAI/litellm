@@ -65,6 +65,7 @@ from litellm.proxy.spend_tracking.customer_cost_margin import (
 from litellm.proxy.spend_tracking.input_tokens import (
     count_input_tokens,
     count_input_tokens_for_model,
+    decisions_body_holds_media,
     gemini_body_has_inline_audio,
     inline_pdf_file_count,
     models_counted_for,
@@ -1428,7 +1429,8 @@ def _bound(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
-    per_model: Final = tuple(_model_shapes(model, llm_router, route) for model in models)
+    decisions: Final = _is_text_decisions_request(route, request_body)
+    per_model: Final = tuple(_model_shapes(model, llm_router, decisions) for model in models)
     offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
     document: Final = _BoundDocument(
         models=tuple(
@@ -1525,7 +1527,7 @@ def _request_caps(request_body: Mapping[str, object], route: str) -> _RequestCap
         input_only=_is_input_only_route(route=route),
         inline_audio=gemini_body_has_inline_audio(request_body),
         cached_content=gemini_body and any(cached_contents),
-        sized_prompt=gemini_body or _is_decisions_route(route),
+        sized_prompt=gemini_body or _is_text_decisions_request(route, request_body),
     )
 
 
@@ -1550,7 +1552,7 @@ def _output_caps(
     )
 
 
-def _model_shapes(model: str, llm_router: Router | None, route: str) -> _ModelShapes:
+def _model_shapes(model: str, llm_router: Router | None, decisions: bool) -> _ModelShapes:
     """Cost shapes to estimate a request against for one model group.
 
     Reservation runs before routing, so the deployment that will serve the request
@@ -1576,7 +1578,7 @@ def _model_shapes(model: str, llm_router: Router | None, route: str) -> _ModelSh
     base_info: Final[Mapping[str, object]] = base.model_dump() if isinstance(base, ModelGroupInfo) else base
     decisions_rows: Final = (
         _decisions_priced_rows(tuple(deployment.model_info for deployment in deployments) or (base_info,))
-        if _is_decisions_route(route)
+        if decisions
         else ()
     )
     if decisions_rows:
@@ -1745,7 +1747,7 @@ async def count_request_input_tokens(
         raw_body=raw_body,
         models=tuple(dict.fromkeys(chain.from_iterable(counted_models.values()))),
         served_models=served_models,
-        decisions=_is_decisions_route(route),
+        decisions=_is_text_decisions_request(route, request_body),
     )
     chat_pdf_files: Final = (
         inline_pdf_file_count(request_body.get("messages"))
@@ -1769,7 +1771,9 @@ def _model_input_tokens(
 ) -> int | None:
     if input_token_counts is not None and model in input_token_counts:
         return input_token_counts[model]
-    return count_input_tokens_for_model(request_body=request_body, model=model, decisions=_is_decisions_route(route))
+    return count_input_tokens_for_model(
+        request_body=request_body, model=model, decisions=_is_text_decisions_request(route, request_body)
+    )
 
 
 DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK: Final = BOUND_DEFAULT_MAX_OUTPUT_TOKENS
@@ -2072,10 +2076,15 @@ def _deployment_output_count(key: str, deployment: _ServingDeployment) -> int | 
     return _to_int(_get_value(deployment.deployment["litellm_params"], key))
 
 
-def _is_decisions_route(route: str) -> bool:
-    return RouteChecks.is_builtin_eu_jev_decision_route(route=route) or bool(
-        DECISIONS_CALL_TYPES.intersection(call_type.value for call_type in get_call_types_for_route(route) or ())
-    )
+def _is_text_decisions_request(route: str, request_body: Mapping[str, object]) -> bool:
+    """A Decisions or SystemOne request judged on text alone, which is held for the text it sends at the Decisions
+    rates. One carrying media is held like any other request, since its media has no size here."""
+    return (
+        RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+        or bool(
+            DECISIONS_CALL_TYPES.intersection(call_type.value for call_type in get_call_types_for_route(route) or ())
+        )
+    ) and not decisions_body_holds_media(request_body)
 
 
 def _is_input_only_route(route: str) -> bool:

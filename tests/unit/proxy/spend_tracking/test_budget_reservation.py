@@ -3366,6 +3366,39 @@ def test_the_built_in_eu_jev_systemone_route_reserves_for_the_state_and_question
     )
 
 
+DECISIONS_MEDIA_BODIES: Final = (
+    ("/v1/systemone", {"documents": [{"content_type": "application/pdf", "base64": "AAAA"}]}),
+    (
+        "/v1/decisions",
+        {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "is this a refund?"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                    ],
+                }
+            ]
+        },
+    ),
+    ("/v1/decisions", {"input": [{"type": "text", "text": "is this a refund?"}, {"type": "image", "data": "AAAA"}]}),
+)
+
+
+@pytest.mark.parametrize(("route", "media"), DECISIONS_MEDIA_BODIES)
+def test_a_decisions_request_carrying_media_is_held_like_any_other_request(
+    decisions_priced_model: str, route: str, media: dict[str, object]
+) -> None:
+    body: Final = {"model": decisions_priced_model, **dict(DECISIONS_ROUTE_BODIES)[route], **media}
+    counted_as_before: Final = count_input_tokens_for_model(request_body=body, model=decisions_priced_model)
+    assert counted_as_before is not None
+
+    hold: Final = estimate_request_max_cost(request_body=body, route=route, llm_router=None, input_token_counts=None)
+
+    assert hold == pytest.approx(counted_as_before * 4e-6 + DEFAULT_MAX_OUTPUT_TOKENS_FALLBACK * 8e-6)
+
+
 def test_a_chat_route_on_a_decisions_priced_model_still_reserves_at_the_plain_rates(
     decisions_priced_model: str,
 ) -> None:
