@@ -2155,9 +2155,6 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
     )
     citation_fields: Final = {"citations": _joined_streamed_citations(streamed_citations)} if streamed_citations else {}
     provider_annotation_fields: Final = {"annotations": list(provider_annotations)} if provider_annotations else {}
-    # Keep every streamed reasoning_details entry in arrival order, as the
-    # non-streaming response does. Do not merge by index: some providers
-    # send whole entries that all have index 0.
     reasoning_details: Final = tuple(
         chain.from_iterable(_chunk_reasoning_items(chunk, "reasoning_details") for chunk in typed_chunks)
     )
