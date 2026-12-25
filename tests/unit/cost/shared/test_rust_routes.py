@@ -57,6 +57,16 @@ def test_provider_token_rule_bills_prompt_and_completion_tokens_at_the_rows_pric
     )
 
 
+def test_an_azure_deployment_name_bills_the_row_get_model_info_renames_it_to() -> None:
+    row: Final = litellm.model_cost[litellm.azure_llms["gpt-35-turbo-instruct"]]
+    usage: Final = Usage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
+
+    assert rust_token_kind_cost("tokens", "gpt-35-turbo-instruct", "azure_text", usage) == (
+        pytest.approx(1000 * row["input_cost_per_token"]),
+        pytest.approx(500 * row["output_cost_per_token"]),
+    )
+
+
 def test_speech_bills_prompt_characters_at_the_rows_character_price() -> None:
     character_price: Final = litellm.model_cost["tts-1"]["input_cost_per_character"]
 

@@ -7,6 +7,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Final
 
+import litellm
 from litellm.constants import (
     AZURE_COMPUTER_USE_INPUT_COST_PER_1K_TOKENS,
     AZURE_COMPUTER_USE_OUTPUT_COST_PER_1K_TOKENS,
@@ -290,6 +291,11 @@ def _batch_output(usage: Usage) -> Mapping[str, object]:
     return {"output": {"text": completion - image, "audio": 0, "image": image, "video": 0}, "reasoning": 0}
 
 
+def _azure_deployment_names() -> Mapping[str, str]:
+    """The Azure deployment names ``get_model_info`` renames to their cost map row before it looks one up."""
+    return {**litellm.azure_llms, **litellm.azure_embedding_models}
+
+
 def rust_token_kind_cost(
     kind: str,
     model: str,
@@ -304,7 +310,9 @@ def rust_token_kind_cost(
     """A kind Rust prices from token usage: ``tokens``, ``generic_tokens``, ``decisions`` or ``batch_line``. ``reported_cost`` is the
     cost the provider stated on the usage, for the providers that bill it, and ``row`` the row the caller resolved
     for this call."""
-    header: Final = _header(model, custom_llm_provider, service_tier, data_residency, vertex_location)
+    header: Final = _header(
+        _azure_deployment_names().get(model, model), custom_llm_provider, service_tier, data_residency, vertex_location
+    )
     return _split(
         price_query(
             kind,
