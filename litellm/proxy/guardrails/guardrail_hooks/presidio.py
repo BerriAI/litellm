@@ -46,11 +46,14 @@ from litellm.constants import (
     PRESIDIO_ANALYZE_CHUNK_OVERLAP_CHARS,
 )
 from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
     attribute_items,
     attribute_or_none,
     float_of,
     int_of,
     require_attributes,
+    set_item,
 )
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -146,6 +149,79 @@ def _write_attribute(target: object, name: str, value: object) -> None:
     setattr(target, name, value)
 
 
+def _anthropic_block_text(block: object, text_keys: Mapping[object, str]) -> tuple[str, str] | None:
+    fields: Final = as_str_mapping(block) or {}
+    key: Final = text_keys.get(fields.get("type"))
+    text: Final = fields.get(key) if key is not None else None
+    return (key, text) if key is not None and isinstance(text, str) else None
+
+
+def _thinking_texts(blocks: object) -> tuple[str, ...]:
+    return tuple(
+        thinking
+        for block in as_object_list(blocks) or ()
+        if isinstance(thinking := (as_str_mapping(block) or {}).get("thinking"), str)
+    )
+
+
+def _block_with_masked_thinking(block: object, masked: Mapping[str, str]) -> object:
+    fields: Final = as_str_mapping(block)
+    thinking: Final = fields.get("thinking") if fields is not None else None
+    if fields is None or not isinstance(thinking, str):
+        return block
+    return {**fields, "thinking": masked.get(thinking, thinking)}
+
+
+def _with_masked_thinking(blocks: object, masked: Mapping[str, str]) -> object:
+    entries: Final = as_object_list(blocks)
+    if entries is None:
+        return blocks
+    return [_block_with_masked_thinking(block, masked) for block in entries]
+
+
+async def _masked_reasoning_fields(
+    message: object, masked_text: Callable[[str], Awaitable[str]]
+) -> Mapping[str, object]:
+    """The message's reasoning fields with their thinking text masked, or none when masking changed nothing."""
+    reasoning_content: Final = attribute_or_none(message, "reasoning_content")
+    thinking_blocks: Final = attribute_or_none(message, "thinking_blocks")
+    provider_fields: Final = as_str_mapping(attribute_or_none(message, "provider_specific_fields"))
+    provider_blocks: Final = provider_fields.get("thinking_blocks") if provider_fields is not None else None
+    texts: Final = (
+        *((reasoning_content,) if isinstance(reasoning_content, str) else ()),
+        *_thinking_texts(thinking_blocks),
+        *_thinking_texts(provider_blocks),
+    )
+    distinct_texts: Final = tuple(text for index, text in enumerate(texts) if text and text not in texts[:index])
+    masked: Final = MappingProxyType({text: await masked_text(text) for text in distinct_texts})
+    if all(text == result for text, result in masked.items()):
+        return MappingProxyType({})
+    return MappingProxyType(
+        {
+            **(
+                {"reasoning_content": masked.get(reasoning_content, reasoning_content)}
+                if isinstance(reasoning_content, str)
+                else {}
+            ),
+            **(
+                {"thinking_blocks": _with_masked_thinking(thinking_blocks, masked)}
+                if thinking_blocks is not None
+                else {}
+            ),
+            **(
+                {
+                    "provider_specific_fields": {
+                        **provider_fields,
+                        "thinking_blocks": _with_masked_thinking(provider_blocks, masked),
+                    }
+                }
+                if provider_fields is not None and provider_blocks is not None
+                else {}
+            ),
+        }
+    )
+
+
 _LoopSemaphores = dict[asyncio.AbstractEventLoop, asyncio.Semaphore]
 
 
@@ -238,6 +314,10 @@ def _string_pii_tokens(pii_tokens: object) -> Mapping[str, str]:
 
 _TokenCounts: TypeAlias = Mapping[str, int]
 _NO_COUNTS: Final[_TokenCounts] = MappingProxyType({})
+_RESTORED_BLOCK_TEXT_KEYS: Final[Mapping[object, str]] = MappingProxyType({"text": "text"})
+_MASKED_BLOCK_TEXT_KEYS: Final[Mapping[object, str]] = MappingProxyType(
+    {**_RESTORED_BLOCK_TEXT_KEYS, "thinking": "thinking"}
+)
 
 
 def _reused_pii_tokens(metadata: Mapping[str, object]) -> _TokenCounts:
@@ -1805,20 +1885,21 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     ) -> dict:
         """
         Process an Anthropic native message dict for PII masking/unmasking.
-        Handles content blocks with type == "text".
+        Handles the text of text blocks, and when masking also the thinking of thinking blocks.
         """
         pii_processed_text: Final = self._pii_processor(request_data, mode).text
         content: Final = response.get("content")
         if not isinstance(content, list):
             return response
+        text_keys: Final = _MASKED_BLOCK_TEXT_KEYS if mode == "mask" else _RESTORED_BLOCK_TEXT_KEYS
 
-        for block in content:
-            if not isinstance(block, dict) or block.get("type") != "text":
-                continue
-            text_value = block.get("text")
-            if text_value is None:
-                continue
-            block["text"] = await pii_processed_text(text_value)
+        targets: Final = tuple(
+            (block, found)
+            for block in as_object_list(content) or ()
+            if (found := _anthropic_block_text(block, text_keys)) is not None
+        )
+        for block, (key, text_value) in targets:
+            set_item(block, key, await pii_processed_text(text_value))
 
         return response
 
@@ -1902,6 +1983,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             refusal = attribute_or_none(message, "refusal")
             if isinstance(refusal, str) and refusal:
                 message.refusal = await pii_processed_text(refusal)
+
+            if mode == "mask":
+                for name, value in (await _masked_reasoning_fields(message, pii_processed_text)).items():
+                    _write_attribute(message, name, value)
 
             # 2. Process tool calls
             for tool_call in attribute_items(message, "tool_calls"):
@@ -2079,8 +2164,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     ) -> tuple[object, ...]:
         """The frames the client gets: only what Presidio read and masked, or a refusal.
 
-        A stream keeps its shape, with the text and tool input Presidio masked replaced where the upstream sent them.
-        Without ``mask_tool_calls`` a tool input is masked only along with text of its message. A stream a client could
+        A stream keeps its shape, with the text, thinking, and tool input Presidio masked replaced where the upstream
+        sent them, and a thinking block keeps its signature, which Claude still accepts on the next turn. Without
+        ``mask_tool_calls`` a tool input is masked only along with text of its message. A stream a client could
         read another way is refused, since its PII could sit where Presidio never looked, and one that failed before
         its message started is its error alone.
         """
@@ -2099,11 +2185,18 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 tuple(anthropic_sse_error_event_of(masked_error_data[data]) for data in error_data)
             )
         texts: Final = await masker.texts(tuple(block.text for block in blocks))
+        thinking: Final = tuple(block.thinking for block in blocks)
+        masked_thinking: Final = await masker.texts(thinking) if any(thinking) else thinking
         tool_inputs: Final = [await masker.json(block.tool_input) if block.tool_input else "" for block in blocks]
         masks_tool_inputs: Final = self.mask_tool_calls or texts != tuple(block.text for block in blocks)
         masked_blocks: Final = tuple(
-            replace(block, text=text, tool_input=tool_input if masks_tool_inputs else block.tool_input)
-            for block, text, tool_input in zip(blocks, texts, tool_inputs, strict=True)
+            replace(
+                block,
+                text=text,
+                thinking=block_thinking,
+                tool_input=tool_input if masks_tool_inputs else block.tool_input,
+            )
+            for block, text, block_thinking, tool_input in zip(blocks, texts, masked_thinking, tool_inputs, strict=True)
         )
         return anthropic_sse_chunks_rewritten(chunks, blocks, masked_blocks, masked_error_data)
 

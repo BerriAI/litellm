@@ -486,10 +486,11 @@ _BLOCK_CONTENT_KEYS: Final = MappingProxyType({"content_block_start": "content_b
 
 @dataclass(frozen=True, slots=True)
 class AnthropicSseBlock:
-    """The text and the tool input JSON a client reads in a content block, from its start and its deltas."""
+    """The text, thinking, and tool input JSON a client reads in a content block, from its start and its deltas."""
 
     index: int
     text: str
+    thinking: str
     tool_input: str
     replaces_start_input: bool
 
@@ -508,7 +509,9 @@ def _index_of(event: Mapping[str, object]) -> int:
 
 
 def _holds_only_strings(content: Mapping[str, object] | None) -> bool:
-    return content is not None and all(isinstance(content.get(key) or "", str) for key in ("text", "partial_json"))
+    return content is not None and all(
+        isinstance(content.get(key) or "", str) for key in ("text", "partial_json", "thinking")
+    )
 
 
 def _joined_strings(contents: Sequence[Mapping[str, object]], key: str) -> str:
@@ -521,6 +524,7 @@ def _sse_block(index: int, contents: Sequence[Mapping[str, object]]) -> Anthropi
     return AnthropicSseBlock(
         index=index,
         text=_joined_strings(contents, "text"),
+        thinking=_joined_strings(contents, "thinking"),
         tool_input=streamed_input or (json.dumps(start_input) if start_input else ""),
         replaces_start_input=bool(streamed_input and start_input),
     )
@@ -559,6 +563,8 @@ def _block_delta(index: int, delta: Mapping[str, object]) -> str:
 
 
 def _block_deltas(block: AnthropicSseBlock) -> Iterator[str]:
+    if block.thinking:
+        yield _block_delta(block.index, {"type": "thinking_delta", "thinking": block.thinking})
     if block.text:
         yield _block_delta(block.index, {"type": "text_delta", "text": block.text})
     if block.tool_input:
@@ -568,7 +574,7 @@ def _block_deltas(block: AnthropicSseBlock) -> Iterator[str]:
 def _rewritten_start(frame: AnthropicSseFrame, block: AnthropicSseBlock | None, rewrite: _SseRewrite) -> Iterator[str]:
     content: Final = _block_content(frame.event) or {}
     emptied: Final[Mapping[str, object]] = {
-        **({"text": "", "input": {}} if block is not None else {}),
+        **({"text": "", "input": {}, "thinking": ""} if block is not None else {}),
         **({"citations": []} if rewrite.drops_citations and content.get("citations") else {}),
     }
     kept: Final = {key: emptied.get(key, value) for key, value in content.items()}
@@ -579,7 +585,10 @@ def _rewritten_start(frame: AnthropicSseFrame, block: AnthropicSseBlock | None, 
 def _rewritten_delta(frame: AnthropicSseFrame, block: AnthropicSseBlock | None, rewrite: _SseRewrite) -> Iterator[str]:
     delta: Final = _block_content(frame.event) or {}
     dropped_keys: Final = frozenset(
-        (*(("text", "partial_json") if block is not None else ()), *(("citation",) if rewrite.drops_citations else ()))
+        (
+            *(("text", "partial_json", "thinking") if block is not None else ()),
+            *(("citation",) if rewrite.drops_citations else ()),
+        )
     )
     if dropped_keys.isdisjoint(delta):
         yield frame.raw
@@ -623,10 +632,10 @@ def anthropic_sse_chunks_rewritten(
 ) -> tuple[object, ...]:
     """The stream with ``blocks`` in place of its ``source_blocks`` and each ``error`` event's data mapped.
 
-    Every other frame stays as the upstream sent it and where it sent it, so thinking keeps its signature and a cut
-    stream stays cut. A rewritten block sends its whole text or input in one delta after its start. The text blocks
-    lose their citations when one of them changed, since a citation quotes text the guardrail never read, and
-    ``message_delta`` loses the verdicts and explanations written about what changed.
+    Every other frame stays as the upstream sent it and where it sent it, so a thinking block keeps its signature
+    delta and a cut stream stays cut. A rewritten block sends its whole thinking, text, or input in one delta after its
+    start. The text blocks lose their citations when one of them changed, since a citation quotes text the guardrail
+    never read, and ``message_delta`` loses the verdicts and explanations written about what changed.
     """
     rewritten: Final = MappingProxyType(
         {

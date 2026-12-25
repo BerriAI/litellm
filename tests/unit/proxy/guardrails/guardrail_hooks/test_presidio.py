@@ -2222,6 +2222,34 @@ async def test_anthropic_native_response_non_text_blocks_untouched():
     assert result["content"][1]["name"] == "search"
 
 
+@pytest.mark.asyncio
+async def test_apply_to_output_anthropic_native_response_masks_thinking_and_keeps_its_signature():
+    response: Final = {
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "model": "claude",
+        "content": [
+            {"type": "thinking", "thinking": f"Restating it: {_PHONE}.", "signature": "sig-a"},
+            {"type": "redacted_thinking", "data": "opaque"},
+            {"type": "text", "text": f"Saved {_PHONE}."},
+        ],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        result: Final = await guardrail.async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=response
+        )
+
+    assert result["content"] == [
+        {"type": "thinking", "thinking": "Restating it: <PHONE_NUMBER>.", "signature": "sig-a"},
+        {"type": "redacted_thinking", "data": "opaque"},
+        {"type": "text", "text": "Saved <PHONE_NUMBER>."},
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Fix 3: Anthropic native SSE streaming — bytes passthrough
 # ---------------------------------------------------------------------------
@@ -2499,6 +2527,71 @@ async def test_apply_to_output_streaming_chat_chunks_are_masked_as_one_response(
 
 
 @pytest.mark.asyncio
+async def test_apply_to_output_chat_response_masks_reasoning_and_every_copy_of_its_thinking_blocks():
+    thinking_block: Final = {"type": "thinking", "thinking": f"Restating it: {_PHONE}.", "signature": "sig-a"}
+    redacted_block: Final = {"type": "redacted_thinking", "data": "opaque"}
+    response: Final = ModelResponse(
+        choices=[
+            Choices(
+                index=0,
+                finish_reason="stop",
+                message=Message(
+                    role="assistant",
+                    content=f"Saved {_PHONE}.",
+                    reasoning_content=f"Restating it: {_PHONE}.",
+                    thinking_blocks=[thinking_block, redacted_block],
+                    provider_specific_fields={"thinking_blocks": [dict(thinking_block), redacted_block]},
+                ),
+            )
+        ]
+    )
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        result: Final = await guardrail.async_post_call_success_hook(
+            data={}, user_api_key_dict=UserAPIKeyAuth(api_key="test-key"), response=response
+        )
+
+    masked_block: Final = {"type": "thinking", "thinking": "Restating it: <PHONE_NUMBER>.", "signature": "sig-a"}
+    message: Final = result.choices[0].message
+    assert message.content == "Saved <PHONE_NUMBER>."
+    assert message.reasoning_content == "Restating it: <PHONE_NUMBER>."
+    assert message.thinking_blocks == [masked_block, redacted_block]
+    assert message.provider_specific_fields == {"thinking_blocks": [masked_block, redacted_block]}
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_chat_masks_reasoning_split_across_deltas():
+    def reasoning_chunk(text: str) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="chatcmpl-out-mask",
+            choices=[StreamingChoices(index=0, delta=Delta(reasoning_content=text, role="assistant"))],
+            created=1,
+            model="claude",
+            object="chat.completion.chunk",
+        )
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield reasoning_chunk("Restating it: 212-")
+        yield reasoning_chunk("555-0147.")
+        yield _chat_delta_chunk("Saved.", finish_reason="stop")
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        collected: Final = [
+            chunk
+            async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+                response=upstream(),
+                request_data={"messages": [{"role": "user", "content": "save it"}]},
+            )
+        ]
+
+    assert "".join(chunk.choices[0].delta.reasoning_content or "" for chunk in collected) == (
+        "Restating it: <PHONE_NUMBER>."
+    )
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in collected) == "Saved."
+
+
+@pytest.mark.asyncio
 async def test_apply_to_output_streaming_bytes_after_chat_chunks_are_passed_through_in_order():
     """
     Once structured chunks have been buffered, a trailing bytes frame belongs to
@@ -2701,6 +2794,31 @@ def _block_stop_sse(index: int) -> bytes:
     return _anthropic_sse("content_block_stop", {"type": "content_block_stop", "index": index})
 
 
+def _thinking_block_sse(index: int, *thinking: str, signature: str = "sig-1") -> tuple[bytes, ...]:
+    return (
+        _anthropic_sse(
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": index,
+                "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+            },
+        ),
+        *(
+            _anthropic_sse(
+                "content_block_delta",
+                {"type": "content_block_delta", "index": index, "delta": {"type": "thinking_delta", "thinking": text}},
+            )
+            for text in thinking
+        ),
+        _anthropic_sse(
+            "content_block_delta",
+            {"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": signature}},
+        ),
+        _block_stop_sse(index),
+    )
+
+
 def _regex_presidio_app(entity_type: PiiEntityType, pattern: re.Pattern[str]) -> web.Application:
     async def analyze(request: web.Request) -> web.Response:
         text: Final = _ANALYZE_REQUEST.validate_json(await request.read()).get("text") or ""
@@ -2827,6 +2945,13 @@ _STREAMS_WITH_A_READABLE_PHONE: Final = {
         _message_start_sse(),
         *_text_block_sse(0, "Sure. ", f"Call me at {_PHONE}."),
         _block_stop_sse(0),
+        *_MESSAGE_END_SSE,
+    ),
+    "thinking-delta": (
+        _message_start_sse(),
+        *_thinking_block_sse(0, "The user's number is 212-", "555-0147."),
+        *_text_block_sse(1, "Saved."),
+        _block_stop_sse(1),
         *_MESSAGE_END_SSE,
     ),
     "split-data-lines": (
@@ -3364,6 +3489,27 @@ async def test_apply_to_output_streaming_anthropic_sse_masks_a_tool_input_withou
     upstream: Final = _REPLY_WITH_THINKING_SEARCH_AND_A_TOOL_CALL
 
     assert await _masked_phone_stream(upstream) == _masked_phone(upstream)
+
+
+@pytest.mark.asyncio
+async def test_apply_to_output_streaming_anthropic_sse_masks_thinking_and_keeps_its_signature_where_it_was_sent():
+    upstream: Final = (
+        _message_start_sse(),
+        *_thinking_block_sse(0, "Restating it: 212-", "555-0147.", signature="sig-a"),
+        *_thinking_block_sse(1, "No number here.", signature="sig-b"),
+        *_text_block_sse(2, "Saved."),
+        _block_stop_sse(2),
+        *_MESSAGE_END_SSE,
+    )
+
+    assert await _masked_phone_stream(upstream) == [
+        _message_start_sse(),
+        *_thinking_block_sse(0, "Restating it: <PHONE_NUMBER>.", signature="sig-a"),
+        *_thinking_block_sse(1, "No number here.", signature="sig-b"),
+        *_text_block_sse(2, "Saved."),
+        _block_stop_sse(2),
+        *_MESSAGE_END_SSE,
+    ]
 
 
 @pytest.mark.asyncio
