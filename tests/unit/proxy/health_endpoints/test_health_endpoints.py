@@ -851,7 +851,7 @@ async def test_test_model_connection_retries_a_rejected_deployment_voice_with_al
             )
             sent_voices: Final = [json.loads(call.request.content)["voice"] for call in route.calls]
     finally:
-        router.discard()
+        router.retire()
 
     assert result["status"] == expected_status, result
     assert sent_voices == expected_voices
