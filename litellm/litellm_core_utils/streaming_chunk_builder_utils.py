@@ -1961,8 +1961,6 @@ def _message_level_provider_field_names(chunks: Sequence[object]) -> frozenset[s
 
 
 def _carry_response_level_provider_fields(chunks: Sequence[object], response: ModelResponse) -> None:
-    """The stream wrapper sends chunk-level provider_specific_fields at the top level, so the built response keeps them
-    there like a non-streaming response, except a field a delta also carried, which belongs to the message."""
     held: Final = (
         _message_level_provider_field_names(chunks)
         | frozenset(ModelResponse.model_fields)
