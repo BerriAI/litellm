@@ -1647,12 +1647,14 @@ BEDROCK_CONVERSE_CLAUDE: Final = "bedrock/converse/anthropic.claude-sonnet-4-5-2
 BEDROCK_INVOKE_CLAUDE: Final = "bedrock/invoke/anthropic.claude-sonnet-4-5-20250929-v1:0"
 
 
-def _converse_reply(request: httpx.Request, *, answers_when_refused: bool) -> httpx.Response:
+def _converse_reply(request: httpx.Request, *, answers_without_search: bool) -> httpx.Response:
     content: Final = request.content.decode()
     searches_done: Final = content.count('"toolResult"')
-    if searches_done and not (json.loads(content).get("toolConfig") or {}).get("tools"):
+    tools: Final = (json.loads(content).get("toolConfig") or {}).get("tools") or []
+    if searches_done and not tools:
         return httpx.Response(400, json={"message": "toolConfig must be defined when the messages hold tool calls."})
-    answers: Final = answers_when_refused and "answer now" in content
+    search_offered: Final = INTERNAL_TOOL_NAME in [tool["toolSpec"]["name"] for tool in tools]
+    answers: Final = answers_without_search and not search_offered
     search_call: Final = {
         "toolUse": {
             "toolUseId": f"tooluse_{searches_done}",
@@ -1675,7 +1677,7 @@ def _converse_reply(request: httpx.Request, *, answers_when_refused: bool) -> ht
 
 def _invoke_reply(content: bytes) -> Mapping[str, object]:
     searches_done: Final = content.count(b'"tool_result"')
-    answers: Final = b"answer now" in content
+    answers: Final = INTERNAL_TOOL_NAME not in offered_tool_names(json.loads(content))
     search_call: Final = {
         "type": "tool_use",
         "id": f"toolu_{searches_done}",
@@ -1723,6 +1725,31 @@ async def _bedrock_chat_turn() -> tuple[str, int]:
     return message.content or "", len(message.tool_calls or [])
 
 
+async def _bedrock_streamed_chat_turn() -> tuple[str, int]:
+    stream: Final = await litellm.acompletion(
+        model=BEDROCK_CONVERSE_CLAUDE,
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        tools=[{"type": "web_search"}],
+        max_agentic_loops=1,
+        stream=True,
+    )
+    deltas: Final = [chunk.choices[0].delta async for chunk in stream if chunk.choices]
+    return "".join(delta.content or "" for delta in deltas), sum(len(delta.tool_calls or []) for delta in deltas)
+
+
+async def _bedrock_streamed_responses_turn() -> tuple[str, int]:
+    stream: Final = await litellm.aresponses(
+        model=BEDROCK_CONVERSE_CLAUDE,
+        input="Who won the last World Cup?",
+        tools=[{"type": "web_search"}],
+        max_agentic_loops=1,
+        stream=True,
+    )
+    events: Final = [event async for event in stream]
+    completed: Final = events[-1].response
+    return completed.output_text, sum(item.type == "function_call" for item in completed.output)
+
+
 async def _bedrock_responses_turn() -> tuple[str, int]:
     response: Final = await litellm.aresponses(
         model=BEDROCK_CONVERSE_CLAUDE,
@@ -1754,23 +1781,29 @@ async def _bedrock_converse_messages_turn() -> tuple[str, int]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "run_turn",
-    [_bedrock_chat_turn, _bedrock_responses_turn, _bedrock_converse_messages_turn],
-    ids=["chat", "responses", "messages with a client tool"],
+    [
+        _bedrock_chat_turn,
+        _bedrock_streamed_chat_turn,
+        _bedrock_responses_turn,
+        _bedrock_streamed_responses_turn,
+        _bedrock_converse_messages_turn,
+    ],
+    ids=["chat", "streamed chat", "responses", "streamed responses", "messages with a client tool"],
 )
 @pytest.mark.parametrize(
-    ("answers_when_refused", "expected_text"),
+    ("answers_without_search", "expected_text"),
     [(True, WORLD_CUP_ANSWER), (False, "")],
     ids=["model answers", "model still searches"],
 )
 async def test_bedrock_converse_turn_at_the_agentic_loop_cap(
     run_turn: Callable[[], Awaitable[tuple[str, int]]],
-    answers_when_refused: bool,
+    answers_without_search: bool,
     expected_text: str,
     respx_mock: respx.MockRouter,
     bedrock_interception: respx.Route,
 ):
     converse: Final = respx_mock.post(url__regex=BEDROCK_CONVERSE_URL).mock(
-        side_effect=lambda request: _converse_reply(request, answers_when_refused=answers_when_refused)
+        side_effect=lambda request: _converse_reply(request, answers_without_search=answers_without_search)
     )
 
     text, leaked_search_calls = await run_turn()
@@ -1781,12 +1814,26 @@ async def test_bedrock_converse_turn_at_the_agentic_loop_cap(
 
 
 @pytest.mark.asyncio
+async def test_a_client_sending_tool_choice_none_to_bedrock_converse_still_gets_the_unsupported_params_error(
+    bedrock_interception: respx.Route,
+):
+    with pytest.raises(litellm.UnsupportedParamsError, match="tool_choice=none"):
+        await litellm.acompletion(
+            model=BEDROCK_CONVERSE_CLAUDE,
+            messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+            tools=[{"type": "web_search"}],
+            tool_choice="none",
+        )
+
+
+@pytest.mark.asyncio
 async def test_bedrock_invoke_messages_turn_answers_at_the_agentic_loop_cap(
     bedrock_invoke_upstream: RecordingUpstream, bedrock_interception: respx.Route
 ):
     turn: Final = await _bedrock_messages_turn(BEDROCK_INVOKE_CLAUDE)
 
-    assert [offered_tool_names(body) for body in bedrock_invoke_upstream.bodies] == [[INTERNAL_TOOL_NAME]] * 3
+    assert len(bedrock_invoke_upstream.bodies) == _model_calls_in_a_turn_that_reaches_the_cap(1)
+    assert offered_tool_names(bedrock_invoke_upstream.bodies[-1]), "the tool history needs a tool definition"
     assert bedrock_interception.call_count == 1
     assert turn == (WORLD_CUP_ANSWER, 0)
 

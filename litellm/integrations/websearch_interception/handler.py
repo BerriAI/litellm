@@ -106,7 +106,7 @@ from litellm.types.utils import (
     LlmProviders,
     StandardLoggingUserAPIKeyMetadata,
 )
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ProviderConfigManager, add_dummy_tool
 
 if TYPE_CHECKING:
     from aiohttp import ClientSession
@@ -351,8 +351,21 @@ def _tools_without_search(
     return tuple(tool for tool in _TOOL_MAPPINGS.validate_python(tools or ()) if not is_search_tool(tool))
 
 
-def _search_tools(tools: object, is_search_tool: Callable[[Mapping[str, object]], bool]) -> list[dict[str, object]]:
-    return [dict(tool) for tool in _TOOL_MAPPINGS.validate_python(tools or ()) if is_search_tool(tool)]
+def _chat_dummy_tool() -> Mapping[str, object]:
+    return {**add_dummy_tool(custom_llm_provider="bedrock_converse")[0]}
+
+
+def _responses_dummy_tool() -> Mapping[str, object]:
+    return {"type": "function", **add_dummy_tool(custom_llm_provider="bedrock_converse")[0]["function"]}
+
+
+def _anthropic_dummy_tool() -> Mapping[str, object]:
+    function: Final = add_dummy_tool(custom_llm_provider="bedrock_converse")[0]["function"]
+    return {
+        "name": function["name"],
+        "description": function.get("description", ""),
+        "input_schema": function.get("parameters", {}),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -776,13 +789,14 @@ class WebSearchInterceptionLogger(CustomLogger):
         no_tools_choice: str | Mapping[str, str],
         auto_choice: str | Mapping[str, str],
         custom_llm_provider: object,
+        dummy_tool: Callable[[], Mapping[str, object]],
     ) -> Mapping[str, object]:
         remaining_tools: Final = _tools_without_search(tools, is_search_tool)
         remaining_choice: Final = allowed_tools_tool_choice_without(tool_choice, is_search_tool)
         if not remaining_tools or remaining_choice == "none":
             if custom_llm_provider == LlmProviders.BEDROCK.value:
                 # Converse has no tool_choice "none" and rejects tool history sent without tools
-                return MappingProxyType({"tools": _search_tools(tools, is_search_tool), "tool_choice": auto_choice})
+                return MappingProxyType({"tools": [dummy_tool()], "tool_choice": None})
             return MappingProxyType({"tools": None, "tool_choice": no_tools_choice})
         return MappingProxyType(
             {
@@ -1803,6 +1817,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                         "none",
                         "auto",
                         call_kwargs.get("custom_llm_provider"),
+                        _responses_dummy_tool,
                     ),
                 }
                 if capped
@@ -2001,6 +2016,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                         {"type": "none"},
                         {"type": "auto"},
                         call_kwargs.get("custom_llm_provider"),
+                        _anthropic_dummy_tool,
                     ),
                 }
                 if capped
@@ -2539,6 +2555,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                     "none",
                     "auto",
                     kwargs.get("custom_llm_provider"),
+                    _chat_dummy_tool,
                 )
             )
             if capped

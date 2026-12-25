@@ -249,8 +249,8 @@ some tool (`"required"`, `{"type": "any"}`, or `allowed_tools` in required mode)
 so the model is never pushed into a client tool instead of answering. A choice that names one client tool stays.
 
 Bedrock Converse has no `tool_choice: none` and rejects a tool history sent without tools. When the search tool is
-the only one left, the last call on Bedrock keeps it with `tool_choice` auto and relies on the `max_uses_exceeded`
-result to make the model answer.
+the only one left, the last call on Bedrock carries a dummy tool in its place and no `tool_choice`. Only that internal
+call is changed, so a client that sends `tool_choice: none` to Bedrock itself still gets the usual error.
 
 Every other case ends the turn at the ceiling. That covers the remaining providers, and a last call that still asks
 for a search. The client gets the last response back with the
