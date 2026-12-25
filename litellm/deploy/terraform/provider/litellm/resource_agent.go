@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"reflect"
 
+	"github.com/google/uuid"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
 
@@ -334,6 +335,13 @@ func agentIdentityEquivalent(_ string, oldValue, newValue string, _ *schema.Reso
 			}
 			if _, ok := config["required_roles"]; !ok {
 				config["required_roles"] = []interface{}{}
+			}
+			for _, field := range []string{"tenant_id", "client_id", "service_principal_id"} {
+				if s, ok := config[field].(string); ok {
+					if parsed, err := uuid.Parse(s); err == nil {
+						config[field] = parsed.String()
+					}
+				}
 			}
 		} else if _, ok := config["required_scopes"]; !ok {
 			config["required_scopes"] = []interface{}{}

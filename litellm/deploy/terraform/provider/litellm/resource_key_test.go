@@ -2291,4 +2291,18 @@ func TestKeyMCPServersAndAuthProfiles(t *testing.T) {
 			t.Fatalf("clearing mcp_servers sent %#v, want empty array []", rawCleared)
 		}
 	})
+
+	t.Run("mcp_servers_valid_without_mcp_auth_profiles_and_profiles_require_servers", func(t *testing.T) {
+		res := resourceKey()
+		if diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+			"mcp_servers": []interface{}{"srv-1"},
+		})); diags.HasError() {
+			t.Fatalf("mcp_servers without mcp_auth_profiles should validate, got errors: %v", diags)
+		}
+		if diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+			"mcp_auth_profiles": map[string]interface{}{"srv-1": "readonly"},
+		})); !diags.HasError() {
+			t.Fatal("mcp_auth_profiles without mcp_servers should fail validation")
+		}
+	})
 }

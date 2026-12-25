@@ -33,6 +33,18 @@ func TestAgentIdentityRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAgentEntraIdentityEquivalentNormalizesUUIDs(t *testing.T) {
+	canonical := `{"provider":"microsoft_entra","tenant_id":"11111111-2222-3333-4444-555555555555","client_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","service_principal_id":"01234567-89ab-cdef-0123-456789abcdef","required_scopes":["user_impersonation"],"required_roles":[]}`
+	nonCanonical := `{"provider":"microsoft_entra","tenant_id":"11111111222233334444555555555555","client_id":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE","service_principal_id":"0123456789ABCDEF0123456789ABCDEF"}`
+	if !agentIdentityEquivalent("identity", canonical, nonCanonical, nil) {
+		t.Fatal("expected Entra identity with uppercase/unhyphenated UUIDs to be equivalent to canonical form")
+	}
+	different := `{"provider":"microsoft_entra","tenant_id":"11111111-2222-3333-4444-555555555556","client_id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","service_principal_id":"01234567-89ab-cdef-0123-456789abcdef"}`
+	if agentIdentityEquivalent("identity", canonical, different, nil) {
+		t.Fatal("expected Entra identity with different tenant_id not to be equivalent")
+	}
+}
+
 func newAgentTestResourceData(t *testing.T) *schema.ResourceData {
 	t.Helper()
 	return schema.TestResourceDataRaw(t, resourceLiteLLMAgent().Schema, map[string]interface{}{
