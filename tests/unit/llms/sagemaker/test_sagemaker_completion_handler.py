@@ -683,3 +683,90 @@ async def test_completion_sagemaker_stream_with_an_empty_200_body_raises_bad_gat
     assert isinstance(exc_info.value.original_exception, litellm.BadGatewayError)
     assert "decoded to no events" in str(exc_info.value)
     assert "req-sagemaker-1" in str(exc_info.value)
+
+
+_TGI_URL: Final = "https://runtime.sagemaker.us-east-1.amazonaws.com/endpoints/tgi-endpoint/invocations"
+_TGI_ANSWER: Final = "Hello, how can I help you today?"
+_CHATML_TOKENIZER_CONFIG: Final = {
+    "status": "success",
+    "tokenizer": {
+        "eos_token": "<|im_end|>",
+        "chat_template": (
+            "{% for message in messages %}"
+            "{{ '<|im_start|>' + message['role'] + '\\n' + message['content'] + '<|im_end|>\\n' }}"
+            "{% endfor %}"
+            "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
+        ),
+    },
+}
+
+
+def _tgi_generate(echo_prompt: bool):
+    def reply(request: httpx.Request) -> httpx.Response:
+        prompt: Final[str] = json.loads(request.content)["inputs"]
+        return httpx.Response(200, json=[{"generated_text": (prompt if echo_prompt else "") + _TGI_ANSWER}])
+
+    return reply
+
+
+async def _complete(request: Mapping[str, object], sync_mode: bool) -> litellm.ModelResponse:
+    if sync_mode:
+        return litellm.completion(**request)
+    return await litellm.acompletion(**request)
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize(
+    "hf_model_name",
+    [None, "Qwen/Qwen2.5-0.5B-Instruct", "meta-llama/Llama-2-7b-chat-hf"],
+    ids=["raw_prompt", "chatml_template", "llama2_template"],
+)
+@pytest.mark.asyncio
+async def test_non_stream_tgi_prompt_echo_is_left_out_of_the_answer_and_its_usage(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    sync_mode: bool,
+    hf_model_name: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "known_tokenizer_config", {"Qwen/Qwen2.5-0.5B-Instruct": _CHATML_TOKENIZER_CONFIG})
+    route: Final = respx_mock.post(_TGI_URL)
+    request: Final = {
+        "model": "sagemaker/tgi-endpoint",
+        "messages": [{"role": "user", "content": "Say hello in five words."}],
+        "max_tokens": 12,
+        "aws_region_name": "us-east-1",
+        "num_retries": 0,
+        **({"hf_model_name": hf_model_name} if hf_model_name else {}),
+    }
+
+    route.side_effect = _tgi_generate(echo_prompt=False)
+    answer_only: Final = await _complete(request, sync_mode)
+    route.side_effect = _tgi_generate(echo_prompt=True)
+    echoed: Final = await _complete(request, sync_mode)
+
+    assert echoed.choices[0].message.content == _TGI_ANSWER
+    assert echoed.usage.completion_tokens == answer_only.usage.completion_tokens
+    assert echoed.usage.prompt_tokens == answer_only.usage.prompt_tokens
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+def test_non_stream_keeps_an_answer_that_starts_with_the_prompt_when_the_echo_is_off(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_TGI_URL).mock(
+        return_value=httpx.Response(200, json=[{"generated_text": "hi there, how are you?"}])
+    )
+
+    response: Final = litellm.completion(
+        model="sagemaker/tgi-endpoint",
+        messages=[{"role": "user", "content": "hi"}],
+        return_full_text=False,
+        aws_region_name="us-east-1",
+        num_retries=0,
+    )
+
+    assert json.loads(route.calls[0].request.content)["parameters"]["return_full_text"] is False
+    assert response.choices[0].message.content == "hi there, how are you?"

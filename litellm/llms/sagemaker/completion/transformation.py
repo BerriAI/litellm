@@ -236,9 +236,8 @@ class SagemakerConfig(BaseConfig):
                     completion_output, subscript(completion_response_choices, "generated_text")
                 )
 
-            # check if the prompt template is part of output, if so - filter it out
-            if completion_output.startswith(prompt) and "<s>" in prompt:
-                completion_output = completion_output.replace(prompt, "", 1)
+            if optional_params.get("return_full_text") is not False:
+                completion_output = completion_output.removeprefix(prompt)
 
             model_response.choices[0].message.content = completion_output
         except Exception:
