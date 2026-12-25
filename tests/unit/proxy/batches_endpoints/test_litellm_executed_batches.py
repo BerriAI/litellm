@@ -19,6 +19,10 @@ import litellm
 from litellm.caching.caching import Cache
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
+from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
+    update_messages_with_model_file_ids,
+    update_responses_input_with_model_file_ids,
+)
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
@@ -1501,70 +1505,66 @@ async def test_batch_line_cannot_claim_another_keys_semantic_cache_scope(caller:
     assert claimed_key == own_key
 
 
-def managed_file_id(provider_file_id: str) -> str:
+OTHER_DEPLOYMENT_ID: Final = "deployment-id-2"
+
+
+def managed_file_id(provider_file_id: str, deployment_id: str) -> str:
     unified_file_id: Final = SpecialEnums.LITELLM_MANAGED_FILE_COMPLETE_STR.value.format(
-        "application/pdf", f"unified-{provider_file_id}", BATCH_MODEL, provider_file_id, DEPLOYMENT_ID
+        "application/pdf", f"unified-{provider_file_id}", BATCH_MODEL, provider_file_id, deployment_id
     )
     return base64.urlsafe_b64encode(unified_file_id.encode()).decode().rstrip("=")
 
 
 TEAM_A_PROVIDER_FILE_ID: Final = "file-provider-a"
-TEAM_A_FILE_ID: Final = managed_file_id(TEAM_A_PROVIDER_FILE_ID)
+TEAM_A_FILE_ID: Final = managed_file_id(TEAM_A_PROVIDER_FILE_ID, OTHER_DEPLOYMENT_ID)
 FILES_WITH_TEAM_A_FILE: Final = MappingProxyType(
     {
         INPUT_FILE_ID: managed_input_file(),
         TEAM_A_FILE_ID: LiteLLM_ManagedFileTable(
             unified_file_id=TEAM_A_FILE_ID,
-            model_mappings={DEPLOYMENT_ID: TEAM_A_PROVIDER_FILE_ID},
+            model_mappings={OTHER_DEPLOYMENT_ID: TEAM_A_PROVIDER_FILE_ID},
             flat_model_file_ids=[TEAM_A_PROVIDER_FILE_ID],
             created_by=TEAM_A.user_id,
             team_id=TEAM_A.team_id,
         ),
     }
 )
-FILE_ROW_CASES: Final = (
-    pytest.param(
-        "/v1/chat/completions",
-        "acompletion",
+CHAT_FILE_BODY: Final = {
+    "messages": [
         {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "summarize the file"},
-                        {"type": "file", "file": {"file_id": TEAM_A_FILE_ID}},
-                    ],
-                }
-            ]
-        },
-        {"messages": [{"role": "user", "content": "hi"}]},
-        id="chat",
-    ),
-    pytest.param(
-        "/v1/responses",
-        "aresponses",
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "summarize the file"},
+                {"type": "file", "file": {"file_id": TEAM_A_FILE_ID}},
+            ],
+        }
+    ]
+}
+RESPONSES_FILE_BODY: Final = {
+    "input": [
         {
-            "input": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": "summarize the file"},
-                        {"type": "input_file", "file_id": TEAM_A_FILE_ID},
-                    ],
-                }
-            ]
-        },
-        {"input": "hi"},
-        id="responses",
-    ),
-)
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "summarize the file"},
+                {"type": "input_file", "file_id": TEAM_A_FILE_ID},
+            ],
+        }
+    ]
+}
 
 
 def batch_row(endpoint: BatchEndpoint, custom_id: str, body: Mapping[str, object]) -> dict[str, object]:
     return {"custom_id": custom_id, "method": "POST", "url": endpoint, "body": {"model": "row-model", **body}}
 
 
-@pytest.mark.parametrize(("endpoint", "method", "file_body", "plain_body"), FILE_ROW_CASES)
+@pytest.mark.parametrize(
+    ("endpoint", "method", "file_body", "plain_body"),
+    [
+        ("/v1/chat/completions", "acompletion", CHAT_FILE_BODY, {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/responses", "aresponses", RESPONSES_FILE_BODY, {"input": "hi"}),
+    ],
+    ids=["chat", "responses"],
+)
 async def test_a_row_naming_a_managed_file_the_batch_key_may_not_read_fails_with_the_direct_routes_403(
     endpoint: BatchEndpoint, method: str, file_body: Mapping[str, object], plain_body: Mapping[str, object]
 ) -> None:
@@ -1593,9 +1593,35 @@ async def test_a_row_naming_a_managed_file_the_batch_key_may_not_read_fails_with
     }
 
 
-@pytest.mark.parametrize(("endpoint", "method", "file_body", "plain_body"), FILE_ROW_CASES)
-async def test_a_row_naming_its_own_managed_file_reaches_the_router_with_the_deployment_copy_of_the_file(
-    endpoint: BatchEndpoint, method: str, file_body: Mapping[str, object], plain_body: Mapping[str, object]
+def chat_file_id_sent_to_the_provider(kwargs: Mapping[str, object]) -> object:
+    messages: Final = update_messages_with_model_file_ids(
+        copy.deepcopy(kwargs["messages"]),
+        model_id=DEPLOYMENT_ID,
+        model_file_id_mapping=kwargs.get("model_file_id_mapping") or {},
+    )
+    return messages[0]["content"][1]["file"]["file_id"]
+
+
+def responses_file_id_sent_to_the_provider(kwargs: Mapping[str, object]) -> object:
+    input_items: Final = update_responses_input_with_model_file_ids(
+        kwargs["input"], model_id=DEPLOYMENT_ID, model_file_id_mapping=kwargs.get("model_file_id_mapping")
+    )
+    return input_items[0]["content"][1]["file_id"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "method", "file_body", "file_id_sent_to_the_provider"),
+    [
+        ("/v1/chat/completions", "acompletion", CHAT_FILE_BODY, chat_file_id_sent_to_the_provider),
+        ("/v1/responses", "aresponses", RESPONSES_FILE_BODY, responses_file_id_sent_to_the_provider),
+    ],
+    ids=["chat", "responses"],
+)
+async def test_a_row_naming_its_own_managed_file_sends_the_provider_copy_the_id_carries(
+    endpoint: BatchEndpoint,
+    method: str,
+    file_body: Mapping[str, object],
+    file_id_sent_to_the_provider: Callable[[Mapping[str, object]], object],
 ) -> None:
     harness: Final = make_runner(
         content=jsonl(batch_row(endpoint, "own", file_body)), files=FILES_WITH_TEAM_A_FILE, user=TEAM_A
@@ -1604,41 +1630,30 @@ async def test_a_row_naming_its_own_managed_file_reaches_the_router_with_the_dep
 
     assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
     kwargs: Final = getattr(harness.router, method).await_args.kwargs
-    assert kwargs["model_file_id_mapping"] == {TEAM_A_FILE_ID: {DEPLOYMENT_ID: TEAM_A_PROVIDER_FILE_ID}}
+    assert set(kwargs) == {*file_body, "model", "metadata", "disable_fallbacks"}
     assert all(kwargs[key] == value for key, value in file_body.items())
+    assert file_id_sent_to_the_provider(kwargs) == TEAM_A_PROVIDER_FILE_ID
 
 
-class RequestReplacingStore(FakeManagedBatchStore):
+class RewritingHookStore(FakeManagedBatchStore):
     async def async_pre_call_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
         data: dict[str, object],
         call_type: CallTypesLiteral,
-    ) -> dict[str, object]:
-        return {**data, "messages": [{"role": "user", "content": f"rewritten for {call_type}"}]}
+    ) -> Mapping[str, object]:
+        messages: Final = data["messages"]
+        assert isinstance(messages, list)
+        messages[0]["content"] = "rewritten in place"
+        data["model_file_id_mapping"] = {TEAM_A_FILE_ID: {DEPLOYMENT_ID: TEAM_A_PROVIDER_FILE_ID}}
+        return {**data, "messages": [{"role": "user", "content": "rewritten copy"}]}
 
 
-class NoAnswerHookStore(FakeManagedBatchStore):
-    async def async_pre_call_hook(
-        self,
-        user_api_key_dict: UserAPIKeyAuth,
-        cache: DualCache,
-        data: dict[str, object],
-        call_type: CallTypesLiteral,
-    ) -> None:
-        return None
-
-
-@pytest.mark.parametrize(
-    ("store_factory", "sent_content"),
-    [(RequestReplacingStore, "rewritten for acompletion"), (NoAnswerHookStore, "hi 1")],
-    ids=["hook returns a new request", "hook returns nothing"],
-)
-async def test_each_row_sends_the_request_the_managed_files_hook_hands_back(
-    store_factory: Callable[[Mapping[str, LiteLLM_ManagedFileTable]], FakeManagedBatchStore], sent_content: str
-) -> None:
-    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi 1")), store_factory=store_factory)
+async def test_a_rewrite_or_answer_from_the_managed_files_hook_never_reaches_the_router() -> None:
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi 1")), store_factory=RewritingHookStore)
     await harness.create_and_finish()
 
-    assert harness.router.acompletion.await_args.kwargs["messages"] == [{"role": "user", "content": sent_content}]
+    kwargs: Final = harness.router.acompletion.await_args.kwargs
+    assert set(kwargs) == {"messages", "model", "metadata", "disable_fallbacks"}
+    assert kwargs["messages"] == [{"role": "user", "content": "hi 1"}]

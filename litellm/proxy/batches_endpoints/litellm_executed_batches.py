@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -687,20 +688,24 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
-        request: Final[dict[str, object]] = {  # mutable-ok: the managed files hook writes into the request in place
-            **_without_proxy_owned_metadata(line.body),
-            "model": run.model,
-            "metadata": self._row_metadata(run),
-            "disable_fallbacks": True,
-        }
-        checked: Final = await self.managed_files.async_pre_call_hook(
+        params: Final = MappingProxyType(
+            {
+                **_without_proxy_owned_metadata(line.body),
+                "model": run.model,
+                "metadata": self._row_metadata(run),
+                "disable_fallbacks": True,
+            }
+        )
+        await self._refuse_files_the_key_may_not_read(run, params)
+        return _dump(await self._router_call(run.endpoint)(**params))
+
+    async def _refuse_files_the_key_may_not_read(self, run: _BatchRun, params: Mapping[str, object]) -> None:
+        await self.managed_files.async_pre_call_hook(
             user_api_key_dict=run.user_api_key_dict,
             cache=self.proxy_logging_obj.hook_cache,
-            data=request,
+            data=copy.deepcopy({**params}),
             call_type=_CALL_TYPES[run.endpoint],
         )
-        params: Final = MappingProxyType(checked if isinstance(checked, Mapping) else request)
-        return _dump(await self._router_call(run.endpoint)(**params))
 
     def _router_call(self, endpoint: BatchEndpoint) -> _RouterCall:
         method: Final[object] = getattr(self.llm_router, _CALL_TYPES[endpoint], None)
