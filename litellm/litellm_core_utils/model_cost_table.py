@@ -8,7 +8,7 @@ import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
-from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
+from concurrent.futures import Executor, Future, wait
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -21,8 +21,8 @@ from pydantic import TypeAdapter
 from litellm.constants import (
     DEFAULT_MAX_LRU_CACHE_SIZE,
     FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS,
+    RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUNNING,
     RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
-    RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS,
 )
 
 P = ParamSpec("P")
@@ -269,16 +269,52 @@ class LookupUnanswered(Exception):
 
 _LATE_ANSWERS: Final = _Writes()
 _CACHE_CLEARS: Final = _Writes()
-_LATE_ANSWER_POOL: Final = ThreadPoolExecutor(
-    max_workers=RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS, thread_name_prefix="litellm-late-model-info"
-)
+
+
+class _LateAnswerThreads(Executor):
+    """Runs each lookup on its own daemon thread, so a server that never answers holds back no other lookup and
+    no interpreter exit. ``submit`` raises ``RuntimeError`` while ``max_running`` lookups are unanswered."""
+
+    __slots__ = ("_free",)
+
+    def __init__(self, max_running: int) -> None:
+        self._free: Final = threading.BoundedSemaphore(max_running)
+
+    def submit(
+        self,
+        fn: Callable[P, R],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,  # kwargs-ok: overrides Executor.submit, which takes them
+    ) -> Future[R]:
+        if not self._free.acquire(blocking=False):
+            raise RuntimeError("too many model info lookups are unanswered")
+        answer: Final = Future[R]()
+
+        def run() -> None:
+            try:
+                answer.set_result(fn(*args, **kwargs))
+            except BaseException as error:  # noqa: BLE001  # the caller reads it from the future
+                answer.set_exception(error)
+            finally:
+                self._free.release()
+
+        try:
+            threading.Thread(target=run, name="litellm-late-model-info", daemon=True).start()
+        except BaseException:
+            self._free.release()
+            raise
+        return answer
+
+
+_LATE_ANSWER_POOL: Final = _LateAnswerThreads(RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUNNING)
 
 
 class AnsweredLate(Generic[R]):
     """Runs one lookup per key on ``executor`` and returns its result when that arrives within ``wait_seconds``.
     A slower lookup raises ``LookupUnanswered`` and keeps running. When it then succeeds, its result answers the
     key's next call and ``VersionCached`` stops serving the failures it remembers. A ``VersionCached.cache_clear``
-    drops every lookup sent before it."""
+    drops every lookup sent before it. A lookup ``executor`` refuses raises ``LookupUnanswered`` without running."""
 
     __slots__ = ("_executor", "_lock", "_maxsize", "_sent", "_wait_seconds")
 
@@ -297,7 +333,10 @@ class AnsweredLate(Generic[R]):
     def result(self, key: Hashable, send: Callable[[], R]) -> R:
         current: Final = (_CACHE_CLEARS.count, key)
         with self._lock:
-            sent: Final = self._sent.get(current) or self._executor.submit(send)
+            try:
+                sent: Final = self._sent.get(current) or self._executor.submit(send)
+            except RuntimeError:
+                raise LookupUnanswered from None
             self._sent[current] = sent
             if len(self._sent) > self._maxsize:
                 self._sent.popitem(last=False)
