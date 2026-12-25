@@ -178,7 +178,8 @@ def test_includes_under_the_cap_one_by_one_but_over_it_together_are_an_error(tmp
 @pytest.mark.parametrize(
     ("included_text", "problem"),
     [
-        ("master_key: [private-value-from-the-file\n", "{path}:2: invalid YAML: expected ',' or ']', but got '<stream end>'"),
+        ("master_key: [private-value-from-the-file\n", "{path}:2: invalid YAML (ParserError)"),
+        ("master_key: *private-value-from-the-file\n", "{path}:1: invalid YAML (ComposerError)"),
         ("private-value-from-the-file\n", "{path}: must be a YAML mapping"),
     ],
 )

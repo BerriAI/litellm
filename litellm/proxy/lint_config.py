@@ -716,7 +716,7 @@ def _included_mapping(file_path: str) -> Mapping[str, object]:
 def _include_problem(error: OSError | ValueError | yaml.YAMLError) -> str:
     match error:
         case yaml.MarkedYAMLError(problem_mark=yaml.Mark() as mark):
-            return f"{mark.name}:{mark.line + 1}: invalid YAML: {error.problem}"
+            return f"{mark.name}:{mark.line + 1}: invalid YAML ({type(error).__name__})"
         case UnicodeDecodeError():
             return "an included file is not UTF-8 text"
         case yaml.YAMLError():
