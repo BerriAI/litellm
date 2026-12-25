@@ -3928,7 +3928,8 @@ class ResponsesWebSocketStreaming:
         if parsed.get("type") != "response.create":
             return message
 
-        client_model: Final = _frame_model(parsed)
+        named_model: Final = _frame_model(parsed)
+        client_model: Final = self._opening_model if named_model is None else named_model
         authorized_obj: Final = self._with_request_defaults(parsed)
         defaults_applied: Final = authorized_obj != parsed
 

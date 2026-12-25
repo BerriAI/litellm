@@ -6449,7 +6449,6 @@ class TestNativeWebSocketDeploymentDefaults:
         (
             "ws_request_header_x_openai_internal_codex_responses_lite",
             "WS_REQUEST_HEADER_X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE",
-            "ws_request_header_x-openai-internal-codex-responses-lite",
         ),
     )
     async def test_native_relay_drops_codex_s_responses_lite_marker_when_the_turn_goes_to_another_model(
@@ -6509,11 +6508,27 @@ class TestNativeWebSocketDeploymentDefaults:
 
         assert sent == [codex_metadata, client_metadata]
 
+    @pytest.mark.asyncio
+    async def test_native_relay_drops_codex_s_responses_lite_marker_on_a_turn_that_names_no_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        codex_metadata: Final = {"x-codex-turn-metadata": "{}"}
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_models=("gpt-6.1-terra", None),
+            deployment_model="openai/gpt-5.5",
+            client_metadata={**codex_metadata, "ws_request_header_x_openai_internal_codex_responses_lite": "true"},
+            nested=False,
+        )
+
+        assert sent == [codex_metadata, codex_metadata]
+
 
 async def _native_relay_client_metadata(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    frame_models: tuple[str, str],
+    frame_models: tuple[str, str | None],
     deployment_model: str,
     client_metadata: Mapping[str, str],
     nested: bool,
@@ -6525,8 +6540,12 @@ async def _native_relay_client_metadata(
     monkeypatch.setenv("LITELLM_RUST", "false")
     provider: Final = _ProviderResponsesSocket()
 
-    def frame(model: str, word: str) -> str:
-        request = {"model": model, "input": word, "client_metadata": dict(client_metadata)}
+    def frame(model: str | None, word: str) -> str:
+        request = {
+            **({} if model is None else {"model": model}),
+            "input": word,
+            "client_metadata": dict(client_metadata),
+        }
         return json.dumps(
             {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
         )
