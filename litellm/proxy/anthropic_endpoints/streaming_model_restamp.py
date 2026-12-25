@@ -9,7 +9,7 @@ provider passthrough path) or as event dicts (fake-stream and agentic paths).
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final
 
 from pydantic import TypeAdapter, ValidationError
@@ -106,8 +106,10 @@ class AnthropicStreamModelRestamper:
     later chunk passes through untouched.
     """
 
-    def __init__(self, requested_model: str) -> None:
-        self._requested_model: Final = requested_model
+    def __init__(self, requested_model: str | Callable[[], str]) -> None:
+        """``requested_model`` may be a callable, read when ``message_start`` arrives, for a name that a fallback
+        taken before the first output can still change."""
+        self._model_name: Final = requested_model if callable(requested_model) else lambda: requested_model
         self._held: bytes = b""
         self._armed = True
 
@@ -118,7 +120,7 @@ class AnthropicStreamModelRestamper:
             return self._process_encoded(bytes(chunk))
         if isinstance(chunk, str):
             return self._process_encoded(chunk.encode("utf-8"))
-        restamped: Final = restamp_anthropic_stream_chunk_model(chunk, self._requested_model)
+        restamped: Final = restamp_anthropic_stream_chunk_model(chunk, self._model_name())
         if isinstance(chunk, dict) and chunk.get("type") not in (None, "ping"):
             self._armed = False
         return restamped
@@ -129,7 +131,7 @@ class AnthropicStreamModelRestamper:
         self._armed = False
         if not held:
             return b""
-        restamped: Final = restamp_anthropic_stream_chunk_model(held, self._requested_model)
+        restamped: Final = restamp_anthropic_stream_chunk_model(held, self._model_name())
         return restamped if isinstance(restamped, bytes) else held
 
     def _process_encoded(self, data: bytes) -> bytes:
@@ -166,9 +168,7 @@ class AnthropicStreamModelRestamper:
         self._armed = False
         if _MESSAGE_START_MARKER not in frames[decider]:
             return closed
-        restamped_text: Final = _restamped_frame(
-            frames[decider].decode("utf-8", errors="ignore"), self._requested_model
-        )
+        restamped_text: Final = _restamped_frame(frames[decider].decode("utf-8", errors="ignore"), self._model_name())
         if restamped_text is None:
             return closed
         return b"".join(

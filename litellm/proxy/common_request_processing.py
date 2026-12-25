@@ -2872,6 +2872,21 @@ def _model_name_for_client(
     return requested_model if served_group == sent else served_group
 
 
+def _stream_model_name(
+    request_data: Mapping[str, object], requested_model: str | None, client_model_name: str | None, response: object
+) -> str | Callable[[], str] | None:
+    """The name a stream's ``message_start`` reports. After a guardrail moved the request it is read when that event
+    arrives, from the served headers a fallback taken before the first output replaces."""
+    if client_model_name is None or _model_move(request_data) is None:
+        return client_model_name
+    return lambda: (
+        _model_name_for_client(
+            request_data, requested_model, get_hidden_params_dict(response).get("additional_headers")
+        )
+        or client_model_name
+    )
+
+
 def _routed_model(data: Mapping[str, object]) -> str | None:
     model: Final = data.get("model")
     return model if isinstance(model, str) else None
@@ -5098,7 +5113,14 @@ class ProxyBaseLLMRequestProcessing:
                             proxy_logging_obj=proxy_logging_obj,
                             request=request,
                             restamp_model=(
-                                None if should_return_raw_model_name(self.data, general_settings) else client_model_name
+                                None
+                                if should_return_raw_model_name(self.data, general_settings)
+                                else _stream_model_name(
+                                    self.data,  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
+                                    requested_model_from_client,
+                                    client_model_name,
+                                    response,  # pyright: ignore[reportUnknownArgumentType]  # the router's stream object
+                                )
                             ),
                             keepalive_ping_interval_seconds=litellm.anthropic_sse_ping_interval_seconds,
                         )
@@ -6727,7 +6749,7 @@ class ProxyBaseLLMRequestProcessing:
         request_data: dict[str, object],
         proxy_logging_obj: ProxyLogging,
         request: Request | None = None,
-        restamp_model: str | None = None,
+        restamp_model: str | Callable[[], str] | None = None,
         keepalive_ping_interval_seconds: float | str | None = None,
     ) -> AsyncGenerator[str, None]:
         """

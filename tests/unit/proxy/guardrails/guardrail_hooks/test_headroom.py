@@ -5212,11 +5212,12 @@ async def test_a_moved_responses_request_falls_back_with_the_callers_whole_reaso
     ],
 )
 @pytest.mark.parametrize(
-    ("broken_models", "answering_model"),
+    ("broken_models", "failing_models", "answering_model"),
     [
-        pytest.param((), "smart-small", id="returned_model_answers"),
-        pytest.param(("small",), "smart-large", id="returned_model_is_broken"),
-        pytest.param(("small", "large"), "smart-backup", id="backup_answers"),
+        pytest.param((), (), "smart-small", id="returned_model_answers"),
+        pytest.param(("small",), (), "smart-large", id="returned_model_is_broken"),
+        pytest.param((), ("small",), "smart-large", id="returned_model_fails_before_output"),
+        pytest.param(("small", "large"), (), "smart-backup", id="backup_answers"),
     ],
 )
 def test_the_response_names_the_model_that_ran_after_headroom_moves_the_request(  # noqa: PLR0913  # one proxy round trip per shape
@@ -5226,6 +5227,7 @@ def test_the_response_names_the_model_that_ran_after_headroom_moves_the_request(
     path: str,
     stream: bool,
     broken_models: tuple[str, ...],
+    failing_models: tuple[str, ...],
     answering_model: str,
 ) -> None:
     from litellm.proxy.proxy_server import app, cleanup_router_config_variables, initialize
@@ -5236,6 +5238,13 @@ def test_the_response_names_the_model_that_ran_after_headroom_moves_the_request(
         body: Final = json.loads(request.content)
         if body["model"] in broken_models:
             return httpx.Response(401, json={"error": {"message": "bad key"}})
+        overloaded: Final = {"error": {"message": "overloaded", "type": "server_error", "code": 500}}
+        if body["model"] in failing_models and not body.get("stream"):
+            return httpx.Response(500, json=overloaded)
+        if body["model"] in failing_models:
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(overloaded)}\n\n"
+            )
         if not body.get("stream"):
             return httpx.Response(
                 200, json=_openai_completion_payload({"role": "assistant", "content": "done"}, "stop")
