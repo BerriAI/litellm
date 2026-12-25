@@ -43,7 +43,7 @@ from litellm.llms.anthropic.common_utils import (
     supports_anthropic_cache_control,
     tool_call_is_rebuilt_as_server_tool_use,
 )
-from litellm.llms.openai.common_utils import openai_api_base_from_secrets
+from litellm.llms.openai.common_utils import openai_api_base_from_secrets, warm_openai_api_base_from_secrets
 from litellm.types.integrations.anthropic_cache_control_hook import (
     GATEWAY_INJECTED_CACHE_METADATA_KEY,
     GATEWAY_INJECTED_FOR_EVERY_DEPLOYMENT,
@@ -2001,7 +2001,8 @@ class AnthropicCacheControlHook(CustomPromptManagement):
         ignore_prompt_manager_model: bool | None = False,
         ignore_prompt_manager_optional_params: bool | None = False,
     ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
-        """Async version - delegates to sync since no async operations needed."""
+        """Async version - reads a secret-stored OpenAI base URL off the event loop, then delegates to sync."""
+        await warm_openai_api_base_from_secrets()
         return self.get_chat_completion_prompt(
             model=model,
             messages=messages,

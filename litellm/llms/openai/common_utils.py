@@ -785,24 +785,41 @@ _SECRET_MANAGER_REFRESH_SECONDS: Final = 60
 class _SecretManagerWindow:
     window: int
     manager: object
+    env_values: tuple[str | None, ...]
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, _SecretManagerWindow) and other.window == self.window and other.manager is self.manager
+        return (
+            isinstance(other, _SecretManagerWindow)
+            and (other.window, other.env_values) == (self.window, self.env_values)
+            and other.manager is self.manager
+        )
 
     def __hash__(self) -> int:
-        return hash((self.window, id(self.manager)))
+        return hash((self.window, id(self.manager), self.env_values))
 
 
 def openai_api_base_from_secrets(clock: Callable[[], float] = time.monotonic) -> str | None:
     """
     The OPENAI_BASE_URL, else OPENAI_API_BASE, that requests read. Several host checks run per request, so a read
-    that reaches a secret manager is reused for up to a minute instead of costing each check a manager call.
+    that reaches a secret manager is reused for up to a minute instead of costing each check a manager call, while
+    an edit to either environment variable takes effect at once.
     """
     if not any(map(secret_manager_would_be_consulted, OPENAI_API_BASE_SECRET_NAMES)):
         return _first_openai_api_base_secret()
     return _openai_api_base_in_window(
-        _SecretManagerWindow(int(clock() // _SECRET_MANAGER_REFRESH_SECONDS), litellm.secret_manager_client)
+        _SecretManagerWindow(
+            int(clock() // _SECRET_MANAGER_REFRESH_SECONDS),
+            litellm.secret_manager_client,
+            tuple(map(os.environ.get, OPENAI_API_BASE_SECRET_NAMES)),
+        )
     )
+
+
+async def warm_openai_api_base_from_secrets(clock: Callable[[], float] = time.monotonic) -> None:
+    """Read a secret-manager OPENAI_BASE_URL in a worker thread, so the host checks that follow never block the
+    event loop on a manager call."""
+    if any(map(secret_manager_would_be_consulted, OPENAI_API_BASE_SECRET_NAMES)):
+        await asyncio.to_thread(openai_api_base_from_secrets, clock)
 
 
 @lru_cache(maxsize=1)
