@@ -1,5 +1,5 @@
-from litellm.types.utils import ModelResponse
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+from litellm.types.utils import ModelResponse
 
 
 def test_reasoning_shape_boundary() -> None:
