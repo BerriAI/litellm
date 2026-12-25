@@ -3127,8 +3127,17 @@ def test_a_citation_sent_after_reasoning_split_the_text_sits_on_the_message_it_c
             "title": "Linz",
         },
     }
+    across_the_split: Final = {
+        "type": "url_citation",
+        "url_citation": {
+            "start_index": first.index("Austria"),
+            "end_index": len(first) + len("Linz"),
+            "url": "https://example.com/austria",
+            "title": "Austria",
+        },
+    }
     closing: Final = _chunk("", finish_reason="stop")
-    closing.choices[0].delta.annotations = [citation]
+    closing.choices[0].delta.annotations = [across_the_split, citation]
 
     events: Final = list(_build_iterator([_chunk(first), reasoning, _chunk(cited), closing]))
 
@@ -3138,7 +3147,13 @@ def test_a_citation_sent_after_reasoning_split_the_text_sits_on_the_message_it_c
         for item in completed
         if item.type == "message"
     ]
-    assert cited_spans_by_item == [[], ["Danube"]]
+    assert cited_spans_by_item == [["Austria. "], ["Danube"]]
+    assert all(
+        cite.end_index <= len(item.content[0].text)
+        for item in completed
+        if item.type == "message"
+        for cite in item.content[0].annotations
+    )
     assert [
         cited[event.annotation["start_index"] : event.annotation["end_index"]]
         for event in events

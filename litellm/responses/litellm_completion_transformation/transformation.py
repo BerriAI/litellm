@@ -266,14 +266,16 @@ def annotations_within_text(
 ) -> Sequence[GenericResponseOutputItemContentAnnotation]:
     """
     The annotations of a turn's whole text that start inside ``[start, end)``,
-    counted from ``start``. ``end`` is ``None`` for the last text, which also
-    keeps the annotations that have no position.
+    counted from ``start`` and cut off at ``end``. ``end`` is ``None`` for the
+    last text, which also keeps the annotations that have no position.
     """
     return [
         annotation.model_copy(
             update={
                 "start_index": annotation.start_index - start,
-                "end_index": None if annotation.end_index is None else annotation.end_index - start,
+                "end_index": None
+                if annotation.end_index is None
+                else (annotation.end_index if end is None else min(annotation.end_index, end)) - start,
             }
         )
         if annotation.start_index is not None
