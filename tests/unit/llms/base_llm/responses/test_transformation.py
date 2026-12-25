@@ -2100,6 +2100,80 @@ async def test_responses_retry_bills_every_cut_attempt_once(
     )
 
 
+
+_CLAUDE_CUT_INPUT: Final = MappingProxyType(
+    {"input_tokens": 30, "cache_creation_input_tokens": 2000, "cache_read_input_tokens": 5000}
+)
+_CLAUDE_CUT_PRICES: Final = MappingProxyType({
+    "input_cost_per_token": 1e-6,
+    "output_cost_per_token": 5e-6,
+    "cache_creation_input_token_cost": 1.25e-6,
+    "cache_read_input_token_cost": 1e-7,
+})
+_CLAUDE_CUT_FALLBACK: Final = MappingProxyType(
+    {"primary": "anthropic/claude-cut-model", "fallback": "openai/fallback-model"}
+)
+
+
+@pytest.fixture
+def priced_claude_cut() -> None:
+    litellm.register_model(
+        {"anthropic/claude-cut-model": {"litellm_provider": "anthropic", "mode": "chat", **_CLAUDE_CUT_PRICES}},
+        persist_across_reloads=False,
+    )
+    litellm.get_model_info.cache_clear()
+
+
+class _ClaudeCutAfterText(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in (
+            {"type": "message_start", "message": {
+                "id": "msg_cut", "type": "message", "role": "assistant", "model": "claude-cut-model", "content": [],
+                "usage": {**_CLAUDE_CUT_INPUT, "output_tokens": 1},
+            }},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Every evening, Mara"}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " climbed the tower"}},
+        )).encode()
+        raise httpx.ReadError("connection reset mid-stream")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shares_logging", [False, True], ids=["sdk_logging", "proxy_logging"])
+async def test_responses_fallback_bills_a_cut_claude_primary_at_its_reported_input_and_cache_split(
+    shares_logging: bool,
+    priced_cut_and_fallback: None,
+    priced_claude_cut: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_ClaudeCutAfterText())
+    )
+
+    run: Final = await _cut_then_fall_back(
+        _cut_openai_upstream(frozenset(), False), _CLAUDE_CUT_FALLBACK, 0, shares_logging, respx_mock, monkeypatch
+    )
+
+    cut_completion_tokens: Final = run.billed["completion_tokens"] - _FALLBACK_USAGE[1]
+    cut_cost: Final = (
+        _CLAUDE_CUT_INPUT["input_tokens"] * _CLAUDE_CUT_PRICES["input_cost_per_token"]
+        + _CLAUDE_CUT_INPUT["cache_creation_input_tokens"] * _CLAUDE_CUT_PRICES["cache_creation_input_token_cost"]
+        + _CLAUDE_CUT_INPUT["cache_read_input_tokens"] * _CLAUDE_CUT_PRICES["cache_read_input_token_cost"]
+        + cut_completion_tokens * _CLAUDE_CUT_PRICES["output_cost_per_token"]
+    )
+    assert cut_completion_tokens > 0
+    assert run.billed["prompt_tokens"] == _FALLBACK_USAGE[0] + sum(_CLAUDE_CUT_INPUT.values())
+    assert run.billed["cost_breakdown"]["additional_costs"]["mid_stream_partial_cost"] == pytest.approx(cut_cost)
+    assert run.billed["response_cost"] == pytest.approx(_priced(_FALLBACK_USAGE, _FALLBACK_PRICES) + cut_cost)
+    client_cache: Final = run.client_usage.input_tokens_details
+    assert client_cache is not None
+    assert (client_cache.cached_tokens, client_cache.cache_write_tokens) == (
+        _CLAUDE_CUT_INPUT["cache_read_input_tokens"],
+        _CLAUDE_CUT_INPUT["cache_creation_input_tokens"],
+    )
+
+
 _ECHO_TOOL_ROUND_USAGE: Final = (30, 10)
 _DEEPSEEK_API_BASE: Final = "https://deepseek.example/beta"
 
