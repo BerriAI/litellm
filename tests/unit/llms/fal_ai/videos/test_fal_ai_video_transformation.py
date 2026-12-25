@@ -483,7 +483,7 @@ class TestFalAIVideoTransformation:
         assert mapped["reference_image_urls"] == [url]
         assert "image_url" not in mapped
 
-    def test_map_openai_params_supports_h3_max_profile(self) -> None:
+    def test_map_openai_params_supports_h3_max_profile(self, local_model_cost_map: None) -> None:
         url: Final = "https://example.com/image.png"
 
         assert self.config.map_openai_params({"size": "768p"}, H3_MAX_TEXT_MODEL, False) == {"resolution": "768P"}
@@ -492,14 +492,15 @@ class TestFalAIVideoTransformation:
             "aspect_ratio": "16:9",
         }
         mapped: Final = self.config.map_openai_params(
-            {"seconds": 5, "input_reference": url, "size": "1280x768"},
+            {"seconds": 5.5, "input_reference": url, "size": "1280x768"},
             H3_MAX_TURBO_IMAGE_MODEL,
             False,
         )
         assert mapped["resolution"] == "768P"
         assert mapped["image_url"] == url
         assert "reference_image_urls" not in mapped
-        assert mapped["duration"] == "5"
+        # https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=minimax/h3-max-turbo/image-to-video (2026-12-24)
+        assert mapped["duration"] == "5.5"
 
     def test_map_openai_params_sends_h3_max_turbo_reference_as_image_list(self) -> None:
         url: Final = "https://example.com/image.png"
