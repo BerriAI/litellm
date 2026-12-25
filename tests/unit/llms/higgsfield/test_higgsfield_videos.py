@@ -8,7 +8,7 @@ import pytest
 import litellm
 from litellm.llms.custom_httpx import llm_http_handler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-from litellm.llms.higgsfield.common_utils import HiggsfieldError
+from litellm.llms.higgsfield.common_utils import HiggsfieldError, auth_headers, submit_url
 from litellm.llms.higgsfield.videos.transformation import HiggsfieldVideoConfig
 from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import decode_video_id_with_provider, encode_video_id_with_provider
@@ -138,26 +138,42 @@ async def test_omitted_seconds_are_billed_at_the_default_length_of_the_model() -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
-async def test_unanswered_estimate_does_not_hold_up_or_repeat_the_create(is_async: bool) -> None:
+@pytest.mark.parametrize("refusal", ["timeout", 503, 429])
+@pytest.mark.parametrize(
+    ("model", "card", "starts"),
+    [(MODEL, {}, False), (MODEL, {"output_cost_per_second": 0.5}, True), (UNQUOTED_MODEL, {}, True)],
+)
+async def test_nothing_is_generated_without_a_quote_or_a_rate(
+    is_async: bool, refusal: int | str, model: str, card: Mapping[str, float], starts: bool
+) -> None:
     seen: Final[list[tuple[str, object]]] = []
 
     def answer(request: httpx.Request) -> httpx.Response:
         seen.append((request.url.path, request.extensions["timeout"]["read"]))
-        if request.url.path.startswith("/estimate/"):
+        if not request.url.path.startswith("/estimate/"):
+            return httpx.Response(200, json={"request_id": "r1"})
+        if refusal == "timeout":
             raise httpx.ReadTimeout("slow", request=request)
-        return httpx.Response(200, json={"request_id": "r1"})
+        return httpx.Response(int(refusal))
 
-    call: Final = {"model": f"higgsfield/{MODEL}", "prompt": "a", "api_key": "id:secret", "api_base": BASE}
-    if is_async:
-        client: Final = AsyncHTTPHandler()
-        client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
-        await litellm.avideo_generation(**call, timeout=300, client=client)
-    else:
-        litellm.video_generation(
+    async def create() -> VideoObject:
+        call: Final = {"model": f"higgsfield/{model}", "prompt": "a", "api_key": "id:secret", "api_base": BASE, **card}
+        if is_async:
+            client: Final = AsyncHTTPHandler()
+            client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+            return await litellm.avideo_generation(**call, timeout=300, client=client)
+        return litellm.video_generation(
             **call, timeout=300, client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer)))
         )
 
-    assert seen == [(f"/estimate/{MODEL}", 10), (f"/{MODEL}", 300)]
+    if starts:
+        await create()
+    else:
+        with pytest.raises(Exception, match="so nothing was generated"):
+            await create()
+
+    quotes: Final = [(f"/estimate/{model}", 10)] * 2
+    assert seen == [*quotes, (f"/{model}", 300)] if starts else seen == quotes
 
 
 def test_image_input_goes_as_a_url_and_keeps_its_own_aspect_ratio() -> None:
@@ -295,15 +311,14 @@ def test_litellm_options_stay_out_of_the_provider_body() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
-@pytest.mark.parametrize(("failures", "cost"), [(1, 0.5), (2, None)])
-async def test_a_refused_estimate_is_asked_for_once_more(is_async: bool, failures: int, cost: float | None) -> None:
+async def test_a_refused_estimate_is_asked_for_once_more(is_async: bool) -> None:
     estimates: Final[list[httpx.Request]] = []
 
     def answer(request: httpx.Request) -> httpx.Response:
         if not request.url.path.startswith("/estimate/"):
             return httpx.Response(200, json={"request_id": "r1"})
         estimates.append(request)
-        return httpx.Response(503) if len(estimates) <= failures else httpx.Response(200, json={"usd": 0.5})
+        return httpx.Response(503) if len(estimates) == 1 else httpx.Response(200, json={"usd": 0.5})
 
     call: Final = {"model": f"higgsfield/{MODEL}", "prompt": "a", "api_key": "id:secret", "api_base": BASE}
     if is_async:
@@ -317,7 +332,7 @@ async def test_a_refused_estimate_is_asked_for_once_more(is_async: bool, failure
 
     assert len(estimates) == 2
     assert video.usage is not None
-    assert video.usage.get("provider_reported_cost_usd") == cost
+    assert video.usage.get("provider_reported_cost_usd") == 0.5
 
 
 @pytest.mark.asyncio
@@ -370,3 +385,73 @@ def test_a_price_set_by_the_operator_wins_over_the_quote(
     video: Final = router.video_generation(model="clip", prompt="a", seconds="4")
 
     assert video._hidden_params["response_cost"] == pytest.approx(cost)
+
+
+REFERENCE: Final = ["https://example.com/a.mp4"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "seconds", "fields", "cost"),
+    [
+        ("alibaba/wan-3.0/text-to-video", "15", {"draft": True}, 15 * 0.15),
+        ("alibaba/wan-3.0/text-to-video", "15", {"mode": "std"}, 15 * 0.15),
+        ("alibaba/wan-3.0/text-to-video", "15", {"multi_shots": True, "multi_prompt": [{"duration": 1}]}, 15 * 0.15),
+        ("alibaba/wan-3.0/text-to-video", "15", {"resolution": " 480p"}, 15 * 0.15),
+        ("alibaba/wan-3.0/text-to-video", None, {"duration": 0.001}, 5 * 0.15),
+        ("kling-video/v3/motion-control/pro", None, {"duration": 1}, 30 * 0.1189),
+        ("kling-video/o3/image-reference", "5", {"mode": "unknown"}, 5 * 0.086),
+        ("kling-video/v4.5-preview/text-to-video", "6", {"draft": True, "resolution": "1080p"}, 6 * 0.197),
+    ],
+)
+async def test_fields_the_endpoint_does_not_have_cannot_lower_the_cost(
+    model: str, seconds: str | None, fields: Mapping[str, object], cost: float
+) -> None:
+    video, _ = await _create(
+        False, model, DESCRIPTION, extra_body=fields, **({"seconds": seconds} if seconds is not None else {})
+    )
+
+    assert litellm.completion_cost(video, custom_llm_provider="higgsfield", call_type="create_video") == pytest.approx(
+        cost
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    ("model", "fields", "cost"),
+    [
+        (
+            "alibaba/happy-wan-prime/reference-to-video",
+            {"video_urls": REFERENCE, "duration": 2, "resolution": "4k"},
+            45 * 0.279 + 2 * 0.459,
+        ),
+        ("alibaba/happy-wan-prime/text-to-video", {"resolution": "4k", "dynamic_range": "hdr"}, 5 * 0.531),
+        ("alibaba/happy-wan-prime/text-to-video", {"resolution": "4k", "dynamic_range": "sdr"}, 5 * 0.459),
+        ("alibaba/wan-3.0/reference-to-video", {"video_urls": REFERENCE}, 5 * 0.3011),
+        ("kling-video/o3/image-reference", {"sound": "on", "mode": "pro"}, 5 * 0.1075),
+        ("kling-video/o3/image-reference", {"sound": "off", "mode": "pro"}, 5 * 0.086),
+        ("minimax/h3/reference-to-video", {"image_urls": ["https://example.com/a.png"] * 7}, 5 * 0.13 + 2 * 0.08),
+        ("higgsfield/cinema-studio/4.0", {"video_urls": REFERENCE}, (5 + 30) * 0.277344),
+    ],
+)
+async def test_paid_options_are_part_of_the_published_price(
+    is_async: bool, model: str, fields: Mapping[str, object], cost: float
+) -> None:
+    video, _ = await _create(is_async, model, DESCRIPTION, extra_body=fields)
+
+    assert litellm.completion_cost(video, custom_llm_provider="higgsfield", call_type="create_video") == pytest.approx(
+        cost
+    )
+
+
+@pytest.mark.parametrize("model", ["requests/r1/cancel", "files/generate-upload-url", "/estimate/a", "Requests/r1"])
+def test_a_model_name_cannot_reach_another_api_route(model: str) -> None:
+    with pytest.raises(HiggsfieldError, match="is not a Higgsfield model"):
+        submit_url(BASE, model)
+
+
+def test_caller_headers_cannot_carry_other_higgsfield_credentials() -> None:
+    headers: Final = auth_headers({"HF-API-Key": "a", "hf-secret": "b", "X-Trace": "t"}, "id:secret")
+
+    assert headers == {"X-Trace": "t", "Authorization": "Key id:secret", "Content-Type": "application/json"}

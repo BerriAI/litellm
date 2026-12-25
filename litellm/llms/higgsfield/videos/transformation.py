@@ -1,5 +1,5 @@
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
 
@@ -8,6 +8,7 @@ from httpx._types import RequestFiles
 from pydantic import TypeAdapter, ValidationError
 
 import litellm
+from litellm.cost.video.pricing import video_output_cost_per_second
 from litellm.litellm_core_utils.url_utils import async_safe_get, safe_get
 from litellm.llms.base_llm.videos.async_task_utils import (
     input_reference_url,
@@ -35,6 +36,8 @@ from ..common_utils import (
     auth_headers,
     endpoint_of,
     estimate_cost,
+    has_rate,
+    json_object,
     parse_size,
     raise_for_error,
     read_request,
@@ -139,43 +142,81 @@ def _duration(endpoint: HiggsfieldEndpoint | None, model: str, seconds: object, 
     raise unsupported(f"{model} takes no seconds", model)
 
 
-def _resolution(body: Mapping[str, object]) -> str | None:
-    mode: Final = body.get("mode")
-    tier: Final = _MODE_RESOLUTIONS.get(mode) if isinstance(mode, str) else None
-    resolution: Final = "480p" if body.get("draft") is True else body.get("resolution")
-    return tier or (resolution if isinstance(resolution, str) else None)
+def _dearest(resolutions: Iterable[str]) -> str | None:
+    return max(resolutions, key=lambda name: _lines(name) or 0, default=None)
 
 
-def _shot_seconds(body: Mapping[str, object]) -> float | None:
-    """Kling bills custom shots by the sum of their durations, whatever the top-level duration says."""
+def _resolution(endpoint: HiggsfieldEndpoint | None, body: Mapping[str, object]) -> str | None:
+    """The resolution to bill. Only fields the endpoint has count, and a value it does not list is billed as the top one."""
+    resolution: Final = body.get("resolution")
+    if endpoint is None:
+        return resolution if isinstance(resolution, str) else None
+    if endpoint.quality_modes:
+        mode: Final = body.get("mode")
+        if mode is None:
+            return None
+        return _MODE_RESOLUTIONS[
+            next((name for name in endpoint.quality_modes if name == mode), endpoint.quality_modes[-1])
+        ]
+    if resolution is None:
+        return "480p" if endpoint.accepts_draft and body.get("draft") is True else None
+    names: Final = {name.lower(): name for name in endpoint.resolutions}
+    return names.get(str(resolution).lower()) or _dearest(endpoint.resolutions)
+
+
+def _shot_seconds(body: Mapping[str, object]) -> float:
     if not body.get("multi_shots"):
-        return None
+        return 0
     try:
         shots: Final = _SHOTS.validate_python(body.get("multi_prompt"))
     except ValidationError:
+        return 0
+    return sum(_positive_number(shot.get("duration")) or 0 for shot in shots)
+
+
+def _requested_seconds(endpoint: HiggsfieldEndpoint | None, body: Mapping[str, object]) -> float | None:
+    if endpoint is not None and not endpoint.accepts_duration:
         return None
-    return sum(_positive_number(shot.get("duration")) or 0 for shot in shots) or None
+    seconds: Final = _positive_number(body.get("duration"))
+    return seconds if seconds is not None and seconds >= 1 else None
 
 
-def _requested_seconds(body: Mapping[str, object]) -> float | None:
-    return _shot_seconds(body) or _positive_number(body.get("duration"))
-
-
-def _default_seconds(model: str) -> float:
-    endpoint: Final = endpoint_of(model)
-    return endpoint.default_duration_seconds if endpoint is not None else DEFAULT_DURATION_SECONDS
+def _billed_seconds(endpoint: HiggsfieldEndpoint | None, body: Mapping[str, object]) -> float:
+    """Kling bills custom shots by the sum of their durations, so a longer sum wins over the duration field."""
+    default: Final = endpoint.default_duration_seconds if endpoint is not None else DEFAULT_DURATION_SECONDS
+    return max(_shot_seconds(body), _requested_seconds(endpoint, body) or default)
 
 
 def _usage(model: str, body: Mapping[str, object]) -> _Params:
-    usage: Final[_Params] = {
-        key: value
-        for key, value in (
-            ("duration_seconds", _requested_seconds(body) or _default_seconds(model)),
-            ("video_resolution", _resolution(body)),
-        )
-        if value is not None
+    endpoint: Final = endpoint_of(model)
+    resolution: Final = _resolution(endpoint, body)
+    return {
+        "duration_seconds": _billed_seconds(endpoint, body),
+        **({"video_resolution": resolution} if resolution is not None else {}),
     }
-    return usage
+
+
+def _rate(rates: Mapping[str, float], resolution: str | None) -> float | None:
+    return rates.get((resolution or "default").lower(), rates.get("default"))
+
+
+def _cost_with_paid_options(model: str, body: Mapping[str, object]) -> float | None:
+    """The published price when the request uses an option the plain per-second rate leaves out."""
+    endpoint: Final = endpoint_of(model)
+    options: Final = tuple(option for option in endpoint.paid_options if option.applies(body)) if endpoint else ()
+    if not options:
+        return None
+    resolution: Final = _resolution(endpoint, body)
+    row: Final = litellm.get_model_info(model=model, custom_llm_provider=litellm.LlmProviders.HIGGSFIELD.value)
+    replaced: Final = tuple(
+        rate for option in options if (rate := _rate(option.output_cost_per_second, resolution)) is not None
+    )
+    output_rate: Final = max(replaced) if replaced else video_output_cost_per_second(json_object(row), resolution) or 0
+    inputs: Final = sum(
+        option.input_seconds * (_rate(option.input_cost_per_second, resolution) or 0) + option.items_cost(body)
+        for option in options
+    )
+    return _billed_seconds(endpoint, body) * output_rate + inputs
 
 
 def _finished_video_url(raw_response: httpx.Response) -> str:
@@ -254,7 +295,16 @@ class HiggsfieldVideoConfig(BaseVideoConfig):
         client: HTTPHandler,
         timeout: float | httpx.Timeout,
     ) -> float | None:
-        return estimate_cost(client, resolve_api_base(litellm_params.api_base), model, body, headers, timeout)
+        quote: Final = estimate_cost(
+            client,
+            resolve_api_base(litellm_params.api_base),
+            model,
+            body,
+            headers,
+            timeout,
+            has_other_price=has_rate(model, litellm_params.model_dump(exclude_none=True)),
+        )
+        return quote if quote is not None else _cost_with_paid_options(model, body)
 
     async def async_estimate_video_create_cost(
         self,
@@ -265,9 +315,16 @@ class HiggsfieldVideoConfig(BaseVideoConfig):
         client: AsyncHTTPHandler,
         timeout: float | httpx.Timeout,
     ) -> float | None:
-        return await async_estimate_cost(
-            client, resolve_api_base(litellm_params.api_base), model, body, headers, timeout
+        quote: Final = await async_estimate_cost(
+            client,
+            resolve_api_base(litellm_params.api_base),
+            model,
+            body,
+            headers,
+            timeout,
+            has_other_price=has_rate(model, litellm_params.model_dump(exclude_none=True)),
         )
+        return quote if quote is not None else _cost_with_paid_options(model, body)
 
     def transform_video_create_response(
         self,
@@ -285,7 +342,7 @@ class HiggsfieldVideoConfig(BaseVideoConfig):
             requested,
             served,
             usage=usage,
-            seconds=_requested_seconds(request_data or {}),
+            seconds=_requested_seconds(endpoint_of(model), request_data or {}),
         )
 
     def transform_video_status_retrieve_request(
