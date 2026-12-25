@@ -775,10 +775,17 @@ _OPEN_ENTRIES_AT_BUILT_IN_PATHS: Final = {
         "auth": False,
     },
     "nested:subpath:/user:GET": {"endpoint_id": "nested", "path": "/user", "type": "subpath", "auth": False},
+    "other-method:exact:/team/list:POST": {
+        "endpoint_id": "other-method",
+        "path": "/team/list",
+        "type": "exact",
+        "methods": ["POST"],
+        "auth": False,
+    },
 }
 
 
-@pytest.mark.parametrize("route", ["/key/list", "/policy/info/qa-policy", "/user/info"])
+@pytest.mark.parametrize("route", ["/key/list", "/policy/info/qa-policy", "/user/info", "/team/list"])
 def test_an_open_pass_through_entry_reaches_an_llm_api_key_only_on_requests_it_serves(route: str) -> None:
     valid_token: Final = UserAPIKeyAuth(user_id="test_user", allowed_routes=["llm_api_routes"])
 
