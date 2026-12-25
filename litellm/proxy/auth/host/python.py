@@ -213,6 +213,21 @@ def _minted_for_an_earlier_user_row(key: UserAPIKeyAuth, user: LiteLLM_UserTable
     return user.created_at is None or _utc(user.created_at) != _utc(key.user_created_at)
 
 
+def _minted_after_this_user_row(key: UserAPIKeyAuth, user: LiteLLM_UserTable | None) -> bool:
+    """A stamp newer than the row this worker read means the row is a stale copy of a user deleted and created
+    again elsewhere, since a cached row can only lag the database. A stamp older than it is refused without a read."""
+    if key.user_created_at is None or user is None:
+        return False
+    return user.created_at is None or _utc(key.user_created_at) > _utc(user.created_at)
+
+
+def _settled_grants(cached: GrantOutcome, reread: GrantOutcome | None) -> GrantOutcome:
+    """The writer's answer, unless it could not read the user row, when the cached row's verdict stands."""
+    if reread is None or (isinstance(reread, LookupDegraded) and reread.user_object is None):
+        return cached
+    return reread
+
+
 def _resolved_user(outcome: GrantOutcome) -> LiteLLM_UserTable | None:
     match outcome:
         case ResolvedGrants(user_object=user) | LookupDegraded(user_object=user):
@@ -416,12 +431,13 @@ class PythonAuthHost:
         cached: Final = await self._grants(self.prisma_client).resolve(
             UserLookup(user_id=key.user_id), team_id=key.team_id
         )
-        outcome: Final = (
+        outcome: Final = _settled_grants(
+            cached,
             await self._grants(self.prisma_client, from_database=True).resolve(
                 UserLookup(user_id=key.user_id), team_id=key.team_id
             )
-            if _minted_for_an_earlier_user_row(key, _resolved_user(cached))
-            else cached
+            if _minted_after_this_user_row(key, _resolved_user(cached))
+            else None,
         )
         match outcome:
             case ResolvedGrants(user_object=user) | LookupDegraded(user_object=user) if _minted_for_an_earlier_user_row(

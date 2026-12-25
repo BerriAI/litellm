@@ -327,6 +327,62 @@ async def test_a_fresh_session_token_is_admitted_while_this_worker_still_caches_
     assert recached is not None and recached.created_at == CREATED_AGAIN
 
 
+async def _cache_holding(created_at: datetime) -> UserApiKeyCache:
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=created_at),
+        model_type=LiteLLM_UserTable,
+    )
+    return cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("minted_for", "cached"),
+    [(FIRST_CREATED, CREATED_AGAIN), (CREATED_AGAIN, FIRST_CREATED)],
+    ids=["old-key-cached-row-already-created-again", "new-key-stale-cached-row"],
+)
+async def test_a_session_token_is_refused_when_its_stamp_disagrees_with_the_cached_row_and_the_writer_is_down(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, minted_for: datetime, cached: datetime
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-writer-down")
+    rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": "internal_user", "created_at": CREATED_AGAIN}
+    rust_auth_stores.user.writer = {"u1": ConnectionError("primary database unavailable")}
+    minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=minted_for)
+    )
+    host: Final = _host(cache=await _cache_holding(cached), prisma_client=MagicMock(spec=PrismaClient))
+
+    with pytest.raises(ProxyException) as refused:
+        await host.ui_key(minted)
+
+    assert (refused.value.code, refused.value.message) == ("401", RECREATED_USER_REFUSAL)
+
+
+@pytest.mark.asyncio
+async def test_a_session_token_whose_team_membership_cannot_be_read_is_still_checked_against_its_user_row(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-membership-outage")
+    rust_auth_stores.user.rows["u1"] = {
+        "user_id": "u1",
+        "user_role": "internal_user",
+        "created_at": CREATED_AGAIN,
+        "teams": ["team-a"],
+    }
+    rust_auth_stores.team_membership.rows[("u1", "team-a")] = ConnectionError("membership table unavailable")
+    minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=FIRST_CREATED),
+        team_id="team-a",
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await _host(prisma_client=MagicMock(spec=PrismaClient)).ui_key(minted)
+
+    assert (refused.value.code, refused.value.message) == ("401", RECREATED_USER_REFUSAL)
+
+
 @pytest.mark.asyncio
 async def test_a_liteadmin_session_is_refused_once_its_user_row_was_created_again(
     rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
