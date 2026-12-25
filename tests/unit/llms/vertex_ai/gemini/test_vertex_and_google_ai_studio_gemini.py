@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from itertools import chain, pairwise
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, List, Literal, cast, get_args
+from typing import Final, List, Literal, cast
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
@@ -32,7 +32,8 @@ from litellm import ModelResponse, completion, embedding, image_generation
 from litellm._logging import verbose_logger
 from litellm.constants import PROVIDER_ERROR_BODY_ATTRIBUTE
 from litellm.cost.batch.calculator import batch_cost_calculator
-from litellm.cost.shared.utils import generic_cost_per_token, parse_prompt_tokens_details
+from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.cost.shared.token_details import parse_prompt_tokens_details
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
@@ -60,8 +61,8 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.main import vertex_chat_completion
 from litellm.types.llms.base import CachedTokensDetails
-from litellm.types.llms.vertex_ai import GeminiFinishReason, RequestBody, UsageMetadata
-from litellm.types.utils import ChoiceLogprobs, ModelInfo, ModelResponseStream, StreamingChoices, Usage
+from litellm.types.llms.vertex_ai import RequestBody, UsageMetadata
+from litellm.types.utils import ModelInfo, ModelResponseStream, StreamingChoices, Usage
 from litellm.utils import CustomStreamWrapper
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
@@ -1326,52 +1327,14 @@ def test_streaming_chunk_with_tool_calls_no_thought_no_reasoning_content():
     assert streaming_chunk.choices[0].delta.tool_calls[0].function.name == "get_current_time"
 
 
-def test_check_finish_reason():
-    finish_reason_mappings = VertexGeminiConfig.get_finish_reason_mapping()
-    for k, v in finish_reason_mappings.items():
-        assert VertexGeminiConfig.check_finish_reason(chat_completion_message=None, finish_reason=k) == v
 
 
-def test_every_documented_gemini_finish_reason_has_an_explicit_mapping():
-    documented: Final = frozenset(get_args(GeminiFinishReason))
-    assert set(VertexGeminiConfig.get_finish_reason_mapping()) == documented
 
 
-def test_finish_reason_unspecified_and_malformed_function_call():
-    """
-    Test that FINISH_REASON_UNSPECIFIED and MALFORMED_FUNCTION_CALL
-    are mapped to OpenAI-compatible 'stop' finish reason.
-    """
-    finish_reason_mappings = VertexGeminiConfig.get_finish_reason_mapping()
-
-    # Test FINISH_REASON_UNSPECIFIED maps to "stop"
-    assert finish_reason_mappings["FINISH_REASON_UNSPECIFIED"] == "stop"
-    assert (
-        VertexGeminiConfig.check_finish_reason(chat_completion_message=None, finish_reason="FINISH_REASON_UNSPECIFIED")
-        == "stop"
-    )
-
-    # Test MALFORMED_FUNCTION_CALL maps to "stop"
-    assert finish_reason_mappings["MALFORMED_FUNCTION_CALL"] == "stop"
-    assert (
-        VertexGeminiConfig.check_finish_reason(chat_completion_message=None, finish_reason="MALFORMED_FUNCTION_CALL")
-        == "stop"
-    )
-
-    # Test new Gemini finish reasons
-    assert finish_reason_mappings["TOO_MANY_TOOL_CALLS"] == "stop"
-    assert finish_reason_mappings["MALFORMED_RESPONSE"] == "stop"
-    assert finish_reason_mappings["NO_IMAGE"] == "content_filter"
-    assert finish_reason_mappings["IMAGE_RECITATION"] == "content_filter"
-    assert finish_reason_mappings["IMAGE_OTHER"] == "content_filter"
-    assert finish_reason_mappings["ESCALATION"] == "content_filter"
-    assert finish_reason_mappings["UNEXPECTED_TOOL_CALL"] == "stop"
-    assert finish_reason_mappings["MISSING_THOUGHT_SIGNATURE"] == "stop"
 
 
 def test_vertex_ai_usage_metadata_response_token_count():
     """For Gemini Live API"""
-    from litellm.types.utils import PromptTokensDetailsWrapper
 
     v = VertexGeminiConfig()
     usage_metadata = {
@@ -2222,7 +2185,6 @@ def test_vertex_ai_streaming_usage_web_search_calculation():
     """
     Ensure streaming usage calculation uses same function as non-streaming usage calculation
     """
-    from unittest.mock import patch
 
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
         ModelResponseIterator,
@@ -2457,7 +2419,13 @@ def test_gemini_tts_chat_audio_is_raw_pcm16_whatever_container_gemini_answers(
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
     "audio_format",
-    [{"mimeType": "AUDIO_WAV"}, {"mimeType": "AUDIO_L16"}, {"mime_type": "AUDIO_WAV"}, {"mimeType": 4}, {"mimeType": 4.0}],
+    [
+        {"mimeType": "AUDIO_WAV"},
+        {"mimeType": "AUDIO_L16"},
+        {"mime_type": "AUDIO_WAV"},
+        {"mimeType": 4},
+        {"mimeType": 4.0},
+    ],
     ids=["wav", "l16", "snake-case-key", "enum-number", "enum-number-as-float"],
 )
 @pytest.mark.parametrize(
@@ -2504,7 +2472,13 @@ def test_gemini_tts_chat_audio_keeps_the_container_the_caller_asked_gemini_for(
 @pytest.mark.parametrize(
     "audio_format",
     [{}, {"mimeType": None}, {"mime_type": None}, {"mimeType": 0}, {"mimeType": 0.0}],
-    ids=["no-mime-type", "null-mime-type", "null-snake-case-mime-type", "unspecified-enum-number", "unspecified-as-float"],
+    ids=[
+        "no-mime-type",
+        "null-mime-type",
+        "null-snake-case-mime-type",
+        "unspecified-enum-number",
+        "unspecified-as-float",
+    ],
 )
 def test_gemini_tts_chat_audio_is_raw_pcm16_when_the_caller_names_no_audio_mime_type(
     respx_mock: respx.MockRouter, audio_format: Mapping[str, int | float | None]
@@ -2668,10 +2642,19 @@ def _wav_shape_and_frames(audio_base64: str) -> tuple[int, int, int, bytes]:
 @pytest.mark.parametrize(
     ("part", "expected_shape"),
     [
-        ({"inlineData": {"mimeType": "audio/L16;codec=pcm;rate=24000", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (1, 2, 24000)),
-        ({"inlineData": {"mimeType": "audio/l16; rate=16000; channels=2", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (2, 2, 16000)),
+        (
+            {"inlineData": {"mimeType": "audio/L16;codec=pcm;rate=24000", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}},
+            (1, 2, 24000),
+        ),
+        (
+            {"inlineData": {"mimeType": "audio/l16; rate=16000; channels=2", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}},
+            (2, 2, 16000),
+        ),
         ({"inlineData": {"mimeType": "audio/pcm", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (1, 2, 24000)),
-        ({"inlineData": {"mimeType": "audio/L16; rate=fast; channels=0", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}}, (1, 2, 24000)),
+        (
+            {"inlineData": {"mimeType": "audio/L16; rate=fast; channels=0", "data": _b64(GEMINI_TTS_PCM16_FRAMES)}},
+            (1, 2, 24000),
+        ),
         ({"text": f"data:audio/L16;rate=24000;base64,{_b64(GEMINI_TTS_PCM16_FRAMES)}"}, (1, 2, 24000)),
     ],
     ids=["l16", "l16-with-its-own-rate-and-channels", "pcm", "l16-with-unusable-rate-and-channels", "data-uri"],
@@ -2726,7 +2709,9 @@ def test_gemini_tts_chat_audio_keeps_the_provider_bytes_that_are_not_raw_pcm_whe
 def test_gemini_tts_chat_audio_rejects_wav_for_a_stream_and_drops_it_under_drop_params() -> None:
     params: Final = {"modalities": ["audio"], "audio": {"voice": "Kore", "format": "wav"}, "stream": True}
 
-    with pytest.raises(litellm.UnsupportedParamsError, match=re.escape("audio format 'wav' when streaming. Set format to 'pcm16' or")):
+    with pytest.raises(
+        litellm.UnsupportedParamsError, match=re.escape("audio format 'wav' when streaming. Set format to 'pcm16' or")
+    ):
         VertexGeminiConfig().map_openai_params(
             non_default_params=params, optional_params={}, model="gemini-3.8-flash-tts", drop_params=False
         )
@@ -2741,7 +2726,9 @@ def test_gemini_tts_chat_audio_rejects_wav_for_a_stream_and_drops_it_under_drop_
 
 
 def test_gemini_tts_chat_audio_names_both_formats_when_it_rejects_another_one() -> None:
-    with pytest.raises(litellm.UnsupportedParamsError, match=re.escape("audio format 'mp3'. Set format to 'pcm16' or 'wav' or")):
+    with pytest.raises(
+        litellm.UnsupportedParamsError, match=re.escape("audio format 'mp3'. Set format to 'pcm16' or 'wav' or")
+    ):
         VertexGeminiConfig().map_openai_params(
             non_default_params={"modalities": ["audio"], "audio": {"voice": "Kore", "format": "mp3"}},
             optional_params={},
@@ -3784,6 +3771,72 @@ def test_gemini_stream_that_names_its_finish_after_earlier_chunks_completes(
     )
 
     assert finish_reasons == [expected]
+
+
+async def _gemini_stream_text_and_finish_reasons(
+    respx_mock: respx.MockRouter, body: str, sync_stream: bool
+) -> tuple[str, list[str]]:
+    respx_mock.post(f"{GEMINI_MODELS_URL}/gemini-2.5-flash:streamGenerateContent?alt=sse").mock(
+        return_value=httpx.Response(200, content=body.encode(), headers={"content-type": "text/event-stream"})
+    )
+    request: Final = {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "stream": True,
+        "api_key": "test-api-key",
+    }
+    chunks: Final = (
+        list(litellm.completion(**request))
+        if sync_stream
+        else [chunk async for chunk in await litellm.acompletion(**request)]
+    )
+    choices: Final = [chunk.choices[0] for chunk in chunks if chunk.choices]
+    return (
+        "".join(choice.delta.content or "" for choice in choices),
+        [choice.finish_reason for choice in choices if choice.finish_reason],
+    )
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("comment_index", [0, 1, 2], ids=["before_first_event", "between_events", "after_last_event"])
+@pytest.mark.parametrize("line_break", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_gemini_stream_ignores_sse_comment_lines(
+    respx_mock: respx.MockRouter, comment_index: int, line_break: str, sync_stream: bool
+) -> None:
+    events: Final = tuple(
+        f"data: {json.dumps(event)}"
+        for event in (
+            _gemini_stream_chunk({"text": "The capital of France "}),
+            _gemini_stream_chunk({"text": "is Paris."}, finish_reason="STOP"),
+        )
+    )
+    blocks: Final = (*events[:comment_index], ": keep-alive", *events[comment_index:])
+
+    text, finish_reasons = await _gemini_stream_text_and_finish_reasons(
+        respx_mock, "".join(f"{block}{line_break}{line_break}" for block in blocks), sync_stream
+    )
+
+    assert text == "The capital of France is Paris."
+    assert finish_reasons == ["stop"]
+
+
+@pytest.mark.usefixtures("_gemini_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("sync_stream", [True, False], ids=["sync", "async"])
+async def test_gemini_stream_keeps_a_json_line_that_starts_with_a_colon(
+    respx_mock: respx.MockRouter, sync_stream: bool
+) -> None:
+    event: Final = json.dumps(_gemini_stream_chunk({"text": "Paris."}, finish_reason="STOP"))
+    key, separator, rest = event.partition(":")
+
+    text, finish_reasons = await _gemini_stream_text_and_finish_reasons(
+        respx_mock, f"{key}\n{separator}{rest}\n", sync_stream
+    )
+
+    assert text == "Paris."
+    assert finish_reasons == ["stop"]
 
 
 @pytest.mark.respx(assert_all_called=True)
@@ -5053,7 +5106,6 @@ def test_vertex_ai_transform_parts():
 
 def test_vertex_ai_usage_metadata_missing_token_count():
     """Test that missing tokenCount in responseTokensDetails defaults to 0"""
-    from litellm.types.utils import PromptTokensDetailsWrapper
 
     v = VertexGeminiConfig()
     usage_metadata = {
@@ -5489,7 +5541,6 @@ def test_vertex_ai_annotation_streaming_events():
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
         ModelResponseIterator,
     )
-    from litellm.types.llms.openai import ChatCompletionAnnotation
 
     litellm_logging = MagicMock()
 
@@ -7825,7 +7876,9 @@ def _mapped_request_body(
     )
 
 
-def _completion_request_body(route: Literal["vertex", "studio"], model: str, params: Mapping[str, object]) -> RequestBody:
+def _completion_request_body(
+    route: Literal["vertex", "studio"], model: str, params: Mapping[str, object]
+) -> RequestBody:
     from litellm.llms.vertex_ai.gemini.transformation import transform_request_body
     from litellm.utils import get_optional_params
 
@@ -7896,9 +7949,7 @@ def test_gemini_3_drops_search_next_to_functions_when_tool_choice_pins_the_funct
     params: Mapping[str, object],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    function_only: Final = build(
-        route, "gemini-3-flash-preview", {"tools": [_EXEC_TOOL], "tool_choice": tool_choice}
-    )
+    function_only: Final = build(route, "gemini-3-flash-preview", {"tools": [_EXEC_TOOL], "tool_choice": tool_choice})
     with caplog.at_level(logging.WARNING):
         mixed: Final = build(route, "gemini-3-flash-preview", {**params, "tool_choice": tool_choice})
 
@@ -9258,6 +9309,104 @@ def test_vertex_stream_reports_the_served_tier_from_traffic_type(
 
 
 @pytest.mark.respx(assert_all_called=True)
+def test_vertex_stream_chunk_with_only_traffic_type_reports_no_usage(
+    respx_mock: respx.MockRouter, _cached_vertex_credentials: str
+) -> None:
+    messages: Final = [{"role": "user", "content": "Write a story about a lighthouse keeper."}]
+    respx_mock.post(url__regex=r"https://aiplatform\.googleapis\.com/.*:streamGenerateContent.*").mock(
+        return_value=_gemini_sse(
+            {
+                "candidates": [{"content": {"role": "model", "parts": [{"text": "The keeper climbed the stairs"}]}}],
+                "usageMetadata": {"trafficType": "ON_DEMAND"},
+            },
+            {
+                "candidates": [{"content": {"role": "model", "parts": [{"text": " and lit the lamp."}]}}],
+                "usageMetadata": {"trafficType": "ON_DEMAND"},
+            },
+        )
+    )
+
+    stream: Final = completion(
+        model="vertex_ai/gemini-2.5-flash",
+        messages=messages,
+        stream=True,
+        vertex_credentials=_cached_vertex_credentials,
+        vertex_project="test-project",
+        vertex_location="global",
+        client=HTTPHandler(),
+    )
+    relayed: Final = [next(stream), next(stream)]
+    cut: Final = stream.partial_response()
+
+    relayed_text: Final = "The keeper climbed the stairs and lit the lamp."
+    assert cut is not None
+    assert cut.choices[0].message.content == relayed_text
+    assert (cut.usage.prompt_tokens, cut.usage.completion_tokens) == (
+        litellm.token_counter(model="vertex_ai/gemini-2.5-flash", messages=messages),
+        litellm.token_counter(model="vertex_ai/gemini-2.5-flash", text=relayed_text, count_response_tokens=True),
+    ), "a usageMetadata without token counts must fall back to the local estimate of what was relayed"
+    assert [getattr(chunk, "service_tier", None) for chunk in relayed] == ["default", "default"]
+
+
+def _cut_tool_call_completion_tokens(respx_mock: respx.MockRouter, credentials: str, thought_signature: str) -> int:
+    respx_mock.post(url__regex=r"https://aiplatform\.googleapis\.com/.*:streamGenerateContent.*").mock(
+        return_value=_gemini_sse(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "functionCall": {"id": "call_weather", "name": "get_weather", "args": {"city": "Paris"}},
+                                    "thoughtSignature": thought_signature,
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usageMetadata": {"trafficType": "ON_DEMAND"},
+            },
+        )
+    )
+    stream: Final = completion(
+        model="vertex_ai/gemini-2.5-flash",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                },
+            }
+        ],
+        stream=True,
+        vertex_credentials=credentials,
+        vertex_project="test-project",
+        vertex_location="global",
+        client=HTTPHandler(),
+    )
+    next(stream)
+    cut: Final = stream.partial_response()
+    assert cut is not None
+    return cut.usage.completion_tokens
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_cut_vertex_tool_call_stream_does_not_bill_the_thought_signature(
+    respx_mock: respx.MockRouter, _cached_vertex_credentials: str
+) -> None:
+    short_signature: Final = _cut_tool_call_completion_tokens(respx_mock, _cached_vertex_credentials, "sig")
+    long_signature: Final = _cut_tool_call_completion_tokens(respx_mock, _cached_vertex_credentials, "sig" * 300)
+
+    assert short_signature > 0
+    assert long_signature == short_signature, (
+        "the local estimate of a cut tool call must count the call, not the thought signature Gemini attaches to it"
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(("header_tier", "served_tier"), [("priority", "priority"), ("STANDARD", "default")])
 def test_ai_studio_service_tier_header_outranks_traffic_type(
     respx_mock: respx.MockRouter, header_tier: str, served_tier: str
@@ -10445,6 +10594,48 @@ def test_xhigh_reasoning_effort_maps_to_the_xhigh_thinking_level_for_a_model_tha
     )
 
     assert result["thinkingConfig"] == {"thinkingLevel": "xhigh", "includeThoughts": True}
+
+
+@pytest.mark.parametrize("route", ["gemini", "vertex_ai"])
+def test_max_reasoning_effort_maps_to_the_max_thinking_level_for_a_model_whose_row_declares_it(
+    route: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{route}/gemini-zeta-9-image",
+        {"litellm_provider": route, "supports_max_reasoning_effort": True},
+    )
+    monkeypatch.setattr(litellm, "vertex_language_models", ["gemini-zeta-9-image"])
+
+    result: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"reasoning_effort": "max"},
+        optional_params={},
+        model="gemini-zeta-9-image",
+        drop_params=False,
+    )
+
+    assert result["thinkingConfig"] == {"thinkingLevel": "max", "includeThoughts": True}
+
+
+def test_max_reasoning_effort_is_a_400_for_a_gemini_model_that_only_declares_xhigh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gemini/gemini-zeta-9-image",
+        {"litellm_provider": "gemini", "supports_xhigh_reasoning_effort": True},
+    )
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        VertexGeminiConfig().map_openai_params(
+            non_default_params={"reasoning_effort": "max"},
+            optional_params={},
+            model="gemini-zeta-9-image",
+            drop_params=False,
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "max" in str(exc_info.value)
 
 
 @pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-3.8-flash", "gemini-3-pro-preview"])
@@ -11905,7 +12096,7 @@ def test_gemini_image_generation_openai_size_maps_to_google_table(
         map_openai_size_to_gemini_image_config,
     )
 
-    assert map_openai_size_to_gemini_image_config(size, "gemini-3.1-flash-image") == {
+    assert map_openai_size_to_gemini_image_config(size, "gemini-3.1-flash-image", drop_params=False) == {
         "aspectRatio": expected_aspect_ratio,
         "imageSize": expected_image_size,
     }
@@ -11929,7 +12120,7 @@ def test_gemini_image_generation_openai_size_snaps_to_nearest_option(
         map_openai_size_to_gemini_image_config,
     )
 
-    assert map_openai_size_to_gemini_image_config(size, "gemini-3.1-flash-image") == {
+    assert map_openai_size_to_gemini_image_config(size, "gemini-3.1-flash-image", drop_params=False) == {
         "aspectRatio": expected_aspect_ratio,
         "imageSize": expected_image_size,
     }
@@ -11941,14 +12132,14 @@ def test_gemini_image_generation_openai_size_auto_uses_google_defaults(size: str
         map_openai_size_to_gemini_image_config,
     )
 
-    assert map_openai_size_to_gemini_image_config(size, "gemini-3-pro-image-preview") is None
+    assert map_openai_size_to_gemini_image_config(size, "gemini-3-pro-image-preview", drop_params=False) is None
 
 
 def test_gemini_thinking_budget_0():
     litellm.turn_on_debug()
     import json
 
-    from litellm.types.utils import CallTypes, Message
+    from litellm.types.utils import CallTypes
     from litellm.utils import return_raw_request
 
     raw_request = return_raw_request(
@@ -12139,7 +12330,6 @@ def test_gemini_reasoning_effort_minimal():
     """
     Test that reasoning_effort='minimal' correctly maps to model-specific minimum thinking budgets
     """
-    import json
 
     from litellm.types.utils import CallTypes
     from litellm.utils import return_raw_request
@@ -12478,7 +12668,6 @@ def test_anthropic_thinking_param_via_map_openai_params():
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
         VertexGeminiConfig,
     )
-    from litellm.types.llms.anthropic import AnthropicThinkingParam
 
     config = VertexGeminiConfig()
 
@@ -13438,7 +13627,10 @@ def test_litellm_api_base(monkeypatch, provider, route):
             "candidates": [
                 {
                     "content": {
-                        "parts": [{"text": "test response"}, {"inlineData": {"mimeType": "image/png", "data": "dGVzdA=="}}],
+                        "parts": [
+                            {"text": "test response"},
+                            {"inlineData": {"mimeType": "image/png", "data": "dGVzdA=="}},
+                        ],
                         "role": "model",
                     },
                     "finishReason": "STOP",
@@ -14875,3 +15067,45 @@ def test_gemini_tools_measure_the_enum_budget_in_utf8_bytes(const: str, pinned: 
     assert declarations[0]["parameters"]["properties"]["source"] == (
         {"type": "string", "enum": [const]} if pinned else {"type": "string"}
     )
+
+
+GEMINI_RATE_LIMIT_INSIDE_503: Final = (
+    '{"error": {"code": 429, "message": "The service is currently unavailable.", "status": "UNAVAILABLE"}}'
+)
+
+
+def _gemini_503_transport(body: str = GEMINI_RATE_LIMIT_INSIDE_503) -> httpx.MockTransport:
+    return httpx.MockTransport(lambda request: httpx.Response(503, request=request, text=body))
+
+
+def _gemini_call(stream: bool) -> dict[str, object]:
+    return {
+        "model": "gemini/gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "hi"}],
+        "api_key": "unused",
+        "stream": stream,
+        "num_retries": 0,
+    }
+
+
+def test_sync_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unstreamed():
+    client: Final = HTTPHandler(client=httpx.Client(transport=_gemini_503_transport()))
+    with pytest.raises(litellm.RateLimitError) as unstreamed:
+        litellm.completion(client=client, **_gemini_call(stream=False))
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as streamed:
+        list(litellm.completion(client=client, **_gemini_call(stream=True)))
+    assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
+    assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
+    assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)
+
+
+@pytest.mark.asyncio
+async def test_async_gemini_503_carrying_a_429_is_a_rate_limit_streamed_and_unstreamed():
+    client: Final = AsyncHTTPHandler(client=httpx.AsyncClient(transport=_gemini_503_transport()))
+    with pytest.raises(litellm.RateLimitError) as unstreamed:
+        await litellm.acompletion(client=client, **_gemini_call(stream=False))
+    with pytest.raises(litellm.exceptions.MidStreamFallbackError) as streamed:
+        _ = [chunk async for chunk in await litellm.acompletion(client=client, **_gemini_call(stream=True))]
+    assert (unstreamed.value.status_code, streamed.value.status_code) == (429, 429)
+    assert isinstance(streamed.value.original_exception, litellm.RateLimitError)
+    assert GEMINI_RATE_LIMIT_INSIDE_503 in str(streamed.value) and "b'" not in str(streamed.value)

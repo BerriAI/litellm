@@ -14,7 +14,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
-from litellm.llms.voyage.common_utils import get_voyage_api_base, get_voyage_api_key
+from litellm.llms.voyage.common_utils import get_voyage_api_base, get_voyage_api_key, to_voyage_encoding_format
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, Usage
 
@@ -78,8 +78,9 @@ class VoyageContextualEmbeddingConfig(BaseEmbeddingConfig):
 
         Reference: https://docs.voyageai.com/reference/contextualized-embeddings-api
         """
-        if "encoding_format" in non_default_params:
-            optional_params["encoding_format"] = non_default_params["encoding_format"]
+        encoding_format: Final = to_voyage_encoding_format(non_default_params.get("encoding_format"))
+        if encoding_format is not None:
+            optional_params["encoding_format"] = encoding_format
         if "dimensions" in non_default_params:
             optional_params["output_dimension"] = non_default_params["dimensions"]
         return optional_params

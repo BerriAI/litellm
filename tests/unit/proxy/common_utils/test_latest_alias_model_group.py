@@ -1,6 +1,7 @@
 import logging
+from typing import Final
 
-import orjson
+import meteorjson
 import pytest
 from starlette.requests import Request
 
@@ -18,7 +19,9 @@ from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_ver
 from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.router_api import ChangeSet
 from litellm.types.agents import AgentResponse
+from litellm.types.router import RouterModelGroupAliasItem
 
 ALIAS = "anthropic/claude-opus-latest"
 VERSIONED = expand_model_latest_alias(ALIAS)[1]
@@ -38,7 +41,7 @@ def _router(*entries: tuple[str, str] | tuple[str, str, dict[str, object]]) -> l
 
 def _chat_request(model: str) -> tuple[Request, dict[str, object]]:
     body = {"model": model, "messages": [{"role": "user", "content": "hi"}]}
-    raw = orjson.dumps(body)
+    raw = meteorjson.dumps(body)
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": raw, "more_body": False}
@@ -98,6 +101,43 @@ def test_latest_alias_request_is_served_as_the_versioned_models(
     entries: tuple[tuple[str, str], ...], requested: str, expected: tuple[str, ...]
 ) -> None:
     assert latest_alias_versioned_models(requested, _router(*entries)) == expected
+
+
+def _router_aliasing(alias: str, target: str | RouterModelGroupAliasItem = "ours") -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "ours", "litellm_params": {"model": "openai/gpt-x", "api_key": "k"}},
+            {"model_name": "pinned", "litellm_params": {"model": VERSIONED, "api_key": "k"}},
+        ],
+        model_group_alias={alias: target},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["ours", {"model": "ours", "hidden": True}], ids=["plain", "hidden item"])
+@pytest.mark.parametrize("alias", [ALIAS, ALIAS.split("/", 1)[1]], ids=["provider name", "bare name"])
+async def test_a_latest_name_the_model_group_alias_maps_is_left_to_the_alias(
+    monkeypatch: pytest.MonkeyPatch, alias: str, target: str | RouterModelGroupAliasItem
+) -> None:
+    router: Final = _router_aliasing(alias, target)
+    other: Final = ALIAS if alias != ALIAS else ALIAS.split("/", 1)[1]
+    key: Final = UserAPIKeyAuth(token="t")
+    assert latest_alias_versioned_models(alias, router) == ()
+    assert await _model_auth_sees(monkeypatch, router, alias, key) == alias
+    assert await _model_auth_sees(monkeypatch, router, other, key) == expand_model_latest_alias(other)[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target", ["", {"model": "", "hidden": False}, None], ids=["blank string", "blank item", "null"]
+)
+async def test_an_empty_model_group_alias_entry_leaves_the_latest_rewrite_on(
+    monkeypatch: pytest.MonkeyPatch, target: object
+) -> None:
+    router: Final = _router(("ours", "openai/gpt-x"), ("pinned", VERSIONED))
+    _ = router.apply(ChangeSet(settings={"model_group_alias": {ALIAS: target}}))
+    assert latest_alias_versioned_models(ALIAS, router) == expand_model_latest_alias(ALIAS)[1:]
+    assert await _model_auth_sees(monkeypatch, router, ALIAS, UserAPIKeyAuth(token="t")) == VERSIONED
 
 
 @pytest.mark.asyncio
@@ -185,7 +225,7 @@ async def test_a_latest_alias_in_a_google_native_url_is_authorized_and_served_as
 ) -> None:
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _router(("flash-latest", ALIAS), ("a", VERSIONED)))
     body: dict[str, object] = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}
-    raw = orjson.dumps(body)
+    raw = meteorjson.dumps(body)
 
     async def receive() -> dict[str, object]:
         return {"type": "http.request", "body": raw, "more_body": False}

@@ -30,11 +30,6 @@ class JavelinPromptInjectionResults(TypedDict):
     reject_prompt: str
 
 
-class JavelinPromptInjectionAssessment(TypedDict):
-    results: JavelinPromptInjectionResults
-    request_reject: bool
-
-
 class JavelinTrustSafetyCategories(TypedDict):
     violence: bool
     weapons: bool
@@ -58,28 +53,9 @@ class JavelinTrustSafetyResults(TypedDict):
     category_scores: JavelinTrustSafetyCategoryScores
 
 
-class JavelinTrustSafetyAssessment(TypedDict):
-    results: JavelinTrustSafetyResults
-    request_reject: bool
-
-
 class JavelinLanguageDetectionResults(TypedDict):
     lang: str
     prob: float
-
-
-class JavelinLanguageDetectionAssessment(TypedDict):
-    results: JavelinLanguageDetectionResults
-    request_reject: bool
-
-
-class JavelinGuardResponse(TypedDict):
-    assessments: list[
-        dict[
-            str,
-            JavelinPromptInjectionAssessment | JavelinTrustSafetyAssessment | JavelinLanguageDetectionAssessment,
-        ]
-    ]
 
 
 class JavelinGuardrailConfigModel(GuardrailConfigModel):

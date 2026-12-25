@@ -15,6 +15,7 @@ from redis import Redis
 from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.redis.stores.spend_counters import team_member_counter
 
 
 def _python_isoformat(value: datetime) -> str:
@@ -278,14 +279,22 @@ def test_member_added_without_any_budget_is_charged_on_its_membership_row(gatewa
 
 
 @pytest.mark.covers("spend.team_member.stale_low_redis_counter_still_blocks_member_over_budget")
-def test_member_over_budget_is_blocked_when_redis_counter_reads_stale_low(gateway: Gateway, peer: Gateway) -> None:
+@pytest.mark.parametrize("team_id_prefix", [None, "idp-group:"], ids=["generated_team_id", "colon_team_id"])
+@pytest.mark.parametrize("stale_counter", ["0.01", None], ids=["low", "evicted"])
+def test_member_over_budget_is_blocked_when_redis_counter_reads_stale_low(
+    gateway: Gateway, peer: Gateway, team_id_prefix: str | None, stale_counter: str | None
+) -> None:
     with (
         gateway.scenario() as scenario,
         httpx.Client(base_url=gateway.upstream_url, timeout=5, trust_env=False) as upstream,
         Redis(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"])) as cache,
     ):
         model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
-        team: Final = scenario.team(models=[model])
+        team: Final = (
+            scenario.team(models=[model])
+            if team_id_prefix is None
+            else scenario.team(models=[model], team_id=f"{team_id_prefix}{uuid.uuid4().hex}")
+        )
         user: Final = scenario.user()
         added: Final = gateway.request(
             "POST",
@@ -303,10 +312,13 @@ def test_member_over_budget_is_blocked_when_redis_counter_reads_stale_low(gatewa
             seconds=70,
         )
         assert float(charged[0]["spend"]) == pytest.approx(0.06)
-        counter_key: Final = f"spend:team_member:{user}:{team}"
+        counter_key: Final = team_member_counter(user, team)
         counted: Final = eventually(lambda: cache.get(counter_key), lambda value: value is not None, seconds=10)
         assert float(counted) == pytest.approx(0.06), counted
-        cache.set(counter_key, "0.01")
+        if stale_counter is None:
+            cache.delete(counter_key)
+        else:
+            cache.set(counter_key, stale_counter)
         upstream.delete("/__observations").raise_for_status()
         denied: Final = peer.request(
             "POST",

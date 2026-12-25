@@ -129,6 +129,7 @@ pub fn context() -> RequestContext {
         secret_fields: Vec::new(),
         api_key: None,
         host_transport: false,
+        prompt_cache: Default::default(),
     }
 }
 
@@ -580,6 +581,17 @@ pub struct StreamingHead {
     drain: Option<DetachedDrain>,
 }
 
+pub fn streaming_head(drain: bool) -> StreamingHead {
+    StreamingHead {
+        headers: Vec::new(),
+        tail: None,
+        drain: drain.then_some(DetachedDrain {
+            timeout: std::time::Duration::from_secs(5),
+            limit: 4,
+        }),
+    }
+}
+
 pub struct StreamingBinding;
 
 impl PythonBinding for StreamingBinding {
@@ -640,6 +652,64 @@ impl PythonOwned for StreamingBinding {
     }
 }
 
+pub struct PipedStreamingBinding;
+
+impl PythonBinding for PipedStreamingBinding {
+    type Protocol = Streaming;
+    type Failure = Classified;
+    type Decoded = ();
+
+    fn decode_request(
+        &mut self,
+        py: Python<'_>,
+        arguments: &Bound<'_, PyDict>,
+    ) -> Result<(), InvokeError<Error>> {
+        StreamingBinding.decode_request(py, arguments)
+    }
+
+    fn encode_stream_head(&mut self, py: Python<'_>, head: StreamingHead) -> PyResult<Py<PyAny>> {
+        StreamingBinding.encode_stream_head(py, head)
+    }
+
+    fn encode_chunk(&mut self, py: Python<'_>, chunk: &'static str) -> PyResult<Py<PyAny>> {
+        StreamingBinding.encode_chunk(py, chunk)
+    }
+
+    fn chunk_bytes(&self) -> Option<fn(&&'static str) -> bytes::Bytes> {
+        Some(|chunk| bytes::Bytes::from_static(chunk.as_bytes()))
+    }
+
+    fn encode_response(&mut self, py: Python<'_>, response: ()) -> PyResult<Py<PyAny>> {
+        StreamingBinding.encode_response(py, response)
+    }
+
+    fn map_error(&self, py: Python<'_>, error: Error) -> PyResult<Classified> {
+        StreamingBinding.map_error(py, error)
+    }
+
+    fn host_error(error: &PyErr) -> Error {
+        StreamingBinding::host_error(error)
+    }
+}
+
+impl PythonHostCalls<Streaming> for PipedStreamingBinding {
+    fn handle_host_call(
+        &mut self,
+        _: Python<'_>,
+        op: std::convert::Infallible,
+    ) -> Result<(), InvokeError<Error>> {
+        match op {}
+    }
+}
+
+impl PythonOwned for PipedStreamingBinding {
+    fn close(&mut self, _: Python<'_>) {}
+
+    fn traverse(&self, _: &PyVisit<'_>) -> Result<(), PyTraverseError> {
+        Ok(())
+    }
+}
+
 pub fn streaming_machine() -> impl FnOnce(()) -> HostedMachine<Streaming> + Send + Sync {
     move |()| {
         hosted_call((), None, |(), _, _, _observations| async {
@@ -685,6 +755,14 @@ pub fn draining_streaming_machine(
     delay: std::time::Duration,
     fails: bool,
 ) -> impl FnOnce(()) -> HostedMachine<Streaming> + Send + Sync {
+    draining_streaming_machine_with_limit(drain.then_some(4), delay, fails)
+}
+
+pub fn draining_streaming_machine_with_limit(
+    drain_limit: Option<usize>,
+    delay: std::time::Duration,
+    fails: bool,
+) -> impl FnOnce(()) -> HostedMachine<Streaming> + Send + Sync {
     move |()| {
         hosted_call((), None, move |(), _, _, _observations| async move {
             let second = futures_util::stream::once(async move {
@@ -697,9 +775,9 @@ pub fn draining_streaming_machine(
                 head: StreamingHead {
                     headers: Vec::new(),
                     tail: None,
-                    drain: drain.then_some(DetachedDrain {
+                    drain: drain_limit.map(|limit| DetachedDrain {
                         timeout: std::time::Duration::from_secs(5),
-                        limit: 4,
+                        limit,
                     }),
                 },
                 chunks: Box::pin(

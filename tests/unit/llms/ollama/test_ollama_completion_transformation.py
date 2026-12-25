@@ -861,14 +861,16 @@ def test_transform_request_sends_png_and_jpeg_images_without_pillow(
     assert data["images"] == [image_base64]
 
 
-def test_transform_request_without_pillow_says_how_to_convert_other_image_formats(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("image_format", ["GIF", "WEBP", "BMP"])
+def test_transform_request_sends_other_image_formats_as_received_without_pillow(
+    image_format: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    gif_base64 = _image_base64("GIF")
+    image_base64: Final = _image_base64(image_format)
     monkeypatch.setitem(sys.modules, "PIL", None)
 
-    with pytest.raises(Exception, match="pip install Pillow"):
-        _transform_image_request(gif_base64, "gif")
+    data: Final = _transform_image_request(image_base64, image_format.lower())
+
+    assert data["images"] == [image_base64]
 
 
 def test_transform_request_reencodes_other_image_formats_as_jpeg() -> None:
@@ -992,6 +994,32 @@ def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str):
         )
         == "http://gateway.example.com/ollama/api/generate"
     )
+
+
+@pytest.mark.parametrize(
+    "sampling_params",
+    [
+        {"frequency_penalty": 0},
+        {"presence_penalty": 0},
+        {"presence_penalty": 0.5},
+        {"frequency_penalty": 0.5, "presence_penalty": 0.2, "repeat_penalty": 1.3},
+    ],
+)
+def test_penalties_reach_ollama_generate_under_their_own_names(sampling_params: dict[str, float]):
+    optional_params: Final = litellm.utils.get_optional_params(
+        model="test-model",
+        custom_llm_provider="ollama",
+        **sampling_params,
+    )
+    request: Final = OllamaConfig().transform_request(
+        model="test-model",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["options"] == sampling_params
 
 
 _DEEPWIKI_MCP_TOOL: Final = {
@@ -1143,3 +1171,67 @@ def test_ollama_drop_params_sends_the_text_without_the_audio(
 
     assert json.loads(route.calls.last.request.content)["prompt"] == "### User:\nWhat does the audio say?\n\n"
     assert response.choices[0].message.content == "Sunny"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_ollama_generate_prices_cached_prompt_tokens_at_the_cached_rate(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    done: Final = {
+        "model": "glm-5.4",
+        "response": "" if stream else "Driving nails.",
+        "done": True,
+        "prompt_eval_count": 5928,
+        "prompt_eval_cached_count": 5888,
+        "eval_count": 22,
+    }
+    respx_mock.post("http://ollama.test:11434/api/generate").respond(
+        content=json.dumps(done) + "\n", headers={"Content-Type": "application/x-ndjson"}
+    )
+    response: Final = litellm.completion(
+        model="ollama/glm-5.4",
+        messages=[{"role": "user", "content": "What is a hammer for?"}],
+        api_base="http://ollama.test:11434",
+        stream=stream,
+    )
+    completed: Final = litellm.stream_chunk_builder(list(response)) if stream else response
+    rates: Final = litellm.model_cost["ollama/glm-5.4"]
+
+    assert completed.usage.prompt_tokens == 5928
+    assert completed.usage.prompt_tokens_details.cached_tokens == 5888
+    assert litellm.completion_cost(completion_response=completed) == pytest.approx(
+        40 * rates["input_cost_per_token"]
+        + 5888 * rates["cache_read_input_token_cost"]
+        + 22 * rates["output_cost_per_token"]
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("prompt_eval_count", "reported", "expected"), [(100, 900, 100), (100, True, None), (0, 900, None)]
+)
+def test_ollama_generate_never_reports_more_cached_prompt_tokens_than_prompt_tokens(
+    respx_mock: respx.MockRouter, stream: bool, prompt_eval_count: int, reported: object, expected: int | None
+) -> None:
+    done: Final = {
+        "model": "glm-5.4",
+        "response": "" if stream else "Driving nails.",
+        "done": True,
+        "prompt_eval_count": prompt_eval_count,
+        "prompt_eval_cached_count": reported,
+        "eval_count": 10,
+    }
+    respx_mock.post("http://ollama.test:11434/api/generate").respond(
+        content=json.dumps(done) + "\n", headers={"Content-Type": "application/x-ndjson"}
+    )
+    response: Final = litellm.completion(
+        model="ollama/glm-5.4",
+        messages=[{"role": "user", "content": "What is a hammer for?"}],
+        api_base="http://ollama.test:11434",
+        stream=stream,
+    )
+    completed: Final = litellm.stream_chunk_builder(list(response)) if stream else response
+    details: Final = completed.usage.prompt_tokens_details
+
+    assert completed.usage.prompt_tokens == prompt_eval_count
+    assert (details.cached_tokens if details is not None else None) == expected

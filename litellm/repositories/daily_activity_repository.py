@@ -453,11 +453,18 @@ class DailyActivityRepository:
                 return DailyReportSnapshot(groups, entities, None)
 
     async def aggregated(
-        self, scope: DailyActivityScope, *, include_entity_breakdown: bool, api_key_limit: int
+        self,
+        scope: DailyActivityScope,
+        *,
+        include_entity_breakdown: bool,
+        api_key_limit: int,
+        page_dates: tuple[str, str] | None = None,
     ) -> AggregatedRows:
-        grouping_query: Final = build_aggregated_sql(scope, api_key_limit=api_key_limit)
+        grouping_query: Final = build_aggregated_sql(scope, api_key_limit=api_key_limit, page_dates=page_dates)
         entity_query: Final = (
-            build_entity_rollup_sql(scope, api_key_limit=api_key_limit) if include_entity_breakdown else None
+            build_entity_rollup_sql(scope, api_key_limit=api_key_limit, page_dates=page_dates)
+            if include_entity_breakdown
+            else None
         )
         grouping_result, entity_result = await asyncio.gather(
             self._query(grouping_query),

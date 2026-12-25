@@ -2449,6 +2449,71 @@ class TestEnableAnthropicPromptCaching:
         assert self._points(model=qualified, provider=None) == []
         assert AnthropicCacheControlHook.messages_with_default_injections(self.MESSAGES, [qualified]) == self.MESSAGES
 
+    @pytest.mark.parametrize(
+        ("model_info", "expected_indexes"),
+        [
+            pytest.param({"base_model": "anthropic.claude-qa-cached"}, [None, -1], id="claude-base-model-that-caches"),
+            pytest.param(
+                {"base_model": "anthropic.claude-qa-uncached", "supports_prompt_caching": True},
+                [None, -1],
+                id="claude-base-model-declared-caching",
+            ),
+            pytest.param({"base_model": "anthropic.claude-qa-uncached"}, [], id="claude-base-model-without-caching"),
+            pytest.param(
+                {"base_model": "anthropic.claude-qa-cached", "supports_prompt_caching": False},
+                [],
+                id="claude-base-model-declared-not-caching",
+            ),
+            pytest.param({"base_model": "amazon.nova-qa-cached"}, [], id="non-claude-base-model"),
+            pytest.param({"supports_prompt_caching": True}, [], id="no-base-model"),
+        ],
+    )
+    @pytest.mark.parametrize("infer_provider", [False, True])
+    def test_bedrock_application_inference_profile_is_identified_by_its_base_model(
+        self, monkeypatch, local_model_cost_map, model_info, expected_indexes, infer_provider
+    ):
+        for name, cached in (
+            ("anthropic.claude-qa-cached", True),
+            ("anthropic.claude-qa-uncached", False),
+            ("amazon.nova-qa-cached", True),
+        ):
+            monkeypatch.setitem(
+                litellm.model_cost,
+                name,
+                {"litellm_provider": "bedrock", "mode": "chat", "supports_prompt_caching": cached},
+            )
+        monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", True)
+        profile = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/opaque"
+
+        points = AnthropicCacheControlHook.get_default_injection_points(
+            messages=copy.deepcopy(self.MESSAGES),
+            system=None,
+            model=f"bedrock/{profile}" if infer_provider else profile,
+            custom_llm_provider=None if infer_provider else "bedrock",
+            model_info=model_info,
+        )
+
+        assert [point["index"] for point in points] == expected_indexes, points
+
+    @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai", "azure_ai"])
+    def test_base_model_does_not_turn_on_auto_caching_outside_bedrock(self, monkeypatch, local_model_cost_map, provider):
+        monkeypatch.setitem(
+            litellm.model_cost,
+            "claude-qa-cached",
+            {"litellm_provider": provider, "mode": "chat", "supports_prompt_caching": True},
+        )
+        monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", True)
+
+        points = AnthropicCacheControlHook.get_default_injection_points(
+            messages=copy.deepcopy(self.MESSAGES),
+            system=None,
+            model="opaque-deployment",
+            custom_llm_provider=provider,
+            model_info={"base_model": "claude-qa-cached"},
+        )
+
+        assert points == []
+
     @pytest.mark.parametrize("provider", ["vertex_ai", "azure_ai"])
     @pytest.mark.parametrize("client_control", ["none", "message", "system", "tool", "function", "top_level"])
     @pytest.mark.parametrize("envelope", ["request", "extra_body"])

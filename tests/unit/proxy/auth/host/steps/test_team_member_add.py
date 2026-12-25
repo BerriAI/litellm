@@ -4,12 +4,15 @@ import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
 
+from litellm.proxy.auth.auth_checks import get_team_object
 from litellm.proxy.auth.host.steps.team_member_add import add_team_member
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.utils import ProxyLogging
 from litellm.redis.stores.auth_cache import AuthObject
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
@@ -58,6 +61,36 @@ async def test_a_user_is_added_through_the_repository_and_the_rows_the_add_chang
         *(None for _ in changed),
         {"cached": "bystander"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_the_team_a_member_was_just_added_to_stays_readable_for_auth_while_the_replica_lags(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    rust_auth_stores.team.writer = {"team-a": TEAM}
+
+    async def commit_the_roster_once_added() -> None:
+        if rust_auth_stores.team_membership.adds:
+            rust_auth_stores.team.writer = {
+                "team-a": {
+                    **TEAM,
+                    "members_with_roles": [*TEAM["members_with_roles"], {"user_id": "new", "role": "user"}],
+                }
+            }
+
+    rust_auth_stores.team.during_writer_read = commit_the_roster_once_added
+    cache: Final = UserApiKeyCache()
+
+    await _add(cache)
+
+    team: Final = await get_team_object(
+        team_id="team-a",
+        prisma_client=MagicMock(db=RoutingPrismaWrapper(writer=MagicMock(), reader=MagicMock())),
+        user_api_key_cache=cache,
+        for_auth=True,
+        auth_user_id="new",
+    )
+    assert (team.team_id, [member.user_id for member in team.members_with_roles]) == ("team-a", ["new"])
 
 
 @pytest.mark.asyncio
