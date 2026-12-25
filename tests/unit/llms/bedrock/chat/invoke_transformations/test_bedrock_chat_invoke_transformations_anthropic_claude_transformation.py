@@ -2597,11 +2597,18 @@ def _with_guarded_parts_as_plain_text(messages: tuple[dict, ...]) -> list[dict]:
     ]
 
 
+_GUARDED_TEXT_ROUTES: Final = (
+    pytest.param(AmazonAnthropicClaudeConfig, "us.anthropic.claude-haiku-4-5-20251001-v1:0", id="invoke"),
+    pytest.param(AmazonMantleConfig, "anthropic.claude-haiku-4-5", id="mantle"),
+)
+
+
+@pytest.mark.parametrize(("config_class", "model"), _GUARDED_TEXT_ROUTES)
 @pytest.mark.parametrize("messages", _GUARDED_TEXT_CONVERSATIONS.values(), ids=_GUARDED_TEXT_CONVERSATIONS.keys())
-def test_bedrock_invoke_claude_sends_a_guarded_text_part_as_the_text_part_it_carries(messages):
+def test_bedrock_invoke_claude_sends_a_guarded_text_part_as_the_text_part_it_carries(config_class, model, messages):
     def transformed(request_messages: list[dict]) -> dict[str, object]:
-        return AmazonAnthropicClaudeConfig().transform_request(
-            model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        return config_class().transform_request(
+            model=model,
             messages=copy.deepcopy(request_messages),
             optional_params={},
             litellm_params={},
@@ -2614,11 +2621,12 @@ def test_bedrock_invoke_claude_sends_a_guarded_text_part_as_the_text_part_it_car
     assert "guarded_text" not in json.dumps(guarded)
 
 
+@pytest.mark.parametrize(("config_class", "model"), _GUARDED_TEXT_ROUTES)
 @pytest.mark.parametrize("text", [5, None, ["I pick banana."]])
-def test_bedrock_invoke_claude_answers_400_for_a_guarded_text_part_whose_text_is_not_a_string(text):
+def test_bedrock_invoke_claude_answers_400_for_a_guarded_text_part_whose_text_is_not_a_string(config_class, model, text):
     with pytest.raises(litellm.BadRequestError, match="string `text` in every guarded_text part"):
-        AmazonAnthropicClaudeConfig().transform_request(
-            model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        config_class().transform_request(
+            model=model,
             messages=[
                 {"role": "user", "content": "Pick a fruit."},
                 {"role": "assistant", "content": [{"type": "guarded_text", "text": text}]},

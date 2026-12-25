@@ -274,7 +274,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
     ) -> dict[str, object]:
         _anthropic_request: Final = self._build_bedrock_anthropic_request_base(
             model=model,
-            messages=[_with_guarded_parts_as_text(message, model) for message in messages],
+            messages=messages,
             optional_params=optional_params,
             litellm_params=litellm_params,
             headers=headers,
@@ -404,7 +404,7 @@ class AmazonAnthropicClaudeConfig(AmazonInvokeConfig, AnthropicConfig):
         anthropic_request: Final = AnthropicConfig.transform_request(
             self,
             model=model,
-            messages=messages,
+            messages=[_with_guarded_parts_as_text(message, model) for message in messages],
             optional_params=request_params,
             litellm_params=litellm_params,
             headers=headers,
