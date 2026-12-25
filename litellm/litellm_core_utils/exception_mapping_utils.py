@@ -2974,6 +2974,14 @@ def _is_guardrail_block(original_exception: Exception) -> bool:
     return is_guardrail_intervention(original_exception)
 
 
+def _has_request(exception: object) -> bool:
+    """An httpx error with no request attached raises RuntimeError on `.request`, not AttributeError."""
+    try:
+        return hasattr(exception, "request")
+    except RuntimeError:
+        return False
+
+
 def _carry_source_details(source: BaseException, mapped: Exception, custom_llm_provider: str | None) -> None:
     carry_agentic_followup_mark(source=source, mapped=mapped)
     _ = with_provider_reply(mapped, getattr(source, "response", None))
@@ -3315,7 +3323,7 @@ def exception_type(
                 exception_provider=exception_provider,
                 extra_information=extra_information,
             )
-            if hasattr(original_exception, "request"):
+            if _has_request(original_exception):
                 raise APIConnectionError(
                     message=f"{exception_provider} - {error_str}",
                     llm_provider=custom_llm_provider,
