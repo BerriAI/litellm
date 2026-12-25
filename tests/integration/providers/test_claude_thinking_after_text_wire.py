@@ -138,7 +138,10 @@ def _responses_follow_up(
     assert [item["type"] for item in output] == ["reasoning", "message", "reasoning", "message", "function_call"], (
         output
     )
-    assert "text_offset" not in json.dumps(output), output
+    assert [json.loads(item["encrypted_content"]) for item in output if item["type"] == "reasoning"] == [
+        [_WRITTEN[0]],
+        [{**_WRITTEN[2], "text_offset": 0}],
+    ], output
     result: Final[dict[str, JsonValue]] = {"type": "function_call_output", "call_id": _CALL_ID, "output": "42 units"}
     return {**common, "input": [user, *output, result], "tools": [tool]}
 

@@ -138,16 +138,6 @@ class ContainerCreateOptionalRequestParams(TypedDict, total=False):
     extra_body: dict[str, str] | None
 
 
-class ContainerCreateRequestParams(ContainerCreateOptionalRequestParams, total=False):
-    """
-    TypedDict for request parameters supported by OpenAI's container creation API.
-
-    Params here: https://platform.openai.com/docs/api-reference/containers/create
-    """
-
-    name: str
-
-
 class ContainerListOptionalRequestParams(TypedDict, total=False):
     """
     TypedDict for Optional parameters supported by OpenAI's container list API.
