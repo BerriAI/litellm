@@ -1339,7 +1339,7 @@ def _mappings_in(value: object) -> tuple[Mapping[str, object], ...]:
 class _ClientDestination:
     field: str
     url: str
-    model_group: str | None
+    in_caller_router: bool
 
 
 async def validate_client_destination_urls(
@@ -1353,29 +1353,44 @@ async def validate_client_destination_urls(
         return ()
     bodies: Final = tuple(body for body in map(_coerce_metadata_to_dict, request_bodies) if body is not None)
     route_model: Final = _model_from_route_path(route) if route is not None else None
-    destinations: Final = chain.from_iterable(_client_destinations(body, model, route_model) for body in bodies)
     urls: Final = tuple(
         dict.fromkeys(
-            (destination.field, destination.url)
-            for destination in destinations
-            if not _api_base_pinned_by_its_deployments(destination, llm_router, team_id)
+            chain.from_iterable(
+                _unpinned_destination_urls(body, model, route_model, llm_router, team_id) for body in bodies
+            )
         )
     )
     await asyncio.gather(*(asyncio.to_thread(_reject_blocked_destination_url, field, url) for field, url in urls))
     return tuple(url for _, url in urls)
 
 
-def _client_destinations(
-    request_body: Mapping[str, object], model: str | None, route_model: str | None
-) -> Iterator[_ClientDestination]:
-    call_bodies: Final = (
-        (request_body, model or _model_name(request_body) or route_model),
-        *((target, _model_name(target)) for target in _dict_fallback_targets(request_body)),
+def _unpinned_destination_urls(
+    request_body: Mapping[str, object],
+    model: str | None,
+    route_model: str | None,
+    llm_router: Router | None,
+    team_id: str | None,
+) -> Iterator[tuple[str, str]]:
+    reachable_groups: Final = cache(
+        lambda: (
+            _resolve_opt_in_groups(
+                model or _model_name(request_body) or route_model or "",
+                (*request_fallback_model_names(request_body), *((route_model,) if route_model else ())),
+                llm_router,
+                team_id,
+            ).every
+        )
     )
-    for params, model_group in call_bodies:
-        yield from _destinations_in(params, model_group)
-        for caller_params in _caller_router_params(params):
-            yield from _destinations_in(caller_params, None)
+    for destination in _client_destinations(request_body):
+        if not _api_base_pinned_by_every_reachable_group(destination, reachable_groups, llm_router, team_id):
+            yield destination.field, destination.url
+
+
+def _client_destinations(request_body: Mapping[str, object]) -> Iterator[_ClientDestination]:
+    for call_body in (request_body, *_dict_fallback_targets(request_body)):
+        yield from _destinations_in(call_body, in_caller_router=False)
+        for caller_params in _caller_router_params(call_body):
+            yield from _destinations_in(caller_params, in_caller_router=True)
 
 
 def _caller_router_params(call_body: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
@@ -1393,21 +1408,31 @@ def _model_name(params: Mapping[str, object]) -> str | None:
     return model if isinstance(model := params.get("model"), str) and model else None
 
 
-def _destinations_in(params: Mapping[str, object], model_group: str | None) -> Iterator[_ClientDestination]:
+def _destinations_in(params: Mapping[str, object], *, in_caller_router: bool) -> Iterator[_ClientDestination]:
     for scope in (params, *_nested_configs(params)):
         for field in _DESTINATION_URL_PARAMS:
             if isinstance(url := scope.get(field), str) and url:
-                yield _ClientDestination(field, url, model_group)
+                yield _ClientDestination(field, url, in_caller_router)
 
 
-def _api_base_pinned_by_its_deployments(
-    destination: _ClientDestination, llm_router: Router | None, team_id: str | None
+def _api_base_pinned_by_every_reachable_group(
+    destination: _ClientDestination,
+    reachable_groups: Callable[[], tuple[str, ...]],
+    llm_router: Router | None,
+    team_id: str | None,
 ) -> bool:
-    if destination.field != "api_base" or destination.model_group is None or llm_router is None:
+    if destination.field != "api_base" or destination.in_caller_router or llm_router is None:
         return False
-    deployments: Final = _model_group_deployments(destination.model_group, llm_router, team_id)
+    groups: Final = reachable_groups()
+    return bool(groups) and all(
+        _every_deployment_regex_admits(group, destination.url, llm_router, team_id) for group in groups
+    )
+
+
+def _every_deployment_regex_admits(model_group: str, api_base: str, llm_router: Router, team_id: str | None) -> bool:
+    deployments: Final = _model_group_deployments(model_group, llm_router, team_id)
     return bool(deployments) and all(
-        _regex_admits_api_base(destination.url, deployment_clientside_auth_params(deployment["litellm_params"]))
+        _regex_admits_api_base(api_base, deployment_clientside_auth_params(deployment["litellm_params"]))
         for deployment in deployments
     )
 

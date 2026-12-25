@@ -3724,7 +3724,7 @@ def _byok_router(*deployment_opt_ins: list[object]) -> Router:
     [
         ({"model": "byok-group", "api_base": _PINNED_LOOPBACK}, None),
         ({"model": "byok-group", "extra_body": {"api_base": _PINNED_LOOPBACK}}, None),
-        ({"model": "gpt-4", "fallbacks": [{"model": "byok-group", "api_base": _PINNED_LOOPBACK}]}, None),
+        ({"model": "byok-group", "fallbacks": [{"model": "byok-group", "api_base": _PINNED_LOOPBACK}]}, None),
         ({"api_base": _PINNED_LOOPBACK}, "/openai/deployments/byok-group/chat/completions"),
     ],
 )
@@ -3751,6 +3751,37 @@ async def test_an_api_base_some_deployment_does_not_pin_by_regex_is_checked(
         await validate_client_destination_urls(
             {"model": "byok-group", "api_base": _PINNED_LOOPBACK}, llm_router=_byok_router(*deployment_opt_ins)
         )
+
+
+def _byok_and_plain_router(*, router_fallback: bool) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "byok-group",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "configurable_clientside_auth_params": [{"api_base": r"^http://127\.0\.0\.1:8080/v1$"}],
+                },
+            },
+            {"model_name": "plain-group", "litellm_params": {"model": "openai/gpt-4o-mini"}},
+        ],
+        fallbacks=[{"byok-group": ["plain-group"]}] if router_fallback else [],
+    )
+
+
+@pytest.mark.usefixtures("_url_validation_on")
+@pytest.mark.parametrize(
+    ("body", "router_fallback"),
+    [
+        ({"model": "byok-group", "api_base": _PINNED_LOOPBACK, "fallbacks": ["plain-group"]}, False),
+        ({"model": "byok-group", "api_base": _PINNED_LOOPBACK}, True),
+    ],
+)
+async def test_an_api_base_a_reachable_fallback_group_does_not_pin_is_checked(
+    body: dict[str, object], router_fallback: bool
+) -> None:
+    with pytest.raises(ValueError, match="is rejected by the SSRF guard"):
+        await validate_client_destination_urls(body, llm_router=_byok_and_plain_router(router_fallback=router_fallback))
 
 
 @pytest.mark.usefixtures("_url_validation_on")
