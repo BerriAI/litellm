@@ -2605,9 +2605,12 @@ async def test_lakera_error_keeps_lakeras_body_for_callbacks_that_read_the_respo
         )
 
     body: Final = raised.value.response.json()
-    assert body["error"] == "ErrInvalidToken"
-    assert body["message"] == "invalid authentication token"
-    assert uuid.UUID(body["request_id"])
+    assert body == {
+        "error": "ErrInvalidToken",
+        "message": "invalid authentication token",
+        "details": "",
+        "request_id": str(uuid.UUID(body["request_id"])),
+    }
 
 
 @pytest.mark.asyncio
