@@ -1,20 +1,23 @@
-from typing import Any, Literal
+from collections.abc import Mapping
+from typing import Literal, TypeAlias
 
-from typing_extensions import TypedDict
+from typing_extensions import ReadOnly, TypedDict
 
 
 class BedrockKBLocation(TypedDict, total=False):
     """Location information for a retrieved document."""
 
-    type: str
-    s3Location: dict | None
-    webLocation: dict | None
-    kendraDocumentLocation: dict | None
-    salesforceLocation: dict | None
-    sharePointLocation: dict | None
-    confluenceLocation: dict | None
-    customDocumentLocation: dict | None
-    sqlLocation: dict | None
+    type: ReadOnly[str]
+    s3Location: ReadOnly[Mapping[str, str] | None]
+    webLocation: ReadOnly[Mapping[str, str] | None]
+    kendraDocumentLocation: ReadOnly[Mapping[str, str] | None]
+    salesforceLocation: ReadOnly[Mapping[str, str] | None]
+    sharePointLocation: ReadOnly[Mapping[str, str] | None]
+    confluenceLocation: ReadOnly[Mapping[str, str] | None]
+    googleDriveLocation: ReadOnly[Mapping[str, str] | None]
+    oneDriveLocation: ReadOnly[Mapping[str, str] | None]
+    customDocumentLocation: ReadOnly[Mapping[str, str] | None]
+    sqlLocation: ReadOnly[Mapping[str, str] | None]
 
 
 class BedrockKBRowValue(TypedDict):
@@ -40,7 +43,7 @@ class BedrockKBRetrievalResult(TypedDict, total=False):
     content: BedrockKBContent | None
     location: BedrockKBLocation | None
     score: float | None
-    metadata: dict[str, Any] | None
+    metadata: dict[str, object] | None
 
 
 class BedrockKBResponse(TypedDict, total=False):
@@ -70,38 +73,20 @@ class BedrockKBImplicitFilterConfiguration(TypedDict, total=False):
     metadataAttributes: list[BedrockKBMetadataAttribute] | None
     modelArn: str | None
 
-
-class BedrockKBSelectiveModeConfiguration(TypedDict, total=False):
-    """Configuration for selective mode in reranking."""
-
     # This can be expanded based on actual requirements
-
-
-class BedrockKBMetadataConfiguration(TypedDict, total=False):
-    """Metadata configuration for reranking."""
-
-    selectionMode: str | None
-    selectiveModeConfiguration: BedrockKBSelectiveModeConfiguration | None
-
-
-class BedrockKBModelConfiguration(TypedDict, total=False):
-    """Model configuration for reranking."""
-
-    additionalModelRequestFields: dict[str, Any] | None
-    modelArn: str | None
 
 
 class BedrockKBRerankingConfiguration(TypedDict, total=False):
     """Configuration for reranking in vector search."""
 
-    bedrockRerankingConfiguration: dict[str, Any] | None  # This could be further typed if needed
+    bedrockRerankingConfiguration: dict[str, object] | None  # This could be further typed if needed
     type: str | None
 
 
 class BedrockKBVectorSearchConfiguration(TypedDict, total=False):
     """Configuration for vector search."""
 
-    filter: dict[str, Any] | None
+    filter: dict[str, object] | None
     implicitFilterConfiguration: BedrockKBImplicitFilterConfiguration | None
     numberOfResults: int | None
     overrideSearchType: str | None
@@ -114,26 +99,24 @@ class BedrockKBRetrievalConfiguration(TypedDict, total=False):
     vectorSearchConfiguration: BedrockKBVectorSearchConfiguration | None
 
 
+BedrockKBImageFormat: TypeAlias = Literal["png", "jpeg", "gif", "webp"]
+
+
+class BedrockKBInputImage(TypedDict):
+    format: ReadOnly[BedrockKBImageFormat]
+    inlineContent: ReadOnly[str]
+
+
 class BedrockKBRetrievalQuery(TypedDict, total=False):
     """Query structure for retrieval."""
 
     text: str | None
+    type: ReadOnly[Literal["TEXT", "IMAGE"]]
+    image: ReadOnly[BedrockKBInputImage]
 
 
-class BedrockKBGuardrailConfiguration(TypedDict, total=False):
-    """Configuration for guardrails."""
-
-    guardrailId: str | None
-    guardrailVersion: str | None
-
-
-class BedrockKBRequest(TypedDict, total=False):
-    """Complete request structure for Bedrock Knowledge Base retrieval."""
-
-    guardrailConfiguration: BedrockKBGuardrailConfiguration | None
-    nextToken: str | None
-    retrievalConfiguration: BedrockKBRetrievalConfiguration | None
-    retrievalQuery: BedrockKBRetrievalQuery
+class BedrockKBUserContext(TypedDict):
+    userId: ReadOnly[str]
 
 
 #########################################################################

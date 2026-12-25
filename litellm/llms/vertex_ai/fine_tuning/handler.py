@@ -1,10 +1,11 @@
 import json
 import traceback
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping
 from datetime import datetime
-from typing import Any, Final, Literal
+from typing import Final, Literal
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -22,6 +23,13 @@ from litellm.types.llms.vertex_ai import (
     ResponseTuningJob,
 )
 from litellm.types.utils import LiteLLMFineTuningJob
+
+_JSON_VALUE: Final = TypeAdapter(object)
+
+
+def _response_tuning_job(response: httpx.Response) -> ResponseTuningJob:
+    tuning_job: Final[ResponseTuningJob] = response.json()
+    return ResponseTuningJob(**tuning_job)
 
 
 class VertexFineTuningAPI(VertexLLM):
@@ -51,7 +59,7 @@ class VertexFineTuningAPI(VertexLLM):
         self,
         create_fine_tuning_job_data: FineTuningJobCreate,
         original_hyperparameters: dict = {},
-        kwargs: dict | None = None,
+        kwargs: Mapping[str, object] | None = None,
     ) -> FineTuneJobCreate:
         """
         convert request from OpenAI format to Vertex format
@@ -87,7 +95,7 @@ class VertexFineTuningAPI(VertexLLM):
         self,
         create_fine_tuning_job_data: FineTuningJobCreate,
         original_hyperparameters: dict = {},
-        kwargs: dict | None = None,
+        kwargs: Mapping[str, object] | None = None,
     ) -> FineTuneHyperparameters:
         _oai_hyperparameters: Final = create_fine_tuning_job_data.hyperparameters
         _vertex_hyperparameters: Final = FineTuneHyperparameters()
@@ -158,7 +166,7 @@ class VertexFineTuningAPI(VertexLLM):
     async def acreate_fine_tuning_job(
         self,
         fine_tuning_url: str,
-        headers: dict,
+        headers: Mapping[str, object],
         request_data: FineTuneJobCreate,
     ):
         try:
@@ -180,11 +188,11 @@ class VertexFineTuningAPI(VertexLLM):
                     f"Error creating fine tuning job. Status code: {response.status_code}. Response: {response.text}"
                 )
 
-            verbose_logger.debug("got response from creating fine tuning job: %s", response.json())
-
-            vertex_response: Final = ResponseTuningJob(
-                **response.json(),
+            verbose_logger.debug(
+                "got response from creating fine tuning job: %s", _JSON_VALUE.validate_python(response.json())
             )
+
+            vertex_response: Final = _response_tuning_job(response)
 
             verbose_logger.debug("vertex_response %s", vertex_response)
             open_ai_response: Final = self.convert_vertex_response_to_open_ai_response(vertex_response)
@@ -205,9 +213,9 @@ class VertexFineTuningAPI(VertexLLM):
         vertex_credentials: VERTEX_CREDENTIALS_TYPES | None,
         api_base: str | None,
         timeout: float | httpx.Timeout,
-        kwargs: dict | None = None,
+        kwargs: Mapping[str, object] | None = None,
         original_hyperparameters: dict | None = {},
-    ) -> LiteLLMFineTuningJob | Coroutine[Any, Any, LiteLLMFineTuningJob]:
+    ) -> LiteLLMFineTuningJob | Coroutine[object, object, LiteLLMFineTuningJob]:
         verbose_logger.debug("creating fine tuning job, args= %s", create_fine_tuning_job_data)
         _auth_header, vertex_project = self._ensure_access_token(
             credentials=vertex_credentials,
@@ -264,82 +272,11 @@ class VertexFineTuningAPI(VertexLLM):
                 f"Error creating fine tuning job. Status code: {response.status_code}. Response: {response.text}"
             )
 
-        verbose_logger.debug("got response from creating fine tuning job: %s", response.json())
-        vertex_response: Final = ResponseTuningJob(
-            **response.json(),
+        verbose_logger.debug(
+            "got response from creating fine tuning job: %s", _JSON_VALUE.validate_python(response.json())
         )
+        vertex_response: Final = _response_tuning_job(response)
 
         verbose_logger.debug("vertex_response %s", vertex_response)
         open_ai_response: Final = self.convert_vertex_response_to_open_ai_response(vertex_response)
         return open_ai_response
-
-    async def pass_through_vertex_ai_POST_request(
-        self,
-        request_data: dict,
-        vertex_project: str,
-        vertex_location: str,
-        vertex_credentials: str,
-        request_route: str,
-    ):
-        _auth_header, vertex_project = await self._ensure_access_token_async(
-            credentials=vertex_credentials,
-            project_id=vertex_project,
-            custom_llm_provider="vertex_ai_beta",
-        )
-        auth_header, _ = self._get_token_and_url(
-            model="",
-            auth_header=_auth_header,
-            gemini_api_key=None,
-            vertex_credentials=vertex_credentials,
-            vertex_project=vertex_project,
-            vertex_location=vertex_location,
-            stream=False,
-            custom_llm_provider="vertex_ai_beta",
-            api_base="",
-        )
-
-        headers: Final = {
-            "Authorization": f"Bearer {auth_header}",
-            "Content-Type": "application/json",
-        }
-
-        base_url: Final = get_vertex_base_url(vertex_location)
-
-        url = None
-        if request_route == "/tuningJobs":
-            url = f"{base_url}/v1/projects/{vertex_project}/locations/{vertex_location}/tuningJobs"
-        elif "/tuningJobs/" in request_route and "cancel" in request_route:
-            url = f"{base_url}/v1/projects/{vertex_project}/locations/{vertex_location}/tuningJobs{request_route}"
-        elif (
-            "generateContent" in request_route
-            or "predict" in request_route
-            or "/batchPredictionJobs" in request_route
-            or "countTokens" in request_route
-        ):
-            url = f"{base_url}/v1/projects/{vertex_project}/locations/{vertex_location}{request_route}"
-        elif "cachedContents" in request_route:
-            _model: Final = request_data.get("model")
-            if _model is not None and "/publishers/google/models/" not in _model:
-                request_data["model"] = (
-                    f"projects/{vertex_project}/locations/{vertex_location}/publishers/google/models/{_model}"
-                )
-
-            url = f"{base_url}/v1beta1/projects/{vertex_project}/locations/{vertex_location}{request_route}"
-        else:
-            raise ValueError(f"Unsupported Vertex AI request route: {request_route}")
-        if self.async_handler is None:
-            raise ValueError("VertexAI Fine Tuning - async_handler is not initialized")
-
-        response: Final = await self.async_handler.post(
-            headers=headers,
-            url=url,
-            json=request_data,
-        )
-
-        if response.status_code != 200:
-            raise Exception(
-                f"Error creating fine tuning job. Status code: {response.status_code}. Response: {response.text}"
-            )
-
-        response_json: Final = response.json()
-        return response_json

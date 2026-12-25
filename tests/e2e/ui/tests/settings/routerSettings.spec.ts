@@ -8,7 +8,7 @@ import { openPlayground, selectModel, sendMessage } from "../../helpers/playgrou
 // Type-only import of the OpenAPI-generated backend schema, erased at runtime by
 // esbuild. It types the round-trips below so mistakes surface in the editor; the live
 // test against the real proxy is what actually enforces the contract.
-import type { components } from "../../../../../ui/litellm-dashboard/src/lib/http/schema";
+import type { components } from "../../../../../litellm/ui/litellm-dashboard/src/lib/http/schema";
 
 // These tests mutate the proxy's shared router_settings, and the Loadbalancing save
 // echoes the whole settings object, so they must not run concurrently.
@@ -117,6 +117,102 @@ const ADMIN_AUTH = {
   Authorization: `Bearer ${users[Role.ProxyAdmin].password}`,
 };
 
+test.describe("Router Settings - Request contracts", () => {
+  test.use({ storageState: ADMIN_STORAGE_PATH });
+
+  test("saves only the explicit model retry override and leaves the global policy null", async ({ page, request }) => {
+    const config = await request.get("/get/config/callbacks", { headers: ADMIN_AUTH });
+    expect(config.ok()).toBe(true);
+    const { router_settings: router } = (await config.json()) as ConfigYAML;
+    const originalOverrides = router?.model_group_retry_policy ?? {};
+    await page.route("**/get/config/callbacks", async (route) => {
+      const response = await route.fetch();
+      if (!response.ok()) return route.fulfill({ response });
+      const data = (await response.json()) as ConfigYAML;
+      return route.fulfill({
+        response,
+        json: {
+          ...data,
+          router_settings: { ...data.router_settings, retry_policy: null, model_group_retry_policy: null },
+        },
+      });
+    });
+
+    try {
+      await page.goto("/ui/models-and-endpoints?tab=retry-settings");
+      const scope = page.getByRole("combobox", { name: "Retry Policy Scope:" });
+      await scope.click();
+      const option = page.getByRole("option").filter({ hasNotText: "Global Default" }).first();
+      const model = (await option.innerText()).trim();
+      await option.click();
+
+      const count = page.getByRole("spinbutton", { name: "BadRequestError (400) retry count", exact: true });
+      await expect(count).toHaveValue("");
+      await count.fill("0");
+      const saved = page.waitForResponse(
+        (response) => new URL(response.url()).pathname.endsWith("/config/update") && response.request().method() === "POST",
+      );
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      const response = await saved;
+      expect(response.request().postDataJSON()).toEqual({
+        router_settings: { retry_policy: null, model_group_retry_policy: { [model]: { BadRequestErrorRetries: 0 } } },
+      });
+      expect(response.status()).toBe(200);
+      await expect(page.getByText("Retry settings saved successfully", { exact: true })).toBeVisible();
+    } finally {
+      await patchRouterSettings(request, { model_group_retry_policy: originalOverrides });
+    }
+  });
+
+  test("clearing a General settings list deletes the configured field", async ({ page, request }) => {
+    const field = { config_type: "general_settings", field_name: "allowed_file_extensions" };
+    const config = await request.get("/config/list", {
+      headers: ADMIN_AUTH,
+      params: { config_type: field.config_type },
+    });
+    expect(config.ok()).toBe(true);
+    const rows = (await config.json()) as { field_name: string; field_value: unknown; stored_in_db: boolean | null }[];
+    const original = rows.find((row) => row.field_name === field.field_name);
+
+    try {
+      await navigateToPage(page, Page.RouterSettings);
+      await page.getByRole("tab", { name: "General", exact: true }).click();
+      const row = page.getByRole("row").filter({ has: page.getByText(field.field_name, { exact: true }) });
+      const input = row.getByRole("textbox");
+      const update = row.getByRole("button", { name: "Update", exact: true });
+      await input.fill("pdf, txt");
+      await update.click();
+      await expect(page.getByText("Successfully updated value!", { exact: true })).toBeVisible();
+
+      await input.clear();
+      const saved = page.waitForResponse(
+        (response) =>
+          /\/config\/field\/(update|delete)$/.test(new URL(response.url()).pathname) &&
+          response.request().method() === "POST",
+      );
+      await update.click();
+      const response = await saved;
+      expect(new URL(response.url()).pathname).toMatch(/\/config\/field\/delete$/);
+      expect(response.request().postDataJSON()).toEqual(field);
+      expect(response.status()).toBe(200);
+      await expect(page.getByText("Field reset on proxy", { exact: true })).toBeVisible();
+    } finally {
+      const cleanup = original?.stored_in_db
+        ? await request.post("/config/field/update", {
+            headers: ADMIN_AUTH,
+            data: { ...field, field_value: original.field_value },
+          })
+        : await request.post("/config/field/delete", { headers: ADMIN_AUTH, data: field });
+      expect(cleanup.ok() || (!original?.stored_in_db && cleanup.status() === 400)).toBe(true);
+    }
+  });
+});
+
+// Five probes 2s apart outlast the e2e stack's proxy_config_reload_interval_seconds of 7.
+const SETTLE_INTERVAL_MS = 2_000;
+const SETTLE_PROBES = 5;
+const SETTLE_TIMEOUT_MS = 60_000;
+
 /**
  * Apply a router_settings patch through the typed /config/update contract. The
  * server merges it over existing settings (request wins), so only the passed keys
@@ -131,6 +227,21 @@ async function patchRouterSettings(
     data: { router_settings: patch },
   });
   expect(res.ok(), `seed /config/update failed: ${res.status()} ${await res.text()}`).toBeTruthy();
+}
+
+/**
+ * Spreads its samples across more than one reload cycle: a single reply only proves the one
+ * replica that served it has reloaded, not the sibling still on the pre-update config.
+ */
+async function sampleStatuses(probe: () => Promise<number>): Promise<readonly number[]> {
+  return Array.from({ length: SETTLE_PROBES }).reduce<Promise<readonly number[]>>(
+    async (taken, _unused, index) => {
+      const sofar = await taken;
+      if (index > 0) await new Promise((resolve) => setTimeout(resolve, SETTLE_INTERVAL_MS));
+      return [...sofar, await probe()];
+    },
+    Promise.resolve([]),
+  );
 }
 
 test.describe("Router Settings - Loadbalancing", () => {
@@ -252,28 +363,34 @@ test.describe("Router Settings - Fallbacks serve the request", () => {
   });
 
   test("a request to an unreachable model is answered by its fallback", async ({ page, request }) => {
-    const chat = async () =>
-      request.post("/v1/chat/completions", {
-        headers: { ...ADMIN_AUTH, "Content-Type": "application/json" },
-        data: {
-          model: BROKEN_PRIMARY,
-          messages: [{ role: "user", content: "fallback probe" }],
-        },
-      });
+    const chatStatus = async () =>
+      (
+        await request.post("/v1/chat/completions", {
+          headers: { ...ADMIN_AUTH, "Content-Type": "application/json" },
+          data: {
+            model: BROKEN_PRIMARY,
+            messages: [{ role: "user", content: "fallback probe" }],
+          },
+        })
+      ).status();
 
-    // The control: it proves the reply below could only have come from the fallback.
-    expect((await chat()).status(), "broken primary unexpectedly succeeded on its own").toBeGreaterThanOrEqual(400);
+    // The control: every replica must reject, or the reply below could have come from one
+    // that was still serving a fallback left behind by an earlier attempt.
+    await expect
+      .poll(async () => (await sampleStatuses(chatStatus)).every((status) => status >= 400), {
+        timeout: SETTLE_TIMEOUT_MS,
+        message: "broken primary unexpectedly succeeded on its own",
+      })
+      .toBe(true);
 
     await patchRouterSettings(request, {
       fallbacks: [{ [BROKEN_PRIMARY]: [PRIMARY] }],
     } as Partial<NonNullable<ConfigYAML["router_settings"]>>);
 
-    // Same call now succeeds, served by the fallback model.
+    // One success is the whole claim here, so this waits for a first sighting rather than
+    // for every replica: demanding a streak would also assert a fallback hit rate.
     await expect
-      .poll(async () => (await chat()).status(), {
-        timeout: 30_000,
-        message: "fallback never took effect",
-      })
+      .poll(chatStatus, { timeout: SETTLE_TIMEOUT_MS, message: "fallback never took effect" })
       .toBe(200);
 
     // And the playground renders a reply for a model whose own upstream is down.

@@ -12,6 +12,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]
     httpxSpecialProvider,
@@ -23,6 +24,7 @@ from litellm.proxy.common_utils.callback_utils import (
 from litellm.proxy.guardrails._content_utils import build_inspection_messages
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks, Mode
+from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
 from litellm.types.proxy.guardrails.guardrail_hooks.repelloai import (
     RepelloAIAnalyzeResponse,
@@ -80,13 +82,11 @@ class RepelloAIGuardrail(CustomGuardrail):
     def _extract_tool_call_args_from_message(cls, message: object) -> list[str]:
         args: Final[list[str]] = []
 
-        tool_calls: Final = cls._get_field(message, "tool_calls")
-        if _is_object_list(tool_calls):
-            for tool_call in tool_calls:
-                function = cls._get_field(tool_call, "function")
-                arguments = cls._get_field(function, "arguments")
-                if isinstance(arguments, str) and arguments.strip():
-                    args.append(arguments)
+        for tool_call in tool_calls_with_server_tool_calls(message):
+            function = cls._get_field(tool_call, "function")
+            arguments = cls._get_field(function, "arguments")
+            if isinstance(arguments, str) and arguments.strip():
+                args.append(arguments)
 
         function_call: Final = cls._get_field(message, "function_call")
         arguments = cls._get_field(function_call, "arguments")
@@ -148,6 +148,7 @@ class RepelloAIGuardrail(CustomGuardrail):
         guardrail_name: str | None = None,
         event_hook: (GuardrailEventHooks | list[GuardrailEventHooks] | Mode | None) = None,
         default_on: bool = False,
+        timeout: float | None = None,
     ):
         self.repelloai_api_key = api_key or get_secret_str("ARGUS_API_KEY") or get_secret_str("REPELLOAI_API_KEY") or ""
         if not self.repelloai_api_key:
@@ -176,6 +177,7 @@ class RepelloAIGuardrail(CustomGuardrail):
             event_hook=event_hook,
             default_on=default_on,
             supported_event_hooks=list(self.get_supported_event_hooks()),
+            timeout=timeout,
         )
 
     async def _call_analyze(
@@ -197,14 +199,12 @@ class RepelloAIGuardrail(CustomGuardrail):
         repelloai_response: RepelloAIAnalyzeResponse | None = None
         try:
             verbose_proxy_logger.debug("RepelloAI Argus request: %s", request)
-            raw_response: HttpxResponse | None = await self.async_handler.post(  # pyright: ignore[reportUnknownMemberType]
+            response: Final[HttpxResponse] = await self.async_handler.post(  # pyright: ignore[reportUnknownMemberType]  # AsyncHTTPHandler.post is untyped
                 url=endpoint,
                 headers={"X-API-Key": self.repelloai_api_key},
                 json=request,
+                timeout=self.timeout,
             )
-            if raw_response is None:
-                raise ValueError("RepelloAI Argus returned no response")
-            response: Final[HttpxResponse] = raw_response
             self._raise_for_config_error(response)
             response.raise_for_status()
             try:
@@ -499,7 +499,7 @@ class RepelloAIGuardrail(CustomGuardrail):
     def _extract_response_text(response: object) -> str | None:
         if _is_object_dict(response):
             response_dict = response
-        elif isinstance(response, ModelResponse):
+        elif isinstance(response, (ModelResponse, ResponsesAPIResponse)):
             response_dict = (
                 response.model_dump()  # pyright: ignore[reportUnknownMemberType]
             )
@@ -509,10 +509,11 @@ class RepelloAIGuardrail(CustomGuardrail):
                 return output_text
             response_dict = {}
 
-        text: Final = RepelloAIGuardrail._extract_chat_completion_text(response_dict)
-        if text:
-            return text
-        return RepelloAIGuardrail._extract_responses_api_text(response_dict)
+        texts: Final = (
+            RepelloAIGuardrail._extract_chat_completion_text(response_dict),
+            RepelloAIGuardrail._extract_responses_api_text(response_dict),
+        )
+        return "\n".join(filter(None, texts)) or None
 
     @classmethod
     def _extract_chat_completion_text(cls, response_dict: dict[str, object]) -> str | None:
@@ -543,13 +544,7 @@ class RepelloAIGuardrail(CustomGuardrail):
         for output_item in output:
             if not _is_object_dict(output_item):
                 continue
-            item_type = output_item.get("type")
-            if item_type == "function_call":
-                arguments = output_item.get("arguments")
-                if isinstance(arguments, str) and arguments:
-                    texts.append(arguments)
-                continue
-            if item_type != "message":
+            if output_item.get("type") != "message":
                 continue
             content = output_item.get("content")
             if not _is_object_list(content):
@@ -562,7 +557,18 @@ class RepelloAIGuardrail(CustomGuardrail):
                 text = content_item.get("text")
                 if isinstance(text, str) and text:
                     texts.append(text)
-        return "".join(texts) if texts else None
+        tool_texts: Final = tuple(map(RepelloAIGuardrail._responses_tool_call_text, output))
+        return "\n".join(filter(None, ("".join(texts), *tool_texts))) or None
+
+    @staticmethod
+    def _responses_tool_call_text(output_item: object) -> str:
+        if not _is_object_dict(output_item):
+            return ""
+        item_type: Final = output_item.get("type")
+        if item_type not in ("function_call", "custom_tool_call"):
+            return ""
+        text: Final = output_item.get("arguments" if item_type == "function_call" else "input")
+        return text if isinstance(text, str) else ""
 
     @staticmethod
     def get_config_model() -> type[GuardrailConfigModel[BaseModel]] | None:

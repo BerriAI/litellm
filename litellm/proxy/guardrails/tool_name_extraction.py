@@ -6,29 +6,32 @@ knowledge lives in one place. Uses guardrail translation handlers where availabl
 with standalone extractors for generate_content and MCP.
 """
 
-from typing import Any, Final
+from collections.abc import Callable, Iterator, Mapping
+from typing import Final
 
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.llms import load_guardrail_translation_mappings
+from litellm.llms.base_llm.guardrail_translation.utils import list_field
 from litellm.types.utils import CallTypes
 
 # Call types that have no guardrail translation handler; we use standalone extractors
-STANDALONE_EXTRACTORS: Final[dict[str, Any]] = {}
+STANDALONE_EXTRACTORS: Final[dict[str, Callable[[Mapping[str, object]], list[str]]]] = {}
+
+_FUNCTION_DECLARATION_KEYS: Final = ("functionDeclarations", "function_declarations")
 
 
-def _extract_generate_content_tool_names(data: dict) -> list[str]:
-    """Google generateContent: tools[].functionDeclarations[].name"""
-    names: Final[list[str]] = []
-    for tool in data.get("tools") or []:
-        if not isinstance(tool, dict):
-            continue
-        for decl in tool.get("functionDeclarations") or []:
-            if isinstance(decl, dict) and decl.get("name"):
-                names.append(str(decl["name"]))
-    return names
+def _function_declarations(data: Mapping[str, object]) -> Iterator[object]:
+    for tool in list_field(data, "tools"):
+        for key in _FUNCTION_DECLARATION_KEYS:
+            yield from list_field(tool, key)
 
 
-def _extract_mcp_tool_names(data: dict) -> list[str]:
+def _extract_generate_content_tool_names(data: Mapping[str, object]) -> list[str]:
+    """Google generateContent: tools[].(functionDeclarations|function_declarations)[].name"""
+    return [str(decl["name"]) for decl in _function_declarations(data) if isinstance(decl, dict) and decl.get("name")]
+
+
+def _extract_mcp_tool_names(data: Mapping[str, object]) -> list[str]:
     """MCP call_tool: name or mcp_tool_name in body"""
     names: Final[list[str]] = []
     name: Final = data.get("name") or data.get("mcp_tool_name")
@@ -42,6 +45,8 @@ def _register_standalone_extractors() -> None:
         return
     STANDALONE_EXTRACTORS[CallTypes.generate_content.value] = _extract_generate_content_tool_names
     STANDALONE_EXTRACTORS[CallTypes.agenerate_content.value] = _extract_generate_content_tool_names
+    STANDALONE_EXTRACTORS[CallTypes.generate_content_stream.value] = _extract_generate_content_tool_names
+    STANDALONE_EXTRACTORS[CallTypes.agenerate_content_stream.value] = _extract_generate_content_tool_names
     STANDALONE_EXTRACTORS[CallTypes.call_mcp_tool.value] = _extract_mcp_tool_names
 
 
@@ -55,12 +60,14 @@ TOOL_CAPABLE_CALL_TYPES: Final = frozenset(
         CallTypes.anthropic_messages.value,
         CallTypes.generate_content.value,
         CallTypes.agenerate_content.value,
+        CallTypes.generate_content_stream.value,
+        CallTypes.agenerate_content_stream.value,
         CallTypes.call_mcp_tool.value,
     }
 )
 
 
-def extract_request_tool_names(route: str, data: dict) -> list[str]:
+def extract_request_tool_names(route: str, data: dict[str, object]) -> list[str]:
     """
     Extract tool names from the request body for the given route.
     Uses guardrail translation handlers when available, else standalone extractors

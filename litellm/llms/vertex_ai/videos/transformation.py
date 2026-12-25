@@ -7,23 +7,37 @@ Based on: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/model-refer
 
 import base64
 import time
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Protocol, SupportsFloat, SupportsIndex, TypedDict, cast
 
 import httpx
-from httpx._types import RequestFiles
-from typing_extensions import ReadOnly
+from httpx._types import FileContent, RequestFiles
+from typing_extensions import Buffer, ReadOnly
 
+import litellm
 from litellm.constants import DEFAULT_GOOGLE_VIDEO_DURATION_SECONDS
 from litellm.images.utils import ImageEditRequestUtils
+from litellm.litellm_core_utils.core_helpers import (
+    decoded_json_object,
+    has_attributes,
+    json_contains,
+    require_attributes,
+    require_get,
+    subscript,
+)
+from litellm.litellm_core_utils.url_utils import join_api_base
+from litellm.llms.base_llm.videos.async_task_utils import unsupported_video_fields
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.llms.vertex_ai.common_utils import (
-    _convert_vertex_datetime_to_openai_datetime,
+    convert_vertex_datetime_to_openai_datetime,
     get_vertex_base_url,
+    pop_vertex_request_labels,
 )
+from litellm.llms.vertex_ai.request_labels import caller_labels_header_names, vertex_request_label_fields
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.videos.main import VideoCreateOptionalRequestParams, VideoObject
+from litellm.types.videos.main import CharacterObject, VideoCreateOptionalRequestParams, VideoObject
 from litellm.types.videos.utils import (
     encode_video_id_with_provider,
     extract_original_video_id,
@@ -34,6 +48,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.chat.transformation import (
         BaseLLMException as _BaseLLMException,
     )
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
     LiteLLMLoggingObj = _LiteLLMLoggingObj
     BaseLLMException = _BaseLLMException
@@ -68,17 +83,24 @@ def _parse_veo_operation(raw_response: httpx.Response) -> _VeoOperation:
     return operation
 
 
+def veo_video_count_from_parameters(parameters: Mapping[str, object]) -> int | None:
+    sample_count: Final = parameters.get("sampleCount")
+    if isinstance(sample_count, bool) or not isinstance(sample_count, int) or sample_count < 1:
+        return None
+    return sample_count
+
+
 def _build_vertex_video_usage_from_request_data(
-    request_data: dict[str, Any] | None,
+    request_data: Mapping[str, object] | None,
 ) -> dict[str, float | str]:
-    """Build usage metadata (duration, resolution) for video cost calculation."""
+    """Build usage metadata (duration, resolution, video count) for video cost calculation."""
     usage_data: Final[dict[str, float | str]] = {}
     if not request_data:
         return usage_data
 
-    parameters: Final = request_data.get("parameters", {})
+    parameters: Final = decoded_json_object(request_data.get("parameters", {}))
     duration: Final = parameters.get("durationSeconds") or DEFAULT_GOOGLE_VIDEO_DURATION_SECONDS
-    if duration is not None:
+    if isinstance(duration, (str, Buffer, SupportsFloat, SupportsIndex)):
         try:
             usage_data["duration_seconds"] = float(duration)
         except (ValueError, TypeError):
@@ -86,10 +108,21 @@ def _build_vertex_video_usage_from_request_data(
     res: Final = parameters.get("resolution")
     if res is not None and str(res).strip() != "":
         usage_data["video_resolution"] = str(res).strip().lower()
+    video_count: Final = veo_video_count_from_parameters(parameters)
+    if video_count is not None:
+        usage_data["video_count"] = video_count
     return usage_data
 
 
-def _convert_image_to_vertex_format(image_file) -> dict[str, str]:
+class _Seekable(Protocol):
+    def seek(self, offset: int, /) -> object: ...
+
+
+class _BinaryReadable(Protocol):
+    def read(self) -> bytes: ...
+
+
+def _convert_image_to_vertex_format(image_file: object) -> dict[str, str]:
     """
     Convert image file to Vertex AI format with base64 encoding and MIME type.
 
@@ -101,9 +134,9 @@ def _convert_image_to_vertex_format(image_file) -> dict[str, str]:
     """
     mime_type: Final = ImageEditRequestUtils.get_image_content_type(image_file)
 
-    if hasattr(image_file, "seek"):
+    if has_attributes(image_file, _Seekable, "seek"):
         image_file.seek(0)
-    image_bytes: Final = image_file.read()
+    image_bytes: Final = require_attributes(image_file, _BinaryReadable, "read").read()
     base64_encoded: Final = base64.b64encode(image_bytes).decode("utf-8")
 
     return {"bytesBase64Encoded": base64_encoded, "mimeType": mime_type}
@@ -118,6 +151,23 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
     2. Poll operation using :fetchPredictOperation until done=true
     3. Extract video data (base64) from response
     """
+
+    _OPENAI_VIDEO_SIZE_TO_ASPECT_RATIO: ClassVar[Mapping[str, str]] = MappingProxyType(
+        {
+            "1280x720": "16:9",
+            "1920x1080": "16:9",
+            "720x1280": "9:16",
+            "1080x1920": "9:16",
+        }
+    )
+    _OPENAI_VIDEO_SIZE_TO_RESOLUTION: ClassVar[Mapping[str, str]] = MappingProxyType(
+        {
+            "1280x720": "720p",
+            "1920x1080": "1080p",
+            "720x1280": "720p",
+            "1080x1920": "1080p",
+        }
+    )
 
     def __init__(self):
         BaseVideoConfig.__init__(self)
@@ -141,7 +191,7 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
             return parts[7]
         return None
 
-    def get_supported_openai_params(self, model: str) -> list:
+    def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Get the list of supported OpenAI parameters for Veo video generation.
         Veo supports minimal parameters compared to OpenAI.
@@ -161,8 +211,18 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         - prompt → prompt (in instances)
         - input_reference → image (in instances)
         - size → aspectRatio (e.g., "1280x720" → "16:9")
+        - size → resolution for models with resolution-tier pricing when inferable
+          ("1280x720"/"720x1280" → "720p", "1920x1080"/"1080x1920" → "1080p");
+          skipped if ``resolution`` is already set
         - seconds → durationSeconds (defaults to 4 seconds if not provided)
         """
+        _ = unsupported_video_fields(
+            video_create_optional_params,
+            model,
+            "vertex_ai",
+            drop_params,
+            frozenset({"duration", "seed", "aspect_ratio", "generate_audio"}),
+        )
         mapped_params: Final[dict[str, object]] = {}
 
         # Map input_reference to image (will be processed in transform_video_create_request)
@@ -175,6 +235,9 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         if "parameters" in video_create_optional_params:
             mapped_params["parameters"] = video_create_optional_params["parameters"]
 
+        if "resolution" in video_create_optional_params:
+            mapped_params["resolution"] = video_create_optional_params["resolution"]
+
         # Map size to aspectRatio
         if "size" in video_create_optional_params:
             size: Final = video_create_optional_params["size"]
@@ -182,6 +245,15 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
                 aspect_ratio: Final = self._convert_size_to_aspect_ratio(size)
                 if aspect_ratio:
                     mapped_params["aspectRatio"] = aspect_ratio
+                nested_params: Final = video_create_optional_params.get("parameters")
+                has_resolution = "resolution" in mapped_params or (
+                    isinstance(nested_params, dict) and nested_params.get("resolution") is not None
+                )
+                supports_resolution = self._supports_resolution_inference(model)
+                if supports_resolution and not has_resolution:
+                    inferred_resolution = self._convert_size_to_resolution(size)
+                    if inferred_resolution is not None:
+                        mapped_params["resolution"] = inferred_resolution
 
         # Map seconds to durationSeconds, default to 4 seconds (matching OpenAI)
         if "seconds" in video_create_optional_params:
@@ -205,22 +277,24 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         if not size:
             return None
 
-        aspect_ratio_map: Final = {
-            "1280x720": "16:9",
-            "1920x1080": "16:9",
-            "720x1280": "9:16",
-            "1080x1920": "9:16",
-        }
+        return self._OPENAI_VIDEO_SIZE_TO_ASPECT_RATIO.get(size, "16:9")
 
-        return aspect_ratio_map.get(size, "16:9")
+    def _convert_size_to_resolution(self, size: str) -> str | None:
+        return self._OPENAI_VIDEO_SIZE_TO_RESOLUTION.get(size)
+
+    @staticmethod
+    def _supports_resolution_inference(model: str) -> bool:
+        model_key: Final = model if model.startswith("vertex_ai/") else f"vertex_ai/{model}"
+        model_info: Final = litellm.model_cost.get(model_key)
+        return model_info is not None and model_info.get("output_cost_per_second_1080p") is not None
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
         api_key: str | None = None,
-        litellm_params: GenericLiteLLMParams | dict | None = None,
-    ) -> dict:
+        litellm_params: GenericLiteLLMParams | Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
         """
         Validate environment and return headers for Vertex AI OCR.
 
@@ -229,7 +303,9 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         # Extract Vertex AI parameters using safe helpers from VertexBase
         # Use safe_get_* methods that don't mutate litellm_params dict
         # Ensure litellm_params is a dict for type checking
-        params_dict: Final[dict[str, Any]] = cast(dict[str, Any], litellm_params) if litellm_params is not None else {}
+        params_dict: Final[dict[str, object]] = (
+            cast(dict[str, object], litellm_params) if litellm_params is not None else {}
+        )
 
         vertex_project: Final = VertexBase.safe_get_vertex_ai_project(litellm_params=params_dict)
         vertex_credentials: Final = VertexBase.safe_get_vertex_ai_credentials(litellm_params=params_dict)
@@ -252,7 +328,7 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         self,
         model: str,
         api_base: str | None,
-        litellm_params: dict,
+        litellm_params: dict[str, object],
     ) -> str:
         """
         Get the complete URL for Veo video generation.
@@ -276,13 +352,10 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         model_name: Final = model.replace("vertex_ai/", "")
 
         # Construct the URL
-        if api_base:
-            base_url = api_base.rstrip("/")
-        else:
-            base_url = get_vertex_base_url(vertex_location)
+        base_url: Final = api_base or get_vertex_base_url(vertex_location)
 
-        url: Final = (
-            f"{base_url}/v1/projects/{vertex_project}/locations/{vertex_location}/publishers/google/models/{model_name}"
+        url: Final = join_api_base(
+            base_url, f"v1/projects/{vertex_project}/locations/{vertex_location}/publishers/google/models/{model_name}"
         )
 
         return url
@@ -292,10 +365,10 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         model: str,
         prompt: str,
         api_base: str,
-        video_create_optional_request_params: dict,
+        video_create_optional_request_params: dict[str, object],
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[dict, RequestFiles, str]:
+        headers: dict[str, str],
+    ) -> tuple[dict[str, object], RequestFiles, str]:
         """
         Transform the video creation request for Veo API.
 
@@ -316,9 +389,14 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
             }
         }
         """
+        for name in caller_labels_header_names(headers):
+            del headers[name]  # rebind-ok: the handler posts this dict, so a caller-set labels header must go
         # Build instance with prompt
         instance_dict: Final[dict[str, object]] = {"prompt": prompt}
         params_copy: Final = video_create_optional_request_params.copy()
+        labels: Final = (
+            pop_vertex_request_labels(params_copy, dict(litellm_params)) if vertex_request_label_fields() else None
+        )
 
         # Check if user wants to provide full instance dict
         if "instances" in params_copy and isinstance(params_copy["instances"], dict):
@@ -363,6 +441,8 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         # Only add parameters if there are any
         if vertex_params:
             request_data["parameters"] = vertex_params
+        if labels:
+            request_data["labels"] = labels
 
         # Append :predictLongRunning endpoint to api_base
         url: Final = f"{api_base}:predictLongRunning"
@@ -376,7 +456,7 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
         custom_llm_provider: str | None = None,
-        request_data: dict | None = None,
+        request_data: Mapping[str, object] | None = None,
     ) -> VideoObject:
         """
         Transform the Veo video creation response.
@@ -412,8 +492,8 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         video_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[str, dict]:
+        headers: Mapping[str, object],
+    ) -> tuple[str, dict[str, str]]:
         """
         Transform the video status retrieve request for Veo API.
 
@@ -431,7 +511,7 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         # Construct the full URL including model ID
         # URL format: https://LOCATION-aiplatform.googleapis.com/v1/projects/PROJECT/locations/LOCATION/publishers/google/models/MODEL:fetchPredictOperation
         # Strip trailing slashes from api_base and append model
-        url: Final = f"{api_base.rstrip('/')}/{model}:fetchPredictOperation"
+        url: Final = join_api_base(api_base, f"{model}:fetchPredictOperation")
 
         # Request body contains the operation name
         params: Final = {"operationName": operation_name}
@@ -443,6 +523,7 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
         custom_llm_provider: str | None = None,
+        client: "HTTPHandler | None" = None,
     ) -> VideoObject:
         """
         Transform the Veo operation status response.
@@ -487,7 +568,7 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         create_time_str: Final = response_data.get("metadata", {}).get("createTime")
         if create_time_str:
             try:
-                created_at = _convert_vertex_datetime_to_openai_datetime(create_time_str)
+                created_at = convert_vertex_datetime_to_openai_datetime(create_time_str)
             except Exception:
                 created_at = int(time.time())
         else:
@@ -515,9 +596,9 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         video_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
+        headers: Mapping[str, object],
         variant: str | None = None,
-    ) -> tuple[str, dict]:
+    ) -> tuple[str, dict[str, str]]:
         """
         Transform the video content request for Veo API.
 
@@ -535,6 +616,7 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
+        client: "HTTPHandler | None" = None,
     ) -> bytes:
         """
         Transform the Veo video content download response.
@@ -575,9 +657,9 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         prompt: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
+        headers: Mapping[str, object],
         extra_body: dict[str, object] | None = None,
-    ) -> tuple[str, dict]:
+    ) -> tuple[str, dict[str, object]]:
         """
         Video remix is not supported by Veo API.
         """
@@ -598,12 +680,12 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         self,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
+        headers: Mapping[str, object],
         after: str | None = None,
         limit: int | None = None,
         order: str | None = None,
         extra_query: dict[str, object] | None = None,
-    ) -> tuple[str, dict]:
+    ) -> tuple[str, dict[str, object]]:
         """
         Video list is not supported by Veo API.
         """
@@ -626,8 +708,8 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         video_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[str, dict]:
+        headers: Mapping[str, object],
+    ) -> tuple[str, dict[str, object]]:
         """
         Video delete is not supported by Veo API.
         """
@@ -643,16 +725,37 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         """Video delete is not supported."""
         raise NotImplementedError("Video delete is not supported by Vertex AI Veo.")
 
-    def transform_video_create_character_request(self, name, video: object, api_base, litellm_params, headers):
+    def transform_video_create_character_request(
+        self,
+        name: str,
+        video: object,
+        api_base: str,
+        litellm_params: GenericLiteLLMParams,
+        headers: Mapping[str, object],
+    ) -> tuple[str, list[object]]:
         raise NotImplementedError("video create character is not supported for Vertex AI")
 
-    def transform_video_create_character_response(self, raw_response, logging_obj):
+    def transform_video_create_character_response(
+        self,
+        raw_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+    ) -> CharacterObject:
         raise NotImplementedError("video create character is not supported for Vertex AI")
 
-    def transform_video_get_character_request(self, character_id, api_base, litellm_params, headers):
+    def transform_video_get_character_request(
+        self,
+        character_id: str,
+        api_base: str,
+        litellm_params: GenericLiteLLMParams,
+        headers: Mapping[str, object],
+    ) -> tuple[str, dict[str, object]]:
         raise NotImplementedError("video get character is not supported for Vertex AI")
 
-    def transform_video_get_character_response(self, raw_response, logging_obj):
+    def transform_video_get_character_response(
+        self,
+        raw_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+    ) -> CharacterObject:
         raise NotImplementedError("video get character is not supported for Vertex AI")
 
     def get_video_edit_prefetch_params(
@@ -660,8 +763,8 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         video_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
-    ) -> tuple[str, dict]:
+        headers: Mapping[str, object],
+    ) -> tuple[str, dict[str, str]]:
         """Return the fetchPredictOperation URL and body needed to retrieve the source video."""
         return self.transform_video_status_retrieve_request(
             video_id=video_id,
@@ -676,10 +779,11 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         video_id: str,
         api_base: str,
         litellm_params: GenericLiteLLMParams,
-        headers: dict,
+        headers: Mapping[str, object],
+        video_file: FileContent | None = None,
         extra_body: dict[str, object] | None = None,
-        prefetched_source_data: dict[str, Any] | None = None,
-    ) -> tuple[str, dict]:
+        prefetched_source_data: dict[str, object] | None = None,
+    ) -> tuple[str, Mapping[str, object], RequestFiles | None]:
         """
         Build a predictLongRunning edit request from the pre-fetched source video.
 
@@ -695,18 +799,18 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
         if not prefetched_source_data.get("done", False):
             raise ValueError("Source video generation is not complete yet. Check the video status before editing.")
 
-        source_response: Final[_VeoOperationResponse] = prefetched_source_data.get("response", {})
+        source_response: Final = require_get(prefetched_source_data.get("response", {}))
         videos: Final = source_response.get("videos", [])
         if not videos:
             raise ValueError("No videos found in the completed operation. Cannot edit.")
 
-        source_video: Final = videos[0]
-        video_input: Final[dict[str, str]] = {}
-        if "gcsUri" in source_video:
-            video_input["gcsUri"] = source_video["gcsUri"]
-        elif "bytesBase64Encoded" in source_video:
-            video_input["bytesBase64Encoded"] = source_video["bytesBase64Encoded"]
-            video_input["mimeType"] = source_video.get("mimeType", "video/mp4")
+        source_video: Final = subscript(videos, 0)
+        video_input: Final[dict[str, object]] = {}
+        if json_contains(source_video, "gcsUri"):
+            video_input["gcsUri"] = subscript(source_video, "gcsUri")
+        elif json_contains(source_video, "bytesBase64Encoded"):
+            video_input["bytesBase64Encoded"] = subscript(source_video, "bytesBase64Encoded")
+            video_input["mimeType"] = require_get(source_video).get("mimeType", "video/mp4")
         else:
             raise ValueError("Source video has neither gcsUri nor bytesBase64Encoded. Cannot edit.")
 
@@ -726,15 +830,15 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
             if vertex_params:
                 request_data["parameters"] = vertex_params
 
-        edit_url: Final = f"{api_base.rstrip('/')}/{model}:predictLongRunning"
-        return edit_url, request_data
+        edit_url: Final = join_api_base(api_base, f"{model}:predictLongRunning")
+        return edit_url, request_data, None
 
     def transform_video_edit_response(
         self,
         raw_response: httpx.Response,
         logging_obj: LiteLLMLoggingObj,
         custom_llm_provider: str | None = None,
-        request_data: dict | None = None,
+        request_data: Mapping[str, object] | None = None,
     ) -> VideoObject:
         """
         Transform the Veo video edit response.
@@ -769,20 +873,27 @@ class VertexAIVideoConfig(BaseVideoConfig, VertexBase):
 
     def transform_video_extension_request(
         self,
-        prompt,
-        video_id,
-        seconds,
-        api_base,
-        litellm_params,
-        headers,
-        extra_body=None,
-    ):
+        prompt: str,
+        video_id: str,
+        seconds: str,
+        api_base: str,
+        litellm_params: GenericLiteLLMParams,
+        headers: Mapping[str, object],
+        extra_body: dict[str, object] | None = None,
+    ) -> tuple[str, dict[str, object]]:
         raise NotImplementedError("video extension is not supported for Vertex AI")
 
-    def transform_video_extension_response(self, raw_response, logging_obj, custom_llm_provider=None):
+    def transform_video_extension_response(
+        self,
+        raw_response: httpx.Response,
+        logging_obj: LiteLLMLoggingObj,
+        custom_llm_provider: str | None = None,
+    ) -> VideoObject:
         raise NotImplementedError("video extension is not supported for Vertex AI")
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers
+    ) -> BaseLLMException:
         from litellm.llms.vertex_ai.common_utils import VertexAIError
 
         return VertexAIError(

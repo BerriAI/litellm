@@ -1,8 +1,6 @@
 import ast
 import os
-import sys
 
-sys.path.insert(0, os.path.abspath("../.."))
 
 import litellm
 
@@ -20,6 +18,7 @@ SEARCH_PROVIDERS = [
     "duckduckgo",
     "searchapi",
     "serper",
+    "seltz",
     "apiserpent",
     "tinyfish",
     "nimble",

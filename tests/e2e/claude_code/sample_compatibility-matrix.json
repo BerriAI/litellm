@@ -12,27 +12,6 @@
   ],
   "features": [
     {
-      "id": "basic_messaging_non_streaming",
-      "name": "Basic messaging (non-streaming)",
-      "providers": {
-        "anthropic": {
-          "status": "pass"
-        },
-        "bedrock_invoke": {
-          "status": "pass"
-        },
-        "bedrock_converse": {
-          "status": "pass"
-        },
-        "vertex_ai": {
-          "status": "pass"
-        },
-        "azure": {
-          "status": "pass"
-        }
-      }
-    },
-    {
       "id": "basic_messaging_streaming",
       "name": "Basic messaging (streaming)",
       "providers": {

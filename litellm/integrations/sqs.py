@@ -8,10 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import json
 import re
 import traceback
-from typing import Final
+from typing import ClassVar, Final
+
+import httpx
+from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm._logging import print_verbose, verbose_logger
@@ -21,8 +26,11 @@ from litellm.constants import (
     SQS_API_VERSION,
     SQS_SEND_MESSAGE_ACTION,
 )
+from litellm.integrations.custom_logger_v2.derivations import mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing
+from litellm.llms.bedrock.web_identity_session_policy import SQS_LOGGING_SESSION_POLICY, WebIdentitySessionPolicy
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     httpxSpecialProvider,
@@ -32,14 +40,34 @@ from litellm.types.utils import StandardLoggingPayload
 
 from .custom_batch_logger import CustomBatchLogger
 
+_DECODED_JSON: Final = TypeAdapter(object)
 _BASE64_INLINE_PATTERN: Final = re.compile(
     r"data:(?:application|image|audio|video)/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+",
     re.MULTILINE,
 )
 
 
+class _SQSLoggingKwargs(TypedDict, total=False, extra_items=object):
+    standard_logging_object: ReadOnly[StandardLoggingPayload | None]
+
+
+def _messages_detached(payload: StandardLoggingPayload) -> StandardLoggingPayload:
+    detached: Final = copy.copy(payload)
+    messages: Final = as_object_list(payload.get("messages"))
+    if messages is not None:
+        detached["messages"] = [_shallow_copy(message) for message in messages]
+    return detached
+
+
+def _shallow_copy(message: object) -> object:
+    entries: Final = mapping(message)
+    return copy.copy(entries) if entries is not None and isinstance(message, dict) else message
+
+
 class SQSLogger(CustomBatchLogger, BaseAWSLLM):
     """Batching logger that writes logs to an AWS SQS queue, optionally encrypting the payload."""
+
+    _web_identity_session_policy: ClassVar[WebIdentitySessionPolicy] = SQS_LOGGING_SESSION_POLICY
 
     def __init__(
         self,
@@ -60,13 +88,13 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
         sqs_aws_sts_endpoint: str | None = None,
         sqs_flush_interval: int | None = DEFAULT_SQS_FLUSH_INTERVAL_SECONDS,
         sqs_batch_size: int | None = DEFAULT_SQS_BATCH_SIZE,
-        sqs_config=None,
+        sqs_config: object = None,
         sqs_strip_base64_files: bool = False,
         # --- 🔐 Application-level encryption params ---
         sqs_aws_use_application_level_encryption: bool = False,
         sqs_app_encryption_key_b64: str | None = None,
         sqs_app_encryption_aad: str | None = None,
-        **kwargs,
+        **kwargs: object,
     ) -> None:
         try:
             verbose_logger.debug("in init sqs logger - sqs_callback_params %s", litellm.aws_sqs_callback_params)
@@ -137,7 +165,7 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
         sqs_aws_use_application_level_encryption: bool = False,
         sqs_app_encryption_key_b64: str | None = None,
         sqs_app_encryption_aad: str | None = None,
-        sqs_config=None,
+        sqs_config: object = None,
     ) -> None:
         litellm.aws_sqs_callback_params = litellm.aws_sqs_callback_params or {}
 
@@ -200,12 +228,14 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
             verbose_logger.debug("SQSLogger: Application-level encryption enabled.")
         self.sqs_config = litellm.aws_sqs_callback_params.get("sqs_config") or sqs_config
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_success_event(self, kwargs, response_obj: object, start_time: object, end_time: object) -> None:
         try:
             verbose_logger.debug("SQS Logging - Enters logging function for model %s", kwargs)
             standard_logging_payload = kwargs.get("standard_logging_object")
             if self.sqs_strip_base64_files:
-                standard_logging_payload = await self._strip_base64_from_messages(standard_logging_payload)
+                standard_logging_payload = await self._strip_base64_from_messages(
+                    _messages_detached(standard_logging_payload)
+                )
             if standard_logging_payload is None:
                 raise ValueError("standard_logging_payload is None")
 
@@ -218,13 +248,17 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
         except Exception as e:
             verbose_logger.exception("sqs Layer Error - %s", e)
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_failure_event(
+        self, kwargs: _SQSLoggingKwargs, response_obj: object, start_time: object, end_time: object
+    ) -> None:
         try:
             standard_logging_payload = kwargs.get("standard_logging_object")
             if standard_logging_payload is None:
                 raise ValueError("standard_logging_payload is None")
             if self.sqs_strip_base64_files:
-                standard_logging_payload = await self._strip_base64_from_messages(standard_logging_payload)
+                standard_logging_payload = await self._strip_base64_from_messages(
+                    _messages_detached(standard_logging_payload)
+                )
 
             self.log_queue.append(standard_logging_payload)
             verbose_logger.debug(
@@ -246,67 +280,70 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
 
     async def async_send_message(self, payload: StandardLoggingPayload) -> None:
         try:
-            from urllib.parse import quote
-
-            import requests
-            from botocore.auth import SigV4Auth
-            from botocore.awsrequest import AWSRequest
-
-            from litellm.litellm_core_utils.asyncify import asyncify
-
-            asyncified_get_credentials: Final = asyncify(self.get_credentials)
-            credentials: Final = await asyncified_get_credentials(
-                aws_access_key_id=self.sqs_aws_access_key_id,
-                aws_secret_access_key=self.sqs_aws_secret_access_key,
-                aws_session_token=self.sqs_aws_session_token,
-                aws_region_name=self.sqs_region_name,
-                aws_session_name=self.sqs_aws_session_name,
-                aws_profile_name=self.sqs_aws_profile_name,
-                aws_role_name=self.sqs_aws_role_name,
-                aws_web_identity_token=self.sqs_aws_web_identity_token,
-                aws_sts_endpoint=self.sqs_aws_sts_endpoint,
-            )
-
-            if self.sqs_queue_url is None:
-                raise ValueError("sqs_queue_url not set")
-
-            json_data: Final = json.loads(safe_dumps(payload))
-            if self.app_crypto:
-                aad_bytes: Final = self.sqs_app_encryption_aad.encode("utf-8") if self.sqs_app_encryption_aad else None
-                encrypted: Final = self.app_crypto.encrypt_json(json_data, aad=aad_bytes)
-                json_string = json.dumps({"__encrypted__": True, "payload": encrypted})
-            else:
-                json_string = safe_dumps(payload)
-
-            body: Final = f"Action={SQS_SEND_MESSAGE_ACTION}&Version={SQS_API_VERSION}&MessageBody=" + quote(
-                json_string, safe=""
-            )
-
-            headers: Final = {
-                "Content-Type": "application/x-www-form-urlencoded",
-            }
-
-            req: Final = requests.Request("POST", self.sqs_queue_url, data=body, headers=headers)
-            prepped: Final = req.prepare()
-
-            aws_request: Final = AWSRequest(
-                method=prepped.method,
-                url=prepped.url,
-                data=prepped.body,
-                headers=prepped.headers,
-            )
-            SigV4Auth(credentials, "sqs", self.sqs_region_name).add_auth(aws_request)
-
-            signed_headers: Final = dict(aws_request.headers.items())
-
-            response: Final = await self.async_httpx_client.post(
-                self.sqs_queue_url,
-                data=body,
-                headers=signed_headers,
-            )
-            response.raise_for_status()
+            await self._send_message_or_raise(payload)
         except Exception as e:
             verbose_logger.exception("Error sending to SQS: %s", e)
+
+    async def _send_message_or_raise(self, payload: StandardLoggingPayload) -> None:
+        from urllib.parse import quote
+
+        import requests
+        from botocore.auth import SigV4Auth
+        from botocore.awsrequest import AWSRequest
+
+        from litellm.litellm_core_utils.asyncify import asyncify
+
+        asyncified_get_credentials: Final = asyncify(self.get_credentials)
+        credentials: Final = await asyncified_get_credentials(
+            aws_access_key_id=self.sqs_aws_access_key_id,
+            aws_secret_access_key=self.sqs_aws_secret_access_key,
+            aws_session_token=self.sqs_aws_session_token,
+            aws_region_name=self.sqs_region_name,
+            aws_session_name=self.sqs_aws_session_name,
+            aws_profile_name=self.sqs_aws_profile_name,
+            aws_role_name=self.sqs_aws_role_name,
+            aws_web_identity_token=self.sqs_aws_web_identity_token,
+            aws_sts_endpoint=self.sqs_aws_sts_endpoint,
+        )
+
+        if self.sqs_queue_url is None:
+            raise ValueError("sqs_queue_url not set")
+
+        json_data: Final = _DECODED_JSON.validate_python(json.loads(safe_dumps(payload)))
+        if self.app_crypto:
+            aad_bytes: Final = self.sqs_app_encryption_aad.encode("utf-8") if self.sqs_app_encryption_aad else None
+            encrypted: Final = self.app_crypto.encrypt_json(json_data, aad=aad_bytes)
+            json_string = json.dumps({"__encrypted__": True, "payload": encrypted})
+        else:
+            json_string = safe_dumps(payload)
+
+        body: Final = f"Action={SQS_SEND_MESSAGE_ACTION}&Version={SQS_API_VERSION}&MessageBody=" + quote(
+            json_string, safe=""
+        )
+
+        headers: Final = {
+            "Content-Type": "application/x-www-form-urlencoded",
+        }
+
+        req: Final = requests.Request("POST", self.sqs_queue_url, data=body, headers=headers)
+        prepped: Final = req.prepare()
+
+        aws_request: Final = AWSRequest(
+            method=prepped.method,
+            url=prepped.url,
+            data=prepped.body,
+            headers=prepped.headers,
+        )
+        await run_aws_signing(SigV4Auth(credentials, "sqs", self.sqs_region_name).add_auth, aws_request)
+
+        signed_headers: Final = dict(aws_request.headers.items())
+
+        response: Final = await self.async_httpx_client.post(
+            self.sqs_queue_url,
+            data=body,
+            headers=signed_headers,
+        )
+        response.raise_for_status()
 
     async def async_health_check(self) -> IntegrationHealthCheckStatus:
         """
@@ -320,7 +357,16 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
             # Create a minimal standard logging payload
             standard_logging_object: Final[StandardLoggingPayload] = create_dummy_standard_logging_payload()
             # Attempt to send a single message
-            await self.async_send_message(standard_logging_object)
+            await self._send_message_or_raise(standard_logging_object)
             return IntegrationHealthCheckStatus(status="healthy", error_message=None)
+        except httpx.HTTPStatusError as e:
+            verbose_logger.exception("SQS health check failed: %s", e)
+            return IntegrationHealthCheckStatus(
+                status="unhealthy", error_message=f"SQS answered the test message with status {e.response.status_code}"
+            )
         except Exception as e:
-            return IntegrationHealthCheckStatus(status="unhealthy", error_message=str(e))
+            verbose_logger.exception("SQS health check failed: %s", e)
+            return IntegrationHealthCheckStatus(
+                status="unhealthy",
+                error_message=f"The test message was not sent ({type(e).__name__}). See the proxy logs for details",
+            )
