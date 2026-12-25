@@ -4,6 +4,8 @@ AWS Bedrock CountTokens API handler.
 Simplified handler leveraging existing LiteLLM Bedrock infrastructure.
 """
 
+from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any, Final
 
 import httpx
@@ -125,23 +127,44 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
         problem: Final = self.count_tokens_request_problem(request_data, resolved_model)
         if problem is not None:
             raise BedrockCountTokensRequestError(problem)
+        bedrock_response: Final = await self._count_on_bedrock(
+            partial(self.transform_anthropic_to_bedrock_count_tokens, request_data=request_data, model=resolved_model),
+            litellm_params,
+            resolved_model,
+            client,
+        )
+        return self.transform_bedrock_response_to_anthropic(bedrock_response)
+
+    async def handle_native_count_tokens_request(
+        self,
+        request_data: Mapping[str, object],
+        litellm_params: Mapping[str, object],
+        resolved_model: str,
+        client: AsyncHTTPHandler | None = None,
+    ) -> Mapping[str, object]:
+        return await self._count_on_bedrock(lambda: request_data, litellm_params, resolved_model, client)
+
+    async def _count_on_bedrock(
+        self,
+        bedrock_request_of: Callable[[], Mapping[str, object]],
+        litellm_params: Mapping[str, object],
+        resolved_model: str,
+        client: AsyncHTTPHandler | None,
+    ) -> Mapping[str, object]:
         try:
             verbose_logger.debug("Processing CountTokens request for resolved model: %s", resolved_model)
 
             # Get AWS region using existing LiteLLM function
             aws_region_name: Final = await run_aws_signing(
                 self.get_aws_region_name,
-                optional_params=litellm_params,
+                optional_params=dict(litellm_params),
                 model=resolved_model,
                 model_id=None,
             )
 
             verbose_logger.debug("Retrieved AWS region: %s", aws_region_name)
 
-            # Transform request to Bedrock format (supports both Converse and InvokeModel)
-            bedrock_request: Final = self.transform_anthropic_to_bedrock_count_tokens(
-                request_data=request_data, model=resolved_model
-            )
+            bedrock_request: Final = bedrock_request_of()
 
             verbose_logger.debug("Transformed request: %s", bedrock_request)
 
@@ -152,8 +175,10 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
                 self.get_bedrock_count_tokens_endpoint,
                 model=resolved_model,
                 aws_region_name=aws_region_name,
-                api_base=api_base,
-                aws_bedrock_runtime_endpoint=aws_bedrock_runtime_endpoint,
+                api_base=api_base if isinstance(api_base, str) else None,
+                aws_bedrock_runtime_endpoint=(
+                    aws_bedrock_runtime_endpoint if isinstance(aws_bedrock_runtime_endpoint, str) else None
+                ),
             )
 
             verbose_logger.debug("Making request to: %s", endpoint_url)
@@ -167,11 +192,11 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
                 self._sign_request,
                 service_name="bedrock",
                 headers=headers,
-                optional_params=litellm_params,
-                request_data=bedrock_request,
+                optional_params=dict(litellm_params),
+                request_data=dict(bedrock_request),
                 api_base=endpoint_url,
                 model=resolved_model,
-                api_key=api_key,
+                api_key=api_key if isinstance(api_key, str) else None,
             )
 
             async_client: Final = client or get_async_httpx_client(llm_provider=litellm.LlmProviders.BEDROCK)
@@ -199,12 +224,7 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
 
             verbose_logger.debug("Bedrock response: %s", bedrock_response)
 
-            # Transform response back to expected format
-            final_response: Final = self.transform_bedrock_response_to_anthropic(decoded_json_object(bedrock_response))
-
-            verbose_logger.debug("Final response: %s", final_response)
-
-            return final_response
+            return decoded_json_object(bedrock_response)
 
         except BedrockError:
             # Re-raise Bedrock exceptions as-is

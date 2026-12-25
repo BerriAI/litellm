@@ -9462,6 +9462,104 @@ async def test_bedrock_native_count_tokens_logs_the_count_against_the_router_mod
     )
 
 
+_AWS_SDK_INVOKE_BODY: Final = {
+    "anthropic_version": "bedrock-2023-05-31",
+    "max_tokens": 1024,
+    "messages": [{"role": "user", "content": "hi"}],
+}
+_AWS_SDK_CONVERSE_INPUT: Final = {"converse": {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "aws_sdk_body",
+    (
+        {"input": {"invokeModel": {"body": base64.b64encode(json.dumps(_AWS_SDK_INVOKE_BODY).encode()).decode()}}},
+        {"input": _AWS_SDK_CONVERSE_INPUT},
+        {"model": "some-other-model", "input": _AWS_SDK_CONVERSE_INPUT},
+    ),
+    ids=("invokeModel", "converse", "converse-with-a-body-model"),
+)
+async def test_bedrock_native_count_tokens_counts_the_aws_sdks_own_request_on_the_path_model(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+    aws_sdk_body: dict[str, object],
+) -> None:
+    result: Final = await _bedrock_native_count(
+        monkeypatch, respx_mock, httpx.Response(200, json={"inputTokens": 12}), Response(), request_body=aws_sdk_body
+    )
+
+    assert result == {"inputTokens": 12}
+    assert len(respx_mock.calls) == 1
+    assert respx_mock.calls.last.request.url.path == "/model/anthropic.claude-haiku-4-5-20251001-v1:0/count-tokens"
+    assert json.loads(respx_mock.calls.last.request.content) == aws_sdk_body
+    assert token_count_log_lines() == (
+        {
+            "litellm_call_id": "bedrock-native-count",
+            "request_model": _BEDROCK_COUNT_ALIAS,
+            "model_id": "count-log-bedrock-deployment",
+            "model_used": "anthropic.claude-haiku-4-5-20251001-v1:0",
+            "input_tokens": 12,
+            "count_source": "provider",
+            "status_code": 200,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_answers_an_aws_sdk_request_with_bedrocks_own_error(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    token_count_log_lines: Callable[[], tuple[dict[str, object], ...]],
+) -> None:
+    aws_error_type: Final = "ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/"
+    rejected: Final = httpx.Response(
+        400,
+        json={"message": "The provided model doesn't support counting tokens."},
+        headers={"x-amzn-ErrorType": aws_error_type},
+    )
+
+    result: Final = await _bedrock_native_count(
+        monkeypatch, respx_mock, rejected, Response(), request_body={"input": _AWS_SDK_CONVERSE_INPUT}
+    )
+
+    assert isinstance(result, Response)
+    assert (
+        result.status_code,
+        json.loads(result.body),
+        result.headers["x-amzn-errortype"],
+        result.headers["x-litellm-call-id"],
+    ) == (400, {"message": "The provided model doesn't support counting tokens."}, aws_error_type, "bedrock-native-count")
+    assert [line["status_code"] for line in token_count_log_lines()] == [400]
+
+
+@pytest.mark.asyncio
+async def test_bedrock_native_count_tokens_answers_400_for_an_aws_sdk_request_with_no_model_in_its_path(
+    respx_mock: respx.MockRouter,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        handle_bedrock_count_tokens,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await handle_bedrock_count_tokens(
+            endpoint="count-tokens",
+            request=Request({"type": "http", "method": "POST", "path": "/bedrock/count-tokens", "headers": []}),
+            fastapi_response=Response(),
+            user_api_key_dict=MagicMock(),
+            request_body={"input": _AWS_SDK_CONVERSE_INPUT},
+        )
+
+    assert (exc_info.value.status_code, exc_info.value.detail) == (
+        400,
+        {"error": "Model is required in the request path"},
+    )
+    assert len(respx_mock.calls) == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("team_id", "expected_path"),
