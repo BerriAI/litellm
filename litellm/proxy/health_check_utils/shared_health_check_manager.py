@@ -54,6 +54,8 @@ class SharedHealthCheckManager:
         self.health_check_ttl = health_check_ttl
         self.lock_ttl = lock_ttl
         self.pod_id = f"pod_{int(time.time() * 1000)}"
+        self._last_reused_probe_timestamp: int | float | None = None
+        self.reused_an_already_reused_probe = False
 
     @staticmethod
     def get_health_check_lock_key() -> str:
@@ -232,7 +234,9 @@ class SharedHealthCheckManager:
         """
         # First, try to get cached results
         cached_results = await self.get_cached_health_check_results()
+        self.reused_an_already_reused_probe = False
         if cached_results is not None:
+            self._note_reuse(cached_results)
             return (
                 cached_results.get("healthy_endpoints", []),
                 cached_results.get("unhealthy_endpoints", []),
@@ -303,6 +307,7 @@ class SharedHealthCheckManager:
                         self.pod_id,
                         elapsed,
                     )
+                    self._note_reuse(cached_results)
                     return (
                         cached_results.get("healthy_endpoints", []),
                         cached_results.get("unhealthy_endpoints", []),
@@ -357,6 +362,11 @@ class SharedHealthCheckManager:
         except Exception as e:
             verbose_proxy_logger.error("Error checking health check lock status: %s", str(e))
             return False
+
+    def _note_reuse(self, cached_results: _CachedHealthCheckResults) -> None:
+        probe_timestamp: Final = cached_results.get("timestamp")
+        self.reused_an_already_reused_probe = probe_timestamp == self._last_reused_probe_timestamp
+        self._last_reused_probe_timestamp = probe_timestamp
 
     @with_service_target(HEALTH_CHECKS_TARGET)
     async def get_health_check_status(self) -> dict[str, object]:

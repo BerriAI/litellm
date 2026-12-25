@@ -4625,7 +4625,7 @@ def _exception_for_saved_status(endpoint: Mapping[str, object], exception_status
 
 
 def _health_check_failure(
-    endpoint: Mapping[str, object], exceptions: Mapping[str, Exception]
+    endpoint: Mapping[str, object], exceptions: Mapping[str, Exception], *, count_saved_verdicts: bool = True
 ) -> tuple[str, Exception, int] | None:
     model_id: Final = endpoint.get("model_id")
     if not isinstance(model_id, str) or not model_id:
@@ -4635,7 +4635,7 @@ def _health_check_failure(
         status: Final = getattr(probed, "status_code", 500)
         return model_id, probed, status if isinstance(status, int) else 500
     saved_status: Final = endpoint.get("exception_status")
-    if not isinstance(saved_status, int):
+    if not count_saved_verdicts or not isinstance(saved_status, int):
         return None
     return model_id, _exception_for_saved_status(endpoint, saved_status), saved_status
 
@@ -4644,6 +4644,8 @@ def _write_health_state_to_router_cache(
     healthy_endpoints: list,
     unhealthy_endpoints: list,
     exceptions_by_model_id: dict | None = None,
+    *,
+    count_saved_verdicts: bool = True,
 ) -> None:
     """
     Write deployment health states to the router's health state cache
@@ -4692,7 +4694,7 @@ def _write_health_state_to_router_cache(
             return
 
         for endpoint in unhealthy_endpoints:
-            failure = _health_check_failure(endpoint, _exceptions)
+            failure = _health_check_failure(endpoint, _exceptions, count_saved_verdicts=count_saved_verdicts)
             if failure is None:
                 continue
             model_id, original_exception, exception_status = failure
@@ -4969,7 +4971,13 @@ async def _run_background_health_check():
             )
 
         # Write health state to router cache for health-check-driven routing
-        _write_health_state_to_router_cache(list(routing_healthy), list(routing_unhealthy), _exceptions_by_model_id)
+        _write_health_state_to_router_cache(
+            list(routing_healthy),
+            list(routing_unhealthy),
+            _exceptions_by_model_id,
+            count_saved_verdicts=shared_health_manager is None
+            or not shared_health_manager.reused_an_already_reused_probe,
+        )
 
         await asyncio.sleep(health_check_interval)
 
