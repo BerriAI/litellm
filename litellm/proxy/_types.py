@@ -5803,6 +5803,13 @@ class StoredDefaultInternalUserParams(DefaultInternalUserParams):
 
     _read_limits = field_validator("max_parallel_requests", "tpm_limit", "rpm_limit", mode="wrap")(_none_when_invalid)
 
+    @field_validator("budget_duration")
+    @classmethod
+    def applied_budget_duration(cls, value: str | None) -> str | None:
+        from litellm.proxy.common_utils.timezone_utils import budget_duration_error
+
+        return None if budget_duration_error(value) is not None else value
+
 
 class BaseDailySpendTransaction(TypedDict):
     date: str

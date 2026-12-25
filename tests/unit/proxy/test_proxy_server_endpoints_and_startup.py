@@ -14113,32 +14113,37 @@ async def test_delete_config_general_settings_emits_deleted_audit_log(monkeypatc
 
 
 @pytest.mark.parametrize(
-    ("default_internal_user_params", "expected_status"),
+    ("litellm_settings", "expected_error"),
     [
-        ({"budget_duration": "banana"}, 400),
-        ({"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]}, 400),
-        ({"budget_duration": "30d", "budget_limits": [{"budget_duration": "1d", "max_budget": 2}]}, 200),
+        ({"default_internal_user_params": {"budget_duration": "banana"}}, "Invalid budget_duration 'banana'"),
+        (
+            {"default_internal_user_params": {"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]}},
+            "Invalid budget_duration 'banana'",
+        ),
+        ({"default_internal_user_params": "banana"}, "default_internal_user_params: Input should be an object"),
+        ({"internal_user_budget_duration": "banana"}, "internal_user_budget_duration: Invalid budget_duration"),
+        ({"default_internal_user_params": {"budget_duration": "30d"}, "internal_user_budget_duration": "1mo"}, None),
+        (
+            {"default_internal_user_params": {"budget_limits": [{"budget_duration": "1d", "max_budget": 2}]}},
+            None,
+        ),
     ],
-    ids=["bad-scalar", "bad-window", "good"],
+    ids=["bad-scalar", "bad-window", "not-an-object", "bad-internal-user-duration", "good-scalars", "good-window"],
 )
 def test_update_config_refuses_a_default_user_budget_that_user_new_refuses(
-    _update_config_setup, default_internal_user_params, expected_status
+    _update_config_setup, litellm_settings, expected_error
 ):
-    from litellm.proxy.common_utils.timezone_utils import budget_duration_error
-
     client, prisma, restore = _update_config_setup(initial_rows={"litellm_settings": {"drop_params": True}})
     try:
-        resp: Final = client.post(
-            "/config/update",
-            json={"litellm_settings": {"default_internal_user_params": default_internal_user_params}},
-        )
-        assert resp.status_code == expected_status, resp.text
+        resp: Final = client.post("/config/update", json={"litellm_settings": litellm_settings})
         stored: Final = prisma.db.litellm_config.rows["litellm_settings"]
-        if expected_status == 400:
-            assert budget_duration_error("banana") in resp.text
+        if expected_error is not None:
+            assert resp.status_code == 400, resp.text
+            assert expected_error in resp.text
             assert stored == {"drop_params": True}
         else:
-            assert stored["default_internal_user_params"] == default_internal_user_params
+            assert resp.status_code == 200, resp.text
+            assert {key: stored[key] for key in litellm_settings} == litellm_settings
     finally:
         restore()
 

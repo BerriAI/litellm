@@ -3415,6 +3415,8 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
                 "default_internal_user_params": {"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]}
             }
         },
+        {"litellm_settings": {"default_internal_user_params": "banana"}},
+        {"litellm_settings": {"internal_user_budget_duration": "banana"}},
     ],
     ids=[
         "responses-ttl",
@@ -3425,6 +3427,8 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         "router-settings-not-a-mapping",
         "default-user-budget-duration",
         "default-user-budget-window",
+        "default-user-params-not-an-object",
+        "internal-user-budget-duration",
     ],
 )
 async def test_bucket_config_reload_refuses_an_upload_with_a_bad_setting_before_changing_anything(
@@ -5642,27 +5646,32 @@ async def test_load_config_refuses_to_start_when_a_guardrail_setting_has_the_wro
     ("default_params_yaml", "expected_error"),
     [
         (
-            "    budget_duration: banana\n",
+            "\n    budget_duration: banana\n",
             f"default_internal_user_params.budget_duration: {budget_duration_error('banana')}",
         ),
         (
-            "    budget_limits:\n      - budget_duration: banana\n        max_budget: 5\n",
+            "\n    budget_limits:\n      - budget_duration: banana\n        max_budget: 5\n",
             f"default_internal_user_params.budget_limits: Value error, {budget_duration_error('banana')}",
         ),
         (
-            "    budget_limits:\n"
+            "\n    budget_limits:\n"
             "      - budget_duration: 1d\n        max_budget: 5\n"
             "      - budget_duration: 1d\n        max_budget: 2\n",
             "Each budget duration may appear only once",
         ),
+        (" banana\n", "default_internal_user_params: Input should be an object"),
+        (
+            " null\n  internal_user_budget_duration: banana\n",
+            f"internal_user_budget_duration: {budget_duration_error('banana')}",
+        ),
     ],
-    ids=["scalar", "window", "duplicate-windows"],
+    ids=["scalar", "window", "duplicate-windows", "not-an-object", "internal-user-budget-duration"],
 )
 async def test_load_config_refuses_to_start_on_a_default_user_budget_that_user_new_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default_params_yaml: str, expected_error: str
 ):
     config_file: Final = tmp_path / "default_user_budget.yaml"
-    config_file.write_text("model_list: []\nlitellm_settings:\n  default_internal_user_params:\n" + default_params_yaml)
+    config_file.write_text("model_list: []\nlitellm_settings:\n  default_internal_user_params:" + default_params_yaml)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
     monkeypatch.setattr(litellm, "default_internal_user_params", None)
@@ -5675,21 +5684,35 @@ async def test_load_config_refuses_to_start_on_a_default_user_budget_that_user_n
 
 
 @pytest.mark.parametrize(
-    ("stored_value", "expected_error"),
+    ("stored_value", "applied", "expected_error"),
     [
         (
-            {"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]},
+            {
+                "user_role": "internal_user_viewer",
+                "max_budget": 1,
+                "budget_duration": "30d",
+                "budget_limits": [{"budget_duration": "banana", "max_budget": 5}],
+            },
+            {"user_role": "internal_user_viewer", "max_budget": 1, "budget_duration": "30d"},
             f"default_internal_user_params.budget_limits: Value error, {budget_duration_error('banana')}",
         ),
-        ("banana", "default_internal_user_params: Input should be an object"),
+        (
+            {"user_role": "internal_user_viewer", "max_budget": 1, "budget_duration": "1 day"},
+            {"user_role": "internal_user_viewer", "max_budget": 1},
+            f"default_internal_user_params.budget_duration: {budget_duration_error('1 day')}",
+        ),
+        ("banana", None, "default_internal_user_params: Input should be an object"),
     ],
-    ids=["bad-window", "not-an-object"],
+    ids=["bad-window", "bad-scalar", "not-an-object"],
 )
-def test_a_db_stored_default_user_budget_that_user_new_refuses_never_reaches_new_users(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stored_value: object, expected_error: str
+def test_a_db_stored_default_user_budget_reaches_new_users_without_what_user_new_refuses(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stored_value: object,
+    applied: Mapping[str, object] | None,
+    expected_error: str,
 ):
-    current: Final = {"budget_duration": "30d", "max_budget": 5}
-    monkeypatch.setattr(litellm, "default_internal_user_params", current)
+    monkeypatch.setattr(litellm, "default_internal_user_params", {"budget_duration": "7d"})
     proxy_config: Final = ProxyConfig()
     stored_row: Final = {"default_internal_user_params": stored_value}
 
@@ -5699,7 +5722,7 @@ def test_a_db_stored_default_user_budget_that_user_new_refuses_never_reaches_new
                 proxy_config._prepared_db_settings_values("litellm_settings", stored_row)
             )
 
-    assert litellm.default_internal_user_params == current
+    assert litellm.default_internal_user_params == applied
     assert "budget_limits" not in get_new_internal_user_defaults(user_id="member-1")
     refusals: Final = [
         record.getMessage() for record in caplog.records if "default_internal_user_params" in record.getMessage()
@@ -5713,6 +5736,30 @@ def test_a_db_stored_default_user_budget_that_user_new_refuses_never_reaches_new
         )
     )
     assert litellm.default_internal_user_params == {"budget_duration": "7d"}
+
+
+@pytest.mark.asyncio
+async def test_bucket_reload_that_drops_the_default_user_budget_leaves_out_what_user_new_refuses_from_the_db(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "default_internal_user_params", None)
+    bucket: Final = _FakeBucket(
+        {**_LUNA_V1, "litellm_settings": {"default_internal_user_params": {"budget_duration": "30d"}}}
+    )
+    proxy_config, _router = await _boot_from_bucket(monkeypatch, bucket)
+    proxy_config._apply_litellm_settings_db_values(
+        proxy_config._prepared_db_settings_values(
+            "litellm_settings",
+            {"default_internal_user_params": {"user_role": "internal_user_viewer", "budget_duration": "banana"}},
+        )
+    )
+    assert litellm.default_internal_user_params == {"budget_duration": "30d"}
+
+    bucket.config = {**_LUNA_V2}
+    await proxy_config.reload_bucket_config_models()
+
+    assert litellm.default_internal_user_params == {"user_role": "internal_user_viewer"}
+    assert "budget_duration" not in get_new_internal_user_defaults(user_id="member-1")
 
 
 @pytest.mark.asyncio

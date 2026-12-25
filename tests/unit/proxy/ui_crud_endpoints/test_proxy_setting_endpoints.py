@@ -494,6 +494,20 @@ class TestProxySettingEndpoints:
         # Verify save_config was called exactly once
         assert mock_proxy_config["save_call_count"]() == 1
 
+    def test_get_internal_user_settings_shows_a_saved_budget_duration_user_new_refuses_as_unset(
+        self, mock_proxy_config, mock_auth
+    ):
+        mock_proxy_config["config"]["litellm_settings"]["default_internal_user_params"]["budget_duration"] = "1 day"
+
+        response: Final = client.get("/get/internal_user_settings")
+
+        assert response.status_code == 200, response.text
+        values: Final = response.json()["values"]
+        assert values["budget_duration"] is None
+        assert values["user_role"] == mock_proxy_config["config"]["litellm_settings"]["default_internal_user_params"][
+            "user_role"
+        ]
+
     def test_update_internal_user_settings_refuses_a_budget_duration_user_new_refuses(
         self, mock_proxy_config, mock_auth, monkeypatch
     ):

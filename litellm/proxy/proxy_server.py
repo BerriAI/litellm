@@ -1257,7 +1257,11 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
     DefaultTeamSSOParams,
     LiteLLM_UpperboundKeyGenerateParams,
 )
-from litellm.types.proxy.management_endpoints.user_requests import default_internal_user_params_error
+from litellm.types.proxy.management_endpoints.user_requests import (
+    default_internal_user_params_error,
+    internal_user_budget_duration_error,
+    refused_budget_keys,
+)
 from litellm.types.proxy.model_deprecation import (
     DEFAULT_DEPRECATION_WARN_DAYS,
     ModelDeprecationResponse,
@@ -6238,6 +6242,15 @@ def _as_settings_mapping(value: object) -> Mapping[str, SettingsJsonValue]:
     return _SETTINGS_MAPPING.validate_python(value)
 
 
+def _default_user_budget_settings_error(settings: Mapping[str, object]) -> str | None:
+    default_user_params: Final = settings.get("default_internal_user_params")
+    errors: Final = (
+        None if default_user_params is None else default_internal_user_params_error(default_user_params),
+        internal_user_budget_duration_error(settings.get("internal_user_budget_duration")),
+    )
+    return next((error for error in errors if error is not None), None)
+
+
 _SSO_ENVIRONMENT_VARIABLES: Final = frozenset(SSO_FIELD_ENV_VARS.values())
 _ENVIRONMENT_VALUES: Final = TypeAdapter(Mapping[str, str])
 
@@ -7745,23 +7758,30 @@ class ProxyConfig:
                     litellm.default_max_internal_user_budget = float(value)
                     if litellm.max_internal_user_budget is None:
                         litellm.max_internal_user_budget = litellm.default_max_internal_user_budget
-                elif key == "default_internal_user_params" and isinstance(value, dict):
+                elif key == "default_internal_user_params" and value is not None:
                     if (
                         budget_error := default_internal_user_params_error(_UNTYPED_VALUE.validate_python(value))
                     ) is not None:
                         raise ValueError(budget_error)
-                    litellm.default_internal_user_params = (
-                        {**value, "max_budget": float(value["max_budget"])}
-                        if value.get("max_budget") is not None
-                        else value
-                    )
-                    verbose_proxy_logger.debug(
-                        "%s setting litellm.%s=%s%s",
-                        blue_color_code,
-                        key,
-                        _redact_general_setting_value(key, litellm.default_internal_user_params, is_full_admin=False),
-                        reset_color_code,
-                    )
+                    if isinstance(value, dict):
+                        litellm.default_internal_user_params = (
+                            {**value, "max_budget": float(value["max_budget"])}
+                            if value.get("max_budget") is not None
+                            else value
+                        )
+                        verbose_proxy_logger.debug(
+                            "%s setting litellm.%s=%s%s",
+                            blue_color_code,
+                            key,
+                            _redact_general_setting_value(
+                                key, litellm.default_internal_user_params, is_full_admin=False
+                            ),
+                            reset_color_code,
+                        )
+                elif key == "internal_user_budget_duration" and (
+                    duration_error := internal_user_budget_duration_error(_UNTYPED_VALUE.validate_python(value))
+                ):
+                    raise ValueError(duration_error)
                 elif key == "custom_provider_map":
                     from litellm.utils import custom_llm_setup
 
@@ -9636,20 +9656,26 @@ class ProxyConfig:
             _apply_background_response_settings(self.litellm_settings.get("responses", {}))
         for key in LITELLM_SETTINGS_SAFE_DB_OVERRIDES:
             if key in db_values and (value := self.litellm_settings.get(key)) is not None:
-                if key == "default_internal_user_params" and self._refuses_db_default_user_params(value):
-                    continue
-                setattr(litellm, key, value)
+                setattr(litellm, key, self._usable_setting(key, value))
 
-    def _refuses_db_default_user_params(self, value: SettingsJsonValue) -> bool:
+    def _usable_setting(self, key: str, value: object) -> object:
+        if key != "default_internal_user_params":
+            return value
         budget_error: Final = default_internal_user_params_error(value)
         if budget_error is not None and budget_error != self._db_default_user_params_refusal_logged:
             verbose_proxy_logger.error(
-                "Ignoring the litellm_settings.default_internal_user_params saved in the DB, which /user/new refuses, "
-                "and keeping the current value until a valid one is saved in Default User Settings: %s",
+                "Leaving out the parts of the litellm_settings.default_internal_user_params saved in the DB that "
+                "/user/new refuses, until a valid value is saved with /config/update or the config file: %s",
                 budget_error,
             )
         self._db_default_user_params_refusal_logged = budget_error
-        return budget_error is not None
+        if budget_error is None:
+            return value
+        if not isinstance(value, Mapping):
+            return None
+        stored: Final = _as_settings_mapping(value)
+        refused: Final = refused_budget_keys(stored)
+        return {name: item for name, item in stored.items() if name not in refused}
 
     def _should_load_db_object(self, object_type: str | SupportedDBObjectType) -> bool:
         return should_load_db_object(object_type=object_type)
@@ -9926,10 +9952,7 @@ class ProxyConfig:
         self, content: Mapping[str, object], settings: Mapping[Section, Mapping[str, SettingsJsonValue]]
     ) -> None:
         _ = _background_response_settings(settings["litellm_settings"].get("responses", {}))
-        default_user_params: Final = settings["litellm_settings"].get("default_internal_user_params")
-        if isinstance(default_user_params, Mapping) and (
-            budget_error := default_internal_user_params_error(default_user_params)
-        ):
+        if (budget_error := _default_user_budget_settings_error(settings["litellm_settings"])) is not None:
             raise ValueError(budget_error)
         trial_router: Final = Router()
         try:
@@ -10252,7 +10275,7 @@ class ProxyConfig:
             }
         )
         for key, value in applied.items():
-            setattr(litellm, key, value)
+            setattr(litellm, key, self._usable_setting(key, value))
 
     def _reload_router_settings(self, upload: _BucketConfigUpload, llm_router: Router) -> None:
         previous, current = self._reload_bucket_section("router_settings", upload)
@@ -23009,10 +23032,7 @@ async def update_config(
                 config_info.litellm_settings if config_info.litellm_settings is not None else {}
             )
         )
-        default_user_params: Final = raw_litellm_settings.get("default_internal_user_params")
-        if isinstance(default_user_params, Mapping) and (
-            budget_error := default_internal_user_params_error(default_user_params)
-        ):
+        if (budget_error := _default_user_budget_settings_error(raw_litellm_settings)) is not None:
             raise HTTPException(status_code=400, detail={"error": budget_error})
         incoming_success_callback: Final = raw_litellm_settings.get("success_callback")
         updated_litellm_settings: Final[Mapping[str, JsonValue]] = _CONFIG_SECTION_VALUES.validate_python(
