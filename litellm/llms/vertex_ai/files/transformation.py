@@ -1181,17 +1181,32 @@ class _RowJsonSchema:
 
 
 @dataclass(frozen=True, slots=True)
+class _UploadedJsonSchema:
+    schema: Mapping[str, object]
+    column_path: _ColumnPath
+    source_json: str
+
+
+@dataclass(frozen=True, slots=True)
+class _SchemalessJsonOutput:
+    column_path: _ColumnPath
+
+
+_JsonOutput: TypeAlias = _UploadedJsonSchema | _SchemalessJsonOutput | None
+
+
+@dataclass(frozen=True, slots=True)
 class _VertexBatchLine:
     rows: tuple[Mapping[str, object], ...]
     columns: tuple[_Columns, ...] = ()
-    json_schema: _RowJsonSchema | None = None
+    json_schema: _JsonOutput = None
 
 
 @dataclass(frozen=True, slots=True)
 class _UnloadableVertexBatchLine:
     problem: str
     columns: tuple[_Columns, ...]
-    json_schema: _RowJsonSchema | None = None
+    json_schema: _JsonOutput = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1385,6 +1400,19 @@ def _with_json_schema_config_in_its_own_column(
     }
 
 
+def _uploaded_json_output(
+    vertex_request_body: Mapping[str, object],
+    json_schema: _RowJsonSchema | None,
+    schema_json: str,
+    loadable: _LoadableJsonSchema,
+) -> _JsonOutput:
+    if json_schema is not None:
+        return _UploadedJsonSchema(loadable.schema, json_schema.column_path, schema_json)
+    generation_config: Final = as_str_mapping(vertex_request_body.get("generationConfig"))
+    text: Final = None if generation_config is None else _response_format_text(generation_config)
+    return None if text is None else _SchemalessJsonOutput(_RESPONSE_FORMAT_SCHEMA_COLUMN_PATH)
+
+
 def _bigquery_loadable_gemini_line(
     vertex_request_body: Mapping[str, object],
     drop_params: bool,
@@ -1403,10 +1431,11 @@ def _bigquery_loadable_gemini_line(
     too, counting `request` as the first level and a json_schema with its `$defs` inlined, so it answers 400 as well.
     """
     json_schema: Final = _response_json_schema(vertex_request_body)
+    schema_json: Final = "" if json_schema is None else json.dumps(json_schema.schema)
     loadable: Final = (
         _NO_JSON_SCHEMA
         if json_schema is None
-        else loadable_json_schema(json.dumps(json_schema.schema), drop_params, json_schema.column_path)
+        else loadable_json_schema(schema_json, drop_params, json_schema.column_path)
     )
     without_json_schema: Final = _with_json_schema(
         vertex_request_body, None if json_schema is None else _EMPTY_JSON_SCHEMA
@@ -1418,9 +1447,7 @@ def _bigquery_loadable_gemini_line(
         _bigquery_nesting_message(columns, loadable),
     )
     message: Final = ". ".join(part for part in messages if part)
-    uploaded_json_schema: Final = (
-        None if json_schema is None else _RowJsonSchema(loadable.schema, json_schema.column_path)
-    )
+    uploaded_json_schema: Final = _uploaded_json_output(vertex_request_body, json_schema, schema_json, loadable)
     if message:
         return _UnloadableVertexBatchLine(problem=message, columns=columns, json_schema=uploaded_json_schema)
     request: Final = _with_json_schema(vertex_request_body, None if json_schema is None else loadable.schema)
@@ -1635,7 +1662,7 @@ class _RefusedBatchLine:
     lineno: int
     problem: str
     columns: tuple[_Columns, ...] = ()
-    json_schema: _RowJsonSchema | None = None
+    json_schema: _JsonOutput = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1757,6 +1784,18 @@ class _AcrossBatchLines:
     json_schemas: BatchJsonSchemaMerge
 
 
+def _json_output_clash(json_schemas: BatchJsonSchemaMerge, json_output: _JsonOutput, lineno: int) -> str | None:
+    match json_output:
+        case None:
+            return None
+        case _UploadedJsonSchema(schema=schema, column_path=column_path, source_json=source_json):
+            return json_schemas.clash_problem(column_path, schema, source_json, lineno)
+        case _SchemalessJsonOutput(column_path=column_path):
+            return json_schemas.schemaless_problem(column_path, lineno)
+        case _:
+            assert_never(json_output)
+
+
 def _case_clash_order(clash: _CaseClash) -> tuple[str, str, str]:
     return (clash.key.casefold(), clash.key, clash.first.key)
 
@@ -1849,11 +1888,7 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
         if isinstance(line, _StoppedBatchCheck):
             return line
         case_clashes: Final = across_lines.spellings.clashes(line.columns, lineno)
-        merge_clash: Final = (
-            None
-            if line.json_schema is None
-            else across_lines.json_schemas.clash_problem(line.json_schema.column_path, line.json_schema.schema, lineno)
-        )
+        merge_clash: Final = _json_output_clash(across_lines.json_schemas, line.json_schema, lineno)
         problems: Final = (
             *((_cross_line_case_clash_problem(case_clashes),) if case_clashes else ()),
             *((merge_clash,) if merge_clash is not None else ()),

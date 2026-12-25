@@ -4439,6 +4439,47 @@ def test_google_maps_rows_whose_json_schemas_the_batch_merge_breaks_answer_400(c
     assert exc_info.value.status_code == 400
 
 
+def _google_maps_json_object_entry() -> Mapping[str, object]:
+    return dict(
+        _chat_entry(
+            "gemini-2.5-flash", {"response_format": {"type": "json_object"}, "tools": list(_GOOGLE_MAPS_TOOLS)}
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("schema_first", "message_start"),
+    [
+        (True, "Batch input file line 2 could not be converted to a Vertex AI request: it asks for JSON with no"),
+        (False, "Batch input file line 2 could not be converted to a Vertex AI request: its json_schema cannot share"),
+    ],
+    ids=["schema_row_first", "json_object_row_first"],
+)
+def test_a_google_maps_json_object_row_beside_a_google_maps_json_schema_row_answers_400(
+    config: VertexAIFilesConfig, schema_first: bool, message_start: str
+) -> None:
+    """A Maps row asking for JSON with no schema shares the responseFormat column with a Maps schema row, so its
+    schema loads as null and Vertex failed it with 'schema at top-level must be a boolean or an object'"""
+    schema_entry: Final = _schema_entry(_ANSWER_SCHEMA, tools=list(_GOOGLE_MAPS_TOOLS))
+    json_object_entry: Final = _google_maps_json_object_entry()
+    entries: Final = [schema_entry, json_object_entry] if schema_first else [json_object_entry, schema_entry]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.message.startswith(message_start)
+    assert "line 1" in exc_info.value.message
+
+
+def test_google_maps_json_object_rows_without_any_json_schema_row_upload(config: VertexAIFilesConfig) -> None:
+    rows: Final = _uploaded_rows(
+        config, _GEMINI_DEPLOYMENT, [_google_maps_json_object_entry(), _google_maps_json_object_entry()]
+    )
+
+    assert len(rows) == 2
+
+
 def test_a_google_maps_row_json_schema_never_merges_with_a_plain_row_json_schema(config: VertexAIFilesConfig) -> None:
     entries: Final = [_schema_entry(_ANSWER_SCHEMA), _schema_entry(_CITY_SCHEMA, tools=list(_GOOGLE_MAPS_TOOLS))]
 
@@ -4466,6 +4507,10 @@ def test_a_google_maps_row_json_schema_never_merges_with_a_plain_row_json_schema
             _object_schema({"x": {"type": "string"}}),
             _object_schema({"x": {"type": "string", "anyOf": [{"type": "string"}]}}),
         ),
+        (
+            _object_schema({"x": {"type": ["string", "null"]}}),
+            _object_schema({"x": {"anyOf": [{"type": "string"}, {"type": "null"}]}}),
+        ),
     ],
     ids=[
         "identical_schemas_and_a_plain_row",
@@ -4474,6 +4519,7 @@ def test_a_google_maps_row_json_schema_never_merges_with_a_plain_row_json_schema
         "required_on_one_row",
         "different_descriptions",
         "any_of_on_one_row",
+        "type_list_beside_any_of",
     ],
 )
 def test_json_schemas_the_batch_merge_keeps_valid_upload_unchanged(

@@ -1,3 +1,4 @@
+import hashlib
 import itertools
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ _SchemaPath: TypeAlias = tuple[str, ...]
 _FieldKind: TypeAlias = Literal["an object", "a list", "a single value"]
 _ARRAY_ELEMENT: Final = "[]"
 _RECENT_SCHEMAS_KEPT: Final = 16
+_MAX_REMEMBERED_SCHEMAS: Final = 100_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +45,13 @@ class _KindClash:
     kind: _FieldKind
 
 
-_MergeClash: TypeAlias = _NullClash | _KindClash
+@dataclass(frozen=True, slots=True)
+class _MissingSchemaClash:
+    earlier_lineno: int
+    nulls_this_line: bool
+
+
+_MergeClash: TypeAlias = _NullClash | _KindClash | _MissingSchemaClash
 
 
 def _field_kind(value: object) -> _FieldKind | None:
@@ -132,16 +140,42 @@ def _clash_reason(clash: _MergeClash) -> str:
         case _NullClash(nulls_this_line=nulls_this_line, path=path):
             nulled: Final = "this line's json_schema" if nulls_this_line else "that json_schema"
             return f"which would set {_shown_path(path)} to null in {nulled}, and Vertex AI refuses that null"
+        case _MissingSchemaClash(nulls_this_line=nulls_this_line):
+            nulled_line: Final = "this line" if nulls_this_line else "that line"
+            return f"which would set the json_schema of {nulled_line} to null, and Vertex AI refuses that null"
         case _:
             assert_never(clash)
 
 
+def _clash_subject(clash: _MergeClash) -> str:
+    match clash:
+        case _MissingSchemaClash(earlier_lineno=earlier_lineno, nulls_this_line=True):
+            return (
+                "it asks for JSON with no json_schema, so it cannot share a Vertex AI batch with the json_schema on "
+                f"line {earlier_lineno}"
+            )
+        case _MissingSchemaClash(earlier_lineno=earlier_lineno, nulls_this_line=False):
+            return (
+                f"its json_schema cannot share a Vertex AI batch with line {earlier_lineno}, which asks for JSON "
+                "with no json_schema"
+            )
+        case _:
+            return f"its json_schema cannot share a Vertex AI batch with the json_schema on line {clash.earlier_lineno}"
+
+
 def _clash_problem(clash: _MergeClash) -> str:
     return (
-        f"its json_schema cannot share a Vertex AI batch with the json_schema on line {clash.earlier_lineno}, "
-        f"because Vertex AI loads every row of a batch file into one BigQuery table, {_clash_reason(clash)}. Put "
-        "rows with these json_schemas in separate batch files"
+        f"{_clash_subject(clash)}, because Vertex AI loads every row of a batch file into one BigQuery table, "
+        f"{_clash_reason(clash)}. Put rows with these json_schemas in separate batch files"
     )
+
+
+def _schema_digest(source_json: str) -> bytes:
+    return hashlib.blake2b(source_json.encode(), digest_size=16).digest()
+
+
+def _is_column(field: _SchemaPath) -> bool:
+    return field[-1] != _ARRAY_ELEMENT
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,8 +198,11 @@ class _ColumnJsonSchemas:
         self._kinds: dict[_SchemaPath, _RecordedKind] = {}  # mutable-ok: same
         self._null_refusing_linenos: dict[_SchemaPath, dict[str, int]] = {}  # mutable-ok: same
         self._sorted_null_refusing: dict[_SchemaPath, tuple[str, ...]] = {}  # mutable-ok: same
+        self._column_count = 0
+        self._schemaless_lineno: int | None = None
         self._recent_recorded: tuple[Mapping[str, object], ...] = ()
-        self._recent_refused: tuple[tuple[Mapping[str, object], _MergeClash], ...] = ()
+        self._recorded_digests: set[bytes] = set()  # mutable-ok: one entry per distinct recorded schema
+        self._refused_digests: dict[bytes, _MergeClash] = {}  # mutable-ok: one entry per distinct refused schema
 
     def _kind_changed(self, field: _SchemaPath, kind: _FieldKind) -> bool:
         recorded: Final = self._kinds.get(field)
@@ -202,8 +239,10 @@ class _ColumnJsonSchemas:
 
     def _record(self, shape: _SchemaShape, lineno: int) -> bool:
         new_fields: Final = shape.fields - self._fields
-        if len(self._fields) + len(new_fields) > self._max_tracked_fields:
+        new_columns: Final = sum(map(_is_column, new_fields))
+        if self._column_count + new_columns > self._max_tracked_fields:
             return False
+        self._column_count += new_columns
         self._fields.update(new_fields)
         self._node_linenos.update(dict.fromkeys(shape.fields_by_node.keys() - self._node_linenos.keys(), lineno))
         self._kinds.update(
@@ -214,10 +253,32 @@ class _ColumnJsonSchemas:
             self._sorted_null_refusing.pop(field[:-1], None)
         return True
 
-    def clash(self, schema: Mapping[str, object], lineno: int) -> _MergeClash | None:
+    def schemaless_clash(self, lineno: int) -> _MergeClash | None:
+        first_schema_lineno: Final = self._node_linenos.get(())
+        if first_schema_lineno is not None:
+            return _MissingSchemaClash(first_schema_lineno, nulls_this_line=True)
+        if self._schemaless_lineno is None:
+            self._schemaless_lineno = lineno
+        return None
+
+    def _remember(self, schema: Mapping[str, object], digest: bytes, clash: _MergeClash | None) -> None:
+        if len(self._recorded_digests) + len(self._refused_digests) >= _MAX_REMEMBERED_SCHEMAS:
+            return
+        if clash is None:
+            self._recorded_digests.add(digest)
+            self._recent_recorded = (*self._recent_recorded[1 - _RECENT_SCHEMAS_KEPT :], schema)
+        else:
+            self._refused_digests[digest] = clash
+
+    def clash(self, schema: Mapping[str, object], source_json: str, lineno: int) -> _MergeClash | None:
+        if self._schemaless_lineno is not None:
+            return _MissingSchemaClash(self._schemaless_lineno, nulls_this_line=False)
         if any(schema is recorded for recorded in self._recent_recorded):
             return None
-        refused_before: Final = next((clash for refused, clash in self._recent_refused if refused is schema), None)
+        digest: Final = _schema_digest(source_json)
+        if digest in self._recorded_digests:
+            return None
+        refused_before: Final = self._refused_digests.get(digest)
         if refused_before is not None:
             return refused_before
         shape: Final = _schema_shape(schema)
@@ -226,10 +287,8 @@ class _ColumnJsonSchemas:
             or self._clash_nulling_an_earlier_line(shape)
             or self._clash_nulling_this_line(shape)
         )
-        if clash is not None:
-            self._recent_refused = (*self._recent_refused[1 - _RECENT_SCHEMAS_KEPT :], (schema, clash))
-        elif self._record(shape, lineno):
-            self._recent_recorded = (*self._recent_recorded[1 - _RECENT_SCHEMAS_KEPT :], schema)
+        if clash is not None or self._record(shape, lineno):
+            self._remember(schema, digest, clash)
         return clash
 
 
@@ -244,9 +303,18 @@ class BatchJsonSchemaMerge:
         self._max_tracked_fields = max_tracked_fields
         self._columns: dict[tuple[str, ...], _ColumnJsonSchemas] = {}  # mutable-ok: one entry per schema column
 
-    def clash_problem(self, column_path: tuple[str, ...], schema: Mapping[str, object], lineno: int) -> str | None:
+    def clash_problem(
+        self, column_path: tuple[str, ...], schema: Mapping[str, object], source_json: str, lineno: int
+    ) -> str | None:
         column: Final = self._columns.get(column_path) or self._columns.setdefault(
             column_path, _ColumnJsonSchemas(self._max_tracked_fields)
         )
-        clash: Final = column.clash(schema, lineno)
+        clash: Final = column.clash(schema, source_json, lineno)
+        return None if clash is None else _clash_problem(clash)
+
+    def schemaless_problem(self, column_path: tuple[str, ...], lineno: int) -> str | None:
+        column: Final = self._columns.get(column_path) or self._columns.setdefault(
+            column_path, _ColumnJsonSchemas(self._max_tracked_fields)
+        )
+        clash: Final = column.schemaless_clash(lineno)
         return None if clash is None else _clash_problem(clash)
