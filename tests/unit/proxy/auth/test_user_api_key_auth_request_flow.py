@@ -11135,6 +11135,53 @@ async def test_router_settings_model_group_alias_authorizes_target_for_key(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("level", ["key", "team"])
+@pytest.mark.parametrize(
+    ("query_model", "body_model"), [(None, "alias-model"), ("alias-model", "gpt-b")], ids=["body-model", "query-model"]
+)
+async def test_queued_chat_is_authorized_and_routed_on_the_router_settings_model_group_alias_target(
+    monkeypatch: pytest.MonkeyPatch, level: str, query_model: str | None, body_model: str
+) -> None:
+    from starlette.responses import Response
+
+    from litellm.proxy.proxy_server import async_queue_request
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-fake", "mock_response": name},
+            }
+            for name in ("gpt-a", "gpt-b")
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    route: Final = "/queue/chat/completions"
+    data: Final = {"model": body_model, "messages": [{"role": "user", "content": "hi"}], "priority": 0}
+    request: Final = _alias_request(route, data)
+    request.scope["endpoint"] = async_queue_request
+    request.scope["query_string"] = f"model={query_model}".encode() if query_model is not None else b""
+    token: Final = _alias_token(monkeypatch, level, {"alias-model": "gpt-a"}, ["gpt-a", "gpt-b"])
+
+    await _enforce_alias_access(token, data, route, request, router)
+    response: Final = await async_queue_request(
+        request=request, fastapi_response=Response(), model=query_model, user_api_key_dict=token
+    )
+
+    assert response.choices[0].message.content == "gpt-a"
+
+    denied: Final = _alias_token(monkeypatch, level, {"alias-model": "gpt-b"}, ["gpt-a"])
+    denied_data: Final = {"model": "gpt-a" if query_model else body_model, "messages": [], "priority": 0}
+    denied_request: Final = _alias_request(route, denied_data)
+    denied_request.scope["endpoint"] = async_queue_request
+    denied_request.scope["query_string"] = request.scope["query_string"]
+    with pytest.raises(ProxyException) as exc:
+        await _enforce_alias_access(denied, denied_data, route, denied_request, router)
+    assert "gpt-b" in exc.value.message
+
+
+@pytest.mark.asyncio
 async def test_router_settings_model_group_alias_leaves_form_bodies_alone(monkeypatch):
     """LIT-3054: a multipart body cannot be re-serialized as JSON, so auth must not rewrite it."""
     router = _alias_router()

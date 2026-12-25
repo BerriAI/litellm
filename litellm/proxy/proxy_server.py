@@ -652,6 +652,7 @@ from litellm.proxy.common_utils.html_forms.default_credentials_hint import shoul
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
     check_file_size_under_limit,
     decode_form_routing_fields,
+    dispatched_url_model,
     dispatches_url_model,
     get_form_data,
     parse_json_route_body,
@@ -21620,7 +21621,7 @@ async def alerting_settings(
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
 )
-@dispatches_url_model("model", "completion", group_alias="ignored")
+@dispatches_url_model("model", "completion", group_alias="applied")
 async def async_queue_request(
     request: Request,
     fastapi_response: Response,
@@ -21657,10 +21658,11 @@ async def async_queue_request(
             "body": copy.copy(data),  # use copy instead of deepcopy
         }
 
+        url_model: Final = dispatched_url_model(request, data.get("model"))
         data["model"] = (
             general_settings.get("completion_model", None)  # server default
             or user_model  # model name passed via cli args
-            or model  # for azure deployments
+            or (url_model.target if url_model is not None else model)  # for azure deployments
             or data.get("model", None)  # default passed in http request
         )
 
