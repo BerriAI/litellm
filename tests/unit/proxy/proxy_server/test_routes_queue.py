@@ -28,6 +28,11 @@ from litellm.exceptions import BadRequestError, ServiceUnavailableError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.route_llm_request import (
+    GATED_MOCK_PARAM_NAMES,
+    MOCK_TESTING_CONFIG_KEY,
+    MockTestingParamsDisabledError,
+)
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.proxy.utils import ProxyLogging
 
@@ -361,6 +366,50 @@ def test_a_provider_bad_request_on_the_queue_route_keeps_its_own_message(
     assert error["type"] == "invalid_request_error"
     assert "context window" in error["message"].lower()
     assert "Authentication Error" not in error["message"]
+
+
+@pytest.mark.parametrize("mock_param", GATED_MOCK_PARAM_NAMES)
+@pytest.mark.parametrize("stream", [False, True], ids=("non-streaming", "streaming"))
+def test_a_queued_call_refuses_a_mock_testing_param_the_admin_did_not_enable(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_param: str,
+    stream: bool,
+) -> None:
+    router: Final = _queue_router(monkeypatch, default_priority=0)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    payload: Final = {
+        "model": "gpt-4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": stream,
+        "timeout": 1,
+        mock_param: 0 if mock_param == "mock_delay" else True,
+    }
+    with patch.object(router.scheduler, "add_request", wraps=router.scheduler.add_request) as add_request:
+        with auth_as():
+            response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 400, response.text
+    error: Final = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["message"] == MockTestingParamsDisabledError(params=(mock_param,)).detail["error"]
+    assert add_request.await_count == 0
+
+
+@pytest.mark.parametrize("mock_param", GATED_MOCK_PARAM_NAMES)
+def test_a_queued_call_forwards_a_mock_testing_param_once_the_admin_enabled_them(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    monkeypatch: pytest.MonkeyPatch,
+    patched_queue: MagicMock,
+    mock_param: str,
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {MOCK_TESTING_CONFIG_KEY: True})
+    payload: Final = {"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], "priority": 0, mock_param: True}
+    with auth_as():
+        response: Final = client.post("/queue/chat/completions", json=payload)
+    assert response.status_code == 200, response.text
+    assert patched_queue.schedule_acompletion.call_args.kwargs[mock_param] is True
 
 
 @pytest.mark.parametrize(

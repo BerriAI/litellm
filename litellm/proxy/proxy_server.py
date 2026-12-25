@@ -1110,7 +1110,13 @@ from litellm.proxy.public_endpoints.public_v1 import router as public_v1_router
 from litellm.proxy.rag_endpoints.endpoints import router as rag_router
 from litellm.proxy.rerank_endpoints.endpoints import router as rerank_router
 from litellm.proxy.response_api_endpoints.endpoints import router as response_router
-from litellm.proxy.route_llm_request import per_request_router_settings, route_request
+from litellm.proxy.route_llm_request import (
+    MockTestingParamsDisabledError,
+    mock_testing_params_allowed,
+    per_request_router_settings,
+    raise_if_mock_testing_params_disallowed,
+    route_request,
+)
 from litellm.proxy.route_priority import hot_routes_first
 from litellm.proxy.search_endpoints.endpoints import router as search_router
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
@@ -21672,6 +21678,7 @@ async def async_queue_request(
         data: Final = str_keyed_body if isinstance(str_keyed_body, dict) else {**unpackable_mapping(queued_body)}
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
         drop_client_set_user_api_key_fields(data)
+        raise_if_mock_testing_params_disallowed(data, allowed=mock_testing_params_allowed())
         await refuse_s3_media_the_key_may_not_read(
             data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
         )
@@ -21818,6 +21825,8 @@ def _queued_call_failure(e: Exception) -> ProxyException:
             code=e.status_code,
             headers=relayable_raised_headers(e),
         )
+    if isinstance(e, MockTestingParamsDisabledError):
+        return proxy_exception_from_http_exception(e, {})
     return proxy_exception_for(e, default_status_code=status.HTTP_400_BAD_REQUEST)
 
 
