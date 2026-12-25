@@ -1685,9 +1685,11 @@ def _mirror_safe_headers(headers: object) -> dict[str, str]:  # mutable-ok: a fr
 
 
 def _mirror_provider_specific_header(scoped: object) -> tuple[Mapping[str, object], ...]:
-    entries: Final = (
-        (scoped,) if isinstance(scoped, Mapping) else _SILENT_TOOL_LIST_ADAPTER.validate_python(scoped or ())
-    )
+    single: Final = as_dict(scoped)
+    try:
+        entries: Final[tuple[object, ...]] = (single,) if single else _SILENT_TOOL_LIST_ADAPTER.validate_python(scoped)
+    except ValidationError:
+        return ()
     return tuple(
         {**as_dict(entry), "extra_headers": safe_headers}
         for entry in entries
