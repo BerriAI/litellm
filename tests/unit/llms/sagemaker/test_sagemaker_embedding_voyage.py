@@ -890,3 +890,35 @@ def test_cohere_endpoint_the_cost_map_marks_with_mixed_input_embeds_it_despite_a
         {"content": [{"type": "text", "text": "a caption"}]},
     ]
     assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]
+
+
+@pytest.mark.parametrize("embed_input", [["a caption"], [IMAGE, "a caption"]], ids=["text", "mixed"])
+def test_cohere_endpoint_drops_a_callers_own_inputs_field_like_before(embed_input: list[str]) -> None:
+    client = MagicMock()
+    client.invoke_endpoint.return_value = {
+        "Body": MagicMock(
+            read=MagicMock(
+                return_value=json.dumps(
+                    {"embeddings": [[0.1, 0.2], [0.3, 0.4]], "meta": {"billed_units": {"input_tokens": 1}}}
+                ).encode()
+            )
+        )
+    }
+    session = MagicMock()
+    session.client.return_value = client
+
+    with patch("boto3.Session", return_value=session):
+        response = embedding(
+            model="sagemaker/cohere-embed-v4-endpoint",
+            input=embed_input,
+            inputs=[{"content": [{"type": "text", "text": "from the caller"}]}],
+            aws_region_name="us-east-1",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+        )
+
+    assert json.loads(client.invoke_endpoint.call_args.kwargs["Body"]) == {
+        "texts": embed_input,
+        "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+    }
+    assert [row["embedding"] for row in response.data] == [[0.1, 0.2], [0.3, 0.4]]

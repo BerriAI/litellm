@@ -53,6 +53,7 @@ _COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT: Final = re.compile(
 _COHERE_EMBED_MODEL_WITH_MIXED_INPUT: Final = re.compile(r"embed-v(?:[4-9]|[1-9]\d)", re.IGNORECASE)
 _MIXED_INPUT_FLAG: Final = "supports_embedding_mixed_input"
 _COHERE_IMAGE_TYPES: Final = frozenset(("png", "jpeg", "gif", "webp"))
+_CALLER_INPUT_FIELDS: Final = frozenset(("texts", "images", "inputs"))
 _IMAGE_SIGNATURE_CHARS: Final = 24
 
 
@@ -220,6 +221,10 @@ def cohere_embedding_request(
             ),
             input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
         )
+    return _request_by_last_item(model, input)
+
+
+def _request_by_last_item(model: str, input: Sequence[str]) -> CohereEmbeddingRequestWithModel:
     if input and is_base64_encoded(input[-1]):
         return CohereEmbeddingRequestWithModel(model=model, images=list(input), input_type="image")
     return CohereEmbeddingRequestWithModel(
@@ -295,7 +300,11 @@ class CohereEmbeddingConfig(BaseEmbeddingConfig):
     def _transform_request(
         self, model: str, input: list[str], inference_params: Mapping[str, object], custom_llm_provider: str
     ) -> CohereEmbeddingRequestWithModel:
-        transformed_request: Final = cohere_embedding_request(model, input, custom_llm_provider)
+        transformed_request: Final = (
+            _request_by_last_item(model, input)
+            if _CALLER_INPUT_FIELDS & inference_params.keys()
+            else cohere_embedding_request(model, input, custom_llm_provider)
+        )
         for k, v in inference_params.items():
             transformed_request[k] = v
 

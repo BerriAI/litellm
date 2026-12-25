@@ -2892,6 +2892,23 @@ async def test_project_token_limit_prices_the_image_of_a_mixed_batch_as_media_on
     assert await _embedding_pre_call_status(handler, cache, auth, mixed_batch) == mixed_batch_status
 
 
+_SVG_DATA_URI: Final = "data:image/svg+xml;base64," + base64.b64encode(
+    b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
+).decode()
+_TEXT_BYTES_PNG_DATA_URI: Final = "data:image/png;base64," + base64.b64encode(b"hello world, not a png").decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["cohere/embed-v4.0", "cohere.embed-v4:0"], ids=["cohere_v4", "bedrock_cohere_v4"])
+@pytest.mark.parametrize("data_uri", [_SVG_DATA_URI, _TEXT_BYTES_PNG_DATA_URI], ids=["svg", "text_bytes_png"])
+async def test_project_token_limit_counts_a_mixed_batch_data_uri_without_image_bytes_as_the_text_it_is_sent_as(
+    backend: str, data_uri: str
+) -> None:
+    handler, cache, auth, request = _project_limited_embedding_call("model_tpm_limit", (backend,), limit=800)
+
+    assert await _embedding_pre_call_status(handler, cache, auth, {**request, "input": [data_uri, _EMBEDDING_CAPTION]}) == 200
+
+
 @pytest.mark.asyncio
 async def test_project_itpm_limit_reserves_media_tokens_for_an_image_embedding(
     rate_limiter: tuple[RateLimitHandler, DualCache],

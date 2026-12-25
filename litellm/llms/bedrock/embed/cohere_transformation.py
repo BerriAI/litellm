@@ -42,7 +42,7 @@ class BedrockCohereEmbeddingConfig:
             input_type=transformed_request["input_type"],
         )
         for k in CohereEmbeddingRequest.__annotations__:
-            if k in transformed_request:
+            if k in transformed_request and not (k == "inputs" and k in inference_params):
                 new_transformed_request[k] = transformed_request[k]
 
         return new_transformed_request

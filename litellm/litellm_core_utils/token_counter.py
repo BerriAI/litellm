@@ -805,10 +805,11 @@ def _is_pdf_block(block: Mapping[str, object]) -> bool:
     return (_block_str_field(block, "file", "file_data") or "").startswith("data:application/pdf")
 
 
-def _cohere_data_uri_media_scope(model: str, custom_llm_provider: str) -> _DataUriMediaScope:
-    from litellm.llms.cohere.embed.transformation import takes_mixed_input
+def _cohere_data_uri_media_scope(model: str, custom_llm_provider: str, value: object) -> _DataUriMediaScope:
+    from litellm.llms.cohere.embed.transformation import sends_cohere_inputs
 
-    return "per_item" if takes_mixed_input(model, custom_llm_provider) else "whole_batch"
+    items: Final = (value,) if isinstance(value, str) else value if isinstance(value, Sequence) else ()
+    return "per_item" if sends_cohere_inputs(model, items, custom_llm_provider) else "whole_batch"
 
 
 def _bedrock_base_model(resolved_model: str) -> str:
@@ -818,7 +819,7 @@ def _bedrock_base_model(resolved_model: str) -> str:
 
 
 def _bedrock_data_uri_media_scope(
-    resolved_model: str, media: Sequence[Mapping[str, object]], input_type: str | None
+    resolved_model: str, media: Sequence[Mapping[str, object]], input_type: str | None, value: object
 ) -> _DataUriMediaScope | None:
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
     from litellm.utils import supports_embedding_image_input
@@ -828,7 +829,7 @@ def _bedrock_data_uri_media_scope(
         return None
     match BaseAWSLLM.get_bedrock_embedding_provider(base_model):
         case "cohere":
-            return _cohere_data_uri_media_scope(base_model, "bedrock")
+            return _cohere_data_uri_media_scope(base_model, "bedrock", value)
         case "twelvelabs":
             return "per_item" if input_type == "image" else None
         case "nova" if any(map(_is_pdf_block, media)):
@@ -862,7 +863,11 @@ def _is_voyage_embedding_model(model: str) -> bool:
 
 
 def _data_uri_media_scope(
-    model: str, media: Sequence[Mapping[str, object]], input_type: str | None, media_only_in_content: bool
+    model: str,
+    media: Sequence[Mapping[str, object]],
+    input_type: str | None,
+    media_only_in_content: bool,
+    value: object,
 ) -> _DataUriMediaScope | None:
     from litellm.utils import supports_embedding_image_input
 
@@ -873,11 +878,11 @@ def _data_uri_media_scope(
     if media_only_in_content != (provider == "voyage"):
         return None
     if provider == "bedrock":
-        return _bedrock_data_uri_media_scope(resolved_model, media, input_type)
+        return _bedrock_data_uri_media_scope(resolved_model, media, input_type, value)
     if not supports_embedding_image_input(model):
         return None
     if provider == "cohere":
-        return _cohere_data_uri_media_scope(resolved_model, provider)
+        return _cohere_data_uri_media_scope(resolved_model, provider, value)
     return "per_item" if provider in _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS else None
 
 
@@ -969,7 +974,7 @@ def _prices_embedding_media(
 ) -> bool:
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_is_all_media
 
-    scopes: Final = frozenset(_data_uri_media_scope(model, media, input_type, in_content) for model in models)
+    scopes: Final = frozenset(_data_uri_media_scope(model, media, input_type, in_content, value) for model in models)
     return bool(models) and None not in scopes and ("whole_batch" not in scopes or embedding_input_is_all_media(value))
 
 
