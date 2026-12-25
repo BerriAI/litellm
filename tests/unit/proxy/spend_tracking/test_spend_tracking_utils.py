@@ -1773,27 +1773,26 @@ def test_get_response_for_spend_logs_payload_keeps_a_long_compaction_summary_who
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in message["content"]
 
 
-_WEB_SEARCH_ROUTE_CLAUDE: Final = ("anthropic", "claude-sonnet-5-5")
-_WEB_SEARCH_ROUTE_OPENAI_COMPATIBLE: Final = ("openai_like", "search-model")
+_WEB_SEARCH_ROUTE_CLAUDE_RESPONSES: Final = ("anthropic", "claude-sonnet-5-5", "aresponses")
 
 
 def _stored_by_the_legacy_response_helper(
-    route: tuple[str, str], request_body: Mapping[str, object], response: Mapping[str, object]
+    route: tuple[str, str, str], request_body: Mapping[str, object], response: Mapping[str, object]
 ) -> tuple[str, str]:
-    provider, model = route
-    payload: Final = {"response": response, "custom_llm_provider": provider, "model": model}
+    provider, model, call_type = route
+    payload: Final = {"response": response, "custom_llm_provider": provider, "model": model, "call_type": call_type}
     return _stored_request_json(request_body), _get_response_for_spend_logs_payload(cast(StandardLoggingPayload, payload))
 
 
 def _responses_turn_logging_kwargs(
-    route: tuple[str, str], request_body: Mapping[str, object], response: Mapping[str, object]
+    route: tuple[str, str, str], request_body: Mapping[str, object], response: Mapping[str, object]
 ) -> dict[str, object]:
-    provider, model = route
+    provider, model, call_type = route
     return {
         "model": model,
         "litellm_params": {"proxy_server_request": {"body": request_body}, "metadata": {}},
         "standard_logging_object": {
-            "call_type": "aresponses",
+            "call_type": call_type,
             "custom_llm_provider": provider,
             "model": model,
             "model_map_information": None,
@@ -1804,7 +1803,7 @@ def _responses_turn_logging_kwargs(
 
 
 def _stored_by_the_legacy_row_builder(
-    route: tuple[str, str], request_body: Mapping[str, object], response: Mapping[str, object]
+    route: tuple[str, str, str], request_body: Mapping[str, object], response: Mapping[str, object]
 ) -> tuple[str, str]:
     now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
     row: Final = get_logging_payload(
@@ -1814,7 +1813,7 @@ def _stored_by_the_legacy_row_builder(
 
 
 def _stored_by_the_rust_row_builder(
-    route: tuple[str, str], request_body: Mapping[str, object], response: Mapping[str, object]
+    route: tuple[str, str, str], request_body: Mapping[str, object], response: Mapping[str, object]
 ) -> tuple[str, str]:
     from litellm.proxy.spend_tracking.rust_spend_log_rows import spendlogs_payload_rust
 
@@ -1830,7 +1829,9 @@ _ROW_BUILDERS: Final = [
     pytest.param(_stored_by_the_legacy_row_builder, id="legacy_row_builder"),
     pytest.param(_stored_by_the_rust_row_builder, id="rust_row_builder"),
 ]
-_StoredRequestAndResponse = Callable[[tuple[str, str], Mapping[str, object], Mapping[str, object]], tuple[str, str]]
+_StoredRequestAndResponse = Callable[
+    [tuple[str, str, str], Mapping[str, object], Mapping[str, object]], tuple[str, str]
+]
 _TOKEN_SHAPED: Final = "AKIA" + "IOSFODNN7EXAMPLE"
 
 
@@ -1893,7 +1894,7 @@ def test_stored_response_keeps_an_anthropic_web_search_ciphertext_whole_for_prev
     request_body: Final = {"messages": [{"role": "assistant", "content": [search_result_block]}]}
 
     stored_request, stored_response = stored_request_and_response(
-        _WEB_SEARCH_ROUTE_CLAUDE, request_body, _web_search_turn_response(search_result_block, ciphertext)
+        _WEB_SEARCH_ROUTE_CLAUDE_RESPONSES, request_body, _web_search_turn_response(search_result_block, ciphertext)
     )
     stored: Final = json.loads(stored_response)
     message: Final = stored["choices"][0]["message"]
@@ -1912,9 +1913,16 @@ def test_stored_response_keeps_an_anthropic_web_search_ciphertext_whole_for_prev
     assert LITELLM_TRUNCATED_PAYLOAD_FIELD in stored_lookalike["encrypted_content"]
 
 
+@pytest.mark.parametrize(
+    "route",
+    [
+        pytest.param(("openai_like", "search-model", "aresponses"), id="openai_compatible_responses"),
+        pytest.param(("anthropic", "claude-sonnet-5-5", "acompletion"), id="claude_chat_completions"),
+    ],
+)
 @pytest.mark.parametrize("stored_request_and_response", _ROW_BUILDERS)
-def test_stored_response_cuts_and_masks_web_search_results_from_a_route_without_the_anthropic_transformation(
-    monkeypatch: pytest.MonkeyPatch, stored_request_and_response: _StoredRequestAndResponse
+def test_stored_response_cuts_and_masks_web_search_results_no_responses_follow_up_replays(
+    monkeypatch: pytest.MonkeyPatch, stored_request_and_response: _StoredRequestAndResponse, route: tuple[str, str, str]
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -1924,7 +1932,7 @@ def test_stored_response_cuts_and_masks_web_search_results_from_a_route_without_
     search_result_block: Final = _web_search_result_block(ciphertext)
 
     _, stored_response = stored_request_and_response(
-        _WEB_SEARCH_ROUTE_OPENAI_COMPATIBLE, {}, _web_search_turn_response(search_result_block, ciphertext)
+        route, {}, _web_search_turn_response(search_result_block, ciphertext)
     )
     message: Final = json.loads(stored_response)["choices"][0]["message"]
     stored_result: Final = message["provider_specific_fields"]["web_search_results"][0]["content"][0]

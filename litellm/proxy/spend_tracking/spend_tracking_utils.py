@@ -1059,7 +1059,9 @@ def keeps_web_search_ciphertext(payload: Mapping[str, object] | None) -> bool:
     model: Final = None if payload is None else payload.get("model")
     provider: Final = None if payload is None else payload.get("custom_llm_provider")
     return (
-        isinstance(model, str)
+        payload is not None
+        and payload.get("call_type") in _RESPONSES_CALL_TYPES
+        and isinstance(model, str)
         and isinstance(provider, str)
         and _route_runs_anthropic_chat_transformation(model, provider)
     )
