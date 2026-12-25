@@ -54,6 +54,7 @@ from litellm.litellm_core_utils.url_utils import (
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.proxy._types import *
+from litellm.proxy.auth.general_allowlists import configured_allowlist
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
     ResolvedModelTarget,
@@ -308,16 +309,8 @@ def _check_valid_ip(
     return any(_is_address_in_entry(client_address, entry) for entry in allowed_ips), client_ip
 
 
-_ADDRESS_LIST: Final = TypeAdapter(tuple[str, ...])
-
-
 def _configured_allowed_ips(configured: object) -> tuple[str, ...] | None:
-    if configured is None:
-        return None
-    try:
-        return _ADDRESS_LIST.validate_python(configured)
-    except ValidationError:
-        return ()
+    return None if configured is None else configured_allowlist("allowed_ips", configured)
 
 
 def check_complete_credentials(request_body: dict) -> bool:

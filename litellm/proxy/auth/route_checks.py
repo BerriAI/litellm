@@ -6,7 +6,6 @@ from typing import Final, cast
 
 import httpx
 from fastapi import HTTPException, Request, status
-from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -24,6 +23,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+from litellm.proxy.auth.general_allowlists import configured_allowlist
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -170,16 +170,6 @@ def is_proxy_credential_pass_through_route(route: str) -> bool:
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
     return (metadata or {}).get("allowed_passthrough_routes")
-
-
-_ROUTE_LIST: Final = TypeAdapter(tuple[str, ...])
-
-
-def _configured_routes(configured: object) -> tuple[str, ...]:
-    try:
-        return _ROUTE_LIST.validate_python(configured)
-    except ValidationError:
-        return ()
 
 
 class RouteChecks:
@@ -570,7 +560,7 @@ class RouteChecks:
                 "Trying to set allowed_routes. This is an Enterprise feature. %s",
                 CommonProxyErrors.not_premium_user.value,
             )
-        return route in _configured_routes(general_settings_view().get("allowed_routes"))
+        return route in configured_allowlist("allowed_routes", general_settings_view().get("allowed_routes"))
 
     @staticmethod
     def is_unbilled_route(route: str) -> bool:
