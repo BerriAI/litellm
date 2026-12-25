@@ -180,6 +180,22 @@ def billed_for_every_round(
     return billed
 
 
+def billed_with_next_round(
+    billed: ResponsesAPIResponse,
+    billed_breakdown: CostBreakdown | None,
+    next_round: ResponsesAPIResponse,
+    next_breakdown: CostBreakdown | None,
+) -> tuple[ResponsesAPIResponse, CostBreakdown | None]:
+    """Adds one more round to a running total. The total counts as served from the cache only when every round was,
+    so a cached middle round cannot drop the paid rounds' breakdown or charge the fixed margin twice on the next fold."""
+    merged: Final = billed_for_every_round(billed, billed_breakdown, next_round, next_breakdown)
+    set_hidden_params(
+        merged,
+        {**(get_hidden_params(merged) or {}), "cache_hit": served_from_cache(billed) and served_from_cache(next_round)},
+    )
+    return merged, summed_cost_breakdown(billed, billed_breakdown, next_round, next_breakdown)
+
+
 @contextmanager
 def first_round_billed_on_failure(logging_obj: object, first: ResponsesAPIResponse | ModelResponse) -> Generator[None]:
     try:
