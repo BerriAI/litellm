@@ -351,6 +351,7 @@ except (ImportError, AttributeError, TypeError):
 claude_json_str = json.dumps(json_data)
 import importlib.metadata
 from collections.abc import (
+    AsyncIterable,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -2668,24 +2669,7 @@ def client(original_function):
                 raise Exception("Max retries per request hit!")
 
             # MODEL CALL
-            result = original_function(*args, **kwargs)
-            if _is_streaming_request(
-                kwargs=kwargs,
-                call_type=call_type,
-            ):
-                if (
-                    "complete_response" in kwargs
-                    and kwargs["complete_response"] is True
-                    and not isinstance(result, Awaitable)
-                ):
-                    chunks = []
-                    for idx, chunk in enumerate(result):
-                        chunks.append(chunk)
-                    return litellm.stream_chunk_builder(chunks, messages=kwargs.get("messages", None))
-                else:
-                    return result
-
-            return result
+            return original_function(*args, **kwargs)
 
         # Prints Exactly what was passed to litellm function - don't execute any logic here - it should just print
         print_args_passed_to_litellm(original_function, args, kwargs)
@@ -3100,7 +3084,7 @@ def client(original_function):
                         else None
                     )
                     streamed_chunks: Final = (
-                        [chunk async for chunk in bedrock_stream] if bedrock_stream is not None else list(result)
+                        [chunk async for chunk in result] if isinstance(result, AsyncIterable) else list(result)
                     )
                     assembly_chunks: Final = (
                         bedrock_stream.chunks

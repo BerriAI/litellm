@@ -6575,6 +6575,51 @@ def test_parallel_function_call_stream_over_responses_bridge_ignores_events_it_d
     assert response.choices[0].finish_reason == "tool_calls"
 
 
+@respx.mock
+async def test_acompletion_assembles_an_openai_stream_into_a_complete_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    chunk_stub: Final = {"id": "chatcmpl-hello", "object": "chat.completion.chunk", "created": 1, "model": "gpt-6-luna"}
+    deltas: Final = (
+        ({"role": "assistant", "content": "Hel"}, None),
+        ({"content": "lo"}, None),
+        ({}, "stop"),
+    )
+    sse: Final = "".join(
+        f"data: {json.dumps({**chunk_stub, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]})}\n\n"
+        for delta, finish in deltas
+    )
+    respx.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"{sse}data: [DONE]\n\n".encode()
+        )
+    )
+
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-6-luna",
+        api_key="fake_api_key",
+        api_base="https://api.openai.com/v1",
+        messages=[{"role": "user", "content": "Say hello."}],
+        stream=True,
+        complete_response=True,
+    )
+
+    assert isinstance(response, litellm.ModelResponse), response
+    assert (response.choices[0].finish_reason, response.choices[0].message.content) == ("stop", "Hello")
+
+
+async def test_acompletion_assembles_a_mock_response_stream_into_a_complete_response() -> None:
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-6-luna",
+        messages=[{"role": "user", "content": "Say hello."}],
+        mock_response="Hello there",
+        stream=True,
+        complete_response=True,
+    )
+
+    assert isinstance(response, litellm.ModelResponse), response
+    assert (response.choices[0].finish_reason, response.choices[0].message.content) == ("stop", "Hello there")
+
+
 def test_stream_chunk_builder_thinking_blocks():
     from litellm import stream_chunk_builder
     from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
