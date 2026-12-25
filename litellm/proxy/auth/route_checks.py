@@ -150,6 +150,9 @@ _GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
 
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
 _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
+_QUERY_OR_FRAGMENT: Final = re.compile(r"[?#]")
+_STILL_ENCODED_DOT_OR_SLASH: Final = re.compile(r"%(?:25)*(?:2e|2f)", re.IGNORECASE)
+_UNGRANTABLE_ROUTE: Final = "\x00"
 
 
 def _unclamped_subpath(subpath: str) -> str | None:
@@ -164,20 +167,26 @@ def _url_path(path: str) -> str:
         return path
 
 
-def _percent_decodings(path: str) -> tuple[str, ...]:
-    """``path`` and each further percent-decoding of it. An upstream decodes a path it already split from the query,
-    so a decoded ``?`` or ``#`` stays in the path."""
+def _percent_decoding_rounds(path: str) -> tuple[str, ...]:
     return tuple(
         accumulate(range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), lambda decoded, _: unquote(decoded), initial=path)
     )
 
 
-def _ungrantable_while_still_encoded(decodings: tuple[str, ...]) -> tuple[str, ...]:
+def _readings(rounds: tuple[str, ...]) -> tuple[str, ...]:
     """
-    The empty route, which no path grant covers, when the last decoding still decodes: an upstream that keeps
+    Each decoding round read whole and cut at its first ``?`` or ``#``: an upstream that decodes a path it already
+    split from the query keeps a decoded ``?`` in it, while one that parses the decoded path again cuts it there.
+    """
+    return tuple(dict.fromkeys(chain.from_iterable((path, _QUERY_OR_FRAGMENT.split(path, 1)[0]) for path in rounds)))
+
+
+def _ungrantable_while_still_encoded(rounds: tuple[str, ...]) -> tuple[str, ...]:
+    """
+    A route no grant covers when a dot or slash is still percent-encoded after the last round: an upstream that keeps
     decoding could resolve it anywhere, so neither a grant nor a deny entry can be judged on the forms checked.
     """
-    return () if unquote(decodings[-1]) == decodings[-1] else ("",)
+    return (_UNGRANTABLE_ROUTE,) if _STILL_ENCODED_DOT_OR_SLASH.search(rounds[-1]) else ()
 
 
 def _resolved_path(path: str) -> str:
@@ -190,11 +199,12 @@ def _upstream_routes(route: str) -> tuple[str, ...]:
     ``route`` as an upstream may serve it: as is and after each further percent-decoding, each also with its dot
     segments resolved, since the forwarder leaves an escaped ``..`` in place for the upstream to decode.
     """
-    decodings: Final = _percent_decodings(route) if "%" in route else (route,)
+    rounds: Final = _percent_decoding_rounds(route) if "%" in route else (route,)
+    readings: Final = _readings(rounds)
     return (
-        *decodings,
-        *(_resolved_path(path) for path in decodings),
-        *_ungrantable_while_still_encoded(decodings),
+        *readings,
+        *(_resolved_path(path) for path in readings),
+        *_ungrantable_while_still_encoded(rounds),
     )
 
 
@@ -972,15 +982,16 @@ class RouteChecks:
         )
         if prefix is None:
             return (route,)
-        decodings: Final = _percent_decodings(_url_path(route[len(prefix) :]))
+        rounds: Final = _percent_decoding_rounds(_url_path(route[len(prefix) :]))
+        readings: Final = _readings(rounds)
         resolved: Final = tuple(
-            f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in decodings
+            f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in readings
         )
-        unclamped: Final = (_unclamped_subpath(subpath) for subpath in decodings)
+        unclamped: Final = (_unclamped_subpath(subpath) for subpath in readings)
         return (
             *resolved,
             *(f"{prefix}/{subpath}" for subpath in unclamped if subpath is not None),
-            *_ungrantable_while_still_encoded(decodings),
+            *_ungrantable_while_still_encoded(rounds),
         )
 
     @staticmethod

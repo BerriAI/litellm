@@ -5424,6 +5424,26 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
             {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
             id="fal-ai-deny-dot-segments-still-encoded-after-the-last-decoding-round",
         ),
+        pytest.param(
+            "/svc/x/%2525252525252525252e%2525252525252525252e/admin/users",
+            {"allowed_passthrough_routes": [""], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-under-an-empty-grant-dot-segments-still-encoded-after-the-last-decoding-round",
+        ),
+        pytest.param(
+            "/svc/admin%3Fx",
+            {"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-encoded-question-mark-after-the-denied-path",
+        ),
+        pytest.param(
+            "/langfuse/api/public/projects%3Fx",
+            {"allowed_passthrough_routes": ["/langfuse"], "denied_passthrough_routes": ["/langfuse/api/public/projects"]},
+            id="langfuse-deny-encoded-question-mark-after-the-denied-path",
+        ),
+        pytest.param(
+            "/watsonx/ml/v1/text/generation%3Fx",
+            {"allowed_passthrough_routes": ["/watsonx"], "denied_passthrough_routes": ["/watsonx/ml/v1/text/generation"]},
+            id="watsonx-deny-encoded-question-mark-after-the-denied-path",
+        ),
     ],
 )
 def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
@@ -5447,6 +5467,7 @@ def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
         ("/svc/public/%2e%2e/public/items", "/svc/public"),
         ("/svc/public/items%2Fv2", "/svc/public"),
         ("/svc/public/%2525252e%2525252e/public/items", "/svc/public"),
+        ("/svc/public/items%25252525252525252520x", "/svc/public"),
     ],
     ids=[
         "fal-ai",
@@ -5454,6 +5475,7 @@ def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
         "registered-endpoint-encoded-dot-segments",
         "registered-endpoint-encoded-slash",
         "registered-endpoint-dot-segments-encoded-four-times",
+        "registered-endpoint-space-still-encoded-after-the-last-decoding-round",
     ],
 )
 def test_a_dot_segment_route_that_resolves_inside_the_grant_is_allowed(  # test-quality-ok: allowed path returns None, not raising is the observable
