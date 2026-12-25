@@ -164,7 +164,7 @@ describe("buildPricingPatch", () => {
     });
   });
 
-  it("defaults an untouched blank cache read price to a changed input price", () => {
+  it("leaves an untouched blank cache read price unset when the input price changes", () => {
     const edit = {
       customPricing: true,
       values: { ...blankValues, input_cost: 0.000003 },
@@ -173,8 +173,24 @@ describe("buildPricingPatch", () => {
     };
     const patch = buildPricingPatch(edit);
 
-    expect(patch.set).toEqual({ input_cost_per_token: 0.000003, cache_read_input_token_cost: 0.000003 });
+    expect(patch).toEqual({ set: { input_cost_per_token: 0.000003 }, remove: [] });
   });
+
+  it.each([0.00000025, 0])("saves a changed cache read price of %s next to a changed input price", (cacheRead) => {
+    const edit = {
+      customPricing: true,
+      values: { ...blankValues, input_cost: 0.000003, cache_read_cost: cacheRead },
+      isFieldTouched: touched("input_cost", "cache_read_cost"),
+      stored,
+    };
+    const patch = buildPricingPatch(edit);
+
+    expect(patch).toEqual({
+      set: { input_cost_per_token: 0.000003, cache_read_input_token_cost: cacheRead },
+      remove: [],
+    });
+  });
+
   it("does not turn an untouched cost map cache read price into an override when the input price changes", () => {
     const edit = {
       customPricing: true,

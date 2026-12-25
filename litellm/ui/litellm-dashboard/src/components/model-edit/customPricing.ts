@@ -83,8 +83,6 @@ export const buildPricingPatch = ({
   const baseEntries = (Object.keys(BASE_PRICING_PARAMS) as BasePricingField[])
     .filter((field) => isFieldTouched(field))
     .map((field): [string, number | null] => [BASE_PRICING_PARAMS[field], values[field]]);
-  const cacheReadFollowsInput =
-    !isFieldTouched("cache_read_cost") && isFieldTouched("input_cost") && values.cache_read_cost === null;
   const longContextEntries = Object.entries(values.long_context_costs ?? {}).filter(
     ([param]) => isLongContextPricingParam(param) && isFieldTouched(param),
   );
@@ -92,7 +90,6 @@ export const buildPricingPatch = ({
   return {
     set: {
       ...Object.fromEntries(baseEntries),
-      ...(cacheReadFollowsInput && values.input_cost !== null && { cache_read_input_token_cost: values.input_cost }),
       ...Object.fromEntries(longContextEntries.filter(([, rate]) => rate !== null)),
     },
     remove: longContextEntries.filter(([, rate]) => rate === null).map(([param]) => param),

@@ -20763,7 +20763,8 @@
       "inputCost": "Input Cost (per 1M tokens)",
       "outputCost": "Output Cost (per 1M tokens)",
       "cacheReadCost": "Cache Read Cost (per 1M tokens)",
-      "cacheReadCostHint": "If left blank, defaults to Input Cost.",
+      "cacheReadCostHint": "If left blank, known models use their cost map cache read rates, otherwise Input Cost.",
+      "cacheReadCostPlaceholder": "Defaults to the cost map cache read rate, else Input Cost",
       "defaultsToInputCost": "Defaults to Input Cost if blank",
       "cacheWriteCost": "Cache Write Cost (per 1M tokens)",
       "cacheWriteCostHint": "If left blank, defaults to Input Cost (the backend falls back to input_cost_per_token when no cache-write rate is set).",
@@ -21931,8 +21932,8 @@
       },
       "cacheReadCost": {
         "label": "Cache Read Cost (per 1M tokens)",
-        "placeholder": "Defaults to Input Cost if blank",
-        "description": "If left blank on save, defaults to Input Cost."
+        "placeholder": "Defaults to the cost map cache read rate, else Input Cost",
+        "description": "If left blank on save, known models use their cost map cache read rates, otherwise Input Cost."
       },
       "cacheWriteCost": {
         "label": "Cache Write Cost (per 1M tokens)",

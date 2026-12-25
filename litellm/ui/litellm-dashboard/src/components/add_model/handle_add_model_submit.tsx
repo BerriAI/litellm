@@ -43,19 +43,12 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
       formValues.output_cost_per_token = Number(formValues.output_cost_per_token) / 1000000;
     }
 
-    // Cache Read Cost: if blank, default to Input Cost (already token-unit converted above)
     if (
       formValues.cache_read_input_token_cost !== undefined &&
       formValues.cache_read_input_token_cost !== null &&
       formValues.cache_read_input_token_cost !== ""
     ) {
       formValues.cache_read_input_token_cost = Number(formValues.cache_read_input_token_cost) / 1000000;
-    } else if (
-      formValues.input_cost_per_token !== undefined &&
-      formValues.input_cost_per_token !== null &&
-      formValues.input_cost_per_token !== ""
-    ) {
-      formValues.cache_read_input_token_cost = Number(formValues.input_cost_per_token);
     } else {
       delete formValues.cache_read_input_token_cost;
     }

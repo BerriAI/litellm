@@ -84,8 +84,6 @@ test.describe("Clear custom pricing on a deployment", () => {
     await page.getByRole("button", { name: "Edit Settings" }).click();
     const inputCost = page.getByPlaceholder("Enter input cost");
     const outputCost = page.getByPlaceholder("Enter output cost");
-    // Both cache fields share the same placeholder ("Defaults to Input Cost if blank"),
-    // so disambiguate via their labels.
     const cacheReadCost = page.getByLabel(/Cache Read Cost/);
     const cacheWriteCost = page.getByLabel("Cache Write Cost (per 1M tokens)", { exact: true });
     await inputCost.waitFor({ timeout: 15_000 });

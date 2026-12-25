@@ -385,7 +385,7 @@ describe("AddModelPanel submit payload contract", () => {
     });
   });
 
-  it("converts per-million pricing to per-token and falls back to input cost for cache reads", async () => {
+  it("converts per-million pricing to per-token and leaves the cache read price unset when its box is blank", async () => {
     const { user, openAdvanced, fillRequired, submit } = await setup();
     await fillRequired();
     await openAdvanced();
@@ -401,7 +401,30 @@ describe("AddModelPanel submit payload contract", () => {
         ...advancedOpenExtras,
         input_cost_per_token: 0.000003,
         output_cost_per_token: 0.000009,
-        cache_read_input_token_cost: 0.000003,
+      },
+      model_info: { ...baseModelInfo },
+    });
+  });
+
+  it.each([
+    ["2", 0.000002],
+    ["0", 0],
+  ])("saves a typed cache read cost of %s per 1M tokens as %s per token", async (typed, perToken) => {
+    const { user, openAdvanced, fillRequired, submit } = await setup();
+    await fillRequired();
+    await openAdvanced();
+    await user.click(screen.getByRole("switch", { name: "Custom Pricing" }));
+    fireEvent.change(await screen.findByLabelText("Input Cost (per 1M tokens)"), { target: { value: "3" } });
+    fireEvent.change(screen.getByLabelText("Cache Read Cost (per 1M tokens)"), { target: { value: typed } });
+    await submit();
+
+    expect(lastCreatedModel()).toStrictEqual({
+      model_name: "gpt-4o",
+      litellm_params: {
+        ...alwaysMounted,
+        ...advancedOpenExtras,
+        input_cost_per_token: 0.000003,
+        cache_read_input_token_cost: perToken,
       },
       model_info: { ...baseModelInfo },
     });
@@ -588,7 +611,6 @@ describe("AddModelPanel behaviours the removed Advanced Settings form instance n
         ...alwaysMounted,
         ...advancedOpenExtras,
         input_cost_per_token: 0.000003,
-        cache_read_input_token_cost: 0.000003,
       },
       model_info: { ...baseModelInfo },
     });

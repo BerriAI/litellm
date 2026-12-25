@@ -1919,9 +1919,8 @@ describe("ModelInfoView", () => {
 
       await user.clear(screen.getByPlaceholderText("Enter output cost"));
       await user.type(screen.getByPlaceholderText("Enter output cost"), "12");
-      const [cacheRead, cacheWrite] = screen.getAllByPlaceholderText("Defaults to Input Cost if blank");
-      await user.type(cacheRead, "5");
-      await user.type(cacheWrite, "9");
+      await user.type(screen.getByPlaceholderText("Defaults to the cost map cache read rate, else Input Cost"), "5");
+      await user.type(screen.getByPlaceholderText("Defaults to Input Cost if blank"), "9");
       await user.type(screen.getByPlaceholderText("Defaults to the cost map 1 hour rate, else Cache Write Cost"), "15");
 
       const payload = await save(user);
@@ -2392,7 +2391,7 @@ describe("ModelInfoView", () => {
       const payload = await save(user);
 
       expect(payload.litellm_params.input_cost_per_token).toBe(0.00003);
-      expect(payload.litellm_params.cache_read_input_token_cost).toBe(0.00003);
+      expect(payload.litellm_params).not.toHaveProperty("cache_read_input_token_cost");
     });
 
     it("clears a pricing override with an explicit null once the field is emptied", async () => {
@@ -2483,7 +2482,8 @@ describe("ModelInfoView", () => {
     const pricingInputs = () => [
       screen.getByPlaceholderText("Enter input cost"),
       screen.getByPlaceholderText("Enter output cost"),
-      ...screen.getAllByPlaceholderText("Defaults to Input Cost if blank"),
+      screen.getByPlaceholderText("Defaults to the cost map cache read rate, else Input Cost"),
+      screen.getByPlaceholderText("Defaults to Input Cost if blank"),
       screen.getByPlaceholderText("Defaults to the cost map 1 hour rate, else Cache Write Cost"),
     ];
 
@@ -2500,7 +2500,7 @@ describe("ModelInfoView", () => {
       expect(mockModelPatchUpdateCall).not.toHaveBeenCalled();
     });
 
-    it("sends a zero price as 0 and lets the cache read cost follow a zero input cost", async () => {
+    it("sends a zero price as 0 and leaves a blank cache read cost unset", async () => {
       const user = userEvent.setup();
       await enterEditMode(user);
       setInputCost("0");
@@ -2508,18 +2508,15 @@ describe("ModelInfoView", () => {
 
       const payload = await save(user);
 
-      expect(payload.litellm_params).toMatchObject({
-        input_cost_per_token: 0,
-        output_cost_per_token: 0,
-        cache_read_input_token_cost: 0,
-      });
+      expect(payload.litellm_params).toMatchObject({ input_cost_per_token: 0, output_cost_per_token: 0 });
+      expect(payload.litellm_params).not.toHaveProperty("cache_read_input_token_cost");
     });
 
     it("sends an explicit null for a cleared cache read cost instead of falling back to the input cost", async () => {
       const user = userEvent.setup();
       await enterEditMode(user);
       setInputCost("2");
-      const [cacheRead] = screen.getAllByPlaceholderText("Defaults to Input Cost if blank");
+      const cacheRead = screen.getByPlaceholderText("Defaults to the cost map cache read rate, else Input Cost");
       fireEvent.change(cacheRead, { target: { value: "1" } });
       fireEvent.change(cacheRead, { target: { value: "" } });
 
