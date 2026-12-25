@@ -18,6 +18,7 @@ import litellm
 from litellm.caching.caching import Cache, DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
 from litellm.litellm_core_utils import litellm_logging, streaming_handler
 from litellm.litellm_core_utils.core_helpers import process_response_headers
@@ -30,6 +31,8 @@ from litellm.llms.chatgpt.common_utils import CHATGPT_DEVICE_CODE_URL
 from litellm.main import acompletion as python_acompletion
 from litellm.main import completion as python_completion
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.openai import AllMessageValues
+from litellm.types.prompts.init_prompts import PromptSpec
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.utils import (
     CallTypes,
@@ -39,6 +42,7 @@ from litellm.types.utils import (
     LLMResponseTypes,
     Message,
     ModelResponse,
+    StandardCallbackDynamicParams,
 )
 from litellm.vector_stores.vector_store_registry import LiteLLM_ManagedVectorStore, VectorStoreRegistry
 
@@ -871,6 +875,142 @@ async def test_acompletion_fallback_sends_the_prompt_the_primary_model_prefix_te
 
     direct_body, fallback_body = (json.loads(call.request.content) for call in anthropic_route.calls)
     assert "What color is the sky?" in json.dumps(direct_body)
+    assert fallback_body == direct_body
+
+
+BRIEF_SYSTEM: Final = "Answer in one word."
+BRIEF_SETTINGS: Final = {"max_tokens": 7}
+
+
+UNPREFIXED_BRIEF_PROMPT_ID: Final = "unprefixed-brief"
+
+
+def _brief_prompt(
+    prompt_id: str | None, model: str, messages: list[AllMessageValues], non_default_params: Mapping[str, object]
+) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+    if prompt_id != UNPREFIXED_BRIEF_PROMPT_ID:
+        return model, messages, dict(non_default_params)
+    return model, [{"role": "system", "content": BRIEF_SYSTEM}, *messages], {**non_default_params, **BRIEF_SETTINGS}
+
+
+class _UnprefixedBriefPrompt(CustomPromptManagement):
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: Mapping[str, object],
+        prompt_id: str | None,
+        prompt_variables: Mapping[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return _brief_prompt(prompt_id, model, messages, non_default_params)
+
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: Mapping[str, object],
+        prompt_id: str | None,
+        prompt_variables: Mapping[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: litellm_logging.Logging,
+        prompt_spec: PromptSpec | None = None,
+        tools: list[dict[str, object]] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return _brief_prompt(prompt_id, model, messages, non_default_params)
+
+
+def _invalid_key() -> httpx.Response:
+    return httpx.Response(
+        401, json={"error": {"message": "invalid key", "type": "authentication_error", "param": None, "code": None}}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_prompt_prefixed_primary_sends_every_fallback_attempt_what_an_unprefixed_prompt_manager_sends(
+    asynchronous: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text(
+f"---\nmax_tokens: {BRIEF_SETTINGS['max_tokens']}\n---\nSystem: {BRIEF_SYSTEM}\n"
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[httpx.Response(200, json=OPENAI_ANSWER), _invalid_key()] * 2
+    )
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
+    )
+
+    async def send(**kwargs: object) -> None:
+        request: Final = {
+            "messages": [{"role": "user", "content": "What color is the sky?"}],
+            "fallbacks": [{"model": "anthropic/claude-haiku-4-5", "api_key": "anthropic-key", "max_tokens": 64}],
+            **kwargs,
+        }
+        if asynchronous:
+            _ = await python_acompletion(**request)
+        else:
+            _ = python_completion(**request)
+
+    for unprefixed_or_prefixed in (
+        {"model": "openai/gpt-6.1-sol", "prompt_id": UNPREFIXED_BRIEF_PROMPT_ID, "callbacks": [_UnprefixedBriefPrompt()]},
+        {"model": "dotprompt/openai/gpt-6.1-sol", "prompt_id": "brief"},
+    ):
+        await send(api_key="openai-key", **unprefixed_or_prefixed)
+        await send(api_key="openai-key", **unprefixed_or_prefixed)
+
+    unprefixed_primary, unprefixed_failed_primary, primary, failed_primary = (
+        json.loads(call.request.content) for call in openai_route.calls
+    )
+    unprefixed_fallback, fallback = (json.loads(call.request.content) for call in anthropic_route.calls)
+    assert json.dumps(unprefixed_fallback).count(BRIEF_SYSTEM) == 1
+    assert (primary, failed_primary, fallback) == (unprefixed_primary, unprefixed_failed_primary, unprefixed_fallback)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
+async def test_fallback_naming_its_own_prompt_template_sends_only_that_template_after_a_prompt_prefixed_primary(
+    asynchronous: bool, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text(f"---\n---\nSystem: {BRIEF_SYSTEM}\n")
+    _ = (tmp_path / "two-words.prompt").write_text("---\n---\nSystem: Answer in exactly two words.\n")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    _ = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=_invalid_key())
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
+    )
+
+    async def send(**kwargs: object) -> None:
+        request: Final = {"messages": [{"role": "user", "content": "What color is the sky?"}], **kwargs}
+        if asynchronous:
+            _ = await python_acompletion(**request)
+        else:
+            _ = python_completion(**request)
+
+    await send(model="dotprompt/anthropic/claude-haiku-4-5", prompt_id="two-words", api_key="anthropic-key")
+    await send(
+        model="dotprompt/openai/gpt-6.1-sol",
+        prompt_id="brief",
+        api_key="openai-key",
+        fallbacks=[{"model": "dotprompt/anthropic/claude-haiku-4-5", "prompt_id": "two-words", "api_key": "anthropic-key"}],
+    )
+
+    direct_body, fallback_body = (json.loads(call.request.content) for call in anthropic_route.calls)
+    assert "Answer in exactly two words." in json.dumps(direct_body)
     assert fallback_body == direct_body
 
 

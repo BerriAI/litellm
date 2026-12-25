@@ -305,6 +305,8 @@ from .litellm_core_utils.core_helpers import (
     without,
 )
 from .litellm_core_utils.fallback_utils import (
+    NO_PROMPT_TEMPLATE_APPLIED,
+    AppliedPromptTemplate,
     async_completion_with_fallbacks,
     completion_with_fallbacks,
     resolve_fallbacks,
@@ -1070,7 +1072,11 @@ async def acompletion(
 
     if fallbacks is not None:
         response = await async_completion_with_fallbacks(
-            **completion_kwargs, kwargs={**caller_kwargs, "fallbacks": fallbacks}
+            **completion_kwargs,
+            kwargs={**caller_kwargs, "fallbacks": fallbacks},
+            applied_prompt_template=NO_PROMPT_TEMPLATE_APPLIED
+            if prompt_hook_result is None
+            else AppliedPromptTemplate(caller_messages=messages_before_the_prompt_hook, settings=prompt_overrides),
         )
         if response is None:
             raise Exception(
@@ -5173,19 +5179,24 @@ def completion(
         base_model=base_model if isinstance(base_model, str) else None,
     )
 
-    prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or fallbacks is not None
-    if (
-        isinstance(litellm_logging_obj, LiteLLMLoggingObj)
+    each_fallback_applies_its_own_prompt: Final = fallbacks is not None and not routes_through_a_prompt_manager(model)
+    prompt_applied_elsewhere: Final = prompt_management_applied(routing_kwargs) or each_fallback_applies_its_own_prompt
+    prompt_hook_logging_obj: Final = (
+        litellm_logging_obj
+        if isinstance(litellm_logging_obj, LiteLLMLoggingObj)
         and not prompt_applied_elsewhere
         and litellm_logging_obj.should_run_prompt_management_hooks(
             prompt_id=prompt_id, non_default_params=non_default_params
         )
-    ):
+        else None
+    )
+    messages_before_the_prompt_hook: Final = tuple(messages) if prompt_hook_logging_obj is not None else ()
+    if prompt_hook_logging_obj is not None:
         (
             model,
             messages,
             optional_params,
-        ) = litellm_logging_obj.get_chat_completion_prompt(
+        ) = prompt_hook_logging_obj.get_chat_completion_prompt(
             model=model,
             messages=messages,
             non_default_params=non_default_params,
@@ -5196,6 +5207,14 @@ def completion(
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
+    fallback_args: Final[Mapping[str, object]] = (
+        args if prompt_hook_logging_obj is None else {**args, "model": model, "messages": messages}
+    )
+    applied_prompt_template: Final = (
+        NO_PROMPT_TEMPLATE_APPLIED
+        if prompt_hook_logging_obj is None
+        else AppliedPromptTemplate(caller_messages=messages_before_the_prompt_hook)
+    )
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
@@ -5223,7 +5242,8 @@ def completion(
                 async_completion_with_fallbacks if acompletion is True else completion_with_fallbacks
             )
             return fallback_runner(  # pyright: ignore[reportReturnType]  # fallback runner is untyped; resolves to ModelResponse|CustomStreamWrapper (or its coroutine) at runtime
-                **{**args, "kwargs": {**kwargs, "fallbacks": fallbacks}}
+                **{**fallback_args, "kwargs": {**kwargs, "fallbacks": fallbacks}},
+                applied_prompt_template=applied_prompt_template,
             )
         if model_list is not None:
             return litellm.batch_completion_models(  # pyright: ignore[reportReturnType, reportUnknownVariableType]  # batch path returns a list of responses, outside completion()'s single-response return type

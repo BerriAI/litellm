@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.core_helpers import (
     filter_internal_params,
     prompt_management_callback_names,
     safe_deep_copy,
+    without,
 )
 from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.utils import CallTypes, CustomPricingLiteLLMParams
@@ -96,6 +97,15 @@ def resolve_fallbacks(request_kwargs: Mapping[str, object]) -> FallbackChain | N
 
 
 @dataclass(frozen=True, slots=True)
+class AppliedPromptTemplate:
+    caller_messages: tuple[object, ...] | None
+    settings: Mapping[str, object] = _NO_OVERRIDES
+
+
+NO_PROMPT_TEMPLATE_APPLIED: Final = AppliedPromptTemplate(caller_messages=None)
+
+
+@dataclass(frozen=True, slots=True)
 class _FallbackAttempt:
     model: str
     kwargs: Mapping[str, object]
@@ -108,6 +118,7 @@ class _FallbackPlan:
     nested_fallbacks: FallbackChain | None
     top_level_fallbacks: object
     logging_obj: object
+    applied_prompt_template: AppliedPromptTemplate
 
 
 def routes_through_a_prompt_manager(model: str | None) -> bool:
@@ -150,30 +161,34 @@ def _inherited_kwargs(
     return {key: value for key, value in base_kwargs.items() if key not in dropped}
 
 
-def _without_the_applied_prompt_when_the_fallback_renders_its_own(
-    inherited: Mapping[str, object], model: str, overrides: Mapping[str, object]
-) -> Mapping[str, object]:
-    if "prompt_id" not in overrides and not routes_through_a_prompt_manager(model):
-        return inherited
-    return {key: value for key, value in inherited.items() if key != PROMPT_MANAGEMENT_APPLIED_FIELD}
+def _renders_its_own_prompt(model: str, overrides: Mapping[str, object]) -> bool:
+    return "prompt_id" in overrides or routes_through_a_prompt_manager(model)
+
+
+def _attempt_request(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> Mapping[str, object]:
+    inherited: Final = _inherited_kwargs(plan.base_kwargs, plan.original_model, model, overrides)
+    applied: Final = plan.applied_prompt_template
+    if not _renders_its_own_prompt(model, overrides):
+        return {**inherited, **overrides, **applied.settings}
+    unrendered_messages: Final = (
+        _NO_OVERRIDES if applied.caller_messages is None else {"messages": list(applied.caller_messages)}
+    )
+    return {**without(inherited, PROMPT_MANAGEMENT_APPLIED_FIELD), **unrendered_messages, **overrides}
 
 
 def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object]) -> _FallbackAttempt:
     overrides: Final = _NO_OVERRIDES if isinstance(fallback, str) else fallback
     model: Final = fallback if isinstance(fallback, str) else str(overrides.get("model", plan.original_model))
-    inherited: Final = _without_the_applied_prompt_when_the_fallback_renders_its_own(
-        _inherited_kwargs(plan.base_kwargs, plan.original_model, model, overrides),
-        model,
-        overrides,
-    )
-    request: Final = filter_internal_params(safe_deep_copy({**inherited, **overrides}))
+    request: Final = filter_internal_params(safe_deep_copy(_attempt_request(plan, model, overrides)))
     return _FallbackAttempt(
         model=model,
         kwargs={**request, "model": model, "litellm_logging_obj": plan.logging_obj, FALLBACK_ATTEMPT_KWARG: True},
     )
 
 
-def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
+def _fallback_plan(
+    runner_kwargs: Mapping[str, object], applied_prompt_template: AppliedPromptTemplate
+) -> _FallbackPlan:
     nested_kwargs: Final = _REQUEST_KWARGS.validate_python(runner_kwargs.get("kwargs") or {})
     merged: Final = {**runner_kwargs, **nested_kwargs}
     nested_fallbacks: Final = nested_kwargs.get("fallbacks")
@@ -186,6 +201,7 @@ def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
         nested_fallbacks=None if nested_fallbacks is None else _FALLBACK_CHAIN.validate_python(nested_fallbacks or ()),
         top_level_fallbacks=runner_kwargs.get("fallbacks"),
         logging_obj=merged.get("litellm_logging_obj"),
+        applied_prompt_template=applied_prompt_template,
     )
 
 
@@ -226,8 +242,10 @@ async def _fallback_response(plan: _FallbackPlan, attempt: _FallbackAttempt) -> 
     return response
 
 
-async def async_completion_with_fallbacks(**kwargs: object) -> object:
-    plan: Final = _fallback_plan(kwargs)
+async def async_completion_with_fallbacks(
+    *, applied_prompt_template: AppliedPromptTemplate = NO_PROMPT_TEMPLATE_APPLIED, **kwargs: object
+) -> object:
+    plan: Final = _fallback_plan(kwargs, applied_prompt_template)
     primary: Final = _fallback_attempt(plan, plan.original_model)
     try:
         return add_fallback_headers_to_response(
@@ -278,8 +296,10 @@ def _completion_with_pre_call_hooks(request_kwargs: Mapping[str, object]) -> obj
     return litellm.completion(**request)
 
 
-def completion_with_fallbacks(**kwargs: object) -> object:
-    plan: Final = _fallback_plan(kwargs)
+def completion_with_fallbacks(
+    *, applied_prompt_template: AppliedPromptTemplate = NO_PROMPT_TEMPLATE_APPLIED, **kwargs: object
+) -> object:
+    plan: Final = _fallback_plan(kwargs, applied_prompt_template)
     primary: Final = _fallback_attempt(plan, plan.original_model)
     try:
         return add_fallback_headers_to_response(
