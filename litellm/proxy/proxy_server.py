@@ -6602,7 +6602,7 @@ class ProxyConfig:
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
-        self._jwt_auth_turned_off: bool = False
+        self._db_environment_set_aside: Mapping[str, str] = MappingProxyType({})
         self._jwt_settings_at_start: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_unresolved: frozenset[str] = frozenset()
         self._litellm_setting_defaults: Final = MappingProxyType(
@@ -9736,22 +9736,35 @@ class ProxyConfig:
                 for key, value in running.items()
                 if key != "enable_jwt_auth" and not _setting_reloads("general_settings", key)
             },
-            **self._jwt_auth_in_use(uploaded),
+            **self._jwt_auth_in_use(uploaded, _environment_keys(content)),
         }
         return {**content, "general_settings": in_use} if in_use or "general_settings" in content else content
 
-    def _jwt_auth_in_use(self, uploaded: Mapping[str, object]) -> Mapping[str, object]:
+    def _jwt_auth_in_use(self, uploaded: Mapping[str, object], set_by_the_file: frozenset[str]) -> Mapping[str, object]:
         """
-        An upload that turns JWT auth off applies as written, one that turns it on waits for a restart.
+        An upload that turns JWT auth off applies at once, one that turns it on applies when the proxy can honor it.
 
-        Turning it back on needs no restart when the proxy started with it on and with the same
-        litellm_jwtauth restrictions. With other restrictions it stays off until a restart loads them.
+        A proxy with JWT auth on keeps it on. One with it off turns it on only for the litellm_jwtauth
+        restrictions it started with, since other restrictions load at a restart.
         """
-        if _upload_turns_jwt_auth_off("enable_jwt_auth", uploaded.get("enable_jwt_auth")):
-            return _jwt_auth_flag(uploaded)
-        if self._jwt_auth_turned_off and not self._restricts_jwt_auth_as_at_start(uploaded):
-            return _EMPTY_SETTINGS_MAPPING
-        return _jwt_auth_flag(self._jwt_settings_at_start)
+        flag: Final = uploaded.get("enable_jwt_auth")
+        if not self._upload_turns_jwt_auth_on(flag, set_by_the_file):
+            if master_key is None:
+                return _jwt_auth_flag(self._jwt_settings_at_start)
+            return _jwt_auth_flag(uploaded) if flag is None else {"enable_jwt_auth": False}
+        if self.settings.get("enable_jwt_auth") is True or self._restricts_jwt_auth_as_at_start(uploaded):
+            return {"enable_jwt_auth": True}
+        return _EMPTY_SETTINGS_MAPPING
+
+    def _upload_turns_jwt_auth_on(self, flag: object, set_by_the_file: frozenset[str]) -> bool:
+        """
+        A variable only the DB sets is out of the environment while an upload is prepared, so it is read from the copy.
+        """
+        if isinstance(flag, str) and flag.startswith(_SECRET_REFERENCE_PREFIX):
+            name: Final = flag.removeprefix(_SECRET_REFERENCE_PREFIX)
+            if name in self._db_environment_set_aside and name not in set_by_the_file:
+                return str_to_bool(self._db_environment_set_aside[name]) is True
+        return _turns_jwt_auth_on(flag)
 
     def _restricts_jwt_auth_as_at_start(self, uploaded: Mapping[str, object]) -> bool:
         restrictions: Final = self._resolved_config_value(
@@ -9789,7 +9802,11 @@ class ProxyConfig:
     def _prepared_bucket_config(self, content: Mapping[str, object], *, location: str) -> _BucketConfigUpload | None:
         db_values: Final = self._db_environment_values()
         _restore_environment(self._db_environment_keys, self._environment_before_db or MappingProxyType({}))
-        upload: Final = self._prepared_bucket_config_without_db_environment(content, location=location)
+        self._db_environment_set_aside = db_values
+        try:
+            upload: Final = self._prepared_bucket_config_without_db_environment(content, location=location)
+        finally:
+            self._db_environment_set_aside = MappingProxyType({})
         if upload is None:
             return None
         set_by_the_file: Final = _environment_keys(upload.content)
@@ -10251,9 +10268,6 @@ class ProxyConfig:
         cache_size_was_db: Final = self.settings.source("user_api_key_cache_max_size") == "db"
         previous_cleanup_schedule: Final = self._resolved_cleanup_schedule()
         previous, current = self._reload_bucket_section("general_settings", upload)
-        self._jwt_auth_turned_off = self._jwt_auth_turned_off or _upload_turns_jwt_auth_off(
-            "enable_jwt_auth", current.get("enable_jwt_auth")
-        )
         (
             self.claude_code_gateway,
             self.agentcore_caller_token_runtime_arns,
