@@ -192,8 +192,8 @@ async def test_a_name_whose_headers_reach_another_server_is_a_proxy_admins_to_ap
 async def test_a_saved_server_this_worker_has_not_loaded_is_a_proxy_admins_to_approve_beside() -> None:
     saved: Final = {"server_id": "other", "alias": "corp_api", "server_name": None, "mcp_access_groups": None}
 
-    async def query_raw(_query: str, asked: object) -> list[object]:
-        return [saved] if isinstance(asked, str) else []
+    async def query_raw(_query: str, *asked: object) -> list[object]:
+        return [saved] if isinstance(asked[0], str) else []
 
     database: Final = SimpleNamespace(writer_db=SimpleNamespace(query_raw=query_raw))
 
@@ -203,6 +203,17 @@ async def test_a_saved_server_this_worker_has_not_loaded_is_a_proxy_admins_to_ap
         )
 
     assert refused.value.status_code == 403
+
+
+async def test_a_saved_server_with_an_empty_id_does_not_stop_an_approval() -> None:
+    saved: Final = {"server_id": "", "alias": "elsewhere", "server_name": "elsewhere", "mcp_access_groups": None}
+
+    async def query_raw(_query: str, *asked: object) -> list[object]:
+        return [saved] if isinstance(asked[0], str) else []
+
+    database: Final = SimpleNamespace(writer_db=SimpleNamespace(query_raw=query_raw))
+
+    await check_role_decides(database, _submitted(), _holder(READ, DECIDE), approving=True, seen_updated_at=SEEN)
 
 
 def test_a_role_takes_nothing_from_what_a_view_only_admin_is_shown() -> None:

@@ -186,7 +186,8 @@ async def _name_is_claimed(prisma_client: "PrismaClient", names: Sequence[str], 
             server.server_id,
             server.alias,
             server.server_name,
-            compute_short_server_prefix(server.server_id),
+            # A row saved with an empty id has no prefix to take.
+            *((compute_short_server_prefix(server.server_id),) if server.server_id else ()),
             *(server.mcp_access_groups or ()),
         )
         for server in stored
