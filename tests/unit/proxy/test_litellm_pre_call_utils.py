@@ -9571,10 +9571,13 @@ def test_redact_credential_headers_classifies_each_header(header, expected_redac
 def _litellm_credential(kind: str, master_key: str) -> str:
     from litellm.proxy.auth.auth_checks import LITELLM_SESSION_TOKEN_PREFIX
     from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
+    from litellm.proxy.mcp_server.outbound_credentials.session_token import SESSION_TOKEN_PREFIX
 
     virtual_key: Final = "-".join(("sk", uuid.uuid4().hex))
     if kind == "dashboard-session-token":
         return encrypt_bearer_token(json.dumps({"user_id": uuid.uuid4().hex}), prefix=LITELLM_SESSION_TOKEN_PREFIX)
+    if kind == "mcp-session-token":
+        return SESSION_TOKEN_PREFIX + jwt.encode({"sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256")
     return {
         "virtual-key": virtual_key,
         "bearer-virtual-key": f"Bearer {virtual_key}",
@@ -9583,8 +9586,10 @@ def _litellm_credential(kind: str, master_key: str) -> str:
         "quoted-virtual-key": f'"{virtual_key}"',
         "listed-virtual-key": f"trace-1, {virtual_key}",
         "colon-prefixed-virtual-key": f"id:{virtual_key}",
+        "path-virtual-key": f"/keys/{virtual_key}",
         "basic-encoded-virtual-key": f"Basic {base64.b64encode(f'user:{virtual_key}'.encode()).decode()}",
         "master-key": master_key,
+        "embedded-master-key": f"prefix{master_key}suffix",
         "master-signed-jwt": jwt.encode({"sub": uuid.uuid4().hex}, master_key, algorithm="HS256"),
     }[kind]
 
@@ -9597,10 +9602,13 @@ _LITELLM_CREDENTIAL_KINDS: Final = (
     "quoted-virtual-key",
     "listed-virtual-key",
     "colon-prefixed-virtual-key",
+    "path-virtual-key",
     "basic-encoded-virtual-key",
     "master-key",
+    "embedded-master-key",
     "master-signed-jwt",
     "dashboard-session-token",
+    "mcp-session-token",
 )
 
 
@@ -9651,9 +9659,17 @@ async def test_a_litellm_credential_under_any_header_name_is_masked_in_the_logge
     assert updated["headers"]["x-provider-control"] == sent
 
 
-def test_a_jwt_or_an_oversized_value_in_a_logged_header_is_masked_while_dotted_plain_values_stay() -> None:
-    from litellm.proxy.litellm_pre_call_utils import _LOGGED_VALUE_SCAN_LIMIT, redact_credential_headers
+@pytest.mark.parametrize("jwt_auth", [True, False], ids=["jwt-auth-on", "jwt-auth-off"])
+def test_an_outside_jwt_in_a_logged_header_is_masked_only_while_jwt_auth_may_accept_it(
+    jwt_auth: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
 
+    monkeypatch.delenv("JWT_ISSUER", raising=False)
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(proxy_server, "general_settings", {"enable_jwt_auth": jwt_auth})
     identity_token: Final = jwt.encode(
         {"iss": "https://idp.example.com", "sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256"
     )
@@ -9661,16 +9677,34 @@ def test_a_jwt_or_an_oversized_value_in_a_logged_header_is_masked_while_dotted_p
         "User-Agent": "OpenAI/Python 2.33.0",
         "x-sdk-version": "2.33.0",
         "x-note": "eyes.and.ears",
+        "x-file": "heyJude.mp3.bak",
+        "x-files": " ".join(["heyJude.mp3.bak"] * 10),
         "x-task": "risk-score",
+        "x-trace": "eyJunk.part.two",
+        "x-auth-hint": "Basic not-base64!",
     }
 
-    oversized: Final = "a" * (_LOGGED_VALUE_SCAN_LIMIT + 1)
+    redacted: Final = redact_credential_headers({"x-id-token": f"Bearer {identity_token}", **plain})
 
-    redacted: Final = redact_credential_headers({"x-id-token": f"Bearer {identity_token}", "x-big": oversized, **plain})
-
-    assert redacted["x-id-token"] == "***REDACTED***"
-    assert redacted["x-big"] == "***REDACTED***"
+    assert redacted["x-id-token"] == ("***REDACTED***" if jwt_auth else f"Bearer {identity_token}")
     assert {name: redacted[name] for name in plain} == plain
+
+
+def test_a_logged_value_too_costly_to_check_is_masked_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid.uuid4().hex + uuid.uuid4().hex)
+    outside_tokens: Final = {
+        f"x-id-token-{index}": jwt.encode({"sub": uuid.uuid4().hex}, uuid.uuid4().hex, algorithm="HS256")
+        for index in range(20)
+    }
+
+    oversized: Final = redact_credential_headers({"x-big": "a" * 100_000, "x-plain": "kept"})
+    many_jwts: Final = redact_credential_headers(outside_tokens)
+
+    assert oversized == {"x-big": "***REDACTED***", "x-plain": "kept"}
+    assert set(many_jwts.values()) == {"***REDACTED***"}
 
 
 @pytest.mark.parametrize(
