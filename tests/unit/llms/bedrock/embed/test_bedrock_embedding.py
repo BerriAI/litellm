@@ -2751,25 +2751,23 @@ def test_bedrock_cohere_token_id_input_gets_bedrocks_own_400(
     assert json.loads(route.calls.last.request.read())["texts"] == token_input
 
 
-@pytest.mark.respx(assert_all_called=False)
 @pytest.mark.parametrize("image", [img_base_64, "data:image/png,%89PNG%0D%0A"])
-def test_bedrock_cohere_v3_answers_400_for_a_mixed_image_and_text_list_without_calling_bedrock(
+def test_bedrock_cohere_v3_sends_a_mixed_image_and_text_list_as_texts_like_before(
     respx_mock: respx.MockRouter, image: str
 ) -> None:
     model_id: Final = "cohere.embed-english-v3"
-    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke")
+    route: Final = respx_mock.post(f"https://bedrock-runtime.us-east-1.amazonaws.com/model/{model_id}/invoke").mock(
+        return_value=httpx.Response(200, json={"embeddings": [[0.1, 0.2], [0.3, 0.4]], "inputTextTokenCount": 10})
+    )
 
-    with pytest.raises(litellm.UnsupportedParamsError) as exc_info:
-        litellm.embedding(
-            model=f"bedrock/{model_id}",
-            input=[image, "a caption"],
-            api_key="test-bearer-token",
-            aws_region_name="us-east-1",
-        )
+    litellm.embedding(
+        model=f"bedrock/{model_id}",
+        input=[image, "a caption"],
+        api_key="test-bearer-token",
+        aws_region_name="us-east-1",
+    )
 
-    assert exc_info.value.status_code == 400
-    assert f"{model_id} does not support image and text input in the same request" in str(exc_info.value)
-    assert not route.called
+    assert json.loads(route.calls.last.request.read())["texts"] == [image, "a caption"]
 
 
 def test_bedrock_titan_multimodal_extra_body_settings_join_the_generated_embedding_config(

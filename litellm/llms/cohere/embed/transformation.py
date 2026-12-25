@@ -10,6 +10,7 @@ Convers
 Docs - https://docs.cohere.com/v2/reference/embed
 """
 
+import base64
 import os
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
@@ -23,9 +24,9 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 import litellm
 from litellm import COHERE_DEFAULT_EMBEDDING_INPUT_TYPE
-from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import is_base64_data_uri
+from litellm.litellm_core_utils.token_counter import get_image_type
 from litellm.llms.base_llm import BaseEmbeddingConfig
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.bedrock import (
@@ -38,7 +39,7 @@ from litellm.types.llms.bedrock import (
 )
 from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse, PromptTokensDetailsWrapper, Usage
-from litellm.utils import is_explicitly_disabled_factory, supports_factory
+from litellm.utils import is_base64_encoded, is_explicitly_disabled_factory, supports_factory
 
 from ..common_utils import CohereError
 
@@ -46,9 +47,13 @@ _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_i
 _DECODED_JSON: Final = TypeAdapter(object)
 COHERE_DEFAULT_EMBED_URL: Final = "https://api.cohere.ai/v2/embed"
 _COHERE_ROUTE_SUFFIX: Final = re.compile(r"(?:/v\d+)?(?:/(?:chat|rerank))?/*$", re.IGNORECASE)
-_COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT: Final = re.compile(r"embed-(?:english|multilingual)(?:-light)?-v[23]\b")
+_COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT: Final = re.compile(
+    r"embed-(?:english|multilingual)(?:-light)?-v[23]\b", re.IGNORECASE
+)
+_COHERE_EMBED_MODEL_WITH_MIXED_INPUT: Final = re.compile(r"embed-v(?:[4-9]|[1-9]\d)", re.IGNORECASE)
 _MIXED_INPUT_FLAG: Final = "supports_embedding_mixed_input"
-_IMAGE_DATA_URI_HEADER: Final = re.compile(r"data:image/[\w.+-]{1,64}(?:;[^,;]{1,64}){0,8},")
+_COHERE_IMAGE_TYPES: Final = frozenset(("png", "jpeg", "gif", "webp"))
+_IMAGE_SIGNATURE_CHARS: Final = 24
 
 
 def _embed_url_from_cohere_api_base(cohere_api_base: str) -> str:
@@ -176,7 +181,10 @@ def _cohere_embedding_content(item: str, is_image: bool) -> CohereEmbeddingTextC
 
 
 def is_cohere_embedding_image(item: object) -> bool:
-    return isinstance(item, str) and (is_base64_data_uri(item) or _IMAGE_DATA_URI_HEADER.match(item) is not None)
+    if not isinstance(item, str) or not is_base64_data_uri(item):
+        return False
+    signature: Final = item[item.index(",") + 1 :][:_IMAGE_SIGNATURE_CHARS]
+    return get_image_type(base64.b64decode(signature)) in _COHERE_IMAGE_TYPES
 
 
 def takes_mixed_input(model: str, custom_llm_provider: str) -> bool:
@@ -184,34 +192,38 @@ def takes_mixed_input(model: str, custom_llm_provider: str) -> bool:
         return True
     if is_explicitly_disabled_factory(model, custom_llm_provider, _MIXED_INPUT_FLAG):
         return False
+    if custom_llm_provider == "sagemaker":
+        return _COHERE_EMBED_MODEL_WITH_MIXED_INPUT.search(model) is not None
     return _COHERE_EMBED_MODEL_WITHOUT_MIXED_INPUT.search(model) is None
+
+
+def _mixes_images_and_text(image_flags: Sequence[bool]) -> bool:
+    return any(image_flags) and not all(image_flags)
+
+
+def sends_cohere_inputs(model: str, input: Sequence[object], custom_llm_provider: str) -> bool:
+    return _mixes_images_and_text(tuple(map(is_cohere_embedding_image, input))) and takes_mixed_input(
+        model, custom_llm_provider
+    )
 
 
 def cohere_embedding_request(
     model: str, input: Sequence[str], custom_llm_provider: str
 ) -> CohereEmbeddingRequestWithModel:
     image_flags: Final = tuple(map(is_cohere_embedding_image, input))
-    if not any(image_flags):
+    if _mixes_images_and_text(image_flags) and takes_mixed_input(model, custom_llm_provider):
         return CohereEmbeddingRequestWithModel(
-            model=model, texts=list(input), input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE
-        )
-    if all(image_flags):
-        return CohereEmbeddingRequestWithModel(model=model, images=list(input), input_type="image")
-    if not takes_mixed_input(model, custom_llm_provider):
-        raise UnsupportedParamsError(
-            message=(
-                f"{model} does not support image and text input in the same request. "
-                "Send the images and the texts in separate requests"
-            ),
             model=model,
+            inputs=tuple(
+                CohereEmbeddingInput(content=(_cohere_embedding_content(item, is_image),))
+                for item, is_image in zip(input, image_flags, strict=True)
+            ),
+            input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
         )
+    if input and is_base64_encoded(input[-1]):
+        return CohereEmbeddingRequestWithModel(model=model, images=list(input), input_type="image")
     return CohereEmbeddingRequestWithModel(
-        model=model,
-        inputs=tuple(
-            CohereEmbeddingInput(content=(_cohere_embedding_content(item, is_image),))
-            for item, is_image in zip(input, image_flags, strict=True)
-        ),
-        input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+        model=model, texts=list(input), input_type=COHERE_DEFAULT_EMBEDDING_INPUT_TYPE
     )
 
 

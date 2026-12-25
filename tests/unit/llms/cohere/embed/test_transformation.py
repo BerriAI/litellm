@@ -528,18 +528,22 @@ TEXT_DATA_URI: Final = "data:text/plain;base64,aGVsbG8gd29ybGQ="
             },
         ),
         (
-            ["a red pixel", TEXT_DATA_URI],
+            [TEXT_DATA_URI, "a red pixel"],
+            {"texts": [TEXT_DATA_URI, "a red pixel"], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE},
+        ),
+        (
+            [ONE_PIXEL_PNG, TEXT_DATA_URI],
             {
                 "inputs": [
-                    {"content": [CAPTION_CONTENT]},
-                    {"content": [{"type": "image_url", "image_url": {"url": TEXT_DATA_URI}}]},
+                    {"content": [ONE_PIXEL_PNG_CONTENT]},
+                    {"content": [{"type": "text", "text": TEXT_DATA_URI}]},
                 ],
                 "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
             },
         ),
     ],
 )
-async def test_cohere_embed_sends_a_base64_data_uri_of_any_media_type_as_an_image(
+async def test_cohere_embed_counts_a_base64_data_uri_as_an_image_only_when_it_holds_image_bytes(
     respx_mock: respx.MockRouter, embed_input: list[str], expected_body: dict[str, object]
 ) -> None:
     route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
@@ -581,20 +585,30 @@ UNENCODED_IMAGE_DATA_URI: Final = "data:image/png,%89PNG%0D%0A"
 @pytest.mark.parametrize(
     ("embed_input", "expected_body"),
     [
-        ([UNENCODED_IMAGE_DATA_URI], {"images": [UNENCODED_IMAGE_DATA_URI], "input_type": "image"}),
+        (
+            [UNENCODED_IMAGE_DATA_URI],
+            {"texts": [UNENCODED_IMAGE_DATA_URI], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE},
+        ),
         (
             ["a red pixel", UNENCODED_IMAGE_DATA_URI],
             {
+                "texts": ["a red pixel", UNENCODED_IMAGE_DATA_URI],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+        (
+            [ONE_PIXEL_PNG, UNENCODED_IMAGE_DATA_URI],
+            {
                 "inputs": [
-                    {"content": [CAPTION_CONTENT]},
-                    {"content": [{"type": "image_url", "image_url": {"url": UNENCODED_IMAGE_DATA_URI}}]},
+                    {"content": [ONE_PIXEL_PNG_CONTENT]},
+                    {"content": [{"type": "text", "text": UNENCODED_IMAGE_DATA_URI}]},
                 ],
                 "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
             },
         ),
     ],
 )
-async def test_cohere_embed_sends_an_image_data_uri_without_base64_as_an_image(
+async def test_cohere_embed_sends_an_image_data_uri_without_base64_as_text(
     respx_mock: respx.MockRouter, embed_input: list[str], expected_body: dict[str, object]
 ) -> None:
     route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
@@ -607,23 +621,35 @@ async def test_cohere_embed_sends_an_image_data_uri_without_base64_as_an_image(
 
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
-@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
-    "embed_input",
-    [[ONE_PIXEL_PNG, "a red pixel"], ["a red pixel", ONE_PIXEL_PNG], [UNENCODED_IMAGE_DATA_URI, "a red pixel"]],
+    ("embed_input", "expected_body"),
+    [
+        (
+            [ONE_PIXEL_PNG, "a red pixel"],
+            {"texts": [ONE_PIXEL_PNG, "a red pixel"], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE},
+        ),
+        (["a red pixel", ONE_PIXEL_PNG], {"images": ["a red pixel", ONE_PIXEL_PNG], "input_type": "image"}),
+        (
+            [UNENCODED_IMAGE_DATA_URI, "a red pixel"],
+            {
+                "texts": [UNENCODED_IMAGE_DATA_URI, "a red pixel"],
+                "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE,
+            },
+        ),
+    ],
 )
 @pytest.mark.parametrize("model", ["embed-english-v3.0", "embed-multilingual-light-v3.0", "embed-english-v2.0"])
-async def test_cohere_embed_v3_answers_400_for_a_mixed_image_and_text_list_without_calling_cohere(
-    respx_mock: respx.MockRouter, embed_input: list[str], model: str
+async def test_cohere_embed_v3_sends_a_mixed_image_and_text_list_by_its_last_item_like_before(
+    respx_mock: respx.MockRouter, embed_input: list[str], expected_body: dict[str, object], model: str
 ) -> None:
-    route: Final = respx_mock.post(COHERE_V2_EMBED_URL)
+    route: Final = respx_mock.post(COHERE_V2_EMBED_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_embed_response(FLOAT_VECTORS, []))
+    )
 
-    with pytest.raises(litellm.UnsupportedParamsError) as exc_info:
-        await litellm.aembedding(model=f"cohere/{model}", api_key="cohere-test-key", input=embed_input)
+    await litellm.aembedding(model=f"cohere/{model}", api_key="cohere-test-key", input=embed_input)
 
-    assert exc_info.value.status_code == 400
-    assert f"{model} does not support image and text input in the same request" in str(exc_info.value)
-    assert not route.called
+    assert json.loads(route.calls.last.request.content) == {"model": model, **expected_body}
 
 
 @pytest.mark.parametrize(

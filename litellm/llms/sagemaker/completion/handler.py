@@ -608,7 +608,7 @@ class SagemakerLLM(BaseAWSLLM):
             raise SagemakerError(status_code=400, message="model_id must be the inference component name as a string")
         extra_body: Final = extra_body_fields(embedding_params)
         body_params: Final = {
-            **cohere_extra_body_params(provider_config, input, extra_body),
+            **cohere_extra_body_params(provider_config, endpoint_name, input, extra_body),
             **{k: v for k, v in embedding_params.items() if k not in ("model_id", "extra_body")},
         }
         request_data: Final = {
