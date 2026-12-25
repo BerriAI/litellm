@@ -605,3 +605,33 @@ async def test_a_guardrail_that_records_only_a_cost_bills_every_entry_run() -> N
     rebuilt: Final = await scan_request_fallback_entries(request, _CostOnlyScanner())
     (record,) = rebuilt["metadata"]["standard_logging_guardrail_information"]
     assert record["guardrail_cost"] == 0.75
+
+
+class _VaultScanner:
+    """Mints a fresh per-call id into the metadata it is handed, the way a guardrail keeps the id it reads after
+    the call to put masked text back."""
+
+    def __init__(self) -> None:
+        self.minted: Final[list[str]] = []  # mutable-ok: every id this guardrail minted
+
+    async def __call__(self, scan_input: dict[str, object]) -> Mapping[str, object]:  # mutable-ok: payload
+        metadata: Final = scan_input["metadata"]
+        assert isinstance(metadata, dict)
+        vault_id: Final = f"vault-{len(self.minted) + 1}"
+        self.minted.append(vault_id)
+        metadata["vault_id"] = vault_id  # writable-ok: the guardrail's own per-call state
+        metadata.setdefault("first_seen_by_entry", vault_id)
+        return scan_input
+
+
+@pytest.mark.asyncio
+async def test_an_entry_scan_keeps_the_state_a_guardrail_saved_for_the_primary() -> None:
+    scanner: Final = _VaultScanner()
+    request: Final = _request(
+        metadata={"vault_id": "vault-primary"},
+        fallbacks=[_entry("backup", CLEAN_MESSAGES), _entry("backup-2", CLEAN_MESSAGES)],
+    )
+    rebuilt: Final = await scan_request_fallback_entries(request, scanner)
+    assert scanner.minted == ["vault-1", "vault-2"]
+    assert rebuilt["metadata"]["vault_id"] == "vault-primary"
+    assert rebuilt["metadata"]["first_seen_by_entry"] == "vault-1"

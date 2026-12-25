@@ -252,14 +252,14 @@ def _log_records_with_scan(
     }
 
 
-def _set_by_scan(request_bucket: Mapping[str, object], key: str, value: object) -> bool:
-    return key not in _GUARDRAIL_LOG_KEYS and (key not in request_bucket or value is not request_bucket[key])
+def _added_by_scan(request_bucket: Mapping[str, object], key: str) -> bool:
+    return key not in _GUARDRAIL_LOG_KEYS and key not in request_bucket
 
 
 def _adopted_bucket(
     request_bucket: Mapping[str, object], scanned_bucket: Mapping[str, object], with_log_records: bool
 ) -> Mapping[str, object]:
-    state: Final = {key: value for key, value in scanned_bucket.items() if _set_by_scan(request_bucket, key, value)}
+    state: Final = {key: value for key, value in scanned_bucket.items() if _added_by_scan(request_bucket, key)}
     return {**state, **(_log_records_with_scan(request_bucket, scanned_bucket) if with_log_records else {})}
 
 
