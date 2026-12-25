@@ -11,7 +11,7 @@ use super::{
     lua,
     types::{
         AcquireReply, Applied, AtomicCounter, AtomicReply, Gauge, GuardedIncrement, GuardedReply,
-        Increment, WindowCount,
+        Increment, Settlement, WindowCount,
     },
 };
 use crate::Number;
@@ -28,8 +28,6 @@ static PARALLEL_ACQUIRE: LazyLock<Script> = LazyLock::new(|| Script::new(lua::PA
 static PARALLEL_RELEASE: LazyLock<Script> = LazyLock::new(|| Script::new(lua::PARALLEL_RELEASE));
 static PARALLEL_COUNT: LazyLock<Script> = LazyLock::new(|| Script::new(lua::PARALLEL_COUNT));
 static TOKEN_INCREMENT: LazyLock<Script> = LazyLock::new(|| Script::new(lua::TOKEN_INCREMENT));
-
-const SETTLEMENT_TTL_SECONDS: u64 = 60;
 
 pub(super) fn sliding_window(
     batch: &RedisBatch,
@@ -89,18 +87,18 @@ pub(super) fn check_and_increment(
 pub(super) fn guarded_increment(
     batch: &RedisBatch,
     increment: &GuardedIncrement,
-    settlement: &str,
+    settlement: &Settlement,
 ) -> Declared<GuardedReply> {
     let keys = [
         increment.counter.scope.window_key(),
         increment.counter.key(),
-        increment.counter.scope.settlement_key(settlement),
+        increment.counter.scope.settlement_key(&settlement.id),
     ];
     let args = vec![
         increment.expected_window_start.clone(),
         python_arg(increment.amount),
         ttl_arg(increment.ttl),
-        SETTLEMENT_TTL_SECONDS.to_string(),
+        settlement_ttl_arg(settlement),
     ];
     batch.add(eval(&WINDOW_GUARDED_TOKEN_INCREMENT, &keys, args).map(guarded_reply))
 }
@@ -154,11 +152,11 @@ pub(super) fn parallel_count(
 pub(super) fn token_increment(
     batch: &RedisBatch,
     increments: &[Increment],
-    settlement: &str,
+    settlement: &Settlement,
 ) -> Declared<Vec<f64>> {
     let settlement_key = increments.first().map_or_else(
-        || settlement.to_owned(),
-        |first| first.counter.scope.settlement_key(settlement),
+        || settlement.id.clone(),
+        |first| first.counter.scope.settlement_key(&settlement.id),
     );
     let keys = increments
         .iter()
@@ -173,7 +171,7 @@ pub(super) fn token_increment(
     let args = increments
         .iter()
         .flat_map(|increment| [python_arg(increment.amount), ttl_arg(increment.ttl)])
-        .chain([SETTLEMENT_TTL_SECONDS.to_string()])
+        .chain([settlement_ttl_arg(settlement)])
         .collect();
     batch.add(eval(&TOKEN_INCREMENT, &keys, args).map(floats))
 }
@@ -191,6 +189,11 @@ fn python_arg(amount: Number) -> String {
         Number::Int(value) => value.to_string(),
         Number::Float(value) => float_repr(value),
     }
+}
+
+/// Whole seconds, rounded up so a sub-second lifetime still writes the key.
+fn settlement_ttl_arg(settlement: &Settlement) -> String {
+    settlement.ttl.as_millis().div_ceil(1000).to_string()
 }
 
 /// `ttl or 0`: the scripts read a zero TTL as "leave the expiry alone".

@@ -6,10 +6,11 @@ mod types;
 
 use std::{sync::Arc, time::Duration};
 
-use litellm_redis_client::{Declared, RedisBatch, RedisClient, Slot};
+use litellm_redis_client::{Declared, RedisBatch, RedisClient, Slot, Timeouts};
 
 pub use self::enqueued::EnqueuedReply;
 pub use self::keys::{Counter, Entry, Kind, Scope};
+use self::types::Settlement;
 pub use self::types::{
     AcquireReply, Applied, AtomicCounter, AtomicReply, Gauge, GuardedIncrement, GuardedReply,
     Increment, Local, Settled, WindowCount,
@@ -167,18 +168,19 @@ impl RateLimits {
         Some(pending(self.declare_guarded_increment(
             send,
             increment,
-            &settlement_id(),
+            &Settlement::once(),
         )?))
     }
 
     /// `guarded_increment` sent now, and once more when Redis may have run it without answering.
     /// `None` without Redis.
     pub async fn guarded_increment_now(&self, increment: &GuardedIncrement) -> Option<Settled> {
-        let id = settlement_id();
-        let first = pending(self.declare_guarded_increment(Send::Now, increment, &id)?).await;
+        let settlement = self.retryable_settlement();
+        let first =
+            pending(self.declare_guarded_increment(Send::Now, increment, &settlement)?).await;
         Some(
-            settle(first, || {
-                self.declare_guarded_increment(Send::Now, increment, &id)
+            settle(GUARDED, first, || {
+                self.declare_guarded_increment(Send::Now, increment, &settlement)
                     .map(pending)
             })
             .await,
@@ -230,18 +232,19 @@ impl RateLimits {
         Some(pending(self.declare_token_increment(
             send,
             increments,
-            &settlement_id(),
+            &Settlement::once(),
         )?))
     }
 
     /// `token_increment` sent now, and once more when Redis may have run it without answering.
     /// `None` without Redis.
     pub async fn token_increment_now(&self, increments: &[Increment]) -> Option<Settled> {
-        let id = settlement_id();
-        let first = pending(self.declare_token_increment(Send::Now, increments, &id)?).await;
+        let settlement = self.retryable_settlement();
+        let first =
+            pending(self.declare_token_increment(Send::Now, increments, &settlement)?).await;
         Some(
-            settle(first, || {
-                self.declare_token_increment(Send::Now, increments, &id)
+            settle(TOKEN, first, || {
+                self.declare_token_increment(Send::Now, increments, &settlement)
                     .map(pending)
             })
             .await,
@@ -257,18 +260,18 @@ impl RateLimits {
         request: &RequestRedis,
         increments: Vec<Increment>,
     ) -> bool {
-        let id = settlement_id();
+        let settlement = self.retryable_settlement();
         let Some(declared) =
-            self.declare_token_increment(Send::PostCall(request), &increments, &id)
+            self.declare_token_increment(Send::PostCall(request), &increments, &settlement)
         else {
             return false;
         };
         let store = Arc::clone(self);
         request.spawn(async move {
             let first = declared.await_reply().await.map_err(Error::from);
-            let settled = settle(first, || {
+            let settled = settle(TOKEN, first, || {
                 store
-                    .declare_token_increment(Send::Now, &increments, &id)
+                    .declare_token_increment(Send::Now, &increments, &settlement)
                     .map(pending)
             })
             .await;
@@ -299,18 +302,18 @@ impl RateLimits {
         increment: GuardedIncrement,
         failed: String,
     ) -> bool {
-        let id = settlement_id();
+        let settlement = self.retryable_settlement();
         let Some(declared) =
-            self.declare_guarded_increment(Send::PostCall(request), &increment, &id)
+            self.declare_guarded_increment(Send::PostCall(request), &increment, &settlement)
         else {
             return false;
         };
         let store = Arc::clone(self);
         request.spawn(async move {
             let first = declared.await_reply().await.map_err(Error::from);
-            let settled = settle(first, || {
+            let settled = settle(GUARDED, first, || {
                 store
-                    .declare_guarded_increment(Send::Now, &increment, &id)
+                    .declare_guarded_increment(Send::Now, &increment, &settlement)
                     .map(pending)
             })
             .await;
@@ -404,7 +407,7 @@ impl RateLimits {
         &self,
         send: Send<'_>,
         increments: &[Increment],
-        settlement: &str,
+        settlement: &Settlement,
     ) -> Option<Declared<Vec<f64>>> {
         Some(scripts::token_increment(
             &self.batch(send)?,
@@ -417,7 +420,7 @@ impl RateLimits {
         &self,
         send: Send<'_>,
         increment: &GuardedIncrement,
-        settlement: &str,
+        settlement: &Settlement,
     ) -> Option<Declared<GuardedReply>> {
         Some(scripts::guarded_increment(
             &self.batch(send)?,
@@ -430,19 +433,52 @@ impl RateLimits {
         self.cache.redis().batch(send)
     }
 
+    /// A retry goes out once the first send's reply timeout passes, connects within the connect
+    /// timeout, and runs before its own reply timeout, so the key outlives twice that.
+    fn retryable_settlement(&self) -> Settlement {
+        let ttl = self
+            .cache
+            .redis()
+            .client()
+            .map_or(Duration::ZERO, |client| {
+                let Timeouts { response, connect } = client.timeouts();
+                (response * 2 + connect) * 2
+            });
+        Settlement {
+            id: settlement_id(),
+            ttl,
+        }
+    }
+
     /// Drops everything this process holds in memory and leaves Redis alone.
     pub fn flush_local(&self) -> Result<(), Error> {
         Ok(self.cache.memory().flush()?)
     }
 }
 
+const TOKEN: &str = "token_increment_script";
+const GUARDED: &str = "window_guarded_token_increment_script";
+
 fn settlement_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+impl Settlement {
+    fn once() -> Self {
+        Self {
+            id: settlement_id(),
+            ttl: Duration::ZERO,
+        }
+    }
+}
+
 /// A send that may have run without answering goes out once more under the same settlement id,
 /// which the script applies at most once.
-async fn settle<T>(first: Result<T, Error>, retry: impl FnOnce() -> Option<Pending<T>>) -> Settled {
+async fn settle<T>(
+    script: &str,
+    first: Result<T, Error>,
+    retry: impl FnOnce() -> Option<Pending<T>>,
+) -> Settled {
     let error = match first {
         Ok(_) => return Settled::Applied,
         Err(error) => error,
@@ -450,6 +486,10 @@ async fn settle<T>(first: Result<T, Error>, retry: impl FnOnce() -> Option<Pendi
     if !error.may_have_applied() {
         return Settled::NotApplied(error);
     }
+    crate::failure_log::redis_failure!(
+        &error,
+        format!("{script} may have run without answering, sending it once more")
+    );
     let Some(retried) = retry() else {
         return Settled::MayHaveApplied(error);
     };

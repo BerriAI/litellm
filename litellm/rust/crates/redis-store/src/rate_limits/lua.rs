@@ -147,12 +147,12 @@ return results
 
 pub(super) const WINDOW_GUARDED_TOKEN_INCREMENT: &str = r#"
 -- KEYS: (window_key, counter_key) pairs, then the settlement key. ARGV: (expected_window_start,
--- increment, ttl_seconds) triples, then the settlement key's TTL. A settlement already applied
--- answers each counter as it stands, unapplied.
+-- increment, ttl_seconds) triples, then the settlement key's TTL, 0 to write no key. A settlement
+-- already applied answers each counter as it stands, unapplied.
 local settlement = KEYS[#KEYS]
 local last_pair = #KEYS - 1
 local results = {}
-if not redis.call('SET', settlement, '1', 'NX', 'EX', ARGV[#ARGV]) then
+if tonumber(ARGV[#ARGV]) > 0 and not redis.call('SET', settlement, '1', 'NX', 'EX', ARGV[#ARGV]) then
     for i = 1, last_pair, 2 do
         table.insert(results, 0)
         table.insert(results, tonumber(redis.call('GET', KEYS[i + 1]) or 0))
@@ -252,13 +252,14 @@ return results
 
 pub(super) const TOKEN_INCREMENT: &str = r#"
 -- KEYS: (window_key, counter_key) pairs, then the settlement key. ARGV: (increment, ttl_seconds)
--- pairs, then the settlement key's TTL. A settlement already applied answers each counter as it stands.
+-- pairs, then the settlement key's TTL, 0 to write no key. A settlement already applied answers each
+-- counter as it stands.
 -- A charge into a scope with no window opens one as admission does, and a refund into one is dropped.
 -- A live window is never reset, since its length can exceed this TTL.
 local settlement = KEYS[#KEYS]
 local last_pair = #KEYS - 1
 local results = {}
-if not redis.call('SET', settlement, '1', 'NX', 'EX', ARGV[#ARGV]) then
+if tonumber(ARGV[#ARGV]) > 0 and not redis.call('SET', settlement, '1', 'NX', 'EX', ARGV[#ARGV]) then
     for i = 1, last_pair, 2 do
         table.insert(results, redis.call('GET', KEYS[i + 1]) or '0')
     end
