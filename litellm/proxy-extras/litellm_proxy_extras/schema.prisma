@@ -2541,6 +2541,17 @@ model LiteLLM_BackgroundResponseCreator {
   @@index([created_at], map: "idx_background_response_creator_created_at")
 }
 
+model LiteLLM_AgentsAutomationCreator {
+  automation_id         String   @id
+  upstream_url          String
+  create_context        Json
+  last_invocation_id    String?
+  created_at            DateTime @default(now())
+  poll_lease_expires_at DateTime @default(now())
+
+  @@index([poll_lease_expires_at], map: "idx_agents_automation_creator_poll_lease")
+}
+
 model LiteLLM_Lens {
   reviews LiteLLM_LensReview[]
   id      String @id

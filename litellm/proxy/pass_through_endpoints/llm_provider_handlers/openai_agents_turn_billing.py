@@ -217,6 +217,7 @@ class AgentsTurnStart:
     agent: AgentSpec | None
     scope_headers: Mapping[str, str]
     input_texts: frozenset[str] = frozenset()
+    started_by_notification: bool = False
 
     @property
     def earliest_turn_created_at(self) -> int:
@@ -453,7 +454,7 @@ def _input_texts(route: _SessionsRoute, request_body: Mapping[str, object]) -> f
             return _events_input_texts(request_body)
 
 
-def _scope_headers(request_headers: Mapping[str, object] | None) -> Mapping[str, str]:
+def openai_scope_headers(request_headers: Mapping[str, object] | None) -> Mapping[str, str]:
     forwarded: Final = BasePassthroughUtils.pass_through_prefixed_headers(
         {name: value for name, value in (request_headers or {}).items() if isinstance(value, str)}
     )
@@ -527,7 +528,7 @@ def _turn_start(
         session_id=target.session_id,
         started_at=math.floor(start_time.timestamp()),
         agent=session.agent if session is not None else None,
-        scope_headers=_scope_headers(request_headers),
+        scope_headers=openai_scope_headers(request_headers),
         input_texts=_input_texts(call.route, request_body),
     )
 
@@ -696,7 +697,12 @@ class OpenAIAgentsTurnBiller:
         self._abandoning: Final = asyncio.Event()
 
     def schedule(self, turn_start: AgentsTurnStart, row: DeferredAgentsRow) -> "asyncio.Task[None]":
-        task: Final = asyncio.create_task(self._bill(turn_start, row))
+        return self._track(asyncio.create_task(self._bill(turn_start, row)))
+
+    def schedule_automation_run(self, turn_start: AgentsTurnStart, row: DeferredAgentsRow) -> "asyncio.Task[None]":
+        return self._track(asyncio.create_task(self._bill_automation_run(turn_start, row)))
+
+    def _track(self, task: "asyncio.Task[None]") -> "asyncio.Task[None]":
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         task.add_done_callback(_report_lost_row)
@@ -716,14 +722,30 @@ class OpenAIAgentsTurnBiller:
 
     async def _bill(self, turn_start: AgentsTurnStart, row: DeferredAgentsRow) -> None:
         await self._release_slot(turn_start, row)
+        priced_turn_start, outcome = await self._priced_outcome(turn_start, row)
+        await self._log(row, await self._row_kwargs(priced_turn_start, row, outcome))
+
+    async def _bill_automation_run(self, turn_start: AgentsTurnStart, row: DeferredAgentsRow) -> None:
+        priced_turn_start, outcome = await self._priced_outcome(turn_start, row)
+        match outcome:
+            case _BilledTurns():
+                await self._log(row, await self._row_kwargs(priced_turn_start, row, outcome))
+            case _UnbilledTurn(reason=reason):
+                verbose_proxy_logger.warning(
+                    "OpenAI Agents passthrough: logging no row for automation run %s on session %s, %s",
+                    row.logging_obj.litellm_call_id,
+                    turn_start.session_id,
+                    reason,
+                )
+
+    async def _priced_outcome(
+        self, turn_start: AgentsTurnStart, row: DeferredAgentsRow
+    ) -> tuple[AgentsTurnStart, _TurnOutcome]:
         priced_turn_start: Final = await self._with_session_agent(turn_start)
         outcome: Final = await _unless_set(
             self._turn_outcome(priced_turn_start, row.logging_obj.litellm_call_id), self._abandoning
         )
-        await self._log(
-            row,
-            await self._row_kwargs(priced_turn_start, row, _UNREAD_AT_SHUTDOWN if outcome is None else outcome),
-        )
+        return priced_turn_start, _UNREAD_AT_SHUTDOWN if outcome is None else outcome
 
     async def _with_session_agent(self, turn_start: AgentsTurnStart) -> AgentsTurnStart:
         if turn_start.agent is not None:
@@ -881,6 +903,8 @@ class OpenAIAgentsTurnBiller:
     async def _started_by_call(
         self, turn_start: AgentsTurnStart, turns_path: str, turn: _Turn, after: str | None = None
     ) -> bool | _FetchFailed:
+        if turn_start.started_by_notification:
+            return await self._opens_without_user_message(turn_start, turns_path, turn)
         if not turn_start.input_texts:
             return True
         cursor: Final = "" if after is None else f"&after={after}"
@@ -897,6 +921,19 @@ class OpenAIAgentsTurnBiller:
         if not items.has_more or items.last_id is None:
             return False
         return await self._started_by_call(turn_start, turns_path, turn, items.last_id)
+
+    async def _opens_without_user_message(
+        self, turn_start: AgentsTurnStart, turns_path: str, turn: _Turn
+    ) -> bool | _FetchFailed:
+        items: Final = await self._fetch_page(
+            turn_start, f"{turns_path}/{turn.id}/items?order=asc&limit=1", _MessageItemsPage
+        )
+        if isinstance(items, _FetchFailed):
+            return items if items.retryable else False
+        first_item: Final = next(iter(items.data), None)
+        if first_item is None:
+            return _FetchFailed(reason=f"turn {turn.id} has no items to tell who started it yet", retryable=True)
+        return not (first_item.type == "message" and first_item.role == "user")
 
     async def _refreshed_subagent_turns(
         self, turn_start: AgentsTurnStart, claimant: str, root: _ClaimedTurn, known: tuple[_ClaimedTurn, ...]

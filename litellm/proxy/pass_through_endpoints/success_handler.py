@@ -14,10 +14,12 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
+from litellm._uuid import uuid
 from litellm.constants import (
     AZURE_SPEECH_CUSTOM_LLM_PROVIDER,
     BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
     JWT_SESSION_KEY_PREFIX,
+    OPENAI_AGENTS_AUTOMATION_SWEEP_INTERVAL_SECONDS,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
@@ -99,13 +101,24 @@ from .llm_provider_handlers.fal_ai_passthrough_logging_handler import (
 from .llm_provider_handlers.gemini_passthrough_logging_handler import (
     GeminiPassthroughLoggingHandler,
 )
+from .llm_provider_handlers.openai_agents_automation_billing import (
+    AgentsAutomationCreator,
+    AgentsAutomationCreatorStore,
+    AgentsAutomationRun,
+    OpenAIAgentsAutomationSweep,
+    PrismaAgentsAutomationCreatorStore,
+    created_agents_automation,
+)
 from .llm_provider_handlers.openai_agents_turn_billing import (
+    AgentsApiGet,
     AgentsTurnStart,
     DeferredAgentsRow,
     OpenAIAgentsTurnBiller,
     agents_turn_start_from_response,
+    live_agents_api_get,
     openai_agents_sessions_call,
     openai_agents_turn_biller,
+    openai_scope_headers,
 )
 from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
     TinyFishPassthroughLoggingHandler,
@@ -311,8 +324,16 @@ class PassThroughEndpointLogging:
         background_response_poller: BackgroundResponsePoller | None = None,
         fal_ai_job_poller_: BackgroundResponsePoller | None = None,
         creator_logging_wiring: CreatorLoggingWiring = proxy_creator_logging_wiring,
+        agents_automation_creators: AgentsAutomationCreatorStore | None = None,
+        agents_api_get: AgentsApiGet = live_agents_api_get,
     ):
         self.creator_logging_wiring: Final = creator_logging_wiring
+        self.agents_automation_creators: Final[AgentsAutomationCreatorStore] = (
+            agents_automation_creators
+            if agents_automation_creators is not None
+            else PrismaAgentsAutomationCreatorStore()
+        )
+        self.agents_api_get: Final = agents_api_get
         self.transcribe_passthrough_logging_handler: Final = (
             transcribe_handler if transcribe_handler is not None else TranscribePassthroughLoggingHandler()
         )
@@ -404,6 +425,107 @@ class PassThroughEndpointLogging:
                 kwargs=kwargs,
                 log=self._log_dispatch,
             ),
+        )
+
+    async def register_agents_automation(
+        self,
+        httpx_response: httpx.Response,
+        response_body: object,
+        logging_obj: LiteLLMLoggingObj,
+        url_route: str,
+        start_time: datetime,
+        custom_llm_provider: str | None,
+    ) -> None:
+        created: Final = created_agents_automation(url_route, custom_llm_provider, httpx_response, response_body)
+        if created is None:
+            return
+        await self.agents_automation_creators.register(
+            AgentsAutomationCreator(
+                automation_id=created.automation_id,
+                upstream_url=created.upstream_url,
+                scope_headers=openai_scope_headers(
+                    proxy_request_headers(as_str_mapping(logging_obj.model_call_details.get("litellm_params")))
+                ),
+                context=background_response_creator(
+                    logging_obj=logging_obj,
+                    response_id=created.automation_id,
+                    create_url=httpx_response.request.url,
+                    model=created.model,
+                    custom_llm_provider=custom_llm_provider,
+                    start_time=start_time,
+                ).context,
+            )
+        )
+
+    async def bill_agents_automation_run(
+        self, creator: AgentsAutomationCreator, turn_start: AgentsTurnStart, run: AgentsAutomationRun
+    ) -> "asyncio.Task[None]":
+        return self._agents_turn_biller.schedule_automation_run(
+            turn_start, await self._agents_automation_run_row(creator, run)
+        )
+
+    async def _agents_automation_run_row(
+        self, creator: AgentsAutomationCreator, run: AgentsAutomationRun
+    ) -> DeferredAgentsRow:
+        context: Final = creator.context
+        wiring: Final = await self.creator_logging_wiring(context) if context.key_or_team_logging else None
+        litellm_params: Final = _creator_litellm_params(
+            context, spend_only=context.no_log or (context.key_or_team_logging and not _wires_logging(wiring))
+        )
+        run_started_at: Final = datetime.fromtimestamp(run.created_at, tz=context.start_time.tzinfo)
+        logging_obj: Final = rebuild_logging_obj(
+            model=context.model,
+            custom_llm_provider=context.custom_llm_provider,
+            call_type="pass_through_endpoint",
+            litellm_call_id=run.invocation_id,
+            function_id=run.invocation_id,
+            litellm_trace_id=str(uuid.uuid4()),
+            start_time=run_started_at,
+            litellm_params=litellm_params,
+            dynamic_success_callbacks=None if wiring is None else wiring.success_callbacks,
+            dynamic_failure_callbacks=None if wiring is None else wiring.failure_callbacks,
+            logging_kwargs=None if wiring is None else wiring.logging_kwargs,
+        )
+        if context.disabled_callbacks:
+            logging_obj.standard_callback_dynamic_params["litellm_disabled_callbacks"] = list(
+                context.disabled_callbacks
+            )
+        passthrough_logging_payload: Final = PassthroughStandardLoggingPayload(
+            url=f"{creator.upstream_url}/agents/automations/{run.automation_id}/invocations/{run.invocation_id}",
+            request_body={},
+            request_method="POST",
+        )
+        logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
+        logging_obj.model_call_details[USAGE_ONLY_SETTLEMENT_KEY] = True
+        return DeferredAgentsRow(
+            logging_obj=logging_obj,
+            response_object=StandardPassThroughResponseObject(response=""),
+            result="",
+            start_time=run_started_at,
+            end_time=datetime.now(tz=context.start_time.tzinfo),
+            cache_hit=False,
+            kwargs={
+                "litellm_params": litellm_params,
+                "call_type": "pass_through_endpoint",
+                "litellm_call_id": run.invocation_id,
+                "passthrough_logging_payload": passthrough_logging_payload,
+                "standard_pass_through_logging_payload": passthrough_logging_payload,
+            },
+            log=self._log_dispatch,
+        )
+
+    def agents_automation_sweep(self, api_base: str) -> OpenAIAgentsAutomationSweep:
+        return OpenAIAgentsAutomationSweep(
+            creators=self.agents_automation_creators,
+            settlements=self.background_response_settlement,
+            get=self.agents_api_get,
+            bill=self.bill_agents_automation_run,
+            api_base=api_base,
+        )
+
+    async def sweep_agents_automations_periodically(self, api_base: str) -> None:
+        await sweep_periodically(
+            self.agents_automation_sweep(api_base).sweep, OPENAI_AGENTS_AUTOMATION_SWEEP_INTERVAL_SECONDS
         )
 
     async def handle_logging(
@@ -1200,6 +1322,14 @@ class PassThroughEndpointLogging:
                 create_request=httpx_response.request,
                 response_body=response_body,
                 logging_obj=logging_obj,
+                start_time=start_time,
+                custom_llm_provider=custom_llm_provider,
+            )
+            await self.register_agents_automation(
+                httpx_response=httpx_response,
+                response_body=response_body,
+                logging_obj=logging_obj,
+                url_route=url_route,
                 start_time=start_time,
                 custom_llm_provider=custom_llm_provider,
             )
