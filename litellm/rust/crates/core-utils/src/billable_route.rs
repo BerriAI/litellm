@@ -7,6 +7,8 @@
 //! Billing is a deliberate lower bound on SpendLogs rows: when this list and the proxy's routes
 //! disagree, a request goes uncounted, never counted twice.
 
+use percent_encoding::percent_decode_str;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, strum::IntoStaticStr)]
 pub enum Category {
     #[strum(serialize = "llm")]
@@ -64,8 +66,8 @@ const OPENSEARCH: &str = "/opensearch";
 
 /// `LiteLLMRoutes.mapped_pass_through_routes` without `/langfuse`, which forwards observability
 /// traffic rather than inference, and `/opensearch`, which counts only an index search. A path
-/// below one of these counts under the prefix unless it calls a batch, file, or tuning API. The
-/// proxy's tests check this list against the enum.
+/// below one of these counts under the prefix unless it calls a management API. The proxy's tests
+/// check this list against the enum.
 pub const PASSTHROUGH_PREFIXES: [&str; 30] = [
     "/backend-api/codex",
     "/bedrock",
@@ -99,21 +101,22 @@ pub const PASSTHROUGH_PREFIXES: [&str; 30] = [
     "/fal_ai",
 ];
 
-/// The batch, file, and fine-tuning APIs of the providers behind the pass-through prefixes, each
-/// matched from a resource position (right below an API root) with `*` for an id. Like `/v1/files`,
-/// `/v1/batches`, and `/v1/fine_tuning/jobs`, they manage work rather than run it, so they never
-/// count.
-const BATCH_FILE_AND_TUNING_APIS: [&[&str]; 14] = [
+/// The management APIs of the providers behind the pass-through prefixes (batches, files, vector
+/// stores, fine-tuning and training, context caches, and skills), each matched from a resource
+/// position with `*` for an id. Like `/v1/files`, `/v1/batches`, and `/v1/fine_tuning/jobs`, they
+/// manage work rather than run it, so they never count.
+const MANAGEMENT_APIS: [&[&str]; 19] = [
     &["files"],
     &["uploads"],
     // AssemblyAI's audio upload, `/v2/upload`.
     &["upload"],
     &["batches"],
     &["fine_tuning"],
-    &["vector_stores", ANY_ID, "files"],
-    &["vector_stores", ANY_ID, "file_batches"],
+    &["vector_stores"],
     &["messages", "batches"],
+    &["skills"],
     &["batch", "jobs"],
+    &["cachedContents"],
     // Cohere.
     &["datasets"],
     &["embed-jobs"],
@@ -121,15 +124,26 @@ const BATCH_FILE_AND_TUNING_APIS: [&[&str]; 14] = [
     // Vertex.
     &["batchPredictionJobs"],
     &["tuningJobs"],
+    &["customJobs"],
+    &["hyperparameterTuningJobs"],
+    // watsonx.
+    &["fine_tunings"],
+    &["deployment_jobs"],
 ];
 const ANY_ID: &str = "*";
-/// A provider API's resources sit right below its version or Azure's `openai`, or right below a
-/// Vertex `locations/{location}`. Matching only there keeps a model, deployment, or project the
-/// caller names (`/bedrock/model/files/converse`) from reading as a resource.
-const API_ROOTS: [&str; 5] = ["v1", "v1beta", "v1beta1", "v2", "openai"];
+/// A provider API's resources sit right below its version (`v1`, `v1beta`, `v3.2`) or Azure's
+/// `openai`, or right below a Vertex `locations/{location}`. Matching only there keeps a model,
+/// deployment, or project the caller names (`/bedrock/model/files/converse`) from reading as a
+/// resource.
+const AZURE_OPENAI_ROOT: &str = "openai";
 const VERTEX_LOCATIONS: &str = "locations";
+/// The OpenAI pass-throughs add `/v1` when the path has none, so `/openai_passthrough/files` is
+/// `/v1/files` upstream.
+const PREFIXES_THAT_ADD_THE_VERSION: [&str; 2] = ["/openai", "/openai_passthrough"];
 /// Gemini's batch creates, `models/{model}:batchGenerateContent` and `:asyncBatchEmbedContent`.
 const GEMINI_BATCH_METHODS: [&str; 2] = ["batchGenerateContent", "asyncBatchEmbedContent"];
+/// The pass-through decodes a path again before forwarding it, so a path is read fully decoded.
+const MAX_DECODES: usize = 8;
 const NATIVE_BATCH_CANCEL_PREFIX: &str = "v1/batches/";
 const NATIVE_BATCH_CANCEL_SUFFIX: &str = "/cancel";
 
@@ -176,47 +190,76 @@ fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
         })
 }
 
-/// The path the pass-through forwards: it ends at a `?` or `#`, and its dot segments resolve, so
-/// `/anthropic/v1/messages%3F/files` and `/anthropic/v1/files/../messages` reach `/v1/messages`.
-fn forwarded_parts(below_prefix: &str) -> Vec<&str> {
-    let path = below_prefix
+fn fully_decoded(path: &str) -> String {
+    std::iter::successors(Some(path.to_owned()), |current| {
+        let decoded = percent_decode_str(current).decode_utf8_lossy().into_owned();
+        (decoded != *current).then_some(decoded)
+    })
+    .take(MAX_DECODES)
+    .last()
+    .unwrap_or_default()
+}
+
+/// The path the pass-through forwards: fully decoded, ended at a `?` or `#`, and with its dot
+/// segments resolved, so `/anthropic/v1/messages%3F/files` and `/anthropic/v1/files/../messages`
+/// both reach `/v1/messages`.
+fn forwarded_parts(below_prefix: &str) -> Vec<String> {
+    let decoded = fully_decoded(below_prefix);
+    let path = decoded
         .split_once(['?', '#'])
-        .map_or(below_prefix, |(path, _)| path);
+        .map_or(decoded.as_str(), |(path, _)| path);
     path.split('/').fold(Vec::new(), |mut parts, part| {
         match part {
             "" | "." => {}
             ".." => {
                 parts.pop();
             }
-            _ => parts.push(part),
+            _ => parts.push(part.to_owned()),
         }
         parts
     })
 }
 
-fn is_resource_position(parts: &[&str], index: usize) -> bool {
+/// `v1`, `v2`, `v3.2`, `v1beta`, `v1beta1`, `v1alpha`.
+fn is_api_version(part: &str) -> bool {
+    part.strip_prefix('v').is_some_and(|rest| {
+        let number_end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(rest.len());
+        let (number, stage) = rest.split_at(number_end);
+        let stage_number = stage
+            .strip_prefix("alpha")
+            .or_else(|| stage.strip_prefix("beta"))
+            .unwrap_or(stage);
+        number.starts_with(|c: char| c.is_ascii_digit())
+            && stage_number.chars().all(|c| c.is_ascii_digit())
+    })
+}
+
+fn is_resource_position(parts: &[String], index: usize, adds_the_version: bool) -> bool {
     let below_root = index
         .checked_sub(1)
-        .is_some_and(|root| API_ROOTS.contains(&parts[root]));
+        .is_some_and(|root| is_api_version(&parts[root]) || parts[root] == AZURE_OPENAI_ROOT);
     let below_location = index
         .checked_sub(2)
         .is_some_and(|collection| parts[collection] == VERTEX_LOCATIONS);
-    below_root || below_location
+    (index == 0 && adds_the_version) || below_root || below_location
 }
 
-fn starts_with_api(parts: &[&str], api: &[&str]) -> bool {
+fn starts_with_api(parts: &[String], api: &[&str]) -> bool {
     parts.len() >= api.len()
         && api.iter().zip(parts).all(|(resource, part)| {
             *resource == ANY_ID || part.split(':').next() == Some(*resource)
         })
 }
 
-fn calls_a_batch_file_or_tuning_api(below_prefix: &str) -> bool {
+fn calls_a_management_api(prefix: &str, below_prefix: &str) -> bool {
     let parts = forwarded_parts(below_prefix);
+    let adds_the_version = PREFIXES_THAT_ADD_THE_VERSION.contains(&prefix);
     let names_an_api = (0..parts.len())
-        .filter(|&index| is_resource_position(&parts, index))
+        .filter(|&index| is_resource_position(&parts, index, adds_the_version))
         .any(|index| {
-            BATCH_FILE_AND_TUNING_APIS
+            MANAGEMENT_APIS
                 .iter()
                 .any(|api| starts_with_api(&parts[index..], api))
         });
@@ -261,7 +304,7 @@ fn llm_route(path: &str) -> Option<&'static str> {
         })
         .or_else(|| {
             PASSTHROUGH_PREFIXES.into_iter().find(|prefix| {
-                below(path, prefix).is_some_and(|rest| !calls_a_batch_file_or_tuning_api(rest))
+                below(path, prefix).is_some_and(|rest| !calls_a_management_api(prefix, rest))
             })
         })
 }
@@ -440,6 +483,58 @@ mod tests {
         "/vertex_ai/v1/projects/p/locations/us-central1/ragCorpora/c/ragFiles:import",
         Some((Category::Llm, "/vertex_ai"))
     )]
+    #[case::openai_passthrough_versionless_file_upload("/openai_passthrough/files", None)]
+    #[case::openai_passthrough_versionless_batch_create("/openai_passthrough/batches", None)]
+    #[case::openai_passthrough_versionless_batch_cancel(
+        "/openai_passthrough/batches/batch_abc/cancel",
+        None
+    )]
+    #[case::openai_passthrough_versionless_upload("/openai_passthrough/uploads", None)]
+    #[case::openai_passthrough_versionless_fine_tuning(
+        "/openai_passthrough/fine_tuning/jobs",
+        None
+    )]
+    #[case::openai_versionless_file_upload("/openai/files", None)]
+    #[case::openai_passthrough_versionless_inference(
+        "/openai_passthrough/responses/compact",
+        Some((Category::Llm, "/openai_passthrough"))
+    )]
+    #[case::vector_store_create("/openai_passthrough/v1/vector_stores", None)]
+    #[case::vector_store_search_still_counts(
+        "/openai_passthrough/v1/vector_stores/vs_abc/search",
+        Some((Category::Llm, "/search"))
+    )]
+    #[case::anthropic_skill_upload("/anthropic/v1/skills", None)]
+    #[case::gemini_cache_create("/gemini/v1beta/cachedContents", None)]
+    #[case::vertex_cache_create(
+        "/vertex_ai/v1/projects/p/locations/us-central1/cachedContents",
+        None
+    )]
+    #[case::vertex_custom_job("/vertex_ai/v1/projects/p/locations/us-central1/customJobs", None)]
+    #[case::vertex_hyperparameter_tuning(
+        "/vertex_ai/v1/projects/p/locations/us-central1/hyperparameterTuningJobs",
+        None
+    )]
+    #[case::watsonx_fine_tuning("/watsonx/ml/v1/fine_tunings", None)]
+    #[case::watsonx_batch_deployment_job("/watsonx/ml/v4/deployment_jobs", None)]
+    #[case::azure_speech_dataset_upload("/azure_speech/speechtotext/v3.2/datasets", None)]
+    #[case::azure_speech_transcription_still_counts(
+        "/azure_speech/speechtotext/v3.2/transcriptions",
+        Some((Category::Llm, "/azure_speech"))
+    )]
+    #[case::inference_through_an_encoded_dot_segment(
+        "/anthropic/v1/files/%2E%2E/messages",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::inference_through_an_encoded_slash(
+        "/anthropic/v1/files/..%2Fmessages",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::inference_through_a_twice_encoded_dot_segment(
+        "/anthropic/v1/files/%252E%252E/messages",
+        Some((Category::Llm, "/anthropic"))
+    )]
+    #[case::file_api_with_an_encoded_resource_name("/anthropic/v1/%66iles", None)]
     #[case::model_alias_named_batch(
         "/bedrock/model/team/batch/claude/converse",
         Some((Category::Llm, "/bedrock"))

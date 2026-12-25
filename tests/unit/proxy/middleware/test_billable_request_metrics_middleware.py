@@ -135,6 +135,10 @@ def test_is_pure_asgi_not_base_http_middleware():
             "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/datasets:rawPredict",
             (BillableCategory.LLM, "/vertex_ai"),
         ),
+        # the pass-through decodes the path again before forwarding it
+        ("/anthropic/v1/files/%2E%2E/messages", (BillableCategory.LLM, "/anthropic")),
+        ("/anthropic/v1/files/..%2Fmessages", (BillableCategory.LLM, "/anthropic")),
+        ("/openai_passthrough/responses/compact", (BillableCategory.LLM, "/openai_passthrough")),
         # RAG ingestion counts like /rag/ingest
         (
             "/gemini/upload/v1beta/fileSearchStores/store_abc:uploadToFileSearchStore",
@@ -268,6 +272,15 @@ def test_classify_non_billable_returns_none(path: str):
         "/openai_passthrough/v1/uploads/upload_abc/complete",
         "/openai_passthrough/v1/vector_stores/vs_abc/file_batches",
         "/openai_passthrough/v1/fine_tuning/jobs",
+        "/openai_passthrough/files",
+        "/openai_passthrough/batches",
+        "/openai_passthrough/uploads",
+        "/openai_passthrough/v1/vector_stores",
+        "/anthropic/v1/skills",
+        "/gemini/v1beta/cachedContents",
+        "/vertex_ai/v1/projects/p/locations/us-central1/customJobs",
+        "/watsonx/ml/v1/fine_tunings",
+        "/azure_speech/speechtotext/v3.2/datasets",
         "/openai_passthrough/v1/fine_tuning/jobs/ftjob_abc/cancel",
         "/azure/openai/fine_tuning/jobs",
         "/mistral/v1/fine_tuning/jobs",
