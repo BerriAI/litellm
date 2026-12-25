@@ -1,6 +1,6 @@
 import os
 from collections.abc import Mapping
-from math import ceil, isfinite
+from math import isfinite
 from types import MappingProxyType
 from typing import Final
 
@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.cost.shared.image_token_cost import resolve_image_model_info
 from litellm.cost.shared.rate_keys import deployment_pricing
+from litellm.cost.shared.rust_routes import rust_image_cost
 from litellm.cost.video.pricing import video_clip_cost
 from litellm.litellm_core_utils.core_helpers import get_provider_response_headers_from_hidden_params
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
@@ -17,7 +18,6 @@ from litellm.types.utils import ImageObject, ImageResponse, ModelInfo
 FAL_KEYED_PRICING_DEFAULT_QUALITY: Final[str] = "high"
 _DEFAULT_KEYED_DIMENSIONS: Final[tuple[int, int]] = (1024, 768)
 FAL_TEXT_TO_IMAGE_DEFAULT_SIZE: Final[str] = f"{_DEFAULT_KEYED_DIMENSIONS[0]}-x-{_DEFAULT_KEYED_DIMENSIONS[1]}"
-FAL_PIXELS_PER_MEGAPIXEL: Final[int] = 1_048_576
 FAL_NAMED_IMAGE_SIZES: Final[Mapping[str, str]] = MappingProxyType(
     {
         "square_hd": "1024-x-1024",
@@ -126,19 +126,6 @@ def _keyed_cost_per_image(
     return min(rows, key=lambda row: (abs(row[0] * row[1] - target_pixels), row[0] * row[1]))[2]
 
 
-def _flat_cost_per_image(
-    image: object,
-    output_cost_per_image: float,
-    output_cost_per_pixel: float | None,
-) -> float:
-    dimensions: Final = _image_dimensions(image)
-    if dimensions is None or output_cost_per_pixel is None:
-        return output_cost_per_image
-    width, height = dimensions
-    megapixels: Final = ceil(width * height / FAL_PIXELS_PER_MEGAPIXEL)
-    return output_cost_per_pixel * FAL_PIXELS_PER_MEGAPIXEL * megapixels
-
-
 def _registered_fields(raw_entry: object) -> frozenset[str]:
     return raw_entry.registered_fields if isinstance(raw_entry, AliasedCostEntry) else frozenset()
 
@@ -217,7 +204,23 @@ def _billable_units_cost(prices: Mapping[str, object] | None, response: object) 
     units: Final = _header_billable_units(get_provider_response_headers_from_hidden_params(response))
     if unit_cost is None or units is None:
         return None
-    return unit_cost * units
+    return _rust_cost({_UNIT_RATE_FIELD: unit_cost}, {"billable_units": units})
+
+
+def _rust_cost(row: Mapping[str, object], facts: Mapping[str, object]) -> float:
+    provider: Final = litellm.LlmProviders.FAL_AI.value
+    cost: Final = rust_image_cost("", provider, facts, {"litellm_provider": provider, **row})
+    if cost is None:
+        raise ValueError(f"No fal.ai image price for row={row}")
+    return cost
+
+
+def _image_cost(image: object, keyed_cost: float | None, flat_row: Mapping[str, object]) -> float:
+    if keyed_cost is not None:
+        return _rust_cost({"output_cost_per_image": keyed_cost}, {"returned_images": 1})
+    dimensions: Final = _image_dimensions(image)
+    size: Final = None if dimensions is None else f"{dimensions[0]}x{dimensions[1]}"
+    return _rust_cost(flat_row, {"returned_images": 1, "returned": [{"size": size}]})
 
 
 def _requested_image_count(request_body: Mapping[str, object]) -> int:
@@ -290,24 +293,6 @@ def fal_ai_passthrough_cost(model: str, request_body: Mapping[str, object]) -> f
     return cost_per_image * _requested_image_count(request_body)
 
 
-def fal_ai_bills_flat_price_per_image(
-    model: str,
-    images: tuple[object, ...],
-    optional_params: Mapping[str, object] | None,
-    deployment_prices: Mapping[str, object] | None,
-) -> bool:
-    """Whether every image falls through to the row's flat price: no size keyed row prices the model, and no
-    megapixel price applies to an image that reports its dimensions."""
-    normalized_model: Final = model.removeprefix(f"{litellm.LlmProviders.FAL_AI.value}/")
-    if _keyed_rows(normalized_model, _keyed_quality(optional_params or {})):
-        return False
-    entry: Final = _entry(f"{litellm.LlmProviders.FAL_AI.value}/{normalized_model}") or {}
-    lists_pixel_price: Final = any(
-        prices.get("output_cost_per_pixel") is not None for prices in (entry, deployment_prices or {})
-    )
-    return not (lists_pixel_price and any(_image_dimensions(image) is not None for image in images))
-
-
 def cost_calculator(
     model: str,
     image_response: object,
@@ -329,7 +314,7 @@ def cost_calculator(
         None if deployment_prices is None else deployment_prices.get("output_cost_per_image")
     )
     if deployment_cost_per_image is not None:
-        return deployment_cost_per_image * len(images)
+        return _rust_cost({"output_cost_per_image": deployment_cost_per_image}, {"returned_images": len(images)})
     entry: Final = _entry(f"{litellm.LlmProviders.FAL_AI.value}/{normalized_model}")
     billable_units_cost: Final = _billable_units_cost(entry, image_response)
     if billable_units_cost is not None:
@@ -337,7 +322,7 @@ def cost_calculator(
     params: Final[Mapping[str, object]] = optional_params or MappingProxyType({})
     resolution_cost_per_image: Final = _resolution_cost_per_image(entry, params.get("resolution"))
     if resolution_cost_per_image is not None:
-        return resolution_cost_per_image * len(images)
+        return _rust_cost({"output_cost_per_image": resolution_cost_per_image}, {"returned_images": len(images)})
     keyed_costs: Final = tuple(
         _keyed_cost_per_image(
             model=normalized_model,
@@ -347,27 +332,20 @@ def cost_calculator(
         for image in images
     )
     if not any(cost is None for cost in keyed_costs):
-        return sum(cost for cost in keyed_costs if cost is not None)
+        return sum(_image_cost(image, cost, {}) for image, cost in zip(images, keyed_costs))
     resolved_model_info: Final = resolve_image_model_info(
         model=normalized_model,
         custom_llm_provider=litellm.LlmProviders.FAL_AI.value,
         model_info=deployment_prices,
     )
     raw_output_cost_per_image: Final = resolved_model_info.get("output_cost_per_image")
-    output_cost_per_image: Final = (
-        float(raw_output_cost_per_image) if isinstance(raw_output_cost_per_image, (int, float)) else 0.0
-    )
     raw_output_cost_per_pixel: Final = resolved_model_info.get("output_cost_per_pixel")
-    output_cost_per_pixel: Final = (
-        float(raw_output_cost_per_pixel) if isinstance(raw_output_cost_per_pixel, (int, float)) else None
-    )
-    return sum(
-        keyed_cost
-        if keyed_cost is not None
-        else _flat_cost_per_image(
-            image=image,
-            output_cost_per_image=output_cost_per_image,
-            output_cost_per_pixel=output_cost_per_pixel,
-        )
-        for image, keyed_cost in zip(images, keyed_costs)
-    )
+    flat_row: Final = {
+        "output_cost_per_image": (
+            float(raw_output_cost_per_image) if isinstance(raw_output_cost_per_image, (int, float)) else 0.0
+        ),
+        "output_cost_per_pixel": (
+            float(raw_output_cost_per_pixel) if isinstance(raw_output_cost_per_pixel, (int, float)) else None
+        ),
+    }
+    return sum(_image_cost(image, cost, flat_row) for image, cost in zip(images, keyed_costs))

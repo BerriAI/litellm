@@ -21,6 +21,8 @@ use crate::tokens;
 const INPUT_IMAGE: Meter = Meter::Input(InputUnit::Image);
 const OUTPUT_IMAGE: Meter = Meter::Output(OutputUnit::Image(None));
 const INPUT_PIXEL: Meter = Meter::Input(InputUnit::Pixel);
+const OUTPUT_PIXEL: Meter = Meter::Output(OutputUnit::Pixel);
+const PIXELS_PER_MEGAPIXEL: u64 = 1_048_576;
 /// The side of the square Python assumes when the request names no size
 const DEFAULT_SIDE: u64 = 1024;
 
@@ -65,6 +67,10 @@ pub struct ImageQuery {
     /// The response carries fal.ai's `x-fal-billable-units` header with a usable count
     #[cfg_attr(feature = "serde", serde(default))]
     pub reports_billable_units: bool,
+    /// fal.ai: the count the `x-fal-billable-units` header reports, which a row with a unit rate bills ahead of
+    /// every other price
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub billable_units: Option<f64>,
     /// The response carries `svg_usage`, the tokens a second model spent authoring an SVG
     #[cfg_attr(feature = "serde", serde(default))]
     pub svg_authoring: bool,
@@ -432,12 +438,68 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
                 // calculator tries, which this handler does not walk
                 return Billed::NotPorted;
             }
-            // a deployment's row lists the one flat price fal.ai bills ahead of the cost map
+            Rule::RequestedResolution
+                if query.billable_units.is_some()
+                    && quote
+                        .rate(&Meter::Output(OutputUnit::BillableUnit))
+                        .is_some() =>
+            {
+                return Billed::Charges(
+                    query
+                        .billable_units
+                        .map(|units| {
+                            Charge::completion(
+                                Meter::Output(OutputUnit::BillableUnit),
+                                Quantity::Fraction(units),
+                            )
+                        })
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            Rule::RequestedResolution if !query.returned.is_empty() => {
+                let by_megapixel = quote.rate(&OUTPUT_PIXEL).is_some();
+                return Billed::Summed(
+                    query
+                        .returned
+                        .iter()
+                        .filter_map(|image| {
+                            let megapixels = image
+                                .size
+                                .as_deref()
+                                .filter(|_| by_megapixel)
+                                .and_then(|size| pair(size, 'x'))
+                                .map(|(width, height)| {
+                                    width.saturating_mul(height).div_ceil(PIXELS_PER_MEGAPIXEL)
+                                });
+                            match megapixels {
+                                Some(megapixels) => Some(
+                                    Charge::completion(
+                                        OUTPUT_PIXEL,
+                                        Quantity::Count(PIXELS_PER_MEGAPIXEL),
+                                    )
+                                    .times(megapixels),
+                                ),
+                                None => lists_output
+                                    .then(|| Charge::completion(OUTPUT_IMAGE, Quantity::Count(1))),
+                            }
+                        })
+                        .collect(),
+                );
+            }
+            // a row the caller hands over bills the requested resolution's price, else its one flat price
             Rule::RequestedResolution if query.header.source != PriceSource::Catalog => {
-                return if lists_output {
-                    Billed::Charges(vec![returned])
-                } else {
-                    Billed::NotPorted
+                let meter = query
+                    .resolution
+                    .as_deref()
+                    .and_then(|resolution| resolution_meter(quote, resolution))
+                    .or(lists_output.then_some(OUTPUT_IMAGE));
+                return match meter {
+                    Some(meter) => Billed::Charges(vec![Charge::completion(
+                        meter,
+                        Quantity::Count(query.returned_images),
+                    )]),
+                    None => Billed::NotPorted,
                 };
             }
             Rule::RequestedResolution => {
@@ -563,6 +625,7 @@ mod tests {
             resolution: None,
             edit: false,
             reports_billable_units: false,
+            billable_units: None,
             svg_authoring: false,
             first_listed_unit: false,
             flat_price_per_image: false,
@@ -589,6 +652,7 @@ mod tests {
             resolution: None,
             edit: false,
             reports_billable_units: false,
+            billable_units: None,
             svg_authoring: false,
             first_listed_unit: false,
             flat_price_per_image: false,
@@ -702,6 +766,10 @@ mod tests {
         at_resolution("fal_ai", Some("2k")),
         Some(1.5)
     )]
+    #[case::fal_ai_bills_the_units_the_header_reports_ahead_of_the_resolution(
+        ImageQuery { billable_units: Some(2.5), ..at_resolution("fal_ai", Some("2K")) },
+        Some(2.5 * 0.125)
+    )]
     #[case::fal_ai_without_a_resolution_stays_in_python(at_resolution("fal_ai", None), None)]
     #[case::fal_ai_without_a_resolution_or_flat_price_row_bills_nothing(
         ImageQuery { flat_price_per_image: true, ..at_resolution("fal_ai", None) },
@@ -743,6 +811,43 @@ mod tests {
             crate::receipt::PriceOutcome::Unpriced(_) => None,
         };
         assert_eq!(total, expected);
+    }
+
+    fn sized(size: Option<&str>) -> super::ReturnedImage {
+        super::ReturnedImage {
+            size: size.map(Into::into),
+            layer: false,
+        }
+    }
+
+    #[rstest]
+    #[case::each_started_megapixel_of_a_sized_image(
+        &[(OUTPUT_IMAGE, 0.5), (Meter::Output(OutputUnit::Pixel), 2e-6)],
+        vec![sized(Some("1024x1025")), sized(Some("1024x1024"))],
+        2e-6 * 1_048_576.0 * 2.0 + 2e-6 * 1_048_576.0
+    )]
+    #[case::the_flat_price_for_an_image_without_a_size(
+        &[(OUTPUT_IMAGE, 0.5), (Meter::Output(OutputUnit::Pixel), 2e-6)],
+        vec![sized(None), sized(Some("1000x1000"))],
+        0.5 + 2e-6 * 1_048_576.0
+    )]
+    #[case::the_flat_price_on_a_row_without_a_pixel_price(
+        &[(OUTPUT_IMAGE, 0.5)],
+        vec![sized(Some("1024x1024")), sized(None)],
+        1.0
+    )]
+    fn fal_ai_bills_every_returned_image_by_the_megapixel_or_at_the_flat_price(
+        #[case] rates: &[(Meter, f64)],
+        #[case] images: Vec<super::ReturnedImage>,
+        #[case] expected: f64,
+    ) {
+        let source = TestSource::with_row("flux", unit_row(rates));
+        let query = ImageQuery {
+            returned: images,
+            ..returned("fal_ai", 2, 0)
+        };
+
+        assert_eq!(total_of(price(&source, &query)), expected);
     }
 
     fn with_usage(provider: Provider, model: &str, usage: TokenUsage) -> ImageQuery {
