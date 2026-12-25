@@ -4095,7 +4095,6 @@ if MCP_AVAILABLE:
             return []
         return await list_mcp_toolsets(prisma_client, toolset_ids=sorted(granted))
 
-    # A picker asks about every server it lists at once, and no deployment lists more than this.
     _MOST_SERVERS_ASKED_ABOUT: Final = 10_000
 
     @role_route(Permission.MCP_TOOLSET_WRITE)
