@@ -1,7 +1,6 @@
 import json
 import uuid
 from collections.abc import Mapping, Sequence
-from itertools import zip_longest
 from types import MappingProxyType
 from typing import Final
 
@@ -14,7 +13,6 @@ WRAPPED_ENCRYPTED_CONTENT_PREFIX: Final = "litellm_enc:"
 _JSON_LIST: Final = TypeAdapter(list[object])
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _HOSTED_TOOL_RESULT_TYPES: Final = frozenset(("web_search_tool_result", "web_fetch_tool_result"))
-_TEXT_OFFSETS_TYPE: Final = "litellm_thinking_text_offsets"
 
 
 def mint_reasoning_item_id() -> str:
@@ -34,16 +32,6 @@ def is_hosted_tool_result(block: Mapping[str, object]) -> bool:
     return block.get("type") in _HOSTED_TOOL_RESULT_TYPES and isinstance(block.get("tool_use_id"), str)
 
 
-def _text_offset_of(block: Mapping[str, object]) -> int | None:
-    offset: Final = block.get("text_offset")
-    return offset if isinstance(offset, int) and not isinstance(offset, bool) else None
-
-
-def _text_offsets_member(blocks: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    offsets: Final = [_text_offset_of(block) for block in blocks]
-    return () if all(offset is None for offset in offsets) else ({"type": _TEXT_OFFSETS_TYPE, "offsets": offsets},)
-
-
 def encode_thinking_blocks(
     thinking_blocks: Sequence[Mapping[str, object]],
     late_hosted_tool_results: Sequence[Mapping[str, object]] = (),
@@ -52,17 +40,10 @@ def encode_thinking_blocks(
     A hosted tool result that arrives a response after its ``server_tool_use`` rides
     along, since a client resends this field untouched and a ``web_search_call``
     item has no field for the result.
-
-    ``text_offset`` is LiteLLM's own key, and a LiteLLM version from before it
-    existed sends every key of a thinking block to the provider, which rejects
-    the unknown one. The offsets go in a member of their own, which those
-    versions skip, so a conversation still continues after a rollback.
     """
-    blocks: Final = [block for block in thinking_blocks if is_verifiable_thinking_block(block)]
     preserved: Final = [
-        *({key: value for key, value in block.items() if key != "text_offset"} for block in blocks),
+        *(block for block in thinking_blocks if is_verifiable_thinking_block(block)),
         *filter(is_hosted_tool_result, late_hosted_tool_results),
-        *_text_offsets_member(blocks),
     ]
     return json.dumps(preserved, separators=(",", ":")) if preserved else None
 
@@ -83,27 +64,13 @@ def _json_members(encrypted_content: object) -> tuple[object, ...]:
         return ()
 
 
-def _member_text_offsets(members: Sequence[Mapping[str, object] | None]) -> tuple[object, ...]:
-    for member in members:
-        if member is not None and member.get("type") == _TEXT_OFFSETS_TYPE:
-            try:
-                return tuple(_JSON_LIST.validate_python(member.get("offsets")))
-            except ValidationError:
-                return ()
-    return ()
-
-
 def decode_thinking_blocks(encrypted_content: object) -> tuple[Mapping[str, object], ...] | None:
-    members: Final = tuple(map(_json_object, _json_members(encrypted_content)))
-    blocks: Final = tuple(block for block in members if block is not None and is_verifiable_thinking_block(block))
-    offsets: Final = _member_text_offsets(members)
-    return (
-        tuple(
-            {**block, "text_offset": offset} if isinstance(offset, int) and not isinstance(offset, bool) else block
-            for block, offset in zip_longest(blocks, offsets[: len(blocks)])
-        )
-        or None
+    blocks: Final = tuple(
+        block
+        for block in map(_json_object, _json_members(encrypted_content))
+        if block is not None and is_verifiable_thinking_block(block)
     )
+    return blocks or None
 
 
 def decode_late_hosted_tool_results(encrypted_content: object) -> tuple[Mapping[str, object], ...]:

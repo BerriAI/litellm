@@ -1,5 +1,4 @@
 import json
-from typing import Final
 
 import pytest
 
@@ -29,25 +28,6 @@ def test_minted_ids_are_recognized_and_provider_owned_ids_are_not():
     assert not is_minted_reasoning_item_id(minted.replace("-", ""))
     assert not is_minted_reasoning_item_id(minted.removeprefix("rs_"))
     assert not is_minted_reasoning_item_id(None)
-
-
-def _members_an_older_version_replays(encoded: str) -> list[dict[str, object]]:
-    return [member for member in json.loads(encoded) if member.get("type") in ("thinking", "redacted_thinking")]
-
-
-def test_text_offsets_round_trip_outside_the_blocks_a_version_without_them_sends_to_the_provider():
-    written: Final = [SIGNED_BLOCK, {**SIGNED_BLOCK, "text_offset": 0}, {**REDACTED_BLOCK, "text_offset": 7}]
-
-    encoded: Final = encode_thinking_blocks(written)
-
-    assert encoded is not None
-    assert decode_thinking_blocks(encoded) == tuple(written)
-    assert _members_an_older_version_replays(encoded) == [SIGNED_BLOCK, SIGNED_BLOCK, REDACTED_BLOCK]
-
-
-def test_a_blob_written_with_the_offset_inside_the_block_still_decodes_with_it():
-    after_text: Final = {**SIGNED_BLOCK, "text_offset": 0}
-    assert decode_thinking_blocks(json.dumps([SIGNED_BLOCK, after_text])) == (SIGNED_BLOCK, after_text)
 
 
 def test_encoded_thinking_blocks_decode_back_to_the_verifiable_blocks_only():
