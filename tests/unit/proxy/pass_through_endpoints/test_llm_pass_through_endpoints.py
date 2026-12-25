@@ -26,7 +26,7 @@ from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.datastructures import FormData, Headers
@@ -53,7 +53,11 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_request_processing import (
+    OPENAI_LATE_SSE_FRAMING,
+    ProxyBaseLLMRequestProcessing,
+    open_sse_before_first_byte,
+)
 from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
@@ -5289,6 +5293,32 @@ class TestVertexRawPredictStreamingClassification:
         return captured
 
     @pytest.mark.asyncio
+    async def test_claude_raw_predict_ends_a_late_upstream_error_with_an_anthropic_error_event(self):
+        captured = await self._capture_passthrough_kwargs(
+            endpoint=self.RAW_PREDICT_ENDPOINT,
+            body={
+                "anthropic_version": "vertex-2023-10-16",
+                "messages": [{"role": "user", "content": "Explain MLOps"}],
+                "max_tokens": 64,
+                "stream": True,
+            },
+        )
+
+        async def upstream_errors_late() -> Response:
+            await asyncio.sleep(0.2)
+            return JSONResponse(status_code=404, content=dict(_ANTHROPIC_NOT_FOUND))
+
+        response = await open_sse_before_first_byte(
+            upstream_errors_late(), ping_interval_seconds=0.05, late_framing=captured["late_sse_framing"]
+        )
+        streamed = b"".join(
+            [chunk if isinstance(chunk, bytes) else str(chunk).encode() async for chunk in response.body_iterator]
+        )
+
+        assert b"[DONE]" not in streamed
+        assert _late_error_event(streamed)["error"] == _ANTHROPIC_NOT_FOUND["error"]
+
+    @pytest.mark.asyncio
     async def test_raw_predict_without_stream_field_is_not_streaming(self):
         captured = await self._capture_passthrough_kwargs(
             endpoint=self.RAW_PREDICT_ENDPOINT,
@@ -8314,6 +8344,105 @@ async def test_anthropic_proxy_route_bills_the_custom_price_of_the_forwarded_mod
     assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(
         18 * pricing["input_cost_per_token"] + 4 * pricing["output_cost_per_token"]
     )
+
+
+_ANTHROPIC_NOT_FOUND: Final = MappingProxyType(
+    {"type": "error", "error": {"type": "not_found_error", "message": "model: claude-haiku-5-5-missing"}}
+)
+
+
+def _late_error_event(body: bytes) -> Mapping[str, object]:
+    event_line, data_line = body.rsplit(b": ping\n\n", 1)[1].decode().strip().split("\n")
+    assert event_line == "event: error"
+    return json.loads(data_line.removeprefix("data: "))
+
+
+@pytest.mark.asyncio
+async def test_anthropic_proxy_route_sends_an_upstream_error_after_a_keepalive_ping_as_an_error_event(monkeypatch):
+    for name in (
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_BASE",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_FEDERATION_RULE_ID",
+        "ANTHROPIC_ORGANIZATION_ID",
+        "ANTHROPIC_IDENTITY_TOKEN_FILE",
+        "ANTHROPIC_IDENTITY_TOKEN",
+        "SERVER_ROOT_PATH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-test-key")
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router", litellm.Router(model_list=[_anthropic_deployment("haiku-dep")])
+    )
+
+    async def answer_late(*_args: object, **_kwargs: object) -> httpx.Response:
+        await asyncio.sleep(0.3)
+        return httpx.Response(
+            404,
+            json=dict(_ANTHROPIC_NOT_FOUND),
+            request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"),
+        )
+
+    httpx_client: Final = MagicMock()
+    httpx_client.build_request = MagicMock(return_value=MagicMock())
+    httpx_client.send = AsyncMock(side_effect=answer_late)
+    client_wrapper: Final = MagicMock()
+    client_wrapper.client = httpx_client
+    body: Final = json.dumps(
+        {"model": "claude-haiku-5-5", "stream": True, "max_tokens": 16, "messages": [*_RELAY_MESSAGES]}
+    ).encode()
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "https",
+            "path": "/anthropic/v1/messages",
+            "raw_path": b"/anthropic/v1/messages",
+            "root_path": "",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 51234),
+            "server": ("proxy.local", 4000),
+            "state": {},
+        },
+        receive,
+    )
+
+    with (
+        patch(  # test-quality-ok: the upstream http client is the boundary, it answers with a real Anthropic error
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints.get_async_httpx_client",
+            return_value=client_wrapper,
+        ),
+        patch(  # test-quality-ok: the relay calls these hooks, and they need a db this test has no use for
+            "litellm.proxy.proxy_server.proxy_logging_obj"
+        ) as mock_logging_obj,
+    ):
+        mock_logging_obj.pre_call_hook = AsyncMock(side_effect=_hook_passes_body_through)
+        mock_logging_obj.post_call_success_hook = AsyncMock()
+        mock_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+        mock_logging_obj.post_call_response_headers_hook = AsyncMock(return_value={})
+
+        response: Final = await anthropic_proxy_route(
+            endpoint="v1/messages",
+            request=request,
+            fastapi_response=MagicMock(spec=Response),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-caller-virtual-key"),
+        )
+        assert isinstance(response, StreamingResponse)
+        streamed: Final = b"".join(
+            [chunk if isinstance(chunk, bytes) else str(chunk).encode() async for chunk in response.body_iterator]
+        )
+
+    assert response.status_code == 200
+    assert streamed.startswith(b": ping\n\n")
+    assert b"[DONE]" not in streamed
+    assert _late_error_event(streamed)["error"] == _ANTHROPIC_NOT_FOUND["error"]
 
 
 class TestAnthropicProxyRouteCallerAuthHeaders:
