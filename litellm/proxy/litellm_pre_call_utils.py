@@ -470,6 +470,37 @@ def _requester_metadata_snapshot(metadata: Mapping[str, object]) -> Mapping[str,
     return copy.deepcopy({**without_tags, "tags": sent_tags} if sent_tags else without_tags)
 
 
+def sent_requester_metadata(data: Mapping[str, object]) -> tuple[object, ...]:
+    """A copy of the caller's own ``metadata.requester_metadata``, as ``()`` when they sent none."""
+    caller_metadata: Final = as_str_mapping(data.get("metadata"))
+    if caller_metadata is None or "requester_metadata" not in caller_metadata:
+        return ()
+    return (copy.deepcopy(caller_metadata["requester_metadata"]),)
+
+
+def requester_metadata_in_route_bucket(
+    data: Mapping[str, object], metadata_variable_name: str, sent: tuple[object, ...]
+) -> Mapping[str, Mapping[str, object]]:
+    """On routes that keep proxy fields in ``litellm_metadata``, ``metadata`` is the provider's own param, so the keys
+    a pre-call hook wrote to ``metadata.requester_metadata`` (the /chat/completions shape) move to where labels and
+    loggers read them, and the provider gets back what the caller sent."""
+    caller_metadata: Final = as_str_mapping(data.get("metadata"))
+    hooked: Final = as_str_mapping(caller_metadata.get("requester_metadata")) if caller_metadata else None
+    if metadata_variable_name != "litellm_metadata" or caller_metadata is None or hooked is None:
+        return {}
+    caller_sent: Final = (as_str_mapping(sent[0]) if sent else None) or {}
+    written: Final = {
+        key: value for key, value in hooked.items() if key not in caller_sent or caller_sent[key] != value
+    }
+    route_bucket: Final = as_str_mapping(data.get("litellm_metadata")) or {}
+    snapshot: Final = as_str_mapping(route_bucket.get("requester_metadata")) or {}
+    provider_metadata: Final = {key: value for key, value in caller_metadata.items() if key != "requester_metadata"}
+    return {
+        "metadata": {**provider_metadata, **({"requester_metadata": sent[0]} if sent else {})},
+        "litellm_metadata": {**route_bucket, "requester_metadata": {**snapshot, **written}},
+    }
+
+
 def _stampable_key_hash(user_api_key_dict: UserAPIKeyAuth) -> str | None:
     """Only proxy-validated keys are stamped, proven by the unforgeable
     via_virtual_key marker AND a known non-secret shape: the sha256 hex digest

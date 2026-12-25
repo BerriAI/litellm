@@ -444,7 +444,9 @@ from litellm.proxy.litellm_pre_call_utils import (
     pre_call_served_model,
     refresh_proxy_server_request_body_snapshot,
     reject_url_valued_destination,
+    requester_metadata_in_route_bucket,
     sanitize_for_log,
+    sent_requester_metadata,
 )
 from litellm.proxy.policy_engine.response_retrieval import attach_post_call_pipelines_to_retrieval
 from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD
@@ -4207,12 +4209,14 @@ class ProxyBaseLLMRequestProcessing:
             cast("Mapping[str, object]", self.data),  # cast-ok: the request body is an untyped JSON dict
             route_type,
         )
+        sent_before_hooks: Final = sent_requester_metadata(self.data)  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
         self.data = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=self.data,
             call_type=route_type,
             skip_guardrails=skip_guardrails,
         )
+        self.data.update(requester_metadata_in_route_bucket(self.data, metadata_variable_name, sent_before_hooks))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # self.data is the untyped request dict
         await _enforce_guardrail_added_tag_budgets(
             data=self.data,
             tags_before_guardrails=self._tags_before_guardrails,
