@@ -1504,7 +1504,8 @@ describe("a GitHub account with no Copilot seat", () => {
     await status.refresh();
     const { provider, errors } = harness({ gateway: fakeGateway(modelGroups, notConnected), sessions, account: () => status.accountContext() });
     await expect(collect(provider, copilotModel()).run).rejects.toThrow("copilot-gpt-5 runs on a GitHub Copilot seat that is not connected");
-    await status.recordSeatResult(SESSION_ROOT, { kind: "finished", credentialName: "copilot-seat", outcome: { kind: "no_copilot_seat" } });
+    const owner = await sessions.copilotSeatOwner(SESSION_ROOT);
+    await status.recordSeatResult(SESSION_ROOT, owner, { kind: "finished", credentialName: "copilot-seat", outcome: { kind: "no_copilot_seat" } });
     await expect(collect(provider, copilotModel()).run).rejects.toThrow("your GitHub account has no Copilot seat");
     expect(errors.map((notice) => notice.action)).toEqual([
       { label: "Connect Copilot seat", command: Commands.connectCopilotSeat },
@@ -1513,12 +1514,30 @@ describe("a GitHub account with no Copilot seat", () => {
     const reloaded = statusOver(sessionsOver(secrets));
     await reloaded.refresh();
     expect(reloaded.accountContext().noCopilotSeat).toBe(true);
-    await status.recordSeatResult(SESSION_ROOT, { kind: "finished", credentialName: "copilot-seat", outcome: { kind: "connected", githubLogin: "priya" } });
+    await status.recordSeatResult(SESSION_ROOT, owner, { kind: "finished", credentialName: "copilot-seat", outcome: { kind: "connected", githubLogin: "priya" } });
     await expect(collect(provider, copilotModel()).run).rejects.toThrow("copilot-gpt-5 runs on a GitHub Copilot seat that is not connected");
     await reloaded.refresh();
     expect(reloaded.accountContext().noCopilotSeat).toBe(false);
     status.dispose();
     reloaded.dispose();
+  });
+
+  it("saves no answer for the account another window switched to while the device flow waited", async () => {
+    const secrets = new MemorySecrets();
+    const sessions = sessionsOver(secrets);
+    await sessions.save(SESSION_ROOT, { kind: "key", apiKey: "seatless-virtual-key" });
+    const status = statusOver(sessions);
+    await status.refresh();
+    const startedBy = await sessions.copilotSeatOwner(SESSION_ROOT);
+    await sessionsOver(secrets).save(SESSION_ROOT, { kind: "key", apiKey: "other-account-virtual-key" });
+    await status.recordSeatResult(SESSION_ROOT, startedBy, { kind: "finished", credentialName: "copilot-seat", outcome: { kind: "no_copilot_seat" } });
+    expect(status.accountContext().noCopilotSeat).toBe(false);
+    await status.refresh();
+    expect(status.accountContext().noCopilotSeat).toBe(false);
+    const { provider, errors } = harness({ gateway: fakeGateway(modelGroups, notConnected), sessions, account: () => status.accountContext() });
+    await expect(collect(provider, copilotModel()).run).rejects.toThrow("copilot-gpt-5 runs on a GitHub Copilot seat that is not connected");
+    expect(errors.map((notice) => notice.action)).toEqual([{ label: "Connect Copilot seat", command: Commands.connectCopilotSeat }]);
+    status.dispose();
   });
 });
 

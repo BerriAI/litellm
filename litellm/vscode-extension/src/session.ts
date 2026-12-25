@@ -188,15 +188,25 @@ export class SessionManager implements SessionAccess {
     return session !== undefined && (await this.deps.secrets.get(noCopilotSeatKey(root))) === seatOwner(session);
   }
 
-  async rememberNoCopilotSeat(root: string): Promise<void> {
+  async copilotSeatOwner(root: string): Promise<string | undefined> {
     const session = await this.session(root);
-    if (session !== undefined) {
-      await this.deps.secrets.store(noCopilotSeatKey(root), seatOwner(session));
-    }
+    return session === undefined ? undefined : seatOwner(session);
   }
 
-  async forgetNoCopilotSeat(root: string): Promise<void> {
+  async rememberNoCopilotSeat(root: string, owner: string): Promise<boolean> {
+    if ((await this.copilotSeatOwner(root)) !== owner) {
+      return false;
+    }
+    await this.deps.secrets.store(noCopilotSeatKey(root), owner);
+    return true;
+  }
+
+  async forgetNoCopilotSeat(root: string, owner: string): Promise<boolean> {
+    if ((await this.copilotSeatOwner(root)) !== owner) {
+      return false;
+    }
     await this.deps.secrets.delete(noCopilotSeatKey(root));
+    return true;
   }
 
   async signOut(root: string): Promise<void> {
@@ -293,6 +303,7 @@ export class SessionManager implements SessionAccess {
       }
       case "invalid_grant":
         this.deps.log.warn(`The gateway at ${root} rejected the late LiteLLM sign-in renewal (invalid_grant)`);
+        await this.afterInvalidGrant(root, spent);
         return;
       case "failed":
         this.deps.log.warn(`The late LiteLLM sign-in renewal for ${root} did not succeed: ${late.reason}`);

@@ -405,7 +405,6 @@ describe("a renewal the gateway answers after the extension stopped waiting", ()
       `The gateway at ${ROOT} answered the LiteLLM sign-in renewal late, and the renewed sign-in was saved`,
       ["renewed_late"],
     ],
-    ["logs a rejection", { kind: "invalid_grant" }, `The gateway at ${ROOT} rejected the late LiteLLM sign-in renewal (invalid_grant)`, []],
     [
       "logs a gateway that never answered",
       { kind: "failed", reason: "token refresh could not reach the gateway: no answer within 120 seconds" },
@@ -423,6 +422,44 @@ describe("a renewal the gateway answers after the extension stopped waiting", ()
     late.settle(answer);
     await vi.waitFor(() => expect([...warnings, ...infos]).toContain(settledLine));
     expect(changeKinds.slice(1)).toEqual(changes);
+  });
+});
+
+describe("a late invalid_grant answer to a renewal", () => {
+  const expired = ssoSession({ expiresAt: NOW - 1 });
+  const lateRejection = (): { readonly refresh: () => Promise<RefreshResult>; readonly reject: () => void } => {
+    const gate = { reject: (): void => undefined };
+    const answer = new Promise<SettledRefresh>((resolve) => {
+      gate.reject = () => resolve({ kind: "invalid_grant" });
+    });
+    return { refresh: async () => ({ kind: "still_waiting", reason: "no answer within 15 seconds", answer }), reject: () => gate.reject() };
+  };
+
+  it("ends the session like an on-time invalid_grant when no newer sign-in was saved", async () => {
+    const late = lateRejection();
+    const { manager, secrets, changeKinds, warnings } = harness(late.refresh);
+    await manager.save(ROOT, expired);
+    expect(await manager.credential(ROOT)).toEqual({ kind: "renewal_unavailable", reason: "no answer within 15 seconds" });
+    late.reject();
+    await vi.waitFor(() => expect(changeKinds).toEqual(["signed_in", "session_ended"]));
+    expect(secrets.values.has(sessionKey(ROOT))).toBe(false);
+    expect(warnings).toContain(`The gateway at ${ROOT} rejected the late LiteLLM sign-in renewal (invalid_grant)`);
+    expect(await manager.credential(ROOT)).toEqual({ kind: "signed_out" });
+  });
+
+  it("keeps a newer session another window saved while the answer was late", async () => {
+    const late = lateRejection();
+    const { manager, secrets, changeKinds, warnings } = harness(late.refresh);
+    await manager.save(ROOT, expired);
+    await manager.credential(ROOT);
+    const newer = ssoSession({ accessToken: "access-from-other-window", refreshToken: "refresh-from-other-window" });
+    await secrets.store(sessionKey(ROOT), JSON.stringify(newer));
+    late.reject();
+    await vi.waitFor(() => expect(warnings).toContain(`The gateway at ${ROOT} rejected the late LiteLLM sign-in renewal (invalid_grant)`));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(stored(secrets)).toMatchObject({ refreshToken: "refresh-from-other-window" });
+    expect(changeKinds).toEqual(["signed_in"]);
+    expect(await manager.credential(ROOT)).toEqual({ kind: "ok", apiKey: "access-from-other-window", mode: "sso" });
   });
 });
 
@@ -486,13 +523,28 @@ describe("a remembered answer that the GitHub account has no Copilot seat", () =
     const { manager } = harness(async (session) => rotated(session), secrets);
     await manager.save(ROOT, ssoSession({ userId: "u-1" }));
     expect(await manager.noCopilotSeat(ROOT)).toBe(false);
-    await manager.rememberNoCopilotSeat(ROOT);
+    const firstUser = await manager.copilotSeatOwner(ROOT);
+    expect(firstUser).toBeDefined();
+    expect(await manager.rememberNoCopilotSeat(ROOT, firstUser ?? "")).toBe(true);
     expect(await harness(async (session) => rotated(session), secrets).manager.noCopilotSeat(ROOT)).toBe(true);
     await manager.save(ROOT, ssoSession({ userId: "u-2", refreshToken: "refresh-u2" }));
     expect(await manager.noCopilotSeat(ROOT)).toBe(false);
     await manager.save(ROOT, ssoSession({ userId: "u-1", refreshToken: "refresh-again" }));
     expect(await manager.noCopilotSeat(ROOT)).toBe(true);
-    await manager.forgetNoCopilotSeat(ROOT);
+    expect(await manager.forgetNoCopilotSeat(ROOT, firstUser ?? "")).toBe(true);
+    expect(await manager.noCopilotSeat(ROOT)).toBe(false);
+  });
+
+  it("drops an answer for an account another window switched away from while the device flow waited", async () => {
+    const secrets = new MemorySecrets();
+    const { manager } = harness(async (session) => rotated(session), secrets);
+    await manager.save(ROOT, ssoSession({ userId: "u-1" }));
+    const startedBy = (await manager.copilotSeatOwner(ROOT)) ?? "";
+    const otherWindow = harness(async (session) => rotated(session), secrets).manager;
+    await otherWindow.save(ROOT, ssoSession({ userId: "u-2", refreshToken: "refresh-u2" }));
+    expect(await manager.rememberNoCopilotSeat(ROOT, startedBy)).toBe(false);
+    expect(await manager.noCopilotSeat(ROOT)).toBe(false);
+    await otherWindow.save(ROOT, ssoSession({ userId: "u-1", refreshToken: "refresh-u1-again" }));
     expect(await manager.noCopilotSeat(ROOT)).toBe(false);
   });
 
@@ -500,7 +552,7 @@ describe("a remembered answer that the GitHub account has no Copilot seat", () =
     const secrets = new MemorySecrets();
     const { manager } = harness(async (session) => rotated(session), secrets);
     await manager.save(ROOT, { kind: "key", apiKey: "first-virtual-key" });
-    await manager.rememberNoCopilotSeat(ROOT);
+    await manager.rememberNoCopilotSeat(ROOT, (await manager.copilotSeatOwner(ROOT)) ?? "");
     expect(await manager.noCopilotSeat(ROOT)).toBe(true);
     expect(secrets.values.get(`${NO_COPILOT_SEAT_KEY_PREFIX}${ROOT}`)).not.toContain("first-virtual-key");
     await manager.save(ROOT, { kind: "key", apiKey: "second-virtual-key" });

@@ -258,6 +258,7 @@ const runSeatFlow = async (deps: CommandDeps, title: string, flow: SeatFlow): Pr
     }
     return;
   }
+  const owner = await deps.sessions.copilotSeatOwner(root);
   const api = createCopilotApi(deps.fetch, deps.sessions, root);
   const guarded = await deps.seatFlow.run(() =>
     withCancellableProgress(title, (progress, signal) => {
@@ -273,7 +274,7 @@ const runSeatFlow = async (deps: CommandDeps, title: string, flow: SeatFlow): Pr
     void vscode.window.showInformationMessage("Your GitHub Copilot seat is already being connected. Finish the step on GitHub's device page");
     return;
   }
-  await deps.status.recordSeatResult(root, guarded.value);
+  await deps.status.recordSeatResult(root, owner, guarded.value);
   await deps.status.refresh({ budget: "reuse", seat: "now" });
   await reportSeat(deps, guarded.value, root);
 };

@@ -35,9 +35,13 @@ class SwitchableSessions implements StatusSessions {
     return false;
   }
 
-  async rememberNoCopilotSeat(): Promise<void> {}
+  async rememberNoCopilotSeat(): Promise<boolean> {
+    return false;
+  }
 
-  async forgetNoCopilotSeat(): Promise<void> {}
+  async forgetNoCopilotSeat(): Promise<boolean> {
+    return false;
+  }
 }
 
 const controllers: StatusController[] = [];

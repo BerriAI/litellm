@@ -37,8 +37,8 @@ interface SeatRead {
 export interface StatusSessions extends SessionAccess {
   session(root: string): Promise<StoredSession | undefined>;
   noCopilotSeat(root: string): Promise<boolean>;
-  rememberNoCopilotSeat(root: string): Promise<void>;
-  forgetNoCopilotSeat(root: string): Promise<void>;
+  rememberNoCopilotSeat(root: string, owner: string): Promise<boolean>;
+  forgetNoCopilotSeat(root: string, owner: string): Promise<boolean>;
 }
 
 export interface StatusDeps {
@@ -99,15 +99,20 @@ export class StatusController implements vscode.Disposable {
     return { teamName: this.account?.teamName, budgetResets: budgetResetsOf(this.account), noCopilotSeat: this.noCopilotSeat };
   }
 
-  async recordSeatResult(root: string, result: SeatResult): Promise<void> {
+  async recordSeatResult(root: string, owner: string | undefined, result: SeatResult): Promise<void> {
+    if (owner === undefined) {
+      return;
+    }
     switch (seatAnswer(result)) {
       case "no_seat":
-        await this.deps.sessions.rememberNoCopilotSeat(root);
-        this.noCopilotSeat = true;
+        if (await this.deps.sessions.rememberNoCopilotSeat(root, owner)) {
+          this.noCopilotSeat = true;
+        }
         return;
       case "has_seat":
-        await this.deps.sessions.forgetNoCopilotSeat(root);
-        this.noCopilotSeat = false;
+        if (await this.deps.sessions.forgetNoCopilotSeat(root, owner)) {
+          this.noCopilotSeat = false;
+        }
         return;
       case undefined:
         return;
