@@ -92,6 +92,9 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
     LITELLM_AGENT_PREFIX as _LITELLM_AGENT_PREFIX,
 )
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    routes_behind_the_agent_prefix as _routes_behind_the_agent_prefix,
+)
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     drops_unsupported_allowed_tools_tool_choice,
     parse_allowed_tools_tool_choice,
@@ -931,7 +934,12 @@ async def acompletion(
         and not prompt_management_applied(caller_kwargs)
         and litellm_logging_obj.should_run_prompt_management_hooks(
             prompt_id=prompt_id,
-            non_default_params=kwargs if model_list is not None else {**kwargs, "model": model},
+            non_default_params=(
+                {**kwargs, "model": model}
+                if model_list is None
+                and _routes_behind_the_agent_prefix(model, caller_kwargs.get("custom_llm_provider"))
+                else kwargs
+            ),
             tools=tools,
         )
         else None
@@ -5164,11 +5172,11 @@ def completion(
     )
     from litellm.types.llms.openai import AllMessageValues
 
-    model_is_a_model_list_name: Final = model_list is not None
+    agent_routed: Final = model_list is None and _routes_behind_the_agent_prefix(model, custom_llm_provider)
     AnthropicCacheControlHook.maybe_seed_default_injection_points(
         non_default_params=non_default_params,
         messages=messages,
-        model=model if model_is_a_model_list_name else model.removeprefix(_LITELLM_AGENT_PREFIX),
+        model=model.removeprefix(_LITELLM_AGENT_PREFIX) if agent_routed else model,
         custom_llm_provider=cast(str | None, kwargs.get("custom_llm_provider")),  # cast-ok: untyped kwargs
         tools=tools,
         enable_prompt_caching=cast(bool | None, kwargs.get("enable_prompt_caching")),  # cast-ok: untyped kwargs
@@ -5187,7 +5195,7 @@ def completion(
         prompt_logging.get_chat_completion_prompt(
             model=model, messages=messages, non_default_params=non_default_params, prompt_variables=None
         )
-        if prompt_logging is not None and not model_is_a_model_list_name and model.startswith(_LITELLM_AGENT_PREFIX)
+        if prompt_logging is not None and agent_routed
         else None
     )
     prompt_model: Final = model if agent_route is None else agent_route[0]
@@ -5206,9 +5214,7 @@ def completion(
         if prompt_logging is not None
         and prompt_logging.should_run_prompt_management_hooks(
             prompt_id=prompt_id,
-            non_default_params=(
-                non_default_params if model_is_a_model_list_name else {**non_default_params, "model": prompt_model}
-            ),
+            non_default_params={**non_default_params, "model": prompt_model} if agent_routed else non_default_params,
         )
         else agent_route
     )

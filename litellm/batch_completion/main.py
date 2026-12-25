@@ -10,6 +10,9 @@ from litellm._logging import print_verbose, verbose_logger
 from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
     LITELLM_AGENT_PREFIX as _LITELLM_AGENT_PREFIX,
 )
+from litellm.integrations.litellm_agent.litellm_agent_model_resolver import (
+    routes_behind_the_agent_prefix as _routes_behind_the_agent_prefix,
+)
 from litellm.litellm_core_utils.core_helpers import (
     KeywordArguments,
     iter_items,
@@ -171,7 +174,7 @@ def _each_with_a_model(deployments: tuple[Mapping[str, object], ...], model: str
 
 def _behind_the_agent_prefix(deployment: Mapping[str, object]) -> Mapping[str, object]:
     model: Final = deployment["model"]
-    if not isinstance(model, str) or not model.startswith(_LITELLM_AGENT_PREFIX):
+    if not isinstance(model, str) or not _routes_behind_the_agent_prefix(model, deployment.get("custom_llm_provider")):
         return deployment
     return MappingProxyType({**deployment, "model": model.removeprefix(_LITELLM_AGENT_PREFIX)})
 
@@ -180,7 +183,9 @@ def _served_through(
     entries: Sequence[KeywordArguments], deployment: Mapping[str, object]
 ) -> tuple[Mapping[str, object], ...]:
     agent_model: Final = deployment["model"]
-    if not isinstance(agent_model, str) or not agent_model.startswith(_LITELLM_AGENT_PREFIX):
+    if not isinstance(agent_model, str) or not _routes_behind_the_agent_prefix(
+        agent_model, deployment.get("custom_llm_provider")
+    ):
         return (deployment,)
     served_name: Final = agent_model.removeprefix(_LITELLM_AGENT_PREFIX)
     served: Final = _deployments_named(entries, served_name)
