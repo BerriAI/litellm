@@ -1435,7 +1435,7 @@ def _request_served_by(handler: object, route: str, headers: list[tuple[bytes, b
 
 @pytest.mark.parametrize(
     ("handler", "expected_key"),
-    [(_built_in_route_handler, ""), (_configured_pass_through_handler, "sk-in-entry-header")],
+    [(_built_in_route_handler, ""), (_configured_pass_through_handler, "key-from-entry-header")],
     ids=["built-in route", "configured pass-through"],
 )
 def test_an_entry_key_header_is_read_only_where_its_own_handler_serves(handler: object, expected_key: str) -> None:
@@ -1455,7 +1455,7 @@ def test_an_entry_key_header_is_read_only_where_its_own_handler_serves(handler: 
         azure_apim_header=None,
         pass_through_endpoints=[entry],
         route="/v1/models",
-        request=_request_served_by(handler, "/v1/models", [(b"x-alt-key", b"sk-in-entry-header")]),
+        request=_request_served_by(handler, "/v1/models", [(b"x-alt-key", b"key-from-entry-header")]),
     )
 
     assert api_key == expected_key
@@ -1464,11 +1464,11 @@ def test_an_entry_key_header_is_read_only_where_its_own_handler_serves(handler: 
 @pytest.mark.parametrize(
     ("handler", "sent_key", "expected_key"),
     [
-        (_built_in_route_handler, "sk-sent-as-bearer", "sk-sent-as-bearer"),
+        (_built_in_route_handler, "key-sent-as-bearer", "key-sent-as-bearer"),
         (
             _configured_pass_through_handler,
-            "Basic " + base64.b64encode(b"sk-langfuse-public:secret").decode(),
-            "sk-langfuse-public",
+            "Basic " + base64.b64encode(b"langfuse-public-key:langfuse-secret").decode(),
+            "langfuse-public-key",
         ),
     ],
     ids=["built-in route", "configured pass-through"],

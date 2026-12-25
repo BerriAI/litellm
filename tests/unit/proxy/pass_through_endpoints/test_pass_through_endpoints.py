@@ -1990,7 +1990,7 @@ async def test_a_configured_entry_takes_over_a_built_in_route_that_yields_to_it_
     litellm.in_memory_llm_clients_cache.flush_cache()
     pass_through_sync_app.include_router(eu_jev_router)
     monkeypatch.setitem(
-        pass_through_sync_app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="sk-virtual")
+        pass_through_sync_app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="virtual-key")
     )
     await initialize_pass_through_endpoints(
         [
