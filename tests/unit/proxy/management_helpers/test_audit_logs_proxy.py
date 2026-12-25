@@ -52,6 +52,7 @@ from litellm.proxy.management_helpers.audit_logs import (
     track_audit_task,
 )
 from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames, UserAPIKeyAuth
+from litellm._internal_context import current_request_parent_otel_span, set_request_parent_otel_span
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
@@ -1216,6 +1217,33 @@ async def test_audit_writes_that_waited_behind_an_insert_are_stored_together_in_
 
     assert audit_log_store.attempts == 2, "one insert for the first write, one for the four that waited behind it"
     assert [row["id"] for row in audit_log_store.rows] == [f"audit-{n}" for n in range(5)]
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
+async def test_audit_writes_of_simultaneous_requests_are_each_stored_inside_their_own_request_trace(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    spans_during_inserts: Final[list[object]] = []
+
+    async def record_the_request_span() -> None:
+        spans_during_inserts.append(current_request_parent_otel_span())
+        await asyncio.sleep(0)
+
+    async def change_made_by_a_request(n: int, span: MagicMock) -> None:
+        set_request_parent_otel_span(span)
+        await create_audit_log_for_update(
+            _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        )
+
+    audit_log_store.during_attempt = record_the_request_span
+    request_spans: Final = [MagicMock(name=f"span of request {n}") for n in range(4)]
+
+    await asyncio.gather(*(change_made_by_a_request(n, span) for n, span in enumerate(request_spans)))
+
+    assert [row["id"] for row in audit_log_store.rows] == [f"audit-{n}" for n in range(4)]
+    assert spans_during_inserts == request_spans
     assert audit_failure_metric.callback_names == []
 
 
