@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.core_helpers import (
     proxy_request_headers,
     stream_cost_injection_requested,
 )
+from litellm.litellm_core_utils.exception_mapping_utils import with_deployment_debug_info
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
@@ -88,6 +89,28 @@ def _custom_llm_provider_of(litellm_logging_obj: LiteLLMLoggingObj) -> str | Non
     call_details: Final = as_str_mapping(litellm_logging_obj.model_call_details) or {}
     custom_llm_provider: Final = call_details.get("custom_llm_provider")
     return custom_llm_provider if isinstance(custom_llm_provider, str) else None
+
+
+def _upstream_origin(upstream_url: str) -> str:
+    upstream: Final = httpx.URL(upstream_url)
+    return f"{upstream.scheme}://{upstream.netloc.decode()}" if upstream.host else ""
+
+
+def with_upstream_debug_info(error: Exception, litellm_logging_obj: LiteLLMLoggingObj, upstream_url: str) -> Exception:
+    call_details: Final = as_str_mapping(litellm_logging_obj.model_call_details) or {}
+    litellm_params: Final = as_str_mapping(call_details.get("litellm_params")) or {}
+    logged_model: Final = litellm_logging_obj.model
+    model: Final = (
+        logged_model
+        if logged_model and logged_model != "unknown"
+        else VertexPassthroughLoggingHandler.extract_model_from_url(upstream_url)
+    )
+    return with_deployment_debug_info(
+        error,
+        model,
+        _custom_llm_provider_of(litellm_logging_obj) or "",
+        {**litellm_params, "api_base": _upstream_origin(upstream_url)},
+    )
 
 
 def _interactions_provider(
@@ -249,7 +272,7 @@ class PassThroughStreamingHandler:
         passthrough_success_handler_obj: PassThroughEndpointLogging,
         url_route: str,
         route_streaming_logging: RouteStreamingLogging | None = None,
-        on_upstream_error: Callable[[Exception], object] = lambda _: None,
+        on_upstream_error: Callable[[Exception], object] | None = None,
     ):
         resolved_route_streaming_logging: Final[RouteStreamingLogging] = (
             route_streaming_logging or PassThroughStreamingHandler.route_streaming_logging_to_handler
@@ -351,7 +374,10 @@ class PassThroughStreamingHandler:
                 litellm_logging_obj._deferred_stream_complete_args = (_build_logging_coroutine(),)
         except Exception as e:
             verbose_proxy_logger.error("Error in chunk_processor: %s", e)
-            on_upstream_error(e)
+            if on_upstream_error is None:
+                _ = with_upstream_debug_info(e, litellm_logging_obj, url_route)
+            else:
+                _ = on_upstream_error(e)
             if response.status_code < 400:
                 logging_scheduled = True
                 await PassThroughStreamingHandler.schedule_stream_failure_logging(

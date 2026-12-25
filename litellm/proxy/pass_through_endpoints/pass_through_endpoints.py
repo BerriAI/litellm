@@ -248,7 +248,7 @@ from .llm_provider_handlers.vertex_ai_live_passthrough_logging_handler import (
     live_audio_of_client_frame,
 )
 from .llm_provider_handlers.vertex_passthrough_logging_handler import VertexPassthroughLoggingHandler
-from .streaming_handler import PassThroughStreamingHandler
+from .streaming_handler import PassThroughStreamingHandler, with_upstream_debug_info
 from .success_handler import PassThroughEndpointLogging
 from .upstream_usage_headers import (
     UpstreamReportedUsage,
@@ -4553,6 +4553,9 @@ async def _relay_passthrough_response_bytes(
             bytes_relayed += len(chunk)
             yield chunk
         upstream_fully_relayed = True
+    except Exception as error:
+        _ = with_upstream_debug_info(error, logging_obj, url_route)
+        raise
     finally:
         if not upstream_fully_relayed:
             verbose_proxy_logger.warning(

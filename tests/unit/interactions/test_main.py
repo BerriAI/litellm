@@ -1,7 +1,7 @@
 import asyncio
 import base64
 import json
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from datetime import datetime
 from typing import Final
 
@@ -1175,3 +1175,42 @@ async def test_an_agent_only_vertex_deep_research_interaction_is_billed_under_th
         f"vertex_ai/{_DEEP_RESEARCH_AGENT}"
     )
     assert recorder.cost.response_cost == pytest.approx(_deep_research_cost_from_the_vertex_row())
+
+
+class _CutAfterFirstEvent(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'data: {"event_type":"step.delta","delta":{"type":"text","text":"Hel"}}\n\n'
+        raise httpx.ReadError("Response payload is not completed")
+
+
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.asyncio
+async def test_an_agent_stream_cut_mid_way_raises_an_error_naming_the_agent_and_its_deployment(
+    respx_mock: MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(_GEMINI_STREAM_URL).mock(
+        return_value=httpx.Response(200, stream=_CutAfterFirstEvent(), headers={"content-type": "text/event-stream"})
+    )
+
+    stream: Final = await interactions.acreate(
+        agent=_DEEP_RESEARCH_AGENT,
+        input="Compare grid-scale storage options.",
+        custom_llm_provider="gemini",
+        stream=True,
+        api_key="gemini-offline",
+        litellm_metadata={
+            "api_base": "https://generativelanguage.googleapis.com",
+            "model_group": "dr-agent",
+            "deployment": f"gemini/{_DEEP_RESEARCH_AGENT}",
+        },
+    )
+    _ = await anext(stream)
+    with pytest.raises(httpx.ReadError) as raised:
+        _ = await anext(stream)
+
+    debug_info: Final = getattr(raised.value, "litellm_debug_info", None)
+    assert isinstance(debug_info, str), debug_info
+    assert f"Model: {_DEEP_RESEARCH_AGENT}\n" in debug_info
+    assert "model_group: `dr-agent`" in debug_info
+    assert f"deployment: `gemini/{_DEEP_RESEARCH_AGENT}`" in debug_info

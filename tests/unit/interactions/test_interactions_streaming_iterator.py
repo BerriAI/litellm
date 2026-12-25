@@ -9,6 +9,7 @@ import gc
 import json
 import time
 import weakref
+from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from typing import Final
 
@@ -450,3 +451,71 @@ async def test_pending_stream_success_log_survives_gc_and_is_awaited_by_shutdown
     finally:
         _ = recorder.open_gate()
         await drain_logging_tasks()
+
+
+class _CutStream(httpx.AsyncByteStream):
+    def __init__(self, events: tuple[dict[str, object], ...], cut: Exception) -> None:
+        self.events: Final = events
+        self.cut: Final = cut
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for event in self.events:
+            yield f"data: {json.dumps(event)}\n\n".encode()
+        raise self.cut
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_cut",
+    [
+        lambda: httpx.ReadError("Response payload is not completed"),
+        lambda: httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+        lambda: ConnectionResetError("Connection reset by peer"),
+    ],
+    ids=["ReadError", "RemoteProtocolError", "ConnectionResetError"],
+)
+async def test_a_stream_cut_mid_way_raises_its_own_error_naming_the_deployment(
+    make_cut: Callable[[], Exception],
+) -> None:
+    cut: Final = make_cut()
+    logging_obj: Final = LitellmLogging(
+        model="gemini/gemini-3.8-flash",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="ainteraction",
+        start_time=datetime(2026, 10, 9, 12, 0, 0),
+        litellm_call_id="interactions-cut",
+        function_id="interactions-cut",
+    )
+    logging_obj.update_environment_variables(
+        model="gemini/gemini-3.8-flash",
+        user="",
+        optional_params={},
+        litellm_params={
+            "litellm_metadata": {
+                "api_base": "https://relay.example/gemini",
+                "model_group": "interactions-alias",
+                "deployment": "gemini/gemini-3.8-flash",
+            }
+        },
+    )
+    delta: Final = {"event_type": "step.delta", "id": "interaction-1", "delta": {"type": "text", "text": "Hel"}}
+    iterator: Final = InteractionsAPIStreamingIterator(
+        response=httpx.Response(200, stream=_CutStream((delta,), cut)),
+        model="gemini/gemini-3.8-flash",
+        interactions_api_config=GoogleAIStudioInteractionsConfig(),
+        logging_obj=logging_obj,
+        custom_llm_provider="gemini",
+    )
+    first: Final = await iterator.__anext__()
+
+    with pytest.raises(type(cut)) as raised:
+        _ = await iterator.__anext__()
+
+    debug_info: Final = getattr(raised.value, "litellm_debug_info", None)
+    assert first.delta == delta["delta"]
+    assert raised.value is cut
+    assert isinstance(debug_info, str)
+    assert "API Base: `https://relay.example/gemini`" in debug_info
+    assert "model_group: `interactions-alias`" in debug_info
+    assert "deployment: `gemini/gemini-3.8-flash`" in debug_info
