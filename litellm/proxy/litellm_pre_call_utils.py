@@ -2460,16 +2460,24 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     The returned object is a plain dict; guardrail hooks stamp their own headers onto
     the stored copy and the logging callbacks JSON-serialize it.
     """
-    key_headers: Final = caller_key_header_names()
+    custom: Final = configured_proxy_key_header()
     return {
         header: (
             REDACTED_HEADER_VALUE
-            if _is_credential_header(header) or _is_caller_key_header(header, key_headers)
+            if _is_credential_header(header) or matches_proxy_key_header(header, custom)
             else _without_subprotocol_api_keys(value)
             if header.lower() == "sec-websocket-protocol"
             else value
         )
         for header, value in headers.items()
+    }
+
+
+def redact_pass_through_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
+    key_headers: Final = caller_key_header_names()
+    return {
+        header: REDACTED_HEADER_VALUE if _is_caller_key_header(header, key_headers) else value
+        for header, value in redact_credential_headers(headers).items()
     }
 
 

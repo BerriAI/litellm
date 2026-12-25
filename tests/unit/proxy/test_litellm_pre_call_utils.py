@@ -9605,6 +9605,27 @@ def test_configured_proxy_header_is_stripped_and_redacted(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_chat_logs_keep_a_header_that_only_shares_its_name_with_a_pass_through_key_header(monkeypatch):
+    from litellm.proxy import proxy_server
+
+    endpoint: Final = {"path": "/team-gateway", "target": "http://upstream.invalid", "headers": {"litellm_user_api_key": "X-Team-Id"}}
+    monkeypatch.setattr(proxy_server, "general_settings", {"pass_through_endpoints": [endpoint]})
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": [(b"x-team-id", b"team-a")]}
+    )
+
+    result: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-5.4-nano", "messages": []},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(user_id="caller"),
+        proxy_config=MagicMock(),
+        general_settings=proxy_server.general_settings,
+    )
+
+    assert result["proxy_server_request"]["headers"]["x-team-id"] == "team-a"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", ["", "Bearer "], ids=["bare", "bearer"])
 async def test_iap_provider_forwarding_removes_proxy_credentials(prefix: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy import proxy_server

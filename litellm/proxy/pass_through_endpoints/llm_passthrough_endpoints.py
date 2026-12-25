@@ -276,12 +276,12 @@ passthrough_endpoint_router: Final = PassthroughEndpointRouter()
 
 
 def create_request_copy(request: Request):
-    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+    from litellm.proxy.litellm_pre_call_utils import redact_pass_through_headers
 
     return {
         "method": request.method,
         "url": str(request.url),
-        "headers": redact_credential_headers(request.headers),
+        "headers": redact_pass_through_headers(request.headers),
         "cookies": request.cookies,
         "query_params": dict(request.query_params),
     }
