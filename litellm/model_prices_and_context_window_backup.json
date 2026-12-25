@@ -71793,6 +71793,7 @@
         "output_cost_per_token_batches": 4.8e-06,
         "source": "https://api.x.ai/v1/language-models",
         "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
         "supports_minimal_reasoning_effort": true,
         "supports_none_reasoning_effort": false,
         "supports_prompt_caching": true,
@@ -71800,7 +71801,8 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_xhigh_reasoning_effort": true
     },
     "xai/grok-4.5-latest": {
         "supported_modalities": ["text", "image"],
@@ -71826,6 +71828,7 @@
         "output_cost_per_token_batches": 4.8e-06,
         "source": "https://api.x.ai/v1/language-models",
         "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
         "supports_minimal_reasoning_effort": true,
         "supports_none_reasoning_effort": false,
         "supports_prompt_caching": true,
@@ -71833,7 +71836,8 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_xhigh_reasoning_effort": true
     },
     "xai/grok-build-latest": {
         "supported_modalities": ["text", "image"],
@@ -71890,6 +71894,7 @@
         "output_cost_per_token_batches": 4.8e-06,
         "source": "https://api.x.ai/v1/language-models",
         "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
         "supports_minimal_reasoning_effort": true,
         "supports_none_reasoning_effort": false,
         "supports_prompt_caching": true,
@@ -71897,7 +71902,8 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_xhigh_reasoning_effort": true
     },
     "xai/grok-4.7": {
         "supported_modalities": ["text", "image"],
@@ -71923,6 +71929,7 @@
         "output_cost_per_token_batches": 4.8e-06,
         "source": "https://api.x.ai/v1/language-models",
         "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
         "supports_minimal_reasoning_effort": true,
         "supports_none_reasoning_effort": false,
         "supports_prompt_caching": true,
@@ -71930,7 +71937,8 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_xhigh_reasoning_effort": true
     },
     "xai/grok-latest": {
         "alias_of": "xai/grok-4.7"
@@ -150855,6 +150863,7 @@
             "image"
         ],
         "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
         "supports_minimal_reasoning_effort": true,
         "supports_none_reasoning_effort": false,
         "supports_prompt_caching": true,
@@ -150862,7 +150871,8 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_xhigh_reasoning_effort": true
     },
     "xai/grok-4.6-latest": {
         "cache_read_input_token_cost": 5e-07,
@@ -150891,6 +150901,7 @@
             "image"
         ],
         "supports_function_calling": true,
+        "supports_max_reasoning_effort": true,
         "supports_minimal_reasoning_effort": true,
         "supports_none_reasoning_effort": false,
         "supports_prompt_caching": true,
@@ -150898,7 +150909,8 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true,
-        "supports_web_search": true
+        "supports_web_search": true,
+        "supports_xhigh_reasoning_effort": true
     },
     "fal_ai/krea/v3/text-to-image/lora": {
         "litellm_provider": "fal_ai",

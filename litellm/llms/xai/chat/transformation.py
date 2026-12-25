@@ -14,7 +14,7 @@ from litellm.cost.chat.providers.xai import (
     apply_server_side_tool_usage_details_to_usage,
 )
 from litellm.exceptions import AuthenticationError
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     filter_value_from_dict,
     strip_name_from_messages,
@@ -249,7 +249,7 @@ class XAIChatConfig(OpenAIGPTConfig):
                 optional_params["max_tokens"] = value
             elif (
                 param == "reasoning_effort"
-                and drop_params
+                and drops_unsupported_params(drop_params)
                 and self._row_refuses_reasoning_effort(model, effort := _REQUESTED_VALUE.validate_python(value))
             ):
                 warn_dropped_reasoning(

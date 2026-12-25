@@ -673,3 +673,18 @@ def test_drop_params_drops_a_reasoning_effort_outside_the_levels_a_model_row_lis
     )
 
     assert ("reasoning_effort" in params) == forwarded
+
+
+def test_the_proxy_wide_drop_params_drops_a_reasoning_effort_the_model_row_refuses(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+
+    params: Final = XAIChatConfig().map_openai_params(
+        non_default_params={"reasoning_effort": "none"},
+        optional_params={},
+        model="grok-4.7",
+        drop_params=False,
+    )
+
+    assert "reasoning_effort" not in params

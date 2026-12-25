@@ -1144,11 +1144,6 @@ class TestTheOffSwitchUsesMinimalOnlyWhereTheDeploymentConfirmsIt:
 _XAI_CHAT_COMPLETIONS: Final = r"https://api\.x\.ai/v1/chat/completions"
 
 
-def _lowest_level_xai_accepts(model: str) -> str:
-    levels: Final = model_reasoning_efforts(model, "xai")
-    return levels[0] if levels else "none"
-
-
 class TestThinkingOffOnXai:
     @pytest.fixture(autouse=True)
     def _httpx_transport(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1169,7 +1164,8 @@ class TestThinkingOffOnXai:
             thinking={"type": "disabled"},
         )
 
-        assert sent["reasoning_effort"] == _lowest_level_xai_accepts(model)
+        # api.x.ai answered 400 to reasoning_effort none and 200 to minimal on grok-4.5 and grok-4.7, checked 2026-12-25
+        assert sent["reasoning_effort"] == "minimal"
 
     @pytest.mark.asyncio
     async def test_disabled_sends_none_to_a_deployment_that_confirms_it(
