@@ -919,6 +919,87 @@ async def test_embedding_cache_serves_base64_string_embeddings_on_repeat(monkeyp
     assert [item["embedding"] for item in second.data] == [item["embedding"] for item in first.data] == ["AACAPwAAAEA="]
 
 
+_EMBEDDING_REQUEST: Final = MappingProxyType({"model": "gemini/gemini-embedding-001", "input": ["a red apple"]})
+
+
+@pytest.mark.parametrize(
+    ("param", "first", "second"),
+    [
+        ("task_type", "RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT"),
+        ("taskType", "RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT"),
+        ("title", "Fruit", "Vehicles"),
+        ("outputDimensionality", 128, 256),
+        ("output_dimension", 256, 512),
+        ("output_dtype", "float", "int8"),
+        ("embedContentConfig", {"audioTrackExtraction": True}, {"audioTrackExtraction": False}),
+        ("embed_content_config", {"document_ocr": True}, {"document_ocr": False}),
+        ("document_ocr", True, False),
+        ("documentOcr", True, False),
+        ("audio_track_extraction", True, False),
+        ("audioTrackExtraction", True, False),
+        ("auto_truncate", True, False),
+        ("autoTruncate", True, False),
+        ("input_type", "search_query", "search_document"),
+        ("inputType", "text", "video"),
+        ("embeddingPurpose", "GENERIC_RETRIEVAL", "GENERIC_INDEX"),
+        ("embeddingDimension", 256, 1024),
+        ("embedding_types", ["float"], ["int8"]),
+        ("embeddingTypes", ["float"], ["binary"]),
+        ("embeddingOption", ["visual-text"], ["audio"]),
+        ("truncate", "END", "NONE"),
+        ("textTruncate", "end", "none"),
+    ],
+)
+def test_default_embedding_cache_key_tells_apart_provider_params_that_change_the_vector(
+    monkeypatch: pytest.MonkeyPatch, param: str, first: object, second: object
+) -> None:
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+
+    unset_key: Final = cache.get_cache_key(**_EMBEDDING_REQUEST)
+    first_key: Final = cache.get_cache_key(**_EMBEDDING_REQUEST, **{param: first})
+    second_key: Final = cache.get_cache_key(**_EMBEDDING_REQUEST, **{param: second})
+
+    assert len({unset_key, first_key, second_key}) == 3
+    assert cache.get_cache_key(**_EMBEDDING_REQUEST, **{param: copy.deepcopy(first)}) == first_key
+    assert cache.get_cache_key(**_EMBEDDING_REQUEST, **{param: None}) == unset_key
+
+
+@pytest.mark.asyncio
+async def test_embedding_cache_sends_a_call_with_another_task_type_to_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountingEmbedder(CustomLLM):
+        provider_calls: int = 0
+
+        async def aembedding(self, model, input, model_response, **kwargs) -> EmbeddingResponse:
+            self.provider_calls += 1
+            vector: Final = [float(self.provider_calls)]
+            return EmbeddingResponse(
+                model=model,
+                data=[Embedding(embedding=vector, index=idx, object="embedding") for idx, _ in enumerate(input)],
+            )
+
+    embedder: Final = CountingEmbedder()
+    monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", False)
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "embed-task", "custom_handler": embedder}])
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list, "embed-task"])
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers, "embed-task"])
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+
+    async def vector_for(task_type: str) -> object:
+        response: Final = await litellm.aembedding(model="embed-task/m", input=["a red apple"], task_type=task_type)
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        return response.data[0]["embedding"]
+
+    query_vector: Final = await vector_for("RETRIEVAL_QUERY")
+    document_vector: Final = await vector_for("RETRIEVAL_DOCUMENT")
+    repeated_query_vector: Final = await vector_for("RETRIEVAL_QUERY")
+
+    assert embedder.provider_calls == 2
+    assert (query_vector, document_vector, repeated_query_vector) == ([1.0], [2.0], [1.0])
+
+
 def test_provider_specific_cache_key_ignores_litellm_owned_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "enable_caching_on_provider_specific_optional_params", True)
     cache: Final = Cache(type=LiteLLMCacheType.LOCAL)

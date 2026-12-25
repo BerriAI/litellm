@@ -80,6 +80,34 @@ _ALWAYS_KEYED_PROVIDER_PARAMS: Final = frozenset(
         "generation_config",
     }
 )
+_PROVIDER_EMBEDDING_PARAMS: Final = frozenset(
+    {
+        "task_type",
+        "taskType",
+        "title",
+        "outputDimensionality",
+        "output_dimension",
+        "output_dtype",
+        "embedContentConfig",
+        "embed_content_config",
+        "document_ocr",
+        "documentOcr",
+        "audio_track_extraction",
+        "audioTrackExtraction",
+        "auto_truncate",
+        "autoTruncate",
+        "input_type",
+        "inputType",
+        "embeddingPurpose",
+        "embeddingDimension",
+        "embedding_types",
+        "embeddingTypes",
+        "embeddingOption",
+        "truncate",
+        "textTruncate",
+    }
+)
+_NAMED_KEYED_PARAMS: Final = _ALWAYS_KEYED_PROVIDER_PARAMS | _PROVIDER_EMBEDDING_PARAMS
 _DECODED_LITERAL: Final = TypeAdapter(object)
 _REDIS_STARTUP_NODES_ADAPTER: Final = TypeAdapter(
     list[dict[str, object]], config=ConfigDict(strict=True, hide_input_in_errors=True)
@@ -919,7 +947,7 @@ class Cache:
                 continue
             if (
                 param in combined_kwargs
-                or param in _ALWAYS_KEYED_PROVIDER_PARAMS
+                or param in _NAMED_KEYED_PARAMS
                 or ModelParamHelper.is_image_config_form_field(param)
             ):
                 if (param_value := self._get_param_value(param, kwargs)) is not None and (
