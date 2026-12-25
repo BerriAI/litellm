@@ -1517,6 +1517,22 @@ def test_tools_transformation_reads_function_declarations_in_either_case(declara
     assert completion_request["tools"][0]["function"]["parameters"] == schema
 
 
+def test_tools_transformation_skips_a_tool_object_it_cannot_read_instead_of_raising():
+    from google.genai import types
+
+    schema: Final = {"type": "object", "properties": {"city": {"type": "string"}}}
+    tools: Final = [
+        types.Tool(function_declarations=[types.FunctionDeclaration(name="lookup_time")]),
+        {"function_declarations": [{"name": "get_weather", "parameters": schema}]},
+    ]
+
+    completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model="gpt-4.1", contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]}, tools=tools
+    )
+
+    assert [tool["function"]["name"] for tool in completion_request["tools"]] == ["get_weather"]
+
+
 def test_tools_transformation_prefers_parameters_json_schema_over_parameters():
     from litellm.google_genai.adapters.transformation import GoogleGenAIAdapter
 

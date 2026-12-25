@@ -180,6 +180,14 @@ def _first_present(config: Mapping[str, object], keys: Sequence[str]) -> object 
     return next((config[key] for key in keys if config.get(key) is not None), None)
 
 
+def _function_declarations(tool: _GenAITool) -> Sequence[_GenAIFunctionDeclaration]:
+    if "functionDeclarations" in tool:
+        return tool["functionDeclarations"]
+    if "function_declarations" in tool:
+        return tool["function_declarations"]
+    return ()
+
+
 GOOGLE_GENAI_CONFIG_FIELDS: Final = ("config", "generationConfig", "generation_config")
 
 
@@ -755,7 +763,7 @@ class GoogleGenAIAdapter:
         openai_tools: Final = list[_JsonDict]()
 
         for tool in tools:
-            for func_decl in tool.get("functionDeclarations") or tool.get("function_declarations") or ():
+            for func_decl in _function_declarations(tool):
                 function_chunk: _JsonDict = {"name": func_decl.get("name", "")}
 
                 if "description" in func_decl:
