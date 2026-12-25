@@ -127,7 +127,7 @@ def per_call_model_info(
         **_tiers_with_flat_overrides(catalog, custom),
         "mode": catalog.get("mode") or mode,
     }
-    return _MODEL_INFO.validate_python(cache_reads_capped_at_fresh_rates(priced, {**(registered or {}), **custom}))
+    return _MODEL_INFO.validate_python(cache_reads_capped_at_fresh_rates(priced, custom, custom_llm_provider))
 
 
 _FLAT_TOKEN_RATE_FIELDS: Final = ("input_cost_per_token", "output_cost_per_token")

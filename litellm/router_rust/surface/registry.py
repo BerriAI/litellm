@@ -736,7 +736,7 @@ def deployment_model_cost_payload(host: "PythonHost", deployment: Deployment) ->
         **tiered_output,
         **_inherited_clip_rates(host, tiered_output, rates_model, provider, params.get("aws_region_name")),
     }
-    return cache_reads_capped_at_fresh_rates(clipped, priced)
+    return cache_reads_capped_at_fresh_rates(clipped, priced, provider)
 
 
 def _bedrock_profile_pricing(backend_model: str, priced: Mapping[str, object]) -> Mapping[str, object]:
