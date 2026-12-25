@@ -2186,4 +2186,109 @@ func TestKeyMCPServersAndAuthProfiles(t *testing.T) {
 			t.Fatal("changing mcp_auth_profiles must force a new key")
 		}
 	})
+
+	t.Run("omitting_mcp_servers_preserves_stored_list_and_explicit_empty_clears_it", func(t *testing.T) {
+		var updatePayloads []map[string]interface{}
+		storedServers := []string{"srv-docs"}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/key/update":
+				var payload map[string]interface{}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+				}
+				updatePayloads = append(updatePayloads, payload)
+				if perm, ok := payload["object_permission"].(map[string]interface{}); ok {
+					if raw, present := perm["mcp_servers"].([]interface{}); present {
+						storedServers = expandStringList(raw)
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"token": "tok-mcp-5"})
+			case "/key/info":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"info": map[string]interface{}{
+						"token": "tok-mcp-5",
+						"object_permission": map[string]interface{}{
+							"mcp_servers": storedServers,
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		res := resourceKey()
+		client := NewClient(srv.URL, "<API_KEY>", true)
+		prior := &terraform.InstanceState{
+			ID: "tok-mcp-5",
+			Attributes: map[string]string{
+				"key_alias":     "docs-key",
+				"mcp_servers.#": "1",
+				"mcp_servers.0": "srv-docs",
+			},
+		}
+		attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
+		makeRawConfig := func(mcpServers cty.Value) cty.Value {
+			vals := make(map[string]cty.Value, len(attrTypes))
+			for name, ty := range attrTypes {
+				vals[name] = cty.NullVal(ty)
+			}
+			vals["key_alias"] = cty.StringVal("docs-key-renamed")
+			vals["mcp_servers"] = mcpServers
+			return cty.ObjectVal(vals)
+		}
+
+		omittedData, err := schema.InternalMap(res.Schema).Data(prior, &terraform.InstanceDiff{
+			Attributes: map[string]*terraform.ResourceAttrDiff{
+				"key_alias":     {Old: "docs-key", New: "docs-key-renamed"},
+				"mcp_servers.#": {Old: "1", New: "0"},
+				"mcp_servers.0": {Old: "srv-docs", New: "", NewRemoved: true},
+			},
+			RawConfig: makeRawConfig(cty.NullVal(cty.List(cty.String))),
+		})
+		if err != nil {
+			t.Fatalf("build omitted ResourceData: %v", err)
+		}
+		if !suppressUnconfiguredMCPServers("mcp_servers.#", "1", "0", omittedData) {
+			t.Fatal("suppressUnconfiguredMCPServers should suppress diff when mcp_servers is omitted in raw config")
+		}
+		if diags := resourceKeyUpdate(context.Background(), omittedData, client); diags.HasError() {
+			t.Fatalf("omitted mcp_servers update failed: %+v", diags)
+		}
+		if perm, ok := updatePayloads[0]["object_permission"].(map[string]interface{}); ok {
+			if _, present := perm["mcp_servers"]; present {
+				t.Fatalf("omitted mcp_servers update sent object_permission.mcp_servers = %v, want omitted", perm["mcp_servers"])
+			}
+		}
+
+		clearData, err := schema.InternalMap(res.Schema).Data(prior, &terraform.InstanceDiff{
+			Attributes: map[string]*terraform.ResourceAttrDiff{
+				"mcp_servers.#": {Old: "1", New: "0"},
+				"mcp_servers.0": {Old: "srv-docs", New: "", NewRemoved: true},
+			},
+			RawConfig: makeRawConfig(cty.ListValEmpty(cty.String)),
+		})
+		if err != nil {
+			t.Fatalf("build clear ResourceData: %v", err)
+		}
+		if suppressUnconfiguredMCPServers("mcp_servers.#", "1", "0", clearData) {
+			t.Fatal("suppressUnconfiguredMCPServers must not suppress diff when mcp_servers is explicitly []")
+		}
+		if diags := resourceKeyUpdate(context.Background(), clearData, client); diags.HasError() {
+			t.Fatalf("clear mcp_servers update failed: %+v", diags)
+		}
+		perm, ok := updatePayloads[1]["object_permission"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("clearing mcp_servers omitted object_permission from /key/update: %#v", updatePayloads[1])
+		}
+		rawCleared, present := perm["mcp_servers"]
+		if !present {
+			t.Fatal("clearing mcp_servers omitted mcp_servers from /key/update, want []")
+		}
+		if cleared, ok := rawCleared.([]interface{}); !ok || len(cleared) != 0 {
+			t.Fatalf("clearing mcp_servers sent %#v, want empty array []", rawCleared)
+		}
+	})
 }

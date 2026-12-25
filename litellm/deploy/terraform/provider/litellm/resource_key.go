@@ -76,10 +76,11 @@ func resourceKey() *schema.Resource {
 			"mcp_tool_search_ranking":         mcpToolSearchRankingSchema(),
 			"mcp_tool_search_embedding_model": mcpToolSearchEmbeddingModelSchema(),
 			"mcp_servers": {
-				Type:        schema.TypeList,
-				Optional:    true,
-				Elem:        &schema.Schema{Type: schema.TypeString},
-				Description: "List of MCP server IDs this key is allowed to access (stored under object_permission.mcp_servers).",
+				Type:             schema.TypeList,
+				Optional:         true,
+				Elem:             &schema.Schema{Type: schema.TypeString},
+				DiffSuppressFunc: suppressUnconfiguredMCPServers,
+				Description:      "List of MCP server IDs this key is allowed to access (stored under object_permission.mcp_servers). Omit to keep the current list on update, or set to [] to clear it.",
 			},
 			"mcp_auth_profiles": {
 				Type:         schema.TypeMap,
@@ -343,7 +344,8 @@ func keyObjectPermission(d *schema.ResourceData, update bool) map[string]interfa
 		}
 	}
 	if update {
-		if d.HasChange("mcp_servers") {
+		mcpServersConfigured, hasMCPServersRaw := attrConfigured(d, "mcp_servers")
+		if d.HasChange("mcp_servers") && (!hasMCPServersRaw || mcpServersConfigured) {
 			ensure()
 			permission["mcp_servers"] = expandStringList(d.Get("mcp_servers").([]interface{}))
 		}
@@ -606,12 +608,20 @@ func suppressUnconfiguredAllowedRoutes(k, old, new string, d *schema.ResourceDat
 	return true
 }
 
-func suppressUnconfiguredAllowedIPs(k, old, new string, d *schema.ResourceData) bool {
+func suppressUnconfiguredListAttr(attr, new string, d *schema.ResourceData) bool {
 	if new != "" && new != "0" {
 		return false
 	}
-	configured, hasRaw := attrConfigured(d, "allowed_ips")
+	configured, hasRaw := attrConfigured(d, attr)
 	return hasRaw && !configured
+}
+
+func suppressUnconfiguredAllowedIPs(k, old, new string, d *schema.ResourceData) bool {
+	return suppressUnconfiguredListAttr("allowed_ips", new, d)
+}
+
+func suppressUnconfiguredMCPServers(k, old, new string, d *schema.ResourceData) bool {
+	return suppressUnconfiguredListAttr("mcp_servers", new, d)
 }
 
 var errKeyGone = errors.New("no longer exists")

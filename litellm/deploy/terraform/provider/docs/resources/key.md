@@ -119,7 +119,7 @@ The following arguments are supported:
 
 * `mcp_tool_search_ranking` - (Optional) MCP tool-search ranking method, `keyword` or `embedding`.
 * `mcp_tool_search_embedding_model` - (Optional) Embedding model used for MCP tool-search ranking.
-* `mcp_servers` - (Optional) List of MCP server IDs this key is allowed to access (stored under `object_permission.mcp_servers`).
+* `mcp_servers` - (Optional) List of MCP server IDs this key is allowed to access (stored under `object_permission.mcp_servers`). Omit to keep the current list on update, or set to `[]` to clear it.
 * `mcp_auth_profiles` - (Optional, Forces new resource) Map of MCP server ID to named authentication account ID (stored under `object_permission.mcp_auth_profiles`). Every server ID in this map must also be listed in `mcp_servers`. Requires a proxy admin key.
 * `lens_enabled` - (Optional) Set to `"true"` or `"false"` to override Lens collection for the key. Set to `"inherit"` to use the team default. Omit to leave the current setting unchanged.
 
