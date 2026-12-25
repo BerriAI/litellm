@@ -5447,7 +5447,15 @@ def test_a_system_first_openai_compatible_deployment_stores_a_first_turns_leadin
     )
 
 
-def test_a_system_first_openai_compatible_deployment_folds_a_first_turns_leading_system_prompt_into_caller_instructions() -> (
+def _as_user_turn(text: str) -> Mapping[str, JsonValue]:
+    return {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": CONVERTED_SYSTEM_NOTE}, {"type": "input_text", "text": text}],
+    }
+
+
+def test_a_system_first_openai_compatible_deployment_stores_a_first_turns_leading_system_prompt_beside_caller_instructions() -> (
     None
 ):
     request: Final = _responses_request_sent(
@@ -5458,8 +5466,13 @@ def test_a_system_first_openai_compatible_deployment_folds_a_first_turns_leading
     )
 
     assert (request["instructions"], request["input"]) == (
-        "Answer in one word.\n\nYou are a geography tutor.",
-        [*_LATER_SYSTEM_INPUT[:2], _LATER_SYSTEM_ITEM_AS_USER, _LATER_SYSTEM_INPUT[3]],
+        "Answer in one word.",
+        [
+            _as_user_turn("You are a geography tutor."),
+            *_LATER_SYSTEM_INPUT[:2],
+            _LATER_SYSTEM_ITEM_AS_USER,
+            _LATER_SYSTEM_INPUT[3],
+        ],
     )
 
 
@@ -5496,11 +5509,16 @@ _GEOGRAPHY_TUTOR_SYSTEM_ITEM: Final = {"type": "message", "role": "system", "con
     ("instructions", "instructions_sent", "leading_items_sent"),
     [
         pytest.param(None, None, [_GEOGRAPHY_TUTOR_SYSTEM_ITEM], id="stored-system-item"),
-        pytest.param("Answer in one word.", "Answer in one word.\n\nYou are a geography tutor.", [], id="instructions"),
+        pytest.param(
+            "Answer in one word.",
+            "Answer in one word.",
+            [_as_user_turn("You are a geography tutor.")],
+            id="instructions",
+        ),
     ],
 )
 def test_a_system_first_openai_compatible_deployment_keeps_a_first_turns_later_developer_item_in_place(
-    instructions: str | None, instructions_sent: str | None, leading_items_sent: list[Mapping[str, str]]
+    instructions: str | None, instructions_sent: str | None, leading_items_sent: list[Mapping[str, JsonValue]]
 ) -> None:
     request: Final = _responses_request_sent(
         _FIREWORKS_API_BASE,
@@ -5520,7 +5538,7 @@ def test_a_system_first_openai_compatible_deployment_keeps_a_first_turns_later_d
     )
 
 
-def test_a_system_first_openai_compatible_deployment_folds_a_lone_leading_system_item_into_caller_instructions() -> (
+def test_a_system_first_openai_compatible_deployment_stores_a_lone_leading_system_item_beside_caller_instructions() -> (
     None
 ):
     request: Final = _responses_request_sent(
@@ -5528,12 +5546,12 @@ def test_a_system_first_openai_compatible_deployment_folds_a_lone_leading_system
     )
 
     assert (request["instructions"], request["input"]) == (
-        "Answer in one word.\n\nReply in French.",
-        [_CONTINUED_TURN_INPUT[1]],
+        "Answer in one word.",
+        [_as_user_turn("Reply in French."), _CONTINUED_TURN_INPUT[1]],
     )
 
 
-def test_a_system_first_openai_compatible_deployment_sends_sanitized_tools_beside_folded_instructions() -> None:
+def test_a_system_first_openai_compatible_deployment_sends_sanitized_tools_beside_caller_instructions() -> None:
     lookup_capital: Final = {
         "type": "function",
         "name": "lookup_capital",
@@ -5547,4 +5565,4 @@ def test_a_system_first_openai_compatible_deployment_sends_sanitized_tools_besid
         tools=({**lookup_capital, "cache_control": {"type": "ephemeral"}},),
     )
 
-    assert (request["instructions"], request["tools"]) == ("Answer in one word.\n\nReply in French.", [lookup_capital])
+    assert (request["instructions"], request["tools"]) == ("Answer in one word.", [lookup_capital])

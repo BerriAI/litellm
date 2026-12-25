@@ -53,7 +53,7 @@ from litellm.llms.openai.chat.gpt_reasoning_transformation import (
 )
 from litellm.llms.openai.responses.instruction_items import (
     SystemItemPlacement,
-    system_first_input_and_params,
+    system_first_input,
     system_first_placement,
 )
 from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
@@ -700,13 +700,9 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             "Mapping[str, object]", response_api_optional_request_params
         )
         placement: Final = self._system_item_placement(model, input, request_params, litellm_params)
-        placed: Final = (
-            None
-            if placement is None
-            else system_first_input_and_params(self._validate_input_param(input), request_params, placement)
+        placed_input: Final = (
+            input if placement is None else system_first_input(self._validate_input_param(input), placement)
         )
-        placed_input: Final = input if placed is None else placed[0]
-        placed_params: Final = request_params if placed is None else placed[1]
         replay_safe_input, sanitized_tools = self._prepared_input_and_tools(
             model=model,
             input=placed_input,
@@ -722,7 +718,7 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
             {
                 "model": model,
                 "input": replay_safe_input,
-                **placed_params,
+                **request_params,
                 **tools_override,
                 **self._prompt_cache_options_with_original_comparison_id(request_params),
             },

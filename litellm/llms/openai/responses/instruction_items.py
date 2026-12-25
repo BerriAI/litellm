@@ -16,7 +16,6 @@ from litellm.types.llms.openai import ResponseInputParam
 
 UnfoldedDeveloperRole: TypeAlias = Literal["system", "user"]
 SystemItemPlacement: TypeAlias = Literal[
-    "leading_block_into_instructions",
     "leading_block_into_system_item",
     "every_item_in_place",
 ]
@@ -170,15 +169,13 @@ def _first_item_to_place(input: str | ResponseInputParam) -> int:
 
 def system_first_placement(input: str | ResponseInputParam, params: Mapping[str, object]) -> SystemItemPlacement | None:
     """
-    A first turn keeps its leading block as one system item, which the provider stores for a
-    `previous_response_id` turn while it drops `instructions`, and folds it into `instructions` only when
-    the caller set them, since the template rejects a second system message. A continued turn's history
-    already opens with that item, so its system and developer items become user turns in place.
+    The template takes one leading system message. The caller's `instructions` take it when set, and a
+    `previous_response_id` turn's stored history already opens with it, so there every system and developer item
+    becomes a user turn in place, which the provider stores for later turns while it drops `instructions`.
+    Otherwise the first turn's leading block becomes that one system item.
     """
-    if params.get("previous_response_id") is not None:
+    if params.get("previous_response_id") is not None or params.get("instructions"):
         return "every_item_in_place" if has_instruction_items(input, 0) else None
-    if params.get("instructions"):
-        return "leading_block_into_instructions" if has_instruction_items(input, 0) else None
     return "leading_block_into_system_item" if has_instruction_items(input, _first_item_to_place(input)) else None
 
 
@@ -190,34 +187,23 @@ def _instruction_items_as_user_turns(input: str | ResponseInputParam) -> str | R
     return input if isinstance(input, str) else _items_as_user_turns(input)
 
 
-def _leading_block_folded(
-    input: str | ResponseInputParam, params: Mapping[str, object]
-) -> tuple[str | ResponseInputParam, Mapping[str, object]]:
+def _leading_block_into_system_item(input: str | ResponseInputParam) -> str | ResponseInputParam:
     if isinstance(input, str):
-        return input, params
+        return input
     items: Final = tuple(input)
     conversation_start: Final = leading_instruction_block_length(tuple(map(_role, items)))
     leading_block: Final = list(items[:conversation_start])
-    folded_block, folded_params = instruction_items_folded(leading_block, params, "user") or (leading_block, params)
-    return [*folded_block, *_items_as_user_turns(items[conversation_start:])], folded_params
-
-
-def _leading_block_into_system_item(input: str | ResponseInputParam) -> str | ResponseInputParam:
-    folded_input, folded_params = _leading_block_folded(input, MappingProxyType({}))
-    match folded_input, folded_params.get("instructions"):
-        case list(conversation), str(text):
-            return [EasyInputMessageParam(role="system", content=text, type="message"), *conversation]
+    conversation: Final = _items_as_user_turns(items[conversation_start:])
+    match instruction_items_folded(leading_block, MappingProxyType({}), "user"):
+        case unfolded, {"instructions": str(text)}:
+            return [EasyInputMessageParam(role="system", content=text, type="message"), *unfolded, *conversation]
         case _:
-            return folded_input
+            return [*leading_block, *conversation]
 
 
-def system_first_input_and_params(
-    input: str | ResponseInputParam, params: Mapping[str, object], placement: SystemItemPlacement
-) -> tuple[str | ResponseInputParam, Mapping[str, object]]:
+def system_first_input(input: str | ResponseInputParam, placement: SystemItemPlacement) -> str | ResponseInputParam:
     match placement:
         case "every_item_in_place":
-            return _instruction_items_as_user_turns(input), params
+            return _instruction_items_as_user_turns(input)
         case "leading_block_into_system_item":
-            return _leading_block_into_system_item(input), params
-        case "leading_block_into_instructions":
-            return _leading_block_folded(input, params)
+            return _leading_block_into_system_item(input)
