@@ -8,34 +8,16 @@ from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
+from .batch_json_schema_branches import (
+    KEYWORDS_VERTEX_REFUSES_AS_NULL,
+    SUBSCHEMA_KEYWORDS,
+    SUBSCHEMA_LIST_KEYWORDS,
+)
+
 _SchemaPath: TypeAlias = tuple[str, ...]
 _JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
 _ARRAY_ELEMENT: Final = "[]"
-_SUBSCHEMA_KEYWORDS: Final = frozenset({"items", "additionalProperties"})
-_SUBSCHEMA_LIST_KEYWORDS: Final = frozenset({"anyOf", "oneOf", "allOf", "prefixItems"})
-_KEYWORDS_VERTEX_REFUSES_AS_NULL: Final = frozenset(
-    {
-        "type",
-        "format",
-        "pattern",
-        "title",
-        "description",
-        "minimum",
-        "maximum",
-        "exclusiveMinimum",
-        "exclusiveMaximum",
-        "multipleOf",
-        "minLength",
-        "maxLength",
-        "minItems",
-        "maxItems",
-        "uniqueItems",
-        "minProperties",
-        "maxProperties",
-        "properties",
-        *_SUBSCHEMA_KEYWORDS,
-    }
-)
+_RECENT_SCHEMAS_KEPT: Final = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,11 +52,11 @@ def _schema_nodes(value: object, path: _SchemaPath, names_properties: bool) -> I
 def _child_schema_nodes(
     key: str, child: object, path: _SchemaPath, parent_names_properties: bool
 ) -> Iterator[_SchemaNode]:
-    if parent_names_properties or key in _SUBSCHEMA_KEYWORDS:
+    if parent_names_properties or key in SUBSCHEMA_KEYWORDS:
         yield from _schema_nodes(child, path, names_properties=False)
     elif key == "properties":
         yield from _schema_nodes(child, path, names_properties=True)
-    elif key in _SUBSCHEMA_LIST_KEYWORDS and isinstance(child, list):
+    elif key in SUBSCHEMA_LIST_KEYWORDS and isinstance(child, list):
         for element in _JSON_ARRAY.validate_python(child):
             yield from _schema_nodes(element, (*path, _ARRAY_ELEMENT), names_properties=False)
 
@@ -83,7 +65,7 @@ def _null_refusing_fields(node: _SchemaNode) -> Iterator[_SchemaPath]:
     return (
         (*node.path, key)
         for key, value in node.fields.items()
-        if not isinstance(value, list) and (node.names_properties or key in _KEYWORDS_VERTEX_REFUSES_AS_NULL)
+        if not isinstance(value, list) and (node.names_properties or key in KEYWORDS_VERTEX_REFUSES_AS_NULL)
     )
 
 
@@ -132,6 +114,7 @@ class _ColumnJsonSchemas:
         self._node_linenos: dict[_SchemaPath, int] = {}  # mutable-ok: one entry per new node, copies are quadratic
         self._fields: set[_SchemaPath] = set()  # mutable-ok: same
         self._null_refusing_linenos: dict[_SchemaPath, dict[str, int]] = {}  # mutable-ok: same
+        self._recent_recorded: tuple[Mapping[str, object], ...] = ()
 
     def _clashes_nulling_earlier_lines(self, shape: _SchemaShape) -> Iterator[_MergeClash]:
         new_fields: Final = (path for path in shape.null_refusing_fields if path not in self._fields)
@@ -145,20 +128,23 @@ class _ColumnJsonSchemas:
         earlier: Final = self._null_refusing_linenos.get(node, {})
         return (_MergeClash(earlier[key], nulls_this_line=True, path=(*node, key)) for key in earlier.keys() - keys)
 
-    def _record(self, shape: _SchemaShape, lineno: int) -> None:
+    def _record(self, shape: _SchemaShape, lineno: int) -> bool:
         fields: Final = frozenset(
             itertools.chain.from_iterable(((*node, key) for key in keys) for node, keys in shape.fields_by_node.items())
         )
         new_fields: Final = fields - self._fields
         if len(self._fields) + len(new_fields) > self._max_tracked_fields:
-            return
+            return False
         self._fields.update(new_fields)
         for node in shape.fields_by_node:
             self._node_linenos.setdefault(node, lineno)
         for path in shape.null_refusing_fields:
             self._null_refusing_linenos.setdefault(path[:-1], {}).setdefault(path[-1], lineno)
+        return True
 
     def clash(self, schema: Mapping[str, object], lineno: int) -> _MergeClash | None:
+        if any(schema is recorded for recorded in self._recent_recorded):
+            return None
         shape: Final = _schema_shape(schema)
         nulling_this_line: Final = itertools.chain.from_iterable(
             itertools.starmap(self._clashes_nulling_this_line_at, shape.fields_by_node.items())
@@ -168,8 +154,8 @@ class _ColumnJsonSchemas:
             key=_clash_order,
             default=None,
         )
-        if clash is None:
-            self._record(shape, lineno)
+        if clash is None and self._record(shape, lineno):
+            self._recent_recorded = (*self._recent_recorded[1 - _RECENT_SCHEMAS_KEPT :], schema)
         return clash
 
 

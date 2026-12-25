@@ -4248,6 +4248,21 @@ def _batch_entry(schema: Mapping[str, object] | None) -> Mapping[str, object]:
         ((_x_any_of_schema(), _x_any_of_schema(("maxLength", 5))), (2, 1, "properties.x.anyOf[].maxLength", 1)),
         ((_ANSWER_SCHEMA, None, _ANSWER_SCHEMA, _CITY_SCHEMA), (4, 1, "properties.city", 1)),
         ((_ANSWER_SCHEMA, {**_ANSWER_SCHEMA, "additionalProperties": False}), (2, 1, "additionalProperties", 1)),
+        (
+            (_ANSWER_SCHEMA, _object_schema({"answer": {"type": "string", "readOnly": True}})),
+            (2, 1, "properties.answer.readOnly", 1),
+        ),
+        (
+            (_object_schema({"answer": {"type": "string", "nullable": True}}), _ANSWER_SCHEMA),
+            (2, 1, "properties.answer.nullable", 2),
+        ),
+        (
+            (
+                _object_schema({"tags": {"type": "array", "items": {"type": "string"}}}),
+                _object_schema({"tags": {"type": "array", "items": {"type": "string"}, "minContains": 1}}),
+            ),
+            (2, 1, "properties.tags.minContains", 1),
+        ),
     ],
     ids=[
         "different_properties",
@@ -4259,6 +4274,9 @@ def _batch_entry(schema: Mapping[str, object] | None) -> Mapping[str, object]:
         "any_of_option_keyword_on_one_row",
         "clash_after_plain_and_repeated_rows",
         "additional_properties_on_one_row",
+        "read_only_on_one_row",
+        "nullable_on_the_first_row_only",
+        "min_contains_on_one_row",
     ],
 )
 def test_json_schemas_the_batch_merge_breaks_answer_400_naming_both_lines(
