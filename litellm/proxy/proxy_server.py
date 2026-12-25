@@ -6271,6 +6271,26 @@ def _is_a_deleted_db_row(served: Deployment, model: Mapping[str, object]) -> boo
     return bool(served.model_info.db_model) and (declared is None or declared.get("db_model") is not True)
 
 
+def _warn_kept_for_a_shared_id(entry: object) -> None:
+    str_keyed_entry: Final = _str_keyed(entry)
+    verbose_proxy_logger.warning(
+        "Config model %s keeps its previous values, since another config entry shares its id",
+        None if str_keyed_entry is None else str_keyed_entry.get("model_name"),
+    )
+
+
+def _kept_shared_config_model_id(entry: object, loaded_id: str) -> str:
+    if _config_model_id(entry) != loaded_id:
+        _warn_kept_for_a_shared_id(entry)
+    return loaded_id
+
+
+def _kept_config_model_fingerprint(entry: object, fingerprint: str, loaded_fingerprint: str) -> str:
+    if fingerprint != loaded_fingerprint:
+        _warn_kept_for_a_shared_id(entry)
+    return loaded_fingerprint
+
+
 def _serves_another_entry(router: Router, rebuilt: Deployment, served_id: str) -> bool:
     rebuilt_id: Final = rebuilt.model_info.id
     if rebuilt_id is None or rebuilt_id == served_id:
@@ -8941,11 +8961,14 @@ class ProxyConfig:
         raw_entries: Final = _aligned_raw_config_model_entries(config)
         loaded_fingerprints: Final = self._explicit_config_model_fingerprints
         with model_cost_registration_batch():
+            shared_ids: Final = _ids_loaded_twice(loaded_ids) | _ids_loaded_twice(
+                tuple(pair[0] for pair in config.explicit_config_model_fingerprints if pair is not None)
+            )
             self._explicit_config_model_fingerprints = _fingerprints_by_id(
                 [
                     fingerprint
                     async for fingerprint in self._served_explicit_id_fingerprints(
-                        entries, raw_entries, config.explicit_config_model_fingerprints, db_model_ids
+                        entries, raw_entries, config.explicit_config_model_fingerprints, db_model_ids, shared_ids
                     )
                 ]
             )
@@ -8956,6 +8979,8 @@ class ProxyConfig:
                 [
                     loaded_id
                     if loaded_id is None or loaded_id in db_model_ids
+                    else _kept_shared_config_model_id(entry, loaded_id)
+                    if loaded_id in shared_ids
                     else await self._served_config_model_id(entry, raw_entry, loaded_id, still_served_ids)
                     for entry, raw_entry, loaded_id in zip(entries, raw_entries, loaded_ids)
                 ]
@@ -8979,6 +9004,7 @@ class ProxyConfig:
         raw_entries: Sequence[object],
         fingerprints: Sequence[tuple[str, str] | None],
         db_model_ids: frozenset[str],
+        shared_ids: frozenset[str],
     ) -> AsyncIterator[tuple[str, str]]:
         served_entry_index: Final = {pair[0]: index for index, pair in enumerate(fingerprints) if pair is not None}
         for index, (entry, raw_entry, fingerprinted) in enumerate(zip(entries, raw_entries, fingerprints)):
@@ -8990,6 +9016,8 @@ class ProxyConfig:
                     model_id,
                     loaded_fingerprint
                     if model_id in db_model_ids
+                    else _kept_config_model_fingerprint(entry, fingerprint, loaded_fingerprint)
+                    if model_id in shared_ids
                     else await self._served_explicit_id_fingerprint(
                         entry, raw_entry, model_id, fingerprint, loaded_fingerprint
                     ),

@@ -420,9 +420,12 @@ async def test_a_rebuild_whose_new_values_match_another_entry_leaves_that_entry_
     assert loaded_groups == {"group-a": ["azure-chat"], "group-b": ["azure-chat"]}
 
 
+@pytest.mark.parametrize(
+    "second_variable", ["QA_KEPT_VERSION", "QA_CHANGED_VERSION"], ids=["different-variables", "identical-entries"]
+)
 @pytest.mark.asyncio
-async def test_a_rebuild_keeps_the_deployment_another_config_entry_still_serves(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_config_entries_loaded_under_one_hashed_id_keep_their_loaded_values_after_a_variable_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_variable: str
 ) -> None:
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text(
@@ -433,22 +436,21 @@ async def test_a_rebuild_keeps_the_deployment_another_config_entry_still_serves(
             "      model: azure/gpt-chat\n"
             "      api_base: https://azure.invalid\n"
             f"      api_version: os.environ/{variable}\n"
-            for variable in ("QA_CHANGED_VERSION", "QA_KEPT_VERSION")
+            for variable in ("QA_CHANGED_VERSION", second_variable)
         )
     )
     monkeypatch.setenv("QA_CHANGED_VERSION", "2025-04-01-preview")
     monkeypatch.setenv("QA_KEPT_VERSION", "2025-04-01-preview")
     proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
     registry: Final = router.registry()
+    loaded_ids: Final = registry.names("azure-chat", kind="ids")
 
     monkeypatch.setenv("QA_CHANGED_VERSION", "2025-02-01-preview")
     await proxy_config._delete_deployment(db_models=[])
 
     served: Final = (registry.deployment(model_id) for model_id in registry.names("azure-chat", kind="ids"))
-    assert {deployment.litellm_params.api_version for deployment in served if deployment} == {
-        "2025-02-01-preview",
-        "2025-04-01-preview",
-    }
+    assert {deployment.litellm_params.api_version for deployment in served if deployment} == {"2025-04-01-preview"}
+    assert registry.names("azure-chat", kind="ids") == loaded_ids
 
 
 def _served_models(registry: RouterRegistry, model_name: str) -> tuple[tuple[str, str | None], ...]:
@@ -770,7 +772,7 @@ async def test_a_config_model_with_its_own_id_keeps_its_loaded_values_when_its_c
 
 
 @pytest.mark.asyncio
-async def test_config_entries_sharing_an_explicit_id_keep_serving_the_last_one_across_db_syncs(
+async def test_config_entries_sharing_an_explicit_id_keep_their_loaded_values_across_db_syncs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_file: Final = tmp_path / "config.yaml"
@@ -784,13 +786,13 @@ async def test_config_entries_sharing_an_explicit_id_keep_serving_the_last_one_a
     monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
     proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
 
-    for api_version in ("2025-04-01-preview", "2025-04-01-preview", "2025-02-01-preview"):
+    for api_version in ("2025-04-01-preview", "2025-02-01-preview", "2024-10-21"):
         monkeypatch.setenv("AZURE_API_VERSION", api_version)
         await proxy_config._delete_deployment(db_models=[])
 
         served = router.registry().deployment("shared")
         assert served is not None
-        assert (served.model_name, served.litellm_params.api_version) == ("group-b", api_version)
+        assert (served.model_name, served.litellm_params.api_version) == ("group-b", "2025-04-01-preview")
 
 
 @pytest.mark.asyncio
