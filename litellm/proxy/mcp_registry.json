@@ -221,6 +221,18 @@
       "env_vars": []
     },
     {
+      "name": "thine",
+      "title": "Thine",
+      "description": "Search recorded conversations, meeting notes and transcripts in Thine.",
+      "icon_url": "https://www.thine.com/brand-kit/thine-app-icon.png",
+      "category": "Productivity",
+      "registry_url": "https://registry.modelcontextprotocol.io/servers/io.github.foyer-work%2Fthine",
+      "transport": "http",
+      "url": "https://mcp.thine.com/mcp",
+      "auth_type": "oauth2",
+      "env_vars": []
+    },
+    {
       "name": "google_drive",
       "title": "Google Drive",
       "description": "Search and access files in Google Drive",
