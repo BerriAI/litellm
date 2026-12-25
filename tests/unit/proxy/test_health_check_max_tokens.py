@@ -3,14 +3,17 @@ import copy
 import io
 import json
 import logging
+from datetime import datetime
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 import respx
+from pydantic import TypeAdapter
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
 from litellm.litellm_core_utils.llm_request_utils import RankedChatModel
 from litellm.proxy import health_check as hc_module
@@ -20,6 +23,7 @@ from litellm.proxy.health_check import (
     resolve_health_check_mode,
     update_litellm_params_for_health_check,
 )
+from litellm.types.utils import StandardLoggingPayload
 from tests.test_litellm_rust.support.recording_server import ResponseSpec, recording_service
 
 
@@ -725,6 +729,205 @@ async def test_a_health_probe_of_a_custom_priced_chat_pin_leaves_plain_calls_on_
 
     assert "error" not in result, result
     assert (chat_route.call_count, responses_route.call_count) == (1, 1)
+
+
+_AZURE_CHAT_REPLY: Final = {
+    "id": "chatcmpl-health",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "gpt-6.2-sol",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+
+_AZURE_RESPONSES_REPLY: Final = {**_MANTLE_GPT_RESPONSES_REPLY, "model": "gpt-6.2-sol"}
+
+
+def _azure_reply(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        200, json=_AZURE_RESPONSES_REPLY if request.url.path.endswith("/responses") else _AZURE_CHAT_REPLY
+    )
+
+
+def _token_cap_fields(request: httpx.Request) -> frozenset[str]:
+    return frozenset(key for key in json.loads(request.content) if "token" in key)
+
+
+_AZURE_ALIAS_DEPLOYMENTS: Final = (
+    (
+        {
+            "model": "azure/litellm-qa-sol-alias",
+            "api_base": "https://health-test.openai.azure.com",
+            "api_version": "2025-04-01-preview",
+            "api_key": "test-key",
+        },
+        "azure/gpt-6.2-sol",
+    ),
+    (
+        {
+            "model": "azure_ai/litellm-qa-sol-alias",
+            "api_base": "https://health-test.services.ai.azure.com/openai/v1",
+            "api_key": "test-key",
+        },
+        "azure_ai/gpt-6.2-sol",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("deployment_params", "base_model"), _AZURE_ALIAS_DEPLOYMENTS, ids=("azure", "azure_ai"))
+async def test_run_model_health_check_maps_params_by_the_model_info_base_model_like_chat(
+    monkeypatch, deployment_params, base_model
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        route: Final = respx_mock.post(url__startswith="https://health-test.").mock(side_effect=_azure_reply)
+        result: Final = await hc_module._run_model_health_check(
+            {"litellm_params": dict(deployment_params), "model_info": {"base_model": base_model}}
+        )
+        await litellm.acompletion(
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=16,
+            model_info={"base_model": base_model},
+            **deployment_params,
+        )
+
+    assert "error" not in result, result
+    probe_request, chat_request = (call.request for call in route.calls)
+    assert probe_request.url == chat_request.url
+    assert _token_cap_fields(chat_request)
+    assert _token_cap_fields(probe_request) == _token_cap_fields(chat_request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retarget",
+    ({"health_check_model": "azure/gpt-4.1-mini"}, {"health_check_params": {"model": "azure/gpt-4.1-mini"}}),
+    ids=("health_check_model", "health_check_params"),
+)
+async def test_run_model_health_check_leaves_the_deployment_base_model_off_a_retargeted_probe(monkeypatch, retarget):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    deployment_params, base_model = _AZURE_ALIAS_DEPLOYMENTS[0]
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        route: Final = respx_mock.post(url__startswith="https://health-test.").mock(side_effect=_azure_reply)
+        result: Final = await hc_module._run_model_health_check(
+            {"litellm_params": dict(deployment_params), "model_info": {"base_model": base_model, **retarget}}
+        )
+        await litellm.acompletion(
+            messages=[{"role": "user", "content": "ping"}],
+            max_tokens=16,
+            **{**deployment_params, "model": "azure/gpt-4.1-mini"},
+        )
+
+    assert "error" not in result, result
+    probe_request, chat_request = (call.request for call in route.calls)
+    assert probe_request.url == chat_request.url
+    assert _token_cap_fields(chat_request)
+    assert _token_cap_fields(probe_request) == _token_cap_fields(chat_request)
+
+
+@pytest.mark.asyncio
+async def test_run_model_health_check_prices_a_region_routed_bedrock_probe_at_its_model_info_base_model(monkeypatch):
+    events: Final[asyncio.Queue[StandardLoggingPayload]] = asyncio.Queue()
+
+    class SpendCapture(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            events.put_nowait(TypeAdapter(StandardLoggingPayload).validate_python(kwargs["standard_logging_object"]))
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "_async_success_callback", [SpendCapture()])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "health-probe-deployment",
+        {
+            "input_cost_per_token": 0.00001,
+            "output_cost_per_token": 0.00002,
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "health-probe-base",
+        {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002, "litellm_provider": "bedrock", "mode": "chat"},
+    )
+    deployment_params: Final = {
+        "model": "bedrock/us-west-2/health-probe-deployment",
+        "aws_region_name": "us-west-2",
+        "aws_access_key_id": "test-key",
+        "aws_secret_access_key": "test-secret",
+    }
+    model_info: Final = {"base_model": "health-probe-base"}
+    converse_reply: Final = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "ok"}]}},
+        "stopReason": "end_turn",
+        "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+        "metrics": {"latencyMs": 1},
+    }
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        respx_mock.post(url__startswith="https://bedrock-runtime.us-west-2.amazonaws.com/").respond(json=converse_reply)
+        result: Final = await hc_module._run_model_health_check(
+            {"litellm_params": dict(deployment_params), "model_info": model_info}
+        )
+        health: Final = await asyncio.wait_for(events.get(), timeout=10)
+        await litellm.acompletion(
+            messages=[{"role": "user", "content": "ping"}], max_tokens=16, model_info=model_info, **deployment_params
+        )
+        chat: Final = await asyncio.wait_for(events.get(), timeout=10)
+
+    assert "error" not in result, result
+    assert chat["response_cost"] > 0
+    assert health["response_cost"] == chat["response_cost"]
+
+
+@pytest.mark.asyncio
+async def test_run_model_health_check_leaves_a_wildcard_base_model_off_the_model_it_probes(monkeypatch):
+    events: Final[asyncio.Queue[StandardLoggingPayload]] = asyncio.Queue()
+
+    class SpendCapture(CustomLogger):
+        async def async_log_success_event(
+            self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+        ) -> None:
+            events.put_nowait(TypeAdapter(StandardLoggingPayload).validate_python(kwargs["standard_logging_object"]))
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "_async_success_callback", [SpendCapture()])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    base_row: Final = {"input_cost_per_token": 1.0, "output_cost_per_token": 2.0}
+    monkeypatch.setitem(
+        litellm.model_cost, "health-probe-wildcard-base", {**base_row, "litellm_provider": "openai", "mode": "chat"}
+    )
+    usage: Final = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+    with respx.mock(assert_all_called=False) as respx_mock:
+        respx_mock.post("https://wildcard-health.example/v1/chat/completions").respond(
+            json={**_AZURE_CHAT_REPLY, "usage": usage}
+        )
+        result: Final = await hc_module._run_model_health_check(
+            {
+                "litellm_params": {
+                    "model": "openai/*",
+                    "api_base": "https://wildcard-health.example/v1",
+                    "api_key": "test-key",
+                },
+                "model_info": {"base_model": "health-probe-wildcard-base"},
+            }
+        )
+        health: Final = await asyncio.wait_for(events.get(), timeout=10)
+
+    assert "error" not in result, result
+    assert health["response_cost"] != (
+        usage["prompt_tokens"] * base_row["input_cost_per_token"]
+        + usage["completion_tokens"] * base_row["output_cost_per_token"]
+    )
 
 
 def test_autodetected_embedding_skips_reasoning_effort():

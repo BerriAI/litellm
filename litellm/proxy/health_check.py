@@ -697,13 +697,24 @@ async def _run_model_health_check(model: dict):
         model_info,
         litellm_params,  # any-ok: untyped router config dict
     )
+    deployment_info: Final = _MODEL_INFO_ADAPTER.validate_python(model_info)
+    deployment_params: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params)
+    deployment_model: Final = deployment_params.get("model")
+    targets_deployment_model: Final = (
+        isinstance(deployment_model, str)
+        and "*" not in deployment_model
+        and _probe_targets_deployment_model(deployment_info, deployment_params)
+    )
     litellm_params = update_litellm_params_for_health_check(  # rebind-ok: pre-existing rebinding on a rename-only line
         model_info, litellm_params
     )
     timeout: Final = model_info.get("health_check_timeout") or HEALTH_CHECK_TIMEOUT_SECONDS
-    probe_params: Final = (
-        {**litellm_params, "model_info": {"mode": model_info["mode"]}} if "mode" in model_info else litellm_params
-    )
+    probe_model_info: Final = {
+        key: value
+        for key, value in deployment_info.items()
+        if key == "mode" or (key == "base_model" and targets_deployment_model)
+    }
+    probe_params: Final = {**litellm_params, **({"model_info": probe_model_info} if probe_model_info else {})}
 
     return await run_with_timeout(
         litellm.ahealth_check(
@@ -953,6 +964,26 @@ def _same_health_check_model(deployment_model: str | None, probe_params: Mapping
     return (deployment_name, deployment_provider) == (probe_name, probe_provider)
 
 
+def _probe_targets_deployment_model(
+    model_info: Mapping[str, object], litellm_params: Mapping[str, object], deployment_model: str | None = None
+) -> bool:
+    incoming_model: Final = litellm_params.get("model")
+    health_check_params: Final = model_info.get("health_check_params")
+    health_check_model: Final = model_info.get("health_check_model")
+    return _same_health_check_model(
+        deployment_model or (incoming_model if isinstance(incoming_model, str) else None),
+        {
+            **litellm_params,
+            **(
+                _MODEL_INFO_ADAPTER.validate_python(health_check_params)
+                if isinstance(health_check_params, dict)
+                else {}
+            ),
+            **({} if health_check_model is None else {"model": health_check_model}),
+        },
+    )
+
+
 def update_litellm_params_for_health_check(
     model_info: dict, litellm_params: dict, deployment_model: str | None = None
 ) -> dict[str, object]:
@@ -982,6 +1013,11 @@ def update_litellm_params_for_health_check(
     """
     incoming_model: Final = _PROBE_PARAMS_ADAPTER.validate_python(litellm_params).get("model")
     base_model_owner: Final = deployment_model or (incoming_model if isinstance(incoming_model, str) else None)
+    targets_deployment_model: Final = _probe_targets_deployment_model(
+        _MODEL_INFO_ADAPTER.validate_python(model_info),
+        _PROBE_PARAMS_ADAPTER.validate_python(litellm_params),
+        base_model_owner,
+    )
     mode: Final = resolve_health_check_mode(
         model_info,
         litellm_params,  # any-ok: untyped router config dict
@@ -1022,7 +1058,7 @@ def update_litellm_params_for_health_check(
     )
     probe_logging_model_info: Final = (
         logging_model_info
-        if _same_health_check_model(base_model_owner, _PROBE_PARAMS_ADAPTER.validate_python(litellm_params))
+        if targets_deployment_model
         else {key: value for key, value in logging_model_info.items() if key == "id"}
     )
 
