@@ -333,8 +333,10 @@ def encrypt_bearer_token(value: str, prefix: str) -> str:
 
 def decrypt_bearer_token(token: str, prefix: str) -> str | None:
     """None unless ``token`` came from :func:`encrypt_bearer_token` with the same ``prefix``."""
+    if not token.startswith(prefix):
+        return None
     salt_key: Final = get_salt_key()
-    if not isinstance(salt_key, str) or not token.startswith(prefix):
+    if not isinstance(salt_key, str):
         return None
     encoded: Final = token.removeprefix(prefix)
     try:

@@ -9568,6 +9568,63 @@ def test_redact_credential_headers_classifies_each_header(header, expected_redac
     assert headers[header] == "secret-value"
 
 
+def _litellm_credential(kind: str, master_key: str) -> str:
+    virtual_key: Final = "-".join(("sk", uuid.uuid4().hex))
+    return {
+        "virtual-key": virtual_key,
+        "bearer-virtual-key": f"Bearer {virtual_key}",
+        "master-key": master_key,
+        "master-signed-jwt": jwt.encode({"sub": uuid.uuid4().hex}, master_key, algorithm="HS256"),
+    }[kind]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["virtual-key", "bearer-virtual-key", "master-key", "master-signed-jwt"])
+@pytest.mark.parametrize(
+    "path, metadata_variable_name",
+    [
+        ("/v1/messages", "litellm_metadata"),
+        ("/v1/chat/completions", "metadata"),
+    ],
+)
+async def test_a_litellm_credential_under_any_header_name_is_masked_in_the_logged_headers(
+    kind: str, path: str, metadata_variable_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    master_key: Final = "-".join(("sk", "master", uuid.uuid4().hex))
+    monkeypatch.setattr(proxy_server, "master_key", master_key)
+    sent: Final = _litellm_credential(kind, master_key)
+    request_mock: Final = _make_request_mock(
+        path,
+        {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {'-'.join(('sk', uuid.uuid4().hex))}",
+            "User-Agent": "OpenAI/Python 2.8.0",
+            "x-provider-control": sent,
+            "x-request-label": "kept-label",
+        },
+    )
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={"forward_client_headers_to_llm_api": True},
+        version="test-version",
+    )
+
+    logged: Final = updated["proxy_server_request"]["headers"]
+    assert logged["x-provider-control"] == "***REDACTED***"
+    assert logged["x-request-label"] == "kept-label"
+    assert logged["User-Agent"] == "OpenAI/Python 2.8.0"
+    assert sent not in json.dumps(updated["proxy_server_request"], default=repr)
+    for header_dict in _all_header_dicts(updated, metadata_variable_name):
+        assert sent not in json.dumps(header_dict)
+    assert updated["headers"]["x-provider-control"] == sent
+
+
 @pytest.mark.parametrize(
     "protocols, expected",
     [

@@ -261,6 +261,8 @@ def _caused_by(exc: BaseException, error_type: type[BaseException]) -> bool:
 
 def _signed_with(token: str, secret: str) -> bool:
     """True when ``token`` is a JWT whose HS256 signature verifies with ``secret``, whatever its claims say."""
+    if token.count(".") != 2:
+        return False
     try:
         jwt.decode(
             token,
@@ -273,23 +275,41 @@ def _signed_with(token: str, secret: str) -> bool:
     return True
 
 
+def _is_issued_without_key_table(token: str) -> bool:
+    from litellm.proxy.mcp_server.bridge_token_flow import (  # noqa: PLC0415  # bridge flow imports this module
+        is_sealed_gateway_bearer,
+    )
+    from litellm.proxy.proxy_server import master_key  # noqa: PLC0415  # startup owns the master key
+
+    if master_key and (secrets.compare_digest(token.encode(), master_key.encode()) or _signed_with(token, master_key)):
+        return True
+    return is_sealed_gateway_bearer(token)
+
+
+def may_be_litellm_credential(value: str) -> bool:
+    """True when ``value``, with any auth scheme stripped, is the master key, a JWT it signed, a sealed gateway
+    bearer, or shaped like a virtual key, decided without a key table lookup so it can run on every header."""
+    from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # manager imports this module
+        LITELLM_VIRTUAL_KEY_PREFIX,
+    )
+
+    token: Final = _normalize_caller_admission_credential(value)
+    return token.startswith(LITELLM_VIRTUAL_KEY_PREFIX) or _is_issued_without_key_table(token)
+
+
 async def _bearer_is_litellm_credential(token: str, *, check_virtual_keys: bool = True) -> bool:
     """True when ``token`` is, or may be, a credential LiteLLM issued: the master key or a JWT it signed
     (dashboard sessions, BYOK sessions), a sealed gateway bearer, or a virtual key the key table holds (a
     lookup fault counts as held). Only ``sk-`` tokens are looked up, because no other token can be a
     virtual key."""
     from litellm.proxy.mcp_server.bridge_token_flow import (  # noqa: PLC0415  # bridge flow imports this module
-        is_sealed_gateway_bearer,
         virtual_key_may_exist,
     )
     from litellm.proxy.mcp_server.mcp_server_manager import (  # noqa: PLC0415  # manager imports this module
         LITELLM_VIRTUAL_KEY_PREFIX,
     )
-    from litellm.proxy.proxy_server import master_key  # noqa: PLC0415  # startup owns the master key
 
-    if master_key and (secrets.compare_digest(token.encode(), master_key.encode()) or _signed_with(token, master_key)):
-        return True
-    if is_sealed_gateway_bearer(token):
+    if _is_issued_without_key_table(token):
         return True
     return check_virtual_keys and token.startswith(LITELLM_VIRTUAL_KEY_PREFIX) and await virtual_key_may_exist(token)
 

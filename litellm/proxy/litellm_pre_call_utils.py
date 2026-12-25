@@ -2434,11 +2434,17 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     The returned object is a plain dict; guardrail hooks stamp their own headers onto
     the stored copy and the logging callbacks JSON-serialize it.
     """
+    from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: PLC0415  # MCP auth imports this module
+        may_be_litellm_credential,
+    )
+
     custom: Final = configured_proxy_key_header()
     return {
         header: (
             REDACTED_HEADER_VALUE
-            if _is_credential_header(header) or matches_proxy_key_header(header, custom)
+            if _is_credential_header(header)
+            or matches_proxy_key_header(header, custom)
+            or may_be_litellm_credential(value)
             else _without_subprotocol_api_keys(value)
             if header.lower() == "sec-websocket-protocol"
             else value
