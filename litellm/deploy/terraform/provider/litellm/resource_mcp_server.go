@@ -130,7 +130,8 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 				Type:         schema.TypeInt,
 				Optional:     true,
 				RequiredWith: []string{"additional_auth_wo"},
-				Description:  "Version of additional_auth_wo. Change it whenever additional_auth_wo changes to trigger an update.",
+				ValidateFunc: validation.IntAtLeast(1),
+				Description:  "Positive integer version of additional_auth_wo (at least 1). Change it whenever additional_auth_wo changes to trigger an update.",
 			},
 			"client_id": {
 				Type:        schema.TypeString,

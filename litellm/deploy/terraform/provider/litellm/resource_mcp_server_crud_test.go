@@ -1661,6 +1661,32 @@ func TestMCPServerAdditionalAuthWO(t *testing.T) {
 			t.Errorf("validateMCPAdditionalAuthJSON(valid) returned errors: %v", errs)
 		}
 	})
+
+	t.Run("requires_positive_version", func(t *testing.T) {
+		res := resourceLiteLLMMCPServer()
+		for _, bad := range []int{0, -1} {
+			diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+				"server_name":                "crm",
+				"url":                        "https://mcp.example.com/mcp",
+				"transport":                  "http",
+				"additional_auth_wo":         accountsJSON,
+				"additional_auth_wo_version": bad,
+			}))
+			if !diags.HasError() {
+				t.Errorf("additional_auth_wo_version = %d validated, want error", bad)
+			}
+		}
+		diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{
+			"server_name":                "crm",
+			"url":                        "https://mcp.example.com/mcp",
+			"transport":                  "http",
+			"additional_auth_wo":         accountsJSON,
+			"additional_auth_wo_version": 1,
+		}))
+		if diags.HasError() {
+			t.Errorf("additional_auth_wo_version = 1 failed validation: %v", diags)
+		}
+	})
 }
 
 func intPtr(v int) *int {
