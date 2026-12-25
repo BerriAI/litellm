@@ -165,15 +165,19 @@ def _url_path(path: str) -> str:
 
 
 def _percent_decodings(path: str) -> tuple[str, ...]:
-    """
-    ``path`` and each further percent-decoding of it. An upstream decodes a path it already split from the query,
-    so a decoded ``?`` or ``#`` stays in the path. A path that still decodes after the last round could resolve
-    anywhere on an upstream that keeps decoding, so the root path joins it and only a grant of ``/`` covers it.
-    """
-    decodings: Final = tuple(
+    """``path`` and each further percent-decoding of it. An upstream decodes a path it already split from the query,
+    so a decoded ``?`` or ``#`` stays in the path."""
+    return tuple(
         accumulate(range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), lambda decoded, _: unquote(decoded), initial=path)
     )
-    return decodings if unquote(decodings[-1]) == decodings[-1] else (*decodings, "/")
+
+
+def _ungrantable_while_still_encoded(decodings: tuple[str, ...]) -> tuple[str, ...]:
+    """
+    The empty route, which no path grant covers, when the last decoding still decodes: an upstream that keeps
+    decoding could resolve it anywhere, so neither a grant nor a deny entry can be judged on the forms checked.
+    """
+    return () if unquote(decodings[-1]) == decodings[-1] else ("",)
 
 
 def _resolved_path(path: str) -> str:
@@ -187,7 +191,11 @@ def _upstream_routes(route: str) -> tuple[str, ...]:
     segments resolved, since the forwarder leaves an escaped ``..`` in place for the upstream to decode.
     """
     decodings: Final = _percent_decodings(route) if "%" in route else (route,)
-    return (*decodings, *(_resolved_path(path) for path in decodings))
+    return (
+        *decodings,
+        *(_resolved_path(path) for path in decodings),
+        *_ungrantable_while_still_encoded(decodings),
+    )
 
 
 def is_proxy_credential_pass_through_route(route: str) -> bool:
@@ -969,7 +977,11 @@ class RouteChecks:
             f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in decodings
         )
         unclamped: Final = (_unclamped_subpath(subpath) for subpath in decodings)
-        return (*resolved, *(f"{prefix}/{subpath}" for subpath in unclamped if subpath is not None))
+        return (
+            *resolved,
+            *(f"{prefix}/{subpath}" for subpath in unclamped if subpath is not None),
+            *_ungrantable_while_still_encoded(decodings),
+        )
 
     @staticmethod
     def matching_denied_passthrough_route(

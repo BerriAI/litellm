@@ -5414,6 +5414,16 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
             {"allowed_passthrough_routes": ["/svc/public"]},
             id="registered-endpoint-grant-dot-segments-still-encoded-after-the-last-decoding-round",
         ),
+        pytest.param(
+            "/svc/x/%2525252525252525252e%2525252525252525252e/admin/users",
+            {"allowed_passthrough_routes": ["/", "/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-under-a-root-grant-dot-segments-still-encoded-after-the-last-decoding-round",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/x/%2525252525252525252e%2525252525252525252e/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai"], "denied_passthrough_routes": ["/fal_ai/fal-ai/flux-pro"]},
+            id="fal-ai-deny-dot-segments-still-encoded-after-the-last-decoding-round",
+        ),
     ],
 )
 def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
