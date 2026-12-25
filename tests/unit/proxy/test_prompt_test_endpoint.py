@@ -2,7 +2,13 @@
 Test /prompts/test endpoint for testing prompts before saving
 """
 
+from collections.abc import Iterator
+from typing import Final
+
 import pytest
+from fastapi.testclient import TestClient
+
+from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
 
 
 class TestPromptTestEndpoint:
@@ -49,68 +55,24 @@ User: Hello {{name}}, how are you?"""
         assert "Hello World" in rendered
         assert "{{name}}" not in rendered
 
-    @pytest.mark.asyncio
-    async def test_convert_to_messages_format(self):
-        """
-        Test that rendered prompt is converted to OpenAI messages format
-        """
-        import re
+    @pytest.mark.parametrize(
+        "rendered_content, expected",
+        [
+            (
+                "System: You are a helpful assistant.\n\nUser: Hello World, how are you?",
+                [("system", "You are a helpful assistant."), ("user", "Hello World, how are you?")],
+            ),
+            ("User: Hi\nAssistant: Hello", [("user", "Hi"), ("assistant", "Hello")]),
+            (
+                "Just a plain message without any role markers",
+                [("user", "Just a plain message without any role markers")],
+            ),
+        ],
+    )
+    def test_convert_to_messages_format(self, rendered_content: str, expected: list[tuple[str, str]]) -> None:
+        messages: Final = DotpromptManager()._convert_to_messages(rendered_content=rendered_content)
 
-        rendered_content = """System: You are a helpful assistant.
-
-User: Hello World, how are you?"""
-
-        messages = []
-        role_pattern = r"^(System|User|Assistant|Developer):\s*(.*?)(?=\n(?:System|User|Assistant|Developer):|$)"
-        matches = list(
-            re.finditer(
-                pattern=role_pattern,
-                string=rendered_content.strip(),
-                flags=re.MULTILINE | re.DOTALL,
-            )
-        )
-
-        for match in matches:
-            role = match.group(1).lower()
-            content = match.group(2).strip()
-
-            if role == "developer":
-                role = "system"
-
-            if content:
-                messages.append({"role": role, "content": content})
-
-        assert len(messages) == 2
-        assert messages[0]["role"] == "system"
-        assert "helpful assistant" in messages[0]["content"]
-        assert messages[1]["role"] == "user"
-        assert "Hello World" in messages[1]["content"]
-
-    @pytest.mark.asyncio
-    async def test_single_message_without_role(self):
-        """
-        Test that content without role markers is treated as a user message
-        """
-        import re
-
-        rendered_content = "Just a plain message without any role markers"
-
-        messages = []
-        role_pattern = r"^(System|User|Assistant|Developer):\s*(.*?)(?=\n(?:System|User|Assistant|Developer):|$)"
-        matches = list(
-            re.finditer(
-                pattern=role_pattern,
-                string=rendered_content.strip(),
-                flags=re.MULTILINE | re.DOTALL,
-            )
-        )
-
-        if not matches:
-            messages.append({"role": "user", "content": rendered_content.strip()})
-
-        assert len(messages) == 1
-        assert messages[0]["role"] == "user"
-        assert messages[0]["content"] == rendered_content
+        assert [(message["role"], message["content"]) for message in messages] == expected
 
     @pytest.mark.asyncio
     async def test_missing_model_raises_error(self):
@@ -182,3 +144,28 @@ User: Hello"""
                 llm_router=None,
                 model=data.get("model", ""),
             )
+
+
+@pytest.fixture
+def prompt_client() -> Iterator[TestClient]:
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.proxy_server import app, user_api_key_auth
+
+    original: Final = app.dependency_overrides.copy()
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="internal", user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides = original
+
+
+def test_a_service_key_document_in_prompt_frontmatter_is_rejected(prompt_client: TestClient) -> None:
+    document: Final = '{"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"}'
+    dotprompt: Final = f"---\nmodel: sap/gpt-4o\napi_key: '{document}'\n---\n\nUser: Hello"
+
+    response: Final = prompt_client.post("/prompts/test", json={"dotprompt_content": dotprompt})
+
+    assert response.status_code == 400, response.text
+    assert "api_key is not allowed in request body" in response.json()["detail"]

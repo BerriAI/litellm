@@ -2,9 +2,9 @@
 Translates from OpenAI's `/v1/audio/transcriptions` to Deepgram's `/v1/listen`
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Final, Protocol, cast
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from httpx import Headers, Response
 from pydantic import ConfigDict, InstanceOf, TypeAdapter
@@ -61,26 +61,28 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
     def map_openai_params(
         self,
-        non_default_params: dict,
-        optional_params: dict,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         supported_params: Final = self.get_supported_openai_params(model)
         for k, v in non_default_params.items():
             if k in supported_params:
                 optional_params[k] = v
         return optional_params
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | Headers
+    ) -> BaseLLMException:
         return DeepgramException(message=error_message, status_code=status_code, headers=headers)
 
     def transform_audio_transcription_request(
         self,
         model: str,
         audio_file: FileTypes,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
     ) -> AudioTranscriptionRequestData:
         """
         Processes the audio file input based on its type and returns AudioTranscriptionRequestData.
@@ -173,7 +175,7 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         if not words:
             return ""
 
-        segments: Final = []
+        segments: Final[list[str]] = []
         current_speaker = None
         current_words: list[str] = []
 
@@ -203,19 +205,17 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         if api_base is None:
             api_base = get_secret_str("DEEPGRAM_API_BASE") or "https://api.deepgram.com/v1"
 
-        # Build query parameters including the model
-        all_query_params: Final = {"model": model}
-
-        # Add filtered optional parameters
-        additional_params: Final = self._build_query_params(optional_params, model)
-        all_query_params.update(additional_params)
+        all_query_params: Final = {
+            "model": model,
+            **self._build_query_params(optional_params, model, parse_qs(urlsplit(api_base).query).keys()),
+        }
 
         # Construct URL with proper query string encoding
         base_url: Final = join_api_base(api_base, "listen")
@@ -224,7 +224,7 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
 
         return url
 
-    def _format_param_value(self, value) -> str:
+    def _format_param_value(self, value: object) -> str:
         """
         Formats a parameter value for use in query string.
 
@@ -238,41 +238,46 @@ class DeepgramAudioTranscriptionConfig(BaseAudioTranscriptionConfig):
             return str(value).lower()
         return str(value)
 
-    def _build_query_params(self, optional_params: dict, model: str) -> dict:
+    def _build_query_params(
+        self, optional_params: Mapping[str, object], model: str, api_base_query_keys: Collection[str] = ()
+    ) -> dict[str, str]:
         """
         Builds a dictionary of query parameters from optional_params.
 
         Args:
             optional_params: Dictionary of optional parameters
             model: Model name
+            api_base_query_keys: Query parameters the api_base already sets
 
         Returns:
             Dictionary of filtered and formatted query parameters
         """
-        query_params: Final = {}
+        openai_params: Final = self.get_supported_openai_params(model)
+        forwarded_openai_params: Final = {
+            key: optional_params[key]
+            for key in openai_params
+            if key not in api_base_query_keys and optional_params.get(key) not in (None, "")
+        }
         provider_specific_params: Final = self.get_provider_specific_params(
             optional_params=optional_params,
             model=model,
-            openai_params=self.get_supported_openai_params(model),
+            openai_params=openai_params,
         )
-
-        for key, value in provider_specific_params.items():
-            # Format and add the parameter
-            formatted_value = self._format_param_value(value)
-            query_params[key] = formatted_value
-
-        return query_params
+        return {
+            key: self._format_param_value(value)
+            for key, value in {**forwarded_openai_params, **provider_specific_params}.items()
+        }
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
-    ) -> dict:
+    ) -> dict[str, str]:
         api_key = api_key or get_secret_str("DEEPGRAM_API_KEY")
         return {
             "Authorization": f"Token {api_key}",

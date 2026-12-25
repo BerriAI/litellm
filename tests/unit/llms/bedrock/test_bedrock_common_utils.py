@@ -1,32 +1,41 @@
-import asyncio, importlib, json, litellm, pytest
+import asyncio, importlib, json, litellm, pytest, re
 import respx
 from httpx import Response
+from pathlib import Path
 from typing import Final
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 
 from litellm.llms.bedrock.common_utils import (
+    bedrock_converse_resolves_tool_schema_defs,
     AmazonBedrockGlobalConfig,
     BedrockModelInfo,
     NativeOutputFallback,
-    bedrock_native_output_is_opt_in,
+    _bedrock_native_output_flag,
+    _warn_deprecated_bedrock_native_output_model_info,
+    bedrock_capability_model,
+    bedrock_refuses_logit_bias,
     bedrock_strict_tools_fallback,
+    bedrock_batch_record_takes_native_output,
+    bedrock_chat_uses_native_structured_output,
     bedrock_model_name_without_provider,
     deployment_model_info,
     extract_model_name_from_bedrock_arn,
     for_bedrock_json_tool_retry,
     get_bedrock_base_model,
     get_bedrock_cross_region_inference_regions,
+    invoke_takes_openai_chat_body,
     is_bedrock_native_output_rejection,
+    normalize_json_schema_custom_types_to_object,
     strip_bedrock_routing_prefix,
     strip_bedrock_throughput_suffix,
-    without_bedrock_native_output_opt_in,
 )
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from litellm import completion
 from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
+from litellm.utils import bedrock_native_output_default
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 # --------------------------------------------------------------------------- #
 # get_bedrock_response_stream_shape lazy-load tests                           #
@@ -377,57 +386,8 @@ def test_model_has_route_prefix_exercises_both_branches():
     assert BedrockModelInfo._model_has_route_prefix("bedrock_mantle/openai.gpt-5.5", "mantle/") is False
 
 
-@pytest.mark.parametrize(
-    "route_method, token",
-    [
-        (BedrockModelInfo._explicit_converse_route, "converse"),
-        (BedrockModelInfo._explicit_converse_like_route, "converse_like"),
-        (BedrockModelInfo._explicit_invoke_route, "invoke"),
-        (BedrockModelInfo._explicit_async_invoke_route, "async_invoke"),
-        (BedrockModelInfo._explicit_agent_route, "agent"),
-        (BedrockModelInfo._explicit_agentcore_route, "agentcore"),
-        (BedrockModelInfo._explicit_claude_platform_route, "claude_platform"),
-        (BedrockModelInfo._explicit_openai_route, "openai"),
-    ],
-    ids=[
-        "converse",
-        "converse_like",
-        "invoke",
-        "async_invoke",
-        "agent",
-        "agentcore",
-        "claude_platform",
-        "openai",
-    ],
-)
-def test_explicit_route_helpers_match_token_only_as_path_segment(route_method, token):
-    """Each migrated ``_explicit_*_route`` matches its token only as a path segment.
-
-    A leading segment (start of the id or right after a ``/``) matches; the token
-    glued onto a preceding segment does not. Reverting any method to the old
-    ``"<token>/" in model`` substring check makes the non-segment case return True
-    and fails this test.
-    """
-    # leading-segment forms match
-    assert route_method(f"{token}/some-model") is True
-    assert route_method(f"bedrock/{token}/some-model") is True
-    # the token only as a non-segment substring must not match
-    assert route_method(f"x{token}/y") is False
 
 
-def test_explicit_invoke_route_does_not_match_async_invoke():
-    """``invoke/`` must not substring-match ``async_invoke/`` models.
-
-    This is the concrete improvement of the segment-boundary migration: the old
-    ``"invoke/" in model`` check wrongly classified async-invoke models as the
-    invoke route.
-    """
-    async_invoke_model = "async_invoke/twelvelabs.marengo-embed-2-7-v1:0"
-    assert BedrockModelInfo._explicit_invoke_route(async_invoke_model) is False
-    assert BedrockModelInfo._explicit_invoke_route(f"bedrock/{async_invoke_model}") is False
-    # ...while async_invoke/ is still detected as its own route.
-    assert BedrockModelInfo._explicit_async_invoke_route(async_invoke_model) is True
-    assert BedrockModelInfo._explicit_async_invoke_route(f"bedrock/{async_invoke_model}") is True
 
 
 def test_capability_lookups_fall_back_to_base_model_when_regional_entry_lacks_field(monkeypatch):
@@ -456,6 +416,33 @@ def test_capability_lookups_fall_back_to_base_model_when_regional_entry_lacks_fi
 
     assert supports_bedrock_prompt_cache_ttl(regional) is True
     assert bedrock_converse_supports_parallel_tool_use_config(regional) is True
+
+
+@pytest.mark.parametrize(
+    ("model", "entry_key", "flag", "expected"),
+    [
+        ("us.amazon.nova-defs-test", "us.amazon.nova-defs-test", True, True),
+        ("us.anthropic.claude-defs-test", "us.anthropic.claude-defs-test", False, False),
+        ("eu.amazon.nova-defs-test", "amazon.nova-defs-test", True, True),
+    ],
+)
+def test_bedrock_converse_resolves_tool_schema_defs_reads_the_cost_map_flag_before_the_name(
+    monkeypatch: pytest.MonkeyPatch, model: str, entry_key: str, flag: bool, expected: bool
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, entry_key, {"litellm_provider": "bedrock_converse", "supports_tool_schema_defs": flag}
+    )
+
+    assert bedrock_converse_resolves_tool_schema_defs(model) is expected
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"), [("ca.anthropic.claude-unlisted-test", True), ("ca.amazon.nova-unlisted-test", False)]
+)
+def test_bedrock_converse_resolves_tool_schema_defs_falls_back_to_the_name_for_an_unlisted_model(
+    model: str, expected: bool
+) -> None:
+    assert bedrock_converse_resolves_tool_schema_defs(model) is expected
 
 
 def test_deprecated_is_claude_4_5_on_bedrock_warns_and_matches_new_name(monkeypatch):
@@ -1522,7 +1509,14 @@ def test_unmapped_model_of_family_with_invoke_handler_still_routes_to_invoke():
         (
             "bedrock/mistral.mistral-99-unmapped-v1:0",
             b"/model/mistral.mistral-99-unmapped-v1:0/invoke",
-            {"outputs": [{"text": "ok", "stop_reason": "stop"}]},
+            {
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "mistral.mistral-99-unmapped-v1:0",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
         ),
     ],
 )
@@ -1921,9 +1915,6 @@ class TestBedrockModelInfoWrappers:
         for model in test_cases:
             assert BedrockModelInfo.get_base_model(model) == get_bedrock_base_model(model)
 
-    def test_extract_model_name_from_arn_matches_standalone(self):
-        arn = "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/my-model"
-        assert BedrockModelInfo.extract_model_name_from_arn(arn) == extract_model_name_from_bedrock_arn(arn)
 
     def test_get_non_litellm_routing_model_name_matches_standalone(self):
         model = "bedrock/converse/claude-3"
@@ -2031,32 +2022,6 @@ class TestBedrockGovCloudSupport:
 
         base_model = BedrockModelInfo.get_base_model("bedrock/us-gov-west-1/meta.llama3-8b-instruct-v1:0")
         assert base_model == "meta.llama3-8b-instruct-v1:0"
-
-    @patch("litellm.llms.bedrock.common_utils.init_bedrock_client")
-    def test_govcloud_client_initialization(self, mock_init_client):
-        """Test that Bedrock client can be initialized with GovCloud regions"""
-        mock_client = Mock()
-        mock_init_client.return_value = mock_client
-
-        # Test that init_bedrock_client accepts GovCloud regions
-        from litellm.llms.bedrock.common_utils import init_bedrock_client
-
-        # This should not raise an error
-        client = init_bedrock_client(
-            region_name="us-gov-east-1",
-            aws_access_key_id=None,
-            aws_secret_access_key=None,
-            aws_region_name="us-gov-east-1",
-            aws_bedrock_runtime_endpoint=None,
-            aws_session_name=None,
-            aws_profile_name=None,
-            aws_role_name=None,
-            aws_web_identity_token=None,
-            extra_headers=None,
-            timeout=None,
-        )
-
-        assert mock_init_client.called
 
     def test_govcloud_model_in_bedrock_models_list(self):
         """Test that GovCloud models are NOT included in bedrock_models list (they are pricing-only)"""
@@ -2561,6 +2526,8 @@ def test_bedrock_capability_model_reads_base_model_only_for_application_profile_
 _FORMAT_REJECTION: Final = (
     "The model returned the following errors: output_config.format: Extra inputs are not permitted"
 )
+# Bedrock Converse answered this for anthropic.claude-opus-4-1 with outputConfig set, seen live 2026-12-16
+_CONFIG_REJECTION: Final = "The model returned the following errors: output_config: Extra inputs are not permitted"
 _COMPILE_REJECTION: Final = (
     "The model returned the following errors: compilation exceeded limits: Schema is too complex."
 )
@@ -2579,9 +2546,14 @@ _SCHEMA_PATTERN_REJECTION: Final = (
     ("status_code", "error_text", "expected"),
     [
         (400, f'{{"message":"{_FORMAT_REJECTION}"}}', True),
+        (400, f'{{"message":"{_CONFIG_REJECTION}"}}', True),
         (400, f'{{"message":"{_COMPILE_REJECTION}"}}', True),
         (400, _GRAMMAR_REJECTION, True),
         (400, f'{{"message":"{_SCHEMA_PATTERN_REJECTION}"}}', True),
+        (400, '{"message":"This model doesn\'t support the outputConfig field."}', True),
+        (400, '{"message":"\'claude-opus-4-1-20250805\' does not support output format."}', True),
+        (400, '{"message":"messages.2.output_config: Extra inputs are not permitted"}', False),
+        (400, '{"message":"messages.0.output_config.format: Extra inputs are not permitted"}', False),
         (400, "Malformed input request: #: extraneous key [output_config] is not permitted", False),
         (400, "The model returned the following errors: messages.0.content: Field required", False),
         (500, _FORMAT_REJECTION, False),
@@ -2589,9 +2561,14 @@ _SCHEMA_PATTERN_REJECTION: Final = (
     ],
     ids=[
         "format_not_permitted",
+        "config_not_permitted",
         "schema_too_complex",
         "compiled_grammar_too_large",
         "schema_pattern_too_complex",
+        "converse_model_without_output_config",
+        "invoke_model_without_output_format",
+        "per_message_output_config",
+        "per_message_output_config_format",
         "other_key_not_permitted",
         "other_400",
         "500",
@@ -2605,48 +2582,130 @@ def test_is_bedrock_native_output_rejection_matches_only_the_400s_that_reject_na
 
 
 @pytest.mark.parametrize(
-    ("model", "model_info", "expected"),
+    ("model", "model_info", "expected", "custom_llm_provider", "expected_native"),
     [
-        ("us.anthropic.claude-opus-4-8", None, False),
-        ("global.anthropic.claude-sonnet-5", None, False),
-        ("us-gov.anthropic.claude-opus-4-8", None, False),
-        ("us.anthropic.claude-opus-4-8", {"supports_bedrock_native_structured_output": False}, False),
-        ("us.anthropic.claude-opus-5-5", {"supports_bedrock_native_structured_output": True}, False),
-        ("us.anthropic.claude-sonnet-4-6", {"supports_bedrock_native_structured_output": True}, False),
+        ("us.anthropic.claude-opus-4-8", None, True, "bedrock", True),
+        ("global.anthropic.claude-sonnet-5", None, True, "bedrock", True),
+        ("us-gov.anthropic.claude-opus-4-8", None, True, "bedrock", True),
+        ("us-gov.anthropic.claude-opus-5-5", None, True, "bedrock", True),
+        ("us.anthropic.claude-opus-4-8", {"supports_native_structured_output": False}, False, "bedrock", False),
+        ("us.anthropic.claude-opus-4-8", {"supports_bedrock_native_structured_output": False}, False, "bedrock", False),
+        ("us.anthropic.claude-4-5", {"supports_bedrock_native_structured_output": True}, True, "bedrock", True),
+        ("anthropic.claude-opus-5", None, True, "bedrock_converse", True),
+        ("anthropic.claude-opus-5", {"supports_native_structured_output": False}, False, "bedrock_converse", False),
     ],
-    ids=["opus_4_8", "sonnet_5", "govcloud_opus_4_8", "deployment_opt_out", "deployment_opt_in", "native_model"],
+    ids=[
+        "default_model",
+        "default_global_model",
+        "default_govcloud_model",
+        "default_govcloud_opus_5_5",
+        "deployment_opt_out",
+        "deprecated_opt_out",
+        "deprecated_opt_in_honored",
+        "default_bare_model",
+        "bare_model_deployment_opt_out",
+    ],
 )
-def test_bedrock_native_output_is_opt_in_only_where_the_opt_in_key_turns_native_output_on(
-    local_model_cost_map, model, model_info, expected
-):
-    assert bedrock_native_output_is_opt_in(model, model_info=model_info) is expected
+def test_bedrock_native_output_uses_map_defaults_and_deployment_overrides(
+    local_model_cost_map: None,
+    model: str,
+    model_info: dict[str, object] | None,
+    expected: bool | None,
+    custom_llm_provider: str,
+    expected_native: bool,
+) -> None:
+    assert _bedrock_native_output_flag(model, custom_llm_provider, model_info) is expected
+    assert bedrock_chat_uses_native_structured_output(model, custom_llm_provider, model_info) is expected_native
 
 
-def test_without_bedrock_native_output_opt_in_turns_the_opt_in_off_and_keeps_the_deployment(local_model_cost_map):
-    litellm_params: Final = {"api_base": "https://bedrock.example", "model_info": {"id": "deployment-1"}}
-
-    turned_off: Final = without_bedrock_native_output_opt_in(litellm_params)
-
-    assert not bedrock_native_output_is_opt_in(
-        "us.anthropic.claude-opus-4-8", model_info=deployment_model_info(turned_off)
+def test_a_model_without_a_native_output_flag_that_cannot_force_a_tool_still_goes_native(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model: Final = "anthropic.claude-unforceable-test"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {"litellm_provider": "bedrock_converse", "mode": "chat", "supports_forced_tool_use": False},
     )
-    assert turned_off["api_base"] == "https://bedrock.example"
-    assert deployment_model_info(turned_off) == {
-        "id": "deployment-1",
-        "supports_bedrock_native_structured_output": False,
-    }
-    assert litellm_params["model_info"] == {"id": "deployment-1"}
 
-    native_default: Final = without_bedrock_native_output_opt_in(
-        {"model_info": {"supports_native_structured_output": True}}
-    )
-    assert deployment_model_info(native_default) == {
-        "supports_native_structured_output": True,
-        "supports_bedrock_native_structured_output": False,
-    }
+    assert _bedrock_native_output_flag(model, "bedrock_converse", None) is None
+    assert bedrock_chat_uses_native_structured_output(model, "bedrock_converse", None) is True
 
 
-def test_for_bedrock_json_tool_retry_disables_both_native_output_flags(local_model_cost_map: None) -> None:
+@pytest.mark.parametrize(
+    ("row", "native"),
+    [
+        (
+            {
+                "bedrock_supports_native_structured_output_by_default_v2": True,
+                "supports_bedrock_native_structured_output": False,
+            },
+            False,
+        ),
+        ({"supports_bedrock_native_structured_output": True}, True),
+        ({"supports_bedrock_native_structured_output": False, "supports_forced_tool_use": False}, False),
+    ],
+    ids=["map-opt-out-beats-the-default", "map-opt-in-without-a-default", "map-opt-out-beats-the-unforceable-tool"],
+)
+def test_a_registered_model_row_turns_native_output_on_or_off_for_chat(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch, row: dict[str, object], native: bool
+) -> None:
+    model: Final = "anthropic.claude-registered-test"
+    monkeypatch.setitem(litellm.model_cost, model, {"litellm_provider": "bedrock_converse", "mode": "chat", **row})
+
+    assert bedrock_chat_uses_native_structured_output(model, "bedrock_converse", None) is native
+
+
+_COMMERCIAL_PROFILE_PREFIXES: Final = ("us.", "eu.", "apac.", "au.", "jp.", "global.", "ca.", "in.")
+
+
+def _bare_claude_ids_and_their_commercial_profiles() -> Iterator[tuple[str, str]]:
+    for bare in tuple(litellm.model_cost):
+        if not bare.startswith("anthropic.claude"):
+            continue
+        profiles: Final = (f"{prefix}{bare}" for prefix in _COMMERCIAL_PROFILE_PREFIXES)
+        yield from ((bare, profile) for profile in profiles if profile in litellm.model_cost)
+
+
+def test_a_deployment_whose_base_model_is_a_bare_claude_id_takes_the_output_path_of_its_profiles(
+    local_model_cost_map: None,
+) -> None:
+    arn: Final = "arn:aws:bedrock:us-east-1:111122223333:application-inference-profile/abc123"
+    pairs: Final = tuple(_bare_claude_ids_and_their_commercial_profiles())
+
+    def goes_native(model: str) -> bool:
+        return bedrock_chat_uses_native_structured_output(model, "bedrock_converse", None)
+
+    assert pairs
+    assert [
+        (bare, profile)
+        for bare, profile in pairs
+        if goes_native(bedrock_capability_model(arn, bare)) != goes_native(profile)
+    ] == []
+
+
+@pytest.mark.parametrize(
+    ("model", "deprecated_flag", "expected"),
+    [
+        ("us.anthropic.claude-opus-4-8", False, False),
+        ("us.anthropic.claude-4-5", True, True),
+    ],
+    ids=["opt-out", "opt-in"],
+)
+def test_deprecated_native_output_model_info_warns_once(
+    local_model_cost_map: None, model: str, deprecated_flag: bool, expected: bool
+) -> None:
+    _warn_deprecated_bedrock_native_output_model_info.cache_clear()
+    model_info: Final = {"supports_bedrock_native_structured_output": deprecated_flag}
+    with patch("litellm.llms.bedrock.common_utils.verbose_logger.warning") as warning:
+        assert _bedrock_native_output_flag(model, "bedrock", model_info) is expected
+        assert _bedrock_native_output_flag(model, "bedrock", model_info) is expected
+    assert warning.call_count == 1
+    assert "supports_native_structured_output" in warning.call_args.args[0]
+    _warn_deprecated_bedrock_native_output_model_info.cache_clear()
+
+
+def test_for_bedrock_json_tool_retry_disables_only_the_new_native_output_flag(local_model_cost_map: None) -> None:
     litellm_params: Final = {
         "model_info": {
             "id": "deployment-1",
@@ -2660,13 +2719,109 @@ def test_for_bedrock_json_tool_retry_disables_both_native_output_flags(local_mod
     assert deployment_model_info(retry_params) == {
         "id": "deployment-1",
         "supports_native_structured_output": False,
-        "supports_bedrock_native_structured_output": False,
+        "supports_bedrock_native_structured_output": True,
     }
     assert litellm_params["model_info"] == {
         "id": "deployment-1",
         "supports_native_structured_output": True,
         "supports_bedrock_native_structured_output": True,
     }
+
+
+def test_bedrock_claude_model_maps_preserve_legacy_flags_and_match(local_model_cost_map: None) -> None:
+    root: Final = Path(__file__).parents[4]
+    model_maps: Final = tuple(
+        json.loads(path.read_text())
+        for path in (
+            root / "model_prices_and_context_window.json",
+            root / "litellm" / "model_prices_and_context_window_backup.json",
+        )
+    )
+    providers: Final = frozenset({"bedrock", "bedrock_converse", "bedrock_mantle"})
+    row_sets: Final = tuple(
+        {
+            key: value
+            for key, value in model_map.items()
+            if isinstance(value, dict) and "claude" in key.lower() and value.get("litellm_provider") in providers
+        }
+        for model_map in model_maps
+    )
+    assert set(row_sets[0]) == set(row_sets[1])
+
+    for key, row in row_sets[0].items():
+        backup_row: Final = row_sets[1][key]
+        for flag in (
+            "supports_native_structured_output",
+            "supports_bedrock_native_structured_output",
+            "supports_bedrock_native_structured_output_by_default",
+            "bedrock_supports_native_structured_output_by_default_v2",
+        ):
+            assert row.get(flag) == backup_row.get(flag), key
+        legacy_flag: Final = row.get("supports_bedrock_native_structured_output")
+        if isinstance(legacy_flag, bool):
+            assert bedrock_native_output_default(row) is legacy_flag, key
+
+
+_CROSS_REGION_PROFILE_KEY: Final = re.compile(r"[a-z]+\.(anthropic\.claude-.+)")
+_MODEL_MAP: Final = TypeAdapter(dict[str, Mapping[str, object]])
+
+
+def _profile_and_bare_keys(model_map: Mapping[str, Mapping[str, object]]) -> Iterator[tuple[str, str]]:
+    return ((key, profile.group(1)) for key in model_map if (profile := _CROSS_REGION_PROFILE_KEY.fullmatch(key)))
+
+
+def _bare_row_defaults_to_native_output(model_map: Mapping[str, Mapping[str, object]], bare_key: str) -> bool:
+    bare_row: Final = model_map.get(bare_key)
+    return bare_row is None or bedrock_native_output_default(bare_row) is True
+
+
+def test_bare_bedrock_claude_rows_default_to_native_output_when_their_profiles_do() -> None:
+    model_map: Final = _MODEL_MAP.validate_json(
+        (Path(__file__).parents[4] / "model_prices_and_context_window.json").read_text()
+    )
+    disagreeing: Final = tuple(
+        (bare_key, profile_key)
+        for profile_key, bare_key in _profile_and_bare_keys(model_map)
+        if bedrock_native_output_default(model_map[profile_key]) is True
+        and not _bare_row_defaults_to_native_output(model_map, bare_key)
+    )
+    assert disagreeing == ()
+
+
+def _native_output_default_only_in_the_bedrock_config(provider: str) -> dict[str, object]:
+    return {
+        "litellm_provider": provider,
+        "mode": "chat",
+        "supports_native_structured_output": False,
+        "bedrock_provider_config": {"supports_native_structured_output_by_default": True},
+    }
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_bedrock_batch_takes_native_output_when_the_row_sets_it_only_in_its_bedrock_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "us.anthropic.claude-native-default-in-config"
+    monkeypatch.setitem(litellm.model_cost, model, _native_output_default_only_in_the_bedrock_config("bedrock_converse"))
+    response_format: Final = {
+        "type": "json_schema",
+        "json_schema": {"name": "out", "schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+    }
+
+    assert bedrock_batch_record_takes_native_output(model, response_format) is True
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_mantle_chat_takes_native_output_when_the_row_sets_it_only_in_its_bedrock_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "bedrock_mantle/anthropic.claude-native-default-in-config",
+        _native_output_default_only_in_the_bedrock_config("bedrock_mantle"),
+    )
+
+    assert _bedrock_native_output_flag("anthropic.claude-native-default-in-config", "bedrock_mantle", None) is True
 
 
 def test_bedrock_response_stream_shape_is_unavailable_when_botocore_describes_the_service_as_a_list():
@@ -2727,8 +2882,9 @@ def test_bedrock_strict_tools_fallback_drops_only_strict_and_keeps_everything_el
         {"maxTokens": 16},
         {"tools": [{"type": "function", "function": {"name": "plain", "parameters": {}}}]},
         {"tools": [{"toolSpec": {"name": "spec", "inputSchema": {"json": {}}}}]},
+        {"maxTokens": 16, "extra_body": {"tools": None}},
     ],
-    ids=["no_tools", "no_strict_tool", "no_strict_tool_spec"],
+    ids=["no_tools", "no_strict_tool", "no_strict_tool_spec", "null_extra_body_tools"],
 )
 def test_bedrock_strict_tools_fallback_is_none_without_a_strict_tool(optional_params: dict[str, object]) -> None:
     assert bedrock_strict_tools_fallback("us.anthropic.claude-sonnet-4-6", optional_params, {}) is None
@@ -2762,3 +2918,75 @@ def test_bedrock_strict_tools_fallback_retries_only_when_the_request_sent_strict
     fallback: Final = bedrock_strict_tools_fallback(model, {"tools": tools}, litellm_params)
 
     assert (fallback is not None) == sent_strict
+
+
+def test_normalize_json_schema_custom_types_to_object_reaches_subschemas_under_defs():
+    def tool_schema(custom_type: str) -> dict[str, object]:
+        return {
+            "type": custom_type,
+            "properties": {"args": {"type": "array", "items": {"type": custom_type}}},
+            "additionalProperties": {"type": custom_type},
+            "anyOf": [{"type": custom_type}, {"type": "string"}],
+        }
+
+    schema: Final = {
+        "type": "custom",
+        "properties": {"tool": {"$ref": "#/$defs/Tool"}},
+        "$defs": {"Tool": tool_schema("custom")},
+    }
+
+    normalize_json_schema_custom_types_to_object(schema)
+
+    assert schema == {
+        "type": "object",
+        "properties": {"tool": {"$ref": "#/$defs/Tool"}},
+        "$defs": {"Tool": tool_schema("object")},
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "model_cost", "expected"),
+    [
+        ("invoke/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"bedrock_invoke_takes_openai_chat_body": False}}, False),
+        (
+            "invoke/mistral.mistral-7b-instruct-v9:0",
+            {"mistral.mistral-7b-instruct-v9:0": {"bedrock_invoke_takes_openai_chat_body": True}},
+            True,
+        ),
+        ("invoke/meta.llama9", {"bedrock/invoke/meta.llama9": {"bedrock_invoke_takes_openai_chat_body": True}}, True),
+        (
+            "invoke/us.anthropic.claude-sonnet-9",
+            {"anthropic.claude-sonnet-9": {"bedrock_invoke_takes_openai_chat_body": True}},
+            False,
+        ),
+        ("invoke/us.qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"mode": "chat"}}, True),
+        ("invoke/qwen.qwen9-unlisted", {}, True),
+        ("invoke/mistral.mistral-7b-instruct-v9:0", {}, False),
+        ("invoke/meta.llama9", {}, False),
+    ],
+)
+def test_invoke_chat_body_reads_the_cost_map_flag_before_the_model_name(
+    model: str, model_cost: dict[str, dict[str, object]], expected: bool
+) -> None:
+    assert invoke_takes_openai_chat_body(model, model_cost.get) is expected
+
+
+@pytest.mark.parametrize(
+    ("model", "model_cost", "expected"),
+    [
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"supports_logit_bias": False}}, True),
+        (
+            "chat_completions/us.mistral.mistral-large-9",
+            {"mistral.mistral-large-9": {"supports_logit_bias": False}},
+            True,
+        ),
+        ("eu-west-2/qwen.qwen9-unlisted", {"bedrock/eu-west-2/qwen.qwen9-unlisted": {"supports_logit_bias": False}}, True),
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"supports_logit_bias": True}}, False),
+        ("chat_completions/qwen.qwen9-unlisted", {"qwen.qwen9-unlisted": {"mode": "chat"}}, False),
+        ("chat_completions/qwen.qwen3-32b-v1:0", {}, False),
+    ],
+)
+def test_logit_bias_refusal_follows_the_cost_map_flag_not_the_model_name(
+    model: str, model_cost: dict[str, dict[str, object]], expected: bool
+) -> None:
+    assert bedrock_refuses_logit_bias(model, model_cost.get) is expected

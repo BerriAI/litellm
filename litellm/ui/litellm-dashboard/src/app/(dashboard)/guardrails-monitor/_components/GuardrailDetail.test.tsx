@@ -16,7 +16,18 @@ vi.mock("@/components/networking", () => ({
 }));
 
 vi.mock("@/components/GuardrailsMonitor/LogViewer", () => ({
-  LogViewer: ({ guardrailName }: { guardrailName: string }) => <div data-testid="log-viewer">{guardrailName}</div>,
+  LogViewer: ({
+    guardrailName,
+    pagination,
+  }: {
+    guardrailName: string;
+    pagination?: { page: number; onPageChange: (page: number) => void };
+  }) => (
+    <div data-testid="log-viewer">
+      {guardrailName}
+      {pagination && <button onClick={() => pagination.onPageChange(pagination.page + 1)}>Next logs page</button>}
+    </div>
+  ),
 }));
 
 vi.mock("./EvaluationSettingsModal", () => ({
@@ -99,6 +110,22 @@ describe("GuardrailDetail", () => {
       "test-token",
       expect.objectContaining({ guardrailId: "pii-detector", startDate: "2026-07-01", endDate: "2026-07-24" }),
     );
+  });
+
+  it("should request the first page of logs for a new date range, even after paging", async () => {
+    const user = userEvent.setup();
+    const lastLogsRequest = () => mockGetGuardrailsUsageLogs.mock.lastCall?.[1];
+    const { rerender } = renderDetail();
+    await waitFor(() => expect(lastLogsRequest()).toMatchObject({ page: 1, startDate: "2026-07-01" }));
+
+    rerender(<GuardrailDetail {...defaultProps} startDate="2026-06-01" />);
+    await waitFor(() => expect(lastLogsRequest()).toMatchObject({ page: 1, startDate: "2026-06-01" }));
+
+    await user.click(screen.getByRole("button", { name: "Next logs page" }));
+    await waitFor(() => expect(lastLogsRequest()).toMatchObject({ page: 2, startDate: "2026-06-01" }));
+
+    rerender(<GuardrailDetail {...defaultProps} startDate="2026-05-01" />);
+    await waitFor(() => expect(lastLogsRequest()).toMatchObject({ page: 1, startDate: "2026-05-01" }));
   });
 
   it("should show the guardrail name, description, provider and capitalised status", async () => {

@@ -5,6 +5,7 @@ import pytest
 
 import litellm
 from litellm.litellm_core_utils.fallback_generalizations import get_fallback_generalization_rules
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.model_cost_table import changed_in_place
 from litellm.rust_bridge.host.model_capabilities import anthropic_model_capabilities, model_cost_document
 
@@ -89,6 +90,30 @@ def test_capability_source_observes_runtime_registration_changes(monkeypatch: py
 def test_default_thinking_capability_is_projected(model: str, expected: bool) -> None:
     capabilities: Final = anthropic_model_capabilities(model, "anthropic")
     assert capabilities["thinking_on_by_default"] is expected
+
+
+@pytest.mark.parametrize("supports_reasoning", [False, True])
+def test_known_non_reasoning_is_projected_from_a_registered_row(
+    monkeypatch: pytest.MonkeyPatch, supports_reasoning: bool
+) -> None:
+    model: Final = "claude-test-known-non-reasoning"
+    _flag_model(monkeypatch, model, supports_reasoning=supports_reasoning)
+
+    assert anthropic_model_capabilities(model, "anthropic")["known_non_reasoning"] is not supports_reasoning
+
+
+def test_a_catalog_row_without_reasoning_is_known_non_reasoning() -> None:
+    model: Final = next(
+        name
+        for name, row in GetModelCostMap.loaded_model_cost_map().items()
+        if row.get("litellm_provider") == "deepseek" and row.get("supports_reasoning") is not True
+    )
+
+    assert anthropic_model_capabilities(model, "deepseek")["known_non_reasoning"] is True
+
+
+def test_an_unmapped_model_is_not_known_non_reasoning() -> None:
+    assert anthropic_model_capabilities("anthropic/not-a-real-model", None)["known_non_reasoning"] is False
 
 
 def test_capabilities_are_probed_once_per_model_map_state(monkeypatch: pytest.MonkeyPatch) -> None:

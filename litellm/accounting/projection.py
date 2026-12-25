@@ -10,16 +10,18 @@ from pydantic import TypeAdapter, ValidationError
 from litellm.constants import (
     BILLED_RETRY_ATTEMPT_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    JWT_SESSION_KEY_PREFIX,
     MODEL_INSIGHTS_DEFAULT_TASK,
     MODEL_INSIGHTS_TASK_TAG_PREFIX,
 )
-from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import GuardrailCostByUnitEntry
+from litellm.cost.shared.guardrail_cost import GuardrailCostByUnitEntry
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
 from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, daily_spend_entity_ids
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
 from litellm.proxy.db.model_usage_rollup import date_from_start_time, utc_date_from_start_time
-from litellm.proxy.route_llm_request import ROUTE_ENDPOINT_MAPPING
+from litellm.proxy.route_llm_request import spend_endpoint
 from litellm.proxy.spend_tracking.compression_savings import extract_compression_saved_tokens
+from litellm.proxy.spend_tracking.customer_cache_cost import recorded_customer_cache_cost
 from litellm.proxy.spend_tracking.savings import extract_cache_creation_tokens, extract_cache_read_tokens
 from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
 
@@ -97,8 +99,10 @@ def _entity_contributions(row: Mapping[str, object], metadata: Mapping[str, obje
     spend: Final = _number(row.get("spend"))
     entities: Final = _fields(metadata.get("accounting_entities"))
     customer: Final = _customer_ids(metadata)
+    api_key: Final = entities.get("api_key")
+    names_no_key_row: Final = isinstance(api_key, str) and api_key.startswith(f"{JWT_SESSION_KEY_PREFIX}-")
     identities: Final = (
-        ("LiteLLM_VerificationToken", "token", entities.get("api_key")),
+        ("LiteLLM_VerificationToken", "token", None if names_no_key_row else api_key),
         ("LiteLLM_UserTable", "user_id", entities.get("user")),
         ("LiteLLM_UserTable", "user_id", entities.get("proxy_budget_name")),
         ("LiteLLM_TeamTable", "team_id", entities.get("team_id")),
@@ -118,8 +122,61 @@ def _entity_contributions(row: Mapping[str, object], metadata: Mapping[str, obje
             if isinstance(identity, str)
         ),
         *(_spend("LiteLLM_TagTable", (("tag_name", tag),), spend) for tag in _tags(row) if tag),
-        *(_spend("LiteLLM_ModelAccessGroupBudgetTable", (("access_group_name", group),), spend) for group in groups),
+        *(
+            _spend(
+                "LiteLLM_ModelAccessGroupBudgetTable",
+                (("access_group_name", group),),
+                spend,
+            )
+            for group in groups
+        ),
         *_membership_contributions(entities, spend),
+        *_app_contributions(entities, customer, spend),
+    )
+
+
+def _app_contributions(
+    entities: Mapping[str, object],
+    customer: Mapping[str, str | None],
+    spend: float,
+) -> tuple[Contribution, ...]:
+    return (
+        *_app_scope_contributions(
+            entities.get("app_id"),
+            "app_id",
+            "LiteLLM_AppTable",
+            (
+                ("LiteLLM_AppCustomerOrgTable", "customer_org_id", customer["customer_org_id"]),
+                ("LiteLLM_AppCustomerMemberTable", "customer_member_id", customer["customer_member_id"]),
+            ),
+            spend,
+        ),
+        *_app_scope_contributions(
+            entities.get("app_group_id"),
+            "app_group_id",
+            "LiteLLM_AppGroupTable",
+            (("LiteLLM_AppGroupCustomerOrgTable", "customer_org_id", customer["customer_org_id"]),),
+            spend,
+        ),
+    )
+
+
+def _app_scope_contributions(
+    parent_id: object,
+    parent_column: str,
+    parent_table: str,
+    associations: tuple[tuple[str, str, str | None], ...],
+    spend: float,
+) -> tuple[Contribution, ...]:
+    if not isinstance(parent_id, str) or not parent_id:
+        return ()
+    return (
+        _spend(parent_table, ((parent_column, parent_id),), spend),
+        *(
+            _spend(table, ((parent_column, parent_id), (column, identity)), spend)
+            for table, column, identity in associations
+            if identity is not None
+        ),
     )
 
 
@@ -161,6 +218,7 @@ def _daily_counters(row: Mapping[str, object], metadata: Mapping[str, object]) -
         ("gateway_injected_caching_savings_spend", _number(savings.get("gateway_injected_caching"))),
         ("autorouter_savings_spend", 0.0 if internal else _number(savings.get("autorouter"))),
         ("guardrail_spend", _number(metadata.get("accounting_guardrail_spend"))),
+        ("customer_margin_spend", _number(metadata.get("accounting_customer_margin_spend"))),
         ("total_response_time_ms", _number(duration) if timed else 0),
         ("timed_requests", int(timed)),
     )
@@ -175,7 +233,7 @@ def _daily_contributions(row: Mapping[str, object], metadata: Mapping[str, objec
     ):
         return ()
     counters: Final = _daily_counters(row, metadata)
-    endpoint: Final = ROUTE_ENDPOINT_MAPPING.get(_text(row.get("call_type")))
+    endpoint: Final = spend_endpoint(_text(row.get("call_type")), metadata)
     shared_key: Final = (
         ("date", date),
         ("api_key", _text(row.get("api_key"))),
@@ -192,15 +250,26 @@ def _daily_contributions(row: Mapping[str, object], metadata: Mapping[str, objec
         **row,
         "organization_id": entities.get("organization_id"),
         "customer_org_id": customer["customer_org_id"],
+        **({"app_id": entities["app_id"]} if isinstance(entities.get("app_id"), str) else {}),
+        **({"app_group_id": entities["app_group_id"]} if isinstance(entities.get("app_group_id"), str) else {}),
         **{key: customer[key] or "" for key in ("customer_team_id", "customer_member_id")},
     }
-    return tuple(_daily_rows(daily_row, shared_key, counters))
+    usage: Final = _fields(metadata.get("usage_object"))
+    cache_cost, priced_cache_tokens = recorded_customer_cache_cost(
+        metadata.get("cache_cost_breakdown"), extract_cache_read_tokens(usage), extract_cache_creation_tokens(usage)
+    )
+    return tuple(
+        _daily_rows(
+            daily_row, shared_key, counters, (("cache_cost", cache_cost), ("priced_cache_tokens", priced_cache_tokens))
+        )
+    )
 
 
 def _daily_rows(
     row: Mapping[str, object],
     shared_key: tuple[tuple[str, str], ...],
     counters: tuple[tuple[str, int | float], ...],
+    customer_counters: tuple[tuple[str, int | float], ...],
 ) -> Iterator[Contribution]:
     for entity, table in DAILY_SPEND_TABLES.items():
         customer_date = _utc_date(row) if entity == "customer_member" else None
@@ -216,11 +285,15 @@ def _daily_rows(
                 table.name,
                 (
                     (table.entity_id_column, _text(identity)),
-                    *((column, _text(row.get(column))) for column in table.parent_id_columns),
+                    *(
+                        (column, _text(row.get(column)))
+                        for column in table.parent_id_columns
+                        if column not in ("app_id", "app_group_id") or row.get(column)
+                    ),
                     *daily_key,
                     *((("model_group", _text(row.get("model_group"))),) if table.hashed_identity else ()),
                 ),
-                counters,
+                (*counters, *customer_counters) if entity == "customer_member" else counters,
                 (
                     *(() if table.hashed_identity else model_group),
                     *((("request_id", _text(row.get("request_id"))),) if table.carries_request_id else ()),
@@ -235,7 +308,11 @@ def _window_contributions(row: Mapping[str, object], metadata: Mapping[str, obje
             "LiteLLM_BudgetWindowSpend",
             tuple((column, _text(window[column])) for column in ("entity_type", "entity_id", "window_duration")),
             (("spend", _number(window.get("spend", row.get("spend")))),),
-            (("window_start", _text(window["window_start"])), ("started_at", _text(row.get("startTime")))),
+            (
+                ("window_start", _text(window["window_start"])),
+                ("started_at", _text(row.get("startTime"))),
+                ("reset_at", _text(window.get("reset_at")) or None),
+            ),
         )
         for window in windows
     )

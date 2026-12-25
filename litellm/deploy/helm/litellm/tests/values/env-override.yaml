@@ -1,0 +1,5 @@
+gateway:
+  extraEnvMap:
+    BAR: false
+    OVERRIDE: environment
+    UNSET: null
