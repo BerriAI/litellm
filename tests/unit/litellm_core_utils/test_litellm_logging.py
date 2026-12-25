@@ -1010,6 +1010,36 @@ async def test_the_logged_call_holds_no_userinfo_password_from_the_api_base(
 
 
 @pytest.mark.asyncio
+async def test_a_cache_hit_logs_the_api_base_without_its_userinfo_password(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    recorder: Final = _LoggedCallRecorder()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    respx_mock.post(host="host.test", path="/v1/chat/completions").respond(200, json=_OPENAI_ANSWER)
+
+    async def logged_call() -> StandardLoggingPayload:
+        _ = await litellm.acompletion(
+            model="openai/gpt-5.6",
+            api_base=f"https://user:{_URL_PASSWORD}@host.test/v1",
+            api_key="test-key",
+            messages=[{"role": "user", "content": "hi"}],
+            caching=True,
+        )
+        logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+        return cast(StandardLoggingPayload, logged["standard_logging_object"])
+
+    provider_call: Final = await logged_call()
+    await asyncio.sleep(0.5)
+    payloads: Final = [provider_call, await logged_call()]
+    assert [(payload["cache_hit"] is True, payload["api_base"]) for payload in payloads] == [
+        (False, "https://*****@host.test/v1"),
+        (True, "https://*****@host.test/v1"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_model_info_lookup_reaches_the_api_base_with_its_userinfo_while_the_log_masks_it(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:

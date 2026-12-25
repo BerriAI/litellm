@@ -10637,7 +10637,10 @@ def get_standard_logging_object_payload(
             request_tags=request_tags,
             request_model_access_groups=request_model_access_groups,
             end_user=end_user_id,
-            api_base=StandardLoggingPayloadSetup.strip_trailing_slash(litellm_params.get("api_base", "")) or "",
+            api_base=StandardLoggingPayloadSetup.strip_trailing_slash(
+                mask_api_base_credentials(litellm_params.get("api_base") or "")
+            )
+            or "",
             model_group=_model_group,
             model_id=_model_id,
             requester_ip_address=clean_metadata.get("requester_ip_address", None),
