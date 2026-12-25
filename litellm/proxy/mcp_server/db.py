@@ -38,6 +38,8 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # 
     get_salt_key,
 )
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.proxy.mcp_server.auth_profile_selection import takes_profiles
+from litellm.proxy.mcp_server.auth_profile_store import AccountsRefused, AccountsWrite
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
     credential_binding_matches,
@@ -778,6 +780,29 @@ async def _lock_mcp_server(tx: "_RawStatements", server_id: str) -> None:
     await tx.execute_raw('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id)
 
 
+_KIND_COLUMNS: Final = frozenset({"transport", "auth_type", "spec_path", "is_byok"})
+
+
+class _KindEdit:
+    """A kind edit that sends no accounts, so stored ones must not end up on a kind that can't take them."""
+
+    async def save(self, tx: "PrismaTransaction", row: "prisma_db_models.LiteLLM_MCPServerTable") -> None:
+        if takes_profiles(row.transport, spec_path=row.spec_path, is_byok=row.is_byok, auth_type=row.auth_type):
+            return
+        if await servers_with_accounts(tx, (row.server_id,)):
+            needed: Final = "Remove this server's accounts first, or send additional_auth: [] in the same edit."
+            raise AccountsRefused(status_code=400, detail={"error": needed})
+
+
+async def _save_accounts(
+    accounts: AccountsWrite | _KindEdit | None,
+    tx: "PrismaTransaction",
+    row: "prisma_db_models.LiteLLM_MCPServerTable | None",
+) -> None:
+    if accounts is not None and row is not None:
+        await accounts.save(tx, row)
+
+
 async def _mcp_server_write_if_identifier_free(
     prisma_client: PrismaClient,
     *,
@@ -787,6 +812,7 @@ async def _mcp_server_write_if_identifier_free(
     write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
     lock_server_id: str | None = None,
     validate_binding: bool = False,
+    accounts: AccountsWrite | _KindEdit | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     """Run ``write`` only when no other live row owns ``server_name``/``alias``.
 
@@ -812,6 +838,7 @@ async def _mcp_server_write_if_identifier_free(
             row: Final = await write(tx.litellm_mcpservertable)
             if validate_binding and row is not None and (failure := _stored_binding_failure(row)):
                 raise _RollbackInvalidBinding(failure)
+            await _save_accounts(accounts, tx, row)
             return row
     except _RollbackInvalidBinding as exc:
         return exc.failure
@@ -1194,7 +1221,11 @@ def _stored_binding_failure(row: "prisma_db_models.LiteLLM_MCPServerTable") -> M
 
 
 async def create_mcp_server_if_identifier_free(
-    prisma_client: PrismaClient, data: NewMCPServerRequest, touched_by: str, audit: ServerChange | None = None
+    prisma_client: PrismaClient,
+    data: NewMCPServerRequest,
+    touched_by: str,
+    audit: ServerChange | None = None,
+    accounts: AccountsWrite | None = None,
 ) -> LiteLLM_MCPServerTable | McpServerWriteFailure:
     """Create the row only when no other live server owns ``server_name``/``alias``.
 
@@ -1221,6 +1252,7 @@ async def create_mcp_server_if_identifier_free(
         exclude_server_id=None,
         write=_create,
         validate_binding=True,
+        accounts=accounts,
     )
     if isinstance(written, McpServerWriteFailure):
         return written
@@ -1372,6 +1404,7 @@ async def _update_mcp_server_row(
     stamp_oauth_urls: Callable[[MCPInfo | None, "prisma_db_models.LiteLLM_MCPServerTable"], MCPInfo | None]
     | None = None,
     replaced: "list[prisma_db_models.LiteLLM_MCPServerTable] | None" = None,  # mutable-ok: the write reports back
+    accounts: AccountsWrite | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
     protocol_write: Final = stamp_oauth_urls is not None or bool({"transport", "mcp_info"}.intersection(data_dict))
@@ -1411,13 +1444,15 @@ async def _update_mcp_server_row(
     binding_write: Final = not _BINDING_FLOW_FIELDS.isdisjoint(data_dict)
 
     lock_row: Final = protocol_write or binding_write or replaced is not None
+    judged: Final = accounts or (None if _KIND_COLUMNS.isdisjoint(data_dict) else _KindEdit())
     if not identifier_write and not protocol_write and not binding_write:
-        if expected_updated_at is None and replaced is None:
+        if expected_updated_at is None and replaced is None and judged is None:
             return await _update(_mcp_server_table_actions(prisma_client))
         async with _conditional_write_transaction(prisma_client) as tx:
             if replaced is not None:
                 await _lock_mcp_server(tx, server_id)
             written: Final = await _update(tx.litellm_mcpservertable)
+            await _save_accounts(judged, tx, written)
         if expected_updated_at is None:
             await publish_config_change_for_object_type(MCPServerRepository.table_name)
         return written
@@ -1437,6 +1472,7 @@ async def _update_mcp_server_row(
             write=_update,
             lock_server_id=server_id if lock_row else None,
             validate_binding=binding_write,
+            accounts=judged,
         )
     return await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1446,6 +1482,7 @@ async def _update_mcp_server_row(
         write=_update,
         lock_server_id=server_id if lock_row else None,
         validate_binding=binding_write,
+        accounts=judged,
     )
 
 
@@ -1492,6 +1529,7 @@ async def update_mcp_server(
     *,
     stamp_oauth_urls: bool = False,
     audit: ServerChange | None = None,
+    accounts: AccountsWrite | None = None,
     check: Callable[[LiteLLM_MCPServerTable, LiteLLM_MCPServerTable], None] | None = None,
 ) -> LiteLLM_MCPServerTable | McpServerWriteFailure | None:
     """
@@ -1667,6 +1705,7 @@ async def update_mcp_server(
         expected_updated_at=expected_updated_at,
         stamp_oauth_urls=_stamp_oauth_urls if stamp_oauth_urls else None,
         replaced=None if audit is None else replaced,
+        accounts=accounts,
     )
 
     if isinstance(updated_mcp_server, McpServerWriteFailure):
@@ -2878,11 +2917,16 @@ _SAVED_NAMES: Final = TypeAdapter(tuple[SavedServerNames, ...])
 
 
 async def saved_server_names(prisma_client: PrismaClient, *, leaving_out: str) -> tuple[SavedServerNames, ...]:
-    """Every saved server's names but one's, whatever its approval status, as the primary has them now."""
+    """Every saved server's names but one's, waiting and rejected ones included, as the primary has them now.
+
+    A sign-in draft is left out: it is no saved server, and an add may take its name.
+    """
     query: Final = (
-        'SELECT server_id, alias, server_name, mcp_access_groups FROM "LiteLLM_MCPServerTable" WHERE server_id <> $1'
+        'SELECT server_id, alias, server_name, mcp_access_groups FROM "LiteLLM_MCPServerTable" '
+        "WHERE server_id <> $1 AND approval_status IS DISTINCT FROM $2"
     )
-    return _SAVED_NAMES.validate_python(await query_raw_rows(prisma_client.writer_db, query, leaving_out))
+    rows: Final = await query_raw_rows(prisma_client.writer_db, query, leaving_out, MCPApprovalStatus.draft.value)
+    return _SAVED_NAMES.validate_python(rows)
 
 
 async def mcp_identifier_is_granted(prisma_client: PrismaClient, identifiers: Sequence[str]) -> bool:
