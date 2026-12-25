@@ -35,12 +35,18 @@ _COMPUTER_ACTIONS_20250124: Final = (
 _COMPUTER_ACTIONS_20251124: Final = (*_COMPUTER_ACTIONS_20250124, "zoom")
 
 
-def chat_route_sends_typed_tools_as_functions(provider: str | None, api_base: str | None) -> bool:
-    """On chat completions an ``openai/`` deployment pointed at another server, a gateway in front of Claude say,
-    keeps Anthropic's native types for that server to read, since only OpenAI's own API is known to refuse them."""
+def chat_route_sends_typed_tools_as_functions(
+    provider: str | None, api_base: str | None, model: str | None = None, base_model: str | None = None
+) -> bool:
+    """On chat completions a Claude target keeps Anthropic's native types, and so does an ``openai/`` deployment
+    pointed at another server, a gateway in front of Claude say, unless its ``base_model`` names a model."""
     from litellm.integrations.anthropic_cache_control_hook import targets_openai_api
+    from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 
-    return provider == "azure" or (provider == "openai" and targets_openai_api(api_base))
+    names: Final = tuple(name for name in (model, base_model) if name)
+    if any(map(LiteLLMAnthropicMessagesAdapter.is_claude_target_name, names)):
+        return False
+    return provider == "azure" or (provider == "openai" and (targets_openai_api(api_base) or base_model is not None))
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +154,7 @@ def _memory(name: str) -> SchemaTool:
             "view_range": _integers(2, "Optional [start, end] line numbers for view."),
             "file_text": _string("Content of the new file, for create."),
             "old_str": _string("Exact text to replace, for str_replace."),
-            "new_str": _string("Replacement text, for str_replace. Leave it out to delete old_str."),
+            "new_str": _string("Replacement text, for str_replace. Send an empty string to delete old_str."),
             "insert_line": _integer("Line number to insert after, for insert."),
             "insert_text": _string("Text to add, for insert."),
             "old_path": _string("Current path starting with /memories, for rename."),

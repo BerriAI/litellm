@@ -8014,3 +8014,15 @@ def test_dropping_tools_through_additional_drop_params_also_drops_a_tool_choice_
             model="openai/gpt-6.2-sol", **{**fields, "extra_kwargs": {"custom_llm_provider": "openai", "additional_drop_params": ["tools"]}}
         )
     assert "tool_choice" not in sent
+
+
+def test_the_chat_route_sends_schemas_for_an_openai_deployment_off_openai_whose_base_model_names_a_model():
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        {"model": "relay-model", "max_tokens": 64, "messages": [{"role": "user", "content": "List /tmp."}], "tools": [_CHAT_BASH]},
+        custom_llm_provider="openai",
+        api_base="https://relay.example.com/v1",
+        deployment_model_info={"base_model": "openai/gpt-4.1"},
+        drop_params=False,
+    )
+    assert translated["tools"][0]["function"]["name"] == "bash"
+    assert "command" in translated["tools"][0]["function"]["parameters"]["properties"]

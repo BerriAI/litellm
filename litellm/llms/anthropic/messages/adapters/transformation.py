@@ -1495,6 +1495,10 @@ class LiteLLMAnthropicMessagesAdapter:
         return tool_name_mapping
 
     @classmethod
+    def is_claude_target_name(cls, model: str) -> bool:
+        return cls.is_anthropic_claude_model(model) or cls.is_bedrock_arn_model(model)
+
+    @classmethod
     def _is_claude_target(cls, model: str, custom_llm_provider: str | None) -> bool:
         return (
             cls.is_anthropic_claude_model(model) or cls.is_bedrock_arn_model(model)
@@ -1906,11 +1910,10 @@ class LiteLLMAnthropicMessagesAdapter:
         )
         ## CONVERT TOOLS
         typed_tools_as_functions: Final = chat_route_sends_typed_tools_as_functions(
-            custom_llm_provider, api_base
-        ) and not any(
-            self._is_claude_target(name, custom_llm_provider)
-            for name in (anthropic_message_request["model"], deployment_base_model(deployment_model_info))
-            if isinstance(name, str)
+            custom_llm_provider,
+            api_base,
+            anthropic_message_request["model"],
+            deployment_base_model(deployment_model_info),
         )
         request_tools: Final = _request_tools(anthropic_message_request)
         unsupported_tools: Final = unsupported_typed_tools(request_tools) if typed_tools_as_functions else ()
