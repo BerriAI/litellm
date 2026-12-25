@@ -14,7 +14,6 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from functools import lru_cache, partial, reduce
 from itertools import chain
 from types import MappingProxyType
@@ -805,8 +804,7 @@ def _vector_store_search_timeout(provider_config: BaseVectorStoreConfig) -> Base
     )
 
 
-_WIDER_SEARCH_ERRORS: Final = (httpx.HTTPStatusError, BaseLLMException, openai.APIError)
-_MAX_SEARCH_FOLLOW_UPS: Final = 2
+_FOLLOW_UP_SEARCH_ERRORS: Final = (httpx.HTTPStatusError, BaseLLMException, openai.APIError)
 
 
 def _search_page(
@@ -815,75 +813,53 @@ def _search_page(
     return provider_config.transform_search_vector_store_response(response=response, litellm_logging_obj=logging_obj)
 
 
-def _at_most(page: VectorStoreSearchResponse, keep: int | None) -> VectorStoreSearchResponse:
-    hits: Final = page.get("data")
-    return page if keep is None or hits is None else {**page, "data": hits[:keep]}
+def _fuller_page(
+    page: VectorStoreSearchResponse, follow_up: VectorStoreSearchResponse, keep: int
+) -> VectorStoreSearchResponse:
+    follow_up_hits: Final = follow_up.get("data") or []
+    if len(follow_up_hits) < len(page.get("data") or []):
+        return page
+    return {**follow_up, "data": follow_up_hits[:keep]}
 
 
-def _fewer_hits(wider_page: VectorStoreSearchResponse, page: VectorStoreSearchResponse) -> bool:
-    return len(wider_page.get("data") or []) < len(page.get("data") or [])
-
-
-@dataclass(frozen=True, slots=True)
-class _SearchedPage:
-    sent: VectorStoreSearchOptionalRequestParams
-    response: httpx.Response
-    page: VectorStoreSearchResponse
-    keep: int | None = None
-
-
-def _search_with_follow_ups(
+def _search_with_follow_up(
     provider_config: BaseVectorStoreConfig,
     send: Callable[[VectorStoreSearchOptionalRequestParams], httpx.Response],
-    searched: _SearchedPage,
+    sent: VectorStoreSearchOptionalRequestParams,
+    response: httpx.Response,
     logging_obj: LiteLLMLoggingObj,
-    follow_ups: int = 0,
 ) -> VectorStoreSearchResponse:
-    again: Final = (
-        None
-        if follow_ups >= _MAX_SEARCH_FOLLOW_UPS
-        else provider_config.search_again(searched.response, searched.page, searched.sent, searched.keep)
-    )
+    page: Final = _search_page(provider_config, response, logging_obj)
+    again: Final = provider_config.search_again(response, page, sent)
     if again is None:
-        return _at_most(searched.page, searched.keep)
+        return page
     try:
-        wider: Final = send(again.params)
-        wider_page: Final = _search_page(provider_config, wider, logging_obj)
-    except _WIDER_SEARCH_ERRORS as error:
-        verbose_logger.warning("Vector store search kept its earlier page after a wider search failed: %s", error)
-        return _at_most(searched.page, searched.keep)
-    if _fewer_hits(wider_page, searched.page):
-        return _at_most(searched.page, searched.keep)
-    return _search_with_follow_ups(
-        provider_config, send, _SearchedPage(again.params, wider, wider_page, again.keep), logging_obj, follow_ups + 1
-    )
+        with logging_obj.preserving_original_request_for_retry():
+            follow_up: Final = _search_page(provider_config, send(again.params), logging_obj)
+    except _FOLLOW_UP_SEARCH_ERRORS as error:
+        verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
+        return page
+    return _fuller_page(page, follow_up, again.keep)
 
 
-async def _asearch_with_follow_ups(
+async def _asearch_with_follow_up(
     provider_config: BaseVectorStoreConfig,
     send: Callable[[VectorStoreSearchOptionalRequestParams], Awaitable[httpx.Response]],
-    searched: _SearchedPage,
+    sent: VectorStoreSearchOptionalRequestParams,
+    response: httpx.Response,
     logging_obj: LiteLLMLoggingObj,
-    follow_ups: int = 0,
 ) -> VectorStoreSearchResponse:
-    again: Final = (
-        None
-        if follow_ups >= _MAX_SEARCH_FOLLOW_UPS
-        else provider_config.search_again(searched.response, searched.page, searched.sent, searched.keep)
-    )
+    page: Final = _search_page(provider_config, response, logging_obj)
+    again: Final = provider_config.search_again(response, page, sent)
     if again is None:
-        return _at_most(searched.page, searched.keep)
+        return page
     try:
-        wider: Final = await send(again.params)
-        wider_page: Final = _search_page(provider_config, wider, logging_obj)
-    except _WIDER_SEARCH_ERRORS as error:
-        verbose_logger.warning("Vector store search kept its earlier page after a wider search failed: %s", error)
-        return _at_most(searched.page, searched.keep)
-    if _fewer_hits(wider_page, searched.page):
-        return _at_most(searched.page, searched.keep)
-    return await _asearch_with_follow_ups(
-        provider_config, send, _SearchedPage(again.params, wider, wider_page, again.keep), logging_obj, follow_ups + 1
-    )
+        with logging_obj.preserving_original_request_for_retry():
+            follow_up: Final = _search_page(provider_config, await send(again.params), logging_obj)
+    except _FOLLOW_UP_SEARCH_ERRORS as error:
+        verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
+        return page
+    return _fuller_page(page, follow_up, again.keep)
 
 
 def _is_sized_json_body(response: httpx.Response) -> bool:
@@ -11440,12 +11416,7 @@ class BaseLLMHTTPHandler:
                 litellm_logging_obj=logging_obj,
             )
 
-        return await _asearch_with_follow_ups(
-            vector_store_provider_config,
-            send,
-            _SearchedPage(search_params, response, _search_page(vector_store_provider_config, response, logging_obj)),
-            logging_obj,
-        )
+        return await _asearch_with_follow_up(vector_store_provider_config, send, search_params, response, logging_obj)
 
     def _vector_store_search_retry_params(
         self,
@@ -11630,12 +11601,7 @@ class BaseLLMHTTPHandler:
                 litellm_logging_obj=logging_obj,
             )
 
-        return _search_with_follow_ups(
-            vector_store_provider_config,
-            send,
-            _SearchedPage(search_params, response, _search_page(vector_store_provider_config, response, logging_obj)),
-            logging_obj,
-        )
+        return _search_with_follow_up(vector_store_provider_config, send, search_params, response, logging_obj)
 
     async def async_vector_store_create_handler(
         self,

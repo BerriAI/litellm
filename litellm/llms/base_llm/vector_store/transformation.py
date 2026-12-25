@@ -339,7 +339,6 @@ class BaseVectorStoreConfig:
         response: httpx.Response,
         page: VectorStoreSearchResponse,
         sent: VectorStoreSearchOptionalRequestParams,
-        keep: int | None,
     ) -> SearchAgain | None:
         return None
 

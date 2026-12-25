@@ -1,4 +1,3 @@
-import math
 import re
 from collections.abc import Mapping
 from copy import deepcopy
@@ -25,6 +24,7 @@ from litellm.types.integrations.rag.bedrock_knowledgebase import (
     BedrockKBResponse,
     BedrockKBRetrievalConfiguration,
     BedrockKBRetrievalQuery,
+    BedrockKBRetrievalResult,
     BedrockKBUserContext,
 )
 from litellm.types.router import GenericLiteLLMParams
@@ -170,8 +170,7 @@ class _KBResponseFields(TypedDict, total=False, extra_items=object):
     pass
 
 
-_MAX_NUMBER_OF_RESULTS: Final = 100
-_FOLLOW_UP_MARGIN: Final = 2
+_MODALITY_KEY: Final = "x-amz-bedrock-kb-source-file-modality"
 
 
 def _kb_response(response: httpx.Response) -> BedrockKBResponse:
@@ -180,18 +179,28 @@ def _kb_response(response: httpx.Response) -> BedrockKBResponse:
     )
 
 
-def _sent_vector_search(response: httpx.Response) -> Mapping[str, object] | None:
+def _sent_body(response: httpx.Response) -> Mapping[str, object] | None:
     try:
-        sent_body: Final = decoded_json_object(_DECODED_JSON.validate_json(response.request.content))
-        return _vector_search_configuration(sent_body.get("retrievalConfiguration", {}))
+        return decoded_json_object(_DECODED_JSON.validate_json(response.request.content))
     except (RuntimeError, TypeError, ValueError, AttributeError):
         return None
 
 
-def _follow_up_size(fetched: int, kept: int, wanted: int) -> int:
-    if kept == 0:
-        return _MAX_NUMBER_OF_RESULTS
-    return min(_MAX_NUMBER_OF_RESULTS, math.ceil(_FOLLOW_UP_MARGIN * fetched * wanted / kept))
+def _whole_count(value: object) -> int | None:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _modality(hit: BedrockKBRetrievalResult) -> object:
+    return (hit.get("metadata") or {}).get(_MODALITY_KEY)
+
+
+def _text_hits_filter(sent_filter: object) -> Mapping[str, object]:
+    text_only: Final[Mapping[str, object]] = {"equals": {"key": _MODALITY_KEY, "value": "TEXT"}}
+    return text_only if sent_filter is None else {"andAll": [sent_filter, text_only]}
 
 
 _BEDROCK_IMAGE_FORMATS: Final[Mapping[VectorStoreSearchImageMediaType, BedrockKBImageFormat]] = MappingProxyType(
@@ -604,25 +613,28 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         response: httpx.Response,
         page: VectorStoreSearchResponse,
         sent: VectorStoreSearchOptionalRequestParams,
-        keep: int | None,
     ) -> SearchAgain | None:
-        sent_search: Final = _sent_vector_search(response)
-        if sent_search is None or "rerankingConfiguration" in sent_search:
+        sent_body: Final = _sent_body(response)
+        if sent_body is None or decoded_json_object(sent_body.get("retrievalQuery", {})).get("type") == "IMAGE":
             return None
-        requested: Final = sent_search.get("numberOfResults")
-        if requested is not None and not isinstance(requested, int):
+        sent_search: Final = _vector_search_configuration(sent_body.get("retrievalConfiguration", {}))
+        sent_count: Final = sent_search.get("numberOfResults")
+        requested: Final = _whole_count(sent_count)
+        if "rerankingConfiguration" in sent_search or (sent_count is not None and requested is None):
             return None
-        kept: Final = len(page.get("data") or [])
-        known_want: Final = requested if keep is None else keep
-        if known_want is not None and kept >= known_want:
+        hits: Final = tuple(_kb_response(response).get("retrievalResults") or ())
+        wanted: Final = len(hits) if requested is None else requested
+        if len(page.get("data") or []) >= wanted or len(hits) < wanted:
             return None
-        fetched: Final = len(_kb_response(response).get("retrievalResults") or [])
-        wanted: Final = fetched if known_want is None else known_want
-        bedrock_ran_out: Final = requested is not None and fetched < requested
-        if kept >= wanted or fetched >= _MAX_NUMBER_OF_RESULTS or bedrock_ran_out:
+        dropped: Final = frozenset(
+            _modality(hit)
+            for hit in hits
+            if _result_content(hit.get("content"), hit.get("metadata") or {}, False) is None
+        )
+        if not dropped or not all(isinstance(modality, str) and modality != "TEXT" for modality in dropped):
             return None
         return SearchAgain(
-            params={**sent, "max_num_results": _follow_up_size(fetched, kept, wanted)},
+            params={**sent, "max_num_results": wanted, "filters": dict(_text_hits_filter(sent_search.get("filter")))},
             keep=wanted,
         )
 
