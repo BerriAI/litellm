@@ -81,6 +81,7 @@ async def test_async_response_api_handler_merges_trace_id_without_error():
         stored_turns: StoredTurns | None = None,
         request_input: str | None = None,
         reuses_claude_container: bool = False,
+        replays_claude_code_steps: bool = True,
     ) -> dict[str, object]:
         litellm_completion_request["litellm_trace_id"] = "session-trace"
         return litellm_completion_request
@@ -4755,3 +4756,61 @@ def _server_tool_use_count(messages: Sequence[Mapping[str, object]]) -> int:
         message["content"] if isinstance(message["content"], list) else () for message in messages
     )
     return sum(1 for block in blocks if block.get("type") == "server_tool_use")
+
+
+@pytest.mark.asyncio
+async def test_a_previous_response_id_turn_whose_stored_thinking_was_signed_without_code_steps_is_sent_again_without_them(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored_reply: Final = _stored_claude_turn(
+        respx_mock, [_CODE_INTERPRETER], (_thinking("sig-2"), {"type": "text", "text": "It printed 2**100."})
+    )
+    earlier_step: Final = {
+        "type": "code_interpreter_call",
+        "id": "srvtoolu_run",
+        "code": "python3 -c 'print(2**100)'",
+        "container_id": "cntr_run",
+        "status": "completed",
+        "outputs": [{"type": "logs", "logs": "1267650600228229401496703205376\n"}],
+    }
+    stored_turn: Final = {
+        **stored_reply,
+        "proxy_server_request": {
+            "model": _MODEL,
+            "input": [
+                {"role": "user", "content": "Compute 2**100."},
+                earlier_step,
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]},
+                {"role": "user", "content": "What did it print?"},
+            ],
+            "tools": [_CODE_INTERPRETER],
+        },
+    }
+    signature_rejection: Final = httpx.Response(
+        400,
+        json={
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "messages.3.content.0: Invalid `signature` in `thinking` block",
+            },
+        },
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[signature_rejection, _anthropic_message({"type": "text", "text": "Yes."})]
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        reply: Final = await litellm.aresponses(
+            model=_MODEL,
+            previous_response_id="chatcmpl-search-turn",
+            input=[{"role": "user", "content": "Is that right?"}],
+            tools=[_CODE_INTERPRETER],
+            reasoning={"effort": "high"},
+            api_key="mock_api_key",
+        )
+
+    sent: Final = [json.loads(call.request.content)["messages"] for call in route.calls[-2:]]
+    assert [_server_tool_use_count(messages) for messages in sent] == [1, 0]
+    assert reply.output[-1].content[0].text == "Yes."

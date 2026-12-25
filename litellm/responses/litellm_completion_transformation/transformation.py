@@ -2542,6 +2542,7 @@ class LiteLLMCompletionResponsesConfig:
         stored_turns: StoredTurns | None = None,
         request_input: str | ResponseInputParam | None = None,
         reuses_claude_container: bool = False,
+        replays_claude_code_steps: bool = True,
     ) -> dict[str, object]:
         """
         Async hook to get the chain of previous input and output pairs and return a list of Chat Completion messages
@@ -2574,7 +2575,8 @@ class LiteLLMCompletionResponsesConfig:
             keep_tool_references=builds_anthropic_request,
             replayed_claude_tool_calls=claude_tool_calls_to_replay(
                 builds_anthropic_request, request_fields.get("tools")
-            ),
+            )
+            - (frozenset() if replays_claude_code_steps else frozenset({"code_interpreter_call"})),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)
