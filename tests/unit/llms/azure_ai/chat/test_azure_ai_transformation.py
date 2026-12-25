@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     get_model_cost_map,
     install_model_cost_map,
 )
+from litellm.litellm_core_utils.reasoning_effort_capability import gpt_5_row_refuses_reasoning_effort
 from litellm.llms.azure_ai.azure_model_router.transformation import (
     AzureModelRouterConfig,
 )
@@ -3035,6 +3036,67 @@ def test_a_gpt_5_base_model_keeps_the_params_a_known_foundry_deployment_name_lis
     )
     assert by_name is not None and with_base_model is not None
     assert set(by_name) <= set(with_base_model)
+
+
+_KNOWN_NAMES: Final = ("model-router", "Phi-4")
+_GPT_5_BASE_MODELS: Final = ("azure_ai/gpt-5.6-terra", "azure_ai/gpt-chat-latest")
+_REASONING_EFFORT_LEVELS: Final = ("none", "minimal", "low", "medium", "high", "xhigh")
+_GPT_5_ONLY_REQUESTS: Final = (
+    *(MappingProxyType({"reasoning_effort": level}) for level in _REASONING_EFFORT_LEVELS),
+    MappingProxyType({"verbosity": "low"}),
+)
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
+@pytest.mark.parametrize("request_params", _GPT_5_ONLY_REQUESTS)
+def test_a_known_foundry_deployment_name_sends_or_refuses_what_its_gpt_5_base_model_lets_it_accept(
+    local_model_cost_map: None, model: str, base_model: str, request_params: MappingProxyType[str, object]
+) -> None:
+    accepted: Final = litellm.get_supported_openai_params(
+        model=model, custom_llm_provider="azure_ai", base_model=base_model
+    )
+    outcome: Final = _foundry_outcome(model, base_model, request_params, drop_params=False)
+
+    assert accepted is not None and request_params.keys() <= set(accepted)
+    assert isinstance(outcome, str) or request_params.items() <= outcome.items()
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
+@pytest.mark.parametrize("request_params", _GPT_5_ONLY_REQUESTS)
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_known_foundry_deployment_name_maps_its_gpt_5_base_models_params_like_a_custom_name(
+    local_model_cost_map: None,
+    model: str,
+    base_model: str,
+    request_params: MappingProxyType[str, object],
+    drop_params: bool,
+) -> None:
+    assert _foundry_outcome(model, base_model, request_params, drop_params) == (
+        _foundry_outcome("prod-deployment", base_model, request_params, drop_params)
+    )
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
+@pytest.mark.parametrize("level", _REASONING_EFFORT_LEVELS)
+def test_the_router_judges_a_known_foundry_names_reasoning_effort_like_a_custom_name(
+    local_model_cost_map: None, model: str, base_model: str, level: str
+) -> None:
+    def judgements(deployment: str) -> tuple[bool, bool]:
+        return (
+            AzureAIStudioConfig().refuses_reasoning_effort(deployment, level, base_model=base_model),
+            gpt_5_row_refuses_reasoning_effort(
+                level,
+                model=deployment,
+                custom_llm_provider="azure_ai",
+                base_model=base_model,
+                deployment_model_info=None,
+            ),
+        )
+
+    assert judgements(model) == judgements("prod-deployment")
 
 
 _GET_TIME_TOOL: Final = {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}
