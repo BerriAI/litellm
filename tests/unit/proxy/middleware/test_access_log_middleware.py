@@ -331,6 +331,39 @@ async def test_a_database_outage_the_catch_all_handler_answers_is_logged_with_it
     ]
 
 
+@pytest.mark.asyncio
+async def test_a_call_id_an_earlier_request_left_in_shared_connection_state_is_never_logged_for_a_later_one():
+    logger, lines = _access_logger()
+    connection_state: Final[dict[str, object]] = {}
+    scope: Final = {**_STREAM_SCOPE, "state": connection_state}
+
+    async def sets_a_call_id_then_fails(_: Scope, __: Receive, ___: Send) -> None:
+        connection_state["litellm_call_id"] = "call-first"
+        raise DBLookupDeadlineExceeded("key", 2.0)
+
+    async def answers_without_a_call_id(_: Scope, __: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    async def fails_before_setting_a_call_id(_: Scope, __: Receive, ___: Send) -> None:
+        raise RuntimeError("handler failed")
+
+    def logged(app: ASGIApp) -> AccessLogMiddleware:
+        return AccessLogMiddleware(app, logger=logger, trusted_proxy_cidrs=lambda: ())
+
+    with pytest.raises(DBLookupDeadlineExceeded):
+        await logged(sets_a_call_id_then_fails)(dict(scope), _hangs_up_after_the_request(), _discard)
+    await logged(answers_without_a_call_id)(dict(scope), _hangs_up_after_the_request(), _discard)
+    with pytest.raises(RuntimeError):
+        await logged(fails_before_setting_a_call_id)(dict(scope), _hangs_up_after_the_request(), _discard)
+
+    assert [(line["status"], line.get("call_id")) for line in lines.lines] == [
+        (503, "call-first"),
+        (200, None),
+        (500, None),
+    ]
+
+
 class _Warnings(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.WARNING)

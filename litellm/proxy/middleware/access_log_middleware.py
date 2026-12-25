@@ -133,6 +133,11 @@ def _state_call_id(scope: _ScopeFields) -> str | None:
     return call_id if isinstance(call_id, str) else None
 
 
+def _call_id_set_during(scope: _ScopeFields, before: str | None) -> str | None:
+    after: Final = _state_call_id(scope)
+    return after if after != before else None
+
+
 @functools.lru_cache(maxsize=8)
 def _valid_trusted_proxy_cidrs(cidrs: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(str(network) for network in parse_trusted_proxy_ranges(cidrs))
@@ -272,13 +277,17 @@ class AccessLogMiddleware:
             response.observe_sent(message)
 
         started_ns: Final = self.clock()
+        state_call_id_before: Final = _state_call_id(_scope_fields(scope))
         auth_slot: Final = RequestAuthSlot()
         with capture_request_auth(auth_slot):
             failure: Final = await _run_app(self.app, scope, observing_receive, observing_send)
         duration_ms: Final = round((response.ended_ns() - started_ns) / 1_000_000, 3)
+        escaped_call_id: Final = (
+            _call_id_set_during(_scope_fields(scope), state_call_id_before) if failure is not None else None
+        )
 
         try:
-            self._write(scope, response, failure, auth_slot.auth, duration_ms)
+            self._write(scope, response, failure, auth_slot.auth, duration_ms, escaped_call_id)
         except Exception:  # noqa: BLE001  # the access log must never fail a request that was already served
             verbose_proxy_logger.warning("access log record failed", exc_info=True)
         if failure is not None:
@@ -297,6 +306,7 @@ class AccessLogMiddleware:
         failure: BaseException | None,
         auth: UserAPIKeyAuth | None,
         duration_ms: float,
+        escaped_call_id: str | None,
     ) -> None:
         fields: Final = _scope_fields(scope)
         status: Final = _status_of(response, failure, self.escaped_status)
@@ -307,7 +317,7 @@ class AccessLogMiddleware:
                 "method": fields.get("method", _WEBSOCKET_HANDSHAKE_METHOD),
                 "path": fields.get("path", ""),
                 "user_agent": _header(fields.get("headers", ()), _USER_AGENT_HEADER),
-                "call_id": response.call_id or _state_call_id(fields),
+                "call_id": response.call_id or escaped_call_id,
                 **{name: value for name, value in raw_caller if name != _KEY_HASH_FIELD},
             }
         )
