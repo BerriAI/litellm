@@ -1591,6 +1591,18 @@ class _DiscoveryCache(Generic[_DiscoveryPage]):
         task.add_done_callback(self._observe_completion)
         return await self._await_fetch(key, task)
 
+    async def join(self, key: _DiscoveryKey, fetch: Callable[[], Awaitable[_DiscoveryPage]]) -> _DiscoveryPage:
+        """Share one in-flight fetch among concurrent callers of ``key`` and keep nothing once it settles."""
+        pending: Final = self._pending.get(key)
+        if pending is not None:
+            return await self._await_fetch(key, pending)
+        if len(self._pending) >= _DISCOVERY_CACHE_LIMIT:
+            return await self._fetch_uncached(fetch)
+        task: Final = asyncio.create_task(self._fetch(key, fetch, capped=True, default_on_omission=False, store=False))
+        self._pending[key] = task
+        task.add_done_callback(self._observe_completion)
+        return await self._await_fetch(key, task)
+
     async def _fetch_uncached(self, fetch: Callable[[], Awaitable[_DiscoveryPage]]) -> _DiscoveryPage:
         task: Final = asyncio.ensure_future(fetch())
         task.add_done_callback(self._observe_completion)
@@ -1621,10 +1633,11 @@ class _DiscoveryCache(Generic[_DiscoveryPage]):
         fetch: Callable[[], Awaitable[_DiscoveryPage]],
         capped: bool,
         default_on_omission: bool,
+        store: bool = True,
     ) -> _DiscoveryPage:
         try:
             items: Final = await fetch()
-            if self._pending.get(key) is asyncio.current_task():
+            if store and self._pending.get(key) is asyncio.current_task():
                 self.keep(key, items, capped=capped, default_on_omission=default_on_omission)
             return items
         finally:

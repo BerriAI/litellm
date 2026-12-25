@@ -8,6 +8,7 @@ import itertools
 import json
 import logging
 import os
+import secrets
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -12933,6 +12934,7 @@ class TestMCPToolsListAuthSurfacing:
         client: Final = AsyncMock()
         client.list_tools_result = AsyncMock(side_effect=_upstream_status_error(403, challenge))
         client.list_tools_page = AsyncMock(side_effect=_upstream_status_error(403, challenge))
+        client.discovery_auth_fingerprint = AsyncMock(return_value="alice-vendor-token")
         manager: Final = MCPServerManager()
         manager.create_mcp_client = AsyncMock(return_value=client)
 
@@ -18202,30 +18204,252 @@ async def test_tools_list_failures_are_not_cached_under_a_server_ttl(
         assert upstream.initializes == 2
 
 
+def _upstream_tool_listings(upstream: _DiscoveryUpstream) -> int:
+    return sum(method == "tools/list" for method, _auth in upstream.requests)
+
+
+async def _list_tools_while_the_upstream_holds(
+    upstream: _DiscoveryUpstream, listings: tuple[Awaitable[ListToolsResult], ...]
+) -> tuple[tuple[ListToolsResult | BaseException, ...], int]:
+    upstream.release.clear()
+    tasks: Final = tuple(asyncio.ensure_future(listing) for listing in listings)
+    await upstream.entered.wait()
+    for _ in range(200):
+        await asyncio.sleep(0)
+    in_flight: Final = _upstream_tool_listings(upstream)
+    upstream.release.set()
+    return tuple(await asyncio.gather(*tasks, return_exceptions=True)), in_flight
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("server_seconds", "upstream_fetches"),
-    ((None, 3), (0, 3), (300, 1)),
-    ids=("nothing_configured", "server_ttl_zero", "server_ttl_set"),
+    "server_seconds", (None, 0, 300), ids=("nothing_configured", "server_ttl_zero", "server_ttl_set")
 )
-async def test_tools_list_requests_in_flight_share_an_upstream_fetch_only_under_a_server_ttl(
-    server_seconds: int | None, upstream_fetches: int
-) -> None:
+async def test_tools_list_requests_in_flight_share_one_upstream_listing(server_seconds: int | None) -> None:
     manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
     upstream: Final = _DiscoveryUpstream()
     upstream.ttl_ms = 0
-    upstream.release.clear()
     server: Final = _discovery_server() if server_seconds is None else _server_with_tools_list_ttl(server_seconds)
     with _mcp_upstream(upstream.respond):
-        listings: Final = tuple(asyncio.create_task(_list_discovery_tools(manager, server=server)) for _ in range(3))
-        await upstream.entered.wait()
-        for _ in range(200):
-            await asyncio.sleep(0)
-        in_flight: Final = sum(method == "tools/list" for method, _auth in upstream.requests)
-        upstream.release.set()
-        assert [len(listing.tools) for listing in await asyncio.gather(*listings)] == [1, 1, 1]
-    assert in_flight == upstream_fetches
-    assert sum(method == "tools/list" for method, _auth in upstream.requests) == upstream_fetches
+        listings, in_flight = await _list_tools_while_the_upstream_holds(
+            upstream, tuple(_list_discovery_tools(manager, server=server) for _ in range(5))
+        )
+    assert [[tool.name for tool in listing.tools] for listing in listings if isinstance(listing, ListToolsResult)] == [
+        ["discovery-example"]
+    ] * 5
+    assert in_flight == 1
+    assert _upstream_tool_listings(upstream) == 1
+    assert upstream.initializes == 1
+
+
+@pytest.mark.asyncio
+async def test_tools_list_requests_in_flight_share_a_listing_only_with_the_same_upstream_credential() -> None:
+    manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
+    upstream: Final = _DiscoveryUpstream()
+    upstream.ttl_ms = 0
+    credentials: Final = ("first-secret", "second-secret", "first-secret", "second-secret")
+    with _mcp_upstream(upstream.respond):
+        listings, in_flight = await _list_tools_while_the_upstream_holds(
+            upstream,
+            tuple(_list_discovery_tools(manager, extra_headers={"Authorization": auth}) for auth in credentials),
+        )
+    assert all(isinstance(listing, ListToolsResult) and len(listing.tools) == 1 for listing in listings)
+    assert in_flight == 2
+    assert sorted(auth for method, auth in upstream.requests if method == "tools/list") == [
+        "first-secret",
+        "second-secret",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tools_list_requests_in_flight_share_a_listing_only_with_the_same_caller() -> None:
+    manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
+    upstream: Final = _DiscoveryUpstream()
+    upstream.ttl_ms = 0
+    callers: Final = tuple(UserAPIKeyAuth(api_key=f"hashed-key-{index % 2}", user_id="same-user") for index in range(4))
+    with _mcp_upstream(upstream.respond):
+        listings, in_flight = await _list_tools_while_the_upstream_holds(
+            upstream, tuple(_list_discovery_tools(manager, user_api_key_auth=caller) for caller in callers)
+        )
+    assert all(isinstance(listing, ListToolsResult) for listing in listings)
+    assert in_flight == 2
+
+
+@pytest.mark.asyncio
+async def test_tools_list_shared_in_flight_is_not_kept_once_the_upstream_answers() -> None:
+    manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
+    upstream: Final = _DiscoveryUpstream()
+    upstream.ttl_ms = 0
+    with _mcp_upstream(upstream.respond):
+        await _list_tools_while_the_upstream_holds(upstream, tuple(_list_discovery_tools(manager) for _ in range(3)))
+        upstream.tools = (_RENAMED_UPSTREAM_TOOL,)
+        after: Final = await _list_discovery_tools(manager, add_prefix=False)
+    assert [tool.name for tool in after.tools] == ["renamed"]
+    assert _upstream_tool_listings(upstream) == 2
+
+
+class _HeldListingClient:
+    def __init__(
+        self,
+        release: asyncio.Event,
+        listing: Callable[[], ListToolsResult],
+        fingerprint: str = "expired-credential-hash",
+        refreshed_fingerprint: str | None = None,
+    ) -> None:
+        self._last_initialize_instructions = None
+        self.fingerprint = fingerprint
+        self.listings = 0
+        self.entered = asyncio.Event()
+        self._release = release
+        self._listing = listing
+        self._refreshed_fingerprint = refreshed_fingerprint
+
+    async def discovery_auth_fingerprint(self) -> str:
+        return self.fingerprint
+
+    async def list_tools_result(self, *, raise_on_error: bool) -> ListToolsResult:
+        self.listings += 1
+        self.entered.set()
+        await self._release.wait()
+        if self._refreshed_fingerprint is not None:
+            self.fingerprint = self._refreshed_fingerprint
+        return self._listing()
+
+
+def _held_listing_server(manager: MCPServerManager) -> MCPServer:
+    server: Final = MCPServer(server_id="held", name="held", transport=MCPTransport.http)
+    manager.registry = {server.server_id: server}
+    return server
+
+
+async def _release_once_every_caller_waits(clients: tuple[_HeldListingClient, ...], release: asyncio.Event) -> None:
+    await asyncio.wait(
+        tuple(asyncio.ensure_future(client.entered.wait()) for client in clients), return_when=asyncio.FIRST_COMPLETED
+    )
+    for _ in range(200):
+        await asyncio.sleep(0)
+    release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "upstream_attempts"), ((429, 1 + MCP_UPSTREAM_RATE_LIMIT_MAX_RETRIES), (503, 1)), ids=("429", "503")
+)
+async def test_tools_list_failure_in_flight_reaches_every_waiter_from_one_retry_budget(
+    status: int, upstream_attempts: int
+) -> None:
+    manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
+    server: Final = _held_listing_server(manager)
+    release: Final = asyncio.Event()
+
+    def refuse() -> ListToolsResult:
+        raise _upstream_http_status_error(status, {"Retry-After": "0"})
+
+    clients: Final = tuple(_HeldListingClient(release, refuse) for _ in range(4))
+    manager.create_mcp_client = AsyncMock(side_effect=clients)
+    listings: Final = tuple(asyncio.ensure_future(manager.get_tools_page(server)) for _ in clients)
+    await _release_once_every_caller_waits(clients, release)
+    failures: Final = await asyncio.gather(*listings, return_exceptions=True)
+    assert [failure.fault if isinstance(failure, MCPServerListError) else failure for failure in failures] == [
+        ServerListFault(tag="upstream_error", status_code=status)
+    ] * 4
+    assert sum(client.listings for client in clients) == upstream_attempts
+
+    recovering: Final = _HeldListingClient(
+        release, lambda: ListToolsResult(tools=[MCPTool(name="example", inputSchema={"type": "object"})])
+    )
+    manager.create_mcp_client = AsyncMock(return_value=recovering)
+    assert [tool.name for tool in (await manager.get_tools_page(server)).tools] == ["held-example"]
+    assert recovering.listings == 1
+
+
+@pytest.mark.asyncio
+async def test_tools_list_shared_in_flight_is_cached_only_under_the_credential_that_fetched_it() -> None:
+    manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
+    server: Final = _held_listing_server(manager)
+    release: Final = asyncio.Event()
+
+    clients: Final = tuple(
+        _HeldListingClient(
+            release,
+            lambda: ListToolsResult(tools=[MCPTool(name="example", inputSchema={"type": "object"})], ttl_ms=60000),
+            refreshed_fingerprint="refreshed-credential-hash",
+        )
+        for _ in range(2)
+    )
+    manager.create_mcp_client = AsyncMock(side_effect=clients)
+    listings: Final = tuple(asyncio.ensure_future(manager.get_tools_page(server)) for _ in clients)
+    await _release_once_every_caller_waits(clients, release)
+    await asyncio.gather(*listings)
+    assert sum(client.listings for client in clients) == 1
+
+    still_expired: Final = _HeldListingClient(release, lambda: ListToolsResult(tools=[], ttl_ms=60000))
+    refreshed: Final = _HeldListingClient(
+        release, lambda: ListToolsResult(tools=[], ttl_ms=60000), fingerprint="refreshed-credential-hash"
+    )
+    manager.create_mcp_client = AsyncMock(side_effect=(still_expired, refreshed))
+    assert (await manager.get_tools_page(server)).tools == []
+    assert [tool.name for tool in (await manager.get_tools_page(server)).tools] == ["held-example"]
+    assert (still_expired.listings, refreshed.listings) == (1, 0)
+
+
+class _MintedHeaderProvider:
+    async def resolve_credentials(self, subject: object, server: MCPServer) -> object:
+        from litellm.proxy.mcp_server.outbound_credentials.httpx_auth import StaticHeaderAuth
+        from litellm.proxy.mcp_server.outbound_credentials.result import Ok
+
+        return Ok(StaticHeaderAuth(f"Bearer {secrets.token_urlsafe()}"))
+
+
+def _discovery_server_with(**update: object) -> MCPServer:
+    return _discovery_server().model_copy(update=update)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    (
+        pytest.param(_discovery_server_with(auth_type=MCPAuth.true_passthrough), id="true_passthrough"),
+        pytest.param(_discovery_server_with(auth_type=MCPAuth.oauth_delegate), id="oauth_delegate"),
+        pytest.param(
+            _discovery_server_with(extra_headers=["Authorization"], oauth_passthrough=True), id="oauth_passthrough"
+        ),
+        pytest.param(
+            _discovery_server_with(
+                auth_type=MCPAuth.oauth2_token_exchange,
+                client_id="gateway-client",
+                token_exchange_endpoint="https://idp.example/token",
+            ),
+            id="token_exchange",
+        ),
+        pytest.param(
+            _discovery_server_with(
+                auth_type=MCPAuth.aws_sigv4,
+                aws_access_key_id="test-access-key-id",
+                aws_secret_access_key="-".join(("test", "secret", "access", "key")),
+                aws_region_name="us-east-1",
+                aws_service_name="bedrock-agentcore",
+            ),
+            id="sigv4",
+        ),
+    ),
+)
+async def test_tools_list_with_a_per_request_upstream_credential_never_shares_a_listing(server: MCPServer) -> None:
+    manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock(), cred_provider=_MintedHeaderProvider())
+    upstream: Final = _DiscoveryUpstream()
+    upstream.ttl_ms = 0
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="same-user")
+    raw_headers: Final = {"authorization": f"Bearer {secrets.token_urlsafe()}"}
+    with _mcp_upstream(upstream.respond):
+        listings, in_flight = await _list_tools_while_the_upstream_holds(
+            upstream,
+            tuple(
+                manager.get_tools_page(server, user_api_key_auth=caller, raw_headers=dict(raw_headers))
+                for _ in range(3)
+            ),
+        )
+    assert all(isinstance(listing, ListToolsResult) and len(listing.tools) == 1 for listing in listings), listings
+    assert in_flight == 3
 
 
 @pytest.mark.asyncio
@@ -18389,15 +18613,16 @@ async def test_tools_list_page_from_an_upstream_that_declares_no_freshness_comes
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("outcome", "ttl_ms", "discovery_seconds"),
+    ("outcome", "ttl_ms", "discovery_seconds", "server_seconds"),
     (
-        pytest.param("supported", 0, "60", id="no_lifetime"),
-        pytest.param("paged", 60000, "60", id="continuing_page"),
-        pytest.param("supported", 60000, "0", id="caching_disabled"),
+        pytest.param("supported", 0, "60", None, id="no_lifetime"),
+        pytest.param("paged", 60000, "60", None, id="continuing_page"),
+        pytest.param("supported", 60000, "0", None, id="caching_disabled"),
+        pytest.param("supported", 60000, "60", 0, id="server_ttl_zero"),
     ),
 )
 async def test_tools_list_that_will_not_be_cached_lists_without_the_credential_fingerprint(
-    outcome: str, ttl_ms: int, discovery_seconds: str, monkeypatch: pytest.MonkeyPatch
+    outcome: str, ttl_ms: int, discovery_seconds: str, server_seconds: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("LITELLM_MCP_DISCOVERY_CACHE_TTL", discovery_seconds)
     manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
@@ -18412,10 +18637,11 @@ async def test_tools_list_that_will_not_be_cached_lists_without_the_credential_f
     upstream: Final = _DiscoveryUpstream()
     upstream.outcome = outcome
     upstream.ttl_ms = ttl_ms
+    server: Final = None if server_seconds is None else _server_with_tools_list_ttl(server_seconds)
     with _mcp_upstream(upstream.respond):
-        first_page: Final = await _list_discovery_tools(manager, None)
+        first_page: Final = await _list_discovery_tools(manager, None, server)
     assert len(first_page.tools) == 1
-    assert sum(method == "tools/list" for method, _auth in upstream.requests) == 1
+    assert _upstream_tool_listings(upstream) == 1
 
 
 _RENAMED_UPSTREAM_TOOL: Final = {"name": "renamed", "description": "changed", "inputSchema": {"type": "object"}}

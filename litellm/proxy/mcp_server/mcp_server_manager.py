@@ -2268,6 +2268,16 @@ class _UpstreamToolListing(BaseModel):
         return self.page.model_copy(update={"ttl_ms": self.ttl_ms})
 
 
+def _joins_concurrent_tool_listings(server: MCPServer) -> bool:
+    """A forwarded client token, a token exchange, or a SigV4 signature is resolved anew for every
+    request, so two listings of such a server never prove they hold the same upstream credential."""
+    return not _consumes_caller_authorization(server) and server.auth_type not in (
+        MCPAuth.oauth2_token_exchange,
+        MCPAuth.oauth2_id_jag,
+        MCPAuth.aws_sigv4,
+    )
+
+
 def _tool_page_cursor(params: PaginatedRequestParams | None) -> tuple[str | None] | None:
     return None if params is None else (params.cursor,)
 
@@ -5559,8 +5569,25 @@ class MCPServerManager:
             return listing.model_copy(update={"ttl_ms": admin_ttl * 1000}) if listing.is_whole() else listing
 
         if admin_ttl <= 0:
-            return await fetch_with_admin_ttl()
+            return await self._join_tool_listing(server, cache_key, fetch_with_admin_ttl)
         return await self._tool_discovery_cache.get(await cache_key(), fetch_with_admin_ttl, capped=False)
+
+    async def _join_tool_listing(
+        self,
+        server: MCPServer,
+        cache_key: Callable[[], Awaitable[_DiscoveryKey]],
+        fetch: Callable[[], Awaitable[_UpstreamToolListing]],
+    ) -> _UpstreamToolListing:
+        if not _joins_concurrent_tool_listings(server):
+            return await fetch()
+        try:
+            key: Final = await cache_key()
+        except Exception as e:  # noqa: BLE001  # an unreadable fingerprint lists unshared, not fail the request
+            verbose_logger.debug(
+                "Listing tools from %s unshared, its credential fingerprint failed: %s", server.name, type(e).__name__
+            )
+            return await fetch()
+        return await self._tool_discovery_cache.join(key, fetch)
 
     async def _list_tools_for_upstream_ttl(
         self,
@@ -5571,13 +5598,17 @@ class MCPServerManager:
         if self._tool_discovery_cache.holds(server.server_id):
             return await self._tool_discovery_cache.get(await cache_key(), fetch)
         invalidations_before: Final = self._tool_discovery_cache.invalidations
-        listing: Final = await fetch()
-        if not self._list_caching_enabled or listing.ttl_ms <= 0 or not listing.is_whole():
+
+        async def fetch_and_keep() -> _UpstreamToolListing:
+            listing: Final = await fetch()
+            if not self._list_caching_enabled or listing.ttl_ms <= 0 or not listing.is_whole():
+                return listing
+            key: Final = await cache_key()
+            if self._tool_discovery_cache.invalidations == invalidations_before:
+                self._tool_discovery_cache.keep(key, listing)
             return listing
-        key: Final = await cache_key()
-        if self._tool_discovery_cache.invalidations == invalidations_before:
-            self._tool_discovery_cache.keep(key, listing)
-        return listing
+
+        return await self._join_tool_listing(server, cache_key, fetch_and_keep)
 
     def clear_initialize_instructions(self) -> None:
         self._upstream_initialize_instructions_by_server_id.clear()
