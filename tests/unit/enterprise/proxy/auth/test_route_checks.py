@@ -320,7 +320,7 @@ class TestEnterpriseRouteChecksQueuedInference:
 
 @patch("litellm.proxy.proxy_server.premium_user", False)
 class TestEnterpriseRouteChecksSwitchOffWithoutLicense:
-    @pytest.mark.parametrize("value", ["false", "False", "0"])
+    @pytest.mark.parametrize("value", ["false", "False", " FALSE "])
     @pytest.mark.parametrize("route", ["/queue/chat/completions", "/chat/completions"])
     def test_llm_routes_served_when_switch_set_off_without_license(self, value, route):
         with patch.dict(os.environ, {"DISABLE_LLM_API_ENDPOINTS": value}, clear=False):
@@ -328,8 +328,9 @@ class TestEnterpriseRouteChecksSwitchOffWithoutLicense:
             assert EnterpriseRouteChecks.is_llm_api_route_disabled() is False
             EnterpriseRouteChecks.should_call_route(route)
 
-    def test_queue_route_refused_when_switch_on_without_license(self):
-        with patch.dict(os.environ, {"DISABLE_LLM_API_ENDPOINTS": "true"}, clear=False):
+    @pytest.mark.parametrize("value", ["true", "1", "yes", ""])
+    def test_queue_route_refused_when_switch_not_off_without_license(self, value):
+        with patch.dict(os.environ, {"DISABLE_LLM_API_ENDPOINTS": value}, clear=False):
             os.environ.pop("DISABLE_ADMIN_ENDPOINTS", None)
             with pytest.raises(HTTPException) as exc_info:
                 EnterpriseRouteChecks.should_call_route("/queue/chat/completions")
@@ -348,7 +349,6 @@ class TestEnterpriseRouteChecksErrorMessages:
         Test that when DISABLE_LLM_API_ENDPOINTS is set without Enterprise license,
         the error message correctly mentions 'LLM API ENDPOINTS'
         """
-        mock_get_secret_bool.return_value = True
         with patch.dict(os.environ, {"DISABLE_LLM_API_ENDPOINTS": "true"}):
             with pytest.raises(HTTPException) as exc_info:
                 EnterpriseRouteChecks.is_llm_api_route_disabled()
