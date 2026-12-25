@@ -390,14 +390,26 @@ def resolve_tool_fields(
     return _resolve_malformed_fields(data, _malformed_tool_fields(data), candidates)
 
 
+def _sent_by_the_client(kwargs: Mapping[str, object], field: str) -> bool:
+    proxy_request: Final = as_str_mapping(kwargs.get("proxy_server_request")) or {}
+    return field in (as_str_mapping(proxy_request.get("body")) or {})
+
+
+def _without_a_configured_malformed_drop_list(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    if _malformed_additional_drop_params(kwargs) is None or _sent_by_the_client(kwargs, "additional_drop_params"):
+        return kwargs
+    return _without_additional_drop_params(kwargs)
+
+
 def resolve_deployment_request_fields(
     kwargs: Mapping[str, object], route: object
 ) -> Mapping[str, object] | MalformedField:
     if "proxy_server_request" not in kwargs:
         return kwargs
-    tool_fields: Final = _malformed_tool_fields(kwargs) if route in ROUTES_WITH_TOOLS else ()
+    request: Final = _without_a_configured_malformed_drop_list(kwargs)
+    tool_fields: Final = _malformed_tool_fields(request) if route in ROUTES_WITH_TOOLS else ()
     return _resolve_malformed_fields(
-        kwargs, (_malformed_additional_drop_params(kwargs), *tool_fields), lambda: (drop_policy(kwargs),)
+        request, (_malformed_additional_drop_params(request), *tool_fields), lambda: (drop_policy(request),)
     )
 
 

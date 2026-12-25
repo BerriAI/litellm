@@ -39,7 +39,7 @@ def _proxy_request(model: str, route: str = "acompletion", **fields: object) -> 
     return {
         "model": model,
         "messages": [{"role": "user", "content": "weather in Paris?"}],
-        "proxy_server_request": {"url": "/v1/chat/completions", "body": {}},
+        "proxy_server_request": {"url": "/v1/chat/completions", "body": {"model": model, **fields}},
         "litellm_logging_obj": Logging(
             model=model,
             messages=[],
@@ -227,6 +227,19 @@ async def test_malformed_additional_drop_params_fall_back_to_a_deployment_that_d
     served_by: Final = await _served_by(router, call, "primary", additional_drop_params=additional_drop_params)
 
     assert served_by == "backup"
+
+
+@pytest.mark.parametrize("additional_drop_params", _MALFORMED_DROP_PARAM_NAMES)
+@_CALLS
+@pytest.mark.asyncio
+async def test_a_deployment_configured_with_a_malformed_drop_list_serves_requests_that_send_none(
+    call: str, additional_drop_params: object
+) -> None:
+    router: Final = _router(call, "configured", configured={"additional_drop_params": additional_drop_params})
+
+    served_by: Final = await _served_by(router, call, "configured")
+
+    assert served_by == "configured"
 
 
 @pytest.mark.parametrize(
