@@ -131,10 +131,20 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
+def _forwarding_entry_enforces_auth(route: str, request: Request) -> bool:
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    method: Final[object] = request.scope.get("method")
+    forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+        route=route, method=method if isinstance(method, str) else None
+    )
+    return forwarding is not None and forwarding.get("auth") is True
+
+
 def pass_through_request_is_open(
     endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
 ) -> bool:
-    if not request_dispatched_to_pass_through_endpoint(request):
+    if not request_dispatched_to_pass_through_endpoint(request) or _forwarding_entry_enforces_auth(route, request):
         return False
     serving: Final = pass_through_serving_entries(endpoints, route, request)
     return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)

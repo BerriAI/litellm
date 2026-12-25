@@ -661,14 +661,20 @@ def _routed_request(app: FastAPI, method: str, path: str) -> Request:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("builtin_at_path", "checked"), [(True, True), (False, False)], ids=["builtin", "configured"])
-async def test_an_entry_without_auth_skips_the_common_checks_only_on_its_own_route(
-    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, builtin_at_path: bool, checked: bool
+@pytest.mark.parametrize(
+    ("entry_auth", "builtin_at_path", "checked"),
+    [(_MISSING, True, True), (False, False, False)],
+    ids=["builtin-entry-without-auth", "configured-open-entry"],
+)
+async def test_an_entry_at_a_builtin_path_never_skips_the_builtin_common_checks(
+    registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, entry_auth: object, builtin_at_path: bool, checked: bool
 ) -> None:
     from litellm.proxy import proxy_server
 
     admin_route: Final = "/config/update"
-    entry: Final = {"id": _ENDPOINT_ID, "path": admin_route, "target": _UPSTREAM}
+    entry: Final = {"id": _ENDPOINT_ID, "path": admin_route, "target": _UPSTREAM} | (
+        {} if entry_auth == _MISSING else {"auth": entry_auth}
+    )
     for name, value in {
         "prisma_client": None,
         "user_api_key_cache": DualCache(),
@@ -698,3 +704,49 @@ async def test_an_entry_without_auth_skips_the_common_checks_only_on_its_own_rou
         assert raised.value.code == "401"
     else:
         await run_checks()
+
+
+_PROTECTED_UPSTREAM: Final = "http://127.0.0.1:9/protected"
+_OPEN_UPSTREAM: Final = "http://127.0.0.1:9/open"
+_PROTECTED_PARENT: Final = {
+    "id": "nested-protected",
+    "path": "/nested",
+    "target": _PROTECTED_UPSTREAM,
+    "include_subpath": True,
+    "auth": True,
+}
+_OPEN_CHILD: Final = {"id": "nested-open", "path": "/nested/inner", "target": _OPEN_UPSTREAM, "auth": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entries", "status", "open_target_called"),
+    [([_PROTECTED_PARENT, _OPEN_CHILD], 401, False), ([_OPEN_CHILD, _PROTECTED_PARENT], 200, True)],
+    ids=["protected-registered-first", "open-registered-first"],
+)
+async def test_an_open_entry_never_opens_the_protected_entry_that_forwards_its_path(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    entries: list[dict[str, object]],
+    status: int,
+    open_target_called: bool,
+) -> None:
+    app: Final = FastAPI(exception_handlers={ProxyException: openai_exception_handler})
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _MASTER_KEY_STUB)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": entries})
+    for entry in entries:
+        await _register_pass_through_endpoint(endpoint=entry, app=app, premium_user=False, visited_endpoints=set())
+    protected: Final = respx_mock.route(url__startswith=_PROTECTED_UPSTREAM).respond(json={"from": "protected"})
+    open_target: Final = respx_mock.get(_OPEN_UPSTREAM).respond(json={"from": "open"})
+
+    try:
+        with TestClient(app) as client:
+            response: Final = client.get("/nested/inner")
+    finally:
+        for entry in entries:
+            InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=str(entry["id"]))
+
+    assert response.status_code == status, response.text
+    assert not protected.called
+    assert open_target.called is open_target_called
