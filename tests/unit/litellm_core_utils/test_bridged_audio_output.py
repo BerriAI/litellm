@@ -125,16 +125,8 @@ ROUTER_SURFACES: Final = (
 )
 
 
-def _router_serving(model: str, model_info: Mapping[str, object]) -> Router:
-    return Router(
-        model_list=[
-            {
-                "model_name": model,
-                "litellm_params": {"model": model, "api_key": "test-key"},
-                "model_info": {**model_info},
-            }
-        ]
-    )
+def _router_serving(model: str) -> Router:
+    return Router(model_list=[{"model_name": model, "litellm_params": {"model": model, "api_key": "test-key"}}])
 
 
 @pytest.fixture(autouse=True)
@@ -237,33 +229,29 @@ async def test_tts_named_model_whose_row_allows_text_only_answers_reaches_upstre
     assert "La la la" in str(reply)
 
 
-@pytest.mark.respx(assert_all_called=True)
-@pytest.mark.parametrize("bridge", ROUTER_SURFACES)
-async def test_lyria_deployment_whose_model_info_allows_text_only_answers_reaches_upstream(
-    respx_mock: respx.MockRouter, bridge: RouterBridge
-) -> None:
-    upstream: Final = _upstream(respx_mock, GEMINI_API, SUNG_REPLY)
-    router: Final = _router_serving(LYRIA_MODEL, {"gemini_supports_text_only_output": True})
-
-    reply: Final = await bridge(router, LYRIA_MODEL)
-
-    assert upstream.call_count == 1
-    assert "La la la" in str(reply)
-
-
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.parametrize(("bridge", "endpoint"), ROUTER_BRIDGES)
-async def test_unlisted_deployment_whose_model_info_says_it_always_returns_audio_is_refused(
-    respx_mock: respx.MockRouter, bridge: RouterBridge, endpoint: str
+@pytest.mark.parametrize("deployment", ("lyria-with-model-info", "lyria-without-model-info"))
+async def test_lyria_deployment_model_info_cannot_let_any_lyria_deployment_through(
+    respx_mock: respx.MockRouter, bridge: RouterBridge, endpoint: str, deployment: str
 ) -> None:
     upstream: Final = respx_mock.post().mock(return_value=httpx.Response(200, json=SUNG_REPLY))
-    router: Final = _router_serving(UNLISTED_GEMINI_MODEL, {"gemini_supports_text_only_output": False})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "lyria-with-model-info",
+                "litellm_params": {"model": LYRIA_MODEL, "api_key": "test-key"},
+                "model_info": {"gemini_supports_text_only_output": True},
+            },
+            {"model_name": "lyria-without-model-info", "litellm_params": {"model": LYRIA_MODEL, "api_key": "test-key"}},
+        ]
+    )
 
     with pytest.raises(litellm.UnsupportedParamsError) as refusal:
-        await bridge(router, UNLISTED_GEMINI_MODEL)
+        await bridge(router, deployment)
 
     assert refusal.value.status_code == 400
-    assert f"{UNLISTED_GEMINI_MODEL} returns audio, which {endpoint} cannot carry" in str(refusal.value)
+    assert f"{LYRIA_MODEL} returns audio, which {endpoint} cannot carry" in str(refusal.value)
     assert upstream.call_count == 0
 
 
@@ -274,7 +262,7 @@ async def test_lyria_model_missing_from_the_cost_map_is_refused_behind_a_wildcar
     respx_mock: respx.MockRouter, bridge: RouterBridge, endpoint: str, lyria_model: str
 ) -> None:
     upstream: Final = respx_mock.post().mock(return_value=httpx.Response(200, json=SUNG_REPLY))
-    router: Final = _router_serving("gemini/*", {})
+    router: Final = _router_serving("gemini/*")
 
     with pytest.raises(litellm.UnsupportedParamsError) as refusal:
         await bridge(router, lyria_model)
@@ -291,7 +279,7 @@ async def test_gemini_model_missing_from_the_cost_map_reaches_upstream_behind_a_
     respx_mock: respx.MockRouter, bridge: RouterBridge, model: str
 ) -> None:
     upstream: Final = _upstream(respx_mock, GEMINI_API, SUNG_REPLY)
-    router: Final = _router_serving("gemini/*", {})
+    router: Final = _router_serving("gemini/*")
 
     reply: Final = await bridge(router, model)
 

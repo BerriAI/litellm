@@ -236,7 +236,6 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_pdf_input: bool | None
     gemini_supports_global_media_resolution: ReadOnly[bool | None]
     gemini_supports_media_resolution: ReadOnly[bool | None]
-    gemini_supports_text_only_output: ReadOnly[bool | None]
     supports_part_media_resolution: ReadOnly[bool | None]
     supports_media_in_tool_response: ReadOnly[bool | None]
     supports_speech_metadata: ReadOnly[bool | None]
