@@ -233,13 +233,6 @@ class CodeExecutionToolCaller(TypedDict):
 ToolCaller = DirectToolCaller | CodeExecutionToolCaller
 
 
-class AnthropicContainer(TypedDict, total=False):
-    """Container metadata for code execution."""
-
-    id: Required[str]
-    expires_at: str | None  # ISO 8601 timestamp
-
-
 AllAnthropicToolsValues = (
     AnthropicComputerTool
     | AnthropicHostedTools
@@ -892,14 +885,6 @@ class AnthropicResponse(LiteLLMBaseModel):
     """Billing and rate-limit usage."""
 
 
-from .openai import ChatCompletionUsageBlock
-
-
-class AnthropicChatCompletionUsageBlock(ChatCompletionUsageBlock, total=False):
-    cache_creation_input_tokens: int
-    cache_read_input_tokens: int
-
-
 ANTHROPIC_API_HEADERS: Final = {
     "anthropic-version",
     "anthropic-beta",
@@ -955,6 +940,7 @@ class ANTHROPIC_BETA_HEADER_VALUES(str, Enum):
     FAST_MODE_2026_02_01 = "fast-mode-2026-02-01"
     ADVISOR_TOOL_2026_03_01 = "advisor-tool-2026-03-01"
     PER_TURN_CONTROL_2026_07_01 = "per-turn-control-2026-07-01"
+    THINKING_TOKEN_COUNT_2026_05_13 = "thinking-token-count-2026-05-13"
     SERVER_SIDE_FALLBACK_2026_06_01 = "server-side-fallback-2026-06-01"
     DANGEROUS_TOOL_USE_2026_09_03 = "dangerous-tool-use-2026-09-03"
     MCP_CLIENT_2025_04_04 = "mcp-client-2025-04-04"

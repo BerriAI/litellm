@@ -63,10 +63,10 @@ class TestFetchModelIds:
         result = fetch_model_ids("http://localhost:4000", "sk-key", get=lambda *a, **k: _FakeResponse(200, listing))
         assert result == ("m-a",)
 
-    def test_a_listing_of_only_the_unrestricted_access_label_is_empty(self):
+    def test_a_listing_of_only_the_unrestricted_access_label_is_told_apart_from_a_key_with_no_models(self):
         listing = {"data": [{"id": "all-proxy-models"}]}
         result = fetch_model_ids("http://localhost:4000", "sk-key", get=lambda *a, **k: _FakeResponse(200, listing))
-        assert isinstance(result, PiSyncError) and result.kind is ListingFailure.EMPTY
+        assert isinstance(result, PiSyncError) and result.kind is ListingFailure.UNNAMED
 
     def test_returns_rows_with_optional_source_model_and_dedups_identical_rows(self):
         result = fetch_model_listing(

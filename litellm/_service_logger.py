@@ -301,21 +301,6 @@ class ServiceLogging(CustomLogger):
         if not hasattr(self, "dd_logger"):
             self.dd_logger: DataDogLogger = DataDogLogger()
 
-    async def init_otel_logger_if_none(self):
-        """
-        initializes otel_logger if it is None or no attribute exists on ServiceLogging Object
-
-        """
-        from litellm.proxy.proxy_server import open_telemetry_logger
-
-        if not hasattr(self, "otel_logger"):
-            if open_telemetry_logger is not None and isinstance(open_telemetry_logger, OpenTelemetry):
-                self.otel_logger: OpenTelemetry = open_telemetry_logger
-            else:
-                verbose_logger.warning(
-                    "ServiceLogger: open_telemetry_logger is None or not an instance of OpenTelemetry"
-                )
-
     async def async_service_failure_hook(
         self,
         service: ServiceTypes,

@@ -123,7 +123,9 @@ describe("groupsForNewServer", () => {
 });
 
 describe("canChooseAuthType", () => {
-  it.each(["oauth2_token_exchange", "oauth2_id_jag", "aws_sigv4"])("keeps %s for a proxy admin", (authType) => {
+  const refused = ["oauth2_token_exchange", "oauth2_id_jag", "aws_sigv4", "true_passthrough", "oauth_delegate"];
+
+  it.each(refused)("keeps %s for a proxy admin", (authType) => {
     expect(canChooseAuthType(authType, EVERY_GROUP)).toBe(true);
     expect(canChooseAuthType(authType, new Set(["connection"]))).toBe(false);
   });

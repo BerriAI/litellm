@@ -201,6 +201,36 @@ def test_a_role_adds_only_tools_of_servers_it_may_hand_out(
     assert _entries(made_by_admin) == [_tool(remote)]
 
 
+def test_a_role_is_told_which_servers_it_may_add_and_the_save_agrees(
+    scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+) -> None:
+    first, second = two_proxies
+    writer: Final = holder(scenario, WRITE)
+    remote, program, waiting = saved_server(first, scenario), _program(first, scenario), saved_server(first, scenario)
+    write_rows(
+        'UPDATE "LiteLLM_MCPServerTable" SET approval_status = %s WHERE server_id = %s', ("pending_review", waiting)
+    )
+
+    asked: Final = {"server_ids": [remote, program, waiting]}
+    told: Final = second.request("POST", "/v1/mcp/toolset/addable_servers", asked, key=writer)
+    untold: Final = second.request("POST", "/v1/mcp/toolset/addable_servers", asked, key=holder(scenario, READ))
+    assert told.status_code == 200, told.text
+    addable: Final = set(told.json()["server_ids"])
+    answers: Final = {
+        each: second.request("POST", "/v1/mcp/toolset", {"toolset_name": _name(), "tools": [_tool(each)]}, key=writer)
+        for each in (remote, program, waiting)
+    }
+    made: Final = tuple(str(each.json()["toolset_id"]) for each in answers.values() if each.status_code == 201)
+    scenario.cleanups.callback(
+        write_rows, 'DELETE FROM "LiteLLM_MCPToolsetTable" WHERE toolset_id = ANY(%s)', (list(made),)
+    )
+    saves: Final = {each: answer.status_code for each, answer in answers.items()}
+
+    assert {each: each in addable for each in saves} == {remote: True, program: False, waiting: False}
+    assert saves == {remote: 201, program: 403, waiting: 403}
+    assert untold.status_code == 403, untold.text
+
+
 def test_a_role_naming_more_servers_than_one_query_binds_is_refused(
     scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
 ) -> None:

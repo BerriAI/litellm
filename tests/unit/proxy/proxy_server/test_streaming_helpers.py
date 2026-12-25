@@ -52,7 +52,6 @@ from litellm.proxy.proxy_server import (
     _restamp_streaming_chunk_model,
     _serialize_streaming_chunk,
     async_data_generator,
-    data_generator,
     select_data_generator,
 )
 from litellm.types.llms.openai import (
@@ -514,39 +513,8 @@ class _FakeStream:
 # ---------------------------------------------------------------------------
 
 
-def test_data_generator_yields_sse_lines_for_dict_chunks():
-    class DictChunk:
-        def __init__(self, payload):
-            self._payload = payload
-
-        def dict(self):
-            return self._payload
-
-    chunks = [
-        DictChunk({"id": "1", "object": "chat.completion.chunk", "model": "gpt-4"}),
-        DictChunk({"id": "2", "object": "chat.completion.chunk", "model": "gpt-4"}),
-    ]
-    out = list(data_generator(chunks))
-
-    assert len(out) == 2
-    payloads = [json.loads(line.removeprefix("data: ").rstrip("\n\n")) for line in out]
-    assert normalize(payloads[0]) == {
-        "id": "<VOLATILE>",
-        "object": "chat.completion.chunk",
-        "model": "gpt-4",
-    }
-    assert payloads[1]["model"] == "gpt-4"
 
 
-def test_data_generator_fallback_when_dict_raises_exception():
-    class BadChunk:
-        def dict(self):
-            raise RuntimeError("cannot serialize")
-
-    # When .dict() raises, the inner json.dumps(chunk) on a non-JSON-serializable
-    # instance also raises — the generator does not catch the second failure.
-    with pytest.raises((TypeError, RuntimeError)):
-        list(data_generator([BadChunk()]))
 
 
 # ---------------------------------------------------------------------------
@@ -2758,13 +2726,14 @@ def test_select_data_generator_missing_required_kwarg_raises_type_error():
 # ---------------------------------------------------------------------------
 
 
-from litellm.proxy.proxy_server import (  # noqa: E402
+from litellm.proxy.proxy_server import (  # noqa: E402  # noqa: E402
+    _KEEPALIVE_MAX_SECONDS,
+    _KEEPALIVE_MIN_SECONDS,
     _iter_with_keepalive,
     _keepalive_from_deployment_config,
     _make_keepalive_resolver,
     _resolve_keepalive_seconds,
 )
-from litellm.proxy.proxy_server import _KEEPALIVE_MAX_SECONDS, _KEEPALIVE_MIN_SECONDS  # noqa: E402
 
 
 @pytest.mark.asyncio

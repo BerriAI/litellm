@@ -10,7 +10,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-
 sys.path.insert(
     0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../../.."))
 )
@@ -58,18 +57,8 @@ class TestSimpleProviderConfigSupportedEndpoints:
         assert config.supported_endpoints == ["/v1/responses"]
 
 
-class TestJSONProviderRegistryResponsesAPI:
-    """Test supports_responses_api on JSONProviderRegistry."""
 
 
-    def test_nonexistent_provider(self):
-        """Non-existent provider returns False"""
-        from litellm.llms.openai_like.json_loader import JSONProviderRegistry
-
-        assert (
-            JSONProviderRegistry.supports_responses_api("nonexistent_provider_xyz")
-            is False
-        )
 
 
 class TestCreateResponsesConfigClass:
