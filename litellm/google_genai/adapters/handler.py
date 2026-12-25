@@ -5,7 +5,7 @@ from openai.types.chat import ChatCompletionStreamOptionsParam
 from typing_extensions import TypedDict
 
 import litellm
-from litellm.caching.caching import request_cache_controls, with_caller_message_count
+from litellm.caching.caching import REQUEST_CACHE_OPT_OUT_PARAMS, request_cache_controls, with_caller_message_count
 from litellm.litellm_core_utils.add_retry_fallback_headers import get_hidden_params_dict
 from litellm.litellm_core_utils.hidden_params import (
     fireworks_provider_headers,
@@ -98,7 +98,7 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
-            completion_kwargs.update(request_cache_controls(extra_kwargs))
+            completion_kwargs.update(request_cache_controls(extra_kwargs, REQUEST_CACHE_OPT_OUT_PARAMS))
         completion_kwargs.update(
             with_caller_message_count(extra_kwargs or {}, len(contents) if isinstance(contents, list) else None)
         )

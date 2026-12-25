@@ -4578,56 +4578,82 @@ def test_sync_cached_stream_keeps_response_text_out_of_original_response(monkeyp
     assert "ZEBRA" not in str(recorder.cache_hit_original_responses[0]), recorder.cache_hit_original_responses
 
 
-def test_sync_completion_with_a_cache_key_a_responses_call_already_used_reaches_the_provider(
-    monkeypatch: pytest.MonkeyPatch,
-):
+_CROSS_ENDPOINT_RESPONSES_BODY: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-6-luna",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "from responses", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
+}
+
+_CROSS_ENDPOINT_CHAT_BODY: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "grok",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from chat"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+}
+
+_UPSTREAM: Final = {"api_base": "http://upstream.test/v1", "api_key": "k", "cache_key": "shared"}
+_CHAT_REQUEST: Final = {"model": "hosted_vllm/grok", "messages": [{"role": "user", "content": "Pick a number"}], **_UPSTREAM}
+_RESPONSES_REQUEST: Final = {"model": "openai/gpt-6-luna", "input": "Pick a number", **_UPSTREAM}
+
+
+@pytest.fixture
+def _cross_endpoint_upstream(monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.Route]:
     monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    responses_body: Final = {
-        "id": "resp_1",
-        "object": "response",
-        "created_at": 1,
-        "status": "completed",
-        "model": "gpt-6-luna",
-        "output": [
-            {
-                "type": "message",
-                "id": "msg_1",
-                "status": "completed",
-                "role": "assistant",
-                "content": [{"type": "output_text", "text": "from responses", "annotations": []}],
-            }
-        ],
-        "usage": {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5},
-    }
-    chat_body: Final = {
-        "id": "chatcmpl-1",
-        "object": "chat.completion",
-        "created": 1,
-        "model": "grok",
-        "choices": [{"index": 0, "message": {"role": "assistant", "content": "from chat"}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
-    }
-
-    with respx.mock() as upstream:
-        upstream.post("http://upstream.test/v1/responses").mock(return_value=httpx.Response(200, json=responses_body))
-        chat_route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
-            return_value=httpx.Response(200, json=chat_body)
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post("http://upstream.test/v1/responses").mock(
+            return_value=httpx.Response(200, json=_CROSS_ENDPOINT_RESPONSES_BODY)
         )
-        responses(
-            model="openai/gpt-6-luna",
-            input="Pick a number",
-            api_base="http://upstream.test/v1",
-            api_key="k",
-            cache_key="shared",
-        )
-        response: Final = completion(
-            model="hosted_vllm/grok",
-            messages=[{"role": "user", "content": "Pick a number"}],
-            api_base="http://upstream.test/v1",
-            api_key="k",
-            cache_key="shared",
+        yield upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CROSS_ENDPOINT_CHAT_BODY)
         )
 
-    assert chat_route.call_count == 1
+
+def test_sync_completion_with_a_cache_key_a_responses_call_already_used_reaches_the_provider(
+    _cross_endpoint_upstream: respx.Route,
+):
+    responses(**_RESPONSES_REQUEST)
+    response: Final = completion(**_CHAT_REQUEST)
+
+    assert _cross_endpoint_upstream.call_count == 1
     assert response.choices[0].message.content == "from chat"
+
+
+@pytest.mark.asyncio
+async def test_async_completion_with_a_cache_key_a_responses_call_already_used_reaches_the_provider(
+    _cross_endpoint_upstream: respx.Route,
+):
+    await aresponses(**_RESPONSES_REQUEST)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    response: Final = await litellm.acompletion(**_CHAT_REQUEST)
+
+    assert _cross_endpoint_upstream.call_count == 1
+    assert response.choices[0].message.content == "from chat"
+
+
+@pytest.mark.asyncio
+async def test_messages_call_with_a_cache_key_a_chat_call_already_used_gets_a_message(
+    _cross_endpoint_upstream: respx.Route,
+):
+    await litellm.acompletion(**_CHAT_REQUEST)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    message: Final = await litellm.anthropic.messages.acreate(
+        model="hosted_vllm/grok", messages=[{"role": "user", "content": "Pick a number"}], max_tokens=16, **_UPSTREAM
+    )
+
+    assert message["type"] == "message"
+    assert message["content"][0]["text"] == "from chat"

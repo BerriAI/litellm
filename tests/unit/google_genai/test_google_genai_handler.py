@@ -737,23 +737,6 @@ class _FakeClock:
         self.now += seconds
 
 
-@pytest.mark.parametrize(("request_kwargs", "upstream_calls"), [({}, 2), ({"cache_key": "shared"}, 1)])
-@pytest.mark.asyncio
-async def test_generate_content_adapter_honors_request_cache_key(
-    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch, request_kwargs: dict[str, object], upstream_calls: int
-):
-    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
-
-    with respx.mock() as upstream:
-        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
-            return_value=httpx.Response(200, json=_CHAT_BODY)
-        )
-        await _call_generate_content("agenerate_content", request_kwargs, text="Pick a number")
-        await _call_generate_content("agenerate_content", request_kwargs, text="Pick a letter")
-
-    assert route.call_count == upstream_calls
-
-
 @pytest.mark.parametrize(("request_kwargs", "upstream_calls"), [({}, 1), ({"ttl": 5}, 2)])
 @pytest.mark.asyncio
 async def test_generate_content_adapter_honors_request_ttl(
@@ -985,22 +968,24 @@ async def test_generate_content_with_a_cache_key_a_responses_call_already_used_r
 
 
 @pytest.mark.asyncio
-async def test_messages_call_with_a_cache_key_generate_content_already_used_gets_a_message(
+async def test_responses_call_with_a_cache_key_generate_content_already_used_gets_a_response(
     _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
 
     with respx.mock() as upstream:
         upstream.post("http://upstream.test/v1/chat/completions").mock(return_value=httpx.Response(200, json=_CHAT_BODY))
+        responses_route: Final = upstream.post("http://upstream.test/v1/responses").mock(
+            return_value=httpx.Response(200, json=_RESPONSES_BODY)
+        )
         await _call_generate_content("agenerate_content", {"cache_key": "shared"})
-        message: Final = await litellm.anthropic.messages.acreate(
-            model="hosted_vllm/grok",
-            messages=[{"role": "user", "content": "Pick a number"}],
-            max_tokens=16,
+        response: Final = await litellm.aresponses(
+            model="openai/gpt-6-luna",
+            input="Pick a number",
             api_base="http://upstream.test/v1",
             api_key="k",
             cache_key="shared",
         )
 
-    assert message["type"] == "message"
-    assert message["content"][0]["text"] == "144"
+    assert responses_route.call_count == 1
+    assert response.output_text == "from responses"
