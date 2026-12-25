@@ -2083,6 +2083,36 @@ def test_get_model_from_request_bedrock_count_tokens_uses_body_model():
     )
 
 
+@pytest.mark.parametrize(
+    "request_data",
+    (
+        {"input": {"converse": {"messages": [{"role": "user", "content": [{"text": "hi"}]}]}}},
+        {"model": "us.anthropic.claude-sonnet-4-6", "input": {"invokeModel": {"body": "e30="}}},
+    ),
+    ids=("aws-sdk-body", "aws-sdk-body-with-another-body-model"),
+)
+def test_get_model_from_request_bedrock_native_count_tokens_checks_the_model_it_counts_on(
+    request_data: dict[str, object],
+) -> None:
+    assert (
+        get_model_from_request(
+            request_data=request_data,
+            route="/bedrock/model/anthropic.claude-haiku-4-5-20251001-v1:0/count-tokens",
+        )
+        == "anthropic.claude-haiku-4-5-20251001-v1:0"
+    )
+
+
+def test_get_model_from_request_bedrock_anthropic_count_tokens_body_on_a_model_path_checks_its_body_model():
+    assert (
+        get_model_from_request(
+            request_data={"model": "us.anthropic.claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]},
+            route="/bedrock/model/anthropic.claude-haiku-4-5-20251001-v1:0/count-tokens",
+        )
+        == "us.anthropic.claude-sonnet-4-6"
+    )
+
+
 def test_get_model_from_request_bedrock_uppercase_count_tokens_segment_is_not_count_tokens():
     assert (
         get_model_from_request(

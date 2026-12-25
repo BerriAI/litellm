@@ -1947,7 +1947,11 @@ async def handle_bedrock_count_tokens(
     )
 
 
-def _bedrock_count_tokens_path_model(endpoint: str) -> str | None:
+def is_bedrock_native_count_tokens_body(request_body: Mapping[str, object]) -> bool:
+    return isinstance(request_body.get("input"), dict)
+
+
+def bedrock_count_tokens_path_model(endpoint: str) -> str | None:
     try:
         return extract_model_from_bedrock_endpoint(endpoint) or None
     except ValueError:
@@ -1977,9 +1981,9 @@ async def _bedrock_count_tokens(
     from litellm.proxy.litellm_pre_call_utils import request_routing_metadata
     from litellm.proxy.proxy_server import route_count
 
-    native_count: Final = isinstance(request_body.get("input"), dict)
+    native_count: Final = is_bedrock_native_count_tokens_body(request_body)
     model: Final = (
-        _bedrock_count_tokens_path_model(endpoint) if native_count else _optional_str(request_body.get("model"))
+        bedrock_count_tokens_path_model(endpoint) if native_count else _optional_str(request_body.get("model"))
     )
     try:
         if not model:

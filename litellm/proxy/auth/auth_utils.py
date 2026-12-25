@@ -3194,7 +3194,7 @@ def get_model_from_request(
         model = _model_from_route_path(route)
 
     if route.lower().startswith("/bedrock"):
-        bedrock_model: Final = _model_from_bedrock_route(route)
+        bedrock_model: Final = _model_from_bedrock_route(route, handler_request_data)
         return model if bedrock_model is None else bedrock_model
 
     if route.lower().startswith(("/azure/", "/azure_ai/")):
@@ -3306,15 +3306,21 @@ def _router_model_in_azure_deployment_segment(route: str, llm_router: Router | N
     return match.group(1) if match.group(1) in llm_router.registry().names() else None
 
 
-def _model_from_bedrock_route(route: str) -> str | None:
+def _model_from_bedrock_route(route: str, request_data: Mapping[str, object]) -> str | None:
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
+        bedrock_count_tokens_path_model,
         extract_model_from_bedrock_endpoint,
         is_bedrock_count_tokens_endpoint,
+        is_bedrock_native_count_tokens_body,
     )
 
     bedrock_endpoint: Final = re.sub(r"^/bedrock/", "", route, flags=re.IGNORECASE)
     if is_bedrock_count_tokens_endpoint(bedrock_endpoint):
-        return None
+        return (
+            bedrock_count_tokens_path_model(bedrock_endpoint)
+            if is_bedrock_native_count_tokens_body(request_data)
+            else None
+        )
     try:
         return extract_model_from_bedrock_endpoint(bedrock_endpoint)
     except ValueError:
