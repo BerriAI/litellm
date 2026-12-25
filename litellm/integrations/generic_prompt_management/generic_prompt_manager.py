@@ -375,8 +375,8 @@ class GenericPromptManager(CustomPromptManagement):
             if "content" in updated_message and isinstance(updated_message["content"], str):
                 content = updated_message["content"]
                 for key, value in variables.items():
-                    content = content.replace(f"{{{key}}}", str(value))
                     content = content.replace(f"{{{{{key}}}}}", str(value))  # Also support {{key}}
+                    content = content.replace(f"{{{key}}}", str(value))
                 updated_message["content"] = content
             updated_messages.append(updated_message)
 
