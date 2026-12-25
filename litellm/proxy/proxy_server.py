@@ -675,14 +675,11 @@ from litellm.proxy.common_utils.model_listing_utils import (
     alias_listing_entries,
     alias_target,
     caller_alias_maps,
-    claude_code_looks_listed,
-    claude_code_requested_group,
     claude_code_view_ids,
     configured_descriptions,
     configured_display_names,
     dispatched_model,
     dispatcher,
-    is_claude_code_client,
     label_entries,
     team_alias_lookup,
     unlisted_alias_targets,
@@ -14723,8 +14720,7 @@ async def model_info(
     scoping, health filtering, paused deployments) drives both endpoints; the
     listing's public id must resolve to the same internal deployment here.
     A request with an `anthropic-version` header gets the Anthropic Models API
-    shape, the same entry `/v1/models` lists for the model under that header,
-    and Claude Code may name a model by the id its listing view shows it under.
+    shape, the same entry `/v1/models` lists for the model under that header.
     """
     global llm_model_list, general_settings, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
 
@@ -14738,17 +14734,6 @@ async def model_info(
     )
 
     caller_aliases: Final = await request_caller_aliases(user_api_key_dict, team_id)
-    effective_team_id: Final = team_id or user_api_key_dict.team_id
-    http_request: Final = cast(Request | None, request)  # cast-ok: in-process callers pass no request
-    client_headers: Final[Mapping[str, str]] = http_request.headers if http_request is not None else _EMPTY_HEADERS
-    wants_anthropic_format: Final = client_headers.get("anthropic-version") is not None
-    claude_code_view: Final = wants_anthropic_format and is_claude_code_client(client_headers)
-    alias_maps: Final = (*caller_aliases.rewrite, caller_aliases.router)
-    requested_model_id: Final = (
-        claude_code_requested_group(model_id, llm_router, effective_team_id, alias_maps)
-        if claude_code_view and llm_router is not None and claude_code_looks_listed(model_id)
-        else None
-    ) or model_id
     available: Final = await get_available_model_listing_for_user(
         user_api_key_dict=user_api_key_dict,
         llm_router=llm_router,
@@ -14803,10 +14788,10 @@ async def model_info(
     alias_lookup_id: Final = team_alias_lookup(caller_aliases, listed_entries)
     aliased_model_id: Final = (
         None
-        if requested_model_id in verdict.hid
-        else available.lookup_id_of(requested_model_id, alias_lookup_id)
+        if model_id in verdict.hid
+        else available.lookup_id_of(model_id, alias_lookup_id)
         or alias_target(
-            requested_model_id,
+            model_id,
             caller_aliases,
             listed_entries,
             _describable_model_groups(
@@ -14815,16 +14800,13 @@ async def model_info(
         )
     )
     resolved_model_id: Final = TeamModelNameTranslator.resolve_public_name(
-        model_id=aliased_model_id or requested_model_id,
+        model_id=aliased_model_id or model_id,
         available_models=all_models,
         llm_router=llm_router,
         general_settings=settings,
     )
 
-    unlisted: Final = all(response_id != requested_model_id for response_id, _ in listed_entries)
-    if unlisted and requested_model_id != model_id and resolved_model_id not in all_models:
-        raise HTTPException(status_code=404, detail=f"The model `{model_id}` does not exist or is not accessible")
-    if unlisted:
+    if all(response_id != model_id for response_id, _ in listed_entries):
         validate_model_access(model_id=resolved_model_id, available_models=all_models)
 
     # Get provider information from the router deployment
@@ -14850,23 +14832,18 @@ async def model_info(
         llm_router=llm_router,
         team_id=team_id or user_api_key_dict.team_id,
     )
-    response_id: Final = (
-        requested_model_id if aliased_model_id else internal_to_public.get(resolved_model_id, requested_model_id)
-    )
+    response_id: Final = model_id if aliased_model_id else internal_to_public.get(resolved_model_id, model_id)
     public_response: Final[ModelInfoResponse] = {**response, "id": response_id}
-    if not wants_anthropic_format:
+    http_request: Final = cast(Request | None, request)  # cast-ok: in-process callers pass no request
+    if http_request is None or http_request.headers.get("anthropic-version") is None:
         return public_response
+    effective_team_id: Final = team_id or user_api_key_dict.team_id
     labels: Final = label_entries(
         available.described_by_served_models(listed_entries, alias_lookup_id), ((response_id, resolved_model_id),)
     )
     return create_anthropic_model_response(
         public_response,
         display_names=configured_display_names(labels, llm_router),
-        listed_ids=claude_code_view_ids(
-            (public_response,),
-            client_headers,
-            ClaudeCodeRoutingNames(llm_router, effective_team_id, alias_maps),
-        ),
         descriptions=configured_descriptions(
             labels,
             llm_router,

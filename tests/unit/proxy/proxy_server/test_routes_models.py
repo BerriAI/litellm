@@ -408,28 +408,28 @@ def router_for_model_retrieval(monkeypatch: pytest.MonkeyPatch) -> Router:
         model_list=[
             {
                 "model_name": "named",
-                "litellm_params": {"model": "anthropic/claude-haiku-4-5", "api_key": "test-provider-key"},
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "test-provider-key"},
                 "model_info": {"display_name": "Named Model", "description": "A configured model description"},
             },
-            {"model_name": "plain", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-provider-key"}},
+            {"model_name": "plain", "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "test-provider-key"}},
             {
                 "model_name": "claude-big",
-                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "test-provider-key"},
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-6", "api_key": "test-provider-key"},
                 "model_info": {"max_input_tokens": 1000000},
             },
             {
                 "model_name": "shared",
-                "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-provider-key"},
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "test-provider-key"},
                 "model_info": {"team_id": "team-2", "description": "Another team's description"},
             },
             {
                 "model_name": "shared",
-                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-provider-key"},
+                "litellm_params": {"model": "openai/gpt-6.2-sol", "api_key": "test-provider-key"},
                 "model_info": {"description": "A shared description"},
             },
             {
                 "model_name": "model_name_team-1_sonnet",
-                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "test-provider-key"},
+                "litellm_params": {"model": "anthropic/claude-sonnet-5-6", "api_key": "test-provider-key"},
                 "model_info": {
                     "team_id": "team-1",
                     "team_public_model_name": "team-sonnet",
@@ -488,40 +488,20 @@ def test_an_anthropic_client_retrieves_the_model_entry_the_listing_shows(
 
 
 @pytest.mark.usefixtures("router_for_model_retrieval")
-@pytest.mark.parametrize("prefix", ["/v1/models", "/models"])
 @pytest.mark.parametrize("model_id", ["named", "plain", "claude-big"])
-def test_claude_code_retrieves_each_model_under_the_id_its_listing_shows(
-    client: TestClient, auth_as: _AuthAs, prefix: str, model_id: str
+def test_claude_code_retrieves_a_model_under_the_name_it_asked_for(
+    client: TestClient, auth_as: _AuthAs, model_id: str
 ) -> None:
     headers: Final = {**_ANTHROPIC_HEADERS, "user-agent": "claude-cli/2.1.299 (external, cli)"}
     with auth_as():
-        listing: Final = client.get(prefix, headers=headers)
-        listed: Final = next(row for row in listing.json()["data"] if row["source_model"] == model_id)
-        by_served_name: Final = client.get(f"{prefix}/{model_id}", headers=headers)
-        by_listed_id: Final = client.get(f"{prefix}/{listed['id']}", headers=headers)
+        retrieved: Final = client.get(f"/v1/models/{model_id}", headers=headers)
 
-    assert listed["id"] != model_id, listed
-    assert by_served_name.json() == listed, by_served_name.text
-    assert by_listed_id.json() == listed, by_listed_id.text
-
-
-@pytest.mark.usefixtures("router_for_model_retrieval")
-def test_claude_code_retrieve_refuses_a_listed_id_the_key_cannot_use_like_a_missing_one(
-    client: TestClient, auth_as: _AuthAs
-) -> None:
-    headers: Final = {**_ANTHROPIC_HEADERS, "user-agent": "claude-cli/2.1.299 (external, cli)"}
-    with auth_as():
-        listing: Final = client.get("/v1/models", headers=headers)
-    denied_id: Final = next(row["id"] for row in listing.json()["data"] if row["source_model"] == "plain")
-    missing_id: Final = denied_id.replace(b"plain".hex(), b"no-such-model".hex())
-    with auth_as(LitellmUserRoles.INTERNAL_USER, models=["named"]):
-        denied: Final = client.get(f"/v1/models/{denied_id}", headers=headers)
-        missing: Final = client.get(f"/v1/models/{missing_id}", headers=headers)
-
-    assert missing_id != denied_id
-    assert (denied.status_code, missing.status_code) == (404, 404)
-    assert denied.text.replace(denied_id, "<id>") == missing.text.replace(missing_id, "<id>"), denied.text
-    assert denied_id in denied.text
+    assert retrieved.status_code == 200, retrieved.text
+    assert (retrieved.json()["id"], retrieved.json()["type"], "source_model" in retrieved.json()) == (
+        model_id,
+        "model",
+        False,
+    )
 
 
 @pytest.mark.usefixtures("router_for_model_retrieval")

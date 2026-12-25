@@ -3939,10 +3939,9 @@ def create_anthropic_model_response(
     model: ModelInfoResponse,
     *,
     display_names: Mapping[str, str],
-    listed_ids: Mapping[str, str],
     descriptions: Mapping[str, str],
 ) -> Mapping[str, object]:
-    return _anthropic_model_entry(model, _anthropic_created_at(), display_names, listed_ids, descriptions)
+    return _anthropic_model_entry(model, _anthropic_created_at(), display_names, MappingProxyType({}), descriptions)
 
 
 def create_anthropic_model_list_response(
