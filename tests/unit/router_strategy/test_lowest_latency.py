@@ -4,6 +4,7 @@
 #    the ModelResponse branch, so the raw timedelta used to leak into the
 #    latency list and break the Redis cache sync). Issue #33169.
 
+import asyncio
 import copy
 import json
 import sys
@@ -23,10 +24,13 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
+from litellm.constants import MAX_CALLBACKS
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.router import Router
 from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler, RoutingArgs
 from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponseAPIUsage, ResponsesAPIResponse
+from litellm.utils import Rules, function_setup
 
 DEPLOYMENT_ID = "9876"
 KWARGS = {
@@ -1538,6 +1542,103 @@ async def test_router_streaming_uses_lowest_latency_deployment() -> None:
     assert "".join(
         chunk.choices[0].delta.content or "" for chunk in chunks
     ) == "Hello world"
+
+
+def _latency_router_for(deployment_id: str, routing_strategy: str = "latency-based-routing") -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "shared-group",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "mock_response": "ok"},
+                "model_info": {"id": deployment_id},
+            }
+        ],
+        routing_strategy=routing_strategy,
+        num_retries=0,
+    )
+
+
+def _latencies_recorded_by(router: Router) -> Mapping[str, int]:
+    latency_map: Final = router.health().store.get_cache("shared-group_map") or {}
+    return {deployment_id: len(recorded["latency_normalized"]) for deployment_id, recorded in latency_map.items()}
+
+
+async def _send_and_log(router: Router, **params: object) -> None:
+    try:
+        response: Final = await router.acompletion(
+            model="shared-group", messages=[{"role": "user", "content": "hi"}], **params
+        )
+        if params.get("stream"):
+            assert [chunk async for chunk in response]
+    finally:
+        await asyncio.sleep(0)
+        await GLOBAL_LOGGING_WORKER.flush()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_each_latency_router_in_a_process_records_only_the_calls_it_routed(stream: bool) -> None:
+    first: Final = _latency_router_for("first")
+    second: Final = _latency_router_for("second")
+
+    await _send_and_log(second, stream=stream)
+
+    assert (_latencies_recorded_by(first), _latencies_recorded_by(second)) == ({}, {"second": 1})
+
+    await _send_and_log(first, stream=stream)
+
+    assert (_latencies_recorded_by(first), _latencies_recorded_by(second)) == ({"first": 1}, {"second": 1})
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_overrides_its_router_to_latency_routing_is_recorded_once() -> None:
+    latency_router: Final = _latency_router_for("latency")
+    shuffle_router: Final = _latency_router_for("shuffle", routing_strategy="simple-shuffle")
+    logging_obj, _ = function_setup(
+        "acompletion", Rules(), FROZEN_NOW, model="shared-group", messages=[], litellm_call_id="call"
+    )
+
+    await _send_and_log(shuffle_router, routing_strategy="latency-based-routing", litellm_logging_obj=logging_obj)
+
+    assert (_latencies_recorded_by(latency_router), _latencies_recorded_by(shuffle_router)) == ({}, {"shuffle": 1})
+
+
+def test_a_sync_call_is_recorded_by_the_latency_router_that_routed_it() -> None:
+    first: Final = _latency_router_for("first")
+    second: Final = _latency_router_for("second")
+    request: Final = {"metadata": {"model_group": "shared-group"}}
+    picked: Final = second.get_available_deployment(model="shared-group", request_kwargs=request)
+
+    for callback in litellm.callbacks:
+        callback.log_success_event(
+            {"litellm_params": {**request, "model_info": picked["model_info"]}},
+            _chat_response(completion_tokens=4),
+            FROZEN_EPOCH,
+            FROZEN_EPOCH + 1,
+        )
+
+    assert (_latencies_recorded_by(first), _latencies_recorded_by(second)) == ({}, {"second": 1})
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_penalizes_the_deployment_in_the_latency_router_that_routed_it() -> None:
+    first: Final = _latency_router_for("first")
+    second: Final = _latency_router_for("second")
+
+    with pytest.raises(litellm.Timeout):
+        await _send_and_log(second, mock_timeout=True, timeout=0.01)
+
+    assert (_latencies_recorded_by(first), _latencies_recorded_by(second)) == ({}, {"second": 1})
+
+
+@pytest.mark.asyncio
+async def test_many_latency_routers_share_one_callback_and_the_last_still_records() -> None:
+    routers: Final = tuple(_latency_router_for(f"deployment-{index}") for index in range(MAX_CALLBACKS + 1))
+
+    await _send_and_log(routers[-1])
+
+    assert _latencies_recorded_by(routers[-1]) == {f"deployment-{MAX_CALLBACKS}": 1}
+    assert sum(isinstance(callback, LowestLatencyLoggingHandler) for callback in litellm.callbacks) == 1
 
 
 def test_latency_cache_honors_custom_ttl() -> None:
