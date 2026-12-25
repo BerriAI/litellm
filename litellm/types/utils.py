@@ -70,7 +70,12 @@ from litellm.types.llms.base import (
     LiteLLMPydanticObjectBase,
 )
 from litellm.types.mcp import MCPServerCostInfo
-from litellm.types.token_count import TokenCountModelInfo, TokenCountSource, TokenCountTokenizer
+from litellm.types.token_count import (
+    TokenCountModelInfo,
+    TokenCountSource,
+    TokenCountThinkingSwitch,
+    TokenCountTokenizer,
+)
 from litellm.types.workload_identity import (
     ANTHROPIC_WIF_KWARGS_KEYS,
     OPENAI_WIF_KWARGS_KEYS,
@@ -286,6 +291,11 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     token_count_tool_framing: ReadOnly[int | None]
     token_count_responses_framing: ReadOnly[int | None]
     token_count_responses_tool_framing: ReadOnly[int | None]
+    token_count_thinking_framing: ReadOnly[int | None]
+    token_count_non_thinking_framing: ReadOnly[int | None]
+    token_count_thinking_on_by_default: ReadOnly[bool | None]
+    token_count_thinking_switches: ReadOnly[Sequence[TokenCountThinkingSwitch] | None]
+    token_count_responses_thinking_switches: ReadOnly[Sequence[TokenCountThinkingSwitch] | None]
     token_count_model: ReadOnly[TokenCountModelInfo | None]
     token_count_tokenizer: ReadOnly[TokenCountTokenizer | None]
 
@@ -2079,6 +2089,14 @@ def _carries_non_finite_number(cost: object) -> bool:
     return any(_is_non_finite_float(member) for member in _COST_BREAKDOWN_ADAPTER.validate_python(cost).values())
 
 
+def _with_cache_creation_split(
+    details: PromptTokensDetailsWrapper | None, split: CacheCreationTokenDetails | None
+) -> PromptTokensDetailsWrapper | None:
+    if split is None:
+        return details
+    return (details or PromptTokensDetailsWrapper()).model_copy(update={"cache_creation_token_details": split})
+
+
 class Usage(SafeAttributeModel, CompletionUsage):
     model_config = ConfigDict(defer_build=False)
 
@@ -2179,12 +2197,16 @@ class Usage(SafeAttributeModel, CompletionUsage):
             else:
                 _prompt_tokens_details.cache_write_tokens = params["cache_creation_input_tokens"]
 
+        prompt_tokens_details_with_split: Final = _with_cache_creation_split(
+            _prompt_tokens_details, _nested_cache_creation_token_details(params.get("cache_creation"))
+        )
+
         super().__init__(
             prompt_tokens=prompt_tokens or 0,
             completion_tokens=completion_tokens or 0,
             total_tokens=total_tokens or 0,
             completion_tokens_details=_completion_tokens_details or None,
-            prompt_tokens_details=_prompt_tokens_details or None,
+            prompt_tokens_details=prompt_tokens_details_with_split or None,
         )
 
         if isinstance(server_tool_use, dict):
@@ -4508,6 +4530,11 @@ DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
         "token_count_tool_framing",
         "token_count_responses_framing",
         "token_count_responses_tool_framing",
+        "token_count_thinking_framing",
+        "token_count_non_thinking_framing",
+        "token_count_thinking_on_by_default",
+        "token_count_thinking_switches",
+        "token_count_responses_thinking_switches",
         "token_count_model",
     }
 )
