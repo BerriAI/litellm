@@ -1,5 +1,6 @@
 import asyncio, copy, importlib, os, time
 from datetime import datetime
+from typing import Final
 
 import pytest
 
@@ -181,10 +182,11 @@ def _chat_response_with_fifteen_tokens() -> litellm.ModelResponse:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_log_success_event_counts_no_tpm_or_rpm_for_a_response_cache_hit(use_async: bool):
-    cache = DualCache()
-    handler = LowestCostLoggingHandler(router_cache=cache)
-    start, end = datetime(2026, 1, 1, 12, 0, 0), datetime(2026, 1, 1, 12, 0, 2)
+async def test_log_success_event_counts_no_tpm_or_rpm_for_a_response_cache_hit(use_async: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestCostLoggingHandler(router_cache=cache)
+    start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    end: Final = datetime(2026, 1, 1, 12, 0, 2)
 
     for kwargs in (KWARGS, {**KWARGS, "cache_hit": True}, {**KWARGS, "cache_hit": True}):
         if use_async:
@@ -195,11 +197,12 @@ async def test_log_success_event_counts_no_tpm_or_rpm_for_a_response_cache_hit(u
     assert _recorded_minute_counters(cache) == {"tpm": 15, "rpm": 1}
 
 
-def test_request_supplied_cache_hit_still_counts_the_provider_call():
-    cache = DualCache()
-    handler = LowestCostLoggingHandler(router_cache=cache)
-    start, end = datetime(2026, 1, 1, 12, 0, 0), datetime(2026, 1, 1, 12, 0, 2)
-    logging_obj = LitellmLogging(
+def test_request_supplied_cache_hit_still_counts_the_provider_call() -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestCostLoggingHandler(router_cache=cache)
+    start: Final = datetime(2026, 1, 1, 12, 0, 0)
+    end: Final = datetime(2026, 1, 1, 12, 0, 2)
+    logging_obj: Final = LitellmLogging(
         model="gpt-5.5",
         messages=[],
         stream=False,
@@ -214,7 +217,7 @@ def test_request_supplied_cache_hit_still_counts_the_provider_call():
         custom_llm_provider="openai",
         litellm_params=KWARGS["litellm_params"],
     )
-    response = _chat_response_with_fifteen_tokens()
+    response: Final = _chat_response_with_fifteen_tokens()
     logging_obj.prepare_response_cost(response, end)
 
     logging_obj._success_handler_helper_fn(result=response, start_time=start, end_time=end)
