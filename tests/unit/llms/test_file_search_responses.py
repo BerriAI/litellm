@@ -9,15 +9,27 @@ Coverage:
   F1-F6  ManagedFiles hook access control
   G1-G3  get_vector_store_ids_from_file_search_tools()
   H1-H17 emulated_handler unit tests
+  I-series emulated file_search bills the paid rounds of a request that ends early
 """
 
+import asyncio
 import base64
 import logging
+from datetime import datetime
 from importlib import import_module
-from typing import Any, Dict, List, Optional
+from types import MappingProxyType
+from collections.abc import Callable, Coroutine
+from typing import Any, Dict, Final, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+import respx
+
+import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.proxy.utils import _failure_fields_to_lift
+from litellm.types.utils import ModelResponse, Usage
 
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     _decode_vector_store_ids_in_tools,
@@ -1086,3 +1098,203 @@ class TestEmulatedFileSearchHandler:
         assert set(searched_ids) == {"vs_two"}, (
             "A request-listed id the model picks should narrow the search to that store only"
         )
+
+
+# ---------------------------------------------------------------------------
+# I-series: emulated file_search bills the paid rounds of a request that ends early
+# ---------------------------------------------------------------------------
+
+_EARLY_END_MODEL: Final = "anthropic/claude-haiku-5-5"
+_EARLY_END_API_BASE: Final = "https://fs-early-end.example.com"
+_EARLY_END_STORE: Final = "vs_fs_early_end"
+
+
+def _anthropic_message(message_id: str, content: list[dict[str, object]], stop_reason: str, usage: tuple[int, int]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": message_id,
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": content,
+            "stop_reason": stop_reason,
+            "stop_sequence": None,
+            "usage": {"input_tokens": usage[0], "output_tokens": usage[1]},
+        },
+    )
+
+
+def _search_round(message_id: str, usage: tuple[int, int]) -> httpx.Response:
+    return _anthropic_message(
+        message_id,
+        [
+            {
+                "type": "tool_use",
+                "id": f"toolu_{message_id}",
+                "name": "litellm_file_search",
+                "input": {"queries": ["Zephyr warehouse code"]},
+            }
+        ],
+        "tool_use",
+        usage,
+    )
+
+
+def _answer_round(usage: tuple[int, int]) -> httpx.Response:
+    return _anthropic_message("msg_answer", [{"type": "text", "text": "Zephyr ships from WH-7."}], "end_turn", usage)
+
+
+def _overloaded() -> httpx.Response:
+    return httpx.Response(529, json={"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
+
+
+def _round_cost(usage: tuple[int, int]) -> float:
+    return litellm.completion_cost(
+        completion_response=ModelResponse(
+            model="claude-haiku-5-5", usage=Usage(prompt_tokens=usage[0], completion_tokens=usage[1], total_tokens=sum(usage))
+        ),
+        model=_EARLY_END_MODEL,
+    )
+
+
+def _serve_early_end(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, rounds: list[httpx.Response | Callable[[httpx.Request], Coroutine[object, object, httpx.Response]]]
+) -> respx.Route:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    monkeypatch.setenv("OPENAI_API_KEY", "fs-early-end-openai")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post(f"https://api.openai.com/v1/vector_stores/{_EARLY_END_STORE}/search").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "vector_store.search_results.page",
+                "search_query": ["Zephyr warehouse code"],
+                "data": [
+                    {
+                        "file_id": "file-zephyr",
+                        "filename": "zephyr.md",
+                        "score": 0.91,
+                        "attributes": {},
+                        "content": [{"type": "text", "text": "Zephyr warehouse code: WH-7."}],
+                    }
+                ],
+                "has_more": False,
+                "next_page": None,
+            },
+        )
+    )
+    return respx_mock.post(f"{_EARLY_END_API_BASE}/v1/messages").mock(side_effect=rounds)
+
+
+def _early_end_logging_obj(call_id: str) -> Logging:
+    return Logging(
+        model=_EARLY_END_MODEL,
+        messages=[{"role": "user", "content": "What is Zephyr's warehouse code?"}],
+        stream=False,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=call_id,
+        function_id=call_id,
+    )
+
+
+def _billed_on_failure(logging_obj: Logging) -> tuple[tuple[int, int], object]:
+    lifted: Final = _failure_fields_to_lift(MappingProxyType({"litellm_logging_obj": logging_obj}))
+    usage: Final = lifted["combined_usage_object"]
+    assert isinstance(usage, Usage), "the failure row would bill no usage for the paid rounds"
+    return (usage.prompt_tokens, usage.completion_tokens), lifted["response_cost"]
+
+
+def _early_end_request(logging_obj: Logging) -> Coroutine[object, object, object]:
+    return litellm.aresponses(
+        model=_EARLY_END_MODEL,
+        input="What is Zephyr's warehouse code?",
+        tools=[{"type": "file_search", "vector_store_ids": [_EARLY_END_STORE]}],
+        api_base=_EARLY_END_API_BASE,
+        api_key="fs-early-end-anthropic",
+        litellm_logging_obj=logging_obj,
+    )
+
+
+@pytest.mark.asyncio
+async def test_emulated_file_search_bills_the_paid_first_round_when_the_follow_up_round_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    anthropic: Final = _serve_early_end(respx_mock, monkeypatch, [_search_round("msg_search", (610, 71)), _overloaded()])
+    logging_obj: Final = _early_end_logging_obj("fs-early-end-follow-up-fails")
+
+    with pytest.raises(litellm.InternalServerError):
+        await _early_end_request(logging_obj)
+
+    assert anthropic.call_count == 2
+    billed_tokens, billed_cost = _billed_on_failure(logging_obj)
+    assert billed_tokens == (610, 71)
+    assert billed_cost == pytest.approx(_round_cost((610, 71)))
+    assert billed_cost > 0
+
+
+@pytest.mark.asyncio
+async def test_emulated_file_search_bills_the_paid_first_round_when_the_request_is_cancelled_during_the_follow_up(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    """A client disconnect or an expired stream_ttft_timeout cancels the request while the answer round is in flight."""
+    follow_up_sent: Final = asyncio.Event()
+
+    async def answer_never_arrives(request: httpx.Request) -> httpx.Response:
+        follow_up_sent.set()
+        await asyncio.Event().wait()
+        return _answer_round((900, 40))
+
+    _serve_early_end(respx_mock, monkeypatch, [_search_round("msg_search", (610, 71)), answer_never_arrives])
+    logging_obj: Final = _early_end_logging_obj("fs-early-end-cancelled")
+    request: Final = asyncio.ensure_future(_early_end_request(logging_obj))
+    await asyncio.wait_for(follow_up_sent.wait(), timeout=30)
+
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+
+    billed_tokens, billed_cost = _billed_on_failure(logging_obj)
+    assert billed_tokens == (610, 71)
+    assert billed_cost == pytest.approx(_round_cost((610, 71)))
+
+
+@pytest.mark.asyncio
+async def test_emulated_file_search_failing_every_router_retry_bills_each_paid_first_round_once(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    anthropic: Final = _serve_early_end(
+        respx_mock,
+        monkeypatch,
+        [_search_round("msg_search_1", (610, 71)), _overloaded(), _search_round("msg_search_2", (640, 80)), _overloaded()],
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "claude-fs",
+                "litellm_params": {
+                    "model": _EARLY_END_MODEL,
+                    "api_key": "fs-early-end-anthropic",
+                    "api_base": _EARLY_END_API_BASE,
+                },
+            }
+        ],
+        num_retries=1,
+        retry_after=0,
+    )
+    logging_obj: Final = _early_end_logging_obj("fs-early-end-every-retry")
+
+    with pytest.raises(litellm.InternalServerError):
+        await router.aresponses(
+            model="claude-fs",
+            input="What is Zephyr's warehouse code?",
+            tools=[{"type": "file_search", "vector_store_ids": [_EARLY_END_STORE]}],
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert anthropic.call_count == 4
+    billed_tokens, billed_cost = _billed_on_failure(logging_obj)
+    assert billed_tokens == (610 + 640, 71 + 80)
+    assert billed_cost == pytest.approx(_round_cost((610, 71)) + _round_cost((640, 80)))
