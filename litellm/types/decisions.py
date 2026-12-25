@@ -84,7 +84,7 @@ class BoxQuestion(LiteLLMPydanticObjectBase):
                 "litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an "
                 "asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one "
                 "zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position. "
-                "TypeSafe answers 400 when an asset name in `assets` overlaps one of those names"
+                "TypeSafe answers 400 when an asset name in `assets` starts one of those names"
             )
         ),
     ]

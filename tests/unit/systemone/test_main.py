@@ -370,28 +370,19 @@ def test_a_systemone_image_typesafe_cannot_take_as_an_asset_answers_400_before_h
     assert not route.called
 
 
-@pytest.mark.parametrize(
-    ("asset_name", "state"),
-    (
-        ("image", "Desk photo next to image"),
-        ("image_1", "Desk photo next to image_1"),
-        ("litellm", "Desk photo next to litellm"),
-        ("my_litellm_image_1", "Desk photo"),
-    ),
-    ids=("inside_the_prefix", "inside_an_image_name", "inside_the_brand", "holds_an_image_name_named_in_a_question"),
-)
-def test_a_caller_asset_name_overlapping_an_image_name_answers_400_before_typesafe_is_called(
-    asset_name: str, state: str, respx_mock: respx.MockRouter
+@pytest.mark.parametrize("asset_name", ("litellm", "lit", "litellm_image"))
+def test_a_caller_asset_name_that_starts_an_image_name_answers_400_before_typesafe_is_called(
+    asset_name: str, respx_mock: respx.MockRouter
 ) -> None:
     route: Final = respx_mock.post(_TYPESAFE_URL).respond(json=_BOX_RESPONSE)
 
-    with pytest.raises(litellm.BadRequestError, match=rf"overlap.*{asset_name}|{asset_name}.*overlap") as caught:
+    with pytest.raises(litellm.BadRequestError, match=rf"\['{asset_name}'\] start the names") as caught:
         litellm.systemone(
             model="typesafe/jev-1.14.0",
-            state=state,
+            state=f"Desk photo next to {asset_name}",
             assets={asset_name: {"type": "image", "format": "png", "data_base64": "AA=="}},
             images=(_PNG_DATA_URL,),
-            questions={"is_red": {"type": "noul", "instructions": f"Is the mug in {asset_name} red?"}},
+            questions=_SYSTEMONE_QUESTIONS,
             api_key="caller-key",
             extra_headers=_IMAGES_HEADER,
         )
@@ -401,15 +392,16 @@ def test_a_caller_asset_name_overlapping_an_image_name_answers_400_before_typesa
 
 
 @pytest.mark.asyncio
-async def test_a_caller_asset_whose_name_overlaps_no_image_name_reaches_typesafe_beside_the_images(
-    respx_mock: respx.MockRouter,
+@pytest.mark.parametrize("asset_name", ("photo", "image", "image_1"))
+async def test_a_caller_asset_whose_name_starts_no_image_name_reaches_typesafe_beside_the_images(
+    asset_name: str, respx_mock: respx.MockRouter
 ) -> None:
     route: Final = respx_mock.post(_TYPESAFE_URL).respond(json=_BOX_RESPONSE)
 
     await litellm.asystemone(
         model="typesafe/jev-1.14.0",
-        state="Desk photo next to photo",
-        assets={"photo": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="}},
+        state=f"Desk photo next to {asset_name}",
+        assets={asset_name: {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="}},
         images=(_PNG_DATA_URL,),
         questions=_SYSTEMONE_QUESTIONS,
         api_key="caller-key",
@@ -418,9 +410,9 @@ async def test_a_caller_asset_whose_name_overlaps_no_image_name_reaches_typesafe
 
     sent: Final = json.loads(route.calls.last.request.content)
     assert (sent["state"], sent["assets"]) == (
-        "Desk photo next to photo\n\nlitellm_image_1",
+        f"Desk photo next to {asset_name}\n\nlitellm_image_1",
         {
-            "photo": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
+            asset_name: {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
             "litellm_image_1": {"type": "image", "format": "png", "data_base64": "AA=="},
         },
     )

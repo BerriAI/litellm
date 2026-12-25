@@ -20,9 +20,9 @@ _LONG_CONTEXT_HEADER: Final = f"{TYPESAFE_DANGER_ZONE_HEADER_PREFIX}long-context
 _IMAGE_PARAMS: Final = frozenset({"images", "input_image", "assets"})
 
 
-def _overlapping_asset_names(caller_names: Collection[str], sent_names: Collection[str]) -> tuple[str, ...]:
+def _asset_names_starting_image_names(caller_names: Collection[str], sent_names: Collection[str]) -> tuple[str, ...]:
     image_names: Final = frozenset(sent_names) - frozenset(caller_names)
-    return tuple(sorted(name for name in caller_names if any(name in image or image in name for image in image_names)))
+    return tuple(sorted(name for name in caller_names if any(image.startswith(name) for image in image_names)))
 
 
 class TypeSafeDecisionsConfig(BaseDecisionsConfig):
@@ -74,11 +74,11 @@ class TypeSafeDecisionsConfig(BaseDecisionsConfig):
         custom_llm_provider: str,
     ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
         named: Final = with_state_images_as_assets(with_message_images_as_assets(request))
-        overlapping: Final = _overlapping_asset_names(request.assets, named.assets)
-        if overlapping:
+        prefixes: Final = _asset_names_starting_image_names(request.assets, named.assets)
+        if prefixes:
             return UnsupportedDecisionsRequest(
-                f"TypeSafe finds asset names anywhere in the text, and the asset name(s) {list(overlapping)} overlap "
-                "the names LiteLLM gives `images` (litellm_image_1, litellm_image_2, ...), so TypeSafe would read the "
-                "wrong image. Rename those assets"
+                f"TypeSafe refuses an asset whose name starts another asset's name, and the asset name(s) "
+                f"{list(prefixes)} start the names LiteLLM gives `images` (litellm_image_1, litellm_image_2, ...). "
+                "Rename those assets"
             )
         return super().transform_decisions_request(model, named, custom_llm_provider)
