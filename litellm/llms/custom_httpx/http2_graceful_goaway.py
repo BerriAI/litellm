@@ -72,6 +72,13 @@ class DrainingH2Connection(H2Connection):
             return httpcore.ConnectionNotAvailable()
         return httpcore.RemoteProtocolError(_terminated_by(goaway))
 
+    def cancel_if_open(self, stream_id: int) -> None:
+        stream: Final = self.streams.get(stream_id)
+        if stream is None or stream.closed:
+            return
+        with contextlib.suppress(ProtocolError):
+            self.reset_stream(stream_id, ErrorCodes.CANCEL)
+
     @override
     def get_next_available_stream_id(self) -> int:
         if self.draining:
@@ -185,6 +192,11 @@ class _DrainingAsyncHTTP2Connection(httpcore.AsyncHTTP2Connection):
     def is_available(self) -> bool:
         return super().is_available() and not self._draining_h2_state.draining
 
+    @override
+    async def _response_closed(self, stream_id: int) -> None:
+        self._draining_h2_state.cancel_if_open(stream_id)
+        await super()._response_closed(stream_id)
+
 
 class _DrainingHTTP2Connection(httpcore.HTTP2Connection):
     def __init__(
@@ -258,6 +270,7 @@ class _DrainingHTTP2Connection(httpcore.HTTP2Connection):
     @override
     def _response_closed(self, stream_id: int) -> None:
         self._draining_h2_state.done_opening(stream_id)
+        self._draining_h2_state.cancel_if_open(stream_id)
         super()._response_closed(stream_id)
 
     @override

@@ -4,7 +4,7 @@ import queue
 import socket
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Final
@@ -16,7 +16,7 @@ import pytest
 from h2.config import H2Configuration
 from h2.connection import H2Connection
 from h2.errors import ErrorCodes
-from h2.events import ConnectionTerminated, StreamEnded
+from h2.events import ConnectionTerminated, StreamEnded, StreamReset
 from h2.exceptions import NoAvailableStreamIDError
 from h2.settings import SettingCodes, Settings
 from httpcore._backends.base import SOCKET_OPTION
@@ -389,21 +389,30 @@ class _OneStreamAtATimeStream(httpcore.AsyncMockStream):
         self._server: Final = _server_allowing_one_stream_at_a_time()
         self._answer: Final = answer
         self._arrived: Final = asyncio.Queue[int]()
+        self._reset: Final = set[int]()
 
     @override
     async def write(self, buffer: bytes, timeout: float | None = None) -> None:
         for event in self._server.receive_data(buffer):
             if isinstance(event, StreamEnded) and event.stream_id:
                 self._arrived.put_nowait(event.stream_id)
+            if isinstance(event, StreamReset) and event.stream_id:
+                self._reset.add(event.stream_id)
 
     @override
     async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
         pending: Final = self._server.data_to_send()
         if pending:
             return pending
-        stream_id: Final = await self._arrived.get()
+        stream_id: Final = await self._next_stream_still_open()
         await asyncio.sleep(TIME_FOR_THE_OTHER_SEARCHES_TO_WAIT_FOR_A_STREAM)
         return self._answer(self._server, stream_id)
+
+    async def _next_stream_still_open(self) -> int:
+        stream_id: Final = await self._arrived.get()
+        if stream_id in self._reset:
+            return await self._next_stream_still_open()
+        return stream_id
 
 
 class _DrainsItsFirstConnectionBackend(httpcore.AsyncMockBackend):
@@ -750,3 +759,72 @@ def test_searches_reading_large_answers_at_once_on_one_connection_each_get_their
     assert earlier.content == _large_answer(1)
     assert len({stream_id for stream_id, _ in read}) == SEARCHES_AT_ONCE
     assert all(content == _large_answer(stream_id) for stream_id, content in read)
+
+
+FIRST_CHUNK: Final = b'data: {"choices": [{"delta": {"content": "1"}}]}\n\n'
+
+
+def _answer_the_first_search_partly(server: H2Connection, stream_id: int) -> bytes:
+    if stream_id != 1:
+        return _answer(server, stream_id)
+    server.send_headers(stream_id, [(":status", "200"), ("content-type", "text/event-stream")])
+    server.send_data(stream_id, FIRST_CHUNK)
+    return server.data_to_send()
+
+
+class _OneStreamAsyncBackend(httpcore.AsyncMockBackend):
+    def __init__(self, stream: httpcore.AsyncNetworkStream) -> None:
+        super().__init__([], http2=True)
+        self._stream: Final = stream
+
+    @override
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        return self._stream
+
+
+async def _hang_up_after_the_first_chunk(pool: httpcore.AsyncConnectionPool) -> None:
+    async with pool.stream("POST", URL, content=b"{}") as response:
+        assert await anext(aiter(response.aiter_stream())) == FIRST_CHUNK
+
+
+async def _give_up_while_waiting_for_the_answer(pool: httpcore.AsyncConnectionPool) -> None:
+    waiting: Final = asyncio.Event()
+
+    async def trace(event: str, info: Mapping[str, object]) -> None:
+        if event == "http2.receive_response_headers.started":
+            waiting.set()
+
+    search: Final = asyncio.ensure_future(pool.request("POST", URL, content=b"{}", extensions={"trace": trace}))
+    _ = await waiting.wait()
+    _ = search.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        _ = await search
+
+
+@pytest.mark.parametrize("give_up", [_hang_up_after_the_first_chunk, _give_up_while_waiting_for_the_answer])
+async def test_searches_after_one_given_up_on_get_answers_from_a_server_allowing_one_stream(
+    give_up: Callable[[httpcore.AsyncConnectionPool], Awaitable[None]],
+) -> None:
+    server: Final = _OneStreamAtATimeStream(_answer_the_first_search_partly)
+    async with httpcore.AsyncConnectionPool(http2=True, network_backend=_OneStreamAsyncBackend(server)) as pool:
+        await give_up(pool)
+        answers: Final = tuple([(await pool.request("POST", URL, content=b"{}")).content for _ in range(3)])
+
+    assert answers == (ANSWER, ANSWER, ANSWER)
+
+
+def test_sync_searches_after_one_hung_up_on_get_answers_from_a_server_allowing_one_stream() -> None:
+    server: Final = _OneStreamAtATimeSyncStream(_answer_the_first_search_partly)
+    with httpcore.ConnectionPool(http2=True, network_backend=_OneStreamSyncBackend(server)) as pool:
+        with pool.stream("POST", URL, content=b"{}") as hung_up:
+            assert next(iter(hung_up.iter_stream())) == FIRST_CHUNK
+        answers: Final = tuple(pool.request("POST", URL, content=b"{}").content for _ in range(3))
+
+    assert answers == (ANSWER, ANSWER, ANSWER)
