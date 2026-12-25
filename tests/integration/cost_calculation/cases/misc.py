@@ -25,14 +25,23 @@ from integration.cost_calculation.stream_parity.case import StreamParityTestCase
 from integration.cost_calculation.bridge_cost_parity.case import BridgeCostParityTestCase, bridge_pairs
 from integration.cost_calculation.cases.anthropic import (
     CLAUDE_FABLE_5_1_CACHE_READ,
+    CLAUDE_FABLE_5_2_CACHE_READ,
     CLAUDE_FABLE_5_1_CACHE_WRITE_1H,
+    CLAUDE_FABLE_5_2_CACHE_WRITE_1H,
     CLAUDE_FABLE_5_1_CACHE_WRITE_5M,
+    CLAUDE_FABLE_5_2_CACHE_WRITE_5M,
     CLAUDE_FABLE_5_1_INPUT_TEXT,
+    CLAUDE_FABLE_5_2_INPUT_TEXT,
     CLAUDE_FABLE_5_1_MESSAGES_INPUT_TEXT,
+    CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT,
     CLAUDE_FABLE_5_1_MESSAGES_STREAM,
+    CLAUDE_FABLE_5_2_MESSAGES_STREAM,
     CLAUDE_FABLE_5_1_STREAM,
+    CLAUDE_FABLE_5_2_STREAM,
     CLAUDE_FABLE_5_1_THINKING,
+    CLAUDE_FABLE_5_2_THINKING,
     CLAUDE_FABLE_5_1_TOOL_CALL,
+    CLAUDE_FABLE_5_2_TOOL_CALL,
     CLAUDE_HAIKU_5_5_CACHE_READ,
     CLAUDE_HAIKU_5_5_CACHE_WRITE_1H,
     CLAUDE_HAIKU_5_5_CACHE_WRITE_5M,
@@ -43,14 +52,32 @@ from integration.cost_calculation.cases.anthropic import (
     CLAUDE_HAIKU_5_5_THINKING,
     CLAUDE_HAIKU_5_5_TOOL_CALL,
     CLAUDE_OPUS_5_5_CACHE_READ,
+    CLAUDE_SONNET_5_6_CACHE_READ,
+    CLAUDE_OPUS_5_6_CACHE_READ,
     CLAUDE_OPUS_5_5_CACHE_WRITE_1H,
+    CLAUDE_SONNET_5_6_CACHE_WRITE_1H,
+    CLAUDE_OPUS_5_6_CACHE_WRITE_1H,
     CLAUDE_OPUS_5_5_CACHE_WRITE_5M,
+    CLAUDE_SONNET_5_6_CACHE_WRITE_5M,
+    CLAUDE_OPUS_5_6_CACHE_WRITE_5M,
     CLAUDE_OPUS_5_5_INPUT_TEXT,
+    CLAUDE_SONNET_5_6_INPUT_TEXT,
+    CLAUDE_OPUS_5_6_INPUT_TEXT,
     CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT,
+    CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT,
+    CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT,
     CLAUDE_OPUS_5_5_MESSAGES_STREAM,
+    CLAUDE_SONNET_5_6_MESSAGES_STREAM,
+    CLAUDE_OPUS_5_6_MESSAGES_STREAM,
     CLAUDE_OPUS_5_5_STREAM,
+    CLAUDE_SONNET_5_6_STREAM,
+    CLAUDE_OPUS_5_6_STREAM,
     CLAUDE_OPUS_5_5_THINKING,
+    CLAUDE_SONNET_5_6_THINKING,
+    CLAUDE_OPUS_5_6_THINKING,
     CLAUDE_OPUS_5_5_TOOL_CALL,
+    CLAUDE_SONNET_5_6_TOOL_CALL,
+    CLAUDE_OPUS_5_6_TOOL_CALL,
 )
 
 
@@ -1681,6 +1708,44 @@ AZURE_AI_CLAUDE_FABLE_5_1_INPUT_TEXT: Final = CLAUDE_FABLE_5_1_INPUT_TEXT.model_
         ),
     }
 )
+AZURE_AI_CLAUDE_FABLE_5_2_INPUT_TEXT: Final = CLAUDE_FABLE_5_2_INPUT_TEXT.model_copy(
+    update={
+        "name": "azure_ai/claude-fable-5-2-input_text",
+        "model": "azure_ai/claude-fable-5-2",
+        "response": JsonResponse(
+            content_type="application/json",
+            body={
+                "id": "msg_$REQUEST_ID",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-fable-5-2",
+                "content": [
+                    {"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"},
+                    {"type": "text", "text": "scripted answer 3d584fa07ae1"},
+                ],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "stop_details": None,
+                "container": None,
+                "diagnostics": None,
+                "usage": {
+                    "input_tokens": 1840,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                    "output_tokens": 412,
+                    "output_tokens_details": {"thinking_tokens": 0},
+                    "service_tier": "standard",
+                    "inference_geo": "not_available",
+                    "speed": "standard",
+                },
+            },
+        ),
+        "expected": ExactExpected(
+            spend=0.03432, input_cost=0.016192, output_cost=0.018128, prompt_tokens=1840, completion_tokens=412
+        ),
+    }
+)
 
 AZURE_AI_CLAUDE_FABLE_5_1_STREAM: Final = CLAUDE_FABLE_5_1_STREAM.model_copy(
     update={
@@ -1767,6 +1832,94 @@ AZURE_AI_CLAUDE_FABLE_5_1_STREAM: Final = CLAUDE_FABLE_5_1_STREAM.model_copy(
         ),
         "expected": ExactExpected(
             spend=0.0663, input_cost=0.03128, output_cost=0.03502, prompt_tokens=1840, completion_tokens=412
+        ),
+    }
+)
+AZURE_AI_CLAUDE_FABLE_5_2_STREAM: Final = CLAUDE_FABLE_5_2_STREAM.model_copy(
+    update={
+        "name": "azure_ai/claude-fable-5-2-stream",
+        "model": "azure_ai/claude-fable-5-2",
+        "response": SseResponse(
+            content_type="text/event-stream",
+            frames=sse_frames(
+                *(
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": "msg_$REQUEST_ID",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-fable-5-2",
+                            "content": [],
+                            "stop_reason": None,
+                            "stop_sequence": None,
+                            "stop_details": None,
+                            "container": None,
+                            "diagnostics": None,
+                            "usage": {
+                                "input_tokens": 1840,
+                                "output_tokens": 1,
+                                "cache_creation_input_tokens": 0,
+                                "cache_read_input_tokens": 0,
+                                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                                "service_tier": "standard",
+                                "inference_geo": "not_available",
+                                "speed": "standard",
+                            },
+                        },
+                    },
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+                    {"type": "ping"},
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}},
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "signature_delta", "signature": "scripted signature"},
+                    },
+                    {"type": "content_block_stop", "index": 0},
+                    {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+                    *(
+                        {
+                            "type": "content_block_delta",
+                            "index": 1,
+                            "delta": {"type": "text_delta", "text": text},
+                        }
+                        for text in (
+                            "scripted ",
+                            "answer ",
+                            "3d",
+                            "58",
+                            "4f",
+                            "a0",
+                            "7a",
+                            "e1",
+                            "",
+                            "",
+                        )
+                    ),
+                    {"type": "content_block_stop", "index": 1},
+                    {
+                        "type": "message_delta",
+                        "delta": {
+                            "container": None,
+                            "stop_details": None,
+                            "stop_reason": "end_turn",
+                            "stop_sequence": None,
+                        },
+                        "usage": {
+                            "input_tokens": 1840,
+                            "output_tokens": 412,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "output_tokens_details": {"thinking_tokens": 0},
+                        },
+                    },
+                    {"type": "message_stop"},
+                )
+            ),
+        ),
+        "expected": ExactExpected(
+            spend=0.03432, input_cost=0.016192, output_cost=0.018128, prompt_tokens=1840, completion_tokens=412
         ),
     }
 )
@@ -1946,6 +2099,19 @@ AZURE_AI_CLAUDE_FABLE_5_1_CACHE_READ: Final = _azure_ai_claude_shape_case(
         completion_tokens=6,
     ),
 )
+AZURE_AI_CLAUDE_FABLE_5_2_CACHE_READ: Final = _azure_ai_claude_shape_case(
+    CLAUDE_FABLE_5_2_CACHE_READ,
+    "azure_ai/claude-fable-5-2-cache_read",
+    "azure_ai/claude-fable-5-2",
+    _azure_ai_claude_usage(input_tokens=14, output_tokens=6, inference_geo="not_available", cache_read_input_tokens=27003),
+    ExactExpected(
+        spend=0.00632786,
+        input_cost=0.00606386,
+        output_cost=0.000264,
+        prompt_tokens=27017,
+        completion_tokens=6,
+    ),
+)
 AZURE_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_5M: Final = _azure_ai_claude_shape_case(
     CLAUDE_FABLE_5_1_CACHE_WRITE_5M,
     "azure_ai/claude-fable-5-1-cache_write_5m",
@@ -1961,6 +2127,25 @@ AZURE_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_5M: Final = _azure_ai_claude_shape_case(
         spend=0.57464675,
         input_cost=0.57422175,
         output_cost=0.000425,
+        prompt_tokens=27025,
+        completion_tokens=5,
+    ),
+)
+AZURE_AI_CLAUDE_FABLE_5_2_CACHE_WRITE_5M: Final = _azure_ai_claude_shape_case(
+    CLAUDE_FABLE_5_2_CACHE_WRITE_5M,
+    "azure_ai/claude-fable-5-2-cache_write_5m",
+    "azure_ai/claude-fable-5-2",
+    _azure_ai_claude_usage(
+        input_tokens=14,
+        output_tokens=5,
+        inference_geo="not_available",
+        cache_creation_input_tokens=27011,
+        ephemeral_5m_input_tokens=27011,
+    ),
+    ExactExpected(
+        spend=0.2974642,
+        input_cost=0.2972442,
+        output_cost=0.00022,
         prompt_tokens=27025,
         completion_tokens=5,
     ),
@@ -1984,6 +2169,25 @@ AZURE_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_1H: Final = _azure_ai_claude_shape_case(
         completion_tokens=5,
     ),
 )
+AZURE_AI_CLAUDE_FABLE_5_2_CACHE_WRITE_1H: Final = _azure_ai_claude_shape_case(
+    CLAUDE_FABLE_5_2_CACHE_WRITE_1H,
+    "azure_ai/claude-fable-5-2-cache_write_1h",
+    "azure_ai/claude-fable-5-2",
+    _azure_ai_claude_usage(
+        input_tokens=14,
+        output_tokens=5,
+        inference_geo="not_available",
+        cache_creation_input_tokens=27011,
+        ephemeral_1h_input_tokens=27011,
+    ),
+    ExactExpected(
+        spend=0.4757368,
+        input_cost=0.4755168,
+        output_cost=0.00022,
+        prompt_tokens=27025,
+        completion_tokens=5,
+    ),
+)
 AZURE_AI_CLAUDE_FABLE_5_1_THINKING: Final = _azure_ai_claude_shape_case(
     CLAUDE_FABLE_5_1_THINKING,
     "azure_ai/claude-fable-5-1-thinking",
@@ -1998,6 +2202,20 @@ AZURE_AI_CLAUDE_FABLE_5_1_THINKING: Final = _azure_ai_claude_shape_case(
         ],
     adaptive_thinking=True,
 )
+AZURE_AI_CLAUDE_FABLE_5_2_THINKING: Final = _azure_ai_claude_shape_case(
+    CLAUDE_FABLE_5_2_THINKING,
+    "azure_ai/claude-fable-5-2-thinking",
+    "azure_ai/claude-fable-5-2",
+    _azure_ai_claude_usage(input_tokens=18, output_tokens=99, inference_geo="not_available", thinking_tokens=33),
+    ExactExpected(
+        spend=0.0045144, input_cost=0.0001584, output_cost=0.004356, prompt_tokens=18, completion_tokens=99
+    ),
+        [
+            {"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"},
+            {"type": "text", "text": "scripted answer for cost fixtures"},
+        ],
+    adaptive_thinking=True,
+)
 AZURE_AI_CLAUDE_FABLE_5_1_TOOL_CALL: Final = _azure_ai_claude_shape_case(
     CLAUDE_FABLE_5_1_TOOL_CALL,
     "azure_ai/claude-fable-5-1-tool_call",
@@ -2005,6 +2223,15 @@ AZURE_AI_CLAUDE_FABLE_5_1_TOOL_CALL: Final = _azure_ai_claude_shape_case(
     _azure_ai_claude_usage(input_tokens=385, output_tokens=50, inference_geo="not_available"),
     ExactExpected(
         spend=0.010795, input_cost=0.006545, output_cost=0.00425, prompt_tokens=385, completion_tokens=50
+    ),
+)
+AZURE_AI_CLAUDE_FABLE_5_2_TOOL_CALL: Final = _azure_ai_claude_shape_case(
+    CLAUDE_FABLE_5_2_TOOL_CALL,
+    "azure_ai/claude-fable-5-2-tool_call",
+    "azure_ai/claude-fable-5-2",
+    _azure_ai_claude_usage(input_tokens=385, output_tokens=50, inference_geo="not_available"),
+    ExactExpected(
+        spend=0.005588, input_cost=0.003388, output_cost=0.0022, prompt_tokens=385, completion_tokens=50
     ),
 )
 AZURE_AI_CLAUDE_HAIKU_5_5_CACHE_READ: Final = _azure_ai_claude_shape_case(
@@ -2088,14 +2315,30 @@ AZURE_AI_CLAUDE_FABLE_5_1_MESSAGES_INPUT_TEXT: Final = _azure_ai_claude_messages
     "azure_ai/claude-fable-5-1-messages_input_text",
     "azure_ai/claude-fable-5-1",
 )
+AZURE_AI_CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT: Final = _azure_ai_claude_messages_case(
+    AZURE_AI_CLAUDE_FABLE_5_2_INPUT_TEXT,
+    CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT,
+    "azure_ai/claude-fable-5-2-messages_input_text",
+    "azure_ai/claude-fable-5-2",
+)
 AZURE_AI_CLAUDE_FABLE_5_1_MESSAGES_STREAM: Final = _azure_ai_claude_messages_case(
     AZURE_AI_CLAUDE_FABLE_5_1_STREAM,
     CLAUDE_FABLE_5_1_MESSAGES_STREAM,
     "azure_ai/claude-fable-5-1-messages_stream",
     "azure_ai/claude-fable-5-1",
 )
+AZURE_AI_CLAUDE_FABLE_5_2_MESSAGES_STREAM: Final = _azure_ai_claude_messages_case(
+    AZURE_AI_CLAUDE_FABLE_5_2_STREAM,
+    CLAUDE_FABLE_5_2_MESSAGES_STREAM,
+    "azure_ai/claude-fable-5-2-messages_stream",
+    "azure_ai/claude-fable-5-2",
+)
 AZURE_AI_CLAUDE_FABLE_5_1_ROUTE_BRIDGES: Final = bridge_pairs(
     (AZURE_AI_CLAUDE_FABLE_5_1_MESSAGES_INPUT_TEXT, AZURE_AI_CLAUDE_FABLE_5_1_MESSAGES_STREAM),
+    ("/v1/responses",),
+)
+AZURE_AI_CLAUDE_FABLE_5_2_ROUTE_BRIDGES: Final = bridge_pairs(
+    (AZURE_AI_CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT, AZURE_AI_CLAUDE_FABLE_5_2_MESSAGES_STREAM),
     ("/v1/responses",),
 )
 AZURE_AI_CLAUDE_HAIKU_5_5_MESSAGES_INPUT_TEXT: Final = _azure_ai_claude_messages_case(
@@ -2177,6 +2420,76 @@ AZURE_AI_CLAUDE_OPUS_5_5_INPUT_TEXT: Final = CLAUDE_OPUS_5_5_INPUT_TEXT.model_co
             ),
     }
 )
+AZURE_AI_CLAUDE_SONNET_5_6_INPUT_TEXT: Final = CLAUDE_SONNET_5_6_INPUT_TEXT.model_copy(
+    update={
+        "name": "azure_ai/claude-sonnet-5-6-input_text",
+        "model": "azure_ai/claude-sonnet-5-6",
+        "response": JsonResponse(
+            content_type="application/json",
+            body={
+                "model": "claude-sonnet-5-6",
+                "id": "msg_$REQUEST_ID",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "scripted answer for cost fixtures"}],
+                "container": None,
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "stop_details": None,
+                "usage": {
+                    "input_tokens": 1840,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                    "output_tokens": 412,
+                    "output_tokens_details": {"thinking_tokens": 0},
+                    "service_tier": "standard",
+                    "inference_geo": "global",
+                    "speed": "standard",
+                },
+                "diagnostics": None,
+            },
+        ),
+        "expected": ExactExpected(
+                spend=0.01248, input_cost=0.005888, output_cost=0.006592, prompt_tokens=1840, completion_tokens=412
+            ),
+    }
+)
+AZURE_AI_CLAUDE_OPUS_5_6_INPUT_TEXT: Final = CLAUDE_OPUS_5_6_INPUT_TEXT.model_copy(
+    update={
+        "name": "azure_ai/claude-opus-5-6-input_text",
+        "model": "azure_ai/claude-opus-5-6",
+        "response": JsonResponse(
+            content_type="application/json",
+            body={
+                "model": "claude-opus-5-6",
+                "id": "msg_$REQUEST_ID",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "scripted answer for cost fixtures"}],
+                "container": None,
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "stop_details": None,
+                "usage": {
+                    "input_tokens": 1840,
+                    "cache_creation_input_tokens": 0,
+                    "cache_read_input_tokens": 0,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                    "output_tokens": 412,
+                    "output_tokens_details": {"thinking_tokens": 0},
+                    "service_tier": "standard",
+                    "inference_geo": "global",
+                    "speed": "standard",
+                },
+                "diagnostics": None,
+            },
+        ),
+        "expected": ExactExpected(
+                spend=0.0234, input_cost=0.01104, output_cost=0.01236, prompt_tokens=1840, completion_tokens=412
+            ),
+    }
+)
 AZURE_AI_CLAUDE_OPUS_5_5_STREAM: Final = CLAUDE_OPUS_5_5_STREAM.model_copy(
     update={
         "name": "azure_ai/claude-opus-5-5-stream",
@@ -2238,6 +2551,128 @@ AZURE_AI_CLAUDE_OPUS_5_5_STREAM: Final = CLAUDE_OPUS_5_5_STREAM.model_copy(
         "expected": AZURE_AI_CLAUDE_OPUS_5_5_INPUT_TEXT.expected,
     }
 )
+AZURE_AI_CLAUDE_SONNET_5_6_STREAM: Final = CLAUDE_SONNET_5_6_STREAM.model_copy(
+    update={
+        "name": "azure_ai/claude-sonnet-5-6-stream",
+        "model": "azure_ai/claude-sonnet-5-6",
+        "response": SseResponse(
+            content_type="text/event-stream",
+            frames=sse_frames(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "model": "claude-sonnet-5-6",
+                        "id": "msg_$REQUEST_ID",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [],
+                        "container": None,
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "stop_details": None,
+                        "usage": {
+                            "input_tokens": 1840,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                            "output_tokens": 1,
+                            "service_tier": "standard",
+                            "inference_geo": "global",
+                            "speed": "standard",
+                        },
+                        "diagnostics": None,
+                    },
+                },
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "ping"},
+                *(
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}
+                    for text in ("scripted ", "answer for ", "cost fixtures")
+                ),
+                {"type": "content_block_stop", "index": 0},
+                {
+                    "type": "message_delta",
+                    "delta": {
+                        "stop_reason": "end_turn",
+                        "stop_sequence": None,
+                        "stop_details": None,
+                        "container": None,
+                    },
+                    "usage": {
+                        "input_tokens": 1840,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 412,
+                        "output_tokens_details": {"thinking_tokens": 0},
+                    },
+                },
+                {"type": "message_stop"},
+            ),
+        ),
+        "expected": AZURE_AI_CLAUDE_SONNET_5_6_INPUT_TEXT.expected,
+    }
+)
+AZURE_AI_CLAUDE_OPUS_5_6_STREAM: Final = CLAUDE_OPUS_5_6_STREAM.model_copy(
+    update={
+        "name": "azure_ai/claude-opus-5-6-stream",
+        "model": "azure_ai/claude-opus-5-6",
+        "response": SseResponse(
+            content_type="text/event-stream",
+            frames=sse_frames(
+                {
+                    "type": "message_start",
+                    "message": {
+                        "model": "claude-opus-5-6",
+                        "id": "msg_$REQUEST_ID",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [],
+                        "container": None,
+                        "stop_reason": None,
+                        "stop_sequence": None,
+                        "stop_details": None,
+                        "usage": {
+                            "input_tokens": 1840,
+                            "cache_creation_input_tokens": 0,
+                            "cache_read_input_tokens": 0,
+                            "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0},
+                            "output_tokens": 1,
+                            "service_tier": "standard",
+                            "inference_geo": "global",
+                            "speed": "standard",
+                        },
+                        "diagnostics": None,
+                    },
+                },
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                {"type": "ping"},
+                *(
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}
+                    for text in ("scripted ", "answer for ", "cost fixtures")
+                ),
+                {"type": "content_block_stop", "index": 0},
+                {
+                    "type": "message_delta",
+                    "delta": {
+                        "stop_reason": "end_turn",
+                        "stop_sequence": None,
+                        "stop_details": None,
+                        "container": None,
+                    },
+                    "usage": {
+                        "input_tokens": 1840,
+                        "cache_creation_input_tokens": 0,
+                        "cache_read_input_tokens": 0,
+                        "output_tokens": 412,
+                        "output_tokens_details": {"thinking_tokens": 0},
+                    },
+                },
+                {"type": "message_stop"},
+            ),
+        ),
+        "expected": AZURE_AI_CLAUDE_OPUS_5_6_INPUT_TEXT.expected,
+    }
+)
 AZURE_AI_CLAUDE_OPUS_5_5_CACHE_READ: Final = _azure_ai_claude_shape_case(
     CLAUDE_OPUS_5_5_CACHE_READ,
     "azure_ai/claude-opus-5-5-cache_read",
@@ -2245,6 +2680,24 @@ AZURE_AI_CLAUDE_OPUS_5_5_CACHE_READ: Final = _azure_ai_claude_shape_case(
     _azure_ai_claude_usage(input_tokens=13, output_tokens=4, inference_geo="global", cache_read_input_tokens=40013),
     ExactExpected(
         spend=0.01057498, input_cost=0.01047098, output_cost=0.000104, prompt_tokens=40026, completion_tokens=4
+    ),
+)
+AZURE_AI_CLAUDE_SONNET_5_6_CACHE_READ: Final = _azure_ai_claude_shape_case(
+    CLAUDE_SONNET_5_6_CACHE_READ,
+    "azure_ai/claude-sonnet-5-6-cache_read",
+    "azure_ai/claude-sonnet-5-6",
+    _azure_ai_claude_usage(input_tokens=13, output_tokens=4, inference_geo="global", cache_read_input_tokens=40013),
+    ExactExpected(
+        spend=0.00650768, input_cost=0.00644368, output_cost=6.4e-05, prompt_tokens=40026, completion_tokens=4
+    ),
+)
+AZURE_AI_CLAUDE_OPUS_5_6_CACHE_READ: Final = _azure_ai_claude_shape_case(
+    CLAUDE_OPUS_5_6_CACHE_READ,
+    "azure_ai/claude-opus-5-6-cache_read",
+    "azure_ai/claude-opus-5-6",
+    _azure_ai_claude_usage(input_tokens=13, output_tokens=4, inference_geo="global", cache_read_input_tokens=40013),
+    ExactExpected(
+        spend=0.0122019, input_cost=0.0120819, output_cost=0.00012, prompt_tokens=40026, completion_tokens=4
     ),
 )
 AZURE_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_5M: Final = _azure_ai_claude_shape_case(
@@ -2262,6 +2715,36 @@ AZURE_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_5M: Final = _azure_ai_claude_shape_case(
         spend=0.2602561, input_cost=0.2601521, output_cost=0.000104, prompt_tokens=40026, completion_tokens=4
     ),
 )
+AZURE_AI_CLAUDE_SONNET_5_6_CACHE_WRITE_5M: Final = _azure_ai_claude_shape_case(
+    CLAUDE_SONNET_5_6_CACHE_WRITE_5M,
+    "azure_ai/claude-sonnet-5-6-cache_write_5m",
+    "azure_ai/claude-sonnet-5-6",
+    _azure_ai_claude_usage(
+        input_tokens=13,
+        output_tokens=4,
+        inference_geo="global",
+        cache_creation_input_tokens=40013,
+        ephemeral_5m_input_tokens=40013,
+    ),
+    ExactExpected(
+        spend=0.1601576, input_cost=0.1600936, output_cost=6.4e-05, prompt_tokens=40026, completion_tokens=4
+    ),
+)
+AZURE_AI_CLAUDE_OPUS_5_6_CACHE_WRITE_5M: Final = _azure_ai_claude_shape_case(
+    CLAUDE_OPUS_5_6_CACHE_WRITE_5M,
+    "azure_ai/claude-opus-5-6-cache_write_5m",
+    "azure_ai/claude-opus-5-6",
+    _azure_ai_claude_usage(
+        input_tokens=13,
+        output_tokens=4,
+        inference_geo="global",
+        cache_creation_input_tokens=40013,
+        ephemeral_5m_input_tokens=40013,
+    ),
+    ExactExpected(
+        spend=0.3002955, input_cost=0.3001755, output_cost=0.00012, prompt_tokens=40026, completion_tokens=4
+    ),
+)
 AZURE_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_1H: Final = _azure_ai_claude_shape_case(
     CLAUDE_OPUS_5_5_CACHE_WRITE_1H,
     "azure_ai/claude-opus-5-5-cache_write_1h",
@@ -2275,6 +2758,36 @@ AZURE_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_1H: Final = _azure_ai_claude_shape_case(
     ),
     ExactExpected(
         spend=0.4163068, input_cost=0.4162028, output_cost=0.000104, prompt_tokens=40026, completion_tokens=4
+    ),
+)
+AZURE_AI_CLAUDE_SONNET_5_6_CACHE_WRITE_1H: Final = _azure_ai_claude_shape_case(
+    CLAUDE_SONNET_5_6_CACHE_WRITE_1H,
+    "azure_ai/claude-sonnet-5-6-cache_write_1h",
+    "azure_ai/claude-sonnet-5-6",
+    _azure_ai_claude_usage(
+        input_tokens=13,
+        output_tokens=4,
+        inference_geo="global",
+        cache_creation_input_tokens=40013,
+        ephemeral_1h_input_tokens=40013,
+    ),
+    ExactExpected(
+        spend=0.2561888, input_cost=0.2561248, output_cost=6.4e-05, prompt_tokens=40026, completion_tokens=4
+    ),
+)
+AZURE_AI_CLAUDE_OPUS_5_6_CACHE_WRITE_1H: Final = _azure_ai_claude_shape_case(
+    CLAUDE_OPUS_5_6_CACHE_WRITE_1H,
+    "azure_ai/claude-opus-5-6-cache_write_1h",
+    "azure_ai/claude-opus-5-6",
+    _azure_ai_claude_usage(
+        input_tokens=13,
+        output_tokens=4,
+        inference_geo="global",
+        cache_creation_input_tokens=40013,
+        ephemeral_1h_input_tokens=40013,
+    ),
+    ExactExpected(
+        spend=0.480354, input_cost=0.480234, output_cost=0.00012, prompt_tokens=40026, completion_tokens=4
     ),
 )
 AZURE_AI_CLAUDE_OPUS_5_5_THINKING: Final = _azure_ai_claude_shape_case(
@@ -2291,6 +2804,34 @@ AZURE_AI_CLAUDE_OPUS_5_5_THINKING: Final = _azure_ai_claude_shape_case(
     ],
     adaptive_thinking=True,
 )
+AZURE_AI_CLAUDE_SONNET_5_6_THINKING: Final = _azure_ai_claude_shape_case(
+    CLAUDE_SONNET_5_6_THINKING,
+    "azure_ai/claude-sonnet-5-6-thinking",
+    "azure_ai/claude-sonnet-5-6",
+    _azure_ai_claude_usage(input_tokens=63, output_tokens=75, inference_geo="global", thinking_tokens=45),
+    ExactExpected(
+        spend=0.0014016, input_cost=0.0002016, output_cost=0.0012, prompt_tokens=63, completion_tokens=75
+    ),
+    [
+        {"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"},
+        {"type": "text", "text": "scripted answer for cost fixtures"},
+    ],
+    adaptive_thinking=True,
+)
+AZURE_AI_CLAUDE_OPUS_5_6_THINKING: Final = _azure_ai_claude_shape_case(
+    CLAUDE_OPUS_5_6_THINKING,
+    "azure_ai/claude-opus-5-6-thinking",
+    "azure_ai/claude-opus-5-6",
+    _azure_ai_claude_usage(input_tokens=63, output_tokens=75, inference_geo="global", thinking_tokens=45),
+    ExactExpected(
+        spend=0.002628, input_cost=0.000378, output_cost=0.00225, prompt_tokens=63, completion_tokens=75
+    ),
+    [
+        {"type": "thinking", "thinking": "scripted thought", "signature": "scripted signature"},
+        {"type": "text", "text": "scripted answer for cost fixtures"},
+    ],
+    adaptive_thinking=True,
+)
 AZURE_AI_CLAUDE_OPUS_5_5_TOOL_CALL: Final = _azure_ai_claude_shape_case(
     CLAUDE_OPUS_5_5_TOOL_CALL,
     "azure_ai/claude-opus-5-5-tool_call",
@@ -2300,11 +2841,41 @@ AZURE_AI_CLAUDE_OPUS_5_5_TOOL_CALL: Final = _azure_ai_claude_shape_case(
         spend=0.0033696, input_cost=0.0020176, output_cost=0.001352, prompt_tokens=388, completion_tokens=52
     ),
 )
+AZURE_AI_CLAUDE_SONNET_5_6_TOOL_CALL: Final = _azure_ai_claude_shape_case(
+    CLAUDE_SONNET_5_6_TOOL_CALL,
+    "azure_ai/claude-sonnet-5-6-tool_call",
+    "azure_ai/claude-sonnet-5-6",
+    _azure_ai_claude_usage(input_tokens=388, output_tokens=52, inference_geo="global"),
+    ExactExpected(
+        spend=0.0020736, input_cost=0.0012416, output_cost=0.000832, prompt_tokens=388, completion_tokens=52
+    ),
+)
+AZURE_AI_CLAUDE_OPUS_5_6_TOOL_CALL: Final = _azure_ai_claude_shape_case(
+    CLAUDE_OPUS_5_6_TOOL_CALL,
+    "azure_ai/claude-opus-5-6-tool_call",
+    "azure_ai/claude-opus-5-6",
+    _azure_ai_claude_usage(input_tokens=388, output_tokens=52, inference_geo="global"),
+    ExactExpected(
+        spend=0.003888, input_cost=0.002328, output_cost=0.00156, prompt_tokens=388, completion_tokens=52
+    ),
+)
 AZURE_AI_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT: Final = _azure_ai_claude_messages_case(
     AZURE_AI_CLAUDE_OPUS_5_5_INPUT_TEXT,
     CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT,
     "azure_ai/claude-opus-5-5-messages_input_text",
     "azure_ai/claude-opus-5-5",
+)
+AZURE_AI_CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT: Final = _azure_ai_claude_messages_case(
+    AZURE_AI_CLAUDE_SONNET_5_6_INPUT_TEXT,
+    CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT,
+    "azure_ai/claude-sonnet-5-6-messages_input_text",
+    "azure_ai/claude-sonnet-5-6",
+)
+AZURE_AI_CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT: Final = _azure_ai_claude_messages_case(
+    AZURE_AI_CLAUDE_OPUS_5_6_INPUT_TEXT,
+    CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT,
+    "azure_ai/claude-opus-5-6-messages_input_text",
+    "azure_ai/claude-opus-5-6",
 )
 AZURE_AI_CLAUDE_OPUS_5_5_MESSAGES_STREAM: Final = _azure_ai_claude_messages_case(
     AZURE_AI_CLAUDE_OPUS_5_5_STREAM,
@@ -2312,8 +2883,28 @@ AZURE_AI_CLAUDE_OPUS_5_5_MESSAGES_STREAM: Final = _azure_ai_claude_messages_case
     "azure_ai/claude-opus-5-5-messages_stream",
     "azure_ai/claude-opus-5-5",
 )
+AZURE_AI_CLAUDE_SONNET_5_6_MESSAGES_STREAM: Final = _azure_ai_claude_messages_case(
+    AZURE_AI_CLAUDE_SONNET_5_6_STREAM,
+    CLAUDE_SONNET_5_6_MESSAGES_STREAM,
+    "azure_ai/claude-sonnet-5-6-messages_stream",
+    "azure_ai/claude-sonnet-5-6",
+)
+AZURE_AI_CLAUDE_OPUS_5_6_MESSAGES_STREAM: Final = _azure_ai_claude_messages_case(
+    AZURE_AI_CLAUDE_OPUS_5_6_STREAM,
+    CLAUDE_OPUS_5_6_MESSAGES_STREAM,
+    "azure_ai/claude-opus-5-6-messages_stream",
+    "azure_ai/claude-opus-5-6",
+)
 AZURE_AI_CLAUDE_OPUS_5_5_ROUTE_BRIDGES: Final = bridge_pairs(
     (AZURE_AI_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT, AZURE_AI_CLAUDE_OPUS_5_5_MESSAGES_STREAM),
+    ("/v1/responses",),
+)
+AZURE_AI_CLAUDE_SONNET_5_6_ROUTE_BRIDGES: Final = bridge_pairs(
+    (AZURE_AI_CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT, AZURE_AI_CLAUDE_SONNET_5_6_MESSAGES_STREAM),
+    ("/v1/responses",),
+)
+AZURE_AI_CLAUDE_OPUS_5_6_ROUTE_BRIDGES: Final = bridge_pairs(
+    (AZURE_AI_CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT, AZURE_AI_CLAUDE_OPUS_5_6_MESSAGES_STREAM),
     ("/v1/responses",),
 )
 
@@ -2372,15 +2963,25 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     MISTRAL_MEDIUM_2604_JSON,
     XAI_GROK_4_7_INPUT_TEXT,
     AZURE_AI_CLAUDE_FABLE_5_1_INPUT_TEXT,
+    AZURE_AI_CLAUDE_FABLE_5_2_INPUT_TEXT,
     AZURE_AI_CLAUDE_FABLE_5_1_STREAM,
+    AZURE_AI_CLAUDE_FABLE_5_2_STREAM,
     AZURE_AI_CLAUDE_FABLE_5_1_CACHE_READ,
+    AZURE_AI_CLAUDE_FABLE_5_2_CACHE_READ,
     AZURE_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_5M,
+    AZURE_AI_CLAUDE_FABLE_5_2_CACHE_WRITE_5M,
     AZURE_AI_CLAUDE_FABLE_5_1_CACHE_WRITE_1H,
+    AZURE_AI_CLAUDE_FABLE_5_2_CACHE_WRITE_1H,
     AZURE_AI_CLAUDE_FABLE_5_1_THINKING,
+    AZURE_AI_CLAUDE_FABLE_5_2_THINKING,
     AZURE_AI_CLAUDE_FABLE_5_1_TOOL_CALL,
+    AZURE_AI_CLAUDE_FABLE_5_2_TOOL_CALL,
     AZURE_AI_CLAUDE_FABLE_5_1_MESSAGES_INPUT_TEXT,
+    AZURE_AI_CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT,
     AZURE_AI_CLAUDE_FABLE_5_1_MESSAGES_STREAM,
+    AZURE_AI_CLAUDE_FABLE_5_2_MESSAGES_STREAM,
     *(pair.bridged for pair in AZURE_AI_CLAUDE_FABLE_5_1_ROUTE_BRIDGES),
+    *(pair.bridged for pair in AZURE_AI_CLAUDE_FABLE_5_2_ROUTE_BRIDGES),
     AZURE_AI_CLAUDE_HAIKU_5_5_INPUT_TEXT,
     AZURE_AI_CLAUDE_HAIKU_5_5_STREAM,
     AZURE_AI_CLAUDE_HAIKU_5_5_CACHE_READ,
@@ -2394,21 +2995,44 @@ CASES: Final[tuple[CostTrackingTestCase, ...]] = (
     AZURE_AI_CLAUDE_HAIKU_5_5_MESSAGES_STREAM,
     *(pair.bridged for pair in AZURE_AI_CLAUDE_HAIKU_5_5_ROUTE_BRIDGES),
     AZURE_AI_CLAUDE_OPUS_5_5_INPUT_TEXT,
+    AZURE_AI_CLAUDE_SONNET_5_6_INPUT_TEXT,
+    AZURE_AI_CLAUDE_OPUS_5_6_INPUT_TEXT,
     AZURE_AI_CLAUDE_OPUS_5_5_STREAM,
+    AZURE_AI_CLAUDE_SONNET_5_6_STREAM,
+    AZURE_AI_CLAUDE_OPUS_5_6_STREAM,
     AZURE_AI_CLAUDE_OPUS_5_5_CACHE_READ,
+    AZURE_AI_CLAUDE_SONNET_5_6_CACHE_READ,
+    AZURE_AI_CLAUDE_OPUS_5_6_CACHE_READ,
     AZURE_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_5M,
+    AZURE_AI_CLAUDE_SONNET_5_6_CACHE_WRITE_5M,
+    AZURE_AI_CLAUDE_OPUS_5_6_CACHE_WRITE_5M,
     AZURE_AI_CLAUDE_OPUS_5_5_CACHE_WRITE_1H,
+    AZURE_AI_CLAUDE_SONNET_5_6_CACHE_WRITE_1H,
+    AZURE_AI_CLAUDE_OPUS_5_6_CACHE_WRITE_1H,
     AZURE_AI_CLAUDE_OPUS_5_5_THINKING,
+    AZURE_AI_CLAUDE_SONNET_5_6_THINKING,
+    AZURE_AI_CLAUDE_OPUS_5_6_THINKING,
     AZURE_AI_CLAUDE_OPUS_5_5_TOOL_CALL,
+    AZURE_AI_CLAUDE_SONNET_5_6_TOOL_CALL,
+    AZURE_AI_CLAUDE_OPUS_5_6_TOOL_CALL,
     AZURE_AI_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT,
+    AZURE_AI_CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT,
+    AZURE_AI_CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT,
     AZURE_AI_CLAUDE_OPUS_5_5_MESSAGES_STREAM,
+    AZURE_AI_CLAUDE_SONNET_5_6_MESSAGES_STREAM,
+    AZURE_AI_CLAUDE_OPUS_5_6_MESSAGES_STREAM,
     *(pair.bridged for pair in AZURE_AI_CLAUDE_OPUS_5_5_ROUTE_BRIDGES),
+    *(pair.bridged for pair in AZURE_AI_CLAUDE_SONNET_5_6_ROUTE_BRIDGES),
+    *(pair.bridged for pair in AZURE_AI_CLAUDE_OPUS_5_6_ROUTE_BRIDGES),
 )
 
 PARITY: Final[tuple[StreamParityTestCase, ...]] = (
     StreamParityTestCase(plain=TEXT_COMPLETIONS_OPENAI_BASIC, streamed=TEXT_COMPLETIONS_OPENAI_STREAM_USAGE),
     StreamParityTestCase(
         plain=AZURE_AI_CLAUDE_FABLE_5_1_INPUT_TEXT, streamed=AZURE_AI_CLAUDE_FABLE_5_1_STREAM
+    ),
+    StreamParityTestCase(
+        plain=AZURE_AI_CLAUDE_FABLE_5_2_INPUT_TEXT, streamed=AZURE_AI_CLAUDE_FABLE_5_2_STREAM
     ),
     StreamParityTestCase(
         plain=AZURE_AI_CLAUDE_HAIKU_5_5_INPUT_TEXT, streamed=AZURE_AI_CLAUDE_HAIKU_5_5_STREAM
@@ -2418,8 +3042,16 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
         streamed=AZURE_AI_CLAUDE_FABLE_5_1_MESSAGES_STREAM,
     ),
     StreamParityTestCase(
+        plain=AZURE_AI_CLAUDE_FABLE_5_2_MESSAGES_INPUT_TEXT,
+        streamed=AZURE_AI_CLAUDE_FABLE_5_2_MESSAGES_STREAM,
+    ),
+    StreamParityTestCase(
         plain=AZURE_AI_CLAUDE_FABLE_5_1_ROUTE_BRIDGES[0].bridged,
         streamed=AZURE_AI_CLAUDE_FABLE_5_1_ROUTE_BRIDGES[1].bridged,
+    ),
+    StreamParityTestCase(
+        plain=AZURE_AI_CLAUDE_FABLE_5_2_ROUTE_BRIDGES[0].bridged,
+        streamed=AZURE_AI_CLAUDE_FABLE_5_2_ROUTE_BRIDGES[1].bridged,
     ),
     StreamParityTestCase(
         plain=AZURE_AI_CLAUDE_HAIKU_5_5_MESSAGES_INPUT_TEXT,
@@ -2430,12 +3062,21 @@ PARITY: Final[tuple[StreamParityTestCase, ...]] = (
         streamed=AZURE_AI_CLAUDE_HAIKU_5_5_ROUTE_BRIDGES[1].bridged,
     ),
     StreamParityTestCase(plain=AZURE_AI_CLAUDE_OPUS_5_5_INPUT_TEXT, streamed=AZURE_AI_CLAUDE_OPUS_5_5_STREAM),
+    StreamParityTestCase(plain=AZURE_AI_CLAUDE_SONNET_5_6_INPUT_TEXT, streamed=AZURE_AI_CLAUDE_SONNET_5_6_STREAM),
+    StreamParityTestCase(plain=AZURE_AI_CLAUDE_OPUS_5_6_INPUT_TEXT, streamed=AZURE_AI_CLAUDE_OPUS_5_6_STREAM),
     StreamParityTestCase(plain=AZURE_AI_CLAUDE_OPUS_5_5_MESSAGES_INPUT_TEXT, streamed=AZURE_AI_CLAUDE_OPUS_5_5_MESSAGES_STREAM),
+    StreamParityTestCase(plain=AZURE_AI_CLAUDE_SONNET_5_6_MESSAGES_INPUT_TEXT, streamed=AZURE_AI_CLAUDE_SONNET_5_6_MESSAGES_STREAM),
+    StreamParityTestCase(plain=AZURE_AI_CLAUDE_OPUS_5_6_MESSAGES_INPUT_TEXT, streamed=AZURE_AI_CLAUDE_OPUS_5_6_MESSAGES_STREAM),
     StreamParityTestCase(plain=AZURE_AI_CLAUDE_OPUS_5_5_ROUTE_BRIDGES[0].bridged, streamed=AZURE_AI_CLAUDE_OPUS_5_5_ROUTE_BRIDGES[1].bridged),
+    StreamParityTestCase(plain=AZURE_AI_CLAUDE_SONNET_5_6_ROUTE_BRIDGES[0].bridged, streamed=AZURE_AI_CLAUDE_SONNET_5_6_ROUTE_BRIDGES[1].bridged),
+    StreamParityTestCase(plain=AZURE_AI_CLAUDE_OPUS_5_6_ROUTE_BRIDGES[0].bridged, streamed=AZURE_AI_CLAUDE_OPUS_5_6_ROUTE_BRIDGES[1].bridged),
 )
 
 BRIDGE_COST_PARITY: Final[tuple[BridgeCostParityTestCase, ...]] = (
     *AZURE_AI_CLAUDE_FABLE_5_1_ROUTE_BRIDGES,
+    *AZURE_AI_CLAUDE_FABLE_5_2_ROUTE_BRIDGES,
     *AZURE_AI_CLAUDE_HAIKU_5_5_ROUTE_BRIDGES,
     *AZURE_AI_CLAUDE_OPUS_5_5_ROUTE_BRIDGES,
+    *AZURE_AI_CLAUDE_SONNET_5_6_ROUTE_BRIDGES,
+    *AZURE_AI_CLAUDE_OPUS_5_6_ROUTE_BRIDGES,
 )

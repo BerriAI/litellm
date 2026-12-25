@@ -82,9 +82,3 @@ class NewRelicHandler:
             newrelic_api_key=standard_callback_dynamic_params.get("newrelic_api_key"),
             newrelic_region=standard_callback_dynamic_params.get("newrelic_region"),
         )
-
-    @staticmethod
-    def _dynamic_newrelic_credentials_are_passed(
-        standard_callback_dynamic_params: StandardCallbackDynamicParams,
-    ) -> bool:
-        return standard_callback_dynamic_params.get("newrelic_api_key") is not None
