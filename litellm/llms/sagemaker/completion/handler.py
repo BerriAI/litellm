@@ -247,7 +247,7 @@ class SagemakerLLM(BaseAWSLLM):
             logging_obj.post_call(
                 input=messages,
                 api_key="",
-                original_response=streaming_response,
+                original_response="first stream response received",
                 additional_args={"complete_input_dict": data},
             )
             return streaming_response
