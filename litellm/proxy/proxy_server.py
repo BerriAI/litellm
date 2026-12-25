@@ -1064,6 +1064,7 @@ from litellm.proxy.middleware.admission_control_middleware import (
     admission_control_state,
     get_admission_control_settings,
 )
+from litellm.proxy.middleware.google_client_agents_not_found_middleware import GoogleClientAgentsNotFoundMiddleware
 from litellm.proxy.middleware.gzip_middleware import GZipBufferedResponseMiddleware
 from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
@@ -3110,6 +3111,7 @@ app.add_middleware(
     get_max_request_size_mb=lambda: configured_max_request_size_mb() if premium_user is True else None,
     route_max_request_size_mb=_ROUTE_MAX_REQUEST_SIZE_MB,
 )
+app.add_middleware(GoogleClientAgentsNotFoundMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
