@@ -1417,11 +1417,10 @@ class AnthropicMessagesHandler(BaseTranslation):
         await scan_replayed_reasoning(
             guardrail_to_apply,
             reasoning_texts,
-            message_items,
+            as_object_list(request_fields.get("messages")) or (),
             request_data or cast("dict[str, object]", data),  # cast-ok: the request dict arrives untyped
             litellm_logging_obj,
             model=model,
-            writable=request_fields.get("messages") is messages,
         )
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
 

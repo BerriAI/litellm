@@ -596,29 +596,49 @@ class _ItemAssignable(Protocol):
     def __setitem__(self, key: str, value: object, /) -> None: ...
 
 
-def _child(container: object, key: str | int) -> object:
-    if isinstance(key, int):
-        items: Final = as_object_list(container)
-        return items[key] if items is not None and key < len(items) else None
-    fields: Final = as_str_mapping(container)
-    return fields.get(key) if fields is not None else None
+def _containers(value: object, path: tuple[str | int, ...]) -> Iterator[object]:
+    if not path:
+        yield value
+        return
+    head: Final = path[0]
+    if isinstance(head, int):
+        for entry in as_object_list(value) or ():
+            yield from _containers(entry, path[1:])
+        return
+    fields: Final = as_str_mapping(value)
+    if fields is not None and head in fields:
+        yield from _containers(fields[head], path[1:])
 
 
-def _write_text(message: object, item: ReplayedReasoningText, text: str) -> bool:
+def _holds(container: object, item: ReplayedReasoningText) -> bool:
+    fields: Final = as_str_mapping(container) or _NO_FIELDS
     match item.path:
         case ("encrypted_content", int(block_idx)):
-            encrypted: Final = (as_str_mapping(message) or _NO_FIELDS).get("encrypted_content")
-            if not isinstance(encrypted, str) or not isinstance(message, _ItemAssignable):
-                return False
-            rewritten: Final = with_thinking_text(encrypted, block_idx, text)
-            message["encrypted_content"] = rewritten  # rebind-ok: the provider is sent this request
-            return True
+            return thinking_block_texts(fields.get("encrypted_content")).get(block_idx) == item.text
         case _:
-            pass
-    parent: Final = reduce(_child, item.path, message)
-    if as_str_mapping(parent) is None or not isinstance(parent, _ItemAssignable):
+            return fields.get(item.field) == item.text
+
+
+def _located(messages: Sequence[object], item: ReplayedReasoningText) -> object | None:
+    path: Final = () if item.path[:1] == ("encrypted_content",) else item.path
+    own: Final = (messages[item.msg_idx],) if item.msg_idx < len(messages) else ()
+    candidates: Final = chain(
+        chain.from_iterable(_containers(message, path) for message in own),
+        chain.from_iterable(_containers(message, path) for message in messages),
+    )
+    return next((container for container in candidates if _holds(container, item)), None)
+
+
+def _write_text(container: object, item: ReplayedReasoningText, text: str) -> bool:
+    fields: Final = as_str_mapping(container)
+    if fields is None or not isinstance(container, _ItemAssignable):
         return False
-    parent[item.field] = text
+    match item.path:
+        case ("encrypted_content", int(block_idx)):
+            encrypted: Final = with_thinking_text(str(fields.get("encrypted_content")), block_idx, text)
+            container["encrypted_content"] = encrypted  # rebind-ok: the provider is sent this request
+        case _:
+            container[item.field] = text  # rebind-ok: the provider is sent this request
     return True
 
 
@@ -629,7 +649,9 @@ def _write_back(
     guardrail_name: str | None,
 ) -> None:
     for item, response in zip(scanned, responses, strict=True):
-        if response != item.text and not _write_text(messages[item.msg_idx], item, response):
+        if response == item.text:
+            continue
+        if (container := _located(messages, item)) is not None and not _write_text(container, item, response):
             raise unappliable_request_rewrite(guardrail_name)
 
 
@@ -662,15 +684,13 @@ async def scan_replayed_reasoning(
     logging_obj: "LiteLLMLoggingObj | None",
     *,
     model: object,
-    writable: bool,
 ) -> None:
     rewritable: Final = tuple(item for item in texts if not item.signature_checked)
     if rewritable:
         rewrites: Final = await _guardrailed(guardrail, rewritable, request_data, logging_obj, model)
         if len(rewrites) != len(rewritable):
             raise unappliable_request_rewrite(guardrail.guardrail_name)
-        if writable:
-            _write_back(messages, rewritable, rewrites, guardrail.guardrail_name)
+        _write_back(messages, rewritable, rewrites, guardrail.guardrail_name)
     pinned: Final = tuple(item for item in texts if item.signature_checked)
     if not pinned:
         return

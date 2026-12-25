@@ -1011,3 +1011,90 @@ async def test_responses_scans_a_reasoning_item_that_is_the_only_input(targets: 
     await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
 
     assert data["input"] == [_summary_item(MASKED)]
+
+
+PHONE: Final = "202-555-0123"
+MASKED_PHONE: Final = "<PHONE>"
+
+
+class RowsRewritingGuardrail(CanaryMaskingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        masked: Final = await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+        rows: Final = inputs.get("structured_messages")
+        if rows is None or PHONE not in json.dumps(rows):
+            return masked
+        return {
+            **masked,
+            "texts": [text.replace(PHONE, MASKED_PHONE) for text in masked.get("texts", [])],
+            "structured_messages": json.loads(json.dumps(rows).replace(PHONE, MASKED_PHONE)),
+        }
+
+
+@pytest.mark.asyncio
+async def test_chat_keeps_masked_reasoning_after_the_main_call_rewrites_structured_messages(
+    targets: litellm.Router,
+) -> None:
+    data: Final = {
+        "model": "kimi-anthropic",
+        "messages": [
+            {"role": "user", "content": "What did you plan?"},
+            {"role": "assistant", "content": "Done.", "reasoning_content": f"Mail {CANARY}"},
+            {"role": "user", "content": f"Call me at {PHONE}"},
+        ],
+    }
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=RowsRewritingGuardrail())
+
+    assert data["messages"][1]["reasoning_content"] == f"Mail {MASKED}"
+    assert data["messages"][2]["content"] == f"Call me at {MASKED_PHONE}"
+
+
+@pytest.mark.asyncio
+async def test_messages_keeps_masked_thinking_after_the_main_call_rewrites_structured_messages(
+    targets: litellm.Router,
+) -> None:
+    data: Final = {
+        "model": "kimi-anthropic",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "What did you plan?"}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": f"Mail {CANARY}", "signature": SIGNATURE},
+                    {"type": "text", "text": "Done."},
+                ],
+            },
+            {"role": "user", "content": [{"type": "text", "text": f"Call me at {PHONE}"}]},
+        ],
+    }
+
+    await _messages_handler(targets).process_input_messages(data=data, guardrail_to_apply=RowsRewritingGuardrail())
+
+    assert CANARY not in json.dumps(data["messages"])
+    assert MASKED in json.dumps(data["messages"])
+
+
+@pytest.mark.asyncio
+async def test_responses_keeps_masked_reasoning_after_the_main_call_rewrites_structured_messages(
+    targets: litellm.Router,
+) -> None:
+    data: Final = {
+        "model": "deepseek",
+        "input": [
+            {"role": "user", "content": "What did you plan?"},
+            _summary_item(f"Mail {CANARY}"),
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": f"Call me at {PHONE}"},
+        ],
+    }
+
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=RowsRewritingGuardrail())
+
+    assert CANARY not in json.dumps(data["input"])

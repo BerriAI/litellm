@@ -31,7 +31,7 @@ from litellm.completion_extras.litellm_responses_transformation.transformation i
     replayed_tool_search_tool_names,
 )
 from litellm.constants import JSON_MODE_PREAMBLE_TEXT_KEY
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -336,11 +336,10 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         await scan_replayed_reasoning(
             guardrail_to_apply,
             reasoning_texts,
-            message_items,
+            as_object_list(request_fields.get("messages")) or (),
             cast("dict[str, object]", data),  # cast-ok: the hook's request dict arrives untyped
             litellm_logging_obj,
             model=request_fields.get("model"),
-            writable=request_fields.get("messages") is messages,
         )
         verbose_proxy_logger.debug(
             "OpenAI Chat Completions: Processed input messages: %s",

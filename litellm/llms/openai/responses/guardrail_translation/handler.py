@@ -1859,11 +1859,10 @@ class OpenAIResponsesHandler(BaseTranslation):
         await scan_replayed_reasoning(
             guardrail_to_apply,
             reasoning_texts,
-            input_data,
+            as_object_list(data.get("input")) or (),
             data,
             litellm_logging_obj,
             model=data.get("model"),
-            writable=data.get("input") is input_data,
         )
 
     async def _apply_guardrailed_texts(
