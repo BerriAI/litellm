@@ -155,8 +155,11 @@ function buildArrayItems(
 ): unknown[] {
   if (!items) return [];
   if (Array.isArray(items)) {
-    const seeded = items.map((item) => buildDefaultValue(item, undefined, tracker));
-    return seeded.includes(undefined) ? [] : seeded;
+    const itemTracker: SeedTracker = { missesRequiredValue: false };
+    const seeded = items.map((item) => buildDefaultValue(item, undefined, itemTracker));
+    if (seeded.includes(undefined)) return [];
+    if (tracker && itemTracker.missesRequiredValue) tracker.missesRequiredValue = true;
+    return seeded;
   }
   const itemDefault = buildDefaultValue(items, undefined, tracker);
   return itemDefault === undefined ? [] : [itemDefault];

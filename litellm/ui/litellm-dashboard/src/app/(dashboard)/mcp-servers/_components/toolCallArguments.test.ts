@@ -350,6 +350,20 @@ describe("initialArgumentValues", () => {
     });
   });
 
+  it("keeps an optional tuple's empty seed when the item missing a required value was dropped with the tuple", () => {
+    const fields = toolArgumentFields({
+      type: "object",
+      properties: {
+        pair: {
+          type: "array",
+          items: [{ type: "object", properties: { n: { type: "integer" } }, required: ["n"] }, { type: "integer" }],
+        },
+      },
+    });
+
+    expect(buildToolCallArguments(fields, initialArgumentValues(fields))).toEqual({ pair: [] });
+  });
+
   it("keeps the seed of an optional JSON field whose required numbers and booleans all declare defaults", () => {
     const fields = toolArgumentFields({
       type: "object",
