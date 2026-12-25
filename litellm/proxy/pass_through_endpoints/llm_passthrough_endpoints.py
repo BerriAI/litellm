@@ -3637,29 +3637,6 @@ _HEADERS_NEVER_FORWARDED_TO_BEDROCK: Final = (
 )
 
 
-_MAPPED_ROUTE_CALLER_KEY_HEADER: Final = "litellm_user_api_key"
-
-
-def _operator_configured_caller_key_header_names() -> tuple[str, ...]:
-    """Operator-configured header names ``user_api_key_auth`` reads the caller's key from."""
-    from litellm.proxy.proxy_server import general_settings
-
-    custom_key_header: Final = general_settings.get("litellm_key_header_name")
-    override: Final = (custom_key_header.lower(),) if isinstance(custom_key_header, str) else ()
-    pass_through_endpoints: Final = general_settings.get("pass_through_endpoints")
-    endpoints: Final = pass_through_endpoints if isinstance(pass_through_endpoints, list) else ()
-    pass_through: Final = tuple(
-        dict.fromkeys(
-            headers["litellm_user_api_key"].lower()
-            for endpoint in endpoints
-            if isinstance(endpoint, dict)
-            for headers in (endpoint.get("headers"),)
-            if isinstance(headers, dict) and isinstance(headers.get("litellm_user_api_key"), str)
-        )
-    )
-    return override + pass_through
-
-
 def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAuth) -> bool:
     """Whether a header value is the master key, the JWT that authenticated, or the key stored as ``api_key``.
 
@@ -3684,12 +3661,10 @@ def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAut
     )
 
 
-def _caller_key_header_names() -> frozenset[str]:
-    return frozenset((_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names()))
-
-
 def redact_caller_secrets(headers: Mapping[str, str], user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
-    key_headers: Final = _caller_key_header_names()
+    from litellm.proxy.litellm_pre_call_utils import caller_key_header_names
+
+    key_headers: Final = caller_key_header_names()
     return {
         name: REDACTED_HEADER_VALUE
         if name.lower() in key_headers
@@ -3703,11 +3678,11 @@ def redact_caller_secrets(headers: Mapping[str, str], user_api_key_dict: UserAPI
 async def caller_headers_without_litellm_secrets(
     request: Request, user_api_key_dict: UserAPIKeyAuth, never_forwarded: frozenset[str]
 ) -> Mapping[str, str]:
-    from litellm.proxy.litellm_pre_call_utils import filter_iap_provider_headers
+    from litellm.proxy.litellm_pre_call_utils import caller_key_header_names, filter_iap_provider_headers
     from litellm.proxy.proxy_server import general_settings_view
 
     incoming: Final = safe_get_request_headers(request)
-    dropped_by_name: Final = never_forwarded | _caller_key_header_names()
+    dropped_by_name: Final = never_forwarded | caller_key_header_names()
     caller_headers: Final = {
         name: value
         for name, value in incoming.items()
