@@ -1881,48 +1881,78 @@ class TestProxyInitializationHelpers:
             assert "DATABASE_DISABLE_PREPARED_STATEMENTS" in str(result.exception), result.exception
             mock_append_query_params.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("flag_version", "env_version", "expected_version"),
+        [
+            (None, None, None),
+            (None, "", None),
+            (None, "2025-04-01-preview", "2025-04-01-preview"),
+            ("2024-10-21", "2025-04-01-preview", "2024-10-21"),
+        ],
+        ids=["no-flag-no-env", "no-flag-empty-env", "env-wins-over-the-default", "flag-wins-over-the-env"],
+    )
     @patch("uvicorn.run")
     @patch("atexit.register")
     @patch("litellm.proxy.db.prisma_client.PrismaManager.setup_database")
     @patch("litellm.proxy.db.prisma_client.should_update_prisma_schema", return_value=False)
-    def test_proxy_default_api_version_uses_azure_default(
-        self, mock_should_update, mock_setup_db, mock_atexit_register, mock_uvicorn_run
+    def test_proxy_api_version_resolves_flag_then_env_then_azure_default(
+        self,
+        mock_should_update,
+        mock_setup_db,
+        mock_atexit_register,
+        mock_uvicorn_run,
+        flag_version: str | None,
+        env_version: str | None,
+        expected_version: str | None,
     ):
-        """Proxy default api_version should match litellm.AZURE_DEFAULT_API_VERSION for consistency."""
-        from click.testing import CliRunner
-
         import litellm
         from litellm.proxy.proxy_cli import run_server
+        from litellm.proxy.proxy_server import initialize_from_worker_config
 
-        runner = CliRunner()
         mock_proxy_module = MagicMock(
             app=MagicMock(),
             ProxyConfig=MagicMock(),
             KeyManagementSettings=MagicMock(),
             save_worker_config=MagicMock(),
         )
-        clean_env: Final = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL")}
-        with (
-            patch.dict(os.environ, clean_env, clear=True),
-            patch.dict(
-                "sys.modules",
-                {
-                    "proxy_server": mock_proxy_module,
-                    "litellm.proxy.proxy_server": mock_proxy_module,
-                },
-            ),
-            patch("litellm.proxy.proxy_cli.ProxyInitializationHelpers.get_default_unvicorn_init_args") as mock_get_args,
-        ):
-            mock_get_args.return_value = {
-                "app": "litellm.proxy.proxy_server:app",
-                "host": "localhost",
-                "port": 8000,
-            }
-            result = runner.invoke(run_server, ["--local", "--skip_server_startup"])
-            assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
-            mock_proxy_module.save_worker_config.assert_called_once()
-            call_kwargs = mock_proxy_module.save_worker_config.call_args[1]
-            assert call_kwargs["api_version"] == litellm.AZURE_DEFAULT_API_VERSION
+        clean_env: Final = {
+            k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "DIRECT_URL", "AZURE_API_VERSION")
+        }
+        operator_env: Final = {} if env_version is None else {"AZURE_API_VERSION": env_version}
+        flag_args: Final = [] if flag_version is None else ["--api_version", flag_version]
+        with patch.dict(os.environ, {**clean_env, **operator_env}, clear=True):
+            with (
+                patch.dict(
+                    "sys.modules",
+                    {
+                        "proxy_server": mock_proxy_module,
+                        "litellm.proxy.proxy_server": mock_proxy_module,
+                    },
+                ),
+                patch(
+                    "litellm.proxy.proxy_cli.ProxyInitializationHelpers.get_default_unvicorn_init_args"
+                ) as mock_get_args,
+            ):
+                mock_get_args.return_value = {
+                    "app": "litellm.proxy.proxy_server:app",
+                    "host": "localhost",
+                    "port": 8000,
+                }
+                result = CliRunner().invoke(run_server, ["--skip_server_startup", *flag_args])
+                assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
+                mock_proxy_module.save_worker_config.assert_called_once()
+                worker_api_version: Final = mock_proxy_module.save_worker_config.call_args[1]["api_version"]
+            asyncio.run(
+                initialize_from_worker_config(
+                    {
+                        "api_version": worker_api_version,
+                        "request_timeout": None,
+                        "drop_params": False,
+                        "add_function_to_prompt": False,
+                    }
+                )
+            )
+            assert os.environ["AZURE_API_VERSION"] == (expected_version or litellm.AZURE_DEFAULT_API_VERSION)
 
     @patch("uvicorn.run")
     @patch("builtins.print")

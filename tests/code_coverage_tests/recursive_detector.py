@@ -31,6 +31,8 @@ IGNORE_FUNCTIONS = [
     "filter_schema_fields",
     "text_completion",
     "_check_for_os_environ_vars",
+    "_unresolved_secret_references",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH), walks the litellm_params of one config model.
+    "_as_a_restart_resolves",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH), walks one config model entry.
     "_secret_references",  # bounded at DEFAULT_MAX_RECURSE_DEPTH, the depth _check_for_os_environ_vars resolves to.
     "clean_message",
     "unpack_defs",

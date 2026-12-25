@@ -19,8 +19,8 @@ import re
 import ssl
 import sys
 import threading
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -66,7 +66,7 @@ from litellm.proxy.proxy_server import (
     validate_deployment_max_agentic_loops,
 )
 from litellm.proxy.utils import evict_config_param
-from litellm.router_api import ApplyResult, ChangeSet, RouterSettings
+from litellm.router_api import ApplyResult, ChangeSet, RouterRegistry, RouterSettings
 from litellm.rust_bridge import _rust
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
@@ -260,6 +260,760 @@ async def test_proxy_config_keeps_database_models_and_deletes_stale_models(
     assert router.get_model_ids() == ["kept-deployment"]
 
 
+_AZURE_CONFIG_MODEL: Final = (
+    "  - model_name: azure-chat\n"
+    "    litellm_params:\n"
+    "      model: azure/gpt-chat\n"
+    "      api_base: https://azure.invalid\n"
+    "      api_version: os.environ/AZURE_API_VERSION\n"
+)
+
+
+async def _load_config_onto_the_proxy(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[ProxyConfig, litellm.Router]:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", False)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    proxy_config: Final = ProxyConfig()
+    router, _, _ = await proxy_config.load_config(router=None, config_file_path=str(config_file))
+    assert router is not None
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", str(config_file))
+    return proxy_config, router
+
+
+@pytest.mark.asyncio
+async def test_a_config_model_survives_the_db_sync_after_an_env_var_it_reads_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + _AZURE_CONFIG_MODEL
+        + "  - model_name: dropped-from-config\n    litellm_params:\n      model: openai/gpt-chat\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    azure_ids: Final = tuple(registry.names("azure-chat", kind="ids"))
+    assert len(azure_ids) == 1
+    assert len(registry.names("dropped-from-config", kind="ids")) == 1
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL)
+    desired: Final = await proxy_config._delete_deployment(db_models=[])
+
+    served: Final = tuple(registry.names(kind="ids"))
+    assert served == tuple(registry.names("azure-chat", kind="ids"))
+    assert len(served) == 1
+    assert desired == frozenset(served)
+    rebuilt: Final = registry.deployment(served[0])
+    assert rebuilt is not None
+    assert rebuilt.litellm_params.api_version == "2025-02-01-preview"
+
+
+@pytest.mark.asyncio
+async def test_a_config_model_follows_an_env_var_that_changes_back_across_db_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL)
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    loaded: Final = tuple(registry.names(kind="ids"))
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(registry.names(kind="ids")) == loaded
+    served: Final = registry.deployment(loaded[0])
+    assert served is not None
+    assert served.litellm_params.api_version == "2025-04-01-preview"
+
+
+def _served_with_api_version(registry: RouterRegistry, api_version: str) -> int:
+    deployments: Final = (registry.deployment(model_id) for model_id in registry.names(kind="ids"))
+    return sum(1 for deployment in deployments if deployment and deployment.litellm_params.api_version == api_version)
+
+
+def _widest_model_group(registry: RouterRegistry) -> int:
+    return max((len(registry.names(model_name, kind="ids")) for model_name in registry.names()), default=0)
+
+
+async def _snapshots_until_done(
+    sync: asyncio.Task[frozenset[str] | None], registry: RouterRegistry, api_version: str
+) -> AsyncIterator[tuple[int, int]]:
+    while not sync.done():
+        yield _served_with_api_version(registry, api_version), _widest_model_group(registry)
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_the_db_sync_lets_requests_run_between_rebuilds_without_serving_old_and_new_values_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    models: Final = 8
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + "".join(
+            f"  - model_name: azure-chat-{index}\n"
+            "    litellm_params:\n"
+            "      model: azure/gpt-chat\n"
+            f"      api_base: https://azure-{index}.invalid\n"
+            "      api_version: os.environ/AZURE_API_VERSION\n"
+            + (f"    model_info:\n      id: own-{index}\n" if index % 2 else "")
+            for index in range(models)
+        )
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    sync: Final = asyncio.create_task(proxy_config._delete_deployment(db_models=[]))
+    snapshots: Final = [snapshot async for snapshot in _snapshots_until_done(sync, registry, "2025-02-01-preview")]
+    await sync
+
+    assert any(0 < rebuilt < models for rebuilt, _ in snapshots)
+    assert {widest for _, widest in snapshots} == {1}
+    assert len(registry.names(kind="ids")) == models
+    assert _served_with_api_version(registry, "2025-02-01-preview") == models
+
+
+@pytest.mark.asyncio
+async def test_a_rebuild_whose_new_values_match_another_entry_leaves_that_entry_its_own_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + "".join(
+            "  - model_name: azure-chat\n"
+            "    litellm_params:\n"
+            "      model: azure/gpt-chat\n"
+            "      api_base: https://azure.invalid\n"
+            f"      api_version: {api_version}\n"
+            "    model_info:\n"
+            f"      access_groups: [{group}]\n"
+            for api_version, group in (("os.environ/AZURE_API_VERSION", "group-a"), ('"2024-06-01"', "group-b"))
+        )
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    loaded_groups: Final = registry.access_groups()
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2024-06-01")
+    await proxy_config._delete_deployment(db_models=[])
+    groups_after_the_match: Final = registry.access_groups()
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert loaded_groups == groups_after_the_match == registry.access_groups()
+    assert loaded_groups == {"group-a": ["azure-chat"], "group-b": ["azure-chat"]}
+
+
+@pytest.mark.parametrize(
+    "second_variable", ["QA_KEPT_VERSION", "QA_CHANGED_VERSION"], ids=["different-variables", "identical-entries"]
+)
+@pytest.mark.asyncio
+async def test_config_entries_loaded_under_one_hashed_id_keep_their_loaded_values_after_a_variable_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_variable: str
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + "".join(
+            "  - model_name: azure-chat\n"
+            "    litellm_params:\n"
+            "      model: azure/gpt-chat\n"
+            "      api_base: https://azure.invalid\n"
+            f"      api_version: os.environ/{variable}\n"
+            for variable in ("QA_CHANGED_VERSION", second_variable)
+        )
+    )
+    monkeypatch.setenv("QA_CHANGED_VERSION", "2025-04-01-preview")
+    monkeypatch.setenv("QA_KEPT_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    loaded_ids: Final = registry.names("azure-chat", kind="ids")
+
+    monkeypatch.setenv("QA_CHANGED_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+
+    served: Final = (registry.deployment(model_id) for model_id in registry.names("azure-chat", kind="ids"))
+    assert {deployment.litellm_params.api_version for deployment in served if deployment} == {"2025-04-01-preview"}
+    assert registry.names("azure-chat", kind="ids") == loaded_ids
+
+
+def _served_models(registry: RouterRegistry, model_name: str) -> tuple[tuple[str, str | None], ...]:
+    deployments: Final = (registry.deployment(model_id) for model_id in registry.names(model_name, kind="ids"))
+    return tuple((served.model_info.id, served.litellm_params.model) for served in deployments if served)
+
+
+_OWN_ID_CASES: Final = pytest.mark.parametrize(
+    "own_id",
+    ["", "    model_info:\n      id: own-shadowed\n", "    model_info:\n      db_model: true\n"],
+    ids=["hashed-id", "own-id", "yaml-db-model-flag"],
+)
+
+
+async def _config_model_shadowed_by_a_db_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own_id: str
+) -> tuple[ProxyConfig, RouterRegistry, str, SimpleNamespace]:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL + own_id)
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-proxy-config-test-salt")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    (config_id,) = registry.names("azure-chat", kind="ids")
+    db_row: Final = SimpleNamespace(
+        model_id=config_id,
+        model_name="azure-chat",
+        model_info={"id": config_id},
+        litellm_params={
+            "model": encrypt_value_helper("openai/gpt-3.5-turbo"),
+            "api_version": encrypt_value_helper("2025-03-01-preview"),
+        },
+        blocked=False,
+    )
+    return proxy_config, registry, config_id, db_row
+
+
+@_OWN_ID_CASES
+@pytest.mark.parametrize("db_row_on_the_router", [True, False], ids=["already-served", "added-after-the-reconcile"])
+@pytest.mark.asyncio
+async def test_a_db_model_saved_under_a_config_model_id_keeps_overriding_it_after_an_env_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own_id: str, db_row_on_the_router: bool
+) -> None:
+    proxy_config, registry, config_id, db_row = await _config_model_shadowed_by_a_db_row(tmp_path, monkeypatch, own_id)
+    if db_row_on_the_router:
+        proxy_config._add_deployment(db_models=[db_row])
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[db_row])
+    ids_mid_sync: Final = registry.names("azure-chat", kind="ids")
+    proxy_config._add_deployment(db_models=[db_row])
+
+    assert ids_mid_sync == [config_id]
+    assert _served_models(registry, "azure-chat") == ((config_id, "openai/gpt-3.5-turbo"),)
+
+
+@_OWN_ID_CASES
+@pytest.mark.parametrize("deleted_on_this_worker", [False, True], ids=["other-worker", "deleting-worker"])
+@pytest.mark.asyncio
+async def test_a_config_model_serves_again_once_the_db_model_saved_under_its_id_is_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own_id: str, deleted_on_this_worker: bool
+) -> None:
+    from litellm.proxy import proxy_server
+
+    proxy_config, registry, config_id, db_row = await _config_model_shadowed_by_a_db_row(tmp_path, monkeypatch, own_id)
+    await proxy_config._delete_deployment(db_models=[db_row])
+    proxy_config._add_deployment(db_models=[db_row])
+    assert _served_models(registry, "azure-chat") == ((config_id, "openai/gpt-3.5-turbo"),)
+
+    if deleted_on_this_worker:
+        proxy_server.llm_router.apply(ChangeSet(delete=[config_id]))
+    await proxy_config._delete_deployment(db_models=[])
+    proxy_config._add_deployment(db_models=[])
+
+    assert _served_models(registry, "azure-chat") == ((config_id, "azure/gpt-chat"),)
+
+
+@pytest.mark.asyncio
+async def test_a_db_model_saved_under_the_id_a_config_model_moves_back_to_takes_over_from_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy_config, registry, config_id, db_row = await _config_model_shadowed_by_a_db_row(tmp_path, monkeypatch, "")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+    assert config_id not in registry.names("azure-chat", kind="ids")
+    proxy_config._add_deployment(db_models=[db_row])
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    await proxy_config._delete_deployment(db_models=[db_row])
+    proxy_config._add_deployment(db_models=[db_row])
+
+    assert _served_models(registry, "azure-chat") == ((config_id, "openai/gpt-3.5-turbo"),)
+
+
+@_OWN_ID_CASES
+@pytest.mark.parametrize("changed_version", ["2025-02-01-preview", ""], ids=["changed", "blanked"])
+@pytest.mark.asyncio
+async def test_a_config_model_follows_an_env_change_once_the_db_model_saved_under_its_id_is_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own_id: str, changed_version: str
+) -> None:
+    proxy_config, registry, config_id, db_row = await _config_model_shadowed_by_a_db_row(tmp_path, monkeypatch, own_id)
+    proxy_config._add_deployment(db_models=[db_row])
+
+    monkeypatch.setenv("AZURE_API_VERSION", changed_version)
+    await proxy_config._delete_deployment(db_models=[])
+
+    served: Final = tuple(registry.deployment(model_id) for model_id in registry.names("azure-chat", kind="ids"))
+    assert [(model.litellm_params.model, model.litellm_params.api_version or "") for model in served if model] == [
+        ("azure/gpt-chat", changed_version)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_config_model_with_its_own_id_follows_an_env_var_it_reads_across_db_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL + "    model_info: {id: azure-pinned}\n")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+
+    for api_version in ("2025-02-01-preview", "2025-04-01-preview"):
+        monkeypatch.setenv("AZURE_API_VERSION", api_version)
+        await proxy_config._delete_deployment(db_models=[])
+
+        assert tuple(registry.names(kind="ids")) == ("azure-pinned",)
+        served = registry.deployment("azure-pinned")
+        assert served is not None
+        assert served.litellm_params.api_version == api_version
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_info",
+    ["{supported_environments: [production]}", "{id: azure-pinned, supported_environments: [production]}"],
+    ids=["hashed-id", "own-id"],
+)
+async def test_a_config_model_left_out_of_this_environment_stays_out_after_an_env_var_it_reads_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_info: str
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + _AZURE_CONFIG_MODEL
+        + f"    model_info: {model_info}\n"
+        + "  - model_name: openai-chat\n    litellm_params:\n      model: openai/gpt-chat\n"
+    )
+    monkeypatch.setenv("LITELLM_ENVIRONMENT", "development")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    served_at_load: Final = tuple(registry.names(kind="ids"))
+    assert served_at_load == tuple(registry.names("openai-chat", kind="ids"))
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(registry.names(kind="ids")) == served_at_load
+
+
+@pytest.mark.asyncio
+async def test_a_config_model_gets_a_key_set_under_the_config_environment_variables_after_the_db_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "environment_variables:\n"
+        "  QA_CONFIG_ONLY_KEY: key-from-the-config-file\n"
+        "model_list:\n"
+        "  - model_name: luna\n"
+        "    litellm_params:\n"
+        "      model: openai/gpt-chat\n"
+        "      api_key: os.environ/QA_CONFIG_ONLY_KEY\n"
+    )
+    monkeypatch.setenv("QA_CONFIG_ONLY_KEY", "restored-after-the-test")
+    monkeypatch.delenv("QA_CONFIG_ONLY_KEY")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+
+    await proxy_config._delete_deployment(db_models=[])
+
+    (served_id,) = router.registry().names("luna", kind="ids")
+    served: Final = router.registry().deployment(served_id)
+    assert served is not None
+    assert served.litellm_params.api_key == "key-from-the-config-file"
+    assert tuple(router.registry().names(kind="ids")) == (served_id,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("litellm_params", "loaded_value", "rejected_value"),
+    [
+        pytest.param(
+            "      model: openai/gpt-chat\n      max_agentic_loops: os.environ/QA_CHANGED_PARAM\n",
+            "2",
+            "0",
+            id="refused-by-the-proxy",
+        ),
+        pytest.param(
+            "      model: os.environ/QA_CHANGED_PARAM\n",
+            "openai/gpt-chat",
+            "no-such-provider/gpt-chat",
+            id="refused-by-the-router",
+        ),
+    ],
+)
+@pytest.mark.parametrize("model_info", ["", "    model_info: {id: luna-pinned}\n"], ids=["hashed-id", "own-id"])
+async def test_a_config_model_keeps_its_values_when_its_changed_ones_are_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    litellm_params: str,
+    loaded_value: str,
+    rejected_value: str,
+    model_info: str,
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n  - model_name: luna\n    litellm_params:\n" + litellm_params + model_info)
+    monkeypatch.setenv("QA_CHANGED_PARAM", loaded_value)
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    (served_id,) = router.registry().names(kind="ids")
+    loaded: Final = router.registry().deployment(served_id)
+    assert loaded is not None
+
+    monkeypatch.setenv("QA_CHANGED_PARAM", rejected_value)
+    desired: Final = await proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(router.registry().names(kind="ids")) == (served_id,)
+    assert desired == frozenset({served_id})
+    kept: Final = router.registry().deployment(served_id)
+    assert kept is not None
+    assert kept.litellm_params == loaded.litellm_params
+
+
+_LUNA_KEY_REFERENCES: Final = pytest.mark.parametrize(
+    "reference",
+    [
+        "      api_key: os.environ/QA_LUNA_KEY\n",
+        "      extra_headers: {X-Token: os.environ/QA_LUNA_KEY}\n",
+        "      extra_body: {plugins: [{id: web, token: os.environ/QA_LUNA_KEY}]}\n",
+    ],
+    ids=["top-level", "nested", "in-a-list"],
+)
+_LUNA_MODEL_INFO: Final = pytest.mark.parametrize(
+    "model_info", ["", "    model_info: {id: luna-pinned}\n"], ids=["hashed-id", "own-id"]
+)
+
+
+class _FixedSecretManager(CustomSecretManager):
+    def __init__(self, secrets: Mapping[str, str]) -> None:
+        super().__init__(secret_manager_name="luna-vault")
+        self.secrets: Final = secrets
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: object = None, timeout: object = None, **kwargs: object
+    ) -> str | None:
+        return self.secrets.get(secret_name)
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: object = None, timeout: object = None, **kwargs: object
+    ) -> str | None:
+        return self.sync_read_secret(secret_name)
+
+
+@pytest.mark.asyncio
+@_LUNA_MODEL_INFO
+@_LUNA_KEY_REFERENCES
+async def test_a_config_model_keeps_its_values_when_the_secret_manager_stops_returning_a_value_it_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_info: str, reference: str
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n  - model_name: luna\n    litellm_params:\n      model: openai/gpt-chat\n" + reference + model_info
+    )
+    monkeypatch.delenv("QA_LUNA_KEY", raising=False)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings())
+    monkeypatch.setattr(litellm, "secret_manager_client", _FixedSecretManager({"QA_LUNA_KEY": "key-from-the-vault"}))
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    (served_id,) = router.registry().names(kind="ids")
+    loaded: Final = router.registry().deployment(served_id)
+    assert loaded is not None
+    assert "key-from-the-vault" in loaded.litellm_params.model_dump_json()
+
+    monkeypatch.setattr(litellm, "secret_manager_client", _FixedSecretManager({}))
+    desired: Final = await proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(router.registry().names(kind="ids")) == (served_id,)
+    assert desired == frozenset({served_id})
+    kept: Final = router.registry().deployment(served_id)
+    assert kept is not None
+    assert kept.litellm_params == loaded.litellm_params
+
+
+def _db_syncs_reading_environment_variables(
+    monkeypatch: pytest.MonkeyPatch, proxy_config: ProxyConfig
+) -> Callable[[Mapping[str, str]], Awaitable[object]]:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-proxy-config-test-salt")
+    sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
+    db: Final = MagicMock()
+    db.db.litellm_config.find_first = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server, "prisma_client", db)
+
+    async def sync(stored: Mapping[str, str]) -> object:
+        row: Final = SimpleNamespace(
+            param_name="environment_variables",
+            param_value={key: encrypt_value_helper(value) for key, value in stored.items()},
+        )
+        monkeypatch.setattr(
+            proxy_server,
+            "get_config_param",
+            AsyncMock(side_effect=lambda _db, section: row if section == "environment_variables" else None),
+        )
+        return await sync_db_models()
+
+    return sync
+
+
+def _served_litellm_params(router: litellm.Router) -> tuple[tuple[str | None, str], ...]:
+    registry: Final = router.registry()
+    deployments: Final = (registry.deployment(model_id) for model_id in registry.names(kind="ids"))
+    return tuple((served.model_info.id, served.litellm_params.model_dump_json()) for served in deployments if served)
+
+
+async def _boot_with_the_luna_key(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch, started_with: str | None
+) -> tuple[ProxyConfig, litellm.Router]:
+    if started_with is None:
+        monkeypatch.delenv("QA_LUNA_KEY", raising=False)
+    else:
+        monkeypatch.setenv("QA_LUNA_KEY", started_with)
+    return await _load_config_onto_the_proxy(config_file, monkeypatch)
+
+
+@pytest.mark.asyncio
+@_LUNA_MODEL_INFO
+@_LUNA_KEY_REFERENCES
+@pytest.mark.parametrize("started_with", ["key-the-process-started-with", None], ids=["exported", "never-exported"])
+async def test_a_config_model_reading_a_variable_blanked_in_the_db_serves_what_a_restarted_proxy_serves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_info: str, reference: str, started_with: str | None
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n  - model_name: luna\n    litellm_params:\n      model: openai/gpt-chat\n" + reference + model_info
+    )
+    proxy_config, router = await _boot_with_the_luna_key(config_file, monkeypatch, started_with)
+    sync: Final = _db_syncs_reading_environment_variables(monkeypatch, proxy_config)
+    await sync({"QA_LUNA_KEY": "key-set-in-the-db"})
+    assert "key-set-in-the-db" in str(_served_litellm_params(router))
+
+    await sync({"QA_LUNA_KEY": ""})
+    await sync({"QA_LUNA_KEY": ""})
+    served_after_the_blank: Final = _served_litellm_params(router)
+    restarted_config, restarted_router = await _boot_with_the_luna_key(config_file, monkeypatch, started_with)
+    await _db_syncs_reading_environment_variables(monkeypatch, restarted_config)({"QA_LUNA_KEY": ""})
+
+    assert served_after_the_blank == _served_litellm_params(restarted_router)
+    assert "key-set-in-the-db" not in str(served_after_the_blank)
+    assert (started_with is not None) == ("key-the-process-started-with" in str(served_after_the_blank))
+
+
+@pytest.mark.asyncio
+async def test_a_blanked_variable_holding_a_boolean_resolves_to_the_boolean_a_restarted_proxy_gets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n  - model_name: luna\n    litellm_params:\n      model: openai/gpt-chat\n"
+        "      extra_body: {store: os.environ/QA_LUNA_STORE}\n"
+    )
+    monkeypatch.setenv("QA_LUNA_STORE", "True")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    sync: Final = _db_syncs_reading_environment_variables(monkeypatch, proxy_config)
+    await sync({"QA_LUNA_STORE": "False"})
+    await sync({"QA_LUNA_STORE": ""})
+    served_after_the_blank: Final = _served_litellm_params(router)
+
+    monkeypatch.setenv("QA_LUNA_STORE", "True")
+    restarted_config, restarted_router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    await _db_syncs_reading_environment_variables(monkeypatch, restarted_config)({"QA_LUNA_STORE": ""})
+
+    assert served_after_the_blank == _served_litellm_params(restarted_router)
+    assert '"store":true' in str(served_after_the_blank).replace(" ", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("never_set_param", ["api_key", "merge_reasoning_content_in_choices"])
+async def test_a_config_model_follows_an_env_var_while_another_it_reads_stays_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, never_set_param: str
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n" + _AZURE_CONFIG_MODEL + f"      {never_set_param}: os.environ/QA_NEVER_SET_VALUE\n"
+    )
+    monkeypatch.delenv("QA_NEVER_SET_VALUE", raising=False)
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+
+    (served_id,) = router.registry().names(kind="ids")
+    served: Final = router.registry().deployment(served_id)
+    assert served is not None
+    assert served.litellm_params.api_version == "2025-02-01-preview"
+
+
+@pytest.mark.asyncio
+async def test_a_config_model_follows_an_env_var_after_a_db_sync_that_read_no_model_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL)
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    loaded: Final = tuple(registry.names(kind="ids"))
+
+    config_file.write_text("general_settings: {}\n")
+    await proxy_config._delete_deployment(db_models=[])
+    assert tuple(registry.names(kind="ids")) == loaded
+
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL)
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+
+    (served_id,) = registry.names(kind="ids")
+    served: Final = registry.deployment(served_id)
+    assert served is not None
+    assert served.litellm_params.api_version == "2025-02-01-preview"
+
+
+@pytest.mark.asyncio
+async def test_config_models_sharing_params_under_explicit_ids_all_survive_the_db_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + _AZURE_CONFIG_MODEL
+        + "    model_info: {id: azure-east}\n"
+        + _AZURE_CONFIG_MODEL
+        + "    model_info: {id: azure-west}\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert sorted(router.registry().names(kind="ids")) == ["azure-east", "azure-west"]
+
+
+@pytest.mark.asyncio
+async def test_a_config_model_with_its_own_id_keeps_its_loaded_values_when_its_config_entry_is_edited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL + "    model_info: {id: azure-pinned}\n")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    loaded: Final = router.registry().deployment("azure-pinned")
+    assert loaded is not None
+
+    config_file.write_text(
+        "model_list:\n" + _AZURE_CONFIG_MODEL + "      rpm: 7\n" + "    model_info: {id: azure-pinned}\n"
+    )
+    await proxy_config._delete_deployment(db_models=[])
+
+    kept: Final = router.registry().deployment("azure-pinned")
+    assert kept is not None
+    assert kept.litellm_params == loaded.litellm_params
+
+
+@pytest.mark.asyncio
+async def test_config_entries_sharing_an_explicit_id_keep_their_loaded_values_across_db_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + _AZURE_CONFIG_MODEL.replace("azure-chat", "group-a")
+        + "    model_info: {id: shared}\n"
+        + _AZURE_CONFIG_MODEL.replace("azure-chat", "group-b")
+        + "    model_info: {id: shared}\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+
+    for api_version in ("2025-04-01-preview", "2025-02-01-preview", "2024-10-21"):
+        monkeypatch.setenv("AZURE_API_VERSION", api_version)
+        await proxy_config._delete_deployment(db_models=[])
+
+        served = router.registry().deployment("shared")
+        assert served is not None
+        assert (served.model_name, served.litellm_params.api_version) == ("group-b", "2025-04-01-preview")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_info", ["", "    model_info: {id: vllm-pinned}\n"], ids=["hashed-id", "own-id"])
+async def test_a_config_model_the_db_sync_rebuilds_keeps_its_backend_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, model_info: str
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.get("https://backend.invalid/v1/models").respond(
+        200, json={"data": [{"id": "local-model", "max_model_len": 8192}]}
+    )
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: local\n"
+        "    litellm_params:\n"
+        "      model: hosted_vllm/local-model\n"
+        "      api_base: https://backend.invalid/v1\n"
+        "      api_key: os.environ/QA_VLLM_KEY\n" + model_info
+    )
+    monkeypatch.setenv("QA_VLLM_KEY", "key-at-load")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    await proxy_server.ProxyStartupEvent.refresh_model_info()
+
+    monkeypatch.setenv("QA_VLLM_KEY", "rotated-key")
+    await proxy_config._delete_deployment(db_models=[])
+    pending: Final = asyncio.all_tasks() - {asyncio.current_task()}
+    if pending:
+        await asyncio.wait(pending, timeout=5)
+
+    (served_id,) = router.registry().names("local", kind="ids")
+    assert router.registry().discovered_model_info(served_id).get("max_input_tokens") == 8192
+
+
+@pytest.mark.asyncio
+async def test_a_complexity_router_with_a_routing_plugin_survives_the_db_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "db_sync_routing_plugin.py").write_text(
+        "class _Plugin:\n    async def run(self, context):\n        return context\n\nplugin = _Plugin()\n"
+    )
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: gpt-4o-mini\n"
+        "    litellm_params:\n"
+        "      model: openai/gpt-4o-mini\n"
+        "      api_key: k\n"
+        "  - model_name: smart-router\n"
+        "    litellm_params:\n"
+        "      model: auto_router/complexity_router\n"
+        "      complexity_router_config:\n"
+        "        tiers: {SIMPLE: gpt-4o-mini}\n"
+        "        plugins: [db_sync_routing_plugin.plugin]\n"
+    )
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    served: Final = frozenset(router.registry().names(kind="ids"))
+    assert len(router.registry().names("smart-router", kind="ids")) == 1
+
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert frozenset(router.registry().names(kind="ids")) == served
+
+
 @pytest.mark.asyncio
 async def test_proxy_config_db_sync_keeps_a_config_model_whose_model_info_is_null(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -290,6 +1044,24 @@ async def test_proxy_config_db_sync_keeps_a_config_model_whose_model_info_is_nul
 
 
 from tests._master_key import MASTER_KEY
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_model_list_edit_leaves_the_served_config_models_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("model_list:\n" + _AZURE_CONFIG_MODEL)
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    served: Final = tuple(router.registry().names(kind="ids"))
+    assert len(served) == 1
+
+    config_file.write_text("model_list:\n  model_name: azure-chat\n")
+    with suppress(AttributeError):
+        await proxy_config._delete_deployment(db_models=[])
+
+    assert tuple(router.registry().names(kind="ids")) == served
 
 
 @pytest.mark.asyncio

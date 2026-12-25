@@ -684,6 +684,82 @@ async def test_initialize_from_worker_config_drops_legacy_telemetry_key():
         await initialize_from_worker_config({"this_is_not_a_real_kwarg": True})
 
 
+@pytest.mark.parametrize(
+    ("flag_version", "expected_version"),
+    [(None, "2025-04-01-preview"), ("2024-10-21", "2024-10-21")],
+    ids=["config-env-survives", "flag-wins-over-config-env"],
+)
+@pytest.mark.asyncio
+async def test_initialize_from_worker_config_keeps_azure_api_version_from_config_environment_variables(
+    tmp_path, monkeypatch, flag_version: str | None, expected_version: str
+):
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("environment_variables:\n  AZURE_API_VERSION: 2025-04-01-preview\nmodel_list: []\n")
+    monkeypatch.setenv("AZURE_API_VERSION", "2024-06-01")
+
+    await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version=flag_version)
+
+    assert os.environ["AZURE_API_VERSION"] == expected_version
+
+
+@pytest.mark.asyncio
+async def test_initialize_from_worker_config_gives_config_models_the_api_version_flag_over_the_exported_one(
+    tmp_path, monkeypatch
+):
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        "  - model_name: azure-chat\n"
+        "    litellm_params:\n"
+        "      model: azure/gpt-chat\n"
+        "      api_base: https://azure.invalid\n"
+        "      api_version: os.environ/AZURE_API_VERSION\n"
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+
+    await _initialize_without_a_database(monkeypatch, config_file=str(config_file), api_version="2024-10-21")
+
+    assert ps.llm_router is not None
+    (served_id,) = ps.llm_router.registry().names("azure-chat", kind="ids")
+    served: Final = ps.llm_router.registry().deployment(served_id)
+    assert served is not None
+    assert served.litellm_params.api_version == "2024-10-21"
+
+
+async def _initialize_without_a_database(
+    monkeypatch: pytest.MonkeyPatch, *, config_file: str, api_version: str | None
+) -> None:
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+    for name, value in (
+        ("prisma_client", None),
+        ("store_model_in_db", False),
+        ("llm_router", None),
+        ("llm_model_list", None),
+        ("general_settings", {}),
+        ("user_config_file_path", None),
+    ):
+        monkeypatch.setattr(ps, name, value)
+
+    await initialize_from_worker_config(
+        {
+            "config": config_file,
+            "api_version": api_version,
+            "request_timeout": None,
+            "drop_params": False,
+            "add_function_to_prompt": False,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_initialize_from_worker_config_without_api_version_leaves_azure_api_version_unset(monkeypatch):
+    monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+
+    await initialize_from_worker_config({"request_timeout": None, "drop_params": False, "add_function_to_prompt": False})
+
+    assert "AZURE_API_VERSION" not in os.environ
+
+
 # ---------------------------------------------------------------------------
 # load_from_azure_key_vault
 # ---------------------------------------------------------------------------

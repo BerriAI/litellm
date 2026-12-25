@@ -1198,8 +1198,8 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
 @click.option("--api_base", default=None, help="API base URL.")
 @click.option(
     "--api_version",
-    default=litellm.AZURE_DEFAULT_API_VERSION,
-    help="For azure - pass in the api version.",
+    default=None,
+    help="For azure - pass in the api version. Without it the proxy keeps AZURE_API_VERSION, else litellm's default.",
 )
 @click.option("--model", "-m", default=None, help="The model name to pass to litellm expects")
 @click.option(
@@ -1552,7 +1552,7 @@ def run_server(
     host: str,
     port: int,
     api_base: str | None,
-    api_version: str,
+    api_version: str | None,
     model: str | None,
     alias: str | None,
     add_key: str | None,
