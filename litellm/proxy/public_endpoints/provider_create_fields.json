@@ -4064,7 +4064,7 @@
         "default_value": null
       }
     ],
-    "default_model_placeholder": "modelpop/claude-sonnet-5"
+    "default_model_placeholder": "modelpop/claude-sonnet-5-6"
   },
   {
     "provider": "Sail",
