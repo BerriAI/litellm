@@ -2186,10 +2186,10 @@ def _can_rewrite_replies(callback: CustomLogger) -> bool:
     )
 
 
-def _a_callback_can_rewrite_replies() -> bool:
-    """A rebuilt reply's logprobs spell the provider's text, and a copy a guardrail masks and replays cannot be told
-    from one read back from a cache, so they are kept only while no guardrail and no callback of the caller's own
-    that hooks the reply is registered"""
+def a_callback_can_rewrite_replies() -> bool:
+    """A reply's logprobs spell the provider's text, and a copy a guardrail masks and replays cannot be told from one
+    read back from a cache, so a rebuilt reply keeps them, and a cached one replays them as a stream, only while no
+    guardrail and no callback of the caller's own that hooks the reply is registered"""
     return any(_can_rewrite_replies(callback) for callback in litellm.callbacks if isinstance(callback, CustomLogger))
 
 
@@ -2205,7 +2205,7 @@ def stream_chunk_builder(
     if response is None:
         return None
     drops_token_ids: Final = getattr(logging_obj, "drops_stream_token_ids", False) is True
-    if drops_token_ids or _a_callback_can_rewrite_replies():
+    if drops_token_ids or a_callback_can_rewrite_replies():
         for choice in response.choices:
             if drops_token_ids:
                 drop_token_ids(choice)

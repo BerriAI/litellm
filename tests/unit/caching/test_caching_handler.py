@@ -18,6 +18,7 @@ import litellm
 from litellm import aembedding, completion, embedding, aresponses, responses, text_completion
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.caching.caching import Cache
+from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.exceptions import MidStreamFallbackError
 from litellm.responses.streaming_iterator import CachedResponsesAPIStreamingIterator, drain_logging_tasks
 
@@ -4576,3 +4577,60 @@ def test_sync_cached_stream_keeps_response_text_out_of_original_response(monkeyp
     assert from_cache == from_provider == "the code word is ZEBRA"
     assert len(recorder.cache_hit_original_responses) == 1, recorder.cache_hit_original_responses
     assert "ZEBRA" not in str(recorder.cache_hit_original_responses[0]), recorder.cache_hit_original_responses
+
+
+class _MaskingGuardrail(CustomGuardrail):
+    pass
+
+
+def _cached_reply_with_logprobs() -> dict[str, object]:
+    token: Final = {"token": "Yes", "logprob": -0.1, "bytes": None, "top_logprobs": []}
+    choice: Final = {
+        "index": 0,
+        "finish_reason": "stop",
+        "message": {"role": "assistant", "content": "Yes"},
+        "logprobs": {"content": [token], "refusal": None},
+    }
+    return {"id": "chatcmpl-1", "created": 1, "model": "gpt-4o-mini", "object": "chat.completion", "choices": [choice]}
+
+
+def _replayed_logprob_tokens(cached_reply: dict[str, object]) -> list[str]:
+    handler: Final = LLMCachingHandler(original_function=completion, request_kwargs={}, start_time=datetime.now())
+    logging_obj: Final = LiteLLMLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="completion",
+        start_time=datetime.now(),
+        litellm_call_id="1",
+        function_id="1",
+    )
+    stream: Final = handler._convert_cached_stream_response(
+        cached_result=cached_reply,
+        call_type="completion",
+        logging_obj=logging_obj,
+        model="gpt-4o-mini",
+        stored_model_prefix=None,
+    )
+    return [
+        entry.token
+        for chunk in stream
+        for choice in chunk.choices
+        for entry in (getattr(getattr(choice, "logprobs", None), "content", None) or ())
+    ]
+
+
+def test_cached_reply_replayed_as_a_stream_keeps_its_logprobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    assert _replayed_logprob_tokens(_cached_reply_with_logprobs()) == ["Yes"]
+
+
+def test_cached_reply_replayed_as_a_stream_has_no_logprobs_while_a_guardrail_is_registered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_MaskingGuardrail(guardrail_name="mask")])
+    cached_reply: Final = _cached_reply_with_logprobs()
+
+    assert _replayed_logprob_tokens(cached_reply) == []
+    assert cached_reply == _cached_reply_with_logprobs(), "the cached entry itself is left as it was read"
