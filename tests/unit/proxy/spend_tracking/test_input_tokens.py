@@ -800,6 +800,23 @@ def _pdf_drawing_text_through_a_form_and_an_annotation(form_text: str, annotatio
     )
 
 
+def _pdf_drawing_forms(forms: int) -> str:
+    form: Final = b"/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+    names: Final = " ".join(f"/Fm{index} {6 + index} 0 R" for index in range(forms))
+    draws: Final = " ".join(f"q /Fm{index} Do Q" for index in range(forms)).encode()
+    return _pdf_document(
+        (
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Count 1 /Kids [ 4 0 R ] >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> "
+            + f"/XObject << {names} >> >> /Contents 5 0 R >>".encode(),
+            _pdf_stream(draws),
+            *(_pdf_stream(f"BT /F1 12 Tf 72 720 Td (Cell {index}) Tj ET".encode(), form) for index in range(forms)),
+        )
+    )
+
+
 def _pdf_part(pages: Sequence[str], resolution: object = None) -> dict[str, object]:
     pdf: Final = {"inlineData": {"mimeType": "application/pdf", "data": _pdf_base64(pages)}}
     return pdf if resolution is None else pdf | {"mediaResolution": {"level": resolution}}
@@ -855,6 +872,13 @@ async def test_a_gemini_body_with_an_inline_pdf_is_counted_without_blocking_the_
 
     assert not counting.done()
     assert (await counting)[GEMINI_MODEL] == count_input_tokens_for_model(request_body=request_body, model=GEMINI_MODEL)
+
+
+@pytest.mark.parametrize(("forms", "sized"), [(256, True), (257, False)])
+def test_an_inline_gemini_pdf_with_more_xobjects_than_one_request_reads_is_unsized(forms: int, sized: bool) -> None:
+    pdf: Final = {"inlineData": {"mimeType": "application/pdf", "data": _pdf_drawing_forms(forms)}}
+
+    assert (_gemini_tokens(_user({"text": "Summarize it."}, pdf)) is not None) is sized
 
 
 def test_text_an_inline_gemini_pdf_draws_through_a_form_or_an_annotation_counts_like_page_text() -> None:
