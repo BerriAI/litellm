@@ -3789,6 +3789,15 @@ def _setup_for(session: Mapping[str, object], config: GeminiRealtimeConfig | Non
             {"context_window_compression": {"sliding_window": {"target_tokens": 512, "targetTokens": 256}}},
             {"slidingWindow": {"targetTokens": 512}},
         ),
+        (
+            {
+                "context_window_compression": {
+                    "sliding_window": {"target_tokens": 512},
+                    "slidingWindow": {"targetTokens": 256},
+                }
+            },
+            {"slidingWindow": {"targetTokens": 512}},
+        ),
     ],
 )
 def test_session_update_forwards_context_window_compression_into_the_setup(
@@ -3818,6 +3827,14 @@ def test_session_update_without_context_window_compression_leaves_it_out_of_the_
         ),
         (
             {"context_window_compression": {"trigger_tokens": "\u00b2"}},
+            "session.context_window_compression.trigger_tokens",
+        ),
+        (
+            {"context_window_compression": {"trigger_tokens": "\uff15"}},
+            "session.context_window_compression.trigger_tokens",
+        ),
+        (
+            {"context_window_compression": {"trigger_tokens": "25600 tokens"}},
             "session.context_window_compression.trigger_tokens",
         ),
         ({"context_window_compression": {"sliding_window": []}}, "session.context_window_compression.sliding_window"),
@@ -3913,6 +3930,7 @@ def _without_event_id(events: Sequence[OpenAIRealtimeEvents]) -> list[dict[str, 
         ({"timeLeft": "0.0015s"}, 2),
         ({"timeLeft": "9" * 400 + "s"}, None),
         ({"timeLeft": "soon"}, None),
+        ({"timeLeft": "in 50s"}, None),
         ({}, None),
     ],
 )
@@ -3925,7 +3943,7 @@ def test_go_away_reaches_the_client_with_the_time_left_in_ms(
 
 
 def test_tool_call_cancellation_reaches_the_client_once_per_call_id_in_order() -> None:
-    (events,) = _events_per_frame(GeminiRealtimeConfig(), [{"toolCallCancellation": {"ids": ["call_a", "call_b"]}}])
+    (events,) = _events_per_frame(GeminiRealtimeConfig(), [{"toolCallCancellation": {"ids": ["call_a", 7, "call_b"]}}])
 
     assert _without_event_id(events) == [
         {"type": "litellm.function_call.cancelled", "call_id": "call_a"},

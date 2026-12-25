@@ -265,7 +265,7 @@ def _token_count(value: object) -> int | str | None:
         return None
     if isinstance(value, int):
         return value if value > 0 else None
-    if isinstance(value, str) and _TOKEN_COUNT.fullmatch(value) and value.strip("0"):
+    if isinstance(value, str) and _TOKEN_COUNT.fullmatch(value) and value.lstrip("0"):
         return value
     return None
 
@@ -324,7 +324,9 @@ def _context_window_compression_setup(session: Mapping[str, object]) -> _Context
 
 def _duration_ms(value: object) -> int | None:
     match: Final = _DURATION_SECONDS.fullmatch(value) if isinstance(value, str) else None
-    milliseconds: Final = math.nan if match is None else float(match.group(1)) * 1000
+    if match is None:
+        return None
+    milliseconds: Final = float(match.group(1)) * 1000
     return round(milliseconds) if math.isfinite(milliseconds) else None
 
 
