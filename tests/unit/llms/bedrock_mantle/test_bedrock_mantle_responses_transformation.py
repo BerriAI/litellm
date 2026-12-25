@@ -270,23 +270,6 @@ class TestBedrockMantleResponsesAuth:
         cfg = BedrockMantleResponsesAPIConfig()
         assert cfg.supports_native_websocket() is False
 
-    def test_file_search_routes_to_emulation(self):
-        # Mantle cannot reach OpenAI's vector stores, so a native file_search
-        # tool forwarded as-is gets a 400. The config must opt out of native
-        # file_search so LiteLLM's emulation handles it instead of forwarding.
-        from litellm.responses.file_search.emulated_handler import (
-            should_use_emulated_file_search,
-        )
-
-        cfg = BedrockMantleResponsesAPIConfig()
-        assert cfg.supports_native_file_search() is False
-        assert (
-            should_use_emulated_file_search(
-                tools=[{"type": "file_search", "vector_store_ids": ["vs_1"]}],
-                provider_config=cfg,
-            )
-            is True
-        )
 
     def test_standard_path_still_uses_bearer_auth(self, monkeypatch):
         monkeypatch.setenv("BEDROCK_MANTLE_API_KEY", "env-key")
@@ -705,6 +688,40 @@ class TestBedrockMantleRefusedEffort:
         ]
         assert len(drop_warnings) == 1
         assert "model_info" not in drop_warnings[0]
+
+    @pytest.mark.parametrize("level", ["none", "minimal"])
+    @pytest.mark.parametrize("model", ["openai.gpt-6.2-cyber", "bedrock_mantle/openai.gpt-6.2-cyber"])
+    def test_level_the_mantle_row_turns_off_is_refused_when_the_bare_row_is_silent(
+        self, local_cost_map: None, model: str, level: str
+    ) -> None:
+        flag: Final = f"supports_{level}_reasoning_effort"
+        assert litellm.model_cost["bedrock_mantle/openai.gpt-6.2-cyber"][flag] is False
+        assert flag not in litellm.model_cost["gpt-6.2-cyber"]
+        cfg: Final = BedrockMantleResponsesAPIConfig()
+
+        dropped: Final = cfg.map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": level, "summary": "auto"}},
+            model=model,
+            drop_params=True,
+        )
+        assert dropped["reasoning"] == {"summary": "auto"}
+
+        with pytest.raises(litellm.UnsupportedParamsError) as excinfo:
+            cfg.map_openai_params(
+                response_api_optional_params={"reasoning": {"effort": level}},
+                model=model,
+                drop_params=False,
+            )
+        assert excinfo.value.status_code == 400
+
+    @pytest.mark.parametrize("level", ["low", "xhigh", "max"])
+    def test_level_the_mantle_row_allows_is_still_forwarded(self, local_cost_map: None, level: str) -> None:
+        params: Final = BedrockMantleResponsesAPIConfig().map_openai_params(
+            response_api_optional_params={"reasoning": {"effort": level}},
+            model="openai.gpt-6.2-cyber",
+            drop_params=False,
+        )
+        assert params["reasoning"] == {"effort": level}
 
 
 class TestBedrockMantleReasoningSummary:

@@ -360,14 +360,17 @@ def _deployment_supports_cache_control_ttl(model_info: object) -> bool:
     return (as_str_mapping(model_info) or {}).get("cache_control_ttl") is True
 
 
+_DEPLOYMENT_THINKING_CAPABILITIES: Final = (
+    "thinking_always_on",
+    "supports_between_tools_thinking",
+    "supports_adaptive_thinking",
+)
+
+
 def _deployment_thinking_capabilities(model_info: object) -> frozenset[str]:
-    match model_info:
-        case {"thinking_always_on": True, "supports_between_tools_thinking": True}:
-            return frozenset({"thinking_always_on", "supports_between_tools_thinking"})
-        case {"thinking_always_on": True}:
-            return frozenset({"thinking_always_on"})
-        case _:
-            return frozenset()
+    flags: Final = as_str_mapping(model_info) or {}
+    declared: Final = frozenset(flag for flag in _DEPLOYMENT_THINKING_CAPABILITIES if flags.get(flag) is True)
+    return declared if "thinking_always_on" in declared else declared - {"supports_between_tools_thinking"}
 
 
 def native_messages_config(
@@ -905,8 +908,13 @@ def anthropic_messages_handler(
             **_FORWARDED_KWARGS.validate_python(kwargs),
         )
 
-    anthropic_messages_provider_config: Final = native_messages_config(
-        model, custom_llm_provider, kwargs.get("model_info"), api_base
+    from litellm.llms.claude_subscription import ClaudeSubscriptionMessagesConfig
+
+    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
+    anthropic_messages_provider_config: Final = (
+        ClaudeSubscriptionMessagesConfig()
+        if custom_llm_provider == "anthropic" and litellm_params.anthropic_auth_type == "claude_subscription"
+        else native_messages_config(model, custom_llm_provider, deployment_model_info, api_base)
     )
     thread: Final[object] = kwargs.get("thread")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # **kwargs of the handler is untyped
     if thread is not None and (
@@ -946,7 +954,6 @@ def anthropic_messages_handler(
         if refusal is not None:
             raise refusal
         kwargs.pop("diagnostics")  # pyright: ignore[reportUnknownMemberType]  # **kwargs of the handler is untyped
-    deployment_model_info: Final = as_str_mapping(kwargs.get("model_info"))
     drops_deferred_tools_setting: Final = drops_unsupported_params(litellm_params.drop_params)
     _refuse_deferred_tools(unknown_deferred_tools_refusal(deployment_model_info), drops_deferred_tools_setting)
     if anthropic_messages_provider_config is None:

@@ -548,6 +548,19 @@ def test_response_failed_numeric_code_maps_to_its_http_status(code: int | str):
     assert isinstance(exc_info.value.original_exception, litellm.RateLimitError)
 
 
+def test_response_failed_invalid_parameter_raises_bad_request_without_mid_stream_fallback():
+    iterator: Final = _make_iterator()
+    mock_response_obj: Final = Mock()
+    mock_response_obj.error = {"code": "InvalidParameter", "message": "This text.format type is unavailable now"}
+    chunk: Final = Mock()
+    chunk.type = "response.failed"
+    chunk.response = mock_response_obj
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        iterator._maybe_raise_for_error_event(chunk)
+    assert exc_info.value.status_code == 400
+    assert not isinstance(exc_info.value, MidStreamFallbackError)
+
+
 @pytest.mark.parametrize("code", ["cyber_policy", "unrecognized_failure"])
 def test_response_failed_keeps_upstream_code_and_uses_content_policy_fallback_for_cyber_policy(code: str):
     iterator = _make_iterator()

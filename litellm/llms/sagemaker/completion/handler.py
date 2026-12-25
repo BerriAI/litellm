@@ -39,6 +39,11 @@ from ..common_utils import (
     with_inference_component_hint,
 )
 from ..embedding.cohere_transformation import cohere_extra_body_params
+from ..embedding.jumpstart_transformation import (
+    dropped_body_fields,
+    jumpstart_extra_body_params,
+    without_dropped_jumpstart_fields,
+)
 from ..embedding.transformation import SagemakerEmbeddingConfig
 from .transformation import SagemakerConfig
 
@@ -567,6 +572,7 @@ class SagemakerLLM(BaseAWSLLM):
         custom_prompt_dict: object = {},
         litellm_params: Mapping[str, object] | None = None,
         logger_fn: object = None,
+        additional_drop_params: object = None,
     ):
         """
         Supports Hugging Face (TGI), Voyage, and Cohere embedding endpoints
@@ -607,14 +613,21 @@ class SagemakerLLM(BaseAWSLLM):
         if inference_component_name is not None and not isinstance(inference_component_name, str):
             raise SagemakerError(status_code=400, message="model_id must be the inference component name as a string")
         extra_body: Final = extra_body_fields(embedding_params)
-        body_params: Final = {
-            **cohere_extra_body_params(provider_config, input, extra_body),
-            **{k: v for k, v in embedding_params.items() if k not in ("model_id", "extra_body")},
-        }
-        request_data: Final = {
-            **extra_body,
-            **provider_config.transform_embedding_request(endpoint_name, input, body_params, {}),
-        }
+        dropped: Final = dropped_body_fields(additional_drop_params)
+        body_params: Final = without_dropped_jumpstart_fields(
+            provider_config,
+            {
+                **cohere_extra_body_params(provider_config, input, extra_body),
+                **jumpstart_extra_body_params(provider_config, extra_body),
+                **{k: v for k, v in embedding_params.items() if k not in ("model_id", "extra_body")},
+            },
+            dropped,
+        )
+        request_data: Final = without_dropped_jumpstart_fields(
+            provider_config,
+            {**extra_body, **provider_config.transform_embedding_request(endpoint_name, input, body_params, {})},
+            dropped,
+        )
         data: Final = json.dumps(request_data).encode("utf-8")
         invoke_args: Final = _InvokeEndpointArgs(
             EndpointName=endpoint_name,

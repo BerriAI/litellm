@@ -603,6 +603,7 @@ def _map_image_config(raw_image_config: str) -> dict[str, object]:
         {"imageConfig": raw_image_config},
         "gemini-3.1-flash-image",
         ["imageConfig"],
+        drop_params=False,
         parse_image_config_string=True,
     )
 
@@ -620,6 +621,10 @@ def test_map_openai_image_params_to_gemini_forwards_a_json_object_image_config()
         ("gemini-3-pro-image-preview", "512x512", {"aspectRatio": "1:1", "imageSize": "1K"}),
         ("gemini-3-pro-image", "2048x2048", {"aspectRatio": "1:1", "imageSize": "2K"}),
         ("gemini-3-pro-image", "4096x4096", {"aspectRatio": "1:1", "imageSize": "4K"}),
+        ("gemini-3-pro-image", "8192x8192", {"aspectRatio": "1:1", "imageSize": "4K"}),
+        ("gemini-nano-banana-3", "4096x4096", {"aspectRatio": "1:1", "imageSize": "4K"}),
+        ("gemini-nano-banana-3", "8192x8192", {"aspectRatio": "1:1", "imageSize": "8K"}),
+        ("gemini-nano-banana-3", "16384x16384", {"aspectRatio": "1:1", "imageSize": "8K"}),
         ("gemini-3.1-flash-image", "512x512", {"aspectRatio": "1:1", "imageSize": "512"}),
         ("gemini-3.1-flash-image-preview", "512x512", {"aspectRatio": "1:1", "imageSize": "512"}),
         ("gemini-3.1-flash-image", "2048x2048", {"aspectRatio": "1:1", "imageSize": "2K"}),
@@ -638,7 +643,47 @@ def test_map_openai_image_params_to_gemini_forwards_a_json_object_image_config()
 )
 def test_size_mapping_respects_model_image_limits(prefix: str, model: str, size: str, expected: dict[str, str]) -> None:
     """Limits as of 2026-10-26, https://ai.google.dev/gemini-api/docs/image-generation#aspect_ratios_and_image_size."""
-    assert map_openai_image_params_to_gemini({"size": size}, prefix + model, ["size"]) == {"imageConfig": expected}
+    assert map_openai_image_params_to_gemini({"size": size}, prefix + model, ["size"], drop_params=True) == {
+        "imageConfig": expected
+    }
+
+
+@pytest.mark.parametrize("prefix", ("", "gemini/", "vertex_ai/"))
+@pytest.mark.parametrize(
+    "drop_params, expected_image_size", ((False, "8K"), (True, "4K")), ids=("sent as asked", "capped when dropping")
+)
+def test_size_above_the_largest_tier_is_only_capped_with_drop_params(
+    prefix: str, drop_params: bool, expected_image_size: str
+) -> None:
+    assert map_openai_image_params_to_gemini(
+        {"size": "8192x8192"}, prefix + "gemini-3-pro-image", ["size"], drop_params=drop_params
+    ) == {"imageConfig": {"aspectRatio": "1:1", "imageSize": expected_image_size}}
+
+
+@pytest.mark.parametrize(
+    "row",
+    ({"gemini_max_image_size": "8K"}, {"gemini_chat_model_config": {"max_image_size": "8K"}}),
+    ids=("flat", "nested"),
+)
+def test_size_mapping_reads_the_largest_tier_from_a_flat_or_nested_row(
+    monkeypatch: pytest.MonkeyPatch, row: dict[str, object]
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "gemini/an-8k-image-model", row)
+
+    assert map_openai_image_params_to_gemini(
+        {"size": "11648x6528"}, "gemini/an-8k-image-model", ["size"], drop_params=True
+    ) == {"imageConfig": {"aspectRatio": "16:9", "imageSize": "8K"}}
+
+
+def test_size_mapping_keeps_a_registered_tier_over_the_nested_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost, "gemini/an-8k-image-model", {"gemini_chat_model_config": {"max_image_size": "8K"}}
+    )
+    litellm.register_model({"gemini/an-8k-image-model": {"gemini_max_image_size": "4K"}})
+
+    assert map_openai_image_params_to_gemini(
+        {"size": "11648x6528"}, "gemini/an-8k-image-model", ["size"], drop_params=True
+    ) == {"imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}}
 
 
 @pytest.mark.parametrize("raw_image_config", ["[1, 2]", '"16:9"', "null"])

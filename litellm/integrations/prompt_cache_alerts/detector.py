@@ -30,6 +30,7 @@ from litellm.caching.redis_cache import RedisCircuitBreakerOpenError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.token_counter import offload_token_count
 from litellm.models.alert import AlertDetection, AlertStore, PromptCacheEvidence
+from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 
 from .evidence import CacheablePrefix, NotCaching, cache_counters, cacheable_prefix, fingerprint_key, keyed_digest
 
@@ -218,7 +219,11 @@ def observe(kwargs: Mapping[str, object], key: bytes, succeeded: bool) -> Update
         return None
     payload: Final = call.standard_logging_object
     deployment: Final = payload.model_id
-    if payload.custom_llm_provider != "anthropic" or payload.call_type not in _CALL_TYPES or not deployment:
+    if (
+        payload.custom_llm_provider not in FIRST_PARTY_ANTHROPIC_API_PROVIDERS
+        or payload.call_type not in _CALL_TYPES
+        or not deployment
+    ):
         return None
     if call.cache_hit is True:
         return None

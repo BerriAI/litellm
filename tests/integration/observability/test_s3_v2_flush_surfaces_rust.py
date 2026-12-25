@@ -1,5 +1,9 @@
+import json
+import os
 import re
 import uuid
+from collections.abc import Mapping
+from itertools import product
 from pathlib import Path
 from typing import Final
 
@@ -16,9 +20,9 @@ from _s3_v2_support import (
     s3_config,
     surface_reply,
 )
-from integration._support.client import Gateway, eventually
+from integration._support.client import Gateway, eventually, held, object_value
 from integration._support.process import owned_proxy
-from integration._support.wire import wire_server
+from integration._support.wire import Reply, Request, wire_server
 from integration.caching.response_cache_case import entry_keys, redis_store
 
 
@@ -134,3 +138,177 @@ def test_s3_v2_cache_hit_twins_log_one_object_per_request(gateway: Gateway, tmp_
     assert sum(1 for payload in payloads if payload["cache_hit"] is True) == 6
     assert sum(1 for payload in payloads if payload["cache_hit"] is not True) == 6
     assert matched_ids(payloads, warmed + repeated)
+
+
+DISABLED_BY_UI_NAME: Final = {"litellm_disabled_callbacks": ["s3"]}
+ANTHROPIC_MODEL: Final = "anthropic/claude-sonnet-4-5-20250929"
+
+
+def _surface_or_rejection(request: Request) -> Reply:
+    body: Final = json.loads(request.body) if request.method == "POST" and request.body else {}
+    messages: Final = body.get("messages")
+    prompt: Final = str(messages[0]["content"]) if isinstance(messages, list) and messages else ""
+    if prompt.endswith("-fail"):
+        return Reply(status=401, body=b'{"error": {"message": "synthetic upstream rejection", "code": "401"}}')
+    return surface_reply(request)
+
+
+def _landed(sink: RecordingS3Sink, needles: Mapping[str, tuple[str, ...]]) -> list[str]:
+    stored: Final = "\n".join(json.dumps(payload) for payload in sink.payloads())
+    return sorted(label for label, wanted in needles.items() if any(needle in stored for needle in wanted))
+
+
+def test_s3_v2_skips_a_key_or_header_that_disables_s3_by_the_ui_name(gateway: Gateway, tmp_path: Path) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), (
+        "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
+    )
+    marker: Final = "s3off" + uuid.uuid4().hex[:8]
+    sink: Final = RecordingS3Sink(delay_seconds=0.1)
+    with wire_server(_surface_or_rejection) as provider, wire_server(sink.respond) as bucket:
+        config: Final = s3_config(tmp_path, bucket.url, {})
+        with (
+            owned_proxy(gateway, tmp_path, {"DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "3"}, config=config) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            openai_model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key")
+            anthropic_model: Final = scenario.model(
+                model=ANTHROPIC_MODEL, api_base=provider.url, api_key="synthetic-provider-key"
+            )
+            models: Final = [openai_model, anthropic_model]
+            control: Final = scenario.key(models=models)
+            callers: Final[Mapping[str, tuple[str, Mapping[str, str]]]] = {
+                "ui": (scenario.key(models=models, metadata=DISABLED_BY_UI_NAME), {}),
+                "v2": (scenario.key(models=models, metadata={"litellm_disabled_callbacks": ["s3_v2"]}), {}),
+                "hdr": (control, {"x-litellm-disable-callbacks": "s3"}),
+                "ctl": (control, {}),
+            }
+            answered: Final = tuple(
+                call_surface(
+                    candidate,
+                    surface,
+                    openai_model,
+                    anthropic_model,
+                    callers[who][0],
+                    f"{marker}-{surface}-{who}",
+                    extra_headers=callers[who][1],
+                )
+                for surface, who in product(SURFACES, callers)
+            )
+            rejected: Final = {
+                who: candidate.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {
+                        "model": openai_model,
+                        "messages": [{"role": "user", "content": f"{marker}-{who}-fail"}],
+                        "cache": {"no-cache": True},
+                    },
+                    key=key,
+                    headers=headers,
+                )
+                for who, (key, headers) in callers.items()
+            }
+            labels: Final = tuple(f"{marker}-{surface}-{who}" for surface, who in product(SURFACES, callers))
+            needles: Final = {
+                **{label: (label,) for label in labels},
+                **{
+                    f"{marker}-{who}-fail": (f"{marker}-{who}-fail", rejected[who].headers["x-litellm-call-id"])
+                    for who in callers
+                },
+            }
+            expected: Final = sorted(label for label in needles if label.endswith(("-ctl", "-ctl-fail")))
+            logged: Final = held(
+                lambda: _landed(sink, needles), lambda labels: labels == expected, holding=5, seconds=60
+            )
+    assert len(answered) == len(SURFACES) * len(callers)
+    assert all(response.status_code == 401 for response in rejected.values()), [r.text for r in rejected.values()]
+    assert logged == expected
+
+
+def test_s3_v2_logs_page_has_no_cold_storage_body_for_a_key_that_disables_s3_by_the_ui_name(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), (
+        "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
+    )
+    marker: Final = "s3cold" + uuid.uuid4().hex[:8]
+    sink: Final = RecordingS3Sink(delay_seconds=0.05)
+    with wire_server(surface_reply) as provider, wire_server(sink.respond) as bucket:
+        config: Final = s3_config(tmp_path, bucket.url, {}, {"cold_storage_custom_logger": "s3_v2"})
+        with (
+            owned_proxy(gateway, tmp_path, {"DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "3"}, config=config) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key")
+            disabled: Final = scenario.key(models=[model], metadata=DISABLED_BY_UI_NAME)
+            control: Final = scenario.key(models=[model])
+            prompts: Final = (f"{marker}-disabled", f"{marker}-control")
+            call_surface(candidate, "chat", model, model, disabled, prompts[0])
+            call_surface(candidate, "chat", model, model, control, prompts[1])
+            stored: Final = held(
+                lambda: _landed(sink, {prompt: (prompt,) for prompt in prompts}),
+                lambda labels: labels == [prompts[1]],
+                holding=5,
+                seconds=30,
+            )
+            rows: Final = {
+                prompt: eventually(
+                    lambda prompt=prompt: candidate.rows(
+                        'SELECT metadata FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (prompt,)
+                    ),
+                    lambda values: len(values) == 1,
+                    seconds=60,
+                )
+                for prompt in prompts
+            }
+            pages: Final = {
+                prompt: object_value(candidate.request("GET", f"/spend/logs/ui/{prompt}").json()) for prompt in prompts
+            }
+    assert stored == [prompts[1]]
+    assert all(len(found) == 1 for found in rows.values()), rows
+    assert pages[prompts[1]]["messages"] == [{"role": "user", "content": prompts[1]}], pages[prompts[1]]
+    assert prompts[1] in json.dumps(pages[prompts[1]]["response"]), pages[prompts[1]]
+    assert prompts[0] not in json.dumps(pages[prompts[0]]["messages"]), pages[prompts[0]]
+    assert prompts[0] not in json.dumps(pages[prompts[0]]["response"]), pages[prompts[0]]
+
+
+def test_s3_v2_skips_a_refused_request_from_a_key_that_disables_s3_by_the_ui_name(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), (
+        "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
+    )
+    marker: Final = "s3refused" + uuid.uuid4().hex[:8]
+    sink: Final = RecordingS3Sink(delay_seconds=0.05)
+    with wire_server(surface_reply) as provider, wire_server(sink.respond) as bucket:
+        config: Final = s3_config(tmp_path, bucket.url, {})
+        with (
+            owned_proxy(gateway, tmp_path, {"DEFAULT_S3_FLUSH_INTERVAL_SECONDS": "3"}, config=config) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic-provider-key")
+            callers: Final = {
+                "ui": scenario.key(models=[model], metadata=DISABLED_BY_UI_NAME),
+                "ctl": scenario.key(models=[model]),
+            }
+            ghost: Final = f"ghost-{uuid.uuid4().hex}"
+            refused: Final = {
+                who: candidate.request(
+                    "POST",
+                    "/v1/chat/completions",
+                    {"model": ghost, "messages": [{"role": "user", "content": f"{marker}-{who}-refused"}]},
+                    key=key,
+                )
+                for who, key in callers.items()
+            }
+            needles: Final = {
+                who: tuple(filter(None, (f"{marker}-{who}-refused", response.headers.get("x-litellm-call-id"))))
+                for who, response in refused.items()
+            }
+            logged: Final = held(
+                lambda: _landed(sink, needles), lambda labels: labels == ["ctl"], holding=5, seconds=60
+            )
+    assert all(
+        response.status_code == 403 and "key_model_access_denied" in response.text for response in refused.values()
+    ), [response.text for response in refused.values()]
+    assert logged == ["ctl"]
