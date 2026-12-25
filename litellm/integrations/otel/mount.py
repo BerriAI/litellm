@@ -21,7 +21,7 @@ from urllib.parse import unquote
 from litellm._logging import verbose_logger
 from litellm.constants import BODY_READ_AHEAD_NS
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
-from litellm.litellm_core_utils.url_utils import redact_key_query, redact_key_query_suffix
+from litellm.litellm_core_utils.url_utils import redact_key_query, redact_key_query_param
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -173,15 +173,19 @@ class _AttributedSpan(Protocol):
     def set_attribute(self, key: str, value: str) -> None: ...
 
 
-def _masked_url_attribute(key: str, value: str, queries: tuple[str, ...]) -> str:
+def _masked_url_attribute(key: str, value: str, queries: tuple[tuple[str, str], ...]) -> str:
     if key == _URL_QUERY_ATTRIBUTE:
         return redact_key_query(value)
-    sent_query: Final = next((query for query in queries if query and value.endswith(f"?{query}")), "")
-    return redact_key_query_suffix(value, sent_query)
+    sent: Final = next(((query, masked) for query, masked in queries if query and value.endswith(f"?{query}")), None)
+    if sent is None:
+        return redact_key_query_param(value)
+    query, masked = sent
+    return f"{value.removesuffix(query)}{masked}"
 
 
 def _key_masked_url_attributes(attributes: Mapping[str, object], raw_query: str) -> Mapping[str, str]:
-    queries: Final = (raw_query, unquote(raw_query))
+    masked_raw_query: Final = redact_key_query(raw_query)
+    queries: Final = ((raw_query, masked_raw_query), (unquote(raw_query), unquote(masked_raw_query)))
     urls: Final = {
         key: value
         for key, value in attributes.items()

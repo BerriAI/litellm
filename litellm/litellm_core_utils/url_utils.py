@@ -117,12 +117,15 @@ class OutboundDNSResolutionError(SSRFError):
     """Raised when a DNS lookup fails to produce a usable address."""
 
 
+_KEY_QUERY_NAMES: Final = frozenset({"key", "api_key"})
+
+
 def redact_key_query(query: str) -> str:
     segments: Final = tuple(segment.partition("=") for segment in query.split("&"))
-    if not any(unquote_plus(name) == "key" for name, _, _ in segments):
+    if not any(unquote_plus(name) in _KEY_QUERY_NAMES for name, _, _ in segments):
         return query
     return "&".join(
-        f"{name}={REDACTED_HEADER_VALUE}" if unquote_plus(name) == "key" else f"{name}{equals}{value}"
+        f"{name}={REDACTED_HEADER_VALUE}" if unquote_plus(name) in _KEY_QUERY_NAMES else f"{name}{equals}{value}"
         for name, equals, value in segments
     )
 

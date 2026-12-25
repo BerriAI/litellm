@@ -789,20 +789,22 @@ def test_url_exclusions_cover_unhandled_error_handlers_after_repeated_mount(
 
 
 @pytest.mark.parametrize(
-    "host, query",
+    "host, query, secret, masked",
     [
-        ("testserver", "alt=sse&key=query-key-of-the-caller"),
-        ("[x", "alt=sse&key=query-key-of-the-caller"),
-        ("testserver", "note=%23&alt=sse&key=query-key-of-the-caller"),
+        ("testserver", "alt=sse&key=query-key-of-the-caller", "query-key-of-the-caller", "alt=sse&key="),
+        ("[x", "alt=sse&key=query-key-of-the-caller", "query-key-of-the-caller", "alt=sse&key="),
+        ("testserver", "note=%23&alt=sse&key=query-key-of-the-caller", "query-key-of-the-caller", "alt=sse&key="),
+        ("testserver", "alt=sse&key=query-key%26of-the-caller", "of-the-caller", "alt=sse&key="),
+        ("testserver", "start_date=2026-12-01&api_key=query-key-of-the-caller", "query-key-of-the-caller", "&api_key="),
     ],
 )
-def test_server_span_urls_mask_a_key_query_value(monkeypatch, host, query):
+def test_server_span_urls_mask_a_key_query_value(monkeypatch, host, query, secret, masked):
     provider, exporter = _exporting_provider()
 
     TestClient(_traced_app(monkeypatch, provider)).get(f"/success?{query}", headers={"host": host})
 
     attributes = _server_spans_by_route(exporter)["/success"].attributes or {}
     logged = tuple(str(attributes[key]) for key in ("http.url", "http.target", "url.full", "url.query") if key in attributes)
-    assert not any("query-key-of-the-caller" in value for value in logged)
-    assert any(f"alt=sse&key={REDACTED_HEADER_VALUE}" in value for value in logged)
+    assert not any(secret in value for value in logged)
+    assert any(f"{masked}{REDACTED_HEADER_VALUE}" in value for value in logged)
 
