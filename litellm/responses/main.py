@@ -1915,7 +1915,12 @@ def _responses_try_dispatch_emulated_file_search(
     custom_llm_provider: str | None,
     kwargs: dict[str, object],
     _is_async: bool,
-) -> ResponsesAPIResponse | Coroutine[object, object, ResponsesAPIResponse] | None:
+) -> (
+    ResponsesAPIResponse
+    | BaseResponsesAPIStreamingIterator
+    | Coroutine[object, object, ResponsesAPIResponse | BaseResponsesAPIStreamingIterator]
+    | None
+):
     """Return a response when emulated file_search handles the call; otherwise None."""
     if not _has_file_search_tool(tools) or not (
         responses_api_provider_config is None

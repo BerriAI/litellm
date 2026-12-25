@@ -11,14 +11,23 @@ Coverage:
   H1-H17 emulated_handler unit tests
 """
 
+import asyncio
 import base64
 import logging
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 from importlib import import_module
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Final, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import respx
+from httpx import Response
 
+import litellm
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     _decode_vector_store_ids_in_tools,
     update_responses_tools_with_model_file_ids,
@@ -26,6 +35,8 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.types.utils import StandardLoggingPayload
+from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1086,3 +1097,192 @@ class TestEmulatedFileSearchHandler:
         assert set(searched_ids) == {"vs_two"}, (
             "A request-listed id the model picks should narrow the search to that store only"
         )
+
+
+_FS_MODEL: Final = "anthropic/claude-haiku-5-5"
+_FS_STORE: Final = "vs_zephyr_docs"
+_FS_QUESTION: Final = "What is the Zephyr warehouse code?"
+_FS_ANSWER: Final = "The Zephyr warehouse code is ZX-4471."
+_FS_SEARCH_ROUND: Final = {
+    "id": "msg_fs_search_round",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "content": [
+        {
+            "type": "tool_use",
+            "id": "toolu_fs_search",
+            "name": "litellm_file_search",
+            "input": {"queries": ["Zephyr warehouse code"]},
+        }
+    ],
+    "stop_reason": "tool_use",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 412, "output_tokens": 38},
+}
+_FS_ANSWER_ROUND: Final = {
+    "id": "msg_fs_answer_round",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-haiku-5-5",
+    "content": [{"type": "text", "text": _FS_ANSWER}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 530, "output_tokens": 17},
+}
+_FS_SEARCH_PAGE: Final = {
+    "object": "vector_store.search_results.page",
+    "search_query": ["Zephyr warehouse code"],
+    "data": [
+        {
+            "file_id": "file-zephyr",
+            "filename": "zephyr.txt",
+            "score": 0.82,
+            "attributes": {},
+            "content": [{"type": "text", "text": "The Zephyr warehouse code is ZX-4471."}],
+        }
+    ],
+    "has_more": False,
+    "next_page": None,
+}
+
+
+class _RowRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: tuple[StandardLoggingPayload, ...] = ()
+        self.first_row: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged = (*self.logged, kwargs["standard_logging_object"])
+        self.first_row.set()
+
+    async def rows(self) -> tuple[StandardLoggingPayload, ...]:
+        await asyncio.wait_for(self.first_row.wait(), timeout=10)
+        await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10)
+        return self.logged
+
+
+def _round_cost(round_body: Mapping[str, Any]) -> float:
+    prompt_cost, completion_cost = litellm.cost_per_token(
+        model="claude-haiku-5-5",
+        custom_llm_provider="anthropic",
+        prompt_tokens=round_body["usage"]["input_tokens"],
+        completion_tokens=round_body["usage"]["output_tokens"],
+    )
+    return prompt_cost + completion_cost
+
+
+@pytest.fixture
+def anthropic_rounds(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    registry: Final = VectorStoreRegistry()
+    registry.load_vector_stores_from_config(
+        [
+            {
+                "vector_store_name": "zephyr-docs",
+                "litellm_params": {
+                    "vector_store_id": _FS_STORE,
+                    "custom_llm_provider": "openai",
+                    "api_key": "fs-stream-test-key",
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr(litellm, "vector_store_registry", registry)
+    respx_mock.post(f"https://api.openai.com/v1/vector_stores/{_FS_STORE}/search").mock(
+        return_value=Response(200, json=_FS_SEARCH_PAGE)
+    )
+
+    def serve(rounds: Sequence[Mapping[str, Any]]) -> None:
+        respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+            side_effect=[Response(200, json=round_body) for round_body in rounds]
+        )
+
+    return serve
+
+
+def _streamed_text(events: Sequence[Any]) -> str:
+    return "".join(event.delta for event in events if event.type == "response.output_text.delta")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rounds",
+    [(_FS_SEARCH_ROUND, _FS_ANSWER_ROUND), (_FS_ANSWER_ROUND,)],
+    ids=["model_searched", "model_answered_without_searching"],
+)
+async def test_streamed_emulated_file_search_streams_the_answer_and_completes(anthropic_rounds, rounds):
+    anthropic_rounds(rounds)
+
+    stream = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    events: Final = [event async for event in stream]
+
+    assert events[0].type == "response.created"
+    assert events[-1].type == "response.completed"
+    assert _streamed_text(events) == _FS_ANSWER
+    output: Final = events[-1].response.model_dump()["output"]
+    assert [item["type"] for item in output] == ["file_search_call", "message"]
+    assert output[1]["content"][0]["text"] == _FS_ANSWER
+
+
+def test_sync_streamed_emulated_file_search_streams_the_answer_and_completes(anthropic_rounds):
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    stream = litellm.responses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=True,
+        api_key="fs-stream-test-key",
+    )
+    events: Final = list(stream)
+
+    assert events[-1].type == "response.completed"
+    assert _streamed_text(events) == _FS_ANSWER
+    citations: Final = events[-1].response.model_dump()["output"][1]["content"][0]["annotations"]
+    assert [citation["file_id"] for citation in citations] == ["file-zephyr"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
+async def test_emulated_file_search_logs_one_row_billing_both_rounds(anthropic_rounds, stream):
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+    recorder: Final = _RowRecorder()
+    call_id: Final = f"fs-rounds-{stream}"
+    logging_obj: Final = Logging(
+        model=_FS_MODEL,
+        messages=[{"role": "user", "content": _FS_QUESTION}],
+        stream=stream,
+        call_type="aresponses",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=call_id,
+        function_id=call_id,
+        dynamic_async_success_callbacks=[recorder],
+    )
+
+    response = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=stream,
+        api_key="fs-stream-test-key",
+        litellm_logging_obj=logging_obj,
+    )
+    if stream:
+        assert _streamed_text([event async for event in response]) == _FS_ANSWER
+    rows: Final = await recorder.rows()
+
+    assert len(rows) == 1
+    assert (rows[0]["prompt_tokens"], rows[0]["completion_tokens"]) == (412 + 530, 38 + 17)
+    assert rows[0]["response_cost"] == pytest.approx(_round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND))

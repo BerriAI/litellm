@@ -1829,7 +1829,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         request_data: dict[str, object] | None = None,
         call_type: str | None = None,
     ):
-        self.sync_stream_cleanup: Final = SyncStreamCleanup()
+        self.sync_stream_cleanup = SyncStreamCleanup()
         transformed: Final = responses_api_provider_config.transform_response_api_response(
             model=model,
             raw_response=response,
@@ -1938,6 +1938,38 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             self.completed_response = evt
             self._log_completed_response(is_async=False)
         return evt
+
+
+class AssembledResponsesAPIStreamingIterator(MockResponsesAPIStreamingIterator):
+    """Fake a stream from a response litellm assembled from several upstream rounds, such as the emulated
+    file_search answer, so a caller that asked to stream gets events instead of one finished object."""
+
+    def __init__(
+        self,
+        response: ResponsesAPIResponse,
+        logging_obj: LiteLLMLoggingObj,
+        litellm_metadata: Mapping[str, object] | None = None,
+        custom_llm_provider: str | None = None,
+    ) -> None:
+        BaseResponsesAPIStreamingIterator.__init__(
+            self,
+            response=httpx.Response(200),
+            model=response.model or "",
+            responses_api_provider_config=None,
+            logging_obj=logging_obj,
+            litellm_metadata=None if litellm_metadata is None else {**litellm_metadata},
+            custom_llm_provider=custom_llm_provider,
+            call_type=CallTypes.responses.value,
+        )
+        self.sync_stream_cleanup = SyncStreamCleanup()
+        self._set_events_from_response(
+            transformed=ResponsesAPIRequestUtils.update_responses_api_response_id_with_model_id(
+                responses_api_response=response,
+                custom_llm_provider=custom_llm_provider,
+                litellm_metadata=litellm_metadata,
+            ),
+            logging_obj=logging_obj,
+        )
 
 
 class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
