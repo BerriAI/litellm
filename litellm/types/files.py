@@ -172,10 +172,6 @@ def get_file_type_from_extension(extension: str) -> FileType:
     raise ValueError(f"Unknown file type for extension: {extension}")
 
 
-def get_file_extension_for_file_type(file_type: FileType) -> str:
-    return FILE_EXTENSIONS[file_type][0]
-
-
 def get_file_mime_type_for_file_type(file_type: FileType) -> str:
     return FILE_MIME_TYPES[file_type]
 
@@ -200,7 +196,7 @@ IMAGE_FILE_TYPES: Final = {
 }
 
 
-def is_image_file_type(file_type):
+def is_image_file_type(file_type: object):
     return file_type in IMAGE_FILE_TYPES
 
 
@@ -219,7 +215,7 @@ VIDEO_FILE_TYPES: Final = {
 }
 
 
-def is_video_file_type(file_type):
+def is_video_file_type(file_type: object):
     return file_type in VIDEO_FILE_TYPES
 
 
@@ -236,7 +232,7 @@ AUDIO_FILE_TYPES: Final = {
 }
 
 
-def is_audio_file_type(file_type):
+def is_audio_file_type(file_type: object):
     return file_type in AUDIO_FILE_TYPES
 
 
@@ -244,7 +240,7 @@ def is_audio_file_type(file_type):
 TEXT_FILE_TYPES: Final = {FileType.CSV, FileType.HTML, FileType.MD, FileType.RTF, FileType.TXT}
 
 
-def is_text_file_type(file_type):
+def is_text_file_type(file_type: object):
     return file_type in TEXT_FILE_TYPES
 
 

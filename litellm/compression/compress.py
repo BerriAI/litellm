@@ -3,8 +3,10 @@ Main compress() function — normalizes input messages, orchestrates BM25/embedd
 scoring, message stubbing, and retrieval tool injection.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final, cast
+
+from pydantic import TypeAdapter, ValidationError
 
 from litellm.caching.dual_cache import DualCache
 from litellm.compression.message_stubbing import (
@@ -31,6 +33,8 @@ _SUPPORTED_CALL_TYPES: Final = frozenset(
         CallTypes.anthropic_messages.value,
     }
 )
+_THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+_MAPPING_LIST: Final = TypeAdapter(list[Mapping[str, object]])
 
 
 def _normalize_call_type(call_type: CallTypes | str) -> str:
@@ -44,7 +48,7 @@ def _is_anthropic_call_type(call_type: str) -> bool:
     return call_type in _ANTHROPIC_CALL_TYPES
 
 
-def _build_retrieval_tools(keys: list[str], call_type: str) -> list[dict]:
+def _build_retrieval_tools(keys: list[str], call_type: str) -> list[dict[str, object]]:
     """
     Build retrieval tool definitions in the target request schema.
 
@@ -97,9 +101,9 @@ def _content_to_text(content: object) -> str:
 
 
 def _normalize_messages_for_compression(
-    messages: list[dict],
+    messages: Sequence[Mapping[str, object]],
     call_type: str,
-) -> tuple[list[dict], list[dict[str, object]]]:
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """
     Normalize each original message to a text-surrogate content for scoring.
 
@@ -113,7 +117,7 @@ def _normalize_messages_for_compression(
 
     original_messages: Final[list[dict[str, object]]] = [dict(m) for m in messages]
 
-    normalized_messages: Final[list[dict]] = []
+    normalized_messages: Final[list[dict[str, object]]] = []
     for msg in original_messages:
         normalized_messages.append(
             {
@@ -124,7 +128,7 @@ def _normalize_messages_for_compression(
     return normalized_messages, original_messages
 
 
-def _extract_last_user_message(messages: list[dict]) -> str:
+def _extract_last_user_message(messages: Sequence[Mapping[str, object]]) -> str:
     """Return the text content of the last user message."""
     for msg in reversed(messages):
         if msg.get("role") == "user":
@@ -163,7 +167,7 @@ def _extract_tool_result_ids(content: object) -> set[str]:
 
 
 def _extract_anthropic_tool_exchange_spans(
-    messages: list[dict],
+    messages: Sequence[Mapping[str, object]],
 ) -> tuple[list[set[int]], str | None]:
     """
     Return atomic 2-message spans for Anthropic tool exchanges.
@@ -243,6 +247,150 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     return tuple(dict.fromkeys(system_indices + last_user + assistant_indices[-1:] + _cached_prefix_indices(messages)))
 
 
+def _replays_thinking(message: Mapping[str, object]) -> bool:
+    if message.get("role") != "assistant":
+        return False
+    if message.get("thinking_blocks"):
+        return True
+    content: Final = message.get("content")
+    if not isinstance(content, list):
+        return False
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return False
+    return any(block.get("type") in _THINKING_BLOCK_TYPES for block in blocks)
+
+
+def _first_replayed_thinking_index(messages: Sequence[Mapping[str, object]]) -> int | None:
+    return next((index for index, msg in enumerate(messages) if _replays_thinking(msg)), None)
+
+
+def _binds_thinking_to_history(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+    from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+
+    try:
+        _, resolved_provider = resolve_model_and_provider_for_metadata(
+            model=model, custom_llm_provider=custom_llm_provider
+        )
+    except BadRequestError:
+        return False
+    return AnthropicModelInfo.supports_model_capability(model, "supports_thinking_block_binding", resolved_provider)
+
+
+def _cache_marker_after(messages: Sequence[Mapping[str, object]], index: int) -> bool:
+    return any(_message_has_cache_control(message) for message in messages[index:])
+
+
+def _without_thinking(message: Mapping[str, object]) -> Mapping[str, object] | None:
+    without_field: Final = {key: value for key, value in message.items() if key != "thinking_blocks"}
+    content: Final = message.get("content")
+    if not isinstance(content, list):
+        return without_field
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return without_field
+    kept_blocks: Final = [block for block in blocks if block.get("type") not in _THINKING_BLOCK_TYPES]
+    if kept_blocks:
+        return {**without_field, "content": kept_blocks}
+    return {**without_field, "content": None} if without_field.get("tool_calls") else None
+
+
+def _without_replayed_thinking(messages: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    return [stripped for stripped in map(_without_thinking, messages) if stripped is not None]
+
+
+def _keep_replayed_thinking_turns(
+    prefix: CompressedResult | None,
+    original_messages: Sequence[Mapping[str, object]],
+    replayed_thinking_index: int,
+    original_tokens: int,
+    model: str,
+) -> CompressedResult:
+    if prefix is None or "compression_skipped_reason" in prefix:
+        return CompressedResult(
+            messages=[dict(message) for message in original_messages],
+            original_tokens=original_tokens,
+            compressed_tokens=original_tokens,
+            compression_ratio=0.0,
+            cache={},
+            tools=[],
+            compression_skipped_reason="replayed_thinking",
+        )
+    messages: Final = [*prefix["messages"], *(dict(turn) for turn in original_messages[replayed_thinking_index:])]
+    compressed_tokens: Final = token_counter(model=model, messages=messages)
+    return CompressedResult(
+        messages=messages,
+        original_tokens=original_tokens,
+        compressed_tokens=compressed_tokens,
+        compression_ratio=(round(1 - (compressed_tokens / original_tokens), 4) if original_tokens > 0 else 0.0),
+        cache=prefix["cache"],
+        tools=prefix["tools"],
+    )
+
+
+def _compress_around_replayed_thinking(
+    original_messages: Sequence[Mapping[str, object]],
+    replayed_thinking_index: int,
+    original_tokens: int,
+    compression_headroom: int,
+    compression_trigger: int,
+    embedding_model: str | None,
+    model: str,
+    compress_history: Callable[[Sequence[Mapping[str, object]], str | None], CompressedResult],
+) -> CompressedResult:
+    """
+    A model that binds each thinking signature to the tools and messages it was generated after rejects any rewrite
+    of them, so the history before the first replayed thinking block is compressed exactly as on the request that
+    produced it and the turns from it on stay verbatim. Once the session grows past the trigger, or past the room
+    compression made when that history was already over it, which stays so on every later turn, every replayed
+    thinking block is dropped and the rest compressed when anything is left to cut, since each later turn's thinking
+    was then signed after a history with none. The size checks score without embeddings, so a request makes one
+    embedding call either way.
+    """
+    if _cache_marker_after(original_messages, replayed_thinking_index):
+        return _keep_replayed_thinking_turns(None, original_messages, replayed_thinking_index, original_tokens, model)
+    prefix: Final = original_messages[:replayed_thinking_index]
+    sized_prefix: Final = compress_history(prefix, None)
+    sized_kept: Final = _keep_replayed_thinking_turns(
+        sized_prefix, original_messages, replayed_thinking_index, original_tokens, model
+    )
+    drop_threshold: Final = (
+        compression_trigger
+        if sized_prefix["compressed_tokens"] <= compression_trigger
+        else sized_prefix["compressed_tokens"] + compression_headroom
+    )
+    if sized_kept["compressed_tokens"] > drop_threshold:
+        stripped: Final = _without_replayed_thinking(original_messages)
+        sized_without_thinking: Final = compress_history(stripped, None)
+        without_thinking: Final = (
+            sized_without_thinking
+            if embedding_model is None or not sized_without_thinking["cache"]
+            else compress_history(stripped, embedding_model)
+        )
+        history_compressed: Final = bool(without_thinking["cache"])
+        dropped_tokens: Final = (
+            without_thinking["compressed_tokens"] if history_compressed else without_thinking["original_tokens"]
+        )
+        return CompressedResult(
+            messages=without_thinking["messages"] if history_compressed else [dict(turn) for turn in stripped],
+            original_tokens=original_tokens,
+            compressed_tokens=dropped_tokens,
+            compression_ratio=(round(1 - (dropped_tokens / original_tokens), 4) if original_tokens > 0 else 0.0),
+            cache=without_thinking["cache"],
+            tools=without_thinking["tools"],
+            replayed_thinking_dropped=True,
+        )
+    if embedding_model is None:
+        return sized_kept
+    return _keep_replayed_thinking_turns(
+        compress_history(prefix, embedding_model), original_messages, replayed_thinking_index, original_tokens, model
+    )
+
+
 def _combine_scores(
     bm25_scores: list[float],
     emb_scores: list[float],
@@ -266,14 +414,14 @@ def _combine_scores(
 
 
 def _select_kept_indices_for_budget(
-    normalized_messages: list[dict],
-    original_messages: list[dict],
+    normalized_messages: Sequence[Mapping[str, object]],
+    original_messages: Sequence[dict[str, object]],
     combined_scores: list[float],
     compression_target: int,
     model: str,
     initial_kept_indices: set[int],
     tool_exchange_spans: list[set[int]],
-) -> tuple[set[int], dict[int, dict]]:
+) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
     current_tokens = 0
     for i in kept_indices:
@@ -286,7 +434,7 @@ def _select_kept_indices_for_budget(
     # A unit is either:
     # 1) a single message index, or
     # 2) an Anthropic tool-exchange span that must be kept/dropped atomically.
-    truncated_overrides: Final[dict[int, dict]] = {}  # idx -> truncated message dict
+    truncated_overrides: Final[dict[int, dict[str, object]]] = {}  # idx -> truncated message dict
     span_id_by_index: Final[dict[int, int]] = {}
     for span_id, span in enumerate(tool_exchange_spans):
         for idx in span:
@@ -352,7 +500,7 @@ def _get_dropped_tool_span_indices(kept_indices: set[int], tool_exchange_spans: 
 
 
 def compress(
-    messages: list[dict],
+    messages: Sequence[Mapping[str, object]],
     model: str,
     call_type: CallTypes | str = CallTypes.completion,
     compression_trigger: int = 200_000,
@@ -360,6 +508,9 @@ def compress(
     embedding_model: str | None = None,
     embedding_model_params: Mapping[str, object] | None = None,
     compression_cache: DualCache | None = None,
+    custom_llm_provider: str | None = None,
+    base_model: str | None = None,
+    thinking_block_binding: bool | None = None,
 ) -> CompressedResult:
     """
     Compress a list of messages by replacing low-relevance content with stubs.
@@ -388,6 +539,13 @@ def compress(
             ``litellm.embedding()`` when ``embedding_model`` is set.
         compression_cache: Passed through to ``litellm.embedding()`` for
             cross-turn caching of embedding vectors.
+        custom_llm_provider: The provider serving ``model`` when its name
+            carries no provider prefix, used to tell whether the model binds
+            replayed thinking to the history before it.
+        base_model: The cost map name of a deployment served under its own
+            name, read for the same check.
+        thinking_block_binding: The deployment's own
+            ``supports_thinking_block_binding`` flag, which wins over the cost map.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -417,6 +575,41 @@ def compress(
             cache={},
             tools=[],
             compression_skipped_reason="below_trigger",
+        )
+
+    replayed_thinking_index: Final = _first_replayed_thinking_index(original_messages)
+    binds_thinking: Final = replayed_thinking_index is not None and (
+        thinking_block_binding
+        if thinking_block_binding is not None
+        else any(_binds_thinking_to_history(name, custom_llm_provider) for name in (model, base_model) if name)
+    )
+    if replayed_thinking_index is not None and binds_thinking:
+
+        def compress_history(
+            history: Sequence[Mapping[str, object]], scoring_embedding_model: str | None
+        ) -> CompressedResult:
+            return compress(
+                history,
+                model=model,
+                call_type=call_type_str,
+                compression_trigger=compression_trigger,
+                compression_target=compression_target,
+                embedding_model=scoring_embedding_model,
+                embedding_model_params=embedding_model_params,
+                compression_cache=compression_cache,
+                custom_llm_provider=custom_llm_provider,
+                base_model=base_model,
+            )
+
+        return _compress_around_replayed_thinking(
+            original_messages=original_messages,
+            replayed_thinking_index=replayed_thinking_index,
+            original_tokens=original_tokens,
+            compression_headroom=compression_trigger - compression_target,
+            compression_trigger=compression_trigger,
+            embedding_model=embedding_model,
+            model=model,
+            compress_history=compress_history,
         )
 
     # Extract query for relevance scoring

@@ -6,10 +6,10 @@ from typing import TYPE_CHECKING, Final, Optional, cast
 
 import openai
 from fastapi import APIRouter, Depends, Request, Response
-from fastapi.responses import ORJSONResponse
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.llms.base_llm.managed_resources.utils import (
     extract_target_model_names_from_unified_id,
@@ -18,6 +18,7 @@ from litellm.llms.base_llm.managed_resources.utils import (
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_endpoint_utils import (
     get_custom_llm_provider_from_request_body,
     get_custom_llm_provider_from_request_headers,
@@ -133,7 +134,7 @@ class _ManagedFileCopy:
 _PROBE_ARGUMENTS: Final = frozenset(
     {"vector_store_id", "file_id", "extra_headers", "timeout", "custom_llm_provider", "no-log"}
 )
-_EXTRA_HEADERS: Final = TypeAdapter(dict[str, str] | None)
+_EXTRA_HEADERS: Final[TypeAdapter[dict[str, str] | None]] = TypeAdapter(dict[str, str] | None)
 
 
 async def _store_lacks_file(
@@ -453,7 +454,7 @@ async def _update_request_data_with_managed_file_id(
     return data, None
 
 
-def _replace_file_id_in_response(response, original_file_id: str):
+def _replace_file_id_in_response(response, original_file_id: str) -> object:
     """
     Replace the provider file ID in the response with the original managed file ID.
 
@@ -518,7 +519,7 @@ async def _update_request_data_with_model_routing_hint(
     llm_router: Optional["Router"] = None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
 ) -> dict[str, object]:
-    if data.get("api_key") is not None or data.get("api_base") is not None:
+    if not is_blank_credential(data.get("api_key")) or not is_blank_credential(data.get("api_base")):
         return data
 
     user_controlled_model_hint: Final = request.query_params.get("model") or request.headers.get("x-litellm-model")
@@ -746,13 +747,13 @@ def _maybe_check_permissions(
 @router.post(
     "/v1/vector_stores/{vector_store_id}/files",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.post(
     "/vector_stores/{vector_store_id}/files",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_create(
@@ -854,13 +855,13 @@ async def vector_store_file_create(
 @router.get(
     "/v1/vector_stores/{vector_store_id}/files",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.get(
     "/vector_stores/{vector_store_id}/files",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_list(
@@ -961,13 +962,13 @@ async def vector_store_file_list(
 @router.get(
     "/v1/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.get(
     "/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_retrieve(
@@ -1069,13 +1070,13 @@ async def vector_store_file_retrieve(
 @router.get(
     "/v1/vector_stores/{vector_store_id}/files/{file_id}/content",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.get(
     "/vector_stores/{vector_store_id}/files/{file_id}/content",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_content(
@@ -1180,13 +1181,13 @@ async def vector_store_file_content(
 @router.post(
     "/v1/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.post(
     "/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_update(
@@ -1288,13 +1289,13 @@ async def vector_store_file_update(
 @router.delete(
     "/v1/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 @router.delete(
     "/vector_stores/{vector_store_id}/files/{file_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["vector_store_files"],
 )
 async def vector_store_file_delete(

@@ -2,12 +2,25 @@ import { test, expect } from "@playwright/test";
 import { ADMIN_STORAGE_PATH } from "../../constants";
 import { navigateToPage, dismissFeedbackPopup } from "../../helpers/navigation";
 import { Page } from "../../fixtures/pages";
+import { readBack } from "../../helpers/roundTrip";
 import { masterKey, uniqueSuffix } from "../../helpers/traffic";
 
 test.describe("AI Hub (internal admin view)", () => {
   test.use({ storageState: ADMIN_STORAGE_PATH });
 
-  test("Make models public via the multi-step modal", async ({ page }) => {
+  test("Make models public via the multi-step modal", async ({ page, request }) => {
+    const endpoint = "/model_group/make_public";
+    const { data: catalog } = await readBack<{ data: { model_group: string; is_public_model_group?: boolean }[] }>(
+      page,
+      "/model_group/info",
+    );
+    const original = catalog.filter((model) => model.is_public_model_group).map((model) => model.model_group);
+    const bodies: unknown[] = [];
+    page.on("request", (sent) => {
+      if (sent.method() === "POST" && new URL(sent.url()).pathname === endpoint) {
+        bodies.push(sent.postDataJSON());
+      }
+    });
     await navigateToPage(page, Page.ModelHubTable);
 
     // Open the "Select Models to Make Public" modal
@@ -31,12 +44,25 @@ test.describe("AI Hub (internal admin view)", () => {
     await next.click();
     await expect(modal.getByText("Confirm Making Models Public")).toBeVisible({ timeout: 5_000 });
 
-    // Submit
-    await modal.getByRole("button", { name: "Make Public" }).click();
-
-    await expect(page.getByText(/Successfully made .* model group\(s\) public/i).first()).toBeVisible({
-      timeout: 15_000,
-    });
+    try {
+      // Submit
+      const [saved] = await Promise.all([
+        page.waitForResponse((res) => new URL(res.url()).pathname === endpoint && res.request().method() === "POST"),
+        modal.getByRole("button", { name: "Make Public" }).click(),
+      ]);
+      expect(saved.ok()).toBe(true);
+      await expect(page.getByText(/Successfully made .* model group\(s\) public/i).first()).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(modal).toBeHidden();
+      expect(bodies).toEqual([{ model_groups: catalog.map((model) => model.model_group) }]);
+    } finally {
+      const restored = await request.post(endpoint, {
+        headers: { Authorization: `Bearer ${masterKey()}` },
+        data: { model_groups: original },
+      });
+      expect(restored.ok(), `Restore model visibility: HTTP ${restored.status()}`).toBe(true);
+    }
   });
 
   test("AI Hub tab list renders Model Hub, Agent Hub, MCP Hub and Skills Hub", async ({ page }) => {
@@ -57,6 +83,8 @@ test.describe("AI Hub (internal admin view)", () => {
 });
 
 test.describe("Public model hub (/ui/model_hub_table)", () => {
+  test.describe.configure({ mode: "default" });
+
   test("shows the Model Hub and Skills Hub catalogs", async ({ page }) => {
     await page.goto("/ui/model_hub_table");
     await dismissFeedbackPopup(page);
@@ -131,19 +159,47 @@ test.describe("Public model hub (/ui/model_hub_table)", () => {
     }
   });
 
-  test("retired catalog links return to Models and clear the old selection", async ({
+  test("disabled catalog links return to Models and clear the old selection", async ({
     page,
   }) => {
     for (const tab of ["agents", "mcp"]) {
       await page.goto(
-        `/ui/model_hub_table?tab=${tab}&open=retired-entry&key=preserved`,
+        `/ui/model_hub_table?tab=${tab}&open=retired-entry&openId=old-id&key=preserved`,
       );
       await dismissFeedbackPopup(page);
       await expect(
         page.getByRole("tab", { name: "Model Hub", exact: true }),
       ).toHaveAttribute("aria-selected", "true");
-      await expect(page).toHaveURL(/model_hub_table\?key=preserved$/);
+      await expect(page).toHaveURL(/model_hub_table\/?\?key=preserved$/);
       await expect(page.getByRole("dialog")).toHaveCount(0);
+    }
+  });
+
+  test("shows Agent Hub and MCP Hub once an admin turns them on", async ({
+    page,
+    request,
+  }) => {
+    const setCatalogs = (visible: boolean) =>
+      request.patch("/update/ui_settings", {
+        headers: { Authorization: `Bearer ${masterKey()}` },
+        data: { show_agents_and_mcp_on_public_ai_hub: visible },
+      });
+    await expect(await setCatalogs(true)).toBeOK();
+    try {
+      await page.goto("/ui/model_hub_table?tab=agents");
+      await dismissFeedbackPopup(page);
+      await expect(page.getByRole("tab")).toHaveText([
+        "Model Hub",
+        "Agent Hub",
+        "MCP Hub",
+        "Skills Hub",
+      ]);
+      await expect(page.getByRole("textbox", { name: "Search agents" })).toBeVisible();
+      await page.getByRole("tab", { name: "MCP Hub" }).click();
+      await expect(page.getByRole("textbox", { name: "Search MCP servers" })).toBeVisible();
+      await expect(page).toHaveURL(/tab=mcp$/);
+    } finally {
+      await expect(await setCatalogs(false)).toBeOK();
     }
   });
 });

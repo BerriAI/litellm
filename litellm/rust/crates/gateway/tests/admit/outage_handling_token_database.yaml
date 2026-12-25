@@ -1,0 +1,30 @@
+# The proxy signs in to its database with a token the gateway cannot mint yet, so the gateway
+# reads no key there. With allow_requests_on_db_unavailable on, a virtual key still goes to
+# Python, which can read it, and is never refused by the gateway as if its database were down.
+# Only the proxy can tell whether that database defines customer apps, so the master key goes to
+# Python too.
+config:
+  model_list:
+    - model_name: claude
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+  general_settings:
+    master_key: gateway-key
+    allow_requests_on_db_unavailable: true
+  environment_variables:
+    IAM_TOKEN_DB_AUTH: "true"
+
+requests:
+  - name: a virtual key
+    headers: {authorization: Bearer sk-held-by-python}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: credential
+
+  - name: the master key
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude, max_tokens: 16, messages: []}
+    expect: python
+    reason: settings
+    over: customer_app_definition

@@ -102,7 +102,7 @@ mod tests {
     use sqlx::{AssertSqlSafe, PgConnection};
 
     use super::Statements;
-    use crate::{Endpoint, test_support::database_endpoint};
+    use crate::{ConnectOptions, test_support::database_connect_options};
 
     async fn named_statements(
         connection: &mut PgConnection,
@@ -126,9 +126,9 @@ mod tests {
         #[case] statement_cache_capacity: usize,
         #[case] expected: i64,
     ) -> Result<(), Box<dyn StdError>> {
-        let endpoint = Endpoint {
+        let endpoint = ConnectOptions {
             statement_cache_capacity,
-            ..database_endpoint()?
+            ..database_connect_options()?
         };
         let pool = endpoint.pool()?;
         let mut connection = pool.acquire().await?;

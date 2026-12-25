@@ -1,4 +1,4 @@
-"""Commands for saved Claude Code and Codex gateway setup."""
+"""Commands for coding agent gateway setup."""
 
 import sys
 from pathlib import Path
@@ -9,7 +9,16 @@ from InquirerPy import inquirer
 
 from litellm.types.llms.base_model import LiteLLMBaseModel
 
-from .auth import CliContextObj
+from ..presentation import interactive_terminal
+from .antigravity_profile import remove_antigravity_profile
+from .antigravity_setup import (
+    AntigravityAuth,
+    choose_antigravity_auth,
+    choose_antigravity_model,
+    launch_antigravity,
+    launch_antigravity_subscription,
+)
+from .auth import CliContextObj, context_secret_vault, get_stored_api_key, stored_pkce_key_provider
 from .claude_settings import (
     ClaudeSettingsError,
     UnconfigureOutcome,
@@ -178,6 +187,60 @@ def configure_codex(ctx: click.Context, api_key: str | None, gateway_url: str | 
     _configure_target(ctx, "codex", api_key, gateway_url, model)
 
 
+_ANTIGRAVITY_AUTH_CHOICES: Final = click.Choice(tuple(mode.value for mode in AntigravityAuth))
+
+
+@configure_group.command(name="antigravity")
+@click.option("--auth", type=_ANTIGRAVITY_AUTH_CHOICES, help="Antigravity sign-in mode.")
+@click.option("--api-key", default=None, help="LiteLLM virtual key. Omit to enter it without echo.")
+@click.option("--gateway-url", "--base-url", default=None, help="HTTPS LiteLLM gateway URL.")
+@click.option("--model", default=None, help="Gemini model name as configured on the gateway.")
+@click.argument("agy_args", nargs=-1, type=click.UNPROCESSED)
+@click.pass_context
+def configure_antigravity(
+    ctx: click.Context,
+    auth: str | None,
+    api_key: str | None,
+    gateway_url: str | None,
+    model: str | None,
+    agy_args: tuple[str, ...],
+) -> None:
+    """Choose Antigravity authentication. Pass extra agy arguments after --."""
+    terminal: Final = interactive_terminal()
+    if auth is None and not terminal:
+        click.secho("Antigravity setup", fg="bright_cyan", bold=True)
+        click.echo("  gateway       Use a LiteLLM key. Subscription quota does not apply.")
+        click.echo("  subscription  Keep your Google subscription and track usage in LiteLLM.")
+    selected_auth: Final = (
+        auth if auth is not None or terminal else click.prompt("Antigravity auth", type=_ANTIGRAVITY_AUTH_CHOICES)
+    )
+    mode: Final = choose_antigravity_auth() if selected_auth is None else AntigravityAuth(selected_auth)
+    if mode is None:
+        return
+    settings: Final = _connection_settings(ctx, api_key, gateway_url)
+    url: Final = (
+        settings["base_url"]
+        if settings.get("base_url_explicit")
+        else click.prompt("LiteLLM gateway URL", default=settings["base_url"])
+    )
+    supplied_key: Final = None if settings.get("api_key_from_token_file") else settings.get("api_key")
+    if mode is AntigravityAuth.SUBSCRIPTION:
+        vault: Final = context_secret_vault(ctx)
+        stored_key: Final = get_stored_api_key(expected_base_url=url, vault=vault) if supplied_key is None else None
+        subscription_key: Final = supplied_key or stored_key or click.prompt("LiteLLM virtual key", hide_input=True)
+        key_provider: Final = stored_pkce_key_provider(url, stored_key, vault) if stored_key is not None else None
+        launch_antigravity_subscription(
+            url, subscription_key, agy_args, save_setup=stored_key is not None, key_provider=key_provider
+        )
+        return
+    key: Final = supplied_key if supplied_key is not None else click.prompt("LiteLLM virtual key", hide_input=True)
+    selected_model: Final = model or (
+        choose_antigravity_model(url, key) if terminal else click.prompt("Gemini model name on the gateway")
+    )
+    if selected_model is not None:
+        launch_antigravity(url, key, selected_model, agy_args)
+
+
 @reconfigure_group.command(name="claude")
 @click.option("--api-key", default=None, help="Long-lived LiteLLM virtual key, or reuse the saved key.")
 @click.option("--gateway-url", "--base-url", default=None, help="Gateway URL, or reuse the saved gateway.")
@@ -281,6 +344,13 @@ def unconfigure_claude(ctx: click.Context, forget: bool) -> None:
 def unconfigure_codex(ctx: click.Context, forget: bool) -> None:
     """Restore Codex settings still holding what configure wrote."""
     _unconfigure_target(ctx, "codex", forget)
+
+
+@unconfigure_group.command(name="antigravity")
+def unconfigure_antigravity() -> None:
+    """Stop routing plain agy through LiteLLM."""
+    remove_antigravity_profile()
+    click.echo("Removed Antigravity routing setup. Your LiteLLM login was not changed.")
 
 
 def _report_unconfigure(settings_path: Path, state_path: Path, outcome: UnconfigureOutcome) -> None:

@@ -10,7 +10,7 @@ from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
 
 class OpenAILikeError(Exception):
-    def __init__(self, status_code, message):
+    def __init__(self, status_code: int, message: str | bytes):
         self.status_code = status_code
         self.message = message
         self.request = httpx.Request(method="POST", url="https://www.litellm.ai")
@@ -19,7 +19,7 @@ class OpenAILikeError(Exception):
 
 
 class OpenAILikeBase:
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: object):
         pass
 
     def _validate_environment(
@@ -27,9 +27,9 @@ class OpenAILikeBase:
         api_key: str | None,
         api_base: str | None,
         endpoint_type: Literal["chat_completions", "embeddings"],
-        headers: dict | None,
+        headers: dict[str, object] | None,  # mutable-ok: dict-typed callees take it
         custom_endpoint: bool | None,
-    ) -> tuple[str, dict]:
+    ) -> tuple[str, dict[str, object]]:  # mutable-ok: dict-typed callees take it
         if api_key is None and headers is None:
             raise OpenAILikeError(
                 status_code=400,
@@ -65,11 +65,17 @@ _HeaderValue = TypeVar("_HeaderValue")
 
 def with_canonical_authorization(
     custom_llm_provider: str | None,
+    api_key: str | None,
     headers: dict[str, _HeaderValue] | None,  # mutable-ok: callers pass it on to handlers typed dict
 ) -> dict[str, _HeaderValue] | None:  # mutable-ok: same
-    if headers is None or not JSONProviderRegistry.exists(custom_llm_provider or ""):
+    if headers is None or accepts_openai_key(custom_llm_provider):
         return headers
-    return {"Authorization" if name.lower() == "authorization" else name: value for name, value in headers.items()}
+    if JSONProviderRegistry.exists(custom_llm_provider or ""):
+        return {"Authorization" if name.lower() == "authorization" else name: value for name, value in headers.items()}
+    spellings: Final = [name for name in headers if name.lower() == "authorization"]
+    if api_key or not spellings or "Authorization" in spellings:
+        return headers
+    return {"Authorization" if name == spellings[-1] else name: value for name, value in headers.items()}
 
 
 def _sets_authorization(headers: Mapping[str, object] | None) -> bool:
@@ -91,5 +97,32 @@ def missing_json_provider_key_error(
     return AuthenticationError(
         message=f"Set {' or '.join(json_provider.api_key_envs)} or pass api_key",
         llm_provider=json_provider.slug,
+        model=model,
+    )
+
+
+_OPENAI_KEY_PROVIDERS: Final = frozenset(
+    {"openai", "custom_openai", "text-completion-openai", "aiohttp_openai", "litellm_proxy"}
+)
+
+
+def accepts_openai_key(custom_llm_provider: str | None) -> bool:
+    return custom_llm_provider is None or custom_llm_provider in _OPENAI_KEY_PROVIDERS
+
+
+def missing_openai_compatible_provider_key_error(
+    custom_llm_provider: str | None,
+    model: str,
+    api_key: str | None,
+    uses_openai_client: bool,
+    *forwarded_headers: Mapping[str, object] | None,
+) -> AuthenticationError | None:
+    if api_key or uses_openai_client or accepts_openai_key(custom_llm_provider):
+        return None
+    if any(_sets_authorization(headers) for headers in forwarded_headers):
+        return None
+    return AuthenticationError(
+        message=f"No API key found for {custom_llm_provider}. Set its API key environment variable or pass api_key",
+        llm_provider=custom_llm_provider or "",
         model=model,
     )

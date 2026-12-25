@@ -1,13 +1,17 @@
-from collections.abc import Mapping
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
+import respx
 
 import litellm
+from litellm.cost.image.dispatch import CostCalculatorUtils
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
-from litellm.litellm_core_utils.llm_cost_calc.utils import CostCalculatorUtils
+from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.llms.azure.azure import AzureChatCompletion
 from litellm.llms.azure.image_generation import get_azure_image_generation_config
 from litellm.llms.azure.image_generation.http_utils import azure_deployment_image_generation_json_body
@@ -16,7 +20,6 @@ from litellm.llms.azure_ai.image_generation.flux_transformation import (
 )
 from litellm.types.utils import ImageObject, ImageResponse
 from litellm.utils import get_optional_params_image_gen
-from litellm.litellm_core_utils.model_cost_table import publish
 
 
 @pytest.fixture(autouse=True)
@@ -252,3 +255,55 @@ def test_flux2_response_preserves_mapped_dimensions():
         encoding=None,
     )
     assert response.size == "2048x1024"
+
+
+_FLUX2_API_BASE: Final = "https://example.services.ai.azure.com"
+_FLUX2_GENERATE: Final = pytest.mark.parametrize(
+    "generate",
+    (partial(asyncio.to_thread, litellm.image_generation), litellm.aimage_generation),
+    ids=("sync", "async"),
+)
+
+
+def _mock_flux2_response(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, payload: Mapping[str, object]
+) -> None:
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    respx_mock.post(url__startswith=f"{_FLUX2_API_BASE}/providers/blackforestlabs/v1/flux-2-pro").respond(
+        200, json=dict(payload)
+    )
+
+
+@_FLUX2_GENERATE
+async def test_flux2_refusal_raises_content_policy_violation(
+    generate: Callable[..., Awaitable[object]],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_flux2_response(respx_mock, monkeypatch, {"data": [], "stop_reason": "refusal", "request_meta": {"cost": 3.0}})
+
+    with pytest.raises(litellm.ContentPolicyViolationError) as raised:
+        await generate(
+            model="azure_ai/flux.2-pro", prompt="a refused prompt", api_base=_FLUX2_API_BASE, api_key="test-key"
+        )
+
+    assert raised.value.status_code == 400
+    assert "stop_reason=refusal" in str(raised.value)
+    assert raised.value.response.json()["request_meta"] == {"cost": 3.0}
+    assert "api-key" not in raised.value.response.request.headers
+
+
+@_FLUX2_GENERATE
+async def test_flux2_generated_image_is_still_returned(
+    generate: Callable[..., Awaitable[object]],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_flux2_response(respx_mock, monkeypatch, {"data": [{"b64_json": "aW1n"}], "stop_reason": "stop"})
+
+    response: Final = await generate(
+        model="azure_ai/flux.2-pro", prompt="a landscape", api_base=_FLUX2_API_BASE, api_key="test-key"
+    )
+
+    assert isinstance(response, ImageResponse)
+    assert [image.b64_json for image in response.data or []] == ["aW1n"]

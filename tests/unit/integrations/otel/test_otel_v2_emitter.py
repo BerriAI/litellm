@@ -3,13 +3,15 @@ legacy dual-emit, hierarchy, error status, and idempotency. Needs the OTel SDK."
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
+from types import MappingProxyType
 from typing import Final
 
 import pytest
 
 pytest.importorskip("opentelemetry")
 
-from opentelemetry.sdk.trace import SpanLimits, TracerProvider  # noqa: E402
+from opentelemetry.sdk.trace import ReadableSpan, SpanLimits, TracerProvider  # noqa: E402
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: E402
 from opentelemetry.trace import INVALID_SPAN, SpanKind  # noqa: E402
@@ -20,10 +22,12 @@ from litellm.integrations.otel import (  # noqa: E402
     LiteLLM,
     OpenTelemetryV2Config,
 )
-from litellm.integrations.otel.plumbing import context as ctx_mod  # noqa: E402
-from litellm.integrations.otel.plumbing import providers  # noqa: E402
-from litellm.integrations.otel.emitter import SpanEmitter, attribute_budget, span_attribute_limit  # noqa: E402
-from litellm.integrations.otel.emitter import stamp_error  # noqa: E402
+from litellm.integrations.otel.emitter import (  # noqa: E402
+    SpanEmitter,
+    attribute_budget,
+    span_attribute_limit,
+    stamp_error,  # noqa: E402
+)
 from litellm.integrations.otel.mappers import LangfuseMapper  # noqa: E402  # after the opentelemetry importorskip
 from litellm.integrations.otel.mappers.utils import MAX_TOOL_DEFINITION_ATTRS_PER_SPAN  # noqa: E402
 from litellm.integrations.otel.model.payloads import (  # noqa: E402
@@ -33,6 +37,8 @@ from litellm.integrations.otel.model.payloads import (  # noqa: E402
     SpanError,
 )
 from litellm.integrations.otel.model.spans import SPAN_REGISTRY, SpanRole  # noqa: E402
+from litellm.integrations.otel.plumbing import context as ctx_mod  # noqa: E402
+from litellm.integrations.otel.plumbing import providers  # noqa: E402
 
 
 def _payload(**overrides):
@@ -899,19 +905,26 @@ def test_indexed_messages_follow_the_span_limits_of_a_per_request_tracer_overrid
     assert span.attributes["llm.output_messages.0.message.content"] == "reply 0"
 
 
-def _team_conversation_span(monkeypatch, redact, max_span_attributes):
-    monkeypatch.setattr("litellm.redact_user_api_key_info", redact)
-    return _conversation_span(
-        ["genai", "openinference", "langfuse"],
-        _conversation_payload(60),
-        span_limits=SpanLimits(max_span_attributes=max_span_attributes),
+def _team_conversation_span(with_request_metadata: bool, max_span_attributes: int) -> ReadableSpan:
+    cfg = OpenTelemetryV2Config(
+        exporter="in_memory",
+        mapper_names=["genai", "openinference", "langfuse"],
+        capture_message_content="span_only",
     )
+    provider, exporter = _provider_with_limits(SpanLimits(max_span_attributes=max_span_attributes))
+    data = LLMCallSpanData.from_standard_logging_payload(_conversation_payload(60), capture_content=True)
+    SpanEmitter(providers.get_tracer(provider, "litellm-test"), cfg).emit(
+        SpanRole.LLM_CALL,
+        data if with_request_metadata else replace(data, request_metadata=MappingProxyType({})),
+    )
+    (span,) = exporter.get_finished_spans()
+    return span
 
 
-def test_langfuse_identity_sheds_before_any_attribute_the_span_carries_without_it(monkeypatch):
+def test_langfuse_identity_sheds_before_any_attribute_the_span_carries_without_it() -> None:
     """At its attribute limit a span drops the Langfuse identity keys first, then exactly what it drops without them."""
-    plain = _team_conversation_span(monkeypatch, True, SpanLimits.UNSET).attributes
-    full = _team_conversation_span(monkeypatch, False, SpanLimits.UNSET).attributes
+    plain = _team_conversation_span(False, SpanLimits.UNSET).attributes
+    full = _team_conversation_span(True, SpanLimits.UNSET).attributes
     identity_keys = set(full) - set(plain)
     assert identity_keys == {
         "langfuse.observation.metadata",
@@ -920,12 +933,12 @@ def test_langfuse_identity_sheds_before_any_attribute_the_span_carries_without_i
     }
 
     squeezed_limit = len(plain) - 10
-    squeezed_plain = _team_conversation_span(monkeypatch, True, squeezed_limit)
-    squeezed = _team_conversation_span(monkeypatch, False, squeezed_limit)
+    squeezed_plain = _team_conversation_span(False, squeezed_limit)
+    squeezed = _team_conversation_span(True, squeezed_limit)
     assert dict(squeezed.attributes) == dict(squeezed_plain.attributes)
     assert squeezed.dropped_attributes == squeezed_plain.dropped_attributes == 0
 
-    roomy = _team_conversation_span(monkeypatch, False, len(plain) + 2).attributes
+    roomy = _team_conversation_span(True, len(plain) + 2).attributes
     assert {key: roomy.get(key) for key in plain} == dict(plain)
     assert len(set(roomy) & identity_keys) == 2
 
@@ -977,3 +990,83 @@ def test_fully_populated_span_with_every_vocabulary_stays_within_the_attribute_l
     assert a["llm.input_messages.0.message.content"] == "turn 0"
     assert a["llm.input_messages.199.message.content"] == "turn 199"
     assert a["llm.output_messages.0.message.content"] == "reply 0"
+
+
+def test_failed_span_stamps_provider_specific_fields_attribute() -> None:
+    import json
+
+    from litellm.integrations.otel.model.semconv import LiteLLMError
+
+    engine, exporter = _engine()
+    provider_fields = {
+        "innererror": {
+            "code": "ContentFiltered",
+            "content_filter_result": {"jailbreak": {"filtered": True, "detected": True}},
+        }
+    }
+    payload = _payload(
+        status="failure",
+        error_information={
+            "error_code": "400",
+            "error_class": "ContentPolicyViolationError",
+            "error_message": "Filtered by Azure content management policy.",
+            "llm_provider": "azure",
+            "provider_specific_fields": provider_fields,
+        },
+    )
+    data = LLMCallSpanData.from_standard_logging_payload(payload)
+    engine.emit(SpanRole.LLM_CALL, data)
+    (span,) = exporter.get_finished_spans()
+    assert json.loads(str(span.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS])) == provider_fields
+
+    plain_engine, plain_exporter = _engine()
+    plain_payload = _payload(
+        id="call-plain-error",
+        status="failure",
+        error_information={
+            "error_code": "400",
+            "error_class": "BadRequestError",
+            "error_message": "Invalid input.",
+            "llm_provider": "openai",
+        },
+    )
+    plain_engine.emit(SpanRole.LLM_CALL, LLMCallSpanData.from_standard_logging_payload(plain_payload))
+    (plain_span,) = plain_exporter.get_finished_spans()
+    assert LiteLLMError.PROVIDER_SPECIFIC_FIELDS not in plain_span.attributes
+
+
+def test_failed_span_redacts_prompt_bearing_provider_fields_when_content_capture_is_off() -> None:
+    import json
+
+    from litellm.integrations.otel.model.semconv import LiteLLMError
+
+    engine, exporter = _engine()
+    payload = _payload(
+        id="call-content-off",
+        status="failure",
+        error_information={
+            "error_code": "400",
+            "error_class": "ContentPolicyViolationError",
+            "error_message": "Filtered by Azure content management policy.",
+            "llm_provider": "azure",
+            "provider_specific_fields": {
+                "innererror": {"code": "ContentFiltered"},
+                "input": [{"content": "private user prompt"}],
+            },
+        },
+    )
+    engine.emit(SpanRole.LLM_CALL, LLMCallSpanData.from_standard_logging_payload(payload, capture_content=False))
+    (span,) = exporter.get_finished_spans()
+    stored = json.loads(str(span.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
+    assert stored["innererror"] == {"code": "ContentFiltered"}
+    assert stored["input"] == "REDACTED_BY_LITELM"
+
+    from litellm.integrations.otel.plumbing.providers import without_message_content
+
+    mixed_engine, mixed_exporter = _engine()
+    mixed_engine.emit(SpanRole.LLM_CALL, LLMCallSpanData.from_standard_logging_payload(payload, capture_content=True))
+    (mixed_span,) = mixed_exporter.get_finished_spans()
+    stripped = without_message_content(mixed_span)
+    stripped_fields = json.loads(str(stripped.attributes[LiteLLMError.PROVIDER_SPECIFIC_FIELDS]))
+    assert stripped_fields["innererror"] == {"code": "ContentFiltered"}
+    assert stripped_fields["input"] == "REDACTED_BY_LITELM"

@@ -30,7 +30,12 @@ from litellm.constants import (
     BEDROCK_MAX_POLICY_SIZE,
     STS_CREDENTIAL_EXPIRY_SAFETY_MARGIN_SECONDS,
 )
-from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn, get_aws_dns_suffix
+from litellm.litellm_core_utils.aws_partition import (
+    contains_bedrock_arn,
+    get_aws_dns_suffix,
+    get_bedrock_arn_region,
+    get_bedrock_host_region,
+)
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.llms.bedrock.session_identity import resolve_bedrock_session_identity
@@ -44,8 +49,10 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams, AwsSessionTag, BearerPreparedRequest
 
 if TYPE_CHECKING:
+    from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSPreparedRequest
     from botocore.credentials import Credentials
+    from types_boto3_sts.type_defs import AssumeRoleResponseTypeDef
 else:
     Credentials = Any
     AWSPreparedRequest = Any
@@ -62,6 +69,8 @@ _STS_REGION_FROM_ENDPOINT_PATTERN: Final = re.compile(
 )
 
 SIGV4_COMPUTED_HEADERS: Final = frozenset({"authorization", "x-amz-date", "x-amz-security-token", "date"})
+
+_LONG_TERM_ACCESS_KEY_ID_PREFIX: Final = "AKIA"
 
 _AWS_SESSION_TAGS_ADAPTER: Final[TypeAdapter[tuple[AwsSessionTag, ...]]] = TypeAdapter(tuple[AwsSessionTag, ...])
 _AWS_REQUEST_PARAMS: Final = TypeAdapter(Mapping[str, object])
@@ -321,6 +330,20 @@ class BaseAWSLLM(SignsRequestsWithAWS):
     ) -> bool:
         return aws_access_key_id is not None and aws_secret_access_key is not None and aws_region_name is not None
 
+    @staticmethod
+    def _env_session_token_for_key_pair(aws_access_key_id: str | None, aws_secret_access_key: str | None) -> str | None:
+        if aws_access_key_id and aws_access_key_id.startswith(_LONG_TERM_ACCESS_KEY_ID_PREFIX):
+            return None
+        env_access_key_id: Final = os.getenv("AWS_ACCESS_KEY_ID")
+        if not env_access_key_id:
+            return os.getenv("AWS_SESSION_TOKEN")
+        env_secret_access_key: Final = os.getenv("AWS_SECRET_ACCESS_KEY")
+        if aws_access_key_id != env_access_key_id or (
+            env_secret_access_key and aws_secret_access_key != env_secret_access_key
+        ):
+            return None
+        return os.getenv("AWS_SESSION_TOKEN")
+
     @tracer.wrap()
     def get_credentials(
         self,
@@ -345,11 +368,12 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         # os.environ/<VAR> references in the model config are resolved at load time,
         # so any reference still present at this point is caller-supplied input and is
         # left as-is rather than expanded into a process environment variable. Each
-        # unset param falls back to its matching fixed AWS_* ambient env var.
+        # unset param falls back to its matching fixed AWS_* ambient env var, except the
+        # session token, which belongs to the env key pair when one is set and is then
+        # only used beside it.
         (
             aws_access_key_id,
             aws_secret_access_key,
-            aws_session_token,
             aws_region_name,
             aws_session_name,
             aws_profile_name,
@@ -362,7 +386,6 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             for value, env_var in (
                 (aws_access_key_id, "AWS_ACCESS_KEY_ID"),
                 (aws_secret_access_key, "AWS_SECRET_ACCESS_KEY"),
-                (aws_session_token, "AWS_SESSION_TOKEN"),
                 (aws_region_name, "AWS_REGION_NAME"),
                 (aws_session_name, "AWS_SESSION_NAME"),
                 (aws_profile_name, "AWS_PROFILE_NAME"),
@@ -371,6 +394,11 @@ class BaseAWSLLM(SignsRequestsWithAWS):
                 (aws_sts_endpoint, "AWS_STS_ENDPOINT"),
                 (aws_external_id, "AWS_EXTERNAL_ID"),
             )
+        )
+        session_token: Final = (
+            aws_session_token
+            if aws_session_token is not None
+            else self._env_session_token_for_key_pair(aws_access_key_id, aws_secret_access_key)
         )
         identity_tags, identity_name = resolve_bedrock_session_identity(
             litellm_params if aws_role_name and aws_web_identity_token is None else None,
@@ -395,7 +423,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             "aws_session_tags=%s",
             aws_access_key_id is not None,
             aws_secret_access_key is not None,
-            aws_session_token is not None,
+            session_token is not None,
             aws_region_name,
             identity_name,
             aws_profile_name,
@@ -409,7 +437,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         args: Final = {
             "aws_access_key_id": aws_access_key_id,
             "aws_secret_access_key": aws_secret_access_key,
-            "aws_session_token": aws_session_token,
+            "aws_session_token": session_token,
             "aws_region_name": aws_region_name,
             "aws_session_name": identity_name,
             "aws_profile_name": aws_profile_name,
@@ -456,7 +484,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
                 lambda: self._resolve_role_credentials(
                     aws_access_key_id=aws_access_key_id,
                     aws_secret_access_key=aws_secret_access_key,
-                    aws_session_token=aws_session_token,
+                    aws_session_token=session_token,
                     aws_role_name=cast(str, aws_role_name),
                     aws_session_name=identity_name,
                     aws_region_name=aws_region_name,
@@ -474,12 +502,12 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         elif self._is_auth_with_aws_session_token_tuple(
             aws_access_key_id,
             aws_secret_access_key,
-            aws_session_token,
+            aws_session_token if aws_session_token is not None else os.getenv("AWS_SESSION_TOKEN"),
         ):
             credentials, _cache_ttl = self._auth_with_aws_session_token(
                 aws_access_key_id=cast(str, aws_access_key_id),
                 aws_secret_access_key=cast(str, aws_secret_access_key),
-                aws_session_token=cast(str, aws_session_token),
+                aws_session_token=session_token,
             )
             return credentials
         elif self._is_auth_with_access_key_and_secret_key(
@@ -615,13 +643,13 @@ class BaseAWSLLM(SignsRequestsWithAWS):
 
     @staticmethod
     def get_bedrock_model_id(
-        optional_params: dict,
+        optional_params: dict[str, object],
         provider: BEDROCK_INVOKE_PROVIDERS_LITERAL | None,
         model: str,
     ) -> str:
-        model_id = optional_params.pop("model_id", None)
-        if model_id is not None:
-            model_id = BaseAWSLLM.encode_model_id(model_id=model_id)
+        model_id_param: Final = optional_params.pop("model_id", None)
+        if model_id_param is not None:
+            model_id = BaseAWSLLM.encode_model_id(model_id=str(model_id_param))
         else:
             model_id = model
             # Strip LiteLLM routing prefixes (e.g. "bedrock/", "invoke/",
@@ -737,6 +765,13 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         from litellm.llms.bedrock.common_utils import split_bedrock_region_path
 
         return split_bedrock_region_path(model)[0]
+
+    @staticmethod
+    def _get_unpinned_model_id_region(optional_params: Mapping[str, object]) -> str | None:
+        model_id: Final = optional_params.get("model_id")
+        if optional_params.get("aws_region_name") is not None or not isinstance(model_id, str):
+            return None
+        return get_bedrock_arn_region(model_id)
 
     def _get_aws_region_name(
         self,
@@ -1131,7 +1166,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         ssl_verify: bool | str | None = None,
         aws_region_name: str | None = None,
         aws_session_tags: Sequence[AwsSessionTag] | None = None,
-    ) -> dict:
+    ) -> "AssumeRoleResponseTypeDef":
         """Handle cross-account role assumption for IRSA."""
         ensure_optional_import("boto3")
         import boto3
@@ -1197,7 +1232,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         ssl_verify: bool | str | None = None,
         aws_region_name: str | None = None,
         aws_session_tags: Sequence[AwsSessionTag] | None = None,
-    ) -> dict:
+    ) -> "AssumeRoleResponseTypeDef":
         """Handle same-account role assumption for IRSA."""
         ensure_optional_import("boto3")
         import boto3
@@ -1225,7 +1260,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             **_assume_role_params(aws_role_name, aws_session_name, aws_external_id, aws_session_tags)
         )
 
-    def _extract_credentials_and_ttl(self, sts_response: dict) -> tuple[Credentials, int | None]:
+    def _extract_credentials_and_ttl(self, sts_response: "AssumeRoleResponseTypeDef") -> tuple[Credentials, int | None]:
         """Extract credentials and TTL from STS response.
 
         The TTL carries the same safety margin as the non-IRSA assume path, so a cached entry is
@@ -1450,7 +1485,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         self,
         aws_access_key_id: str,
         aws_secret_access_key: str,
-        aws_session_token: str,
+        aws_session_token: str | None,
     ) -> tuple[Credentials, int | None]:
         """
         Authenticate with AWS Session Token
@@ -1521,28 +1556,16 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         aws_region_name: str,
         endpoint_type: Literal["runtime", "agent", "agentcore"] | None = "runtime",
     ) -> tuple[str, str]:
-        env_aws_bedrock_runtime_endpoint: Final = get_secret("AWS_BEDROCK_RUNTIME_ENDPOINT")
-        if api_base is not None:
-            endpoint_url = api_base
-        elif aws_bedrock_runtime_endpoint is not None and isinstance(aws_bedrock_runtime_endpoint, str):
-            endpoint_url = aws_bedrock_runtime_endpoint
-        elif env_aws_bedrock_runtime_endpoint and isinstance(env_aws_bedrock_runtime_endpoint, str):
-            endpoint_url = env_aws_bedrock_runtime_endpoint
-        else:
-            endpoint_url = self._select_default_endpoint_url(
-                endpoint_type=endpoint_type,
-                aws_region_name=aws_region_name,
-            )
-
-        # Determine proxy_endpoint_url
-        if aws_bedrock_runtime_endpoint is not None and isinstance(aws_bedrock_runtime_endpoint, str):
-            proxy_endpoint_url = aws_bedrock_runtime_endpoint
-        elif env_aws_bedrock_runtime_endpoint and isinstance(env_aws_bedrock_runtime_endpoint, str):
-            proxy_endpoint_url = env_aws_bedrock_runtime_endpoint
-        else:
-            proxy_endpoint_url = endpoint_url
-
-        return endpoint_url, proxy_endpoint_url
+        configured_endpoint: Final = (
+            aws_bedrock_runtime_endpoint if isinstance(aws_bedrock_runtime_endpoint, str) else None
+        )
+        runtime_endpoint: Final = configured_endpoint or get_secret_str("AWS_BEDROCK_RUNTIME_ENDPOINT")
+        endpoint_url: Final = (
+            api_base
+            or runtime_endpoint
+            or self._select_default_endpoint_url(endpoint_type=endpoint_type, aws_region_name=aws_region_name)
+        )
+        return endpoint_url, runtime_endpoint or endpoint_url
 
     def _select_default_endpoint_url(
         self,
@@ -1659,7 +1682,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             # Filter headers for AWS signature calculation
             # AWS SigV4 only includes specific headers in signature calculation
             aws_signature_headers: Final = self._filter_headers_for_aws_signature(headers)
-            sigv4: Final = SigV4Auth(credentials, "bedrock", aws_region_name)
+            sigv4: Final = SigV4Auth(credentials, "bedrock", get_bedrock_host_region(endpoint_url) or aws_region_name)
             request = AWSRequest(
                 method="POST",
                 url=endpoint_url,
@@ -1683,7 +1706,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
 
         return prepped
 
-    def _filter_headers_for_aws_signature(self, headers: dict) -> dict:
+    def _filter_headers_for_aws_signature(self, headers: Mapping[str, object]) -> dict[str, object]:
         """
         Filter headers to only include those that AWS SigV4 includes in signature calculation.
         This Fixes forwarded client headers from breaking the signature calculation.
@@ -1721,7 +1744,7 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             "aws-external-anthropic",
         ],
         headers: dict,
-        optional_params: dict,
+        optional_params: dict[str, object],
         request_data: dict,
         api_base: str,
         model: str | None = None,
@@ -1750,14 +1773,16 @@ class BaseAWSLLM(SignsRequestsWithAWS):
         from botocore.credentials import Credentials
 
         auth_params: Final = AwsAuthParams.model_validate(optional_params)
-        aws_region_name: Final = self._get_aws_region_name(optional_params=optional_params, model=model)
+        aws_region_name: Final = get_bedrock_host_region(api_base) or self._get_aws_region_name(
+            optional_params=optional_params, model=model
+        )
         credentials: Final[Credentials] = self.resolve_credentials(
             auth_params,
             aws_region_name,
             _AWS_REQUEST_PARAMS.validate_python(optional_params) if service_name == "bedrock" else None,
         )
 
-        sigv4: Final = SigV4Auth(credentials, service_name, aws_region_name)
+        sigv4: Final = _trimming_only_ascii_whitespace(SigV4Auth)(credentials, service_name, aws_region_name)
         headers = headers or {}
         if not any(header_name.lower() == "content-type" for header_name in headers):
             headers = {"Content-Type": "application/json", **headers}
@@ -1787,6 +1812,20 @@ class BaseAWSLLM(SignsRequestsWithAWS):
             request_headers_dict["Authorization"] = incoming_authorization
 
         return request_headers_dict, request.body
+
+
+_SIGV4_HEADER_WHITESPACE: Final = re.compile(r"[\t\n\v\f\r ]+")
+
+
+@cache
+def _trimming_only_ascii_whitespace(signer: "type[SigV4Auth]") -> "type[SigV4Auth]":
+    class AsciiWhitespaceSigV4Auth(signer):
+        # AWS trims and collapses only ASCII whitespace in a signed header value, while botocore's str.split() also
+        # drops U+0085 and U+00A0, the latin-1 text of bytes inside many UTF-8 letters such as "à" (c3 a0)
+        def _header_value(self, value: str) -> str:
+            return _SIGV4_HEADER_WHITESPACE.sub(" ", value).strip(" ")
+
+    return AsciiWhitespaceSigV4Auth
 
 
 def sign_aws_request(

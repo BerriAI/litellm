@@ -14,8 +14,12 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.litellm_core_utils.reasoning_effort_capability import REASONING_EFFORT_ADVERTISEMENT_ORDER
+from litellm.litellm_core_utils.reasoning_effort_capability import (
+    REASONING_EFFORT_ADVERTISEMENT_ORDER,
+    declared_reasoning_efforts_for_map_key,
+)
 from litellm.router_core import RouterCore
+from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
 from tests.unit.test_router.core.endpoints_helpers import EndpointHost
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, timeout
 
@@ -173,25 +177,24 @@ async def test_cache_responses_turned_on_after_construction_reaches_the_host(
 # --- sync text completion and image generation ----------------------------------------------
 
 
-async def test_sync_text_completion_sends_the_router_num_retries_and_no_routing_fields(
-    make_core: MakeCore, host: EndpointHost
-):
+def _boom() -> litellm.InternalServerError:
+    return litellm.InternalServerError(message="boom", llm_provider="openai", model="d1")
+
+
+async def test_sync_text_completion_retries_up_to_the_router_num_retries(make_core: MakeCore, host: EndpointHost):
+    host.answer("openai/d1", _boom())
     core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=4)
-    core.text_completion(model="g", prompt="p")
-    sent: Final = _sent(host)
-    assert sent["num_retries"] == 4
-    assert "model_info" not in sent
-    assert "litellm_trace_id" not in sent
-    assert sent.get("timeout") is None
-    metadata: Final = _bucket(sent)
-    assert metadata["model_group"] == "g"
-    assert "deployment" not in metadata
+    with pytest.raises(litellm.InternalServerError):
+        core.text_completion(model="g", prompt="p")
+    assert len(host.calls_to("text_completion")) == 5
 
 
 async def test_sync_text_completion_request_num_retries_wins(make_core: MakeCore, host: EndpointHost):
+    host.answer("openai/d1", _boom())
     core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=4)
-    core.text_completion(model="g", prompt="p", num_retries=1)
-    assert _sent(host)["num_retries"] == 1
+    with pytest.raises(litellm.InternalServerError):
+        core.text_completion(model="g", prompt="p", num_retries=1)
+    assert len(host.calls_to("text_completion")) == 2
 
 
 async def test_sync_text_completion_merges_default_metadata_into_request_metadata(
@@ -217,23 +220,32 @@ async def test_sync_text_completion_keeps_the_request_metadata_over_the_default_
     assert _bucket(_sent(host))["requester_metadata"] == {"env": "dev", "region": "us", "team": "t1"}
 
 
-async def test_sync_text_completion_sends_the_model_group_name_not_the_deployment_model(
+async def test_sync_text_completion_sends_the_deployment_model_not_the_model_group_name(
     make_core: MakeCore, host: EndpointHost
 ):
-    """The request's model="g" is spread after the deployment params, so it replaces "openai/d1"."""
     core: Final = make_core(model_list=[deployment("g", "d1", api_base="https://d1.example")])
     core.text_completion(model="g", prompt="p")
     call: Final = host.calls[0]
-    assert (call.model, call.kwargs["api_base"]) == ("g", "https://d1.example")
+    assert (call.model, call.kwargs["api_base"], call.model_group) == ("openai/d1", "https://d1.example", "g")
 
 
-async def test_sync_text_completion_is_not_retried(make_core: MakeCore, host: EndpointHost):
-    host.answer("g", litellm.InternalServerError(message="boom", llm_provider="openai", model="d1"))
+async def test_sync_text_completion_retries_a_failed_deployment(make_core: MakeCore, host: EndpointHost):
+    host.answer("openai/d1", _boom(), None)
     core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=3)
-    with pytest.raises(litellm.InternalServerError):
-        core.text_completion(model="g", prompt="p")
-    assert len(host.calls) == 1
-    assert host.sleeps == []
+    core.text_completion(model="g", prompt="p")
+    assert [call.model for call in host.calls_to("text_completion")] == ["openai/d1", "openai/d1"]
+
+
+async def test_sync_text_completion_falls_back_to_the_next_model_group(make_core: MakeCore, host: EndpointHost):
+    host.answer("openai/d1", _boom())
+    core: Final = make_core(
+        model_list=[deployment("g", "d1"), deployment("backup", "d2")], fallbacks=[{"g": ["backup"]}], num_retries=0
+    )
+    core.text_completion(model="g", prompt="p")
+    assert [(call.model, call.model_group) for call in host.calls_to("text_completion")] == [
+        ("openai/d1", "g"),
+        ("openai/d2", "backup"),
+    ]
 
 
 async def test_sync_image_generation_sends_routing_metadata_without_a_trace_id(make_core: MakeCore, host: EndpointHost):
@@ -488,6 +500,42 @@ async def test_classifier_call_keeps_reasoning_effort_on_a_deployment_with_suppo
     assert _sent(host)["reasoning_effort"] == "low"
 
 
+CHAT_LATEST_DEPLOYMENTS: Final = (
+    ("openai/chat-latest", "chat-latest", {}),
+    ("azure_ai/gpt-chat-latest", "azure_ai/gpt-chat-latest", {"api_base": "https://qa.services.ai.azure.com"}),
+    (
+        "azure_ai/qa-prod-chat",
+        "azure_ai/gpt-chat-latest",
+        {"api_base": "https://qa.services.ai.azure.com", "base_model": "azure_ai/gpt-chat-latest"},
+    ),
+    ("azure/gpt-chat-latest", "azure/gpt-chat-latest", {"api_base": "https://qa.openai.azure.com"}),
+)
+
+
+@pytest.mark.parametrize("level", REASONING_EFFORT_ADVERTISEMENT_ORDER)
+@pytest.mark.parametrize(("model", "row", "params"), CHAT_LATEST_DEPLOYMENTS, ids=[d[0] for d in CHAT_LATEST_DEPLOYMENTS])
+async def test_classifier_call_keeps_only_the_efforts_the_chat_latest_row_lists(
+    make_core: MakeCore, host: EndpointHost, model: str, row: str, params: dict[str, object], level: str
+):
+    declared: Final = declared_reasoning_efforts_for_map_key(row)
+    assert declared
+    core: Final = make_core(model_list=[deployment("g", "d1", model=model, **params)])
+    await core.acompletion(model="g", messages=MESSAGES, reasoning_effort=level, metadata=dict(CLASSIFIER_METADATA))
+    assert _sent(host).get("reasoning_effort") == (level if level in declared else None)
+
+
+async def test_classifier_call_keeps_an_effort_the_deployment_itself_lists(make_core: MakeCore, host: EndpointHost):
+    core: Final = make_core(
+        model_list=[
+            deployment(
+                "g", "d1", model="openai/chat-latest", model_info={"reasoning_effort_levels": list(REASONING_EFFORT_ADVERTISEMENT_ORDER)}
+            )
+        ]
+    )
+    await core.acompletion(model="g", messages=MESSAGES, reasoning_effort={"effort": "low"}, metadata=dict(CLASSIFIER_METADATA))
+    assert _sent(host)["reasoning_effort"] == {"effort": "low"}
+
+
 LEVELED_FOUNDRY_MODEL: Final = "azure_ai/DeepSeek-V4-Flash-0731"
 
 
@@ -726,3 +774,16 @@ async def test_embedding_within_the_deployment_batch_size_is_sent(
     core: Final = make_core(model_list=[deployment("g", "d1", model_info={"max_embedding_batch_size": 2})])
     await core.call(endpoint, {"model": "g", "input": ["a", "b"]})
     assert host.calls[0].kwargs["input"] == ["a", "b"]
+
+
+async def test_sync_text_completion_stream_stays_sync_iterable_and_carries_routing_headers(
+    make_core: MakeCore, host: EndpointHost
+):
+    chunk: Final = litellm.ModelResponseStream(choices=[{"index": 0, "delta": {"content": "part"}}])
+    host.answer("openai/d1", TextCompletionStreamWrapper(completion_stream=iter([chunk]), model="d1"))
+    core: Final = make_core(model_list=[deployment("g", "d1")])
+    stream: Final = core.text_completion(model="g", prompt="p", stream=True)
+    assert isinstance(stream, TextCompletionStreamWrapper)
+    assert [part.choices[0].text for part in stream] == ["part"]
+    hidden: Final = vars(stream)["_hidden_params"]
+    assert (hidden["model_id"], hidden["additional_headers"]["x-litellm-model-group"]) == ("d1", "g")

@@ -6,7 +6,7 @@ import asyncio
 import traceback
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Final
+from typing import Final, Protocol
 
 from typing_extensions import ReadOnly, TypedDict, Unpack
 
@@ -24,6 +24,44 @@ try:
     from opik.api_objects import opik_client
 except Exception:
     opik_client = None
+
+
+class _OpikClient(Protocol):
+    def trace(
+        self,
+        *,
+        id: object,
+        name: object,
+        start_time: datetime,
+        end_time: datetime,
+        input: object,
+        output: object,
+        metadata: object,
+        tags: object,
+        thread_id: object,
+        project_name: object,
+    ) -> object: ...
+
+    def span(
+        self,
+        *,
+        id: object,
+        trace_id: object,
+        parent_span_id: object,
+        name: object,
+        type: object,
+        model: object,
+        start_time: datetime,
+        end_time: datetime,
+        input: object,
+        output: object,
+        metadata: object,
+        tags: object,
+        usage: object,
+        project_name: object,
+        provider: object,
+        total_cost: object,
+    ) -> object: ...
 
 
 def _should_skip_event(kwargs: Mapping[str, object]) -> bool:
@@ -102,7 +140,7 @@ class OpikLogger(CustomBatchLogger):
 
         # Initialize _opik_client attribute
         if opik_client is not None:
-            self._opik_client = opik_client.get_client_cached()
+            self._opik_client: _OpikClient | None = opik_client.get_client_cached()
         else:
             self._opik_client = None
 
@@ -277,15 +315,6 @@ class OpikLogger(CustomBatchLogger):
                 verbose_logger.info("OpikLogger - %s Opik events submitted", len(self.log_queue))
         except Exception as e:
             verbose_logger.exception("OpikLogger failed to send batch - %s", e)
-
-    def _create_opik_headers(self) -> dict[str, str]:
-        headers: Final[dict[str, str]] = {}
-        if self.opik_workspace:
-            headers["Comet-Workspace"] = self.opik_workspace
-
-        if self.opik_api_key:
-            headers["authorization"] = self.opik_api_key
-        return headers
 
     async def async_send_batch(self) -> None:
         verbose_logger.info("Calling async_send_batch")

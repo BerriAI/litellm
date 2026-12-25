@@ -19,6 +19,7 @@ use aws_smithy_runtime_api::client::identity::Identity;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use litellm_auth_types::{AwsParams, AwsSessionTag, ParamSpec};
+use litellm_llms_types::providers::bedrock::is_bedrock_region;
 
 use super::constants::{
     AWS_ACCESS_KEY_ID, AWS_DEFAULT_REGION, AWS_EXTERNAL_ID, AWS_PROFILE_NAME, AWS_REGION,
@@ -32,6 +33,11 @@ use crate::region::{session_region, sts_endpoint_region};
 
 const CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(600);
 const EXPIRY_BUFFER: Duration = Duration::from_secs(60);
+/// How long credentials inside `EXPIRY_BUFFER` are reused before the provider is asked again.
+/// Container providers such as EKS Pod Identity keep serving the same credentials until shortly
+/// before they expire, so asking on every request in that window only adds load.
+const NEAR_EXPIRY_RECHECK: Duration = Duration::from_secs(5);
+const LONG_TERM_ACCESS_KEY_ID_PREFIX: &str = "AKIA";
 
 pub type WebIdentityTokenFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<SecretValue>, litellm_error::Source>> + Send + 'a>>;
@@ -96,11 +102,13 @@ impl Expiry<AwsAuthConfig, Credentials> for CredentialExpiry {
         _: std::time::Instant,
     ) -> Option<Duration> {
         Some(credentials.expiry().map_or(CREDENTIAL_CACHE_TTL, |expiry| {
-            expiry
-                .duration_since(SystemTime::now())
-                .unwrap_or_default()
-                .saturating_sub(EXPIRY_BUFFER)
-                .min(CREDENTIAL_CACHE_TTL)
+            let remaining = expiry.duration_since(SystemTime::now()).unwrap_or_default();
+            match remaining.checked_sub(EXPIRY_BUFFER) {
+                Some(until_buffer) if !until_buffer.is_zero() => {
+                    until_buffer.min(CREDENTIAL_CACHE_TTL)
+                }
+                _ => remaining.min(NEAR_EXPIRY_RECHECK),
+            }
         }))
     }
 }
@@ -227,16 +235,23 @@ pub struct AwsAuthConfig {
 
 impl AwsAuthConfig {
     fn with_environment(self, env_lookup: &(dyn Fn(&str) -> Option<String> + Sync)) -> Self {
+        let access_key_id = self
+            .access_key_id
+            .or_else(|| env_lookup(AWS_ACCESS_KEY_ID).map(SecretValue::new));
+        let secret_access_key = self
+            .secret_access_key
+            .or_else(|| env_lookup(AWS_SECRET_ACCESS_KEY).map(SecretValue::new));
+        let session_token = self.session_token.or_else(|| {
+            env_session_token_for_key_pair(
+                access_key_id.as_ref(),
+                secret_access_key.as_ref(),
+                env_lookup,
+            )
+        });
         Self {
-            access_key_id: self
-                .access_key_id
-                .or_else(|| env_lookup(AWS_ACCESS_KEY_ID).map(SecretValue::new)),
-            secret_access_key: self
-                .secret_access_key
-                .or_else(|| env_lookup(AWS_SECRET_ACCESS_KEY).map(SecretValue::new)),
-            session_token: self
-                .session_token
-                .or_else(|| env_lookup(AWS_SESSION_TOKEN).map(SecretValue::new)),
+            access_key_id,
+            secret_access_key,
+            session_token,
             region_name: self.region_name.or_else(|| env_lookup(AWS_REGION_NAME)),
             session_name: self.session_name.or_else(|| env_lookup(AWS_SESSION_NAME)),
             profile_name: self.profile_name.or_else(|| env_lookup(AWS_PROFILE_NAME)),
@@ -286,7 +301,7 @@ pub enum AwsAuthFlow {
     SessionToken {
         access_key_id: SecretValue,
         secret_access_key: SecretValue,
-        session_token: SecretValue,
+        session_token: Option<SecretValue>,
     },
     StaticKeys {
         access_key_id: SecretValue,
@@ -296,7 +311,14 @@ pub enum AwsAuthFlow {
     DefaultChain,
 }
 
-fn role_identity(arn: &str) -> Option<(&str, &str, &str)> {
+#[derive(Debug, PartialEq, Eq)]
+struct RoleIdentity<'a> {
+    partition: &'a str,
+    account: &'a str,
+    role: &'a str,
+}
+
+fn role_identity(arn: &str) -> Option<RoleIdentity<'_>> {
     let mut parts = arn.splitn(6, ':');
     let ("arn", partition, _, _, account, resource) = (
         parts.next()?,
@@ -313,7 +335,11 @@ fn role_identity(arn: &str) -> Option<(&str, &str, &str)> {
     } else {
         resource.strip_prefix("assumed-role/")?.split('/').next()?
     };
-    Some((partition, account, role))
+    Some(RoleIdentity {
+        partition,
+        account,
+        role,
+    })
 }
 
 fn same_role_arns(target: &str, caller: &str) -> bool {
@@ -328,6 +354,8 @@ pub fn classify_auth(
         .filter(|token_file| !token_file.is_empty())
         .and_then(|token_file| Some((env_lookup(AWS_ROLE_ARN)?, token_file)));
     let (web_identity_role, web_identity_token_file) = web_identity.unzip();
+    let session_token_set =
+        config.session_token.is_some() || env_lookup(AWS_SESSION_TOKEN).is_some();
     let config = config.with_environment(env_lookup);
     let sts_region = config.sts_region(env_lookup);
     if let (Some(token), Some(role), Some(session_name)) = (
@@ -354,15 +382,16 @@ pub fn classify_auth(
     if let Some(name) = config.profile_name {
         return AwsAuthFlow::Profile { name };
     }
-    if let (Some(access_key_id), Some(secret_access_key), Some(session_token)) = (
-        config.access_key_id.clone(),
-        config.secret_access_key.clone(),
-        config.session_token,
-    ) {
+    if session_token_set
+        && let (Some(access_key_id), Some(secret_access_key)) = (
+            config.access_key_id.clone(),
+            config.secret_access_key.clone(),
+        )
+    {
         return AwsAuthFlow::SessionToken {
             access_key_id,
             secret_access_key,
-            session_token,
+            session_token: config.session_token,
         };
     }
     if let (Some(access_key_id), Some(secret_access_key), Some(region_name)) = (
@@ -458,13 +487,19 @@ impl AwsAuthService {
         resolved: &AwsAuthConfig,
         flow: &AwsAuthFlow,
     ) -> Result<Credentials, Error> {
-        let cached = self.cached_credentials(resolved, flow).await?;
+        let (cached, fetched_now) = self.cached_credentials(resolved, flow).await?;
         if fresh(&cached) {
             return Ok(cached);
         }
+        // A cached entry inside the buffer is one the provider handed out no fresher within the
+        // last NEAR_EXPIRY_RECHECK, since that is how long CredentialExpiry keeps it, so asking
+        // again now would only get the same credentials back.
+        if !fetched_now && unexpired(&cached) {
+            return Ok(cached);
+        }
         self.credentials.invalidate(resolved).await;
-        let refetched = self.cached_credentials(resolved, flow).await?;
-        if fresh(&refetched) {
+        let (refetched, _) = self.cached_credentials(resolved, flow).await?;
+        if unexpired(&refetched) {
             return Ok(refetched);
         }
         self.credentials.invalidate(resolved).await;
@@ -475,9 +510,11 @@ impl AwsAuthService {
         &self,
         resolved: &AwsAuthConfig,
         flow: &AwsAuthFlow,
-    ) -> Result<Credentials, Error> {
-        self.credentials
-            .try_get_with(resolved.clone(), async {
+    ) -> Result<(Credentials, bool), Error> {
+        let entry = self
+            .credentials
+            .entry(resolved.clone())
+            .or_try_insert_with(async {
                 let provider = self
                     .providers
                     .try_get_with(
@@ -492,7 +529,9 @@ impl AwsAuthService {
                     .map_err(Error::credentials(flow.credential_flow()))
             })
             .await
-            .map_err(|error| (*error).clone())
+            .map_err(|error| (*error).clone())?;
+        let fetched_now = entry.is_fresh();
+        Ok((entry.into_value(), fetched_now))
     }
 }
 
@@ -522,6 +561,12 @@ fn fresh(credentials: &Credentials) -> bool {
         .is_none_or(|expiry| expiry > SystemTime::now() + EXPIRY_BUFFER)
 }
 
+fn unexpired(credentials: &Credentials) -> bool {
+    credentials
+        .expiry()
+        .is_none_or(|expiry| expiry > SystemTime::now())
+}
+
 impl AwsAuthFlow {
     fn credential_flow(&self) -> CredentialFlow {
         match self {
@@ -548,7 +593,7 @@ async fn build_provider(
         } => Ok(SharedCredentialsProvider::new(Credentials::new(
             access_key_id.expose(),
             secret_access_key.expose(),
-            Some(session_token.expose().to_owned()),
+            session_token.map(|token| token.expose().to_owned()),
             None,
             "litellm-static-session",
         ))),
@@ -736,7 +781,7 @@ struct WebIdentityProvider {
 }
 
 impl WebIdentityProvider {
-    async fn token(&self) -> Result<SecretValue, Error> {
+    async fn resolve_web_identity_token(&self) -> Result<SecretValue, Error> {
         let Some(tokens) = &self.tokens else {
             return Ok(self.token.clone());
         };
@@ -769,7 +814,7 @@ impl ProvideCredentials for WebIdentityProvider {
     {
         aws_credential_types::provider::future::ProvideCredentials::new(async {
             let token = self
-                .token()
+                .resolve_web_identity_token()
                 .await
                 .map_err(CredentialsError::provider_error)?;
             let response = self
@@ -811,7 +856,7 @@ struct IrsaCrossAccount {
 }
 
 impl IrsaCrossAccount {
-    async fn credentials(&self) -> Result<Credentials, CredentialsError> {
+    async fn assume_cross_account_role(&self) -> Result<Credentials, CredentialsError> {
         let session_name = self
             .session_name
             .clone()
@@ -889,7 +934,9 @@ impl ProvideCredentials for IrsaCrossAccount {
     where
         Self: 'a,
     {
-        aws_credential_types::provider::future::ProvideCredentials::new(self.credentials())
+        aws_credential_types::provider::future::ProvideCredentials::new(
+            self.assume_cross_account_role(),
+        )
     }
 }
 
@@ -1088,14 +1135,6 @@ pub fn bedrock_model_id_and_region(model: &str) -> (String, Option<String>) {
     (stripped.to_string(), region)
 }
 
-pub fn is_bedrock_region(value: &str) -> bool {
-    value.len() > 3
-        && value.contains('-')
-        && value
-            .chars()
-            .all(|char| char.is_ascii_alphanumeric() || char == '-')
-}
-
 /// The region a caller configured: `aws_region_name`, then the model's own
 /// region, then the environment. Each service decides what a missing one means.
 pub fn resolve_aws_region(
@@ -1130,7 +1169,7 @@ fn bedrock_region(
         .unwrap_or_else(|| DEFAULT_BEDROCK_REGION.to_string())
 }
 
-fn configured(
+fn lookup_setting(
     params: &AwsParams,
     spec: &ParamSpec,
     env_lookup: &dyn Fn(&str) -> Option<String>,
@@ -1141,16 +1180,54 @@ fn configured(
         .or_else(|| spec.env.iter().find_map(|name| env_lookup(name)))
 }
 
+fn env_session_token_for_key_pair(
+    access_key_id: Option<&SecretValue>,
+    secret_access_key: Option<&SecretValue>,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<SecretValue> {
+    if access_key_id.is_some_and(|key| key.expose().starts_with(LONG_TERM_ACCESS_KEY_ID_PREFIX)) {
+        return None;
+    }
+    let belongs_to_the_pair = env_lookup(AWS_ACCESS_KEY_ID)
+        .filter(|key| !key.is_empty())
+        .is_none_or(|env_access_key_id| {
+            access_key_id.map(SecretValue::expose) == Some(env_access_key_id.as_str())
+                && env_lookup(AWS_SECRET_ACCESS_KEY)
+                    .filter(|secret| !secret.is_empty())
+                    .is_none_or(|env_secret_access_key| {
+                        secret_access_key.map(SecretValue::expose)
+                            == Some(env_secret_access_key.as_str())
+                    })
+        });
+    belongs_to_the_pair
+        .then(|| env_lookup(AWS_SESSION_TOKEN).map(SecretValue::new))
+        .flatten()
+}
+
 pub fn aws_auth_config(
     params: &AwsParams,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> AwsAuthConfig {
-    let secret = |spec: &ParamSpec| configured(params, spec, env_lookup).map(SecretValue::new);
-    let setting = |spec: &ParamSpec| configured(params, spec, env_lookup);
+    let secret = |spec: &ParamSpec| lookup_setting(params, spec, env_lookup).map(SecretValue::new);
+    let setting = |spec: &ParamSpec| lookup_setting(params, spec, env_lookup);
+    let access_key_id = secret(&AwsParams::ACCESS_KEY_ID);
+    let secret_access_key = secret(&AwsParams::SECRET_ACCESS_KEY);
+    let session_token = AwsParams::SESSION_TOKEN
+        .wire
+        .iter()
+        .find_map(|name| params.get(name))
+        .map(SecretValue::new)
+        .or_else(|| {
+            env_session_token_for_key_pair(
+                access_key_id.as_ref(),
+                secret_access_key.as_ref(),
+                env_lookup,
+            )
+        });
     AwsAuthConfig {
-        access_key_id: secret(&AwsParams::ACCESS_KEY_ID),
-        secret_access_key: secret(&AwsParams::SECRET_ACCESS_KEY),
-        session_token: secret(&AwsParams::SESSION_TOKEN),
+        access_key_id,
+        secret_access_key,
+        session_token,
         region_name: setting(&AwsParams::REGION),
         session_name: setting(&AwsParams::SESSION_NAME),
         profile_name: setting(&AwsParams::PROFILE_NAME),
@@ -1878,6 +1955,85 @@ mod tests {
 
     #[rstest::rstest]
     #[tokio::test]
+    async fn near_expiry_credentials_are_used_when_the_refetch_is_no_fresher() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let auth = AwsAuthService::new(Arc::new(CountingLoader {
+            loads: Arc::new(AtomicUsize::new(0)),
+            calls: calls.clone(),
+            short_lifetime: Duration::from_secs(30),
+            short_calls: usize::MAX,
+        }));
+        let config = AwsAuthConfig {
+            access_key_id: Some("identity".into()),
+            ..Default::default()
+        };
+        let credentials = auth
+            .resolve_credentials(config, &no_env)
+            .await
+            .expect("unexpired credentials inside the refresh buffer");
+        assert_eq!(credentials.session_token(), Some("session-1"));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn requests_inside_the_buffer_reuse_a_no_fresher_refetch_instead_of_asking_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let auth = AwsAuthService::new(Arc::new(CountingLoader {
+            loads: Arc::new(AtomicUsize::new(0)),
+            calls: calls.clone(),
+            short_lifetime: Duration::from_secs(30),
+            short_calls: usize::MAX,
+        }));
+        let config = AwsAuthConfig {
+            access_key_id: Some("identity".into()),
+            ..Default::default()
+        };
+        for _ in 0..10 {
+            let credentials = auth
+                .resolve_credentials(config.clone(), &no_env)
+                .await
+                .expect("unexpired credentials inside the refresh buffer");
+            assert_eq!(credentials.session_token(), Some("session-1"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[rstest::rstest]
+    #[case::fresh_until_the_buffer(Some(600), Duration::from_secs(540))]
+    #[case::capped_at_the_cache_ttl(Some(3600), CREDENTIAL_CACHE_TTL)]
+    #[case::inside_the_buffer_rechecked(Some(30), NEAR_EXPIRY_RECHECK)]
+    #[case::expiring_before_the_recheck(Some(3), Duration::from_secs(3))]
+    #[case::already_expired(Some(0), Duration::ZERO)]
+    #[case::no_expiry(None, CREDENTIAL_CACHE_TTL)]
+    fn credentials_are_cached_until_the_buffer_and_rechecked_inside_it(
+        #[case] remaining_seconds: Option<u64>,
+        #[case] expected: Duration,
+    ) {
+        let credentials = Credentials::new(
+            "ak",
+            "sk",
+            None,
+            remaining_seconds.map(|seconds| SystemTime::now() + Duration::from_secs(seconds)),
+            "test",
+        );
+        let ttl = CredentialExpiry
+            .expire_after_create(
+                &AwsAuthConfig::default(),
+                &credentials,
+                std::time::Instant::now(),
+            )
+            .expect("a TTL");
+        assert!(
+            ttl <= expected && expected - ttl < Duration::from_secs(1),
+            "{ttl:?} vs {expected:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
     async fn concurrent_calls_share_acquisition_and_distinct_identities_stay_isolated() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let loads = Arc::new(AtomicUsize::new(0));
@@ -1926,7 +2082,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::session(AwsAuthFlow::SessionToken { access_key_id: "credential-value".into(), secret_access_key: "credential-value".into(), session_token: "credential-value".into() })]
+    #[case::session(AwsAuthFlow::SessionToken { access_key_id: "credential-value".into(), secret_access_key: "credential-value".into(), session_token: Some("credential-value".into()) })]
     #[case::static_keys(AwsAuthFlow::StaticKeys { access_key_id: "credential-value".into(), secret_access_key: "credential-value".into(), region_name: "region".into() })]
     #[case::web_identity(AwsAuthFlow::WebIdentity { token: "credential-value".into(), role: "role".into(), session_name: "session".into(), sts_region: None })]
     fn auth_flow_debug_never_discloses_credentials(#[case] flow: AwsAuthFlow) {
@@ -2124,6 +2280,7 @@ mod tests {
     struct StsRequest {
         host: String,
         authorization: Option<String>,
+        security_token: Option<String>,
         form: std::collections::BTreeMap<String, String>,
     }
 
@@ -2196,6 +2353,10 @@ mod tests {
                     .unwrap()
                     .to_string(),
                 authorization: request.headers().get("authorization").map(str::to_string),
+                security_token: request
+                    .headers()
+                    .get("x-amz-security-token")
+                    .map(str::to_string),
                 form: url::form_urlencoded::parse(request.body().bytes().unwrap_or_default())
                     .into_owned()
                     .collect(),
@@ -2334,6 +2495,55 @@ mod tests {
             ],
             ["cost", "42", "team", "genai"]
         );
+    }
+
+    const TEMPORARY_ENVIRONMENT_CREDENTIALS: &[(&str, &str)] = &[
+        (AWS_ACCESS_KEY_ID, "ambient-access"),
+        (AWS_SECRET_ACCESS_KEY, "ambient-secret"),
+        (AWS_SESSION_TOKEN, "ambient-token"),
+    ];
+
+    #[rstest::rstest]
+    #[case::params_keys(Some(("source-access", "source-secret")), "source-access", None)]
+    #[case::params_keys_naming_the_environment_pair(
+        Some(("ambient-access", "ambient-secret")),
+        "ambient-access",
+        Some("ambient-token")
+    )]
+    #[case::environment_keys(None, "ambient-access", Some("ambient-token"))]
+    #[tokio::test]
+    async fn a_role_source_signs_assume_role_with_only_the_session_token_of_its_keys(
+        #[case] keys: Option<(&str, &str)>,
+        #[case] signing_key: &str,
+        #[case] expected_session_token: Option<&str>,
+    ) {
+        let sts = Sts::default();
+        let environment = lookup(TEMPORARY_ENVIRONMENT_CREDENTIALS);
+        let params = AwsParams {
+            aws_access_key_id: keys.map(|(key, _)| key.to_string()),
+            aws_secret_access_key: keys.map(|(_, secret)| secret.to_string()),
+            aws_role_name: Some(TARGET_ROLE.into()),
+            ..AwsParams::default()
+        };
+
+        AwsCredentialSource::from_params(&params, &environment)
+            .resolve(
+                &sts_service(&sts, None),
+                "us-east-1",
+                BEDROCK_SERVICE,
+                &environment,
+            )
+            .await
+            .unwrap();
+
+        let [request] = sts.sent().try_into().unwrap();
+        assert!(
+            request
+                .authorization
+                .unwrap()
+                .contains(&format!("Credential={signing_key}/"))
+        );
+        assert_eq!(request.security_token.as_deref(), expected_session_token);
     }
 
     #[rstest::rstest]
@@ -2716,10 +2926,45 @@ mod tests {
         &[],
         AwsAuthFlow::StaticKeys { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), region_name: "eu-central-1".into() }
     )]
-    #[case::keys_pick_up_an_ambient_session_token(
+    #[case::keys_pick_up_the_session_token_the_environment_holds_alone(
         params_keys(AwsParams::default()),
         &[(AWS_SESSION_TOKEN, "ambient-token")],
-        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: "ambient-token".into() }
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("ambient-token".into()) }
+    )]
+    #[case::keys_beside_a_blank_environment_key_id_pick_up_its_session_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, ""), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("ambient-token".into()) }
+    )]
+    #[case::keys_beside_environment_temporary_credentials_sign_without_their_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "ambient-access"), (AWS_SECRET_ACCESS_KEY, "ambient-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: None }
+    )]
+    #[case::keys_naming_the_environment_pair_keep_its_session_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "params-access"), (AWS_SECRET_ACCESS_KEY, "params-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("ambient-token".into()) }
+    )]
+    #[case::keys_naming_the_environment_key_with_another_secret_sign_without_its_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "params-access"), (AWS_SECRET_ACCESS_KEY, "ambient-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: None }
+    )]
+    #[case::keys_naming_the_environment_key_whose_secret_lives_elsewhere_keep_its_session_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "params-access"), (AWS_SECRET_ACCESS_KEY, ""), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("ambient-token".into()) }
+    )]
+    #[case::keys_beside_another_environment_key_with_no_secret_sign_without_its_token(
+        params_keys(AwsParams::default()),
+        &[(AWS_ACCESS_KEY_ID, "ambient-access"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: None }
+    )]
+    #[case::keys_with_their_own_session_token_keep_it(
+        params_keys(AwsParams { aws_session_token: Some("params-token".into()), ..AwsParams::default() }),
+        &[(AWS_ACCESS_KEY_ID, "ambient-access"), (AWS_SECRET_ACCESS_KEY, "ambient-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "params-access".into(), secret_access_key: "params-secret".into(), session_token: Some("params-token".into()) }
     )]
     #[case::keys_with_a_role_assume_it(
         params_keys(AwsParams { aws_role_name: Some(TARGET_ROLE.into()), ..AwsParams::default() }),
@@ -2757,6 +3002,30 @@ mod tests {
             Some("params-access")
         );
         assert_eq!(config.region_name.as_deref(), Some("eu-central-1"));
+    }
+
+    #[rstest::rstest]
+    #[case::params_keys_beside_an_environment_token_alone(
+        AwsParams { aws_access_key_id: Some("AKIAPARAMS".into()), aws_secret_access_key: Some("params-secret".into()), ..AwsParams::default() },
+        &[(AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "AKIAPARAMS".into(), secret_access_key: "params-secret".into(), session_token: None }
+    )]
+    #[case::environment_keys_beside_a_stray_token(
+        AwsParams::default(),
+        &[(AWS_ACCESS_KEY_ID, "AKIAAMBIENT"), (AWS_SECRET_ACCESS_KEY, "ambient-secret"), (AWS_SESSION_TOKEN, "ambient-token")],
+        AwsAuthFlow::SessionToken { access_key_id: "AKIAAMBIENT".into(), secret_access_key: "ambient-secret".into(), session_token: None }
+    )]
+    fn long_term_keys_sign_without_a_session_token(
+        #[case] params: AwsParams,
+        #[case] environment: &'static [(&'static str, &'static str)],
+        #[case] expected: AwsAuthFlow,
+    ) {
+        let (_, flow) = recorded_flow(
+            AwsCredentialSource::from_params(&params, &no_env),
+            environment,
+        );
+
+        assert_eq!(flow, expected);
     }
 
     #[rstest::rstest]
