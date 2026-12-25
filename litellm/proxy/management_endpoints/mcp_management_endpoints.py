@@ -40,6 +40,7 @@ from urllib.parse import urlparse
 
 from fastapi import (
     APIRouter,
+    Body,
     Depends,
     Form,
     Header,
@@ -82,7 +83,7 @@ from litellm.proxy.management_helpers.audit_logs import (
     get_audit_log_changed_by,
     is_audit_logging_enabled,
 )
-from litellm.proxy.mcp_server.role_toolsets import check_role_toolset
+from litellm.proxy.mcp_server.role_toolsets import check_role_toolset, servers_open_to_roles
 from litellm.proxy.mcp_server.role_view import server_shown, servers_shown, submission_shown
 from litellm.proxy.mcp_server.role_writes import (
     check_role_adds,
@@ -4093,6 +4094,36 @@ if MCP_AVAILABLE:
         if not granted:
             return []
         return await list_mcp_toolsets(prisma_client, toolset_ids=sorted(granted))
+
+    # A picker asks about every server it lists at once, and no deployment lists more than this.
+    _MOST_SERVERS_ASKED_ABOUT: Final = 10_000
+
+    @role_route(Permission.MCP_TOOLSET_WRITE)
+    @management_endpoint_wrapper
+    async def fetch_toolset_addable_servers(
+        server_ids: Annotated[list[str], Body(embed=True, max_length=_MOST_SERVERS_ASKED_ABOUT)],
+        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    ) -> Mapping[str, Sequence[str]]:
+        """Which of the named servers a role may add a tool of. A toolset picker asks this about the servers it
+        lists, so it offers no tool that saving would refuse. A proxy admin may add any of them."""
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        if not may(user_api_key_dict, Permission.MCP_TOOLSET_WRITE):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "Only a role that changes MCP toolsets may ask which servers it can add."},
+            )
+        if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            return {"server_ids": server_ids}
+        return {"server_ids": await servers_open_to_roles(prisma_client, server_ids)}
+
+    router.add_api_route(
+        "/toolset/addable_servers",
+        fetch_toolset_addable_servers,
+        methods=["POST"],
+        description="Which of the named MCP servers a role may add a tool of to a toolset",
+        dependencies=[Depends(user_api_key_auth)],
+        route_class_override=RolesGatedRoute,
+    )
 
     @router.get(
         "/toolset/{toolset_id}",
