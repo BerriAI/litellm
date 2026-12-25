@@ -4101,7 +4101,7 @@ if MCP_AVAILABLE:
     @role_route(Permission.MCP_TOOLSET_WRITE)
     @management_endpoint_wrapper
     async def fetch_toolset_addable_servers(
-        server_ids: Annotated[list[str], Body(embed=True, max_length=_MOST_SERVERS_ASKED_ABOUT)],
+        server_ids: Annotated[tuple[str, ...], Body(embed=True, max_length=_MOST_SERVERS_ASKED_ABOUT)],
         user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     ) -> Mapping[str, Sequence[str]]:
         """Which of the named servers a role may add a tool of. A toolset picker asks this about the servers it
