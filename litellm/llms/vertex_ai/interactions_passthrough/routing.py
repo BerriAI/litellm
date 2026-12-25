@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Final, TypeAlias
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, without
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.vertex_ai.common_utils import get_vertex_interaction_id_from_url
 from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec, InvalidInteractionId
@@ -16,6 +16,19 @@ if TYPE_CHECKING:
     from litellm.router import Router
 
 InteractionBody: TypeAlias = Mapping[str, object]
+
+
+def _with_vertex_output_cap(body: InteractionBody) -> InteractionBody:
+    cap: Final = body.get("max_tokens")
+    if type(cap) is not int:
+        return body
+    config: Final = as_str_mapping(body.get("generation_config", {}))
+    if config is None:
+        return body
+    requested: Final = config.get("max_output_tokens", cap)
+    if type(requested) is not int:
+        return body
+    return {**without(body, "max_tokens"), "generation_config": {**config, "max_output_tokens": min(requested, cap)}}
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,11 +46,12 @@ class InteractionRoute:
         return not self.pinned or (project in (None, self.project) and location in (None, self.location))
 
     def upstream_body(self, body: InteractionBody | None) -> InteractionBody | None:
-        if self.upstream_model is None or self.body is None or body is None:
+        if self.body is None or body is None:
             return body
-        if body.get("model") != self.body.get("model"):
-            return body
-        return {**body, "model": self.upstream_model}
+        payload: Final = _with_vertex_output_cap(body) if "max_tokens" not in self.body else body
+        if self.upstream_model is None or body.get("model") != self.body.get("model"):
+            return payload
+        return {**payload, "model": self.upstream_model}
 
 
 @dataclass(frozen=True, slots=True)
