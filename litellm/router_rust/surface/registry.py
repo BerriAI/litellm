@@ -498,12 +498,15 @@ def _is_token_priced(model_info: Mapping[str, object]) -> bool:
 def _discounts_another_cache_price(
     field: str, prices: Mapping[str, object], backend_entry: Mapping[str, object]
 ) -> bool:
-    real_time: Final = field.removesuffix("_batches")
     return (
         field.startswith("cache_")
         and field.endswith("_batches")
-        and prices.get(real_time) != backend_entry.get(real_time)
+        and _differs_from_the_cost_map(field.removesuffix("_batches"), prices, backend_entry)
     )
+
+
+def _differs_from_the_cost_map(field: str, prices: Mapping[str, object], backend_entry: Mapping[str, object]) -> bool:
+    return rate_value(prices.get(field)) != rate_value(backend_entry.get(field))
 
 
 def _halves_a_replaced_cache_price(
@@ -533,6 +536,19 @@ def _sets_a_family_batch_rate(field: str, entry: Mapping[str, object]) -> bool:
     return any(entry.get(f"{price}_batches") is not None for price in _batch_rate_ancestors(field))
 
 
+def family_batch_rate_field(field: str, entry: Mapping[str, object]) -> str | None:
+    if not _is_batchable_cache_price(field):
+        return None
+    return next(
+        (
+            f"{price}_batches"
+            for price in _batch_rate_ancestors(field)
+            if rate_value(entry.get(f"{price}_batches")) is not None
+        ),
+        None,
+    )
+
+
 def _yields_to_a_family_batch_rate(field: str, entry: Mapping[str, object]) -> bool:
     price: Final = field.removesuffix("_batches")
     return price != field and _is_batchable_cache_price(price) and _sets_a_family_batch_rate(price, entry)
@@ -549,8 +565,11 @@ def _takes_its_own_batch_rate(field: str, rates: Mapping[str, object], entry: Ma
 def _is_own_cache_price_without_batch_rate(
     field: str, rates: Mapping[str, object], entry: Mapping[str, object], backend_entry: Mapping[str, object]
 ) -> bool:
-    own: Final = entry.get(field)
-    return own is not None and own != backend_entry.get(field) and _takes_its_own_batch_rate(field, rates, entry)
+    return (
+        entry.get(field) is not None
+        and _differs_from_the_cost_map(field, entry, backend_entry)
+        and _takes_its_own_batch_rate(field, rates, entry)
+    )
 
 
 def _bills_the_batch_rate_of_another_price(
@@ -600,7 +619,12 @@ def _with_own_cache_batch_rates(
         if (rate := rate_value(value)) is not None
         and _is_own_cache_price_without_batch_rate(field, kept, entry, backend_entry)
     }
-    rates: Final = {**kept, **own_batch_rates}
+    family_batch_rates: Final = {
+        f"{field}_batches": rate_value(entry.get(source))
+        for field in prices
+        if entry.get(f"{field}_batches") is None and (source := family_batch_rate_field(field, entry)) is not None
+    }
+    rates: Final = {**kept, **own_batch_rates, **family_batch_rates}
     return {
         **rates,
         **{

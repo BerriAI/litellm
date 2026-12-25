@@ -2646,9 +2646,11 @@ def test_batch_bills_a_cost_map_cache_price_beside_an_own_input_price_at_the_bat
         del router
 
 
+_FLAT_WRITE_BATCH: Final = "cache_creation_input_token_cost_batches"
+
 
 @pytest.mark.parametrize(
-    ("backend_model", "provider", "own_prices", "ttl_field", "prompt_tokens"),
+    ("backend_model", "provider", "own_prices", "ttl_field", "prompt_tokens", "write_batch_field"),
     [
         pytest.param(
             "openai/gpt-5.6",
@@ -2656,17 +2658,57 @@ def test_batch_bills_a_cost_map_cache_price_beside_an_own_input_price_at_the_bat
             {"input_cost_per_token_batches": _CUSTOM_INPUT_RATE / 10},
             "ephemeral_12h_input_tokens",
             20000,
+            _FLAT_WRITE_BATCH,
             id="12-hour-writes-beside-an-own-input-batch-price",
         ),
-        pytest.param("openai/gpt-5.6", "openai", {}, "ephemeral_12h_input_tokens", 20000, id="12-hour-writes"),
         pytest.param(
-            "openai/gpt-5.6", "openai", {}, "ephemeral_12h_input_tokens", 280000, id="long-context-12-hour-writes"
+            "openai/gpt-5.6", "openai", {}, "ephemeral_12h_input_tokens", 20000, _FLAT_WRITE_BATCH, id="12-hour-writes"
         ),
-        pytest.param("anthropic/claude-opus-5-6", "anthropic", {}, "ephemeral_1h_input_tokens", 20000, id="1-hour-writes"),
+        pytest.param(
+            "openai/gpt-5.6",
+            "openai",
+            {},
+            "ephemeral_12h_input_tokens",
+            280000,
+            _FLAT_WRITE_BATCH,
+            id="long-context-12-hour-writes",
+        ),
+        pytest.param(
+            "anthropic/claude-opus-5-6",
+            "anthropic",
+            {},
+            "ephemeral_1h_input_tokens",
+            20000,
+            _FLAT_WRITE_BATCH,
+            id="1-hour-writes",
+        ),
+        pytest.param(
+            "openai/gpt-6.3-astra",
+            "openai",
+            {},
+            "ephemeral_12h_input_tokens",
+            300000,
+            "cache_creation_input_token_cost_above_272k_tokens_batches",
+            id="long-context-12-hour-writes-beside-an-own-long-context-write-batch-price",
+        ),
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            "anthropic",
+            {},
+            "ephemeral_1h_input_tokens",
+            150000,
+            "cache_creation_input_token_cost_above_100k_tokens_batches",
+            id="long-context-1-hour-writes-beside-an-own-long-context-write-batch-price",
+        ),
     ],
 )
 def test_batch_bills_every_cache_write_beside_an_own_input_price_at_the_write_batch_rate_the_deployment_sets(
-    backend_model: str, provider: str, own_prices: Mapping[str, float], ttl_field: str, prompt_tokens: int
+    backend_model: str,
+    provider: str,
+    own_prices: Mapping[str, float],
+    ttl_field: str,
+    prompt_tokens: int,
+    write_batch_field: str,
 ) -> None:
     from litellm import Router
     from litellm.cost.batch.calculator import batch_cost_calculator
@@ -2687,7 +2729,7 @@ def test_batch_bills_every_cache_write_beside_an_own_input_price_at_the_write_ba
                     "model": backend_model,
                     "api_key": "unused",
                     "input_cost_per_token": _CUSTOM_INPUT_RATE,
-                    "cache_creation_input_token_cost_batches": write_batch_rate,
+                    write_batch_field: write_batch_rate,
                     **own_prices,
                 },
                 "model_info": {"id": deployment_id},
@@ -2757,6 +2799,56 @@ def test_batch_bills_a_long_context_cache_price_written_as_text_under_model_info
     finally:
         _restore_model_cost_entries(original_entries)
         del router
+
+
+def test_batch_bills_a_long_context_cache_price_written_as_text_equal_to_the_cost_map_like_the_same_number() -> None:
+    from litellm import Router
+    from litellm.cost.batch.calculator import batch_cost_calculator
+    from litellm.litellm_core_utils.litellm_logging import batch_pricing_model_info
+    from litellm.types.utils import PromptTokensDetailsWrapper, Usage
+
+    backend_model: Final = "xai/grok-4.7"
+    field: Final = "cache_read_input_token_cost_above_200k_tokens"
+    prompt_tokens: Final = 250000
+    original_entries: Final = _snapshot_model_cost_entries(
+        ["grok-4.7", backend_model, "batch-cache-price-as-text", "batch-cache-price-as-number"]
+    )
+    cost_map_price: Final = litellm.model_cost[backend_model][field]
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": deployment_id,
+                "litellm_params": {"model": backend_model, "api_key": "unused", "input_cost_per_token": _CUSTOM_INPUT_RATE},
+                "model_info": {"id": deployment_id, field: price},
+            }
+            for deployment_id, price in (
+                ("batch-cache-price-as-text", str(cost_map_price)),
+                ("batch-cache-price-as-number", cost_map_price),
+            )
+        ]
+    )
+    usage: Final = Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=0,
+        total_tokens=prompt_tokens,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=prompt_tokens - 1000),
+    )
+
+    try:
+        text_cost, number_cost = (
+            batch_cost_calculator(
+                usage,
+                model=backend_model,
+                custom_llm_provider="xai",
+                model_info=batch_pricing_model_info(model_id=deployment_id, deployment_model=backend_model),
+            )[0]
+            for deployment_id in ("batch-cache-price-as-text", "batch-cache-price-as-number")
+        )
+        assert text_cost == pytest.approx(number_cost)
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
 
 def test_batch_bills_a_cache_write_price_beside_a_custom_input_price_at_half_that_price() -> None:
     from litellm import Router

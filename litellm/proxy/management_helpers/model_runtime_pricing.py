@@ -21,7 +21,7 @@ from litellm.cost.shared.response_costs import provider_stated_cost_is_overridde
 from litellm.litellm_core_utils.litellm_logging import router_pricing_provider, use_custom_pricing_for_model
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import ModelServer, deployment_server
 from litellm.litellm_core_utils.ptu_pricing import declares_ptu, is_ptu_cost_attribution_enabled, ptu_terms
-from litellm.router_rust.surface.registry import cost_map_backend_model
+from litellm.router_rust.surface.registry import cost_map_backend_model, family_batch_rate_field
 from litellm.types.utils import DEPLOYMENT_SCOPED_PRICING_FIELDS, CallTypes, is_server_derived_pricing_key
 from litellm.utils import get_base_model_from_metadata, get_catalog_model_info
 
@@ -113,6 +113,13 @@ def _source_field(
     if field in batch_rates:
         return batch_rates[field].discounted_field
     real_time: Final = field.removesuffix("_batches")
+    family: Final = (
+        family_batch_rate_field(real_time, {**params, **model_info})
+        if real_time != field and _price_source(field, params, model_info) == "cost_map"
+        else None
+    )
+    if family is not None:
+        return family
     derived_at_registration: Final = (
         real_time != field
         and published is not None

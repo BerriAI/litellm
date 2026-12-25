@@ -63,6 +63,20 @@ def catalog(monkeypatch: pytest.MonkeyPatch):
             "input_cost_per_token": OTHER_INPUT,
             "output_cost_per_token": OTHER_OUTPUT,
         },
+        "acme-ttl": {
+            "litellm_provider": "openai",
+            "mode": "chat",
+            "input_cost_per_token": CATALOG_INPUT,
+            "output_cost_per_token": CATALOG_OUTPUT,
+            "cache_creation_input_token_cost": CATALOG_INPUT,
+            "cache_creation_input_token_cost_batches": CATALOG_INPUT / 2,
+            "cache_creation_input_token_cost_above_272k_tokens": CATALOG_INPUT * 2,
+            "cache_creation_input_token_cost_above_272k_tokens_batches": CATALOG_INPUT,
+            "cache_creation_input_token_cost_above_12hr": CATALOG_INPUT * 2,
+            "cache_creation_input_token_cost_above_12hr_batches": CATALOG_INPUT,
+            "cache_creation_input_token_cost_above_12hr_above_272k_tokens": CATALOG_INPUT * 4,
+            "cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches": CATALOG_INPUT * 2,
+        },
     }
     previous: Final = litellm.model_cost
     monkeypatch.setattr(litellm, "model_cost", {**copy.deepcopy(litellm.model_cost), **rows})
@@ -363,7 +377,6 @@ def test_a_batch_rate_the_row_sets_is_listed_as_set(catalog: None) -> None:
     assert batch["output_cost_per_token_batches"] == (0.001, "litellm_params")
 
 
-
 @pytest.mark.parametrize(
     ("field", "price", "location"),
     [
@@ -382,6 +395,34 @@ def test_the_batch_rate_of_a_cache_price_the_row_sets_is_listed_as_coming_from_t
     )
 
     assert _batch_sources(row)[f"{field}_batches"] == (pytest.approx(price / 2), location)
+
+
+@pytest.mark.parametrize(
+    ("family_batch_field", "listed_field"),
+    [
+        pytest.param(
+            "cache_creation_input_token_cost_batches",
+            "cache_creation_input_token_cost_above_12hr_batches",
+            id="12-hour-writes-under-a-write-batch-rate",
+        ),
+        pytest.param(
+            "cache_creation_input_token_cost_above_272k_tokens_batches",
+            "cache_creation_input_token_cost_above_12hr_above_272k_tokens_batches",
+            id="long-context-12-hour-writes-under-a-long-context-write-batch-rate",
+        ),
+    ],
+)
+def test_a_cache_price_variant_lists_the_family_batch_rate_the_row_sets_as_coming_from_it(
+    catalog: None, family_batch_field: str, listed_field: str
+) -> None:
+    row: Final = _listed(
+        {"input_cost_per_token": 0.001, family_batch_field: 0.0003},
+        {"id": f"rp-family-{family_batch_field}"},
+        model="openai/acme-ttl",
+    )
+
+    assert _batch_sources(row)[listed_field] == (pytest.approx(0.0003), "litellm_params")
+
 
 def test_a_deployment_with_its_own_price_is_custom_priced_even_when_that_price_resolves_no_billing_row(
     catalog: None,
