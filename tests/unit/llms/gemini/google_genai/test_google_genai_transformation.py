@@ -359,3 +359,17 @@ def test_normalize_response_schema_sends_a_callers_response_json_schema_as_is() 
     GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-2.5-flash")
 
     assert config_dict == {"responseJsonSchema": _REQUIRED_NAME_IN_BRANCHES}
+
+
+def test_normalize_response_schema_declares_required_names_from_google_genai_any_of_branches() -> None:
+    sdk_schema: Final = {
+        "type": "OBJECT",
+        "any_of": [{"properties": {"name": {"enum": ["People"]}}}, {"properties": {"name": {"enum": ["Email"]}}}],
+        "required": ["name"],
+    }
+    config_dict: Final = {"response_schema": sdk_schema}
+
+    GoogleGenAIConfig._normalize_response_schema(config_dict, "gemini-2.5-flash")
+
+    assert config_dict["response_json_schema"]["properties"] == {"name": {"enum": ["People", "Email"]}}
+

@@ -4685,6 +4685,43 @@ def test_build_json_schema_declares_a_name_when_branches_take_every_type_the_nod
     assert build_json_schema(schema, pin_consts=False)["properties"] == {"tag": {"enum": ["a", "b"], "type": "string"}}
 
 
+def test_build_json_schema_reads_the_google_genai_sdk_any_of_as_alternatives() -> None:
+    schema: Final = {
+        "type": "OBJECT",
+        "any_of": [{"properties": {"name": {"enum": ["People"]}}}, {"properties": {"name": {"enum": ["Email"]}}}],
+        "required": ["name"],
+    }
+
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People", "Email"]}}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        pytest.param(
+            {
+                "properties": {"x": {"properties": {"name": {"const": "a"}}}},
+                "anyOf": [{"$ref": "#/properties/x", "properties": {"name": {"type": "string"}}}],
+                "required": ["name"],
+            },
+            id="ref-into-properties",
+        ),
+        pytest.param(
+            {
+                "$defs": {"Base": {"allOf": [{"properties": {"name": {"const": "a"}}}]}},
+                "anyOf": [{"$ref": "#/$defs/Base/allOf/0", "properties": {"name": {"type": "string"}}}],
+                "required": ["name"],
+            },
+            id="ref-below-a-definition",
+        ),
+    ],
+)
+def test_build_json_schema_leaves_a_node_whose_branch_points_where_the_copy_cannot_follow_as_sent(
+    schema: dict[str, JsonValue],
+) -> None:
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
 def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:
     schema: Final = {
         "anyOf": [{**branch, "required": ["name"]} for branch in _NAME_BRANCHES],

@@ -17,9 +17,10 @@ _MAX_JSON_SCHEMA_HOISTS_PER_PATH: Final = 6
 _GEMINI_MAX_JSON_SCHEMA_DEPTH: Final = 48
 _MAX_JSON_SCHEMA_REWRITE_DEPTH: Final = min(DEFAULT_MAX_RECURSE_DEPTH, _GEMINI_MAX_JSON_SCHEMA_DEPTH)
 _DEFINITIONS_KEYWORDS: Final = frozenset({"$defs", "definitions"})
-_BRANCH_KEYWORDS: Final = frozenset({"anyOf", "oneOf", "allOf"})
+_ALTERNATIVES_KEYWORDS: Final = ("anyOf", "any_of", "oneOf")
+_BRANCH_KEYWORDS: Final = frozenset({*_ALTERNATIVES_KEYWORDS, "allOf"})
 _SUBSCHEMA_MAP_KEYWORDS: Final = frozenset({"properties"}) | _DEFINITIONS_KEYWORDS
-_SUBSCHEMA_LIST_KEYWORDS: Final = frozenset({"anyOf", "oneOf", "allOf", "prefixItems", "items"})
+_SUBSCHEMA_LIST_KEYWORDS: Final = _BRANCH_KEYWORDS | {"prefixItems", "items"}
 _SUBSCHEMA_KEYWORDS: Final = frozenset({"items", "additionalProperties"})
 _JSON_SCHEMA_IDENTIFIER_KEYWORDS: Final = frozenset({"$id", "$anchor"})
 _BRANCH_KEYWORDS_THE_COPY_KEEPS: Final = frozenset(
@@ -30,6 +31,7 @@ _BRANCH_KEYWORDS_THE_COPY_KEEPS: Final = frozenset(
         "additionalProperties",
         "allOf",
         "anyOf",
+        "any_of",
         "default",
         "definitions",
         "deprecated",
@@ -39,6 +41,7 @@ _BRANCH_KEYWORDS_THE_COPY_KEEPS: Final = frozenset(
         "oneOf",
         "properties",
         "propertyOrdering",
+        "property_ordering",
         "readOnly",
         "required",
         "title",
@@ -133,14 +136,14 @@ def _excludes_objects(schema: Mapping[str, JsonValue]) -> bool:
 
 def _branch_group_count(schema: Mapping[str, JsonValue]) -> int:
     all_of: Final = schema.get("allOf")
-    alternative_lists: Final = sum(isinstance(schema.get(keyword), list) for keyword in ("anyOf", "oneOf"))
+    alternative_lists: Final = sum(isinstance(schema.get(keyword), list) for keyword in _ALTERNATIVES_KEYWORDS)
     return alternative_lists + (len(all_of) if isinstance(all_of, list) else 0) + isinstance(schema.get("$ref"), str)
 
 
 def _json_schema_branch_entries(schema: Mapping[str, JsonValue]) -> Iterator[tuple[str, JsonValue]]:
     alternatives: Final = (
         zip(repeat(keyword), entries)
-        for keyword in ("anyOf", "oneOf")
+        for keyword in _ALTERNATIVES_KEYWORDS
         if isinstance(entries := schema.get(keyword), list)
     )
     all_of: Final = schema.get("allOf")
@@ -476,8 +479,16 @@ def _narrows_the_node_type(branch: Mapping[str, JsonValue], node_types: frozense
     return branch_types is not None and (node_types is None or not node_types <= branch_types)
 
 
+def _points_where_the_copy_cannot_follow(branch: Mapping[str, JsonValue], root: Mapping[str, JsonValue]) -> bool:
+    ref: Final = branch.get("$ref")
+    return isinstance(ref, str) and _local_ref_target(ref, root) is None
+
+
 def _branches_keep_rules_the_copy_drops(
-    levels: Sequence[_JsonSchemaBranchLevel], schema: Mapping[str, JsonValue], names: frozenset[str]
+    levels: Sequence[_JsonSchemaBranchLevel],
+    schema: Mapping[str, JsonValue],
+    names: frozenset[str],
+    root: Mapping[str, JsonValue],
 ) -> bool:
     node_required: Final = schema.get("required")
     required: Final = (
@@ -492,6 +503,7 @@ def _branches_keep_rules_the_copy_drops(
     return (
         not all(_keeps_only_what_the_copy_carries(branch, required) for branch in objects)
         or any(_narrows_the_node_type(branch, node_types) for branch in objects)
+        or any(_points_where_the_copy_cannot_follow(branch, root) for branch in objects)
         or bool(_narrowed_declared_names(schema, branches))
         or not all(_alternatives_are_disjoint(group, names) for group in one_of_groups)
     )
@@ -509,7 +521,7 @@ def _hoisted_properties(
     search_left: Final = budget.search - (entry_limit - levels[-1].entries_left) * len(missing)
     if search_left < 0:
         return _EMPTY_SCHEMA, _HoistBudget(0, budget.copies)
-    if _branches_keep_rules_the_copy_drops(levels, schema, names):
+    if _branches_keep_rules_the_copy_drops(levels, schema, names, rewrite.root):
         return _EMPTY_SCHEMA, _HoistBudget(search_left, budget.copies)
     branches: Final = chain.from_iterable(level.branches for level in levels[1:])
     found: Final = sorted(
@@ -683,10 +695,13 @@ def declare_branch_required_names(
     tells apart. A copy that still holds a `const` after pinning, or an `enum` holding a boolean, null, object or
     array, is not copied, since Gemini enforces only string and number enums. Copies follow the order of `required`.
     Gemini accepts a name an enclosing anyOf, oneOf or allOf node declares, and a `$defs` or `definitions` entry no
-    `$ref` reaches, so both stay as sent. A node whose `additionalProperties` is `false` or a non-empty schema, or
-    whose `properties` is not a map, stays as sent, and so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH,
-    past which Gemini answers "Message too deep". A schema with `$id` or `$anchor` below its root stays as sent,
-    since a copy would move a reference or an identifier into another resource. A path stops copying after
+    `$ref` reaches, so both stay as sent. A `$defs` entry some `$ref` reaches is rewritten wherever it is used, even
+    when every node using it already declares the name, since one entry can serve several nodes. The google-genai
+    SDK's `any_of` counts as `anyOf`, and a branch whose `$ref` points anywhere but a `$defs` or `definitions` entry
+    gets the node no copy. A node whose `additionalProperties` is `false` or a non-empty schema, or whose
+    `properties` is not a map, stays as sent, and so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past
+    which Gemini answers "Message too deep". A schema with `$id` or `$anchor` below its root stays as sent, since a
+    copy would move a reference or an identifier into another resource. A path stops copying after
     _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET branch entries per
     missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size.
     """
