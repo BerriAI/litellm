@@ -2683,15 +2683,16 @@ async def _execute_mcp_tool(
     elif mcp_server:
         dispatched_server: Final = _server_the_call_runs_on(mcp_server, server_name, original_tool_name, name)
         if litellm_logging_obj and dispatched_server and dispatched_server.server_id != mcp_server.server_id:
-            dispatched_tool_call: Final = _get_standard_logging_mcp_tool_call(
-                name=original_tool_name,
-                arguments=arguments,
-                server_name=server_name,
-                resolved_server=dispatched_server,
-                session_id=_mcp_session_id_from_headers(raw_headers),
-            )
-            if "mcp_server_cost_info" in standard_logging_mcp_tool_call:
-                dispatched_tool_call["mcp_server_cost_info"] = standard_logging_mcp_tool_call["mcp_server_cost_info"]
+            dispatched_tool_call: Final[StandardLoggingMCPToolCall] = {
+                **_get_standard_logging_mcp_tool_call(
+                    name=original_tool_name,
+                    arguments=arguments,
+                    server_name=server_name,
+                    resolved_server=dispatched_server,
+                    session_id=_mcp_session_id_from_headers(raw_headers),
+                ),
+                "mcp_server_cost_info": (mcp_server.mcp_info or {}).get("mcp_server_cost_info"),
+            }
             litellm_logging_obj.model_call_details["mcp_tool_call_metadata"] = dispatched_tool_call
         managed_execution: Final = _handle_managed_mcp_tool(
             server_name=server_name,
