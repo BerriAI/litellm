@@ -3302,6 +3302,44 @@ class TestResponsesWSFirstFrameModelAuth:
         assert ResponsesAPIRequestUtils.get_model_id_from_response_id(response.response.id) == "named-deployment"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "model", [5, ["claude-sonnet-5-6-eu"], {"id": "claude-sonnet-5-6-eu"}], ids=["int", "list", "dict"]
+    )
+    async def test_a_first_frame_with_a_non_string_model_gets_an_error_frame_and_a_policy_close(
+        self, monkeypatch: pytest.MonkeyPatch, model: object
+    ) -> None:
+        import litellm.proxy.proxy_server as ps
+        from litellm.proxy.response_api_endpoints.endpoints import responses_websocket_endpoint
+
+        monkeypatch.setattr(
+            ps,
+            "llm_router",
+            litellm.Router(
+                model_list=[
+                    {
+                        "model_name": "Claude Sonnet 5.6 – EU",
+                        "litellm_params": {"model": "anthropic/claude-sonnet-5-6", "api_key": "sk-test"},
+                        "model_info": {"anthropic_model_name": "claude-sonnet-5-6-eu"},
+                    }
+                ]
+            ),
+        )
+        ws = MagicMock()
+        ws.headers = {}
+        ws.query_params = {}
+        ws.scope = {"headers": []}
+        ws.url = "ws://testserver/v1/responses"
+        ws.accept = AsyncMock()
+        ws.receive_text = AsyncMock(return_value=json.dumps({"type": "response.create", "model": model, "input": "hi"}))
+        ws.send_text = AsyncMock()
+        ws.close = AsyncMock()
+
+        await responses_websocket_endpoint(websocket=ws, model=None, user_api_key_dict=UserAPIKeyAuth(api_key="hashed"))
+
+        assert "'model' must be a string" in json.loads(ws.send_text.await_args.args[0])["error"]["message"]
+        assert ws.close.await_args.kwargs["code"] == 1008
+
+    @pytest.mark.asyncio
     async def test_endpoint_enforces_auth_after_model_from_first_frame(self):
         from litellm.proxy.response_api_endpoints.endpoints import (
             responses_websocket_endpoint,

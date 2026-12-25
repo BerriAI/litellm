@@ -2275,7 +2275,7 @@ async def _read_ws_model_from_first_frame(
         await websocket.close(code=1008, reason="Invalid first message")
         return None
 
-    model: Final = query_model or _extract_model_from_first_ws_event(first_event)
+    model: Final[object] = query_model or _extract_model_from_first_ws_event(first_event)
     if not model:
         await websocket.send_text(
             responses_ws_error_frame(
@@ -2286,11 +2286,15 @@ async def _read_ws_model_from_first_frame(
         )
         await websocket.close(code=1008, reason="No model provided")
         return None
+    if not isinstance(model, str):
+        await websocket.send_text(responses_ws_error_frame(400, "invalid_request_error", "'model' must be a string."))
+        await websocket.close(code=1008, reason="Invalid model")
+        return None
 
     return model, first_message
 
 
-def _extract_model_from_first_ws_event(first_event: object) -> str | None:
+def _extract_model_from_first_ws_event(first_event: object) -> object:
     """Extract model from a response.create WS event, handling flat and nested formats.
 
     Flat:   {"type": "response.create", "model": "gpt-4o", ...}
