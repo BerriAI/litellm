@@ -4356,6 +4356,20 @@ def test_json_schemas_giving_one_key_different_kinds_of_value_answer_400(
     assert exc_info.value.status_code == 400
 
 
+def test_a_null_value_never_hides_a_later_kind_clash_at_the_same_key(config: VertexAIFilesConfig) -> None:
+    defaults: Final = (None, {"city": "Paris"}, "Paris")
+    entries: Final = [
+        _schema_entry(_object_schema({"answer": {"type": "string", "default": default}})) for default in defaults
+    ]
+
+    with pytest.raises(
+        VertexAIError,
+        match=r"^Batch input file line 3 .* json_schema on line 2, .* where properties\.answer\.default is an object "
+        r"on that line and a single value on this one",
+    ):
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+
+
 def test_a_line_refused_for_another_reason_still_has_its_json_schema_clash_listed(config: VertexAIFilesConfig) -> None:
     entries: Final = [_schema_entry(_string_properties_schema("a.b")), _schema_entry(_ANSWER_SCHEMA)]
 

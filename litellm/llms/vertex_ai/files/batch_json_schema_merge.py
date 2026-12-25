@@ -59,19 +59,23 @@ def _field_kind(value: object) -> _FieldKind | None:
 
 def _schema_shape(schema: object) -> _SchemaShape:
     fields_by_node: Final[dict[_SchemaPath, set[str]]] = {}  # mutable-ok: one pass, frozen on return, 2x faster
+    fields: Final[set[_SchemaPath]] = set()  # mutable-ok: same
     null_refusing: Final[set[_SchemaPath]] = set()  # mutable-ok: same
-    kinds: Final[dict[_SchemaPath, _FieldKind | None]] = {}  # mutable-ok: same
+    kinds: Final[dict[_SchemaPath, _FieldKind]] = {}  # mutable-ok: same
+    mixed_kinds: Final[set[_SchemaPath]] = set()  # mutable-ok: same
     pending: Final[list[tuple[_SchemaPath, object, bool]]] = [((), schema, False)]  # mutable-ok: same
     while pending:
         path, value, names_properties = pending.pop()
-        fields = as_str_mapping(value)
-        if fields is None:
+        entries = as_str_mapping(value)
+        if entries is None:
             continue
-        fields_by_node.setdefault(path, set()).update(fields)
-        for key, child in fields.items():
+        fields_by_node.setdefault(path, set()).update(entries)
+        for key, child in entries.items():
             field = (*path, key)
+            fields.add(field)
             kind = _field_kind(child)
-            kinds[field] = kind if kinds.get(field, kind) == kind else None
+            if kind is not None and kinds.setdefault(field, kind) != kind:
+                mixed_kinds.add(field)
             if kind != "a list" and (names_properties or key in KEYWORDS_VERTEX_REFUSES_AS_NULL):
                 null_refusing.add(field)
             elements = as_object_list(child) if key in SUBSCHEMA_LIST_KEYWORDS and not names_properties else None
@@ -81,9 +85,9 @@ def _schema_shape(schema: object) -> _SchemaShape:
                 pending.append((field, child, key == "properties" and not names_properties))
     return _SchemaShape(
         fields_by_node=MappingProxyType({node: frozenset(keys) for node, keys in fields_by_node.items()}),
-        fields=frozenset(kinds),
+        fields=frozenset(fields),
         null_refusing_fields=frozenset(null_refusing),
-        kinds=MappingProxyType({field: kind for field, kind in kinds.items() if kind is not None}),
+        kinds=MappingProxyType({field: kind for field, kind in kinds.items() if field not in mixed_kinds}),
     )
 
 
@@ -171,16 +175,12 @@ class _ColumnJsonSchemas:
             return False
         self._fields.update(new_fields)
         self._node_linenos.update(dict.fromkeys(shape.fields_by_node.keys() - self._node_linenos.keys(), lineno))
-        for field in new_fields:
-            self._record_new_field(shape, field, lineno)
-        return True
-
-    def _record_new_field(self, shape: _SchemaShape, field: _SchemaPath, lineno: int) -> None:
-        kind: Final = shape.kinds.get(field)
-        if kind is not None:
-            self._kinds[field] = _RecordedKind(kind, lineno)
-        if field in shape.null_refusing_fields:
+        self._kinds.update(
+            {field: _RecordedKind(kind, lineno) for field, kind in shape.kinds.items() if field not in self._kinds}
+        )
+        for field in new_fields & shape.null_refusing_fields:
             self._null_refusing_linenos.setdefault(field[:-1], {})[field[-1]] = lineno
+        return True
 
     def clash(self, schema: Mapping[str, object], lineno: int) -> _MergeClash | None:
         if any(schema is recorded for recorded in self._recent_recorded):
