@@ -10215,6 +10215,29 @@ async def test_a_registered_prompt_manager_applies_once_behind_a_prompt_routing_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
+async def test_a_registered_prompt_manager_behind_a_prompt_routing_prefix_keeps_the_cache_point_on_its_template(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, prompt_manager: type[CustomPromptManagement]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _anthropic_answering_blue(respx_mock)
+
+    await litellm.acompletion(
+        model="litellm_agent/anthropic/claude-haiku-5-5",
+        messages=[SKY_QUESTION],
+        callbacks=[prompt_manager()],
+        api_key="test-key",
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+    )
+
+    assert json.loads(route.calls.last.request.content)["system"] == [
+        {"type": "text", "text": ONE_WORD, "cache_control": {"type": "ephemeral"}}
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_fallback_with_its_own_prompt_settings_sends_the_template_they_render() -> None:
     requests: Final[asyncio.Queue[httpx.Request]] = asyncio.Queue()
     async with _openai_rejecting_the_primary_model(requests) as client:
@@ -10498,14 +10521,20 @@ async def test_a_responses_call_with_cache_points_handed_to_chat_sends_the_templ
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt_manager", [_PromptManager, _SyncOnlyPromptManager], ids=["both-hooks", "sync-hook-only"]
+)
 @pytest.mark.parametrize("asynchronous", [True, False], ids=["aresponses", "responses"])
 async def test_a_responses_call_handed_to_chat_still_places_the_cache_points_on_the_template(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, asynchronous: bool
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    asynchronous: bool,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     route: Final = _anthropic_answering_blue(respx_mock)
 
-    await _responses_with_system_cache_points(asynchronous, _PromptManager())
+    await _responses_with_system_cache_points(asynchronous, prompt_manager())
 
     assert json.loads(route.calls.last.request.content)["system"] == [
         {"type": "text", "text": ONE_WORD, "cache_control": {"type": "ephemeral"}}

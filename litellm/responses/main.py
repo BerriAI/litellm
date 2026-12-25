@@ -1428,19 +1428,15 @@ async def aresponses(
             client_input: Final = ResponsesAPIRequestUtils.responses_input_to_chat_messages(input)
             client_messages_before_the_hook: Final = tuple(client_input)
             hook_api_base: Final = _api_base_kwarg(kwargs)
-            with _prompt_management_sees_a_provisional_message_list(
-                kwargs,
-                bridged=will_bridge_to_chat_completions(
-                    model,
-                    custom_llm_provider,
-                    bool(kwargs.get("use_chat_completions_api"))
-                    or follows_a_bridged_model_router_turn(
-                        model, custom_llm_provider, hook_api_base, previous_response_id
-                    ),
-                    kwargs.get("model_info"),
-                    hook_api_base,
-                ),
-            ):
+            hands_off_to_chat: Final = will_bridge_to_chat_completions(
+                model,
+                custom_llm_provider,
+                bool(kwargs.get("use_chat_completions_api"))
+                or follows_a_bridged_model_router_turn(model, custom_llm_provider, hook_api_base, previous_response_id),
+                kwargs.get("model_info"),
+                hook_api_base,
+            )
+            with _prompt_management_sees_a_provisional_message_list(kwargs, bridged=hands_off_to_chat):
                 _stamp_injection_points_for_the_hook(kwargs, model, custom_llm_provider, input, tools)
                 params_the_hook_saw: Final[Mapping[str, object]] = MappingProxyType({**kwargs})
                 (
@@ -1456,6 +1452,7 @@ async def aresponses(
                     prompt_label=str_param(kwargs, "prompt_label"),
                     prompt_version=_prompt_version_of(kwargs.get("prompt_version", None)),
                     request_kwargs=kwargs,
+                    last_prompt_pass=not hands_off_to_chat,
                 )
             input = cast(
                 str | ResponseInputParam,

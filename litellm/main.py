@@ -959,6 +959,7 @@ async def acompletion(
                 prompt_label=kwargs.get("prompt_label", None),
                 prompt_version=kwargs.get("prompt_version", None),
                 request_kwargs=kwargs,
+                cache_points_placed_later=model_routes_through_a_prompt_manager,
             ),
         )
         if isinstance(litellm_logging_obj, LiteLLMLoggingObj) and applies_prompt_management

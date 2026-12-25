@@ -264,7 +264,11 @@ from litellm.types.interactions import (
     InteractionsAPIResponse,
     InteractionsAPIStreamingResponse,
 )
-from litellm.types.litellm_params import STREAM_USAGE_INJECTED_FIELD, STREAM_USAGE_STRIPPED_FIELD
+from litellm.types.litellm_params import (
+    STREAM_USAGE_INJECTED_FIELD,
+    STREAM_USAGE_STRIPPED_FIELD,
+    params_the_prompt_hook_changed,
+)
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionSystemMessage,
@@ -2377,9 +2381,8 @@ class Logging(LiteLLMLoggingBaseClass):
         request_kwargs: dict[str, object] | None = None,  # mutable-ok: marker stamped into live request kwargs
         injected_for_every_deployment: bool = False,
         template_applied: bool = False,
+        cache_points_placed_later: bool = False,
     ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
-        from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
-
         custom_logger: Final = prompt_management_logger or self.get_custom_logger_for_prompt_management(
             model=model,
             non_default_params=non_default_params,
@@ -2388,32 +2391,47 @@ class Logging(LiteLLMLoggingBaseClass):
             dynamic_callback_params=self.standard_callback_dynamic_params,
             template_applied=template_applied,
         )
+        if custom_logger is None:
+            self.messages = messages
+            return model, messages, non_default_params
 
-        if custom_logger:
-            breakpoints_before: Final = AnthropicCacheControlHook.count_request_cache_breakpoints(messages)
-            (
-                model,
-                messages,
-                non_default_params,
-            ) = custom_logger.get_chat_completion_prompt(
-                model=model,
-                messages=messages,
-                non_default_params=non_default_params or {},
-                prompt_id=prompt_id,
-                prompt_spec=prompt_spec,
-                prompt_variables=prompt_variables,
+        breakpoints_before: Final = AnthropicCacheControlHook.count_request_cache_breakpoints(messages)
+        prompted_model, prompted_messages, prompted_params = custom_logger.get_chat_completion_prompt(
+            model=model,
+            messages=messages,
+            non_default_params=non_default_params or {},
+            prompt_id=prompt_id,
+            prompt_spec=prompt_spec,
+            prompt_variables=prompt_variables,
+            dynamic_callback_params=self.standard_callback_dynamic_params,
+            prompt_label=prompt_label,
+            prompt_version=prompt_version,
+        )
+        cache_control_hook: Final = (
+            None
+            if cache_points_placed_later
+            else self._cache_control_hook_for_the_template_output(custom_logger, prompted_params)
+        )
+        final_model, final_messages, final_params = (
+            (prompted_model, prompted_messages, prompted_params)
+            if cache_control_hook is None
+            else cache_control_hook.get_chat_completion_prompt(
+                model=prompted_model,
+                messages=prompted_messages,
+                non_default_params=prompted_params,
+                prompt_id=None,
+                prompt_variables=None,
                 dynamic_callback_params=self.standard_callback_dynamic_params,
-                prompt_label=prompt_label,
-                prompt_version=prompt_version,
             )
-            if request_kwargs is not None:
-                AnthropicCacheControlHook.record_gateway_injection(
-                    request_kwargs,
-                    AnthropicCacheControlHook.count_request_cache_breakpoints(messages) - breakpoints_before,
-                    injected_for_every_deployment=injected_for_every_deployment,
-                )
-        self.messages = messages
-        return model, messages, non_default_params
+        )
+        if request_kwargs is not None:
+            AnthropicCacheControlHook.record_gateway_injection(
+                request_kwargs,
+                AnthropicCacheControlHook.count_request_cache_breakpoints(final_messages) - breakpoints_before,
+                injected_for_every_deployment=injected_for_every_deployment,
+            )
+        self.messages = final_messages
+        return final_model, final_messages, final_params
 
     async def async_get_chat_completion_prompt(
         self,
@@ -2429,9 +2447,9 @@ class Logging(LiteLLMLoggingBaseClass):
         prompt_version: int | None = None,
         request_kwargs: dict[str, object] | None = None,  # mutable-ok: marker stamped into live request kwargs
         injected_for_every_deployment: bool = False,
+        cache_points_placed_later: bool = False,
+        last_prompt_pass: bool = False,
     ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
-        from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
-
         custom_logger: Final = prompt_management_logger or self.get_custom_logger_for_prompt_management(
             model=model,
             tools=tools,
@@ -2440,34 +2458,63 @@ class Logging(LiteLLMLoggingBaseClass):
             prompt_spec=prompt_spec,
             dynamic_callback_params=self.standard_callback_dynamic_params,
         )
+        if custom_logger is None:
+            self.messages = messages
+            return model, messages, non_default_params
 
-        if custom_logger:
-            breakpoints_before: Final = AnthropicCacheControlHook.count_request_cache_breakpoints(messages)
-            (
-                model,
-                messages,
-                non_default_params,
-            ) = await custom_logger.async_get_chat_completion_prompt(
-                model=model,
-                messages=messages,
-                non_default_params=non_default_params or {},
-                prompt_id=prompt_id,
-                prompt_spec=prompt_spec,
-                prompt_variables=prompt_variables,
+        breakpoints_before: Final = AnthropicCacheControlHook.count_request_cache_breakpoints(messages)
+        messages_before: Final = tuple(messages)
+        prompted_model, prompted_messages, prompted_params = await custom_logger.async_get_chat_completion_prompt(
+            model=model,
+            messages=messages,
+            non_default_params=non_default_params or {},
+            prompt_id=prompt_id,
+            prompt_spec=prompt_spec,
+            prompt_variables=prompt_variables,
+            dynamic_callback_params=self.standard_callback_dynamic_params,
+            litellm_logging_obj=self,
+            tools=tools,
+            prompt_label=prompt_label,
+            prompt_version=prompt_version,
+        )
+        the_template_changed_the_request: Final = (
+            prompted_model != model
+            or tuple(prompted_messages) != messages_before
+            or len(params_the_prompt_hook_changed(non_default_params, prompted_params)) > 0
+        )
+        cache_control_hook: Final = (
+            self._cache_control_hook_for_the_template_output(custom_logger, prompted_params)
+            if (the_template_changed_the_request or last_prompt_pass) and not cache_points_placed_later
+            else None
+        )
+        final_model, final_messages, final_params = (
+            (prompted_model, prompted_messages, prompted_params)
+            if cache_control_hook is None
+            else cache_control_hook.get_chat_completion_prompt(
+                model=prompted_model,
+                messages=prompted_messages,
+                non_default_params=prompted_params,
+                prompt_id=None,
+                prompt_variables=None,
                 dynamic_callback_params=self.standard_callback_dynamic_params,
-                litellm_logging_obj=self,
-                tools=tools,
-                prompt_label=prompt_label,
-                prompt_version=prompt_version,
             )
-            if request_kwargs is not None:
-                AnthropicCacheControlHook.record_gateway_injection(
-                    request_kwargs,
-                    AnthropicCacheControlHook.count_request_cache_breakpoints(messages) - breakpoints_before,
-                    injected_for_every_deployment=injected_for_every_deployment,
-                )
-        self.messages = messages
-        return model, messages, non_default_params
+        )
+        if request_kwargs is not None:
+            AnthropicCacheControlHook.record_gateway_injection(
+                request_kwargs,
+                AnthropicCacheControlHook.count_request_cache_breakpoints(final_messages) - breakpoints_before,
+                injected_for_every_deployment=injected_for_every_deployment,
+            )
+        self.messages = final_messages
+        return final_model, final_messages, final_params
+
+    @staticmethod
+    def _cache_control_hook_for_the_template_output(
+        template_logger: CustomLogger, template_params: Mapping[str, object]
+    ) -> CustomLogger | None:
+        if isinstance(template_logger, AnthropicCacheControlHook):
+            return None
+        return AnthropicCacheControlHook.get_custom_logger_for_anthropic_cache_control_hook(template_params)
 
     def _auto_detect_prompt_management_logger(
         self,

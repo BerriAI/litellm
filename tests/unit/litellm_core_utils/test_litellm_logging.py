@@ -14683,6 +14683,202 @@ async def test_prompt_hook_injection_marker_recorded_for_every_surface(logging_o
     assert pre_choice["metadata"]["litellm_gateway_injected_cache"] == ""
 
 
+HOUSE_STYLE: Final = "Answer in one word."
+HOUSE_STYLE_INSTRUCTION: Final[AllMessageValues] = {"role": "system", "content": HOUSE_STYLE}
+SKY_QUESTION: Final[AllMessageValues] = {"role": "user", "content": "What color is the sky?"}
+EPHEMERAL: Final = {"type": "ephemeral"}
+
+
+class _SyncOnlyHouseStyle(CustomPromptManagement):
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, [HOUSE_STYLE_INSTRUCTION, *messages], non_default_params
+
+
+class _HouseStyle(_SyncOnlyHouseStyle):
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: dict[str, object],
+        prompt_id: str | None,
+        prompt_variables: dict[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: object = None,
+        prompt_spec: PromptSpec | None = None,
+        tools: object = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return self.get_chat_completion_prompt(
+            model, messages, non_default_params, prompt_id, prompt_variables, dynamic_callback_params
+        )
+
+
+def _anthropic_answering_blue(respx_mock: respx.MockRouter) -> respx.Route:
+    return respx_mock.post("https://api.anthropic.com/v1/messages").respond(
+        json={
+            "id": "msg_blue",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-5-5",
+            "content": [{"type": "text", "text": "Blue"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 28, "output_tokens": 1},
+        }
+    )
+
+
+async def _chat_with_anthropic(is_async: bool, **kwargs: object) -> None:
+    if is_async:
+        await litellm.acompletion(model="anthropic/claude-haiku-5-5", api_key="test-key", **kwargs)
+        return
+    litellm.completion(model="anthropic/claude-haiku-5-5", api_key="test-key", **kwargs)
+
+
+def _sent_body(route: respx.Route) -> Mapping[str, object]:
+    return json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_manager", [_HouseStyle, _SyncOnlyHouseStyle], ids=["async-hook", "sync-hook-only"])
+@pytest.mark.parametrize("is_async", [True, False], ids=["acompletion", "completion"])
+async def test_a_prompt_managers_system_message_carries_the_cache_point_aimed_at_the_system_role(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    prompt_manager: type[CustomPromptManagement],
+    is_async: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [prompt_manager()])
+    route: Final = _anthropic_answering_blue(respx_mock)
+
+    await _chat_with_anthropic(
+        is_async,
+        messages=[SKY_QUESTION],
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+    )
+
+    assert _sent_body(route)["system"] == [{"type": "text", "text": HOUSE_STYLE, "cache_control": EPHEMERAL}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("point", [{"role": "user"}, {"index": -1}], ids=["user-role", "last-index"])
+async def test_a_sync_only_prompt_manager_keeps_its_template_when_acompletion_places_a_cache_point_on_the_question(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, point: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [_SyncOnlyHouseStyle()])
+    route: Final = _anthropic_answering_blue(respx_mock)
+
+    await _chat_with_anthropic(
+        True,
+        messages=[SKY_QUESTION],
+        cache_control_injection_points=[{"location": "message", **point}],
+    )
+
+    body: Final = _sent_body(route)
+    assert body["system"] == [{"type": "text", "text": HOUSE_STYLE}]
+    assert body["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": SKY_QUESTION["content"], "cache_control": EPHEMERAL}]}
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt_id", "messages", "cached_system"),
+    [
+        ("house-style", [SKY_QUESTION], HOUSE_STYLE),
+        (None, [{"role": "system", "content": "Answer in French."}, SKY_QUESTION], "Answer in French."),
+    ],
+    ids=["template-picked-by-prompt-id", "no-prompt-id-so-only-the-cache-hook-runs"],
+)
+async def test_a_dotprompt_template_and_the_cache_hook_together_mark_the_system_message_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+    prompt_id: str | None,
+    messages: list[AllMessageValues],
+    cached_system: str,
+) -> None:
+    from litellm.integrations.dotprompt.dotprompt_manager import DotpromptManager
+
+    (tmp_path / "house-style.prompt").write_text(
+        f"---\nmodel: anthropic/claude-haiku-5-5\n---\nSystem: {HOUSE_STYLE}\n"
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [DotpromptManager(prompt_directory=str(tmp_path))])
+    route: Final = _anthropic_answering_blue(respx_mock)
+
+    await _chat_with_anthropic(
+        True,
+        messages=messages,
+        prompt_id=prompt_id,
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+    )
+
+    assert _sent_body(route)["system"] == [{"type": "text", "text": cached_system, "cache_control": EPHEMERAL}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [True, False], ids=["aresponses", "responses"])
+async def test_a_system_point_still_marks_the_instructions_the_chat_bridge_sends_as_the_system_prompt(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, is_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _anthropic_answering_blue(respx_mock)
+    request: Final[Mapping[str, object]] = MappingProxyType(
+        {
+            "model": "anthropic/claude-haiku-5-5",
+            "input": SKY_QUESTION["content"],
+            "instructions": HOUSE_STYLE,
+            "api_key": "test-key",
+            "cache_control_injection_points": [{"location": "message", "role": "system"}],
+        }
+    )
+
+    if is_async:
+        await litellm.aresponses(**request)
+    else:
+        litellm.responses(**request)
+
+    assert _sent_body(route)["system"] == [{"type": "text", "text": HOUSE_STYLE, "cache_control": EPHEMERAL}]
+
+
+@pytest.mark.asyncio
+async def test_aresponses_with_a_prompt_id_no_prompt_manager_owns_sends_the_callers_input_unchanged(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = _anthropic_answering_blue(respx_mock)
+
+    await litellm.aresponses(
+        model="anthropic/claude-haiku-5-5",
+        input=SKY_QUESTION["content"],
+        prompt_id="nobody-owns-this-prompt",
+        api_key="test-key",
+    )
+
+    body: Final = _sent_body(route)
+    assert "system" not in body
+    assert body["messages"] == [{"role": "user", "content": [{"type": "text", "text": SKY_QUESTION["content"]}]}]
+
+
 def _responses_ws_logging_obj(model: str = "gpt-4o") -> LitellmLogging:
     return LitellmLogging(
         model=model,

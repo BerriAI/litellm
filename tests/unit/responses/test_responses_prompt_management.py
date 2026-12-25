@@ -29,6 +29,7 @@ import litellm
 from litellm.integrations.anthropic_cache_control_hook import (
     AnthropicCacheControlHook,
 )
+from litellm.integrations.custom_prompt_management import CustomPromptManagement
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
@@ -763,6 +764,27 @@ def test_sync_cache_control_injection_logs_role_less_input_items(respx_mock: res
     assert responses_route.call_count == 1
     assert logging_obj.model_call_details["messages"] == _TOOL_TURN_INPUT_WITH_INJECTED_MARKER
     assert logging_obj.messages == _TOOL_TURN_INPUT_WITH_INJECTED_MARKER
+
+
+@pytest.mark.asyncio
+async def test_a_registered_prompt_manager_that_changes_nothing_keeps_the_cache_point_on_a_native_responses_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "callbacks", [CustomPromptManagement()])
+    responses_route: Final = _mock_openai_responses(respx_mock)
+    logging_obj: Final = _real_logging_obj()
+
+    await litellm.aresponses(
+        input=copy.deepcopy(_TOOL_TURN_INPUT),
+        model="gpt-4o",
+        api_key="sk-test",
+        cache_control_injection_points=[{"location": "message", "role": "system"}],
+        litellm_logging_obj=logging_obj,
+    )
+
+    assert responses_route.call_count == 1
+    assert logging_obj.model_call_details["messages"] == _TOOL_TURN_INPUT_WITH_INJECTED_MARKER
 
 
 @pytest.mark.asyncio
