@@ -1176,8 +1176,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         blocks: Final = attribute_items(delta, "thinking_blocks")
         if blocks:
             return any((as_str_mapping(block) or {}).get("text_offset") for block in blocks)
-        open_text: Final = "".join(self._open_message_text_parts)
-        return bool(getattr(delta, "reasoning_content", None)) and bool(open_text.strip())
+        return bool(getattr(delta, "reasoning_content", None)) and any(self._open_message_text_parts)
 
     def _queue_reasoning_written_after_text(self, chunk: ModelResponseStream) -> None:
         """

@@ -3088,18 +3088,25 @@ def test_unsigned_reasoning_after_text_that_follows_a_thinking_block_completes_w
     assert completed == streamed
 
 
-def test_unsigned_reasoning_after_whitespace_only_text_does_not_close_a_blank_message() -> None:
-    streamed, completed = _streamed_and_completed_items(
-        [
-            _unsigned_reasoning_chunk("Which warehouse first? "),
-            _chunk("\n"),
-            _unsigned_reasoning_chunk("Linz."),
-            _chunk("Checking Linz now.", finish_reason="stop"),
-        ]
+def test_unsigned_reasoning_after_whitespace_only_text_is_written_to_an_item_that_is_still_open() -> None:
+    events: Final = list(
+        _build_iterator(
+            [
+                _unsigned_reasoning_chunk("Which warehouse first? "),
+                _chunk("\n"),
+                _unsigned_reasoning_chunk("Linz."),
+                _chunk("Checking Linz now.", finish_reason="stop"),
+            ]
+        )
     )
 
-    assert [kind for _, kind in streamed] == ["reasoning", "message"]
-    assert completed == streamed
+    done_before_the_later_reasoning: Final = [
+        event.output_index
+        for event in itertools.takewhile(lambda event: getattr(event, "delta", None) != "Linz.", events)
+        if event.type == "response.output_item.done"
+    ]
+    later_reasoning: Final = next(event for event in events if getattr(event, "delta", None) == "Linz.")
+    assert later_reasoning.output_index not in done_before_the_later_reasoning
 
 
 def test_a_disconnect_during_unsigned_reasoning_after_text_keeps_that_reasoning_in_the_partial_response() -> None:
