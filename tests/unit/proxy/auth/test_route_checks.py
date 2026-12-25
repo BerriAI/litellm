@@ -808,6 +808,43 @@ def test_an_open_pass_through_entry_reaches_an_llm_api_key_only_on_requests_it_s
     assert served_by_pass_through is True
 
 
+@pytest.mark.parametrize(
+    ("entries", "route"),
+    [
+        (
+            {"closed-exact:exact:/budget/list:GET": {"path": "/budget/list", "type": "exact", "auth": True}},
+            "/budget/list",
+        ),
+        ({"closed-nested:subpath:/user:GET": {"path": "/user", "type": "subpath", "auth": True}}, "/user/info"),
+    ],
+    ids=["exact", "nested"],
+)
+def test_a_pass_through_grant_reaches_only_the_auth_enforced_entry_and_never_the_built_in_route_at_its_path(
+    entries: Mapping[str, Mapping[str, object]], route: str
+) -> None:
+    granted: Final = UserAPIKeyAuth(
+        user_id="test_user", allowed_routes=["llm_api_routes"], metadata={"allowed_passthrough_routes": [route]}
+    )
+
+    with (
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
+            entries,
+        ),
+        patch("litellm.proxy.utils.get_server_root_path", return_value="/"),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            RouteChecks.is_virtual_key_allowed_to_call_route(
+                route=route, valid_token=granted, request=_request_served_by(_built_in_handler, route)
+            )
+        served_by_pass_through: Final = RouteChecks.is_virtual_key_allowed_to_call_route(
+            route=route, valid_token=granted, request=_served_by_configured_pass_through(route)
+        )
+
+    assert exc_info.value.status_code == 403
+    assert served_by_pass_through is True
+
+
 def test_an_llm_api_key_keeps_a_built_in_provider_pass_through_under_the_server_root_path() -> None:
     valid_token: Final = UserAPIKeyAuth(user_id="test_user", allowed_routes=["llm_api_routes"])
     route: Final = "/litellm/bedrock/model/invoke"
