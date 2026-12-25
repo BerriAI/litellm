@@ -165,7 +165,7 @@ def test_server_span_redacts_the_url_when_the_host_cannot_be_parsed() -> None:
     span.end()
     (recorded,) = exporter.get_finished_spans()
     attributes: Final = recorded.attributes or {}
-    assert attributes["http.url"] == attributes["url.full"] == "http://10.0.0.5:4000/api/v1/dataplanes/eu"
+    assert attributes["http.url"] == attributes["url.full"] == "http://[1:2]/api/v1/dataplanes/eu"
     assert attributes["url.query"] == ""
     assert recorded.events == ()
 

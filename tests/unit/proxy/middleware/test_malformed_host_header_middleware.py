@@ -1,8 +1,10 @@
 from typing import Final
+from urllib.parse import urlsplit
 
 import pytest
 from starlette import status
 from starlette.applications import Starlette
+from starlette.datastructures import URL
 from starlette.routing import WebSocketRoute
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -14,6 +16,21 @@ from litellm.proxy.middleware.malformed_host_header_middleware import (
 
 UNPARSEABLE_HOSTS: Final = ("[1:2]", "[ffff:1]", "[1:2]:4000")
 VALID_HOSTS: Final = ("[::1]", "[::1]:4000", "localhost:4000", "litellm.example.com")
+
+
+def _builds_a_url_for(host: str) -> bool:
+    scope: Final = {"type": "http", "scheme": "http", "server": ("127.0.0.1", 4000), "path": "/", "headers": [(b"host", host.encode())]}
+    try:
+        urlsplit(str(URL(scope=scope)))
+    except ValueError:
+        return False
+    return True
+
+
+needs_an_unparseable_bracketed_host: Final = pytest.mark.skipif(
+    _builds_a_url_for("[1:2]"),
+    reason="this Starlette and Python build a URL for a bracketed host that is not an IP literal",
+)
 
 
 async def _echo(websocket: WebSocket) -> None:
@@ -34,6 +51,7 @@ OPENAI_ERROR: Final = {
 ANTHROPIC_ERROR: Final = {"type": "error", "error": {"type": "invalid_request_error", "message": "Invalid host header"}}
 
 
+@needs_an_unparseable_bracketed_host
 @pytest.mark.parametrize("host", UNPARSEABLE_HOSTS)
 @pytest.mark.parametrize(
     ("method", "route", "error"),
@@ -64,6 +82,7 @@ def test_proxy_serves_a_valid_host_header(host: str) -> None:
     assert response.status_code == 200
 
 
+@needs_an_unparseable_bracketed_host
 @pytest.mark.parametrize("host", UNPARSEABLE_HOSTS)
 def test_websocket_with_unparseable_host_is_closed_before_accept(host: str) -> None:
     with _client() as client, pytest.raises(WebSocketDisconnect) as closed:

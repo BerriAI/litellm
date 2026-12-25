@@ -31,6 +31,7 @@ from litellm.proxy.control_plane.container import InvalidRolePolicy, build_conta
 from litellm.proxy.control_plane.settings import ControlPlaneSettings
 from litellm.proxy.middleware.per_request_root_path_middleware import PerRequestRootPathMiddleware
 from litellm.proxy.ui_static import mount_admin_ui
+from tests.unit.proxy.middleware.test_malformed_host_header_middleware import needs_an_unparseable_bracketed_host
 
 MASTER_KEY: Final = "01234567890123456789012345678901"
 
@@ -115,6 +116,7 @@ def test_health_routes_need_no_credentials() -> None:
     assert client.get("/readyz").json() == {"status": "ok"}
 
 
+@needs_an_unparseable_bracketed_host
 @pytest.mark.parametrize("host", ("[1:2]", "[ffff:1]"))
 @pytest.mark.parametrize("route", ("/healthz", "/api/v1/dataplanes"))
 def test_control_plane_answers_400_for_a_host_header_starlette_cannot_parse(host: str, route: str) -> None:
