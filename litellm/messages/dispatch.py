@@ -5,7 +5,7 @@ from typing import Final, TypeAlias, cast  # noqa: TID251  # native binding sele
 
 from litellm.exceptions import BadRequestError, UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
-from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.llms.anthropic.messages.deferred_tools import usable_deferred_tools_mode
 from litellm.llms.anthropic.messages.native import handler as main
 from litellm.llms.anthropic.messages.native.utils import provider_messages_config
@@ -90,10 +90,9 @@ def _public_request(
 
 def _resolved_model(model: str, provider: str | None) -> tuple[str, str | None]:
     try:
-        resolved_model, resolved_provider, _, _ = get_llm_provider(model, provider)
+        return resolve_model_and_provider_for_metadata(model, provider)
     except BadRequestError:
         return model, provider
-    return resolved_model, resolved_provider
 
 
 def _resolved(request: NativeCall) -> tuple[str, str | None]:

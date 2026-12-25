@@ -24,6 +24,7 @@ from litellm.constants import (
 )
 from litellm.exceptions import BadRequestError, MalformedRequestFieldError, MissingMessageRoleError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.internal_call_metadata import minted_session_metadata, sanitize_user_api_key_auth
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
@@ -872,7 +873,7 @@ def unset_reasoning_effort(model: str, custom_llm_provider: str | None, *, deplo
 
 def _provider_rounds_reasoning_effort(model: str, custom_llm_provider: str | None) -> bool:
     try:
-        _, provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=custom_llm_provider)
+        _, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
     except litellm.exceptions.BadRequestError:
         return False
     return provider in _PROVIDERS_ROUNDING_REASONING_EFFORT

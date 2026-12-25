@@ -5516,3 +5516,15 @@ async def test_messages_passthrough_keeps_dropping_disabled_thinking_when_only_b
 
     sent: Final = _JSON_BODY.validate_json(endpoint.calls.last.request.content)
     assert "thinking" not in sent, sent
+
+
+def test_provider_after_pre_request_hooks_names_github_copilot_without_starting_its_device_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    device_login: Final = respx_mock.post("https://github.com/login/device/code").respond(503)
+
+    provider: Final = python_messages.provider_after_pre_request_hooks("github_copilot/gpt-4.1", None, {})
+
+    assert provider == "github_copilot"
+    assert device_login.call_count == 0

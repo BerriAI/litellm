@@ -530,6 +530,106 @@ def _model_payload(surface: str) -> Mapping[str, object]:
     }
 
 
+_BRIDGED_MESSAGES_CASES: Final = (("gpt-4.1", None), ("gpt-5.3-codex", None), ("gpt-5.3-codex", "max"))
+
+
+def _bridged_upstream_reply(request: httpx.Request) -> httpx.Response:
+    if request.url.path.endswith("/responses"):
+        return httpx.Response(
+            200,
+            json={
+                "id": "response-app",
+                "object": "response",
+                "created_at": 1,
+                "status": "completed",
+                "model": "gpt-5.3-codex",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg-app",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+                    }
+                ],
+                "usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6},
+            },
+        )
+    return httpx.Response(200, json=_model_payload("chat"))
+
+
+def _app_messages_call(
+    private_key: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, model: str, effort: str | None
+) -> Mapping[str, object]:
+    clock: Final = Clock()
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(app_auth, "APP_TOKEN_MANAGER", AppTokenManager(clock=clock.wall, monotonic=clock.monotonic))
+    monkeypatch.setenv("TEST_APP_KEY", private_key)
+    _ = respx_mock.post(_CONFIG.token_url).respond(201, json=token_payload())
+    _ = respx_mock.post(host="api.githubcopilot.com").mock(side_effect=_bridged_upstream_reply)
+    return {
+        "model": f"github_copilot/{model}",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 16,
+        **({"output_config": {"effort": effort}} if effort is not None else {}),
+        "github_copilot_auth_type": "github_app",
+        "github_copilot_app_id": _CONFIG.app_id,
+        "github_copilot_app_installation_id": str(_CONFIG.installation_id),
+        "github_copilot_app_private_key_ref": _CONFIG.private_key_ref,
+    }
+
+
+def _text_of(message: Mapping[str, object]) -> list[object]:
+    content: Final = message["content"]
+    assert isinstance(content, list)
+    return [block["text"] for block in content if isinstance(block, dict) and block.get("type") == "text"]
+
+
+@pytest.mark.parametrize(("model", "effort"), _BRIDGED_MESSAGES_CASES)
+def test_sync_messages_call_on_an_app_deployment_never_starts_the_shared_device_login(
+    private_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+    model: str,
+    effort: str | None,
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    device_login: Final = respx_mock.post("https://github.com/login/device/code").respond(503)
+    call_args: Final = _app_messages_call(private_key, monkeypatch, respx_mock, model, effort)
+
+    message: Final = litellm.anthropic.messages.create(**call_args)
+
+    assert _text_of(message) == ["OK"]
+    assert device_login.call_count == 0
+
+
+@pytest.mark.parametrize("async_call", [False, True])
+@pytest.mark.parametrize(("model", "effort"), _BRIDGED_MESSAGES_CASES)
+async def test_messages_call_on_an_app_deployment_never_reads_a_stored_shared_login(
+    private_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    tmp_path: Path,
+    model: str,
+    effort: str | None,
+    async_call: bool,
+) -> None:
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    _ = (tmp_path / "access-token").write_text("shared-login-of-another-deployment")
+    shared_login_lookup: Final = respx_mock.get("https://api.github.com/copilot_internal/user").respond(503)
+    call_args: Final = _app_messages_call(private_key, monkeypatch, respx_mock, model, effort)
+
+    message: Final = (
+        await litellm.anthropic.messages.acreate(**call_args)
+        if async_call
+        else litellm.anthropic.messages.create(**call_args)
+    )
+
+    assert _text_of(message) == ["OK"]
+    assert shared_login_lookup.call_count == 0
+
+
 def test_app_session_is_deployment_owned_and_shares_the_response_cache() -> None:
     from litellm.caching.caching_handler import _is_response_cache_excluded
     from litellm.router_utils.cooldown_handlers import _is_per_user_provider_request
