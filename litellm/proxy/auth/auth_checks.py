@@ -4396,11 +4396,13 @@ def seal_session_token(key: UserAPIKeyAuth, user_created_at: datetime | None) ->
     as its own claim, so the stamp never becomes a field of the request's auth object."""
     from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_bearer_token
 
-    claims: Final = key.model_dump(mode="json", exclude_none=True)
-    stamped: Final = (
-        claims if user_created_at is None else {**claims, SESSION_USER_CREATED_AT_CLAIM: user_created_at.isoformat()}
-    )
-    return encrypt_bearer_token(json.dumps(stamped), prefix=LITELLM_SESSION_TOKEN_PREFIX)
+    if user_created_at is None:
+        return encrypt_bearer_token(key.model_dump_json(exclude_none=True), prefix=LITELLM_SESSION_TOKEN_PREFIX)
+    claims: Final = {
+        **_SESSION_CLAIMS.validate_json(key.model_dump_json(exclude_none=True)),
+        SESSION_USER_CREATED_AT_CLAIM: user_created_at.isoformat(),
+    }
+    return encrypt_bearer_token(json.dumps(claims, separators=(",", ":")), prefix=LITELLM_SESSION_TOKEN_PREFIX)
 
 
 class ExperimentalUIJWTToken:
