@@ -305,6 +305,29 @@ async def test_a_session_token_whose_team_row_cannot_be_read_is_still_checked_ag
 
 
 @pytest.mark.asyncio
+async def test_a_fresh_session_token_is_admitted_while_this_worker_still_caches_the_deleted_users_row(
+    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-stale-cache")
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(
+        key=AuthObject.user("u1"),
+        value=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=FIRST_CREATED),
+        model_type=LiteLLM_UserTable,
+    )
+    rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": "internal_user", "created_at": CREATED_AGAIN}
+    minted: Final = ExperimentalUIJWTToken.get_cli_jwt_auth_token(
+        user_info=LiteLLM_UserTable(user_id="u1", user_role="internal_user", created_at=CREATED_AGAIN)
+    )
+
+    key: Final = await _host(cache=cache, prisma_client=MagicMock(spec=PrismaClient)).ui_key(minted)
+    recached: Final = await cache.async_get_cache(key=AuthObject.user("u1"), model_type=LiteLLM_UserTable)
+
+    assert key is not None and key.user_id == "u1"
+    assert recached is not None and recached.created_at == CREATED_AGAIN
+
+
+@pytest.mark.asyncio
 async def test_a_liteadmin_session_is_refused_once_its_user_row_was_created_again(
     rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch
 ) -> None:

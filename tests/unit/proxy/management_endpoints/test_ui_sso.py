@@ -10485,7 +10485,7 @@ async def test_dashboard_session_cannot_enroll_a_user_in_the_configured_claude_t
     rust_auth_stores.team.rows[team_id] = {"team_id": team_id}
     user: Final = LiteLLM_UserTable(user_id=user_id, teams=[])
     prisma: Final = MagicMock()
-    prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=user)
+    prisma.writer_db.litellm_usertable.find_unique = AsyncMock(return_value=user)
     prisma.writer_db.litellm_teamtable.find_many = AsyncMock(return_value=[LiteLLM_TeamTable(team_id=team_id)])
     cache: Final = DualCache()
 

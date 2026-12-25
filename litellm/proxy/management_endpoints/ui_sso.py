@@ -3116,7 +3116,7 @@ async def _complete_cli_sso_from_browser_session(
             f"{urlencode({'redirect_to': cli_return_path})}",
             status_code=303,
         )
-    user_row: Final = await UserRepository(prisma_client).table.find_unique(
+    user_row: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(
         where={"user_id": _require_sso_user_id(session_key.user_id)}
     )
     if user_row is None:

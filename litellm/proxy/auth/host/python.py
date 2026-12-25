@@ -84,10 +84,12 @@ from litellm.proxy.auth.host.steps.budgets import BudgetChecks, proxy_budget_ale
 from litellm.proxy.auth.jwt import claims as claims_reading
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.auth.resolvers.grants import (
+    GrantOutcome,
     GrantResolver,
     LookupDegraded,
     ResolvedGrants,
     UserGone,
+    UserLoader,
     UserLookup,
     raise_public,
     user_models,
@@ -212,6 +214,42 @@ def _minted_for_an_earlier_user_row(key: UserAPIKeyAuth, user: LiteLLM_UserTable
     return user.created_at is None or _utc(user.created_at) != _utc(key.user_created_at)
 
 
+def _resolved_user(outcome: GrantOutcome) -> LiteLLM_UserTable | None:
+    match outcome:
+        case ResolvedGrants(user_object=user) | LookupDegraded(user_object=user):
+            return user
+        case _:
+            return None
+
+
+async def _user_object_from_database(
+    *,
+    user_id: str | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    user_id_upsert: bool,
+    parent_otel_span: Span | None,
+    proxy_logging_obj: ProxyLogging | None,
+    sso_user_id: str | None,
+    user_email: str | None,
+    email_verified: bool | None = None,
+) -> LiteLLM_UserTable | None:
+    """The writer's user row, which also replaces this worker's cached copy, for a stamp the cached row did not
+    match: another worker may have deleted and re-created the user while this worker still held the old row."""
+    return await get_user_object(
+        user_id=user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        user_id_upsert=user_id_upsert,
+        parent_otel_span=parent_otel_span,
+        proxy_logging_obj=proxy_logging_obj,
+        sso_user_id=sso_user_id,
+        user_email=user_email,
+        check_db_only=True,
+        email_verified=email_verified,
+    )
+
+
 def _refuse_login_for_an_earlier_user_row(user_id: str) -> NoReturn:
     with refusals_fail_authentication():
         raise ProxyException(
@@ -275,13 +313,13 @@ class PythonAuthHost:
             check_cache_only=check_cache_only,
         )
 
-    def _grants(self, prisma_client: PrismaClient | None) -> GrantResolver:
+    def _grants(self, prisma_client: PrismaClient | None, load_user: UserLoader = get_user_object) -> GrantResolver:
         return GrantResolver(
             prisma_client,
             self.user_api_key_cache,
             parent_otel_span=self.parent_otel_span,
             proxy_logging_obj=self.proxy_logging_obj,
-            load_user=get_user_object,
+            load_user=load_user,
             load_team=get_team_object,
             load_membership=get_team_membership,
         )
@@ -376,8 +414,15 @@ class PythonAuthHost:
         """A ``lite login`` key with the grants of its user's and team's current rows, so a `/team/update` or a
         demotion applies without a re-login. When a row cannot be read for a reason unrelated to the caller, the
         minted grants stand."""
-        outcome: Final = await self._grants(self.prisma_client).resolve(
+        cached: Final = await self._grants(self.prisma_client).resolve(
             UserLookup(user_id=key.user_id), team_id=key.team_id
+        )
+        outcome: Final = (
+            await self._grants(self.prisma_client, load_user=_user_object_from_database).resolve(
+                UserLookup(user_id=key.user_id), team_id=key.team_id
+            )
+            if _minted_for_an_earlier_user_row(key, _resolved_user(cached))
+            else cached
         )
         match outcome:
             case ResolvedGrants(user_object=user) | LookupDegraded(user_object=user) if _minted_for_an_earlier_user_row(
