@@ -17,7 +17,6 @@ from .batch_json_schema_branches import (
 _SchemaPath: TypeAlias = tuple[str, ...]
 _FieldKind: TypeAlias = Literal["an object", "a list", "a single value"]
 _ARRAY_ELEMENT: Final = "[]"
-_OBJECT_SUBSCHEMA_KEYWORDS: Final = SUBSCHEMA_KEYWORDS | {"properties"}
 _RECENT_SCHEMAS_KEPT: Final = 16
 
 
@@ -164,6 +163,7 @@ class _ColumnJsonSchemas:
         self._fields: set[_SchemaPath] = set()  # mutable-ok: same
         self._kinds: dict[_SchemaPath, _RecordedKind] = {}  # mutable-ok: same
         self._null_refusing_linenos: dict[_SchemaPath, dict[str, int]] = {}  # mutable-ok: same
+        self._sorted_null_refusing: dict[_SchemaPath, tuple[str, ...]] = {}  # mutable-ok: same
         self._recent_recorded: tuple[Mapping[str, object], ...] = ()
         self._recent_refused: tuple[tuple[Mapping[str, object], _MergeClash], ...] = ()
 
@@ -188,7 +188,10 @@ class _ColumnJsonSchemas:
         earlier: Final = self._null_refusing_linenos.get(node)
         if earlier is None or earlier.keys() <= keys:
             return None
-        return (*node, min(earlier.keys() - keys))
+        ordered: Final = self._sorted_null_refusing.get(node) or self._sorted_null_refusing.setdefault(
+            node, tuple(sorted(earlier))
+        )
+        return next(((*node, key) for key in ordered if key not in keys), None)
 
     def _clash_nulling_this_line(self, shape: _SchemaShape) -> _MergeClash | None:
         missing: Final = itertools.starmap(self._first_key_missing_at, shape.fields_by_node.items())
@@ -208,6 +211,7 @@ class _ColumnJsonSchemas:
         )
         for field in new_fields & shape.null_refusing_fields:
             self._null_refusing_linenos.setdefault(field[:-1], {})[field[-1]] = lineno
+            self._sorted_null_refusing.pop(field[:-1], None)
         return True
 
     def clash(self, schema: Mapping[str, object], lineno: int) -> _MergeClash | None:
