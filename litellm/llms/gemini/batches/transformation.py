@@ -50,7 +50,6 @@ OpenAIBatchStatus: TypeAlias = Literal[
 GEMINI_BATCH_RESOURCE_PREFIX: Final = "batches/"
 _GEMINI_FILE_RESOURCE_PREFIX: Final = "files/"
 _NO_HEADERS: Final[Mapping[str, str]] = MappingProxyType({})
-_STILL_RUNNING: Final[frozenset[OpenAIBatchStatus]] = frozenset({"validating", "in_progress", "finalizing"})
 _STATUS_MAP: Final[MappingProxyType[GeminiBatchState, OpenAIBatchStatus]] = MappingProxyType(
     {
         "BATCH_STATE_UNSPECIFIED": "validating",
@@ -203,11 +202,13 @@ def _auth_headers(headers: Mapping[str, str], api_key: str | None) -> dict[str, 
 
 
 def _batch_request(
-    method: Literal["GET", "POST"], batch_id: str, suffix: str, litellm_params: Mapping[str, object]
+    method: Literal["GET", "POST"],
+    bare_batch_id: str,
+    suffix: str,
+    litellm_params: Mapping[str, object],
+    headers: Mapping[str, str],
 ) -> BatchHttpRequest:
-    encoded_batch_id: Final = encode_url_path_segment(
-        batch_id.removeprefix(GEMINI_BATCH_RESOURCE_PREFIX), field_name="batch_id"
-    )
+    encoded_batch_id: Final = encode_url_path_segment(bare_batch_id, field_name="batch_id")
     api_base: Final = litellm_params.get("api_base")
     api_key: Final = litellm_params.get("api_key")
     return BatchHttpRequest(
@@ -216,7 +217,7 @@ def _batch_request(
             GeminiModelInfo.get_api_base(api_base if isinstance(api_base, str) else None),
             f"v1beta/{GEMINI_BATCH_RESOURCE_PREFIX}{encoded_batch_id}{suffix}",
         ),
-        headers=_auth_headers(_NO_HEADERS, api_key if isinstance(api_key, str) else None),
+        headers=_auth_headers(headers, api_key if isinstance(api_key, str) else None),
     )
 
 
@@ -289,7 +290,9 @@ class GeminiBatchesConfig(BaseBatchesCancelConfig):
         optional_params: Mapping[str, object],
         litellm_params: Mapping[str, object],
     ) -> dict[str, object]:  # mutable-ok: BaseBatchesConfig signature
-        return dict(_batch_request("GET", batch_id, "", litellm_params))
+        return dict(
+            _batch_request("GET", batch_id.removeprefix(GEMINI_BATCH_RESOURCE_PREFIX), "", litellm_params, _NO_HEADERS)
+        )
 
     def transform_retrieve_batch_response(
         self,
@@ -304,10 +307,11 @@ class GeminiBatchesConfig(BaseBatchesCancelConfig):
         self,
         batch_id: str,
         litellm_params: Mapping[str, object],
+        headers: Mapping[str, str],
     ) -> BatchCancelRequest:
         return BatchCancelRequest(
-            cancel=_batch_request("POST", batch_id, ":cancel", litellm_params),
-            read=_batch_request("GET", batch_id, "", litellm_params),
+            cancel=_batch_request("POST", batch_id, ":cancel", litellm_params, headers),
+            read=_batch_request("GET", batch_id, "", litellm_params, headers),
         )
 
     def transform_cancel_batch_response(
@@ -317,8 +321,7 @@ class GeminiBatchesConfig(BaseBatchesCancelConfig):
         logging_obj: object,
         litellm_params: Mapping[str, object],
     ) -> LiteLLMBatch:
-        batch: Final = _to_litellm_batch(GeminiBatchOperation.model_validate(raw_response.json()))
-        return batch.model_copy(update={"status": "cancelling"}) if batch.status in _STILL_RUNNING else batch
+        return _to_litellm_batch(GeminiBatchOperation.model_validate(raw_response.json()))
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: Mapping[str, str] | httpx.Headers

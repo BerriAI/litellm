@@ -260,7 +260,7 @@ def test_get_error_class(config):
 
 
 def test_cancel_request_posts_to_cancel_with_auth(config, api_key):
-    req = config.transform_cancel_batch_request(batch_id="job/with slash", litellm_params={})
+    req = config.transform_cancel_batch_request(batch_id="job/with slash", litellm_params={}, headers={})
     assert req == {
         "cancel": {
             "method": "POST",
@@ -272,10 +272,19 @@ def test_cancel_request_posts_to_cancel_with_auth(config, api_key):
 
 def test_cancel_request_prefers_litellm_params_credentials(config, api_key):
     req = config.transform_cancel_batch_request(
-        batch_id="job-1", litellm_params={"api_key": "sk-from-deployment", "api_base": "https://mistral.local"}
+        batch_id="job-1",
+        litellm_params={"api_key": "sk-from-deployment", "api_base": "https://mistral.local"},
+        headers={},
     )
     assert req["cancel"]["url"] == "https://mistral.local/v1/batch/jobs/job-1/cancel"
     assert req["cancel"]["headers"]["Authorization"] == "Bearer sk-from-deployment"
+
+
+def test_cancel_request_sends_caller_headers_beside_its_own_auth(config, api_key):
+    req = config.transform_cancel_batch_request(
+        batch_id="job-1", litellm_params={}, headers={"X-Gateway-Token": "t", "Authorization": "Bearer caller"}
+    )
+    assert req["cancel"]["headers"] == {"X-Gateway-Token": "t", "Authorization": f"Bearer {api_key}"}
 
 
 @pytest.mark.parametrize(

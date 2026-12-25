@@ -5648,13 +5648,14 @@ class BaseLLMHTTPHandler:
         litellm_params: Mapping[str, object],
         provider_config: BaseBatchesCancelConfig,
         logging_obj: "LiteLLMLoggingObj",
+        headers: Mapping[str, str],
         _is_async: bool = False,
         client: HTTPHandler | AsyncHTTPHandler | None = None,
         timeout: float | httpx.Timeout | None = None,
         model: str | None = None,
     ) -> LiteLLMBatch | Coroutine[object, object, LiteLLMBatch]:
         request: Final = provider_config.transform_cancel_batch_request(
-            batch_id=batch_id, litellm_params=litellm_params
+            batch_id=batch_id, litellm_params=litellm_params, headers=headers
         )
         if _is_async:
             return self.async_cancel_batch(

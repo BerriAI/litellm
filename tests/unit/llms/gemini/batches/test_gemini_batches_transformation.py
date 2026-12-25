@@ -199,25 +199,43 @@ def test_retrieve_request_prefers_litellm_params_api_key(config, api_key):
     assert req["headers"]["x-goog-api-key"] == "AIza-deployment"
 
 
-@pytest.mark.parametrize("batch_id", ["la6", "batches/la6"])
-def test_cancel_request_names_the_cancel_and_the_read_around_it(config, api_key, batch_id):
-    req = config.transform_cancel_batch_request(batch_id=batch_id, litellm_params={"api_base": "https://proxy.example"})
+def test_cancel_request_names_the_cancel_and_the_read_around_it(config, api_key):
+    req = config.transform_cancel_batch_request(
+        batch_id="la6", litellm_params={"api_base": "https://proxy.example"}, headers={"X-Gateway-Token": "t"}
+    )
     assert req == {
         "cancel": {
             "method": "POST",
             "url": "https://proxy.example/v1beta/batches/la6:cancel",
-            "headers": {"x-goog-api-key": api_key},
+            "headers": {"X-Gateway-Token": "t", "x-goog-api-key": api_key},
         },
         "read": {
             "method": "GET",
             "url": "https://proxy.example/v1beta/batches/la6",
-            "headers": {"x-goog-api-key": api_key},
+            "headers": {"X-Gateway-Token": "t", "x-goog-api-key": api_key},
         },
     }
 
 
+def test_cancel_request_sends_the_batch_id_exactly_as_given(config, api_key):
+    """The proxy checks who owns a batch by the id as the caller sent it, so the cancel must
+    address that same id at Gemini, never a rewritten one."""
+    req = config.transform_cancel_batch_request(batch_id="batches/la6", litellm_params={}, headers={})
+    assert req["cancel"]["url"] == "https://generativelanguage.googleapis.com/v1beta/batches/batches%2Fla6:cancel"
+    assert req["read"]["url"] == "https://generativelanguage.googleapis.com/v1beta/batches/batches%2Fla6"
+
+
+def test_cancel_request_auth_header_wins_over_a_caller_header_of_the_same_name(config, api_key):
+    req = config.transform_cancel_batch_request(
+        batch_id="la6", litellm_params={}, headers={"x-goog-api-key": "AIza-caller"}
+    )
+    assert req["cancel"]["headers"]["x-goog-api-key"] == api_key
+
+
 def test_cancel_request_prefers_litellm_params_api_key(config, api_key):
-    req = config.transform_cancel_batch_request(batch_id="la6", litellm_params={"api_key": "AIza-deployment"})
+    req = config.transform_cancel_batch_request(
+        batch_id="la6", litellm_params={"api_key": "AIza-deployment"}, headers={}
+    )
     assert req["cancel"]["headers"]["x-goog-api-key"] == "AIza-deployment"
     assert req["read"]["headers"]["x-goog-api-key"] == "AIza-deployment"
 
@@ -225,15 +243,15 @@ def test_cancel_request_prefers_litellm_params_api_key(config, api_key):
 @pytest.mark.parametrize(
     "gemini_state,openai_status",
     [
-        ("BATCH_STATE_PENDING", "cancelling"),
-        ("BATCH_STATE_RUNNING", "cancelling"),
+        ("BATCH_STATE_PENDING", "validating"),
+        ("BATCH_STATE_RUNNING", "in_progress"),
         ("BATCH_STATE_CANCELLED", "cancelled"),
         ("BATCH_STATE_SUCCEEDED", "completed"),
         ("BATCH_STATE_FAILED", "failed"),
         ("BATCH_STATE_EXPIRED", "expired"),
     ],
 )
-def test_cancel_response_reports_a_still_running_batch_as_cancelling(config, gemini_state, openai_status):
+def test_cancel_response_reports_gemini_state_as_retrieve_does(config, gemini_state, openai_status):
     batch = config.transform_cancel_batch_response(
         model=None, raw_response=_response(_operation(state=gemini_state)), logging_obj=None, litellm_params={}
     )

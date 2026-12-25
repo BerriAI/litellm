@@ -1019,6 +1019,7 @@ def cancel_batch(
                 batch_id=batch_id,
                 litellm_params=batch_litellm_params,
                 provider_config=provider_config,
+                headers=extra_headers or {},
                 logging_obj=_batch_logging_obj(
                     batch_kwargs,
                     model=model,

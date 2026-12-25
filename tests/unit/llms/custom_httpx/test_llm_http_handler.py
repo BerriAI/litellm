@@ -4746,6 +4746,7 @@ async def test_cancel_batch_posts_provider_cancel_request_and_maps_job(is_async)
             litellm_params={"api_key": provider_key},
             provider_config=MistralBatchesConfig(),
             logging_obj=logging_obj,
+            headers={},
             _is_async=is_async,
             client=client,
             model="mistral/mistral-ocr-latest",
@@ -4794,6 +4795,7 @@ async def _cancel_gemini_batch(client, is_async: bool):
             litellm_params={"api_key": "AIza-test"},
             provider_config=GeminiBatchesConfig(),
             logging_obj=_mistral_batch_logging_obj("batch_cancel"),
+            headers={},
             _is_async=is_async,
             client=client,
             model="gemini/gemini-3.8-flash",
@@ -4807,7 +4809,7 @@ _GEMINI_BATCH_URL: Final = "https://generativelanguage.googleapis.com/v1beta/bat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize(
-    "read_after,expected_status", [("BATCH_STATE_CANCELLED", "cancelled"), ("BATCH_STATE_RUNNING", "cancelling")]
+    "read_after,expected_status", [("BATCH_STATE_CANCELLED", "cancelled"), ("BATCH_STATE_RUNNING", "in_progress")]
 )
 async def test_cancel_batch_reads_the_batch_around_a_cancel_that_answers_none(is_async, read_after, expected_status):
     """Gemini answers a cancel with an empty object, so the handler returns the batch it reads
@@ -4836,7 +4838,9 @@ async def test_cancel_batch_reads_the_batch_around_a_cancel_that_answers_none(is
         ("BATCH_STATE_EXPIRED", "expired"),
     ],
 )
-async def test_cancel_batch_refuses_a_batch_that_already_finished_without_cancelling_it(is_async, finished_state, status):
+async def test_cancel_batch_refuses_a_batch_that_already_finished_without_cancelling_it(
+    is_async, finished_state, status
+):
     """Gemini accepts a cancel on a succeeded batch and drops its results, so a batch the first
     read finds finished gets OpenAI's 409 with no cancel sent, and nothing about it changes."""
     from litellm.llms.gemini.common_utils import GeminiError
@@ -4884,6 +4888,7 @@ async def test_cancel_batch_refuses_a_cancel_the_provider_answered_with_a_finish
                 litellm_params={"api_key": "sk-test"},
                 provider_config=MistralBatchesConfig(),
                 logging_obj=_mistral_batch_logging_obj("batch_cancel"),
+                headers={},
                 _is_async=is_async,
                 client=client,
                 model="mistral/mistral-small-latest",
@@ -4928,6 +4933,7 @@ async def test_cancel_batch_maps_provider_errors_through_config(is_async):
                 litellm_params={"api_key": "sk-test"},
                 provider_config=MistralBatchesConfig(),
                 logging_obj=_mistral_batch_logging_obj("batch_error"),
+                headers={},
                 _is_async=is_async,
                 client=client,
                 model="mistral/mistral-ocr-latest",
@@ -4955,6 +4961,7 @@ async def test_cancel_batch_sends_through_the_shared_client_when_none_is_injecte
             litellm_params={"api_key": "sk-test"},
             provider_config=MistralBatchesConfig(),
             logging_obj=_mistral_batch_logging_obj("batch_cancel"),
+            headers={},
             _is_async=is_async,
         )
     )

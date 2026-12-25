@@ -242,8 +242,9 @@ class BaseBatchesCancelConfig(BaseBatchesConfig):
         self,
         batch_id: str,
         litellm_params: Mapping[str, object],
+        headers: Mapping[str, str],
     ) -> BatchCancelRequest:
-        """Build the provider's cancel-job request for ``batch_id``."""
+        """Build the provider's cancel-job request for ``batch_id``, sending ``headers`` beside its auth."""
 
     @abstractmethod
     def transform_cancel_batch_response(

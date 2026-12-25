@@ -127,14 +127,14 @@ def _to_litellm_batch(job: MistralBatchJob) -> LiteLLMBatch:
 
 
 def _batch_http_request(
-    method: Literal["GET", "POST"], path: str, litellm_params: Mapping[str, object]
+    method: Literal["GET", "POST"], path: str, litellm_params: Mapping[str, object], headers: Mapping[str, str]
 ) -> BatchHttpRequest:
     api_base: Final = litellm_params.get("api_base")
     api_key: Final = litellm_params.get("api_key")
     return BatchHttpRequest(
         method=method,
         url=join_api_base(get_mistral_api_base(api_base if isinstance(api_base, str) else None), path),
-        headers=get_mistral_auth_headers(_NO_HEADERS, api_key if isinstance(api_key, str) else None),
+        headers=get_mistral_auth_headers(headers, api_key if isinstance(api_key, str) else None),
     )
 
 
@@ -203,7 +203,7 @@ class MistralBatchesConfig(BaseBatchesCancelConfig):
         litellm_params: Mapping[str, object],
     ) -> dict[str, object]:  # mutable-ok: BaseBatchesConfig signature
         encoded_batch_id: Final = encode_url_path_segment(batch_id, field_name="batch_id")
-        request: Final = _batch_http_request("GET", f"v1/batch/jobs/{encoded_batch_id}", litellm_params)
+        request: Final = _batch_http_request("GET", f"v1/batch/jobs/{encoded_batch_id}", litellm_params, _NO_HEADERS)
         return dict(request)
 
     def transform_retrieve_batch_response(
@@ -219,10 +219,11 @@ class MistralBatchesConfig(BaseBatchesCancelConfig):
         self,
         batch_id: str,
         litellm_params: Mapping[str, object],
+        headers: Mapping[str, str],
     ) -> BatchCancelRequest:
         encoded_batch_id: Final = encode_url_path_segment(batch_id, field_name="batch_id")
         return BatchCancelRequest(
-            cancel=_batch_http_request("POST", f"v1/batch/jobs/{encoded_batch_id}/cancel", litellm_params)
+            cancel=_batch_http_request("POST", f"v1/batch/jobs/{encoded_batch_id}/cancel", litellm_params, headers)
         )
 
     def transform_cancel_batch_response(

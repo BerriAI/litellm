@@ -809,11 +809,18 @@ def test_list__vertex_credentials_passthrough(seams):
 
 
 @pytest.mark.parametrize("provider", ["mistral", "gemini"])
-def test_cancel__provider_config_credentials_passthrough(seams, provider):
-    bm.cancel_batch(batch_id="b1", custom_llm_provider=provider, api_key="sk-user-key", api_base="https://user.test")
+def test_cancel__provider_config_credentials_and_headers_passthrough(seams, provider):
+    bm.cancel_batch(
+        batch_id="b1",
+        custom_llm_provider=provider,
+        api_key="sk-user-key",
+        api_base="https://user.test",
+        extra_headers={"X-Gateway-Token": "t"},
+    )
 
-    litellm_params = seams.base_http.cancel_batch.call_args.kwargs["litellm_params"]
-    assert (litellm_params["api_key"], litellm_params["api_base"]) == ("sk-user-key", "https://user.test")
+    kw = seams.base_http.cancel_batch.call_args.kwargs
+    assert (kw["litellm_params"]["api_key"], kw["litellm_params"]["api_base"]) == ("sk-user-key", "https://user.test")
+    assert kw["headers"] == {"X-Gateway-Token": "t"}
 
 
 def test_cancel__openai_credentials_passthrough(seams):
