@@ -13,6 +13,7 @@ from typing import (
 
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.caching.caching import request_cache_controls
 from litellm.litellm_core_utils.call_kwargs import optional_str
 from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.types.integrations.custom_logger import CHAT_COMPLETION_AGENTIC_SURFACE
@@ -211,8 +212,7 @@ class ResponsesToCompletionBridgeHandler:
         # would raise a duplicate-keyword TypeError.
         request_data["custom_llm_provider"] = custom_llm_provider
         request_data["model"] = _restore_routing_prefix(model, custom_llm_provider)
-        if kwargs.get("cache") is not None:
-            request_data["cache"] = kwargs["cache"]
+        request_data.update(request_cache_controls(kwargs))
         if kwargs.get(HEADROOM_REQUEST_CONTEXT_KEY) is not None:
             request_data[HEADROOM_REQUEST_CONTEXT_KEY] = kwargs[HEADROOM_REQUEST_CONTEXT_KEY]
         result: Final = responses(**request_data, **PROMPT_MANAGEMENT_APPLIED)
@@ -329,8 +329,7 @@ class ResponsesToCompletionBridgeHandler:
         # would raise a duplicate-keyword TypeError.
         request_data["custom_llm_provider"] = custom_llm_provider
         request_data["model"] = _restore_routing_prefix(model, custom_llm_provider)
-        if kwargs.get("cache") is not None:
-            request_data["cache"] = kwargs["cache"]
+        request_data.update(request_cache_controls(kwargs))
         if kwargs.get(HEADROOM_REQUEST_CONTEXT_KEY) is not None:
             request_data[HEADROOM_REQUEST_CONTEXT_KEY] = kwargs[HEADROOM_REQUEST_CONTEXT_KEY]
         result: Final = await aresponses(

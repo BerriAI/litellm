@@ -1,3 +1,4 @@
+import asyncio
 import itertools
 from datetime import datetime
 from typing import Final
@@ -9,6 +10,8 @@ import respx
 
 import litellm
 from litellm.caching.caching import Cache
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.completion_extras.litellm_responses_transformation.handler import (
     ResponsesToCompletionBridgeHandler,
 )
@@ -193,3 +196,56 @@ async def test_acompletion_without_cache_field_is_served_from_cache(_bridged_cac
 
     assert len(_bridged_cache_edge.calls) == 1
     assert [first.id, second.id] == ["resp_1", "resp_1"]
+
+
+@pytest.mark.parametrize("cache_control", [{"caching": False}, {"cache_key": "fresh"}])
+def test_completion_cache_controls_reach_the_bridged_call(_bridged_cache_edge, cache_control):
+    litellm.completion(**_GPT_6_REQUEST)
+    second = litellm.completion(**_GPT_6_REQUEST, **cache_control)
+
+    assert len(_bridged_cache_edge.calls) == 2
+    assert second.id == "resp_2"
+
+
+@pytest.mark.parametrize("legacy_caching_flag", [True, False])
+def test_bridged_completion_succeeds_with_the_deprecated_litellm_caching_flag_set(
+    _bridged_cache_edge, monkeypatch, legacy_caching_flag
+):
+    monkeypatch.setattr(litellm, "caching", legacy_caching_flag)
+
+    response = litellm.completion(**_GPT_6_REQUEST, caching=False)
+
+    assert response.id == "resp_1"
+
+
+@pytest.mark.parametrize("cache_control", [{"caching": False}, {"cache_key": "fresh"}])
+@pytest.mark.asyncio
+async def test_acompletion_cache_controls_reach_the_bridged_call(_bridged_cache_edge, cache_control):
+    await litellm.acompletion(**_GPT_6_REQUEST)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    second = await litellm.acompletion(**_GPT_6_REQUEST, **cache_control)
+
+    assert len(_bridged_cache_edge.calls) == 2
+    assert second.id == "resp_2"
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.mark.asyncio
+async def test_acompletion_ttl_reaches_the_bridged_call(_bridged_cache_edge, monkeypatch):
+    clock: Final = _FakeClock()
+    monkeypatch.setattr(litellm, "cache", Cache(type="local", _backend=InMemoryCache(clock=clock)))
+
+    await litellm.acompletion(**_GPT_6_REQUEST, ttl=5)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    clock.now += 10
+    second = await litellm.acompletion(**_GPT_6_REQUEST, ttl=5)
+
+    assert len(_bridged_cache_edge.calls) == 2
+    assert second.id == "resp_2"

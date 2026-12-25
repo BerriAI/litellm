@@ -291,7 +291,7 @@ from litellm.utils import (
 
 from ._logging import WarningLogger, verbose_logger
 from .batch_completion.main import acompletion_from_deployments, deployments_for
-from .caching.caching import disable_cache, enable_cache, update_cache
+from .caching.caching import disable_cache, enable_cache, request_cache_controls, update_cache
 from .litellm_core_utils.core_helpers import (
     allowed_openai_param_names,
     as_str_mapping,
@@ -5852,7 +5852,7 @@ def completion(
                     custom_llm_provider=custom_llm_provider,
                     encoding=_get_encoding(),
                     stream=dispatch_stream,
-                    cache=kwargs.get("cache"),
+                    **request_cache_controls(kwargs),
                     _headroom_request_context=kwargs.get("_headroom_request_context"),
                 ),
             )

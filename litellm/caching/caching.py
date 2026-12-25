@@ -374,6 +374,18 @@ def _request_message_count(kwargs: Mapping[str, object]) -> int:
     return responses_input_message_count(kwargs.get("input")) or 0
 
 
+REQUEST_CACHE_CONTROL_PARAMS: Final = ("caching", "cache", "cache_key", "ttl")
+
+
+REQUEST_CACHE_OPT_OUT_PARAMS: Final = ("caching", "cache", "ttl")
+
+
+def request_cache_controls(
+    request_kwargs: Mapping[str, object], params: tuple[str, ...] = REQUEST_CACHE_CONTROL_PARAMS
+) -> Mapping[str, object]:
+    return MappingProxyType({key: request_kwargs[key] for key in params if key in request_kwargs})
+
+
 def with_caller_message_count(request_kwargs: Mapping[str, object], count: int | None) -> Mapping[str, object]:
     """The `cache` kwarg a bridge's inner call takes so `max_messages` counts what the caller sent, keeping a count
     an outer bridge already stamped"""
