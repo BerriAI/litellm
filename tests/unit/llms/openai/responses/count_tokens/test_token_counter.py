@@ -967,6 +967,21 @@ async def test_openai_format_count_sends_every_response_format_field_chat_comple
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model_info", [{}, {"mode": "responses"}])
+@pytest.mark.parametrize("json_schema", ["weather", None])
+async def test_openai_format_count_leaves_out_a_json_schema_that_is_not_an_object(
+    monkeypatch: pytest.MonkeyPatch, model_info: Mapping[str, object], json_schema: JsonValue
+) -> None:
+    counted: Final = await _openai_format_count_body(
+        monkeypatch,
+        _chat_deployment({}, model_info),
+        chat_params={"response_format": {"type": "json_schema", "json_schema": json_schema}},
+    )
+
+    assert "text" not in counted
+
+
+@pytest.mark.asyncio
 async def test_openai_format_count_answers_an_error_for_a_responses_deployment_with_a_malformed_api_base() -> None:
     deployment: Final = _chat_deployment(
         {"api_base": "http://[bad", "instructions": DEPLOYMENT_RULES}, {"mode": "responses"}
