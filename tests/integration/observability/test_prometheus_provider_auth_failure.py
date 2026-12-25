@@ -66,6 +66,8 @@ DEPLOYMENT_SERIES: Final = (FAILURES, TOTALS, LLM_FAILED, STATE)
 ENDPOINT_CELLS: Final = (
     "chat",
     "chat-stream",
+    "queue",
+    "queue-stream",
     "messages",
     "messages-stream",
     "responses",
@@ -80,6 +82,11 @@ REJECTED_CELLS: Final = (
     "fallback",
     "burst",
     "caller-api-key",
+    "queue-caller-api-key",
+    "queue-caller-api-key-stream",
+    "queue-caller-extra-headers",
+    "queue-caller-headers",
+    "queue-caller-provider-specific-header",
     "caller-extra-headers",
     "caller-headers",
     "caller-provider-specific-header",
@@ -447,6 +454,9 @@ def send(gateway: Gateway, cell: str, model: str | None = None, key: str | None 
         return gateway.request("POST", "/v1/responses", {"model": asked, "input": cell, "stream": stream}, key=key)
     if cell == "embeddings":
         return gateway.request("POST", "/v1/embeddings", {"model": asked, "input": cell}, key=key)
+    if cell.startswith("queue"):
+        queued: Final = {"model": asked, "messages": messages(cell), "stream": stream, "priority": 0}
+        return gateway.request("POST", "/queue/chat/completions", queued, key=key)
     return gateway.request(
         "POST", "/v1/chat/completions", {"model": asked, "messages": messages(cell), "stream": stream}, key=key
     )
@@ -677,6 +687,40 @@ def test_a_provider_401_on_an_authorization_header_the_caller_sends_stays_out_of
     assert values(samples, TOTALS, model_id=identity(cell)) == [], observed
     assert values(samples, LLM_FAILED, model_id=identity(cell)) == [], observed
     assert values(samples, STATE, model_id=identity(cell)) == [], observed
+
+
+@pytest.mark.parametrize(
+    "cell,field",
+    [
+        ("queue-caller-api-key", "api_key"),
+        ("queue-caller-api-key-stream", "api_key"),
+        ("queue-caller-extra-headers", "extra_headers"),
+        ("queue-caller-headers", "headers"),
+        ("queue-caller-provider-specific-header", "provider_specific_header"),
+    ],
+)
+def test_a_provider_401_on_a_credential_the_caller_sends_to_the_queue_route_stays_out_of_the_deployment_metrics(
+    rig: Rig, cell: str, field: str
+) -> None:
+    caller_key: Final = f"sk-{cell}-{uuid.uuid4().hex}"
+    sent: Final = caller_key if field == "api_key" else caller_header(field, "Authorization", f"Bearer {caller_key}")
+    before: Final = deployment_series(scrape(rig.gateway))
+    rig.upstream.drain()
+    response: Final = rig.gateway.request(
+        "POST",
+        "/queue/chat/completions",
+        {
+            "model": name(cell),
+            "messages": messages(cell),
+            "priority": 0,
+            "stream": cell.endswith("-stream"),
+            field: sent,
+        },
+    )
+    assert response.status_code == 401, response.text
+    assert [request.headers["authorization"] for request in rig.upstream.drain()] == [f"Bearer {caller_key}"]
+    samples: Final = until(rig.gateway, PROXY_FAILED, requested_model=name(cell))
+    assert deployment_series(samples) - before == frozenset(), recorded(samples, requested_model=name(cell))
 
 
 @pytest.mark.parametrize(
