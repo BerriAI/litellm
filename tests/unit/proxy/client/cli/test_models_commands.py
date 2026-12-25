@@ -604,7 +604,7 @@ def test_models_add_refuses_a_model_without_its_upstream_model(mock_client, cli_
 
     assert result.exit_code == 2, result.output
     assert "--param model=<provider>/<model> is required" in result.output
-    assert "-p model=openai/gpt-6.1-sol" in result.output
+    assert "-p model=<provider>/gpt-6.1-sol" in result.output
     mock_client.return_value.models.new.assert_not_called()
 
 
@@ -647,6 +647,12 @@ def test_models_json_params_go_out_parsed_unless_the_param_takes_only_text_or_is
             'vertex_credentials={"type": "service_account"}',
             "-p",
             'api_key={"secret_name": "openai"}',
+            "-p",
+            "thinking=true",
+            "-p",
+            "custom_null=null",
+            "-p",
+            "custom_number=1e5",
         ],
     )
 
@@ -658,10 +664,13 @@ def test_models_json_params_go_out_parsed_unless_the_param_takes_only_text_or_is
         "user": '{"id": 1}',
         "vertex_credentials": '{"type": "service_account"}',
         "api_key": '{"secret_name": "openai"}',
+        "thinking": True,
+        "custom_null": None,
+        "custom_number": 100000.0,
     }
 
 
-@pytest.mark.parametrize("value", ['{"a": NaN}', "[Infinity]", "[1e400]"])
+@pytest.mark.parametrize("value", ['{"a": NaN}', "[Infinity]", "[1e400]", "1e400", "NaN"])
 def test_models_add_sends_a_json_value_holding_a_non_finite_number_as_text(mock_client, cli_runner, value):
     mock_client.return_value.models.new.return_value = {}
 

@@ -341,8 +341,6 @@ _ROUTER_TEXT_PARAMS: Final = frozenset(
         "req_format",
     }
 )
-_INTEGER: Final = re.compile(r"-?(0|[1-9]\d*)")
-_DECIMAL: Final = re.compile(r"-?(0|[1-9]\d*)\.\d+")
 _PARAM_HELP: Final = (
     "Model parameters in key=value format (can be specified multiple times). "
     "A number, true/false, or JSON list or object is sent as that type unless the parameter takes text. "
@@ -383,14 +381,17 @@ def _takes_only_text(annotation: object) -> bool:
     return kinds <= {str} if kinds else annotation is str
 
 
-def _undeclared_value(value: str) -> JsonValue:
-    if value in ("true", "false"):
+def _structured_value(annotation: object, value: str) -> JsonValue:
+    if value in ("true", "false") and bool in get_args(annotation):
         return value == "true"
-    if _INTEGER.fullmatch(value):
-        return int(value)
-    if _DECIMAL.fullmatch(value):
-        return float(value)
     return _container_or_text(value)
+
+
+def _undeclared_value(value: str) -> JsonValue:
+    try:
+        return _JSON.validate_json(value)
+    except ValidationError:
+        return value
 
 
 def _typed_param_value(name: str, value: str) -> JsonValue:
@@ -410,7 +411,7 @@ def _typed_param_value(name: str, value: str) -> JsonValue:
     annotation: Final = chat_params[name]
     kind: Final = _scalar_type(annotation)
     if kind is None:
-        return value if _takes_only_text(annotation) else _container_or_text(value)
+        return value if _takes_only_text(annotation) else _structured_value(annotation, value)
     try:
         return _scalar_adapter(kind).validate_python(value)
     except ValidationError:
@@ -442,7 +443,7 @@ def add_model(ctx: click.Context, model_name: str, param: tuple[str, ...], info:
     if "model" not in model_params:
         raise click.UsageError(
             f"--param model=<provider>/<model> is required, the upstream model {model_name} routes to, "
-            f"like -p model=openai/{model_name}"
+            f"like -p model=<provider>/{model_name}"
         )
     model_info: Final = dict(i.split("=", 1) for i in info) if info else None
 
