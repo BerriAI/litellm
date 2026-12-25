@@ -9444,6 +9444,53 @@ def test_hosted_vllm_stream_sends_empty_content_on_token_id_only_chunks(logging_
     ] == [("", [11]), ("", [220]), ("1", [16])]
 
 
+def _vllm_text_completion_chunk(text: str, finish_reason: str | None, **choice_extras: object) -> Completion:
+    return Completion.construct(
+        id="cmpl-1",
+        created=1,
+        model="m",
+        object="text_completion",
+        choices=[{"index": 0, "text": text, "finish_reason": finish_reason, "logprobs": None, **choice_extras}],
+    )
+
+
+@pytest.mark.parametrize(
+    ("call_type", "expected_prompt_token_ids"),
+    [
+        ("text_completion", [[45764, 15588, 13], None]),
+        ("atext_completion", [[45764, 15588, 13], None]),
+        ("completion", [None, None]),
+        ("acompletion", [None, None]),
+    ],
+)
+def test_text_completion_openai_stream_relays_vllm_prompt_token_ids_only_to_text_completion_callers(
+    call_type: str, expected_prompt_token_ids: list[list[int] | None]
+) -> None:
+    stream: Final = CustomStreamWrapper(
+        completion_stream=iter(
+            (
+                _vllm_text_completion_chunk(" What", None, prompt_token_ids=[45764, 15588, 13], token_ids=[3555]),
+                _vllm_text_completion_chunk(" is", "length", prompt_token_ids=None, token_ids=[374]),
+            )
+        ),
+        model="m",
+        custom_llm_provider="text-completion-openai",
+        logging_obj=Logging(
+            model="m",
+            messages=[{"role": "user", "content": "Say hi."}],
+            stream=True,
+            call_type=call_type,
+            start_time=time.time(),
+            litellm_call_id="call-1",
+            function_id="function-1",
+        ),
+    )
+    choices: Final = [chunk.choices[0].model_dump() for chunk in stream if chunk.choices]
+
+    assert [choice.get("token_ids") for choice in choices if choice.get("token_ids")] == [[3555], [374]]
+    assert [choice.get("prompt_token_ids") for choice in choices if choice.get("token_ids")] == expected_prompt_token_ids
+
+
 def test_hosted_vllm_stream_keeps_held_back_token_ids_on_their_own_choice(logging_obj: Logging) -> None:
     emitted: Final = _hosted_vllm_stream_choices(
         logging_obj,

@@ -89,6 +89,7 @@ from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     CHOICE_LOGPROBS_OR_JSON,
     CacheCreationTokenDetails,
+    CallTypes,
     CompletionTokensDetailsWrapper,
     Delta,
     LlmProviders,
@@ -1406,7 +1407,9 @@ class CustomStreamWrapper:
                 "is_finished": is_finished,
                 "finish_reason": finish_reason,
                 "usage": usage,
-                "chunk_choice_fields": _non_null_upstream_choice_fields(chunk, TEXT_COMPLETION_CHUNK_CHOICE_FIELDS),
+                "chunk_choice_fields": _non_null_upstream_choice_fields(
+                    chunk, self._streamed_chunk_choice_field_names()
+                ),
                 "choice_index": choice_index,
                 "sibling_finish_reason": finish_reason if choice_index != _CLOSING_CHOICE_INDEX else None,
             }
@@ -2802,9 +2805,12 @@ class CustomStreamWrapper:
         return model_response.model_copy(update={"choices": sibling_choices})
 
     def _streamed_chunk_choice_field_names(self) -> tuple[str, ...]:
-        if self.custom_llm_provider == "text-completion-openai":
+        if self.custom_llm_provider == "text-completion-openai" and self._serves_a_text_completion_call():
             return TEXT_COMPLETION_CHUNK_CHOICE_FIELDS
         return STREAM_CHUNK_CHOICE_FIELDS
+
+    def _serves_a_text_completion_call(self) -> bool:
+        return self.logging_obj.call_type in (CallTypes.text_completion.value, CallTypes.atext_completion.value)
 
     def _released_chunk_choice_field_names(self) -> tuple[str, ...]:
         return _field_names_released_under_rules(self._streamed_chunk_choice_field_names())
