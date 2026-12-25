@@ -1403,7 +1403,7 @@ async def test_text_search_follow_up_logs_the_request_the_caller_sent(asynchrono
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("timeout", [5, httpx.Timeout(5)], ids=["seconds", "httpx_timeout"])
+@pytest.mark.parametrize("timeout", [5, "5", httpx.Timeout(5)], ids=["seconds", "numeric_string", "httpx_timeout"])
 @pytest.mark.asyncio
 async def test_text_search_follow_up_only_gets_the_time_left_of_the_callers_timeout(
     asynchronous: bool, timeout: float | httpx.Timeout
@@ -1415,7 +1415,7 @@ async def test_text_search_follow_up_only_gets_the_time_left_of_the_callers_time
     )
 
     assert hits == ["text at rank 3", "text at rank 4"]
-    assert knowledge_base.read_timeouts[0] == 5
+    assert float(knowledge_base.read_timeouts[0]) == 5
     assert knowledge_base.read_timeouts[1] <= 4.7
 
 
@@ -1428,3 +1428,16 @@ async def test_text_search_sends_no_follow_up_once_the_callers_timeout_is_spent(
 
     assert hits == []
     assert len(knowledge_base.searches) == 1
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("kinds", ["IIITT", "TTTTT"], ids=["follow_up", "no_follow_up"])
+@pytest.mark.asyncio
+async def test_text_search_with_a_timeout_that_is_not_a_number_still_searches(asynchronous: bool, kinds: str) -> None:
+    knowledge_base: Final = _MultimodalKnowledgeBase(kinds)
+
+    hits: Final = await _search_multimodal_knowledge_base(
+        asynchronous, knowledge_base, max_num_results=2, timeout="soon"
+    )
+
+    assert len(hits) == 2

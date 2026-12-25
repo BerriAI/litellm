@@ -813,9 +813,21 @@ def _less(seconds: float | None, elapsed: float) -> float | None:
     return None if seconds is None else seconds - elapsed
 
 
-def _time_left(timeout: float | httpx.Timeout | None, elapsed: float) -> float | httpx.Timeout | None:
+def _seconds(timeout: object) -> float | None:
     if isinstance(timeout, (int, float)):
-        return timeout - elapsed
+        return float(timeout)
+    if not isinstance(timeout, str):
+        return None
+    try:
+        return float(timeout)
+    except ValueError:
+        return None
+
+
+def _time_left(timeout: float | httpx.Timeout | None, elapsed: float) -> float | httpx.Timeout | None:
+    seconds: Final = _seconds(timeout)
+    if seconds is not None:
+        return seconds - elapsed
     if isinstance(timeout, httpx.Timeout):
         return httpx.Timeout(
             connect=_less(timeout.connect, elapsed),
@@ -828,7 +840,7 @@ def _time_left(timeout: float | httpx.Timeout | None, elapsed: float) -> float |
 
 def _time_spent(left: float | httpx.Timeout | None) -> bool:
     phases: Final = (left.connect, left.read, left.write, left.pool) if isinstance(left, httpx.Timeout) else (left,)
-    return any(seconds is not None and seconds <= 0 for seconds in phases)
+    return any(isinstance(seconds, (int, float)) and seconds <= 0 for seconds in phases)
 
 
 def _follow_up_send(
