@@ -1677,17 +1677,30 @@ def _unplaced_repeats(said: tuple[str, ...], reply: str, aligned: tuple[str, ...
     )
 
 
+def _may_misplace(
+    repeats: frozenset[str], originals: tuple[str, ...], shown: tuple[str, ...], other: tuple[str, ...]
+) -> bool:
+    """True when the reply still shows a repeated word that it hid somewhere and the other scan hid somewhere too"""
+    said: Final = _normalized(originals)
+    still_shown: Final = frozenset(
+        word for word, original, kept in zip(said, originals, shown) if word in repeats and not _changed(original, kept)
+    )
+    return any(_changed(original, hidden) for word, original, hidden in zip(said, originals, other) if word in still_shown)
+
+
 def _confirmed(sent: str, carried: str, own: str) -> str:
     """A copy in another form keeps what it carried unless its own scan hides more, and hides what either one hid"""
-    if _hides_all(sent, carried, own):
-        return carried
-    if _hides_all(sent, own, carried):
-        return own
     originals: Final = _tokens(sent)
     kept: Final = _aligned_texts(originals, _tokens(carried), keep_added=False)
     scanned: Final = _aligned_texts(originals, _tokens(own), keep_added=False)
     said: Final = _normalized(originals)
-    unplaced: Final = _unplaced_repeats(said, carried, kept) | _unplaced_repeats(said, own, scanned)
+    unplaced_kept: Final = _unplaced_repeats(said, carried, kept)
+    unplaced_scanned: Final = _unplaced_repeats(said, own, scanned)
+    if _hides_all(sent, carried, own):
+        return _with_tokens(sent, iter(kept)) if _may_misplace(unplaced_kept, originals, kept, scanned) else carried
+    if _hides_all(sent, own, carried):
+        return _with_tokens(sent, iter(scanned)) if _may_misplace(unplaced_scanned, originals, scanned, kept) else own
+    unplaced: Final = unplaced_kept | unplaced_scanned
     hidden: Final = partial(_hidden_by_either, said=frozenset(said))
     return _with_tokens(
         sent,

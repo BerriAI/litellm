@@ -5564,6 +5564,14 @@ class TestCopiesTheGuardrailReturnedNothingFor:
                 ["", "", "", ""],
                 id="repeated_word_each_scan_hid_a_different_one_of_is_not_shown",
             ),
+            pytest.param(
+                "Dana met Dana Dana",
+                "dana met dana dana",
+                "met dana",
+                "dana met [PERSON] dana",
+                ["", "met", "", "dana"],
+                id="repeated_word_the_shorter_reply_kept_is_not_shown_where_the_own_scan_hid_it",
+            ),
         ],
     )
     async def test_a_copy_whose_scans_disagree_shows_no_word_either_scan_hid(
