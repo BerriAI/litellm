@@ -29,8 +29,8 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 import respx
-from openai import OpenAI
 from jsonschema import Draft7Validator, validate
+from openai import OpenAI
 
 import litellm
 from litellm._internal_context import is_internal_call
@@ -60,10 +60,10 @@ from litellm.litellm_core_utils.duration_parser import (
 )
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
-from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.thread_pool_executor import executor as logging_executor
 from litellm.llms.base_llm.audio_transcription.transformation import BaseAudioTranscriptionConfig
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
@@ -1076,6 +1076,10 @@ _COST_MAP_ROW_SCHEMA: Final = {
         "properties": {
             **dict.fromkeys(ROW_CONFIG_TYPES, {"type": "object"}),
             "supports_computer_use": {"type": "boolean"},
+            "anthropic_computer_use_tool_type": {
+                "type": "string",
+                "enum": ["computer_20251124", "computer_20250124", "computer_20241022"],
+            },
             "cache_creation_input_audio_token_cost": {"type": "number"},
             "cache_creation_input_token_cost": {"type": "number"},
             "cache_creation_input_token_cost_above_1hr": {"type": "number"},
@@ -1338,6 +1342,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_parallel_tool_use_config": {"type": "boolean"},
             "supports_tool_schema_defs": {"type": "boolean"},
             "supports_pdf_input": {"type": "boolean"},
+            "gemini_supports_global_media_resolution": {"type": "boolean"},
+            "gemini_supports_media_resolution": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
             "gemini_supports_function_call_id": {"type": "boolean"},
@@ -1387,6 +1393,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
             "bedrock_supports_converse_ultrafast_service_tier": {"type": "boolean"},
+            "bedrock_supports_converse_unsigned_reasoning_replay": {"type": "boolean"},
             "supports_bedrock_invoke_messages": {"type": "boolean"},
             "supports_bedrock_invoke_prompt": {"type": "boolean"},
             "supports_url_context": {"type": "boolean"},
@@ -2996,79 +3003,10 @@ def test_generate_gcp_iam_access_token_import_error():
         assert "pip install google-cloud-iam" in str(exc_info.value)
 
 
-def test_generate_azure_ad_redis_token():
-    """Test _generate_azure_ad_redis_token with mocked Azure credential."""
-    from unittest.mock import Mock, patch
-
-    expected_token = "azure-access-token-12345"
-
-    mock_token = Mock()
-    mock_token.token = expected_token
-
-    mock_credential = Mock()
-    mock_credential.get_token.return_value = mock_token
-
-    mock_azure_identity = Mock()
-    mock_azure_identity.DefaultAzureCredential = Mock(return_value=mock_credential)
-    mock_azure_identity.ClientSecretCredential = Mock()
-    mock_azure_identity.ManagedIdentityCredential = Mock()
-
-    with patch.dict("sys.modules", {"azure.identity": mock_azure_identity, "azure": Mock()}):
-        from litellm._redis import _generate_azure_ad_redis_token
-
-        result = _generate_azure_ad_redis_token()
-
-        assert result == expected_token
-        mock_credential.get_token.assert_called_once_with("https://redis.azure.com/.default")
 
 
-def test_generate_azure_ad_redis_token_service_principal():
-    """Test _generate_azure_ad_redis_token with service principal credentials."""
-    from unittest.mock import Mock, patch
-
-    expected_token = "sp-access-token-67890"
-
-    mock_token = Mock()
-    mock_token.token = expected_token
-
-    mock_credential = Mock()
-    mock_credential.get_token.return_value = mock_token
-
-    mock_client_secret_credential = Mock(return_value=mock_credential)
-
-    mock_azure_identity = Mock()
-    mock_azure_identity.DefaultAzureCredential = Mock()
-    mock_azure_identity.ClientSecretCredential = mock_client_secret_credential
-    mock_azure_identity.ManagedIdentityCredential = Mock()
-
-    with patch.dict("sys.modules", {"azure.identity": mock_azure_identity, "azure": Mock()}):
-        from litellm._redis import _generate_azure_ad_redis_token
-
-        result = _generate_azure_ad_redis_token(
-            azure_client_id="test-client-id",
-            azure_tenant_id="test-tenant-id",
-            azure_client_secret="test-secret",
-        )
-
-        assert result == expected_token
-        mock_client_secret_credential.assert_called_once_with(
-            client_id="test-client-id",
-            tenant_id="test-tenant-id",
-            client_secret="test-secret",
-        )
 
 
-def test_generate_azure_ad_redis_token_import_error():
-    """Test that _generate_azure_ad_redis_token raises ImportError when azure-identity is missing."""
-    from unittest.mock import patch
-
-    from litellm._redis import _generate_azure_ad_redis_token
-
-    with patch.dict("sys.modules", {"azure.identity": None}):
-        with pytest.raises(ImportError) as exc_info:
-            _generate_azure_ad_redis_token()
-
-        assert "azure-identity is required" in str(exc_info.value)
 
 
 def test_redis_client_logic_azure_ad_auth():

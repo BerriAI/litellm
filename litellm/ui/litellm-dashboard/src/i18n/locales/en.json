@@ -609,6 +609,14 @@
       "loading": "Loading…",
       "emptyQueue": "No changes here.",
       "emptyHistory": "This agent has no saved versions.",
+      "emptyHint": "Proposed changes show up here.",
+      "emptyHistoryHint": "Saved versions of this agent show up here.",
+      "columns": {
+        "change": "Change",
+        "state": "State",
+        "by": "By",
+        "date": "Date"
+      },
       "deletedAgent": "Deleted agent",
       "version": "Version {{version}}",
       "author": "{{author}}, {{time}}",
