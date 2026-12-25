@@ -189,15 +189,17 @@ def _without_ids(chunks: list[dict[str, object]]) -> list[dict[str, object]]:
 
 @pytest.mark.parametrize("model", ["mistral-large-4-0", "gpt-5.4-mini"])
 @pytest.mark.parametrize(
-    ("general_settings", "request_fields"),
+    ("general_settings", "request_fields", "streams_usage"),
     [
-        ({"always_include_stream_usage": True}, {}),
-        ({}, {"stream_options": {"include_usage": True}}),
+        ({"always_include_stream_usage": True}, {}, True),
+        ({}, {"stream_options": {"include_usage": True}}, True),
+        ({}, {"stream_options": {"include_usage": False}}, False),
+        ({}, {"stream_options": {}}, False),
     ],
-    ids=["admin-turned-usage-on", "client-asked-for-usage"],
+    ids=["admin-turned-usage-on", "client-asked-for-usage", "client-turned-usage-off", "client-sent-empty-options"],
 )
-def test_a_mistral_sdk_client_that_asked_for_usage_gets_the_stream_any_client_gets(
-    client, auth_as, mistral_and_azure_streams, monkeypatch, model, general_settings, request_fields
+def test_a_mistral_sdk_client_that_set_stream_usage_gets_the_stream_any_client_gets(
+    client, auth_as, mistral_and_azure_streams, monkeypatch, model, general_settings, request_fields, streams_usage
 ):
     monkeypatch.setattr(proxy_server, "general_settings", general_settings)
 
@@ -205,7 +207,7 @@ def test_a_mistral_sdk_client_that_asked_for_usage_gets_the_stream_any_client_ge
     mistral_chunks = _streamed_chunks(client, auth_as, model, "mistral-client-python/3.5.0", **request_fields)
 
     assert _without_ids(mistral_chunks) == _without_ids(openai_chunks)
-    assert any(chunk.get("usage") for chunk in mistral_chunks)
+    assert any(chunk.get("usage") for chunk in mistral_chunks) == streams_usage
 
 
 @pytest.mark.parametrize(

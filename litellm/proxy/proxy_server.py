@@ -658,6 +658,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
     read_request_body,
     resolve_inference_model,
     safe_get_request_headers,
+    safe_get_request_parsed_body,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
@@ -11979,12 +11980,10 @@ def _sent_by_mistral_sdk(request: Request | None) -> bool:
     return request is not None and is_mistral_sdk_user_agent(request.headers.get("user-agent", ""))
 
 
-def _usage_left_to_the_proxy(
-    request_data: Mapping[str, object], settings: Mapping[str, object], strip_stream_usage: bool
-) -> bool:
+def _usage_left_to_the_proxy(request: Request | None, settings: Mapping[str, object]) -> bool:
     if isinstance(settings.get("always_include_stream_usage"), bool):
         return False
-    return strip_stream_usage or "stream_options" not in request_data
+    return "stream_options" not in (safe_get_request_parsed_body(request) or {})
 
 
 async def _iter_with_keepalive(
@@ -12276,8 +12275,7 @@ async def async_data_generator(
         initial_keepalive_seconds: Final = resolve_keepalive_seconds(response)
         chunk_source: Final = (
             mistral_shaped_stream(stream_iterator)
-            if _sent_by_mistral_sdk(request)
-            and _usage_left_to_the_proxy(request_data, response_model_settings, strip_stream_usage)
+            if _sent_by_mistral_sdk(request) and _usage_left_to_the_proxy(request, response_model_settings)
             else stream_iterator
         )
         stream_source = (
