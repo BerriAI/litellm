@@ -4910,6 +4910,7 @@ dependencies = [
  "percent-encoding",
  "reqwest",
  "rstest",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5204,6 +5205,7 @@ name = "litellm-router-core"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "criterion",
  "jiff",
  "litellm-cache",
  "litellm-core-utils",
@@ -5222,6 +5224,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "veil",
 ]
 
 [[package]]

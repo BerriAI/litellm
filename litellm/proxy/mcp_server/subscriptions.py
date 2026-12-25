@@ -565,6 +565,14 @@ class LegacySubscriptionSession:
     lock: asyncio.Lock
 
 
+@dataclass(frozen=True)
+class _SessionListener:
+    owner: str
+    scope: anyio.CancelScope
+    lost: anyio.Event = field(default_factory=anyio.Event)
+    released: anyio.Event = field(default_factory=anyio.Event)
+
+
 class GatewaySubscriptions:
     def __init__(
         self,
@@ -578,6 +586,7 @@ class GatewaySubscriptions:
         self._upstream_slots = anyio.CapacityLimiter(max_listeners)
         self._max_per_caller = max_per_caller
         self._owners: tuple[str, ...] = ()
+        self._session_listeners: tuple[_SessionListener, ...] = ()
         self._legacy: Mapping[int, LegacySubscriptionSession] = {}
         self._legacy_started = asyncio.Event()
         self._initializing: Mapping[int, asyncio.Event] = {}
@@ -609,6 +618,15 @@ class GatewaySubscriptions:
             position: Final = self._owners.index(owner)
             self._owners = self._owners[:position] + self._owners[position + 1 :]
             self._slots.release()
+
+    async def _reclaim_degraded_slot(self, owner: str) -> None:
+        degraded: Final = next(
+            (item for item in self._session_listeners if item.owner == owner and item.lost.is_set()), None
+        )
+        if degraded is not None and self._owners.count(owner) >= self._max_per_caller:
+            self._session_listeners = tuple(item for item in self._session_listeners if item is not degraded)
+            degraded.scope.cancel()
+            await degraded.released.wait()
 
     @asynccontextmanager
     async def initializing(self, ctx: ServerRequestContext) -> AsyncGenerator[bool]:
@@ -674,7 +692,11 @@ class GatewaySubscriptions:
         *,
         task_status: TaskStatus[None],
     ) -> None:
-        with scope if scope is not None else anyio.CancelScope():
+        owner: Final = authorization.owner
+        if scope is None:
+            await self._reclaim_degraded_slot(owner)
+        listener: Final = _SessionListener(owner, scope if scope is not None else anyio.CancelScope())
+        with listener.scope:
 
             def ready(honored: SubscriptionFilter) -> None:
                 if (
@@ -684,10 +706,21 @@ class GatewaySubscriptions:
                     raise MCPError(code=-32602, message="Upstream does not support this resource subscription")
                 task_status.started()
 
-            async with self._capacity(authorization.owner):
-                await self._listen(
-                    ctx, SubscriptionsListenRequestParams(notifications=notifications), authorization, admit, ready
-                )
+            try:
+                async with self._capacity(owner):
+                    if scope is None:
+                        self._session_listeners += (listener,)
+                    await self._listen(
+                        ctx,
+                        SubscriptionsListenRequestParams(notifications=notifications),
+                        authorization,
+                        admit,
+                        ready,
+                        listener.lost,
+                    )
+            finally:
+                self._session_listeners = tuple(item for item in self._session_listeners if item is not listener)
+                listener.released.set()
 
     async def legacy_resource(self, ctx: ServerRequestContext, uri: str, *, subscribe: bool) -> None:
         if ctx.session.client_params is None:
@@ -722,6 +755,7 @@ class GatewaySubscriptions:
         authorize: Callable[[], Awaitable[OperationContext]],
         admit: Callable[[OperationContext, MCPServer], Awaitable[None]],
         ready: Callable[[SubscriptionFilter], None] | None = None,
+        lost_upstream: anyio.Event | None = None,
     ) -> SubscriptionsListenResult:
         context: Final = await authorize()
         resolve: Final = (
@@ -746,7 +780,7 @@ class GatewaySubscriptions:
             return fresh
 
         ended: Final[Mapping[str, anyio.Event]] = {item.server.server_id: anyio.Event() for item in targets}
-        lost: Final = anyio.Event()
+        lost: Final = lost_upstream if lost_upstream is not None else anyio.Event()
 
         async def relay(target: SubscriptionTarget, *, task_status: TaskStatus[SubscriptionFilter]) -> None:
             legacy: Final = LegacyNotifications()

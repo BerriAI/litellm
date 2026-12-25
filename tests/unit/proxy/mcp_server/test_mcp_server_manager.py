@@ -8,6 +8,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -1320,13 +1321,11 @@ class TestMCPServerManager:
         [
             ({"server_id": None}, {}, "pinned server_id"),
             ({"server_id": " "}, {}, "non-empty string"),
-            ({"auth_type": "oauth_delegate"}, {}, "proxy-managed"),
-            ({"auth_type": "true_passthrough"}, {}, "proxy-managed"),
-            ({"delegate_auth_to_upstream": True}, {}, "proxy-managed"),
-            ({"transport": "stdio"}, {}, "proxy-managed"),
-            ({"transport": "unknown"}, {}, "proxy-managed"),
-            ({"spec_path": "example.yaml"}, {}, "proxy-managed"),
-            ({"is_byok": True}, {}, "proxy-managed"),
+            ({"transport": "stdio"}, {}, "HTTP or SSE"),
+            ({"transport": "unknown"}, {}, "HTTP or SSE"),
+            ({"spec_path": "example.yaml"}, {}, "HTTP or SSE"),
+            ({"is_byok": True}, {}, "HTTP or SSE"),
+            ({"auth_type": "true_passthrough"}, {}, "OpenAPI or true_passthrough"),
             ({}, {"client_secret": None}, "client_secret"),
             ({}, {"client_secret": ""}, "client_secret"),
             ({}, {"client_id": ""}, "client_id"),
@@ -3091,9 +3090,7 @@ class TestMCPServerManager:
             ("   ", None),
         ],
     )
-    async def test_token_exchange_resource_from_config(
-        self, upstream_resource: str, expected: str | None
-    ) -> None:
+    async def test_token_exchange_resource_from_config(self, upstream_resource: str, expected: str | None) -> None:
         from litellm.proxy.mcp_server.outbound_credentials.adapter import to_server_spec
         from litellm.proxy.mcp_server.outbound_credentials.types import TokenExchangeConfig
 
@@ -9144,6 +9141,70 @@ class TestMCPServerManager:
         upstream_headers: Final = manager.create_mcp_client.await_args.kwargs["extra_headers"] or {}
         assert ("Authorization" in upstream_headers) is signed, upstream_headers.keys()
 
+    @pytest.mark.parametrize(
+        ("called_tool", "signed"),
+        [
+            pytest.param("search", True, id="call-of-the-policys-tool"),
+            pytest.param("fetch", False, id="call-of-another-tool"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_listing_made_by_a_tool_call_is_signed_when_a_bare_tool_policy_signs_that_call(
+        self, monkeypatch: pytest.MonkeyPatch, called_tool: str, signed: bool
+    ) -> None:
+        from litellm.proxy import proxy_server
+        from litellm.proxy.guardrails.guardrail_hooks.mcp_jwt_signer import mcp_jwt_signer
+        from litellm.proxy.mcp_server import operations
+        from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
+        from litellm.proxy.policy_engine.policy_registry import get_policy_registry
+
+        monkeypatch.setattr(mcp_jwt_signer, "_mcp_jwt_signer_instance", None)
+        monkeypatch.setattr(proxy_server, "premium_user", True)
+        mcp_jwt_signer.MCPJWTSigner(guardrail_name="mcp-jwt-signer", event_hook="pre_mcp_call", default_on=False)
+        manager: Final = operations.global_mcp_server_manager
+        docs: Final = MCPServer(
+            server_id="docs", name="docs", transport=MCPTransport.http, url="http://docs", auth_type=MCPAuth.none
+        )
+        monkeypatch.setitem(manager.registry, "docs", docs)
+        monkeypatch.setattr(manager, "tool_name_to_mcp_server_name_mapping", {})
+        caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="alice", user_role=LitellmUserRoles.PROXY_ADMIN)
+        create_client: Final = AsyncMock(return_value=_listing_client())
+        upstream_tools: Final = ListToolsResult(
+            tools=[MCPTool(name=tool_name, inputSchema={}) for tool_name in ("search", "fetch")]
+        )
+
+        async def answer_the_call(**_: object) -> CallToolResult:
+            return CallToolResult(content=[])
+
+        # test-quality-ok: the upstream MCP session is the boundary; a real one needs an initialize handshake over a live server
+        monkeypatch.setattr(manager, "create_mcp_client", create_client)
+        # test-quality-ok: same boundary, this is the tools/list answer the upstream would give
+        monkeypatch.setattr(manager, "_fetch_tools_with_timeout", AsyncMock(return_value=upstream_tools))
+        # test-quality-ok: same boundary, this is the tools/call answer the upstream would give
+        monkeypatch.setattr(operations, "_handle_managed_mcp_tool", answer_the_call)
+        get_policy_registry().load_policies({"sign-mcp": {"guardrails": {"add": ["mcp-jwt-signer"]}}})
+        get_attachment_registry().load_attachments([{"policy": "sign-mcp", "models": ["MCP: search"]}])
+        try:
+            await operations.execute_mcp_tool(
+                name=called_tool,
+                arguments={},
+                allowed_mcp_servers=[docs],
+                start_time=datetime.now(),
+                user_api_key_auth=caller,
+                requested_server_id="docs",
+            )
+            listings_by_the_call: Final = create_client.await_count
+            await manager._get_tools_from_server(server=docs, user_api_key_auth=caller)
+        finally:
+            get_policy_registry().clear()
+            get_attachment_registry().clear()
+
+        assert listings_by_the_call == 1, create_client.await_args_list
+        during_call, after_call = (
+            "Authorization" in (listing.kwargs["extra_headers"] or {}) for listing in create_client.await_args_list
+        )
+        assert (during_call, after_call) == (signed, False)
+
     @pytest.mark.asyncio
     async def test_listing_many_servers_resolves_tool_policy_prefixes_once(
         self, monkeypatch: pytest.MonkeyPatch
@@ -12123,7 +12184,7 @@ class TestApprovalStatusGate:
             await manager.load_servers_from_config({"provider": {"url": url, "transport": "http"}})
             server = next(iter(manager.config_mcp_servers.values()))
         elif source == "reload":
-            server = (await manager.catalog._stage_servers([row], reuse_unchanged=False))[row.server_id]
+            server = (await manager.catalog._stage_servers([row], {}, reuse_unchanged=False))[row.server_id]
         elif source == "preview":
             server = MCPServer(server_id=row.server_id, name="preview", transport=MCPTransport.http, url=url)
         elif source in {"admin_add", "admin_update", "byom", "byom_without_user", "legacy", "legacy_approved"}:
@@ -20087,6 +20148,7 @@ def _catalog_database(monkeypatch, read_rows, read_revision=None):
         db=SimpleNamespace(
             litellm_mcpservertable=SimpleNamespace(find_many=read_rows),
             litellm_config=SimpleNamespace(find_unique=read_revision),
+            query_raw=AsyncMock(return_value=()),
         )
     )
     client.writer_db = client.db
@@ -24696,3 +24758,50 @@ async def test_dashboard_admin_saved_oauth_endpoints_trusted_without_promoting_l
     )
     assert unrelated_save == {"description": "renamed"}
     assert ADMIN_CONFIGURED_OAUTH_URLS_KEY not in unrelated_save
+
+
+_REFUSED_PROFILE: Final = {
+    "id": "Reader",
+    "auth_type": "oauth2",
+    "oauth2_flow": "client_credentials",
+    "client_id": "reader",
+    "client_secret": "<READER_SECRET>",
+    "token_url": "https://idp.example.com/token",
+}
+_NOT_A_HOST: Final = "HTTP or SSE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host, overrides, message",
+    [
+        ({"server_id": None}, {}, "additional_auth requires a pinned server_id"),
+        ({"transport": "stdio"}, {}, _NOT_A_HOST),
+        ({"transport": "unknown"}, {}, _NOT_A_HOST),
+        ({"spec_path": "example.yaml"}, {}, _NOT_A_HOST),
+        ({"is_byok": True}, {}, _NOT_A_HOST),
+        ({}, {"client_secret": None}, "Profile 'Writer' of MCP server 'tickets' requires client_secret"),
+        ({}, {"client_id": ""}, "Profile 'Writer' of MCP server 'tickets' requires client_id"),
+        ({}, {"token_url": "not-a-url"}, "has an invalid token_url"),
+        ({}, {"id": "default"}, "the default credential has no profile id"),
+        ({}, {"id": "rEaDeR"}, "repeats profile id"),
+    ],
+)
+async def test_profile_config_refusals(
+    host: Mapping[str, object], overrides: Mapping[str, object], message: str
+) -> None:
+    manager: Final = MCPServerManager()
+    config: Final = cast(  # cast-ok: deliberately malformed operator YAML
+        MCPServerConfig,
+        {
+            "server_id": "tickets",
+            "url": "https://example.com/mcp",
+            "auth_type": MCPAuth.oauth2,
+            "additional_auth": [_REFUSED_PROFILE, {**_REFUSED_PROFILE, "id": "Writer", **overrides}],
+            **host,
+        },
+    )
+    with pytest.raises(ValueError, match=re.escape(message)) as refused:
+        await manager.load_servers_from_config({"tickets": config})
+    assert "<READER_SECRET>" not in str(refused.value)
+    assert not manager.config_mcp_servers

@@ -1728,6 +1728,13 @@ class RealTimeStreaming:
         target: Final = {} if response_id is None else {"response_id": response_id}
         return await self._send_to_backend(json.dumps({"type": "response.cancel", "event_id": event_id, **target}))
 
+    async def _cancelled_refused_turn(self, response_id: str | None) -> bool:
+        try:
+            return await self._send_guardrail_cancel(response_id)
+        except RealtimeTranscriptionProtocolError as e:
+            verbose_logger.debug("Realtime: the provider cannot cancel a turn refused over its limit: %s", e)
+            return False
+
     async def _refuses_turn_over_token_limit(self) -> bool:
         if self._turn_limits is None:
             return False
@@ -1812,7 +1819,7 @@ class RealTimeStreaming:
             return False
         if response_id is not None:
             self._refused_response_ids = self._refused_response_ids | {response_id}
-        if await self._send_guardrail_cancel(response_id):
+        if await self._cancelled_refused_turn(response_id):
             await self.websocket.send_text(refusal.event)
             return False
         await self._end_session_after_refused_response(refusal, client_was_told=self._turn_limits.turn_refused)

@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, Set
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain
+from itertools import accumulate, chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Final, NoReturn, Protocol, cast, runtime_checkable
 
@@ -53,6 +53,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     is_present_non_string,
     is_unhashable_value_behind,
     sanitize_input_schema_for_anthropic,
+    thinking_block_without_text_offset,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     RemoteMedia,
@@ -166,6 +167,7 @@ from ..common_utils import (
     disables_thinking,
     drop_clear_thinking_edits_for_model,
     eager_input_streaming_flag,
+    is_claude_code_attribution_block,
     is_malformed_billing_header,
     process_anthropic_headers,
     refusal_params,
@@ -228,6 +230,34 @@ NATIVE_OUTPUT_MAX_UNION_PARAMETERS: Final = 16
 NATIVE_OUTPUT_MAX_OPTIONAL_PARAMETERS: Final = 24
 NATIVE_OUTPUT_MAX_GRAMMAR_BRANCHES: Final = 2048
 STRICT_TOOLS_MAX_PER_REQUEST: Final = 20
+
+
+def _text_length_through(written: int, block: Mapping[str, object]) -> int:
+    text: Final = block.get("text")
+    return written + len(text) if block.get("type") == "text" and isinstance(text, str) else written
+
+
+def _written_after_text(
+    thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
+    completion_response: Mapping[str, object],
+) -> Iterator[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
+    """
+    A thinking block is signed over the text written before it, so a block
+    that follows text carries the length of that text as ``text_offset``.
+    """
+    content: Final = tuple(filter(None, map(as_str_mapping, as_object_list(completion_response.get("content")) or ())))
+    text_before: Final = tuple(
+        written
+        for block, written in zip(content, accumulate(content, _text_length_through, initial=0))
+        if block.get("type") in ("thinking", "redacted_thinking")
+    )
+    for block, written in zip(thinking_blocks, text_before):
+        if not written:
+            yield block
+        elif block["type"] == "thinking":
+            yield {**block, "text_offset": written}
+        else:
+            yield {**block, "text_offset": written}
 
 
 def _iteration_tokens(iteration: Mapping[str, object], field: str) -> int:
@@ -1187,18 +1217,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return tool_call
 
     @staticmethod
-    def _is_opus_4_6_model(model: str) -> bool:
-        """Check if the model is specifically Claude Opus 4.6."""
-        model_lower: Final = model.lower()
-        return any(v in model_lower for v in ("opus-4-6", "opus_4_6", "opus-4.6", "opus_4.6"))
-
-    @staticmethod
-    def _is_opus_4_7_model(model: str) -> bool:
-        """Check if the model is specifically Claude Opus 4.7."""
-        model_lower: Final = model.lower()
-        return any(v in model_lower for v in ("opus-4-7", "opus_4_7", "opus-4.7", "opus_4.7"))
-
-    @staticmethod
     def _supports_effort_level(model: str, level: str, custom_llm_provider: str) -> bool:
         """Check ``supports_{level}_reasoning_effort`` in the model map."""
         return AnthropicConfig._supports_model_capability(
@@ -2136,51 +2154,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
 
         return non_deferred, deferred
 
-    def _expand_tool_references(
-        self,
-        content: Sequence[object],
-        deferred_tools: list,
-    ) -> Sequence[object]:
-        """
-        Expand tool_reference blocks to full tool definitions.
-
-        When Anthropic's tool search returns results, it includes tool_reference blocks
-        that reference tools by name. This method expands those references to full
-        tool definitions from the deferred_tools catalog.
-
-        Args:
-            content: Response content that may contain tool_reference blocks
-            deferred_tools: List of deferred tools that can be referenced
-
-        Returns:
-            Content with tool_reference blocks expanded to full tool definitions
-        """
-        if not deferred_tools:
-            return content
-
-        # Create a mapping of tool names to tool definitions
-        tool_map: Final = {}
-        for tool in deferred_tools:
-            tool_name = tool.get("name") or tool.get("function", {}).get("name")
-            if tool_name:
-                tool_map[tool_name] = tool
-
-        # Expand tool references in content
-        expanded_content: Final[list[object]] = []
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "tool_reference":
-                tool_name = item.get("tool_name")
-                if tool_name and tool_name in tool_map:
-                    # Replace reference with full tool definition
-                    expanded_content.append(tool_map[tool_name])
-                else:
-                    # Keep the reference if we can't find the tool
-                    expanded_content.append(item)
-            else:
-                expanded_content.append(item)
-
-        return expanded_content
-
     def _map_stop_sequences(self, stop: str | list[str] | None) -> list[str] | None:
         new_stop: list[str] | None = None
         if isinstance(stop, str):
@@ -2473,12 +2446,16 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         model: str,
         drop_params: bool,
     ) -> dict:
-        request_params: Final = tool_params_without_hosted_mcp(
-            non_default_params,
-            model=model,
-            route=self._resolved_provider,
-            drop_params=drop_params,
-            handling=self.hosted_mcp_tool_handling(model),
+        request_params: Final = (
+            tool_params_without_hosted_mcp(
+                non_default_params,
+                model=model,
+                route=self._resolved_provider,
+                drop_params=drop_params,
+                handling=self.hosted_mcp_tool_handling(model),
+            )
+            if "tools" in non_default_params or "tool_choice" in non_default_params
+            else non_default_params
         )
         response_format_tool_is_forced: Final = (
             "response_format" in request_params
@@ -2767,17 +2744,23 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         """
         return False
 
-    def _strips_billing_metadata(self, text: str) -> bool:
+    def _strips_billing_metadata(self, text: object, *, leads_system: bool) -> bool:
+        if not isinstance(text, str):
+            return False
         if self.should_strip_billing_metadata():
-            return text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
-        return self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
+            return is_claude_code_attribution_block(text) or (
+                leads_system and text.startswith(ANTHROPIC_BILLING_METADATA_PREFIX)
+            )
+        return leads_system and self.should_strip_malformed_billing_metadata() and is_malformed_billing_header(text)
 
     def translate_system_message(self, messages: list[AllMessageValues]) -> list[AnthropicSystemMessageContent]:
         """
         Translate system message to anthropic format.
 
         Removes system message from the original list and returns a new list of anthropic system message content.
-        When should_strip_billing_metadata() is True, x-anthropic-billing-header system blocks are dropped.
+        When should_strip_billing_metadata() is True, x-anthropic-billing-header blocks that lead the system
+        prompt are dropped, and so is Claude Code's own billing header wherever it sits. Any other later
+        block that starts with the prefix is the caller's own text and stays.
         """
         system_prompt_indices: Final[list[int]] = []
         anthropic_system_message_list: Final[list[AnthropicSystemMessageContent]] = []
@@ -2788,7 +2771,9 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 if isinstance(system_message_block["content"], str):
                     if not system_message_block["content"].strip():
                         continue
-                    if self._strips_billing_metadata(system_message_block["content"]):
+                    if self._strips_billing_metadata(
+                        system_message_block["content"], leads_system=not anthropic_system_message_list
+                    ):
                         continue
                     anthropic_system_message_content = AnthropicSystemMessageContent(
                         type="text",
@@ -2803,10 +2788,8 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                         is_blank_text = not text_value.strip() if isinstance(text_value, str) else not text_value
                         if _content.get("type") == "text" and is_blank_text:
                             continue
-                        if (
-                            _content.get("type") == "text"
-                            and isinstance(text_value, str)
-                            and self._strips_billing_metadata(text_value)
+                        if _content.get("type") == "text" and self._strips_billing_metadata(
+                            text_value, leads_system=not anthropic_system_message_list
                         ):
                             continue
                         anthropic_system_message_content = AnthropicSystemMessageContent(
@@ -3508,7 +3491,13 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return (
             text_content,
             citations,
-            thinking_blocks,
+            thinking_blocks
+            and list(
+                _written_after_text(
+                    thinking_blocks,
+                    cast("Mapping[str, object]", completion_response),  # cast-ok: every block is read as a mapping
+                )
+            ),
             reasoning_content,
             tool_calls,
             web_search_results,
@@ -3971,7 +3960,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             if "refusal" in refusal_fields:
                 json_mode_message.refusal = refusal_fields["refusal"]
             if thinking_blocks:
-                json_mode_message.thinking_blocks = thinking_blocks
+                json_mode_message.thinking_blocks = cast(  # cast-ok: the same blocks minus text_offset
+                    "list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]",
+                    [thinking_block_without_text_offset(block) for block in thinking_blocks],
+                )
                 json_mode_message.reasoning_content = reasoning_content
             _message = json_mode_message
 

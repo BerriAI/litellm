@@ -32,6 +32,7 @@ from litellm.types.videos.utils import (
     decode_video_id_with_provider,
     encode_video_id_with_provider,
 )
+from litellm.utils import get_model_info
 
 
 class FalAIVideoError(BaseLLMException):
@@ -51,6 +52,8 @@ class _ModelProfile:
     reference_as_list: bool
     default_duration: str | None = None
     size_mapping: Literal["resolution_and_aspect_ratio", "resolution", "orientation"] = "resolution_and_aspect_ratio"
+    duration_suffix: str = ""
+    fractional_duration: bool = False
 
 
 _SEEDANCE_PROFILE: Final[_ModelProfile] = _ModelProfile(
@@ -151,18 +154,31 @@ def _queue_request_base_path(model: str) -> str:
     return "/".join(segments[:segment_count])
 
 
-def _duration_value(value: object) -> str | None:
+def _duration_value(value: object, *, fractional: bool = False) -> str | None:
     if isinstance(value, str) and value == "auto":
         return value
     if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
+    number: Final = value.strip().removesuffix("s") if isinstance(value, str) else value
     try:
-        return str(int(float(value)))
-    except (TypeError, ValueError):
+        seconds: Final = float(number)
+        keeps_fraction: Final = fractional and math.isfinite(seconds) and seconds > 0 and not seconds.is_integer()
+        return str(seconds) if keeps_fraction else str(int(seconds))
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
-def _profile_for_model(model: str) -> _ModelProfile:
+def _cost_map_entry(model: str) -> Mapping[str, object]:
+    try:
+        entry: Final[object] = get_model_info(model=model, custom_llm_provider=_FAL_AI_PROVIDER).get(
+            "provider_specific_entry"
+        )
+    except Exception:  # noqa: BLE001  # get_model_info raises plain Exception for an unmapped model
+        return MappingProxyType({})
+    return entry if isinstance(entry, Mapping) else MappingProxyType({})
+
+
+def _profile_from_model_name(model: str) -> _ModelProfile:
     if model.removeprefix("fal_ai/").removeprefix("fal-ai/").startswith("pixverse/"):
         return _PIXVERSE_PROFILE
     if model.startswith("minimax/h3/"):
@@ -181,6 +197,18 @@ def _profile_for_model(model: str) -> _ModelProfile:
         model.endswith("/reference-to-video")
     )
     return _SEEDANCE_REFERENCE_PROFILE if takes_reference_list else _SEEDANCE_PROFILE
+
+
+def _profile_for_model(model: str) -> _ModelProfile:
+    profile: Final[_ModelProfile] = _profile_from_model_name(model)
+    entry: Final[Mapping[str, object]] = _cost_map_entry(model)
+    default_seconds: Final[object] = entry.get("fal_ai_default_duration_seconds")
+    return replace(
+        profile,
+        duration_suffix="s" if entry.get("fal_ai_uses_duration_seconds_suffix") is True else profile.duration_suffix,
+        default_duration=str(default_seconds) if type(default_seconds) is int else profile.default_duration,
+        fractional_duration=entry.get("fal_ai_supports_fractional_duration") is True,
+    )
 
 
 def _billed_resolution(resolution: object, profile: _ModelProfile) -> str | None:
@@ -243,8 +271,8 @@ def _size_params(size: object, profile: _ModelProfile) -> Mapping[str, str]:
     return MappingProxyType({"resolution": resolution})
 
 
-def _numeric_duration(value: object) -> float | None:
-    duration: Final[str | None] = _duration_value(value)
+def _numeric_duration(value: object, profile: _ModelProfile) -> float | None:
+    duration: Final[str | None] = _duration_value(value, fractional=profile.fractional_duration)
     if duration is None or duration == "auto":
         return None
     return float(duration)
@@ -454,7 +482,7 @@ class FalAIVideoConfig(BaseVideoConfig):
 
     @staticmethod
     def _duration_params(seconds: object, profile: _ModelProfile) -> Mapping[str, object]:
-        duration: Final[str | None] = _duration_value(seconds)
+        duration: Final[str | None] = _duration_value(seconds, fractional=profile.fractional_duration)
         if duration is None:
             raise ValueError("fal.ai seconds must be a numeric value")
         if duration == "auto" and not profile.integer_duration:
@@ -465,7 +493,9 @@ class FalAIVideoConfig(BaseVideoConfig):
                 if profile.default_duration is None
                 else MappingProxyType({"duration": int(profile.default_duration)})
             )
-        return MappingProxyType({"duration": int(duration) if profile.integer_duration else duration})
+        return MappingProxyType(
+            {"duration": int(duration) if profile.integer_duration else f"{duration}{profile.duration_suffix}"}
+        )
 
     def validate_environment(
         self,
@@ -524,9 +554,13 @@ class FalAIVideoConfig(BaseVideoConfig):
         request_params: Final[Mapping[str, object]] = request_data or MappingProxyType({})
         request_id: Final[str] = _response_string(response_data, "request_id")
         provider: Final[str] = custom_llm_provider or _FAL_AI_PROVIDER
-        duration: Final[float | None] = _numeric_duration(request_params.get("duration"))
+        duration: Final[float | None] = _numeric_duration(request_params.get("duration"), profile)
         resolution: Final[object] = request_params.get("resolution")
-        seconds: Final[str | None] = _duration_value(request_params["duration"]) if duration is not None else None
+        seconds: Final[str | None] = (
+            _duration_value(request_params["duration"], fractional=profile.fractional_duration)
+            if duration is not None
+            else None
+        )
         size: Final[str | None] = resolution if isinstance(resolution, str) else None
         usage: Final[_VideoParams] = {
             key: value

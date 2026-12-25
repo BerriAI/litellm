@@ -76,7 +76,8 @@ import itertools
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Generator, Mapping, Sequence
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final, Optional
 
 import httpx
@@ -1039,12 +1040,15 @@ async def inject_mcp_jwt_headers_for_upstream(
     mcp_tool_name: str = "",
     server_guardrails: Sequence[str] = (),
     listed_tool_models: Sequence[str] = (),
+    called_tool_name: str = "",
 ) -> dict[str, str]:
     """
     Sign outbound MCP headers when MCPJWTSigner is enabled for the caller or the MCP server.
 
     Used by tools/list paths that do not go through proxy pre_call_hook. ``listed_tool_models`` are the
     tool models a listing is also matched as, so a policy scoped to one of the server's tools signs it.
+    ``called_tool_name`` is the tool a call is listing the server to find, so the listing is signed
+    whenever that call is.
     """
     merged: Final = dict(extra_headers or {})
     latest_signer: Final = get_mcp_jwt_signer()
@@ -1108,6 +1112,8 @@ async def inject_mcp_jwt_headers_for_upstream(
 
     async def signers_by_model() -> AsyncIterator[MCPJWTSigner | None]:
         yield await enabled_signer(f"{MCP_SPEND_LOG_MODEL_PREFIX}{mcp_tool_name or 'list_tools'}")
+        if called_tool_name:
+            yield await enabled_signer(f"{MCP_SPEND_LOG_MODEL_PREFIX}{called_tool_name}")
         for model in _models_attached_to_caller(listed_tool_models, user_api_key_dict, selection_data_for("")):
             yield await enabled_signer(model)
 
@@ -1143,6 +1149,19 @@ async def inject_mcp_jwt_headers_for_upstream(
     return merged
 
 
+_tool_call_listing_for: Final[ContextVar[str]] = ContextVar("mcp_jwt_signer_tool_call_listing_for", default="")
+
+
+@contextlib.contextmanager
+def signing_listings_as_tool_call(tool_name: str) -> Generator[None]:
+    """Sign the listings made inside as the call of ``tool_name`` is signed, since the call lists to find its tool."""
+    token: Final = _tool_call_listing_for.set(tool_name)
+    try:
+        yield
+    finally:
+        _tool_call_listing_for.reset(token)
+
+
 async def inject_mcp_jwt_headers_for_listing(
     listing_auths: Sequence[UserAPIKeyAuth],
     extra_headers: Mapping[str, str] | None = None,
@@ -1154,6 +1173,7 @@ async def inject_mcp_jwt_headers_for_listing(
 ) -> dict[str, str]:  # mutable-ok: the manager keeps adding upstream headers to the result
     """``extra_headers`` signed for the first of ``listing_auths`` the signer is enabled for, else unchanged."""
     listed_tool_models: Final = _policy_tool_models_for_server(server_tool_prefixes, known_server_tool_prefixes)
+    called_tool_name: Final = _tool_call_listing_for.get()
     unsigned: Final = dict(extra_headers or {})
     for listing_auth in listing_auths:
         signed = await inject_mcp_jwt_headers_for_upstream(
@@ -1163,6 +1183,7 @@ async def inject_mcp_jwt_headers_for_listing(
             for_list_tools=True,
             server_guardrails=server_guardrails,
             listed_tool_models=listed_tool_models,
+            called_tool_name=called_tool_name,
         )
         if signed != unsigned:
             return signed

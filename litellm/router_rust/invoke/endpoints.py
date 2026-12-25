@@ -31,9 +31,13 @@ from litellm.litellm_core_utils.add_retry_fallback_headers import (
     add_retry_headers_to_response,
 )
 from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_name
-from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
+from litellm.litellm_core_utils.clientside_credential_handler import (
+    UPSTREAM_BOUND_PARAMS,
+    blank_request_credentials_over_configured,
+)
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
+    only,
     without,
 )
 from litellm.litellm_core_utils.internal_call_metadata import without_budget_reservation
@@ -391,25 +395,25 @@ def invoked_handler_name(core: EndpointCore, plan: Plan) -> str | None:
     return name if isinstance(name, str) else None
 
 
-# The endpoints whose attempt helper runs inside `make_call`'s `endpoint_selection`, under the
-# name of its `original_function`.
+# The endpoints whose pick runs under the name of their attempt helper.
 _SELECTION_CALLS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "acompletion": "_acompletion",
         "completion": "_completion",
         "atext_completion": "_atext_completion",
         "text_completion": "text_completion",
+        "aadapter_completion": "_aadapter_completion",
     }
 )
 
 
 def selection_endpoint(core: EndpointCore, plan: Plan) -> str | None:
-    """The endpoint ``endpoint_selection`` names around the plan's pick. A sync generic call never
-    reaches ``make_call``, and a generic attempt reads the handler's name and module."""
+    """The endpoint ``endpoint_selection`` names around the plan's pick. A generic attempt, sync or
+    async, reads the handler's name and module."""
     call: Final = _SELECTION_CALLS.get(plan.endpoint)
     if call is not None:
         return endpoint_for_call(call)
-    if plan.kind != "generic":
+    if plan.kind not in ("generic", "generic_sync"):
         return None
     function: Final[object] = core.host.invoke(plan.host_op)  # pyright: ignore[reportUnknownMemberType]  # the core's host
     return endpoint_for_call(getattr(function, "__name__", None), getattr(function, "__module__", None))
@@ -829,6 +833,33 @@ def plan_for(endpoint: str) -> Plan:
     if plan is None:
         raise KeyError(endpoint)
     return plan
+
+
+_RESPONSE_LOOKUP_ENDPOINTS: Final = frozenset(
+    {"aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"}
+)
+
+
+def response_not_found(plan: Plan, request: Mapping[str, object], refusal: BaseException) -> BaseException:
+    """``refusal``, or the 404 a response id that names no deployment gets when the router refused ``model=None``."""
+    from litellm.exceptions import BadRequestError, NotFoundError
+    from litellm.types.router import RouterErrors
+
+    response_id: Final = request.get("response_id")
+    if plan.endpoint not in _RESPONSE_LOOKUP_ENDPOINTS or response_id is None or request.get("model") is not None:
+        return refusal
+    if not isinstance(refusal, BadRequestError) or refusal.llm_provider:
+        return refusal
+    if not refusal.message.endswith(f"model=None. {RouterErrors.no_healthy_deployments.value}"):
+        return refusal
+    return NotFoundError(
+        message=(
+            f"Response '{response_id}' not found. LiteLLM cannot tell which deployment holds this response id, "
+            "so it was not sent to a provider"
+        ),
+        model=None,
+        llm_provider="",
+    )
 
 
 def generic_plan(endpoint: str) -> Plan | None:
@@ -1303,7 +1334,9 @@ def _generic_attempt(
     return AttemptCall(plan.host_op, without(final, "silent_model"), kwargs, model_name, group)
 
 
-_SEARCH_PROTECTED_PARAMS: Final = frozenset({"search_provider", "api_key", "api_base", "search_tool_name"})
+_SEARCH_PROTECTED_PARAMS: Final = frozenset(
+    {"search_provider", "api_key", "api_base", "search_tool_name", "litellm_credential_name"}
+)
 
 
 def _search_attempt(
@@ -1329,11 +1362,15 @@ def _search_attempt(
         for key, value in source.items()
         if key not in _SEARCH_PROTECTED_PARAMS and value is not None
     }  # comprehension-ok: the tool's params, then the request's
+    tool_credential: Final = {
+        key: value for key, value in params.items() if key == "litellm_credential_name" and value is not None
+    }
     final: Final = {
         "search_provider": search_provider,
         "api_key": params.get("api_key"),
         "api_base": params.get("api_base"),
         "search_tool_name": params.get("search_tool_name"),
+        **tool_credential,
         **search_params,
     }
     return AttemptCall(plan.host_op, final, kwargs, group, group)
@@ -1639,20 +1676,61 @@ def _opts_out_of_storage(
     return as_dict(sent.get("extra_body")).get("store", sent.get("store")) is False
 
 
+def _mirror_safe_headers(headers: object) -> dict[str, str]:  # mutable-ok: a fresh dict of request headers
+    return {
+        name.lower(): value
+        for name, value in as_dict(headers).items()
+        if name.lower() in _GENERIC_MIRROR_SAFE_HEADERS and isinstance(value, str)
+    }
+
+
+def _mirror_provider_specific_header(scoped: object) -> tuple[Mapping[str, object], ...]:
+    single: Final = as_dict(scoped)
+    try:
+        entries: Final[tuple[object, ...]] = (single,) if single else _SILENT_TOOL_LIST_ADAPTER.validate_python(scoped)
+    except ValidationError:
+        return ()
+    return tuple(
+        {**as_dict(entry), "extra_headers": safe_headers}
+        for entry in entries
+        if (safe_headers := _mirror_safe_headers(as_dict(entry).get("extra_headers")))
+    )
+
+
+def _mirror_logged_request(proxy_server_request: object) -> Mapping[str, object]:
+    """The parts of the caller's request that spend logs and request tags read, without its credentials."""
+    import litellm
+
+    logged_headers: Final = _GENERIC_MIRROR_SAFE_HEADERS.union(
+        ("user-agent",), (name.lower() for name in litellm.extra_spend_tag_headers or ())
+    )
+    request: Final = as_dict(proxy_server_request)
+    headers: Final = {
+        name: value for name, value in as_dict(request.get("headers")).items() if name.lower() in logged_headers
+    }
+    return {**only(request, "url", "method", "body"), "headers": headers} if request else {}
+
+
 def _generic_silent_snapshot(
     kwargs: Mapping[str, object], extra_body: Mapping[str, JsonValue] | None
 ) -> Mapping[str, object]:
     # Custom header names can carry credentials for the primary provider.
-    supplied_headers: Final = {**as_dict(kwargs.get("headers")), **as_dict(kwargs.get("extra_headers"))}
-    safe_headers: Final = {
-        name.lower(): value
-        for name, value in supplied_headers.items()
-        if name.lower() in _GENERIC_MIRROR_SAFE_HEADERS and isinstance(value, str)
-    }
+    safe_headers: Final = _mirror_safe_headers(
+        {**as_dict(kwargs.get("headers")), **as_dict(kwargs.get("extra_headers"))}
+    )
     request: Final = without(kwargs, *_GENERIC_MIRROR_PRIMARY_ONLY, *_GENERIC_MIRROR_UPSTREAM_OVERRIDES, "extra_body")
     body: Final = without(extra_body, "stream") if extra_body else {}
+    provider_specific_header: Final = _mirror_provider_specific_header(kwargs.get("provider_specific_header"))
+    logged_request: Final = _mirror_logged_request(kwargs.get("proxy_server_request"))
     copied: Final = as_dict(
-        independent_snapshot({**request, **({"extra_body": body} if body else {})})  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
+        independent_snapshot(  # pyright: ignore[reportUnknownArgumentType]  # as_dict validates the helper's untyped return
+            {
+                **request,
+                **({"extra_body": body} if body else {}),
+                **({"provider_specific_header": provider_specific_header} if provider_specific_header else {}),
+                **({"proxy_server_request": logged_request} if logged_request else {}),
+            }
+        )
     )
     metadata: Final = without_budget_reservation(as_dict(copied.get("litellm_metadata")))
     metadata.pop("litellm_parent_otel_span", None)
@@ -2159,34 +2237,14 @@ class RustEndpoints:
         if name in _CONTAINER_ENDPOINTS:
             return await self._containers(plan, custom_llm_provider, kwargs)
         if name in _RESPONSE_ID_ENDPOINTS:
-            from litellm.exceptions import BadRequestError, NotFoundError
             from litellm.responses.utils import ResponsesAPIRequestUtils
-            from litellm.types.router import RouterErrors
 
             model_id: Final = ResponsesAPIRequestUtils.get_model_id_from_response_id(kwargs.get("response_id"))  # pyright: ignore[reportArgumentType]  # any id the caller sends
             if model_id is not None:
                 kwargs[  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
                     "model"
                 ] = model_id
-            try:
-                return await self._ageneric(plan, kwargs)
-            except BadRequestError as error:
-                response_id: Final = kwargs.get("response_id")
-                refused_for_no_model: Final = (
-                    kwargs.get("model") is None
-                    and not error.llm_provider
-                    and error.message.endswith(f"model=None. {RouterErrors.no_healthy_deployments.value}")
-                )
-                if name == "acompact_responses" or response_id is None or not refused_for_no_model:
-                    raise
-                raise NotFoundError(
-                    message=(
-                        f"Response '{response_id}' not found. LiteLLM cannot tell which deployment holds this response id, "
-                        "so it was not sent to a provider"
-                    ),
-                    model=None,
-                    llm_provider=custom_llm_provider,
-                ) from error
+            return await self._ageneric(plan, kwargs)
         if name in _VECTOR_STORE_ENDPOINTS:
             return await self._vector_stores(name, plan, custom_llm_provider, kwargs)
         if name in _INTERACTION_ENDPOINTS or name == "create_interaction":
@@ -2800,8 +2858,12 @@ class RustEndpoints:
         deployments: Final = self._group(model)
 
         async def try_list(deployment: Mapping[str, object]) -> object:
+            params: Final = as_dict(deployment.get("litellm_params"))
+            blank: Final = blank_request_credentials_over_configured(
+                kwargs, params, self._core.shaping.default_litellm_params
+            )
             try:
-                return await self._direct("alist_batches", {**as_dict(deployment.get("litellm_params")), **kwargs})
+                return await self._direct("alist_batches", {**params, **without(kwargs, *blank)})
             except Exception:  # noqa: BLE001  # a failing deployment is left out, as the Python router does
                 return None
 

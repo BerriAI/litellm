@@ -22,6 +22,7 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     parent_session_kwargs,
     sanitized_forwardable_call_metadata,
 )
+from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.redact_messages import (
     should_redact_message_logging,  # pyright: ignore[reportUnknownVariableType]  # legacy privacy owner accepts validated call details
 )
@@ -489,6 +490,7 @@ async def _compact_to_fit(
                 )
             ),
             **parent_session_kwargs(payload),
+            **sent_session_kwargs(payload),
         }
     )
     compactor, provider = await _compactor_model(ctx, state, request)
