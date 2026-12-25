@@ -5487,6 +5487,29 @@ class TestCopiesTheGuardrailReturnedNothingFor:
         assert [segment["text"] for segment in result.get("segments") or ()] == [""]
         assert len(guardrail.scans) == 3
 
+    async def test_a_transcript_whose_own_scan_fails_fails_the_request_instead_of_coming_back_empty(self):
+        class _HidesOnlyTheLastCopyThenFails(_PatternMask):
+            async def apply_guardrail(
+                self,
+                inputs: GenericGuardrailAPIInputs,
+                request_data: dict[str, object],
+                input_type: Literal["request", "response"],
+                logging_obj: LiteLLMLoggingObj | None = None,
+            ) -> GenericGuardrailAPIInputs:
+                if self.scans:
+                    raise RuntimeError("guardrail upstream 503")
+                return await super().apply_guardrail(
+                    {"texts": inputs["texts"][-1:]}, request_data, input_type, logging_obj
+                )
+
+        with pytest.raises(RuntimeError, match="guardrail upstream 503"):
+            await OpenAIAudioTranscriptionHandler().process_output_response(
+                self._response(
+                    "This is Dana. My code is ready, thanks.", None, None, "this is dana my code is ready thanks"
+                ),
+                _HidesOnlyTheLastCopyThenFails("first"),
+            )
+
     @pytest.mark.parametrize(
         "refusal",
         [
@@ -5532,6 +5555,14 @@ class TestCopiesTheGuardrailReturnedNothingFor:
                 "dana Alice Paris  Alice  phone",
                 ["dana", "", "", "", "[PERSON]", "", "phone"],
                 id="word_the_first_scan_hid_is_not_shown_where_the_own_scan_moved_it",
+            ),
+            pytest.param(
+                "Dana the the Dana",
+                "dana the the dana",
+                "Dana a person the a person",
+                "a person the a person dana",
+                ["", "", "", ""],
+                id="repeated_word_each_scan_hid_a_different_one_of_is_not_shown",
             ),
         ],
     )
