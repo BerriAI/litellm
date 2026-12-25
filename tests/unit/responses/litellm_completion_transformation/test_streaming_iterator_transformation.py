@@ -1853,6 +1853,49 @@ async def test_tool_call_streamed_with_a_split_id_finishes_on_an_item_the_client
 
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
+async def test_parallel_calls_with_interleaved_split_ids_each_finish_on_an_item_the_client_saw_open(
+    sync_mode: bool,
+) -> None:
+    iterator: Final = _build_iterator(
+        [
+            _tool_call_piece_chunk("call_", "get_", "", index=0),
+            _tool_call_piece_chunk("call_", "get_", "", index=1),
+            _tool_call_piece_chunk("9f2c", "weather", '{"city": "Paris"}', index=0),
+            _tool_call_piece_chunk("7a1b", "time", '{"tz": "UTC"}', index=1),
+            _chunk("", finish_reason="tool_calls"),
+        ]
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    opened_item_positions: Final = {
+        event.item.id: event.output_index
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+        and getattr(event.item, "type", None) == "function_call"
+    }
+    finished_calls: Final = sorted(
+        (
+            opened_item_positions.get(event.item.id) == event.output_index,
+            event.item.call_id,
+            event.item.name,
+            event.item.arguments,
+        )
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+        and getattr(event.item, "type", None) == "function_call"
+    )
+    assert finished_calls == [
+        (True, "call_7a1b", "get_time", '{"tz": "UTC"}'),
+        (True, "call_9f2c", "get_weather", '{"city": "Paris"}'),
+    ]
+    assert _event_text(events, ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA) == (
+        '{"city": "Paris"}{"tz": "UTC"}'
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
 async def test_split_id_after_a_long_run_of_one_repeated_id_finishes_on_an_item_the_client_saw_open(
     sync_mode: bool,
 ) -> None:
