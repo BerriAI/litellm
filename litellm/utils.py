@@ -8887,7 +8887,9 @@ _cached_get_server_derived_model_info: Final = VersionCached(
 )
 
 
-_cached_server_model_info: Final = VersionCached(_build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+_cached_server_model_info: Final = VersionCached(
+    _build_model_info, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE, row_key=_model_cost_row_key
+)
 
 
 def _uncached_get_catalog_model_info(

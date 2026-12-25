@@ -366,7 +366,7 @@ class VersionCached(Generic[P, R]):
             period: Final = int(time.monotonic() // refreshed_every) if refreshed_every else 0
             generation: Final = (clears.count, period)
             late_answers: Final = _LATE_ANSWERS.count
-            key: Final = (generation, version, args, tuple(sorted(kwargs.items())))
+            key: Final = (clears.count, version, args, tuple(sorted(kwargs.items())))
             recent: Final = failures.get(key)
             if (
                 recent is not None

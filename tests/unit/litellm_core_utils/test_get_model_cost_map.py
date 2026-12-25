@@ -1235,6 +1235,40 @@ def test_a_price_edited_in_place_on_a_server_described_model_is_charged_on_the_n
         changed_in_place()
 
 
+def test_a_price_edited_in_place_on_an_ollama_model_is_the_rate_a_call_records() -> None:
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    model: Final = "ollama/rate-edited-model"
+    row: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002, "litellm_provider": "ollama"}
+    litellm.register_model({model: {**row, "mode": "chat", "max_tokens": 4096}})
+    try:
+        assert litellm.utils.get_model_info_for_call(model, "ollama", None, None)["input_cost_per_token"] == 0.001
+        litellm.model_cost[model]["input_cost_per_token"] = 0.5
+
+        assert litellm.utils.get_model_info_for_call(model, "ollama", None, None)["input_cost_per_token"] == 0.5
+    finally:
+        litellm.model_cost.pop(model, None)
+        changed_in_place()
+
+
+def test_a_failed_lookup_is_not_retried_early_when_the_refresh_interval_turns_over(clock: _Clock) -> None:
+    from litellm.litellm_core_utils.model_cost_table import FailedLookup, VersionCached
+
+    asked: Final[list[str]] = []
+
+    def look_up(model: str) -> FailedLookup[str]:
+        asked.append(model)
+        return FailedLookup("unknown")
+
+    cached: Final = VersionCached(look_up, refreshed_every=60)
+    clock.now = 1019.0
+    assert cached("some-model") == "unknown"
+
+    clock.now = 1021.0
+
+    assert (cached("some-model"), asked) == ("unknown", ["some-model"])
+
+
 def test_a_caller_deleting_key_from_the_model_info_it_was_handed_still_gets_model_info_and_costs() -> None:
     litellm.get_model_info.cache_clear()
     handed: Final = litellm.get_model_info("gpt-4o")
