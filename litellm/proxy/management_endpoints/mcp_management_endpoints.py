@@ -4102,7 +4102,7 @@ if MCP_AVAILABLE:
     @management_endpoint_wrapper
     async def fetch_toolset_addable_servers(
         server_ids: Annotated[list[str], Body(embed=True, max_length=_MOST_SERVERS_ASKED_ABOUT)],
-        user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     ) -> Mapping[str, Sequence[str]]:
         """Which of the named servers a role may add a tool of. A toolset picker asks this about the servers it
         lists, so it offers no tool that saving would refuse. A proxy admin may add any of them."""

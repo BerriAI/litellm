@@ -12,7 +12,7 @@ export const useToolsetAddableServers = (
   limited: boolean,
   serverIds: readonly string[],
 ): ReadonlySet<string> | null => {
-  const { data, isError } = useQuery({
+  const asked = {
     queryKey: [...toolsetAddableServerKeys.lists(), serverIds] as const,
     queryFn: async (): Promise<readonly string[]> => {
       const { data: addable } = await backgroundFetchClient.POST("/v1/mcp/toolset/addable_servers", {
@@ -21,8 +21,9 @@ export const useToolsetAddableServers = (
       return addable?.server_ids ?? [];
     },
     enabled: limited && serverIds.length > 0,
-    select: (ids) => new Set(ids),
-  });
+    select: (ids: readonly string[]) => new Set(ids),
+  };
+  const { data, isError } = useQuery(asked);
   if (!limited || isError) return null;
   return data ?? new Set<string>();
 };

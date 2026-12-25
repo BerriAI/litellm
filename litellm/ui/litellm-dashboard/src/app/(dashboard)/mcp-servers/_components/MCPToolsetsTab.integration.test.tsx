@@ -551,11 +551,11 @@ describe("MCPToolsetsTab with roles", () => {
         </QueryClientProvider>
       </NuqsTestingAdapter>,
     );
-    const dialog = await openCreate(user);
+    await openCreate(user);
 
-    await dialog.findByText("docs");
+    await screen.findByText("docs");
     await waitFor(() => {
-      expect(["docs", "LiteLLM Artifacts"].filter((name) => dialog.queryByText(name) !== null)).toEqual(offered);
+      expect(["docs", "LiteLLM Artifacts"].filter((name) => screen.queryByText(name) !== null)).toEqual(offered);
     });
     expect(addableServers.POST.mock.calls).toEqual(
       userRole === "Admin"
