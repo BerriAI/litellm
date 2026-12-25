@@ -26,6 +26,7 @@ from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_a
 from litellm.llms.base_llm.batches.transformation import (
     BaseBatchesCancelConfig,
     BaseBatchesListConfig,
+    BatchCancelRequest,
     BatchHttpRequest,
 )
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -283,9 +284,11 @@ class MistralBatchesConfig(BaseBatchesListConfig, BaseBatchesCancelConfig):
         self,
         batch_id: str,
         litellm_params: Mapping[str, object],
-    ) -> BatchHttpRequest:
+    ) -> BatchCancelRequest:
         encoded_batch_id: Final = encode_url_path_segment(batch_id, field_name="batch_id")
-        return _batch_http_request("POST", f"v1/batch/jobs/{encoded_batch_id}/cancel", litellm_params)
+        return BatchCancelRequest(
+            cancel=_batch_http_request("POST", f"v1/batch/jobs/{encoded_batch_id}/cancel", litellm_params)
+        )
 
     def transform_cancel_batch_response(
         self,

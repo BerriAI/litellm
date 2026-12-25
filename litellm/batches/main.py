@@ -29,12 +29,12 @@ from litellm.litellm_core_utils.core_helpers import callable_of, float_of, requi
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.batches.handler import AnthropicBatchesHandler
 from litellm.llms.azure.batches.handler import AzureBatchesAPI
+from litellm.llms.azure.common_utils import resolve_azure_api_key
 from litellm.llms.base_llm.batches.transformation import (
     BaseBatchesCancelConfig,
     BaseBatchesConfig,
     BaseBatchesListConfig,
 )
-from litellm.llms.azure.common_utils import resolve_azure_api_key
 from litellm.llms.bedrock.batches.handler import BedrockBatchesHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler

@@ -5065,6 +5065,7 @@ CANCEL_BATCH_SUPPORTED_PROVIDERS: Final[frozenset[str]] = frozenset(
         LlmProviders.BEDROCK.value,
         LlmProviders.XAI.value,
         LlmProviders.MISTRAL.value,
+        LlmProviders.GEMINI.value,
     }
 )
 
@@ -5421,6 +5422,8 @@ class OpenAIBatchListResponse(LiteLLMBaseModel):
     last_id: str | None
     has_more: bool
     next_page_token: str | None = None
+
+
 _PROVIDER_ONLY_BATCH_USAGE_FIELDS: Final = frozenset(BatchUsage.model_fields) - frozenset(Usage.model_fields)
 
 

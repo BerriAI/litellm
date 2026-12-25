@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 from httpx import Headers
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -221,6 +221,18 @@ class BatchHttpRequest(TypedDict):
     headers: ReadOnly[Mapping[str, str]]
 
 
+FINISHED_BATCH_STATUSES: Final[frozenset[str]] = frozenset({"completed", "failed", "expired", "cancelled"})
+
+
+class BatchCancelRequest(TypedDict):
+    """The cancel to send. A provider whose cancel answers no batch, and cancels a finished batch
+    too (Gemini drops its results), also names ``read``: the shared HTTP handler sends it before the
+    cancel, answering a batch in ``FINISHED_BATCH_STATUSES`` without cancelling it, and again after."""
+
+    cancel: ReadOnly[BatchHttpRequest]
+    read: NotRequired[ReadOnly[BatchHttpRequest]]
+
+
 class BaseBatchesListConfig(BaseBatchesConfig):
     """Opt-in list capability: ``litellm.list_batches`` routes a provider here when its
     batches config implements it, so a provider without a list endpoint carries no stub."""
@@ -253,7 +265,7 @@ class BaseBatchesCancelConfig(BaseBatchesConfig):
         self,
         batch_id: str,
         litellm_params: Mapping[str, object],
-    ) -> BatchHttpRequest:
+    ) -> BatchCancelRequest:
         """Build the provider's cancel-job request for ``batch_id``."""
 
     @abstractmethod
@@ -264,4 +276,4 @@ class BaseBatchesCancelConfig(BaseBatchesConfig):
         logging_obj: LiteLLMLoggingObj,
         litellm_params: Mapping[str, object],
     ) -> LiteLLMBatch:
-        """Map the provider's cancel response onto a LiteLLM batch."""
+        """Map the answer to the cancel, or to its ``read``, onto a LiteLLM batch."""

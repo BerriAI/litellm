@@ -156,9 +156,11 @@ from litellm.llms.base_llm.base_model_iterator import (
     MockResponseIterator,
 )
 from litellm.llms.base_llm.batches.transformation import (
+    FINISHED_BATCH_STATUSES,
     BaseBatchesCancelConfig,
     BaseBatchesConfig,
     BaseBatchesListConfig,
+    BatchCancelRequest,
     BatchHttpRequest,
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
@@ -5707,16 +5709,47 @@ class BaseLLMHTTPHandler:
                 timeout=timeout,
                 model=model,
             )
-        raw_response: Final = self._send_batch_http_request(
-            request=request, provider_config=provider_config, logging_obj=logging_obj, client=client, timeout=timeout
+        read: Final = request.get("read")
+        if read is not None:
+            current: Final = provider_config.transform_cancel_batch_response(
+                model=model,
+                raw_response=self._send_batch_http_request(
+                    request=read,
+                    provider_config=provider_config,
+                    logging_obj=logging_obj,
+                    client=client,
+                    timeout=timeout,
+                ),
+                logging_obj=logging_obj,
+                litellm_params=litellm_params,
+            )
+            if current.status in FINISHED_BATCH_STATUSES:
+                return current
+        cancel_response: Final = self._send_batch_http_request(
+            request=request["cancel"],
+            provider_config=provider_config,
+            logging_obj=logging_obj,
+            client=client,
+            timeout=timeout,
+        )
+        batch_response: Final = (
+            cancel_response
+            if read is None
+            else self._send_batch_http_request(
+                request=read,
+                provider_config=provider_config,
+                logging_obj=logging_obj,
+                client=client,
+                timeout=timeout,
+            )
         )
         return provider_config.transform_cancel_batch_response(
-            model=model, raw_response=raw_response, logging_obj=logging_obj, litellm_params=litellm_params
+            model=model, raw_response=batch_response, logging_obj=logging_obj, litellm_params=litellm_params
         )
 
     async def async_cancel_batch(
         self,
-        request: BatchHttpRequest,
+        request: BatchCancelRequest,
         litellm_params: Mapping[str, object],
         provider_config: BaseBatchesCancelConfig,
         logging_obj: "LiteLLMLoggingObj",
@@ -5724,11 +5757,42 @@ class BaseLLMHTTPHandler:
         timeout: float | httpx.Timeout | None = None,
         model: str | None = None,
     ) -> LiteLLMBatch:
-        raw_response: Final = await self._async_send_batch_http_request(
-            request=request, provider_config=provider_config, logging_obj=logging_obj, client=client, timeout=timeout
+        read: Final = request.get("read")
+        if read is not None:
+            current: Final = provider_config.transform_cancel_batch_response(
+                model=model,
+                raw_response=await self._async_send_batch_http_request(
+                    request=read,
+                    provider_config=provider_config,
+                    logging_obj=logging_obj,
+                    client=client,
+                    timeout=timeout,
+                ),
+                logging_obj=logging_obj,
+                litellm_params=litellm_params,
+            )
+            if current.status in FINISHED_BATCH_STATUSES:
+                return current
+        cancel_response: Final = await self._async_send_batch_http_request(
+            request=request["cancel"],
+            provider_config=provider_config,
+            logging_obj=logging_obj,
+            client=client,
+            timeout=timeout,
+        )
+        batch_response: Final = (
+            cancel_response
+            if read is None
+            else await self._async_send_batch_http_request(
+                request=read,
+                provider_config=provider_config,
+                logging_obj=logging_obj,
+                client=client,
+                timeout=timeout,
+            )
         )
         return provider_config.transform_cancel_batch_response(
-            model=model, raw_response=raw_response, logging_obj=logging_obj, litellm_params=litellm_params
+            model=model, raw_response=batch_response, logging_obj=logging_obj, litellm_params=litellm_params
         )
 
     def _send_batch_http_request(

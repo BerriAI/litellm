@@ -354,17 +354,21 @@ def test_list_response_empty_page(config):
 
 def test_cancel_request_posts_to_cancel_with_auth(config, api_key):
     req = config.transform_cancel_batch_request(batch_id="job/with slash", litellm_params={})
-    assert req["method"] == "POST"
-    assert req["url"] == "https://api.mistral.ai/v1/batch/jobs/job%2Fwith%20slash/cancel"
-    assert req["headers"] == {"Authorization": f"Bearer {api_key}"}
+    assert req == {
+        "cancel": {
+            "method": "POST",
+            "url": "https://api.mistral.ai/v1/batch/jobs/job%2Fwith%20slash/cancel",
+            "headers": {"Authorization": f"Bearer {api_key}"},
+        }
+    }
 
 
 def test_cancel_request_prefers_litellm_params_credentials(config, api_key):
     req = config.transform_cancel_batch_request(
         batch_id="job-1", litellm_params={"api_key": "sk-from-deployment", "api_base": "https://mistral.local"}
     )
-    assert req["url"] == "https://mistral.local/v1/batch/jobs/job-1/cancel"
-    assert req["headers"]["Authorization"] == "Bearer sk-from-deployment"
+    assert req["cancel"]["url"] == "https://mistral.local/v1/batch/jobs/job-1/cancel"
+    assert req["cancel"]["headers"]["Authorization"] == "Bearer sk-from-deployment"
 
 
 @pytest.mark.parametrize(

@@ -23,33 +23,31 @@ production. Provider env vars are not required: missing creds resolve to None an
 flow through harmlessly because the handler is mocked.
 """
 
-from contextlib import ExitStack
-from dataclasses import dataclass
-from typing import Any, Dict
-from types import MappingProxyType
-from unittest.mock import MagicMock, patch
-
-import pytest
-
-
-import litellm
-import litellm.batches.main as bm
 import asyncio
 import datetime
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import Final
+from contextlib import ExitStack
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Dict, Final
+from unittest.mock import MagicMock, patch
+
 import httpx
 import openai
+import pytest
 import respx
+from openai.types.batch import Batch
 from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
+
+import litellm
+import litellm.batches.main as bm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.gemini.batches.transformation import GeminiBatchesConfig
 from litellm.llms.mistral.batches.transformation import MistralBatchesConfig
-from openai.types.batch import Batch
 from litellm.types.utils import LiteLLMBatch, admin_api_key_secret_reference
-
 
 # --------------------------------------------------------------------------- #
 # Seam harness - one mock per provider handler instance + the Bedrock ARN
@@ -493,7 +491,7 @@ def test_cancel__unsupported_provider_raises_badrequest(seams):
         m.assert_not_called()
     assert exc_info.value.message == (
         "litellm.BadRequestError: LiteLLM doesn't support cohere for 'cancel_batch'. "
-        "Supported providers: azure, bedrock, hosted_vllm, litellm_proxy, openai, vertex_ai, xai."
+        "Supported providers: azure, bedrock, gemini, hosted_vllm, litellm_proxy, mistral, openai, vertex_ai, xai."
     )
 
 
@@ -511,15 +509,16 @@ def test_cancel__unknown_provider_string_raises_badrequest_not_valueerror(seams)
         m.assert_not_called()
 
 
-def test_cancel__provider_config_with_cancel_capability_routes_to_base_http_handler(seams):
-    result = bm.cancel_batch(batch_id="batch-1", custom_llm_provider="mistral")
+@pytest.mark.parametrize("provider,config_class", [("mistral", MistralBatchesConfig), ("gemini", GeminiBatchesConfig)])
+def test_cancel__provider_config_with_cancel_capability_routes_to_base_http_handler(seams, provider, config_class):
+    result = bm.cancel_batch(batch_id="batch-1", custom_llm_provider=provider)
 
     assert result is seams.base_http.cancel_batch.return_value
     _assert_only(seams.base_http.cancel_batch, seams, "cancel_batch")
     seams.bedrock_arn.cancel_batch.assert_not_called()
 
     kw = seams.base_http.cancel_batch.call_args.kwargs
-    assert isinstance(kw["provider_config"], MistralBatchesConfig)
+    assert isinstance(kw["provider_config"], config_class)
     assert kw["batch_id"] == "batch-1"
     assert kw["_is_async"] is False
     assert kw["logging_obj"].call_type == "batch_cancel"
@@ -858,13 +857,12 @@ def test_list__mistral_credentials_passthrough(seams):
 # ---- cancel_batch ---------------------------------------------------------- #
 
 
-def test_cancel__mistral_credentials_passthrough(seams):
-    bm.cancel_batch(
-        batch_id="b1", custom_llm_provider="mistral", api_key="sk-user-mistral", api_base="https://mistral.user.test"
-    )
+@pytest.mark.parametrize("provider", ["mistral", "gemini"])
+def test_cancel__provider_config_credentials_passthrough(seams, provider):
+    bm.cancel_batch(batch_id="b1", custom_llm_provider=provider, api_key="sk-user-key", api_base="https://user.test")
 
     litellm_params = seams.base_http.cancel_batch.call_args.kwargs["litellm_params"]
-    assert (litellm_params["api_key"], litellm_params["api_base"]) == ("sk-user-mistral", "https://mistral.user.test")
+    assert (litellm_params["api_key"], litellm_params["api_base"]) == ("sk-user-key", "https://user.test")
 
 
 def test_cancel__openai_credentials_passthrough(seams):
@@ -1014,13 +1012,15 @@ async def test_batch_logging_azure_credentials_regression():
     through to the file content retrieval functions.
     """
     from unittest.mock import AsyncMock, MagicMock, patch
+
+    import httpx
+
     from litellm.batches.batch_utils import (
-        extract_file_access_credentials,
         _fetch_batch_output_file_content,
+        extract_file_access_credentials,
         handle_completed_batch,
     )
     from litellm.types.llms.openai import Batch, HttpxBinaryResponseContent
-    import httpx
 
     print("\n=== Regression Test: Azure Batch Logging Credentials ===")
 

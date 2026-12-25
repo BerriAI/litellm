@@ -4845,6 +4845,107 @@ async def test_cancel_batch_posts_provider_cancel_request_and_maps_job(is_async)
     assert provider_key not in json.dumps(raw_request_body)
 
 
+def _gemini_operation(state: str) -> dict:
+    return {
+        "name": "batches/la6",
+        "metadata": {
+            "displayName": "nightly-eval",
+            "inputConfig": {"fileName": "files/in1"},
+            "createTime": "2026-12-25T01:39:30.822056074Z",
+            "batchStats": {"requestCount": "1", "pendingRequestCount": "1"},
+            "state": state,
+        },
+    }
+
+
+def _gemini_batch_client(states_by_read: list[str], cancel_status: int, is_async: bool):
+    reads = iter(states_by_read)
+
+    def _respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(cancel_status, json={} if cancel_status == 200 else {"error": {}}, request=request)
+        return httpx.Response(200, json=_gemini_operation(next(reads)), request=request)
+
+    return _mock_batch_client(_respond, is_async)
+
+
+async def _cancel_gemini_batch(client, is_async: bool):
+    from litellm.llms.gemini.batches.transformation import GeminiBatchesConfig
+
+    return await _maybe_await(
+        BaseLLMHTTPHandler().cancel_batch(
+            batch_id="la6",
+            litellm_params={"api_key": "AIza-test"},
+            provider_config=GeminiBatchesConfig(),
+            logging_obj=_mistral_batch_logging_obj("batch_cancel"),
+            _is_async=is_async,
+            client=client,
+            model="gemini/gemini-3.8-flash",
+        )
+    )
+
+
+_GEMINI_BATCH_URL: Final = "https://generativelanguage.googleapis.com/v1beta/batches/la6"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "read_after,expected_status", [("BATCH_STATE_CANCELLED", "cancelled"), ("BATCH_STATE_RUNNING", "cancelling")]
+)
+async def test_cancel_batch_reads_the_batch_around_a_cancel_that_answers_none(is_async, read_after, expected_status):
+    """Gemini answers a cancel with an empty object, so the handler returns the batch it reads
+    after the cancel, never a parse of the empty cancel answer."""
+    client, sent_requests = _gemini_batch_client(["BATCH_STATE_RUNNING", read_after], 200, is_async)
+
+    result = await _cancel_gemini_batch(client, is_async)
+
+    assert [(r.method, str(r.url)) for r in sent_requests] == [
+        ("GET", _GEMINI_BATCH_URL),
+        ("POST", f"{_GEMINI_BATCH_URL}:cancel"),
+        ("GET", _GEMINI_BATCH_URL),
+    ]
+    assert result.id == "la6"
+    assert result.input_file_id == "in1"
+    assert result.status == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.parametrize(
+    "finished_state,expected_status",
+    [
+        ("BATCH_STATE_SUCCEEDED", "completed"),
+        ("BATCH_STATE_FAILED", "failed"),
+        ("BATCH_STATE_EXPIRED", "expired"),
+        ("BATCH_STATE_CANCELLED", "cancelled"),
+    ],
+)
+async def test_cancel_batch_never_cancels_a_batch_that_already_finished(is_async, finished_state, expected_status):
+    """Gemini accepts a cancel on a succeeded batch and drops its results, so a batch the first
+    read finds finished is answered as-is with no cancel sent."""
+    client, sent_requests = _gemini_batch_client([finished_state], 200, is_async)
+
+    result = await _cancel_gemini_batch(client, is_async)
+
+    assert [r.method for r in sent_requests] == ["GET"]
+    assert result.status == expected_status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_cancel_batch_raises_the_provider_error_and_skips_the_read_after_a_failed_cancel(is_async):
+    from litellm.llms.gemini.common_utils import GeminiError
+
+    client, sent_requests = _gemini_batch_client(["BATCH_STATE_RUNNING"], 400, is_async)
+
+    with pytest.raises(GeminiError) as excinfo:
+        await _cancel_gemini_batch(client, is_async)
+
+    assert excinfo.value.status_code == 400
+    assert [r.method for r in sent_requests] == ["GET", "POST"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("operation", ["list_batches", "cancel_batch"])
@@ -4885,7 +4986,9 @@ async def test_batch_list_and_cancel_send_through_the_shared_client_when_none_is
 
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     list_route: Final = respx_mock.get("https://api.mistral.ai/v1/batch/jobs").mock(
-        return_value=httpx.Response(200, json={"object": "list", "total": 1, "data": [_mistral_job("job-1", "RUNNING")]})
+        return_value=httpx.Response(
+            200, json={"object": "list", "total": 1, "data": [_mistral_job("job-1", "RUNNING")]}
+        )
     )
     cancel_route: Final = respx_mock.post("https://api.mistral.ai/v1/batch/jobs/job-1/cancel").mock(
         return_value=httpx.Response(200, json=_mistral_job("job-1", "CANCELLATION_REQUESTED"))
@@ -7884,7 +7987,13 @@ async def _search_through(transport: httpx.MockTransport, is_async: bool) -> obj
     ("api_base", "configured_header", "explicit_header", "expected_header", "expected_session"),
     [
         ("https://opencode.ai/inference/go/anthropic", None, None, "x-opencode-session", "conversation-123"),
-        ("https://opencode.ai/inference/go/anthropic", None, "caller-override", "x-opencode-session", "caller-override"),
+        (
+            "https://opencode.ai/inference/go/anthropic",
+            None,
+            "caller-override",
+            "x-opencode-session",
+            "caller-override",
+        ),
         ("https://other.example", None, None, "x-opencode-session", None),
         ("https://other.example", "x-session-affinity", None, "x-session-affinity", "conversation-123"),
         ("https://other.example", "anthropic-beta", None, "anthropic-beta", None),
