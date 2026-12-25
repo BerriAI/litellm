@@ -1953,6 +1953,36 @@ async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [{"id": "metrics-post", "methods": ["POST"]}],
+        [{"id": "metrics-get", "methods": ["GET"]}, {"id": "metrics-post", "methods": ["POST"]}],
+    ],
+    ids=["only a method the built-in does not answer", "beside an entry for the built-in's method"],
+)
+async def test_a_protected_entry_beside_a_built_in_route_at_its_path_leaves_that_route_out_of_the_llm_routes(
+    pass_through_sync_app: FastAPI, entries: list[dict[str, object]]
+) -> None:
+    from litellm.proxy.auth.route_checks import RouteChecks
+
+    pass_through_sync_app.add_api_route("/builtin-metrics", _built_in_handler, methods=["GET"])
+
+    await initialize_pass_through_endpoints(
+        [
+            {"path": "/builtin-metrics", "target": "http://example.com", "auth": True, **entry}
+            for entry in entries
+        ]
+    )
+
+    assert (
+        RouteChecks.is_llm_api_route(route="/builtin-metrics"),
+        RouteChecks.is_auth_enforced_pass_through_route(route="/builtin-metrics", method="GET"),
+        RouteChecks.is_auth_enforced_pass_through_route(route="/builtin-metrics", method="POST"),
+    ) == (False, False, True)
+
+
+@pytest.mark.asyncio
 async def test_a_protected_entry_that_leaves_the_config_stops_making_its_path_an_llm_route(
     pass_through_sync_app: FastAPI,
 ) -> None:
