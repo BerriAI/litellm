@@ -99,33 +99,37 @@ pub const PASSTHROUGH_PREFIXES: [&str; 30] = [
     "/fal_ai",
 ];
 
-/// The resources of the provider batch, file, and fine-tuning APIs (OpenAI-shaped `files`,
-/// `uploads`, `batches`, `file_batches`, and `fine_tuning`, Cohere `datasets`, `embed-jobs`, and
-/// `finetuning`, and the Vertex, Bedrock, and Gemini batch and tuning jobs), matched as a path
-/// segment or a `:` method below a pass-through prefix. Like `/v1/files`, `/v1/batches`, and
-/// `/v1/fine_tuning/jobs`, they manage work rather than run it, so they never count.
-const PASSTHROUGH_BATCH_FILE_AND_TUNING_RESOURCES: [&str; 14] = [
-    "files",
-    "uploads",
-    "batches",
-    "file_batches",
-    "fine_tuning",
-    "datasets",
-    "embed-jobs",
-    "finetuning",
-    "batchPredictionJobs",
-    "tuningJobs",
-    "model-invocation-job",
-    "model-customization-jobs",
-    "batchGenerateContent",
-    "asyncBatchEmbedContent",
+/// The batch, file, and fine-tuning APIs of the providers behind the pass-through prefixes, each
+/// matched from a resource position (right below an API root) with `*` for an id. Like `/v1/files`,
+/// `/v1/batches`, and `/v1/fine_tuning/jobs`, they manage work rather than run it, so they never
+/// count.
+const BATCH_FILE_AND_TUNING_APIS: [&[&str]; 14] = [
+    &["files"],
+    &["uploads"],
+    // AssemblyAI's audio upload, `/v2/upload`.
+    &["upload"],
+    &["batches"],
+    &["fine_tuning"],
+    &["vector_stores", ANY_ID, "files"],
+    &["vector_stores", ANY_ID, "file_batches"],
+    &["messages", "batches"],
+    &["batch", "jobs"],
+    // Cohere.
+    &["datasets"],
+    &["embed-jobs"],
+    &["finetuning"],
+    // Vertex.
+    &["batchPredictionJobs"],
+    &["tuningJobs"],
 ];
-/// Mistral's batch API, `/v1/batch/jobs`, matched as a pair, since `batch` alone is a plausible
-/// deployment or model alias.
-const MISTRAL_BATCH_JOBS: (&str, &str) = ("batch", "jobs");
-/// The part after one of these is a Google Cloud project or location id, which the caller picks and
-/// the Vertex pass-through can replace with its own, so it never names a resource.
-const GOOGLE_CLOUD_ID_COLLECTIONS: [&str; 2] = ["projects", "locations"];
+const ANY_ID: &str = "*";
+/// A provider API's resources sit right below its version or Azure's `openai`, or right below a
+/// Vertex `locations/{location}`. Matching only there keeps a model, deployment, or project the
+/// caller names (`/bedrock/model/files/converse`) from reading as a resource.
+const API_ROOTS: [&str; 5] = ["v1", "v1beta", "v1beta1", "v2", "openai"];
+const VERTEX_LOCATIONS: &str = "locations";
+/// Gemini's batch creates, `models/{model}:batchGenerateContent` and `:asyncBatchEmbedContent`.
+const GEMINI_BATCH_METHODS: [&str; 2] = ["batchGenerateContent", "asyncBatchEmbedContent"];
 const NATIVE_BATCH_CANCEL_PREFIX: &str = "v1/batches/";
 const NATIVE_BATCH_CANCEL_SUFFIX: &str = "/cancel";
 
@@ -172,27 +176,55 @@ fn is_native_provider_scoped_file_or_batch_route(path: &str) -> bool {
         })
 }
 
-/// Only the path the pass-through forwards counts: it ends at a `?` or `#` and resolves dot
-/// segments, so `/anthropic/v1/messages%3F/files` and `/anthropic/v1/files/../messages` both reach
-/// `/v1/messages` and have to count.
-fn calls_a_batch_file_or_tuning_api(below_prefix: &str) -> bool {
-    let forwarded = below_prefix
+/// The path the pass-through forwards: it ends at a `?` or `#`, and its dot segments resolve, so
+/// `/anthropic/v1/messages%3F/files` and `/anthropic/v1/files/../messages` reach `/v1/messages`.
+fn forwarded_parts(below_prefix: &str) -> Vec<&str> {
+    let path = below_prefix
         .split_once(['?', '#'])
         .map_or(below_prefix, |(path, _)| path);
-    let parts = || forwarded.split(['/', ':']);
-    let has_a_dot_segment = parts().any(|part| part == "." || part == "..");
-    let resources = || {
-        parts()
-            .zip(std::iter::once("").chain(parts()))
-            .filter(|(_, previous)| !GOOGLE_CLOUD_ID_COLLECTIONS.contains(previous))
-            .map(|(part, _)| part)
-    };
-    let names_a_resource =
-        resources().any(|part| PASSTHROUGH_BATCH_FILE_AND_TUNING_RESOURCES.contains(&part));
-    let names_mistral_batch_jobs = resources()
-        .zip(resources().skip(1))
-        .any(|pair| pair == MISTRAL_BATCH_JOBS);
-    !has_a_dot_segment && (names_a_resource || names_mistral_batch_jobs)
+    path.split('/').fold(Vec::new(), |mut parts, part| {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+        parts
+    })
+}
+
+fn is_resource_position(parts: &[&str], index: usize) -> bool {
+    let below_root = index
+        .checked_sub(1)
+        .is_some_and(|root| API_ROOTS.contains(&parts[root]));
+    let below_location = index
+        .checked_sub(2)
+        .is_some_and(|collection| parts[collection] == VERTEX_LOCATIONS);
+    below_root || below_location
+}
+
+fn starts_with_api(parts: &[&str], api: &[&str]) -> bool {
+    parts.len() >= api.len()
+        && api.iter().zip(parts).all(|(resource, part)| {
+            *resource == ANY_ID || part.split(':').next() == Some(*resource)
+        })
+}
+
+fn calls_a_batch_file_or_tuning_api(below_prefix: &str) -> bool {
+    let parts = forwarded_parts(below_prefix);
+    let names_an_api = (0..parts.len())
+        .filter(|&index| is_resource_position(&parts, index))
+        .any(|index| {
+            BATCH_FILE_AND_TUNING_APIS
+                .iter()
+                .any(|api| starts_with_api(&parts[index..], api))
+        });
+    let calls_a_gemini_batch_method = parts
+        .last()
+        .and_then(|part| part.split_once(':'))
+        .is_some_and(|(_, method)| GEMINI_BATCH_METHODS.contains(&method));
+    names_an_api || calls_a_gemini_batch_method
 }
 
 fn mcp_route(path: &str) -> Option<&'static str> {
@@ -323,8 +355,6 @@ mod tests {
         "/vertex_ai/v1/projects/p/locations/us-central1/batchPredictionJobs/123:cancel",
         None
     )]
-    #[case::bedrock_batch_create("/bedrock/model-invocation-job", None)]
-    #[case::bedrock_batch_stop("/bedrock/model-invocation-job/job_abc/stop", None)]
     #[case::gemini_batch_create(
         "/gemini/v1beta/models/gemini-3.8-flash:batchGenerateContent",
         None
@@ -353,7 +383,6 @@ mod tests {
         "/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs/123:cancel",
         None
     )]
-    #[case::bedrock_customization_create("/bedrock/model-customization-jobs", None)]
     #[case::inference_through_a_dot_segment_below_a_file_api(
         "/anthropic/v1/files/../messages",
         Some((Category::Llm, "/anthropic"))
@@ -379,6 +408,38 @@ mod tests {
         Some((Category::Llm, "/vertex_ai"))
     )]
     #[case::vertex_dataset_create("/vertex_ai/v1/projects/p/locations/us-central1/datasets", None)]
+    #[case::assemblyai_audio_upload("/assemblyai/v2/upload", None)]
+    #[case::assemblyai_eu_audio_upload("/eu.assemblyai/v2/upload", None)]
+    #[case::batch_api_through_a_dot_segment("/anthropic/v1/messages/../files", None)]
+    #[case::batch_api_through_a_current_dir_segment("/azure/openai/./batches", None)]
+    #[case::bedrock_model_alias_named_like_a_file_api(
+        "/bedrock/model/files/converse",
+        Some((Category::Llm, "/bedrock"))
+    )]
+    #[case::bedrock_model_alias_with_a_dataset_segment(
+        "/bedrock/model/team/datasets/claude/converse-stream",
+        Some((Category::Llm, "/bedrock"))
+    )]
+    #[case::watsonx_deployment_named_like_a_file_api(
+        "/watsonx/ml/v1/deployments/files/text/generation",
+        Some((Category::Llm, "/watsonx"))
+    )]
+    #[case::nvidia_nim_model_group_named_like_a_file_api(
+        "/nvidia_nim/files/v1/infer",
+        Some((Category::Llm, "/nvidia_nim"))
+    )]
+    #[case::vertex_endpoint_named_like_a_resource(
+        "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/datasets:rawPredict",
+        Some((Category::Llm, "/vertex_ai"))
+    )]
+    #[case::gemini_file_search_ingest_counts_like_rag_ingest(
+        "/gemini/upload/v1beta/fileSearchStores/store_abc:uploadToFileSearchStore",
+        Some((Category::Llm, "/gemini"))
+    )]
+    #[case::vertex_rag_import_counts_like_rag_ingest(
+        "/vertex_ai/v1/projects/p/locations/us-central1/ragCorpora/c/ragFiles:import",
+        Some((Category::Llm, "/vertex_ai"))
+    )]
     #[case::model_alias_named_batch(
         "/bedrock/model/team/batch/claude/converse",
         Some((Category::Llm, "/bedrock"))

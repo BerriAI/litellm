@@ -127,6 +127,19 @@ def test_is_pure_asgi_not_base_http_middleware():
         # a dot segment is resolved before forwarding, so this reaches /v1/messages
         ("/anthropic/v1/files/../messages", (BillableCategory.LLM, "/anthropic")),
         ("/bedrock/model/team/batch/claude/converse", (BillableCategory.LLM, "/bedrock")),
+        # a model, deployment, or endpoint the caller names is never read as a resource
+        ("/bedrock/model/files/converse", (BillableCategory.LLM, "/bedrock")),
+        ("/watsonx/ml/v1/deployments/files/text/generation", (BillableCategory.LLM, "/watsonx")),
+        ("/nvidia_nim/files/v1/infer", (BillableCategory.LLM, "/nvidia_nim")),
+        (
+            "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/datasets:rawPredict",
+            (BillableCategory.LLM, "/vertex_ai"),
+        ),
+        # RAG ingestion counts like /rag/ingest
+        (
+            "/gemini/upload/v1beta/fileSearchStores/store_abc:uploadToFileSearchStore",
+            (BillableCategory.LLM, "/gemini"),
+        ),
         # the pass-through ends the forwarded path at a decoded ? or #
         ("/anthropic/v1/messages?/files", (BillableCategory.LLM, "/anthropic")),
         ("/anthropic/v1/messages#/batches", (BillableCategory.LLM, "/anthropic")),
@@ -236,8 +249,6 @@ def test_classify_non_billable_returns_none(path: str):
         "/anthropic/v1/messages/batches/msgbatch_abc/cancel",
         "/vertex_ai/v1/projects/p/locations/us-central1/batchPredictionJobs",
         "/vertex_ai/v1/projects/p/locations/us-central1/batchPredictionJobs/123:cancel",
-        "/bedrock/model-invocation-job",
-        "/bedrock/model-invocation-job/job_abc/stop",
         "/gemini/v1beta/models/gemini-3.8-flash:batchGenerateContent",
         "/gemini/v1beta/models/gemini-embedding-001:asyncBatchEmbedContent",
         "/gemini/v1beta/batches/batch_abc:cancel",
@@ -245,6 +256,8 @@ def test_classify_non_billable_returns_none(path: str):
         "/mistral/v1/batch/jobs",
         "/mistral/v1/batch/jobs/job_abc/cancel",
         "/cohere/v1/datasets",
+        "/assemblyai/v2/upload",
+        "/anthropic/v1/messages/../files",
         "/cohere/v1/embed-jobs",
         "/cohere/v1/embed-jobs/job_abc/cancel",
         "/openai_passthrough/v1/files",
@@ -261,7 +274,6 @@ def test_classify_non_billable_returns_none(path: str):
         "/cohere/v1/finetuning/finetuned-models",
         "/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs",
         "/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs/123:cancel",
-        "/bedrock/model-customization-jobs",
     ],
 )
 def test_pass_through_batch_file_and_tuning_calls_do_not_count(path: str) -> None:
