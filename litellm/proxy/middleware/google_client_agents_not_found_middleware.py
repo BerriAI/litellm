@@ -19,8 +19,12 @@ _NOT_FOUND_MESSAGE: Final = (
 )
 
 
+def _scope_path(scope: Mapping[str, object]) -> str:
+    return str(scope["path"])
+
+
 def _is_agents_route(scope: Mapping[str, object]) -> bool:
-    route: Final = route_without_root_path(str(scope["path"]), str(scope.get("root_path", "")))
+    route: Final = route_without_root_path(_scope_path(scope), str(scope.get("root_path", "")))
     return route == _AGENTS_ROUTE or route.startswith(_AGENTS_ROUTE + "/")
 
 
@@ -41,11 +45,22 @@ def _dispatched_route(scope: Scope, routes: Sequence[BaseRoute]) -> BaseRoute | 
     )
 
 
+def _slash_redirect_route(scope: Scope, routes: Sequence[BaseRoute]) -> BaseRoute | None:
+    path: Final = _scope_path(scope)
+    redirect_scope: Final = {**scope, "path": path.rstrip("/") if path.endswith("/") else path + "/"}
+    return next((route for route in routes if route.matches(redirect_scope)[0] is not Match.NONE), None)
+
+
 def _dispatches_to_pass_through(scope: Scope) -> bool:
     app: Final[object] = scope.get("app")
     if not isinstance(app, Starlette):
         return False
-    route: Final = _dispatched_route(scope, app.router.routes)
+    dispatched: Final = _dispatched_route(scope, app.router.routes)
+    route: Final = (
+        _slash_redirect_route(scope, app.router.routes)
+        if dispatched is None and app.router.redirect_slashes
+        else dispatched
+    )
     return route is not None and _is_configured_pass_through(route)
 
 

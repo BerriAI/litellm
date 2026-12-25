@@ -37,6 +37,7 @@ def _recording_app(
     *,
     pass_through_methods: tuple[str, ...] = ("GET",),
     registry_route_first: bool = False,
+    catch_all: bool = True,
 ) -> Starlette:
     async def record(request: Request) -> JSONResponse:
         handled.append(f"{request.method} {request.url.path}")
@@ -55,7 +56,7 @@ def _recording_app(
         routes=[
             *((registry_route,) if registry_route_first else ()),
             *pass_through_routes,
-            Route("/{path:path}", record, methods=["GET", "POST", "PATCH", "DELETE"]),
+            *((Route("/{path:path}", record, methods=["GET", "POST", "PATCH", "DELETE"]),) if catch_all else ()),
         ]
     )
     app.add_middleware(GoogleClientAgentsNotFoundMiddleware)
@@ -72,6 +73,7 @@ def _send(
     pass_through_paths: tuple[str, ...] = (),
     pass_through_methods: tuple[str, ...] = ("GET",),
     registry_route_first: bool = False,
+    catch_all: bool = True,
 ) -> tuple[httpx.Response, list[str]]:
     handled: Final[list[str]] = []
     app: Final = _recording_app(
@@ -79,6 +81,7 @@ def _send(
         pass_through_paths,
         pass_through_methods=pass_through_methods,
         registry_route_first=registry_route_first,
+        catch_all=catch_all,
     )
     served: Final = Starlette(routes=[Mount(mount_prefix, app=app)]) if mount_prefix else app
     with TestClient(served, root_path=root_path) as client:
@@ -211,3 +214,23 @@ def test_a_post_only_pass_through_opens_only_the_method_it_serves(
 
     assert response.status_code == status, response.text
     assert handled == handled_by
+
+
+def test_a_google_client_follows_the_slash_redirect_to_a_configured_pass_through() -> None:
+    response, handled = _send(
+        "GET",
+        "/v1/agents/gemini/models/",
+        _SDK_HEADERS,
+        pass_through_paths=("/v1/agents/gemini/models",),
+        catch_all=False,
+    )
+
+    assert response.status_code == 200, response.text
+    assert handled == ["pass-through GET /v1/agents/gemini/models"]
+
+
+def test_a_slash_redirect_to_the_registry_route_still_gets_the_404() -> None:
+    response, handled = _send("GET", "/v1/agents/agent-1/", _SDK_HEADERS, registry_route_first=True, catch_all=False)
+
+    _assert_google_not_found(response)
+    assert handled == []
