@@ -18,7 +18,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm._logging import redact_internal_details_from_client_message, verbose_proxy_logger
+from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid as uuid_module
 from litellm.caching.dual_cache import DualCache
 from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, LITELLM_EXECUTED_BATCH_CONCURRENCY
@@ -31,7 +31,10 @@ from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
-from litellm.proxy.common_request_processing import proxy_exception_from_http_exception
+from litellm.proxy.common_request_processing import (
+    proxy_exception_from_http_exception,
+    proxy_exception_from_route_error,
+)
 from litellm.proxy.common_utils.error_body_call_id import JSON_OBJECT
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import LITELLM_EXECUTED_BATCH_ID_PREFIX
@@ -718,7 +721,7 @@ class LiteLLMExecutedBatchRunner:
         except StarletteHTTPException as e:
             return proxy_exception_from_http_exception(e, {})
         except Exception as e:  # noqa: BLE001  # a check that cannot finish fails only its own line
-            return batch_error(500, redact_internal_details_from_client_message(str(e)))
+            return proxy_exception_from_route_error(e)
         return None
 
     def _router_call(self, endpoint: BatchEndpoint) -> _RouterCall:

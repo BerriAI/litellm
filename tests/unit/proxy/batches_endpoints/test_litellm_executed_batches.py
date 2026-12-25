@@ -1787,3 +1787,24 @@ async def test_a_file_check_that_cannot_reach_its_store_fails_only_its_line_with
         }
     }
     assert DATABASE_HOST not in json.dumps(response) and SCHEMA_PATH not in json.dumps(response)
+
+
+async def test_a_responses_line_with_a_malformed_media_part_keeps_the_direct_routes_400() -> None:
+    plain: Final = batch_row("/v1/responses", "plain", {"input": "say hi"})
+    malformed: Final = batch_row(
+        "/v1/responses", "malformed", {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": 123}]}]}
+    )
+    harness: Final = make_runner(content=jsonl(plain, malformed))
+    _, finished = await harness.create_and_finish("/v1/responses")
+
+    assert finished.status == "completed"
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    assert harness.router.aresponses.await_count == 1
+    response: Final = harness.uploads.calls[1].lines()["malformed"]["response"]
+    assert isinstance(response, dict)
+    assert response["status_code"] == 400
+    body: Final = response["body"]
+    assert isinstance(body, dict)
+    assert body["error"]["type"] == "invalid_request_error"
+    assert body["error"]["code"] == "400"
+
