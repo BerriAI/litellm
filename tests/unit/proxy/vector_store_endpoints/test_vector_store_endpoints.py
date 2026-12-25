@@ -3399,6 +3399,24 @@ def _search_through_the_proxy(store_params: dict[str, object], body: dict[str, o
             id="bedrock applies the store's filter and the caller's together",
         ),
         pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(filter=_TEXT_ONLY)},
+            _vector_search(filter=_TEXT_ONLY, numberOfResults=1),
+            _vector_search(filter=_TEXT_ONLY, numberOfResults=1),
+            id="bedrock sends a filter once when the caller repeats the store's",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(filter=_TEXT_ONLY)},
+            _vector_search(filter=None, numberOfResults=1),
+            _vector_search(filter=_TEXT_ONLY, numberOfResults=1),
+            id="bedrock keeps the store's filter when the caller sends a null one",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "bedrock", "extra_body": _vector_search(filter=None)},
+            _vector_search(filter=_NOT_TEXT),
+            _vector_search(filter=_NOT_TEXT),
+            id="bedrock uses the caller's filter when the store's is null",
+        ),
+        pytest.param(
             {
                 "custom_llm_provider": "bedrock",
                 "extra_body": {"retrieval_configuration": {"vectorSearchConfiguration": {"filter": _TEXT_ONLY}}},
@@ -3456,6 +3474,12 @@ def test_vector_store_search_merges_the_callers_extra_body_with_the_stores(
             _vector_search(rerankingConfiguration={"type": "B"}),
             "retrievalConfiguration.vectorSearchConfiguration.rerankingConfiguration",
             id="bedrock object the store sets is not merged into",
+        ),
+        pytest.param(
+            {"custom_llm_provider": "a-provider-litellm-does-not-know", "extra_body": {"top_k": 3}},
+            {"top_k": 50},
+            "top_k",
+            id="a provider litellm does not know still owns the fields it sets",
         ),
         pytest.param(
             {"custom_llm_provider": "openai", "extra_body": {"ranking_options": {"ranker": "auto"}}},
