@@ -213,9 +213,26 @@ def _top_level_fallbacks(plan: _FallbackPlan) -> FallbackChain:
         return ()
 
 
+def _named_for_a_registered_prompt_manager(model: str) -> bool:
+    from litellm.integrations.custom_prompt_management import CustomPromptManagement
+
+    return any(
+        isinstance(manager, CustomPromptManagement) and model.startswith(f"{manager.integration_name}/")
+        for manager in litellm.logging_callback_manager.get_custom_loggers_for_type(CustomPromptManagement)
+    )
+
+
+def _keeps_its_model(plan: _FallbackPlan, model: str, overrides: Mapping[str, object]) -> bool:
+    return (
+        model != plan.original_model
+        and _inherits_the_requests_prompt(model, overrides)
+        and not _named_for_a_registered_prompt_manager(model)
+    )
+
+
 def _listed_fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object]) -> _FallbackAttempt:
     attempt: Final = _fallback_attempt(plan, fallback)
-    if not _inherits_the_requests_prompt(attempt.model, _NO_OVERRIDES if isinstance(fallback, str) else fallback):
+    if not _keeps_its_model(plan, attempt.model, _NO_OVERRIDES if isinstance(fallback, str) else fallback):
         return attempt
     return _FallbackAttempt(model=attempt.model, kwargs={**attempt.kwargs, KEEPS_ITS_MODEL_KWARG: True})
 
