@@ -1096,6 +1096,18 @@ def test_a_gemini_media_body_reserves_its_counted_media_not_the_context_window(r
     assert reserved == pytest.approx(counted * _gemini_rate("input_cost_per_token") + 64 * _gemini_output_rate())
 
 
+@pytest.mark.parametrize("route", GEMINI_ROUTES)
+def test_a_gemini_media_body_counted_past_the_context_window_reserves_the_window_like_an_unsized_one(route: str) -> None:
+    image: Final = {"fileData": {"mimeType": "image/png", "fileUri": "gs://b/page.png"}}
+    pages: Final = {"contents": [{"role": "user", "parts": [image] * 1_000}], "generationConfig": {"maxOutputTokens": 64}}
+
+    reserved: Final = estimate_request_max_cost(request_body=pages, route=route, llm_router=None)
+
+    assert reserved == pytest.approx(
+        _gemini_window() * _gemini_rate("input_cost_per_token") + 64 * _gemini_output_rate()
+    )
+
+
 def test_an_inline_gemini_video_is_held_at_the_audio_rate_when_its_soundtrack_bills_more_than_text() -> None:
     video_body: Final = _gemini_media_body(_gemini_media_part("inline-video"))
     image_body: Final = _gemini_media_body(_gemini_media_part("inline-image"))

@@ -2218,11 +2218,19 @@ def _read_pdf_pages(data_url: str, count_function: TokenCounterFunction) -> tupl
     return _pdf_or_none(lambda: tuple(_read_pdf_page(page, count_function) for page in reader.pages))
 
 
-def inline_pdf_page_text_bytes(data_url: str) -> tuple[int, ...] | None:
-    """The UTF-8 length of each page's extracted text in an inline PDF data URL, or None when the PDF cannot be
-    read."""
-    pages: Final = _read_pdf_pages(data_url, _utf8_length)
-    return None if pages is None else tuple(page.text_tokens for page in pages)
+def inline_pdf_page_text_bytes(data_url: str, max_pages: int) -> tuple[int, ...] | None:
+    """The UTF-8 length of each page's extracted text in an inline PDF data URL, or None when the PDF cannot be read
+    or has more than `max_pages` pages, whose text is not read."""
+    reader: Final = _inline_pdf_reader(data_url)
+    if reader is None:
+        return None
+    return _pdf_or_none(
+        lambda: (
+            None
+            if len(reader.pages) > max_pages
+            else tuple(_utf8_length(page.extract_text() or "") for page in reader.pages)
+        )
+    )
 
 
 def _utf8_length(text: str) -> int:

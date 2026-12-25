@@ -64,7 +64,7 @@ from litellm.rust_bridge.token_counter import (
     rust_tokenizer,
 )
 from litellm.types.utils import LlmProviders
-from litellm.utils import ProviderConfigManager
+from litellm.utils import ModelInfoLookupMiss, ProviderConfigManager, lookup_catalog_model_info
 
 if TYPE_CHECKING:
     from litellm.router import Router
@@ -335,18 +335,40 @@ def _count_contents_tokens(request_body: Mapping[str, object], model: str, serve
     adapter_served: Final = frozenset(map(_completion_adapter_serves, served_models or (model,)))
     if adapter_served == frozenset({True}):
         return _count_adapted_gemini_tokens(request_body=request_body, model=model)
-    gemini_tokens: Final = _count_gemini_tokens(
-        request_body=request_body,
-        counter=_GeminiCounter(
-            model=model,
-            served_models=tuple(served_models) or (model,),
-            media_resolutions=_gemini_config_media_resolutions(request_body),
-        ),
+    counter: Final = _GeminiCounter(
+        model=model,
+        served_models=tuple(served_models) or (model,),
+        media_resolutions=_gemini_config_media_resolutions(request_body),
+    )
+    counted: Final = _count_gemini_tokens(request_body=request_body, counter=counter)
+    gemini_tokens: Final = (
+        _within_a_served_window(counted, counter.served_models)
+        if any(map(_holds_media, _gemini_body_parts(request_body)))
+        else counted
     )
     if True not in adapter_served:
         return gemini_tokens
     adapted_tokens: Final = _count_adapted_gemini_tokens(request_body=request_body, model=model)
     return max(gemini_tokens, adapted_tokens) if gemini_tokens is not None and adapted_tokens is not None else None
+
+
+def _within_a_served_window(tokens: int | None, served_models: Sequence[str]) -> int | None:
+    """`tokens`, or None once they reach the largest context window among `served_models`, since a media count is a
+    ceiling and Google refuses a prompt past the window, so that body holds like one that could not be counted."""
+    windows: Final = tuple(map(_served_window, served_models))
+    if tokens is None or None in windows:
+        return tokens
+    return tokens if tokens < max(window for window in windows if window is not None) else None
+
+
+def _served_window(model: str) -> int | None:
+    try:
+        name, provider, _, _ = litellm.get_llm_provider(model=model)
+    except (litellm.exceptions.BadRequestError, ValueError):
+        return None
+    info: Final = lookup_catalog_model_info(name, provider)
+    window: Final = None if isinstance(info, ModelInfoLookupMiss) else info.get("max_input_tokens")
+    return window if isinstance(window, int) else None
 
 
 def _completion_adapter_serves(model: str) -> bool | None:
@@ -462,6 +484,7 @@ _GEMINI_VIDEO_FRAME_TOKENS: Final = _ResolutionTokens(
 _GEMINI_MEDIA_PART_MARGIN_TOKENS: Final = 64
 _GEMINI_VIDEO_FRAME_MARGIN_TOKENS: Final = 32
 _GEMINI_DEFAULT_VIDEO_FPS: Final = 1.0
+_GEMINI_PDF_MAX_COUNTED_PAGES: Final = 100
 _GEMINI_IMAGE_MIME_TYPES: Final = frozenset(
     {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/heic", "image/heif"}
 )
@@ -509,6 +532,15 @@ def _is_mp4_family(data: object) -> bool:
     except (ValueError, binascii.Error):
         return False
     return head[4:8] in _MP4_LEADING_BOX_TYPES
+
+
+def _holds_media(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    if fields is None:
+        return False
+    nested_parts: Final = _gemini_items(_first_mapping(fields, _GEMINI_FUNCTION_RESPONSE_FIELDS).get("parts"))
+    media_fields: Final = (*_GEMINI_INLINE_DATA_FIELDS, *_GEMINI_FILE_DATA_FIELDS)
+    return any(field in fields for field in media_fields) or any(map(_holds_media, nested_parts))
 
 
 def _first_mapping(part: Mapping[str, object], fields: Sequence[str]) -> Mapping[str, object]:
@@ -642,7 +674,7 @@ def _media_resolution_level(value: object) -> str | None:
 def _gemini_pdf_tokens(data: str, page_tokens: int) -> int | None:
     """Every page's image at `page_tokens` plus a token per UTF-8 byte of its extracted text, which Gemini 4 models
     bill as text with a tokenizer that splits digits, so no local tokenizer count bounds it."""
-    pages: Final = inline_pdf_page_text_bytes(f"{PDF_DATA_URL_PREFIX}{data}")
+    pages: Final = inline_pdf_page_text_bytes(f"{PDF_DATA_URL_PREFIX}{data}", _GEMINI_PDF_MAX_COUNTED_PAGES)
     if pages is None:
         return None
     return _GEMINI_MEDIA_PART_MARGIN_TOKENS + sum(page_tokens + text_bytes for text_bytes in pages)

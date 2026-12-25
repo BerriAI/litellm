@@ -828,6 +828,32 @@ async def test_a_gemini_body_with_an_inline_pdf_is_counted_without_blocking_the_
     assert (await counting)[GEMINI_MODEL] == count_input_tokens_for_model(request_body=request_body, model=GEMINI_MODEL)
 
 
+@pytest.mark.parametrize(("pages", "sized"), [(100, True), (101, False)])
+def test_an_inline_gemini_pdf_past_a_hundred_pages_is_unsized_rather_than_read(pages: int, sized: bool) -> None:
+    counted: Final = _gemini_tokens(_user({"text": "Summarize it."}, _pdf_part(tuple(f"Page {page}." for page in range(pages)))))
+
+    assert (counted is not None) is sized
+
+
+@pytest.mark.parametrize(("images", "sized"), [(1, True), (2, False)])
+def test_a_gemini_media_count_that_reaches_the_served_model_window_is_unsized(
+    monkeypatch: pytest.MonkeyPatch, images: int, sized: bool
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gemini/gemini-small-window",
+        {"litellm_provider": "gemini", "mode": "chat", "max_input_tokens": 2_000, "input_cost_per_token": 1e-06},
+    )
+
+    counted: Final = count_input_tokens_for_model(
+        request_body={"contents": [_user({"text": "Compare them."}, *(_image("fileData") for _ in range(images)))]},
+        model="gemini-small-window",
+        served_models=("gemini/gemini-small-window",),
+    )
+
+    assert (counted is not None) is sized
+
+
 def test_each_page_of_an_inline_gemini_pdf_adds_its_page_image_and_its_text() -> None:
     two_pages: Final = _gemini_media_tokens(_pdf_part(_REPORT_PAGES[:2]))
     three_pages: Final = _gemini_media_tokens(_pdf_part(_REPORT_PAGES))
