@@ -3,7 +3,7 @@ import itertools
 import posixpath
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, TypeAlias, TypeVar
@@ -17,6 +17,7 @@ from typing_extensions import ReadOnly, TypedDict
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
     BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS,
+    OPENAI_AGENTS_AUTOMATION_DELETE_WAITS_SECONDS,
     OPENAI_AGENTS_AUTOMATION_LEASE_SECONDS,
     OPENAI_AGENTS_AUTOMATIONS_PER_SWEEP,
     OPENAI_AGENTS_LIST_PAGE_LIMIT,
@@ -36,6 +37,7 @@ from .openai_agents_turn_billing import AgentsApiGet, AgentsTurnStart
 
 _URL_SAFE_ID: Final = re.compile(r"[A-Za-z0-9_-]+")
 _AUTOMATION_OBJECT: Final = "agent.automation"
+_AGENT_CREATOR: Final = "agent"
 _NEW_SESSION_TARGET: Final = "new_session"
 _SCHEDULED_RUN_SOURCE: Final = "automation"
 _QUEUED: Final = "queued"
@@ -119,6 +121,37 @@ class _InvocationsPage(BaseModel):
     last_id: str | None = None
 
 
+class _CreatedBy(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    session_id: str | None = None
+
+
+class _ListedAutomation(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    created_at: int
+    created_by: _CreatedBy
+
+    def created_in(self, session_id: str, created_from: int, created_before: float) -> bool:
+        return (
+            self.created_by.type == _AGENT_CREATOR
+            and self.created_by.session_id == session_id
+            and created_from <= self.created_at < created_before
+            and _URL_SAFE_ID.fullmatch(self.id) is not None
+        )
+
+
+class _AutomationsPage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    data: tuple[_ListedAutomation, ...]
+    has_more: bool = False
+    last_id: str | None = None
+
+
 class _StoredCreator(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -176,6 +209,18 @@ def _created_automation(response_body: object) -> _CreatedAutomation | None:
     if created.object != _AUTOMATION_OBJECT or _URL_SAFE_ID.fullmatch(created.id) is None:
         return None
     return created
+
+
+def deleted_agents_automation(method: str, target_url: str) -> str | None:
+    from .openai_passthrough_logging_handler import is_openai_compatible_url
+
+    if method != "DELETE" or not is_openai_compatible_url(target_url):
+        return None
+    match tuple(segment for segment in posixpath.normpath(httpx.URL(target_url).path).split("/") if segment):
+        case (*_, "agents", "automations", automation_id) if _URL_SAFE_ID.fullmatch(automation_id) is not None:
+            return automation_id
+        case _:
+            return None
 
 
 def created_agents_automation(
@@ -247,7 +292,9 @@ class _Cursor(TypedDict):
 
 
 class AgentsAutomationCreatorTable(Protocol):
-    def create(self, *, data: _NewCreatorRow) -> Awaitable[object]: ...
+    def create_many(self, data: Sequence[_NewCreatorRow], *, skip_duplicates: bool) -> Awaitable[int]: ...
+
+    def find_unique(self, *, where: _CreatorKey) -> Awaitable[_CreatorRow | None]: ...
 
     def find_many(self, *, where: _LeaseLapsed, take: int, order: _LeaseOrder) -> Awaitable[Sequence[_CreatorRow]]: ...
 
@@ -258,6 +305,8 @@ class AgentsAutomationCreatorTable(Protocol):
 
 class AgentsAutomationCreatorStore(Protocol):
     async def register(self, creator: AgentsAutomationCreator) -> None: ...
+
+    async def find(self, automation_id: str) -> LeasedAgentsAutomation | None: ...
 
     async def due(self, now: datetime, limit: int) -> Sequence[LeasedAgentsAutomation]: ...
 
@@ -306,7 +355,7 @@ def _leased(row: _CreatorRow) -> tuple[LeasedAgentsAutomation, ...]:
 
 
 _Result = TypeVar("_Result")
-_BodyT = TypeVar("_BodyT", _InvocationsPage, _Automation)
+_BodyT = TypeVar("_BodyT", _InvocationsPage, _Automation, _AutomationsPage)
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,10 +371,18 @@ class PrismaAgentsAutomationCreatorStore:
             create_context=_json(stored.model_dump(mode="json")),
         )
         await self._query(
-            lambda table: table.create(data=new_row),
-            None,
+            lambda table: table.create_many([new_row], skip_duplicates=True),
+            0,
             f"record the creator of automation {creator.automation_id}, so its runs stay unbilled",
         )
+
+    async def find(self, automation_id: str) -> LeasedAgentsAutomation | None:
+        row: Final = await self._query(
+            lambda table: table.find_unique(where=_CreatorKey(automation_id=automation_id)),
+            None,
+            f"look up the creator of automation {automation_id}",
+        )
+        return None if row is None else next(iter(_leased(row)), None)
 
     async def due(self, now: datetime, limit: int) -> Sequence[LeasedAgentsAutomation]:
         rows: Final = await self._query(
@@ -395,6 +452,7 @@ class _ReadFailed:
 @dataclass(frozen=True, slots=True)
 class _WalkedTo:
     last_invocation_id: str | None
+    waiting: bool = False
 
 
 _AUTOMATION_GONE: Final = _AutomationGone()
@@ -410,6 +468,57 @@ def _origin(url: str) -> tuple[str, str, int | None]:
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+async def _read_json(
+    get: AgentsApiGet, upstream_url: str, scope_headers: Mapping[str, str], path: str, body_type: type[_BodyT]
+) -> _BodyT | _AutomationGone | _ReadFailed:
+    try:
+        response: Final = await get(upstream_url, path, scope_headers)
+    except _FETCH_ERRORS as e:
+        return _ReadFailed(reason=f"GET {path} failed: {e}")
+    if response.status_code == _GONE_STATUS_CODE:
+        return _AUTOMATION_GONE
+    if not response.is_success:
+        return _ReadFailed(reason=f"GET {path} returned {response.status_code}")
+    try:
+        return body_type.model_validate_json(response.content)
+    except ValidationError:
+        return _ReadFailed(reason=f"GET {path} returned an unreadable body")
+
+
+async def agent_created_automations(
+    get: AgentsApiGet,
+    turn_start: AgentsTurnStart,
+    created_from: int,
+    created_before: float,
+    after: str | None = None,
+) -> tuple[str, ...]:
+    cursor: Final = "" if after is None else f"&after={quote(after, safe='')}"
+    page: Final = await _read_json(
+        get,
+        turn_start.base_url,
+        turn_start.scope_headers,
+        f"agents/automations?order=desc&limit={OPENAI_AGENTS_LIST_PAGE_LIMIT}{cursor}",
+        _AutomationsPage,
+    )
+    if not isinstance(page, _AutomationsPage):
+        verbose_proxy_logger.warning(
+            "OpenAI Agents passthrough: could not list the automations session %s created, so their runs stay "
+            "unbilled: %s",
+            turn_start.session_id,
+            "the list is gone" if isinstance(page, _AutomationGone) else page.reason,
+        )
+        return ()
+    created: Final = tuple(
+        automation.id
+        for automation in page.data
+        if automation.created_in(turn_start.session_id, created_from, created_before)
+    )
+    older_than_window: Final = any(automation.created_at < created_from for automation in page.data)
+    if older_than_window or not page.has_more or page.last_id is None:
+        return created
+    return (*created, *await agent_created_automations(get, turn_start, created_from, created_before, page.last_id))
 
 
 def _run_turn_start(
@@ -435,8 +544,10 @@ class OpenAIAgentsAutomationSweep:
     bill: AgentsAutomationRunBiller
     api_base: str
     now: Callable[[], datetime] = _now
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     lease_seconds: float = OPENAI_AGENTS_AUTOMATION_LEASE_SECONDS
     automations_per_sweep: int = OPENAI_AGENTS_AUTOMATIONS_PER_SWEEP
+    delete_waits_seconds: tuple[float, ...] = OPENAI_AGENTS_AUTOMATION_DELETE_WAITS_SECONDS
 
     async def sweep(self) -> None:
         try:
@@ -444,6 +555,22 @@ class OpenAIAgentsAutomationSweep:
                 await self._sweep()
         except Exception as e:  # noqa: BLE001  # a failed pass must not end the sweeps; its rows wait for the next
             verbose_proxy_logger.warning("OpenAI Agents passthrough: could not sweep automation runs: %s", e)
+
+    async def bill_before_delete(self, automation_id: str) -> None:
+        leased: Final = await self.creators.find(automation_id)
+        if leased is None or _origin(leased.creator.upstream_url) != _origin(self.api_base):
+            return
+        await self._bill_delivered_runs(leased, self.delete_waits_seconds)
+
+    async def _bill_delivered_runs(self, leased: LeasedAgentsAutomation, waits: Sequence[float]) -> None:
+        walked: Final = await self._walk(leased.creator, leased.last_invocation_id)
+        if isinstance(walked, _AutomationGone):
+            return
+        await self._advance(leased, walked)
+        if not walked.waiting or not waits:
+            return
+        await self.sleep(waits[0])
+        await self._bill_delivered_runs(replace(leased, last_invocation_id=walked.last_invocation_id), waits[1:])
 
     async def _sweep(self) -> None:
         now: Final = self.now()
@@ -476,10 +603,13 @@ class OpenAIAgentsAutomationSweep:
                     "OpenAI Agents passthrough: automation %s is gone, so its runs are no longer swept", automation_id
                 )
                 await self.creators.retire(automation_id)
-            case _WalkedTo(last_invocation_id=last) if last is not None and last != leased.last_invocation_id:
-                await self.creators.advance(automation_id, last)
-            case _WalkedTo():
-                return
+            case _WalkedTo() as walked:
+                await self._advance(leased, walked)
+
+    async def _advance(self, leased: LeasedAgentsAutomation, walked: _WalkedTo) -> None:
+        last: Final = walked.last_invocation_id
+        if last is not None and last != leased.last_invocation_id:
+            await self.creators.advance(leased.creator.automation_id, last)
 
     async def _walk(self, creator: AgentsAutomationCreator, after: str | None) -> _Walk:
         match await self._invocations(creator, after):
@@ -491,11 +621,11 @@ class OpenAIAgentsAutomationSweep:
                     creator.automation_id,
                     reason,
                 )
-                return _WalkedTo(last_invocation_id=after)
+                return _WalkedTo(last_invocation_id=after, waiting=True)
             case _InvocationsPage(data=invocations, has_more=has_more, last_id=last_id):
                 resolved_through, stopped = await self._resolve(creator, invocations, after)
                 if stopped or not has_more or last_id is None:
-                    return _WalkedTo(last_invocation_id=resolved_through)
+                    return _WalkedTo(last_invocation_id=resolved_through, waiting=stopped)
                 return await self._walk(creator, resolved_through)
 
     async def _resolve(
@@ -583,15 +713,4 @@ class OpenAIAgentsAutomationSweep:
     async def _read(
         self, creator: AgentsAutomationCreator, path: str, body_type: type[_BodyT]
     ) -> _BodyT | _AutomationGone | _ReadFailed:
-        try:
-            response: Final = await self.get(creator.upstream_url, path, creator.scope_headers)
-        except _FETCH_ERRORS as e:
-            return _ReadFailed(reason=f"GET {path} failed: {e}")
-        if response.status_code == _GONE_STATUS_CODE:
-            return _AUTOMATION_GONE
-        if not response.is_success:
-            return _ReadFailed(reason=f"GET {path} returned {response.status_code}")
-        try:
-            return body_type.model_validate_json(response.content)
-        except ValidationError:
-            return _ReadFailed(reason=f"GET {path} returned an unreadable body")
+        return await _read_json(self.get, creator.upstream_url, creator.scope_headers, path, body_type)

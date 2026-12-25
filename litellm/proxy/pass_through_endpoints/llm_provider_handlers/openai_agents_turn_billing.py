@@ -60,7 +60,14 @@ _SCOPE_HEADERS: Final = frozenset({"openai-organization", "openai-project"})
 _TURN_CLAIM_KEY_PREFIX: Final = "openai_agents_turn_claim:"
 _RETRYABLE_STATUS_CODES: Final = frozenset({408, 409, 429})
 _WEB_SEARCH_CALL: Final = "web_search_call"
+_AUTOMATIONS_TOOL: Final = "automations"
 _POLL_ERRORS: Final = (httpx.HTTPError, openai.OpenAIError, LiteLLMOpenAIError)
+
+
+class _AgentTool(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
 
 
 class AgentSpec(BaseModel):
@@ -68,6 +75,11 @@ class AgentSpec(BaseModel):
 
     model: str
     service_tier: str | None = None
+    tools: tuple[_AgentTool, ...] = ()
+
+    @property
+    def creates_automations(self) -> bool:
+        return any(tool.type == _AUTOMATIONS_TOOL for tool in self.tools)
 
 
 class _Session(BaseModel):
@@ -224,6 +236,12 @@ class AgentsTurnStart:
         return self.started_at - OPENAI_AGENTS_TURN_CLOCK_SKEW_SECONDS if self.input_texts else self.started_at
 
 
+class AgentCreatedAutomationsRecorder(Protocol):
+    def __call__(
+        self, turn_start: "AgentsTurnStart", row: "DeferredAgentsRow", created_from: int, created_before: float
+    ) -> Awaitable[None]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class DeferredAgentsRow:
     logging_obj: LiteLLMLoggingObj
@@ -234,6 +252,7 @@ class DeferredAgentsRow:
     cache_hit: bool
     kwargs: Mapping[str, object]
     log: PassThroughLogDispatch
+    record_agent_automations: AgentCreatedAutomationsRecorder | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -669,6 +688,10 @@ def _turn_cost(agent: AgentSpec, billed_turn: _BilledTurn, web_searches: int) ->
         return 0.0
 
 
+def _creates_automations(agent: AgentSpec | None) -> bool:
+    return agent is not None and agent.creates_automations
+
+
 def _priced_at_shutdown(turn_start: AgentsTurnStart, turns: tuple[_BilledTurn, ...]) -> tuple[AgentSpec | None, float]:
     verbose_proxy_logger.warning(
         "OpenAI Agents passthrough: shutdown cut short pricing session %s, logging its turns without web search cost",
@@ -724,12 +747,15 @@ class OpenAIAgentsTurnBiller:
         await self._release_slot(turn_start, row)
         priced_turn_start, outcome = await self._priced_outcome(turn_start, row)
         await self._log(row, await self._row_kwargs(priced_turn_start, row, outcome))
+        if isinstance(outcome, _BilledTurns):
+            await self._record_agent_automations(priced_turn_start, row, outcome.turns)
 
     async def _bill_automation_run(self, turn_start: AgentsTurnStart, row: DeferredAgentsRow) -> None:
         priced_turn_start, outcome = await self._priced_outcome(turn_start, row)
         match outcome:
             case _BilledTurns():
                 await self._log(row, await self._row_kwargs(priced_turn_start, row, outcome))
+                await self._record_agent_automations(priced_turn_start, row, outcome.turns)
             case _UnbilledTurn(reason=reason):
                 verbose_proxy_logger.warning(
                     "OpenAI Agents passthrough: logging no row for automation run %s on session %s, %s",
@@ -737,6 +763,28 @@ class OpenAIAgentsTurnBiller:
                     turn_start.session_id,
                     reason,
                 )
+
+    async def _record_agent_automations(
+        self, turn_start: AgentsTurnStart, row: DeferredAgentsRow, turns: tuple[_BilledTurn, ...]
+    ) -> None:
+        record: Final = row.record_agent_automations
+        if record is None or not turns or not _creates_automations(turn_start.agent):
+            return
+        root: Final = _ClaimedTurn(turn=turns[0].turn, turns_path=f"agents/sessions/{turn_start.session_id}/turns")
+        try:
+            next_root_created_at: Final = await self._next_root_created_at(turn_start, root)
+            await record(
+                turn_start,
+                row,
+                root.turn.created_at,
+                math.inf if isinstance(next_root_created_at, _FetchFailed) else next_root_created_at,
+            )
+        except Exception as e:  # noqa: BLE001  # the turn is already billed, so a failed lookup only skips its automations
+            verbose_proxy_logger.warning(
+                "OpenAI Agents passthrough: could not record the automations session %s created: %r",
+                turn_start.session_id,
+                e,
+            )
 
     async def _priced_outcome(
         self, turn_start: AgentsTurnStart, row: DeferredAgentsRow

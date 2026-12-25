@@ -107,7 +107,9 @@ from .llm_provider_handlers.openai_agents_automation_billing import (
     AgentsAutomationRun,
     OpenAIAgentsAutomationSweep,
     PrismaAgentsAutomationCreatorStore,
+    agent_created_automations,
     created_agents_automation,
+    deleted_agents_automation,
 )
 from .llm_provider_handlers.openai_agents_turn_billing import (
     AgentsApiGet,
@@ -424,6 +426,7 @@ class PassThroughEndpointLogging:
                 cache_hit=cache_hit,
                 kwargs=kwargs,
                 log=self._log_dispatch,
+                record_agent_automations=self.record_agent_created_automations,
             ),
         )
 
@@ -495,8 +498,10 @@ class PassThroughEndpointLogging:
             request_body={},
             request_method="POST",
         )
+        from litellm.proxy.hooks.parallel_request_limiter import SLOT_RELEASED_BEFORE_LOGGING
+
         logging_obj.model_call_details["passthrough_logging_payload"] = passthrough_logging_payload
-        logging_obj.model_call_details[USAGE_ONLY_SETTLEMENT_KEY] = True
+        logging_obj.model_call_details[SLOT_RELEASED_BEFORE_LOGGING] = True
         return DeferredAgentsRow(
             logging_obj=logging_obj,
             response_object=StandardPassThroughResponseObject(response=""),
@@ -512,7 +517,40 @@ class PassThroughEndpointLogging:
                 "standard_pass_through_logging_payload": passthrough_logging_payload,
             },
             log=self._log_dispatch,
+            record_agent_automations=self.record_agent_created_automations,
         )
+
+    async def record_agent_created_automations(
+        self, turn_start: AgentsTurnStart, row: DeferredAgentsRow, created_from: int, created_before: float
+    ) -> None:
+        automation_ids: Final = await agent_created_automations(
+            self.agents_api_get, turn_start, created_from, created_before
+        )
+        for automation_id in automation_ids:
+            await self.agents_automation_creators.register(
+                AgentsAutomationCreator(
+                    automation_id=automation_id,
+                    upstream_url=turn_start.base_url,
+                    scope_headers=turn_start.scope_headers,
+                    context=background_response_creator(
+                        logging_obj=row.logging_obj,
+                        response_id=automation_id,
+                        create_url=httpx.URL(f"{turn_start.base_url}/agents/automations"),
+                        model=turn_start.agent.model if turn_start.agent is not None else "unknown",
+                        custom_llm_provider="openai",
+                        start_time=row.start_time,
+                    ).context,
+                )
+            )
+
+    async def bill_agents_automation_runs_before_delete(self, method: str, target_url: str) -> None:
+        automation_id: Final = deleted_agents_automation(method, target_url)
+        if automation_id is None:
+            return
+        try:
+            await self.agents_automation_sweep(target_url).bill_before_delete(automation_id)
+        except Exception:  # noqa: BLE001  # billing first must never block or fail the delete it runs before
+            verbose_proxy_logger.exception("Could not bill the runs of automation %s before deleting it", automation_id)
 
     def agents_automation_sweep(self, api_base: str) -> OpenAIAgentsAutomationSweep:
         return OpenAIAgentsAutomationSweep(
@@ -878,6 +916,10 @@ class PassThroughEndpointLogging:
             lambda: self.sweep_background_response_polls(api_base, poll_headers),
             BACKGROUND_RESPONSE_SWEEP_INTERVAL_SECONDS,
         )
+
+    async def settle_before_delete(self, method: str, target_url: str, headers: Mapping[str, str]) -> None:
+        await self.bill_agents_automation_runs_before_delete(method, target_url)
+        await self.settle_background_response_before_delete(method, target_url, headers)
 
     async def settle_background_response_before_delete(
         self, method: str, target_url: str, headers: Mapping[str, str]
