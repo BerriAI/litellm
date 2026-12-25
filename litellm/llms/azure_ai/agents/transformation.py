@@ -21,7 +21,7 @@ The API uses these endpoints:
 See: https://learn.microsoft.com/en-us/azure/ai-foundry/agents/quickstart
 """
 
-from collections.abc import AsyncIterator, Coroutine, Mapping, Sequence
+from collections.abc import Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -32,10 +32,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import ModelResponse, ModelResponseStream
+from litellm.types.utils import ModelResponse
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
@@ -321,7 +322,7 @@ class AzureAIAgentsConfig(BaseConfig):
         acompletion: bool,
         stream: bool | None = False,
         headers: dict[str, object] | None = None,  # mutable-ok: dict-typed callees take it
-    ) -> ModelResponse | Coroutine[object, object, ModelResponse] | AsyncIterator[ModelResponseStream]:
+    ) -> "ModelResponse | Coroutine[object, object, ModelResponse] | CustomStreamWrapper":
         """
         Dispatch method for Azure Foundry Agents completion.
 
@@ -335,6 +336,7 @@ class AzureAIAgentsConfig(BaseConfig):
 
         See: https://learn.microsoft.com/en-us/azure/ai-foundry/agents/quickstart
         """
+        from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
         from litellm.llms.azure.common_utils import get_azure_ad_token
         from litellm.llms.azure_ai.agents.handler import azure_ai_agents_handler
         from litellm.types.router import GenericLiteLLMParams
@@ -357,17 +359,21 @@ class AzureAIAgentsConfig(BaseConfig):
             )
         if acompletion:
             if stream:
-                # Native async streaming via SSE - return the async generator directly
-                return azure_ai_agents_handler.acompletion_stream(
+                return CustomStreamWrapper(
+                    completion_stream=azure_ai_agents_handler.acompletion_stream(
+                        model=model,
+                        messages=messages,
+                        api_base=api_base,
+                        api_key=api_key,
+                        logging_obj=logging_obj,
+                        optional_params=optional_params,
+                        litellm_params=litellm_params,
+                        timeout=timeout,
+                        headers=headers,
+                    ),
                     model=model,
-                    messages=messages,
-                    api_base=api_base,
-                    api_key=api_key,
+                    custom_llm_provider="azure_ai",
                     logging_obj=logging_obj,
-                    optional_params=optional_params,
-                    litellm_params=litellm_params,
-                    timeout=timeout,
-                    headers=headers,
                 )
             else:
                 return azure_ai_agents_handler.acompletion(

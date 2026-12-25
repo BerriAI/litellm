@@ -1,5 +1,7 @@
+import asyncio
 import datetime
 import json
+import queue
 from collections.abc import Mapping
 from typing import Final
 
@@ -9,10 +11,11 @@ import pytest
 import respx
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.azure_ai.agents.handler import AzureAIAgentsHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import ModelResponse, Usage
 
 API_BASE: Final = "https://agents-test.services.ai.azure.com/api/projects/litellm-test"
 API_VERSION: Final = "2025-05-01"
@@ -297,3 +300,146 @@ async def test_acompletion_stream_keeps_unicode_line_separators_inside_a_delta(r
     chunks: Final = [(chunk.choices[0].delta.content, chunk.choices[0].finish_reason) async for chunk in response]
 
     assert chunks == [(separated_text, None), (None, "stop")]
+
+
+def _run_usage(cached_tokens: int) -> dict[str, object]:
+    return {
+        "prompt_tokens": 56,
+        "completion_tokens": 10,
+        "total_tokens": 66,
+        "prompt_token_details": {"cached_tokens": cached_tokens},
+    }
+
+
+def _gpt_41_deployment_cost(cached_tokens: int) -> float:
+    return litellm.completion_cost(
+        completion_response=ModelResponse(
+            model="gpt-4.1",
+            usage=Usage(
+                prompt_tokens=56,
+                completion_tokens=10,
+                total_tokens=66,
+                prompt_tokens_details={"cached_tokens": cached_tokens},
+            ),
+        ),
+        custom_llm_provider="azure_ai",
+    )
+
+
+def _completed_run(thread_id: str, cached_tokens: int) -> Mapping[str, object]:
+    return {
+        "id": "run_1",
+        "object": "thread.run",
+        "thread_id": thread_id,
+        "status": "completed",
+        "model": "gpt-4.1",
+        "usage": _run_usage(cached_tokens),
+    }
+
+
+def _billing_request() -> dict[str, object]:
+    return {
+        "model": f"azure_ai/agents/{AGENT_ID}",
+        "messages": [{"role": "user", "content": "What is 2+2?"}],
+        "api_base": API_BASE,
+        "api_key": "azure-ad-token",
+    }
+
+
+def _assert_billed_as_gpt_41_run(response: ModelResponse, cached_tokens: int) -> None:
+    assert response.model == "gpt-4.1"
+    assert response.usage.model_dump(include={"prompt_tokens", "completion_tokens", "total_tokens"}) == {
+        "prompt_tokens": 56,
+        "completion_tokens": 10,
+        "total_tokens": 66,
+    }
+    assert response.usage.prompt_tokens_details.cached_tokens == cached_tokens
+    assert _gpt_41_deployment_cost(cached_tokens) > 0
+    assert response._hidden_params["response_cost"] == pytest.approx(_gpt_41_deployment_cost(cached_tokens))
+
+
+@pytest.mark.parametrize("cached_tokens", [0, 40])
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_completed_run_is_billed_for_its_model_and_usage(sync_mode: bool, cached_tokens: int) -> None:
+    router: Final = _assistants_api("thread_billed", "4", run=_completed_run("thread_billed", cached_tokens))
+
+    with router:
+        response: Final = await _complete(sync_mode, _billing_request())
+
+    _assert_billed_as_gpt_41_run(response, cached_tokens)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_run_polled_while_in_progress_is_billed_for_the_completed_run(sync_mode: bool) -> None:
+    router: Final = _assistants_api("thread_polled", "4")
+    in_progress: Final = {**_completed_run("thread_polled", 0), "status": "in_progress", "usage": None}
+    _ = router.get(path="/api/projects/litellm-test/threads/thread_polled/runs/run_1").mock(
+        side_effect=[
+            httpx.Response(200, json=in_progress),
+            httpx.Response(200, json=_completed_run("thread_polled", 0)),
+        ]
+    )
+
+    with router:
+        response: Final = await _complete(sync_mode, _billing_request())
+
+    _assert_billed_as_gpt_41_run(response, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_an_unreadable_usage_block_still_answers_with_estimated_usage() -> None:
+    unreadable: Final = {**_completed_run("thread_odd", 0), "usage": {"prompt_tokens": "many"}}
+    router: Final = _assistants_api("thread_odd", "4", run=unreadable)
+
+    with router:
+        response: Final = await _complete(False, _billing_request())
+
+    assert response.choices[0].message.content == "4"
+    assert response.model == f"agents/{AGENT_ID}"
+    assert response.usage.prompt_tokens > 0
+
+
+class _LoggedSpend(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: queue.Queue[tuple[object, object, object]] = queue.Queue()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        logged: Final = kwargs["standard_logging_object"]
+        self.rows.put((logged["prompt_tokens"], logged["completion_tokens"], logged["response_cost"]))
+
+
+@pytest.mark.asyncio
+async def test_a_streamed_run_logs_its_usage_and_cost(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    logged: Final = _LoggedSpend()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    run: Final = {"id": "run_stream", "object": "thread.run", "thread_id": "thread_stream", "assistant_id": AGENT_ID}
+    stream_body: Final = "".join(
+        (
+            _sse("thread.created", {"id": "thread_stream", "object": "thread", "created_at": 1767225600}),
+            _sse("thread.run.created", {**run, "status": "queued", "model": "gpt-4.1", "usage": None}),
+            _sse("thread.message.delta", _message_delta("2 + 2 = 4")),
+            _sse("thread.run.completed", {**run, "status": "completed", "model": "gpt-4.1", "usage": _run_usage(0)}),
+            _sse("done", "[DONE]"),
+        )
+    )
+    _ = respx_mock.post(f"{API_BASE}/threads/runs").respond(
+        200, text=stream_body, headers={"content-type": "text/event-stream"}
+    )
+
+    response: Final = await litellm.acompletion(
+        model=f"azure_ai/agents/{AGENT_ID}",
+        messages=[{"role": "user", "content": "What is 2+2?"}],
+        api_base=API_BASE,
+        api_key="azure-ad-token",
+        stream=True,
+        stream_options={"include_usage": True},
+    )
+    chunks: Final = [chunk async for chunk in response]
+
+    assert (chunks[-1].usage.prompt_tokens, chunks[-1].usage.completion_tokens) == (56, 10)
+    assert await asyncio.to_thread(logged.rows.get, timeout=10) == pytest.approx((56, 10, _gpt_41_deployment_cost(0)))

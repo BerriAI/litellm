@@ -73,7 +73,7 @@ def test_azure_ai_agents_build_model_response_with_annotations():
     """
     Test that _build_model_response includes annotations in the Message object.
     """
-    from litellm.llms.azure_ai.agents.handler import AzureAIAgentsHandler
+    from litellm.llms.azure_ai.agents.handler import AzureAIAgentsHandler, _AzureRun
     from litellm.types.utils import ModelResponse
 
     handler = AzureAIAgentsHandler()
@@ -97,6 +97,7 @@ def test_azure_ai_agents_build_model_response_with_annotations():
         model_response=model_response,
         thread_id="thread_abc",
         messages=[{"role": "user", "content": "test"}],
+        run=_AzureRun(),
         annotations=annotations,
     )
 
@@ -110,7 +111,7 @@ def test_azure_ai_agents_build_model_response_without_annotations():
     """
     Test that _build_model_response works correctly without annotations.
     """
-    from litellm.llms.azure_ai.agents.handler import AzureAIAgentsHandler
+    from litellm.llms.azure_ai.agents.handler import AzureAIAgentsHandler, _AzureRun
     from litellm.types.utils import ModelResponse
 
     handler = AzureAIAgentsHandler()
@@ -122,6 +123,7 @@ def test_azure_ai_agents_build_model_response_without_annotations():
         model_response=model_response,
         thread_id="thread_abc",
         messages=[{"role": "user", "content": "test"}],
+        run=_AzureRun(),
     )
 
     assert result.choices[0].message.content == "Hello"
