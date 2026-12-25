@@ -826,7 +826,7 @@ class TestStoredResponseLifecycle:
             "get_responses", is_async, api_key=None, extra_query={"include": "reasoning.encrypted_content"}
         )
 
-        assert str(request.url) == f"{_STORED_RESPONSE_URL}?include=reasoning.encrypted_content"
+        assert str(request.url) == f"{_STORED_RESPONSE_URL}?include%5B%5D=reasoning.encrypted_content"
         assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
 
     @pytest.mark.asyncio
