@@ -626,7 +626,8 @@ def get_azure_ad_token(
     """
     Get Azure AD token from various authentication methods.
 
-    This function tries different methods to obtain an Azure AD token:
+    A non-OIDC azure_ad_token passed without a token provider is returned as is.
+    Otherwise this function tries different methods to obtain an Azure AD token:
     1. From an existing token provider
     2. From Entra ID using tenant_id, client_id, and client_secret
     3. From username and password
@@ -804,6 +805,12 @@ def _with_call_options(
     if client.timeout == timeout and client.max_retries == max_retries:
         return client
     return client.with_options(timeout=timeout, max_retries=max_retries)
+
+
+class _AzureUsernamePassword(NamedTuple):
+    username: str | None
+    password: str | None
+    set_by_deployment: bool
 
 
 class BaseAzureLLM(BaseOpenAILLM):
@@ -996,8 +1003,10 @@ class BaseAzureLLM(BaseOpenAILLM):
         tenant_id: Final = self._resolve_env_var(litellm_params, "tenant_id", "AZURE_TENANT_ID")
         client_id: Final = self._resolve_env_var(litellm_params, "client_id", "AZURE_CLIENT_ID")
         client_secret: Final = self._resolve_env_var(litellm_params, "client_secret", "AZURE_CLIENT_SECRET")
-        azure_username: Final = self._resolve_env_var(litellm_params, "azure_username", "AZURE_USERNAME")
-        azure_password: Final = self._resolve_env_var(litellm_params, "azure_password", "AZURE_PASSWORD")
+        username_password: Final = self._resolve_username_password(litellm_params)
+        mints_username_password_token: Final = mints_host_token or (
+            username_password.set_by_deployment and not has_static_azure_ad_token
+        )
         scope = self._resolve_env_var(litellm_params, "azure_scope", "AZURE_SCOPE")
         if scope is None:
             scope = "https://cognitiveservices.azure.com/.default"
@@ -1012,11 +1021,17 @@ class BaseAzureLLM(BaseOpenAILLM):
                 client_secret=client_secret,
                 scope=scope,
             )
-        if mints_host_token and azure_ad_token_provider is None and azure_username and azure_password and client_id:
+        if (
+            mints_username_password_token
+            and azure_ad_token_provider is None
+            and username_password.username
+            and username_password.password
+            and client_id
+        ):
             verbose_logger.debug("Using Azure Username and Password for Azure Auth")
             azure_ad_token_provider = get_azure_ad_token_from_username_password(
-                azure_username=azure_username,
-                azure_password=azure_password,
+                azure_username=username_password.username,
+                azure_password=username_password.password,
                 client_id=client_id,
                 scope=scope,
             )
@@ -1326,6 +1341,13 @@ class BaseAzureLLM(BaseOpenAILLM):
         if param_value is not None:
             return param_value
         return os.getenv(env_var_key)
+
+    def _resolve_username_password(self, litellm_params: Mapping[str, str | None]) -> _AzureUsernamePassword:
+        return _AzureUsernamePassword(
+            username=self._resolve_env_var(litellm_params, "azure_username", "AZURE_USERNAME"),
+            password=self._resolve_env_var(litellm_params, "azure_password", "AZURE_PASSWORD"),
+            set_by_deployment=bool(litellm_params.get("azure_username") and litellm_params.get("azure_password")),
+        )
 
 
 class AzureCredentials(NamedTuple):
