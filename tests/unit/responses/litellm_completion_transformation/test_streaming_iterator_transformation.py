@@ -1787,7 +1787,7 @@ def _tool_arguments_chunk(arguments: str, finish_reason: str | None = None) -> M
     )
 
 
-def _tool_call_piece_chunk(call_id: str, name: str, arguments: str) -> ModelResponseStream:
+def _tool_call_piece_chunk(call_id: str, name: str | None, arguments: str, index: int = 0) -> ModelResponseStream:
     return ModelResponseStream(
         id=CHAT_COMPLETION_ID,
         created=1748575031,
@@ -1799,7 +1799,7 @@ def _tool_call_piece_chunk(call_id: str, name: str, arguments: str) -> ModelResp
                 delta=Delta(
                     content=None,
                     tool_calls=[
-                        {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}, "index": 0}
+                        {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}, "index": index}
                     ],
                 ),
                 finish_reason=None,
@@ -1849,6 +1849,79 @@ async def test_tool_call_streamed_with_a_split_id_finishes_on_an_item_the_client
         if getattr(item, "type", None) == "function_call"
     ] == [(True, "call_9f2c", "get_weather")]
     assert _event_text(events, ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA) == '{"city": "Paris"}'
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_split_id_after_a_long_run_of_one_repeated_id_finishes_on_an_item_the_client_saw_open(
+    sync_mode: bool,
+) -> None:
+    iterator: Final = _build_iterator(
+        [
+            _tool_call_piece_chunk("call_weather", "get_weather", "{"),
+            *(_tool_call_piece_chunk("call_weather", None, " ") for _ in range(400)),
+            _tool_call_piece_chunk("call_weather", None, "}"),
+            _tool_call_piece_chunk("call_", "get_", "", index=1),
+            _tool_call_piece_chunk("9f2c", "time", "{}", index=1),
+            _chunk("", finish_reason="tool_calls"),
+        ]
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    item_opened_for_the_last_piece: Final = [
+        (event.item.id, event.output_index)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+        and getattr(event.item, "call_id", None) == "9f2c"
+    ]
+    finished_split_call: Final = [
+        (event.item.id, event.output_index)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+        and getattr(event.item, "call_id", None) == "call_9f2c"
+    ]
+    assert finished_split_call == item_opened_for_the_last_piece
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_client_tool_search_with_a_split_id_finishes_an_item_it_announced(sync_mode: bool) -> None:
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [
+                _tool_call_piece_chunk("call_", "tool_search", ""),
+                _tool_call_piece_chunk("9f2c", "tool_search", '{"query": "weather"}'),
+                _chunk("", finish_reason="tool_calls"),
+            ]
+        ),
+        request_input="What is the weather in Paris?",
+        responses_api_request={"tools": [{"type": "tool_search", "execution": "client"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    announced: Final = {
+        event.item.id
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+        and getattr(event.item, "type", None) == "tool_search_call"
+    }
+    finished: Final = [
+        (event.item.id, event.item.call_id)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+        and getattr(event.item, "type", None) == "tool_search_call"
+    ]
+    completed: Final = next(
+        event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    )
+    assert [(item_id in announced, call_id) for item_id, call_id in finished] == [(True, "call_9f2c")]
+    assert [item.id for item in completed.response.output if getattr(item, "type", None) == "tool_search_call"] == [
+        item_id for item_id, _ in finished
+    ]
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
