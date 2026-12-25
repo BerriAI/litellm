@@ -2612,7 +2612,10 @@ def test_create_follow_up_input_keeps_each_reasoning_item_before_its_function_ca
     ]
 
 
-def test_create_follow_up_input_keeps_text_between_the_reasoning_items_it_was_written_between():
+@pytest.mark.parametrize("text_before_reasoning", [False, True])
+def test_create_follow_up_input_keeps_text_between_the_reasoning_items_it_was_written_between(
+    text_before_reasoning: bool,
+):
     """Claude rejects signed reasoning sent back on the other side of the text it was written next to."""
     turn: Final = [
         {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "blob-1"},
@@ -2643,11 +2646,21 @@ def test_create_follow_up_input_keeps_text_between_the_reasoning_items_it_was_wr
         tool_results=[{"tool_call_id": "call-1", "name": "foo", "result": "done"}],
         original_input="hi",
         preserve_reasoning=True,
+        text_before_reasoning=text_before_reasoning,
     )
 
     assert follow_up == [
         {"type": "message", "role": "user", "content": "hi"},
-        *turn,
+        *(
+            [
+                {"type": "message", "role": "assistant", "content": [*turn[1]["content"], *turn[3]["content"]]},
+                turn[0],
+                turn[2],
+                turn[4],
+            ]
+            if text_before_reasoning
+            else turn
+        ),
         {"type": "function_call_output", "call_id": "call-1", "output": "done"},
     ]
 

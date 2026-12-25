@@ -25,6 +25,7 @@ import litellm
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
+    routes_to_snowflake,
 )
 from litellm.types.utils import Message
 
@@ -288,15 +289,16 @@ class TestEncryptedReasoningRoundTrip:
         assert [len(message["tool_calls"]) for message in assistants] == [1, 1]
 
     @pytest.mark.parametrize(
-        ("model", "replayed_blocks"),
+        ("model", "provider", "replayed_blocks"),
         [
-            pytest.param("claude-opus-4-6", 1, id="claude_4_6_takes_the_newest_block"),
-            pytest.param("claude-opus-5-6", 2, id="claude_5_6_needs_every_block"),
-            pytest.param("team-reasoner", 2, id="custom_name_registered_as_needing_every_block"),
+            pytest.param("claude-opus-4-6", "anthropic", 1, id="claude_4_6_takes_the_newest_block"),
+            pytest.param("claude-opus-5-6", "anthropic", 2, id="claude_5_6_needs_every_block"),
+            pytest.param("team-reasoner", "anthropic", 2, id="custom_name_registered_as_needing_every_block"),
+            pytest.param("claude-opus-4-6", "snowflake", 2, id="snowflake_keeps_every_block_until_run_live"),
         ],
     )
     def test_tool_call_turn_with_text_and_unplaced_blocks_replays_what_the_target_model_accepts(
-        self, model: str, replayed_blocks: int, monkeypatch: pytest.MonkeyPatch
+        self, model: str, provider: str, replayed_blocks: int, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setitem(
             litellm.model_cost,
@@ -322,7 +324,7 @@ class TestEncryptedReasoningRoundTrip:
                 {"type": "function_call_output", "call_id": "call_1", "output": "42 units"},
             ],
             responses_api_request={},
-            custom_llm_provider="anthropic",
+            custom_llm_provider=provider,
         )
         assistants: Final = [message for message in request["messages"] if message["role"] == "assistant"]
         assert [message["thinking_blocks"] for message in assistants] == [blocks[-replayed_blocks:]], (
@@ -1352,3 +1354,19 @@ def test_replaying_many_reasoning_and_text_pairs_reads_each_message_a_fixed_numb
         return _RoleReadCounter.reads / len(messages)
 
     assert _role_reads_per_message(400) == pytest.approx(_role_reads_per_message(50), rel=0.1)
+
+
+@pytest.mark.parametrize(
+    ("model", "provider", "expected"),
+    [
+        ("snowflake/claude-opus-4-6", None, True),
+        ("claude-opus-4-6", "snowflake", True),
+        ("claude-opus-4-6", "anthropic", False),
+        ("bedrock/converse/anthropic.claude-opus-4-6-v1", None, False),
+        ("a-name-no-provider-claims", None, False),
+    ],
+)
+def test_only_a_snowflake_route_keeps_the_text_first_replay_order(
+    model: str, provider: str | None, expected: bool
+) -> None:
+    assert routes_to_snowflake(model, provider) is expected

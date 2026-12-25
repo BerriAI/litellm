@@ -266,6 +266,18 @@ async def _group_granted_servers(user_api_key_auth: "UserAPIKeyAuth") -> frozens
         return frozenset()
 
 
+def _with_text_first(turn_items: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    text_parts: Final = tuple(
+        chain.from_iterable(
+            _OBJECT_LIST.validate_python(item["content"]) for item in turn_items if item.get("type") == "message"
+        )
+    )
+    return (
+        *(({"type": "message", "role": "assistant", "content": list(text_parts)},) if text_parts else ()),
+        *(item for item in turn_items if item.get("type") != "message"),
+    )
+
+
 class LiteLLM_Proxy_MCP_Handler:
     """
     Helper class with static methods for MCP integration with Responses API.
@@ -1437,8 +1449,13 @@ class LiteLLM_Proxy_MCP_Handler:
         tool_results: Sequence[Mapping[str, object]],
         original_input: str | ResponseInputParam | None = None,
         preserve_reasoning: bool = False,
+        text_before_reasoning: bool = False,
     ) -> list[object]:
-        """Create follow-up input with tool results in proper format."""
+        """Create follow-up input with tool results in proper format.
+
+        ``text_before_reasoning`` moves the turn's text ahead of its reasoning and tool calls,
+        the order every target got before the turn was replayed as written.
+        """
         follow_up_input: Final[list[object]] = []
 
         # Add original user input if available to maintain conversation context
@@ -1489,7 +1506,7 @@ class LiteLLM_Proxy_MCP_Handler:
                             }
                         )
 
-        follow_up_input.extend(turn_items)
+        follow_up_input.extend(_with_text_first(turn_items) if text_before_reasoning else turn_items)
 
         # Add tool results (function call outputs)
         for tool_result in tool_results:
