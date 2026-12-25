@@ -4022,6 +4022,24 @@ async def test_a_user_config_response_cache_never_stores_another_callers_answer(
 
 
 @pytest.mark.asyncio
+async def test_a_user_config_that_caches_responses_leaves_another_callers_repeat_uncached_without_a_proxy_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    _ = await _user_config_answer("weighted", [_answering_deployment("first caller")], {}, cache_responses=True)
+    messages: Final = [{"role": "user", "content": f"other caller {uuid4().hex}"}]
+
+    first: Final = await litellm.acompletion(
+        model="openai/gpt-5.5", messages=messages, mock_response="first answer", caching=True
+    )
+    await _settle_router_accounting()
+    repeat: Final = await litellm.acompletion(
+        model="openai/gpt-5.5", messages=messages, mock_response="second answer", caching=True
+    )
+
+    assert (_answer_text(first), _answer_text(repeat)) == ("first answer", "second answer")
+
+@pytest.mark.asyncio
 async def test_a_user_config_that_caches_responses_answers_a_repeat_from_the_proxy_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
