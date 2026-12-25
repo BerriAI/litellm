@@ -389,6 +389,39 @@ async def test_the_db_sync_lets_requests_run_between_rebuilds_without_serving_ol
 
 
 @pytest.mark.asyncio
+async def test_a_rebuild_whose_new_values_match_another_entry_leaves_that_entry_its_own_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n"
+        + "".join(
+            "  - model_name: azure-chat\n"
+            "    litellm_params:\n"
+            "      model: azure/gpt-chat\n"
+            "      api_base: https://azure.invalid\n"
+            f"      api_version: {api_version}\n"
+            "    model_info:\n"
+            f"      access_groups: [{group}]\n"
+            for api_version, group in (("os.environ/AZURE_API_VERSION", "group-a"), ('"2024-06-01"', "group-b"))
+        )
+    )
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
+    registry: Final = router.registry()
+    loaded_groups: Final = registry.access_groups()
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2024-06-01")
+    await proxy_config._delete_deployment(db_models=[])
+    groups_after_the_match: Final = registry.access_groups()
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+
+    assert loaded_groups == groups_after_the_match == registry.access_groups()
+    assert loaded_groups == {"group-a": ["azure-chat"], "group-b": ["azure-chat"]}
+
+
+@pytest.mark.asyncio
 async def test_a_rebuild_keeps_the_deployment_another_config_entry_still_serves(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -439,7 +472,17 @@ async def _config_model_shadowed_by_a_db_row(
     proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
     registry: Final = router.registry()
     (config_id,) = registry.names("azure-chat", kind="ids")
-    return proxy_config, registry, config_id, _db_model(config_id, "azure-chat")
+    db_row: Final = SimpleNamespace(
+        model_id=config_id,
+        model_name="azure-chat",
+        model_info={"id": config_id},
+        litellm_params={
+            "model": encrypt_value_helper("openai/gpt-3.5-turbo"),
+            "api_version": encrypt_value_helper("2025-03-01-preview"),
+        },
+        blocked=False,
+    )
+    return proxy_config, registry, config_id, db_row
 
 
 @_OWN_ID_CASES
@@ -462,19 +505,20 @@ async def test_a_db_model_saved_under_a_config_model_id_keeps_overriding_it_afte
 
 
 @_OWN_ID_CASES
+@pytest.mark.parametrize("changed_version", ["2025-02-01-preview", ""], ids=["changed", "blanked"])
 @pytest.mark.asyncio
 async def test_a_config_model_follows_an_env_change_once_the_db_model_saved_under_its_id_is_deleted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own_id: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own_id: str, changed_version: str
 ) -> None:
     proxy_config, registry, config_id, db_row = await _config_model_shadowed_by_a_db_row(tmp_path, monkeypatch, own_id)
     proxy_config._add_deployment(db_models=[db_row])
 
-    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    monkeypatch.setenv("AZURE_API_VERSION", changed_version)
     await proxy_config._delete_deployment(db_models=[])
 
     served: Final = tuple(registry.deployment(model_id) for model_id in registry.names("azure-chat", kind="ids"))
-    assert [(model.litellm_params.model, model.litellm_params.api_version) for model in served if model] == [
-        ("azure/gpt-chat", "2025-02-01-preview")
+    assert [(model.litellm_params.model, model.litellm_params.api_version or "") for model in served if model] == [
+        ("azure/gpt-chat", changed_version)
     ]
 
 

@@ -6295,6 +6295,19 @@ def _ids_loaded_twice(loaded_ids: Sequence[str | None]) -> frozenset[str]:
     return frozenset(model_id for model_id, count in seen.items() if count > 1)
 
 
+def _is_a_deleted_db_row(served: Deployment, model: Mapping[str, object]) -> bool:
+    declared: Final = as_str_mapping(model.get("model_info"))
+    return bool(served.model_info.db_model) and (declared is None or declared.get("db_model") is not True)
+
+
+def _serves_another_entry(router: Router, rebuilt: Deployment, served_id: str) -> bool:
+    rebuilt_id: Final = rebuilt.model_info.id
+    if rebuilt_id is None or rebuilt_id == served_id:
+        return False
+    existing: Final = router.registry().deployment(rebuilt_id)
+    return existing is not None and existing.model_info != rebuilt.model_info
+
+
 def _config_model_key(model: object) -> str | None:
     entry: Final = _str_keyed(model)
     if entry is None or _explicit_config_model_id(entry) is not None:
@@ -9060,7 +9073,10 @@ class ProxyConfig:
         if not isinstance(model_name, str):
             return None
         served: Final = llm_router.registry().deployment(served_id)
-        unresolved: Final = () if served is None else sorted(_unresolved_env_reference_params(raw_entry, model, served))
+        previous: Final = None if served is None or _is_a_deleted_db_row(served, model) else served
+        unresolved: Final = (
+            () if previous is None else sorted(_unresolved_env_reference_params(raw_entry, model, previous))
+        )
         if unresolved:
             verbose_proxy_logger.warning(
                 "Config model %s keeps its previous values, since it can no longer resolve %s",
@@ -9072,9 +9088,14 @@ class ProxyConfig:
             if not model_info_is_active_for_environment(as_str_mapping(model.get("model_info"))):
                 return None
             prepare_config_model(model)
-            return llm_router.apply(
-                ChangeSet(upsert=[config_model_deployment(model_id, model, config_file_path=user_config_file_path)])
-            )
+            rebuilt: Final = config_model_deployment(model_id, model, config_file_path=user_config_file_path)
+            if _serves_another_entry(llm_router, rebuilt, served_id):
+                verbose_proxy_logger.warning(
+                    "Config model %s keeps its previous values, since its new values match another config entry",
+                    model_name,
+                )
+                return None
+            return llm_router.apply(ChangeSet(upsert=[rebuilt]))
         except Exception as e:  # noqa: BLE001  # any secret manager or plugin error must not stop the whole sync
             verbose_proxy_logger.warning(
                 "Config model %s keeps its previous values, since rebuilding it with the current ones failed: %s",
