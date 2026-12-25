@@ -138,24 +138,22 @@ def run_async_function(async_function: Callable[..., Awaitable[T_Retval]], *args
     from concurrent.futures import ThreadPoolExecutor
 
     def run_in_new_loop() -> T_Retval:
-        """Run the coroutine in a new event loop within this thread."""
         new_loop: Final = asyncio.new_event_loop()
         try:
-            asyncio.set_event_loop(new_loop)
             return new_loop.run_until_complete(async_function(*args, **kwargs))
         finally:
+            _cancel_tasks_left_on(new_loop)
             new_loop.close()
-            asyncio.set_event_loop(None)
 
-    try:
-        # First, try to get the current event loop
-        _ = asyncio.get_running_loop()
-        # If we're already in an event loop, run in a separate thread
-        # to avoid nested event loop issues
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            future: Final = executor.submit(run_in_new_loop)
-            return future.result()
-
-    except RuntimeError:
-        # No running event loop, we can safely run in this thread
+    if not is_event_loop_running():
         return run_in_new_loop()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(run_in_new_loop).result()
+
+
+def _cancel_tasks_left_on(loop: asyncio.AbstractEventLoop) -> None:
+    left: Final = asyncio.all_tasks(loop)
+    for task in left:
+        task.cancel()
+    if left:
+        loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))

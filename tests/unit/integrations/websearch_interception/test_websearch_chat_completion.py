@@ -5,6 +5,7 @@ Tests the end-to-end flow of websearch_interception callback with
 litellm.acompletion() for transparent server-side web search execution.
 """
 
+import asyncio
 import datetime
 import json
 from collections.abc import Mapping
@@ -1101,3 +1102,26 @@ def test_sync_completion_runs_the_search_web_search_options_ask_for(
         ([SEARCH_TOOL_NAME], None),
     ]
     assert bedrock_search_interception.call_count == 1
+
+
+def test_sync_completion_that_searches_keeps_the_callers_event_loop(
+    monkeypatch, openai_chat_model, perplexity_search
+):
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["openai"])])
+    caller_loop: Final = asyncio.new_event_loop()
+    asyncio.set_event_loop(caller_loop)
+    try:
+        litellm.completion(
+            max_agentic_loops=1,
+            model="openai/gpt-5.6",
+            messages=NEWS_QUESTION,
+            tools=[get_litellm_web_search_tool_openai()],
+            reasoning_effort="none",
+            api_key="test-openai-key-sync-caller-loop",
+        )
+
+        assert perplexity_search.call_count == 1
+        assert asyncio.get_event_loop() is caller_loop
+    finally:
+        asyncio.set_event_loop(None)
+        caller_loop.close()
