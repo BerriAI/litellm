@@ -10,6 +10,9 @@ Pins (PR2):
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -17,6 +20,11 @@ import pytest
 from litellm.proxy import common_request_processing, proxy_server
 
 from .conftest import MISTRAL_STREAM_USAGE, normalize
+
+if TYPE_CHECKING:
+    from fastapi.testclient import TestClient
+
+AuthAs = Callable[..., AbstractContextManager[object]]
 
 HAPPY_RESPONSE = {
     "id": "chatcmpl-test",
@@ -126,10 +134,17 @@ def test_an_azure_chat_stream_cut_answers_the_client_with_the_error_line_alone(c
     assert done == "data: [DONE]"
 
 
-def _streamed_chunks(client, auth_as, model: str, user_agent: str, **request: object) -> list[dict[str, object]]:
+def _streamed_chunks(
+    client: TestClient,
+    auth_as: AuthAs,
+    model: str,
+    user_agent: str,
+    path: str = "/v1/chat/completions",
+    **request: object,
+) -> list[dict[str, object]]:
     payload = {"model": model, "messages": [{"role": "user", "content": "ping"}], "stream": True, **request}
     with auth_as():
-        response = client.post("/v1/chat/completions", json=payload, headers={"user-agent": user_agent})
+        response = client.post(path, json=payload, headers={"user-agent": user_agent})
     *chunks, done = response.text.removesuffix("\n\n").split("\n\n")
     assert response.status_code == 200
     assert done == "data: [DONE]"
@@ -171,8 +186,15 @@ def _usage_by_finish_reason(chunks: list[dict[str, object]]) -> list[tuple[objec
     ],
 )
 def test_a_mistral_sdk_client_gets_usage_on_the_finish_chunk_without_asking_for_it(
-    client, auth_as, mistral_and_azure_streams, monkeypatch, model, user_agent, general_settings, usage
-):
+    client: TestClient,
+    auth_as: AuthAs,
+    mistral_and_azure_streams: list[dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    user_agent: str,
+    general_settings: dict[str, object],
+    usage: list[tuple[object, dict[str, object]]],
+) -> None:
     monkeypatch.setattr(proxy_server, "general_settings", general_settings)
 
     chunks = _streamed_chunks(client, auth_as, model, user_agent)
@@ -181,6 +203,22 @@ def test_a_mistral_sdk_client_gets_usage_on_the_finish_chunk_without_asking_for_
     assert all(chunk["choices"] for chunk in chunks)
     assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
     assert ("prompt_filter_results" in chunks[0]) == (model == "gpt-5.4-mini")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/chat/completions",
+        "/engines/mistral-large-4-0/chat/completions",
+        "/openai/deployments/mistral-large-4-0/chat/completions",
+    ],
+)
+def test_every_chat_completions_alias_gives_a_mistral_sdk_client_usage(
+    client: TestClient, auth_as: AuthAs, mistral_and_azure_streams: list[dict[str, object]], path: str
+) -> None:
+    chunks = _streamed_chunks(client, auth_as, "mistral-large-4-0", "mistral-client-python/3.5.0", path=path)
+
+    assert _usage_by_finish_reason(chunks) == [("stop", MISTRAL_STREAM_USAGE)]
 
 
 def _without_ids(chunks: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -199,8 +237,15 @@ def _without_ids(chunks: list[dict[str, object]]) -> list[dict[str, object]]:
     ids=["admin-turned-usage-on", "client-asked-for-usage", "client-turned-usage-off", "client-sent-empty-options"],
 )
 def test_a_mistral_sdk_client_that_set_stream_usage_gets_the_stream_any_client_gets(
-    client, auth_as, mistral_and_azure_streams, monkeypatch, model, general_settings, request_fields, streams_usage
-):
+    client: TestClient,
+    auth_as: AuthAs,
+    mistral_and_azure_streams: list[dict[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    general_settings: dict[str, object],
+    request_fields: dict[str, object],
+    streams_usage: bool,
+) -> None:
     monkeypatch.setattr(proxy_server, "general_settings", general_settings)
 
     openai_chunks = _streamed_chunks(client, auth_as, model, "OpenAI/Python 2.8.1", **request_fields)
@@ -210,14 +255,40 @@ def test_a_mistral_sdk_client_that_set_stream_usage_gets_the_stream_any_client_g
     assert any(chunk.get("usage") for chunk in mistral_chunks) == streams_usage
 
 
+def test_a_mistral_sdk_client_gets_the_prompt_test_stream_any_client_gets(
+    client: TestClient, auth_as: AuthAs, mistral_and_azure_streams: list[dict[str, object]]
+) -> None:
+    from litellm.proxy._types import LitellmUserRoles
+
+    def streamed(user_agent: str) -> list[dict[str, object]]:
+        with auth_as(LitellmUserRoles.PROXY_ADMIN):
+            response = client.post(
+                "/prompts/test",
+                json={"dotprompt_content": "---\nmodel: mistral-large-4-0\n---\n\nUser: ping"},
+                headers={"user-agent": user_agent},
+            )
+        assert response.status_code == 200
+        frames = response.text.split("\n\n")
+        return [json.loads(frame.removeprefix("data: ")) for frame in frames if frame.startswith("data: {")]
+
+    openai_chunks = streamed("OpenAI/Python 2.8.1")
+    mistral_chunks = streamed("mistral-client-python/3.5.0")
+
+    assert openai_chunks
+    assert _without_ids(mistral_chunks) == _without_ids(openai_chunks)
+
+
 @pytest.mark.parametrize(
     "stream_options",
     [None, {"include_usage": False}, {"include_usage": True}],
     ids=["no-stream-options", "usage-off", "usage-on"],
 )
 def test_a_mistral_sdk_user_agent_sends_the_provider_the_request_any_client_sends(
-    client, auth_as, mistral_and_azure_streams, stream_options
-):
+    client: TestClient,
+    auth_as: AuthAs,
+    mistral_and_azure_streams: list[dict[str, object]],
+    stream_options: dict[str, object] | None,
+) -> None:
     request = {} if stream_options is None else {"stream_options": stream_options}
     for user_agent in ("OpenAI/Python 2.8.1", "mistral-client-python/3.5.0"):
         _streamed_chunks(client, auth_as, "gpt-5.4-mini", user_agent, **request)

@@ -11976,8 +11976,22 @@ def _object_stream(stream: AsyncIterator[object]) -> AsyncIterator[object]:
     return stream
 
 
+_CHAT_COMPLETION_ROUTES: Final = frozenset(
+    {
+        "/v1/chat/completions",
+        "/chat/completions",
+        "/engines/{model:path}/chat/completions",
+        "/openai/deployments/{model:path}/chat/completions",
+    }
+)
+
+
 def _sent_by_mistral_sdk(request: Request | None) -> bool:
-    return request is not None and is_mistral_sdk_user_agent(request.headers.get("user-agent", ""))
+    return (
+        request is not None
+        and getattr(request.scope.get("route"), "path", None) in _CHAT_COMPLETION_ROUTES
+        and is_mistral_sdk_user_agent(request.headers.get("user-agent", ""))
+    )
 
 
 def _usage_left_to_the_proxy(request: Request | None, settings: Mapping[str, object]) -> bool:
