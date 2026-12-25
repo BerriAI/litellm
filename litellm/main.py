@@ -217,7 +217,7 @@ from litellm.llms.vertex_ai.common_utils import (
 )
 from litellm.responses.mcp.tool_precheck import may_name_litellm_mcp_gateway
 from litellm.secret_managers.main import get_secret_bool, get_secret_str
-from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper, text_stream_error
 from litellm.types.completion import (
     CompletionDispatchContext,
     _CompletionDispatchResult,
@@ -1280,7 +1280,7 @@ class _AsyncTextCompletionStream:
             with suppress(Exception):
                 await self.aclose()
             raise mapped_stream_exception(
-                e,
+                text_stream_error(e),
                 self._model if isinstance(self._model, str) else "",
                 (
                     self._custom_llm_provider
@@ -7407,6 +7407,7 @@ async def atext_completion(*args: object, **kwargs) -> TextCompletionResponse | 
                 stream_options=kwargs.get("stream_options"),
                 usage_injected_by_proxy="_litellm_strip_stream_usage" in kwargs
                 and kwargs["_litellm_strip_stream_usage"] is True,
+                source_stream=response if isinstance(response, CustomStreamWrapper) else None,
             )
         else:
             ## OpenAI / Azure Text Completion Returns here

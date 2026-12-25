@@ -18,7 +18,7 @@ from httpx import Response
 
 
 import litellm
-from litellm import atext_completion, text_completion
+from litellm import Router, atext_completion, text_completion
 
 
 @pytest.fixture(autouse=True)
@@ -542,3 +542,76 @@ def test_text_completion_stream_sends_a_body_only_field_and_still_streams() -> N
     assert "".join(chunk.choices[0].text or "" for chunk in stream) == "Paris"
     body: Final = json.loads(route.calls.last.request.content)
     assert (body["response_format"], body["stream"]) == ({"type": "json_object"}, True)
+
+
+def _text_sse(*texts: str) -> Response:
+    chunks: Final = tuple(
+        {
+            "id": "cmpl-stream",
+            "object": "text_completion",
+            "created": 1,
+            "model": "backup",
+            "choices": [{"index": 0, "text": text, "logprobs": None, "finish_reason": finish_reason}],
+        }
+        for text, finish_reason in (*((text, None) for text in texts), ("", "stop"))
+    )
+    return Response(
+        200,
+        text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n",
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+def _refusing_primary_with_backup(provider: str) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"{provider}/{name}",
+                    "api_key": "<API_KEY>",
+                    "api_base": f"https://{name}.example.com/v1",
+                },
+            }
+            for name in ("primary", "backup")
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=1,
+        retry_after=0,
+    )
+
+
+@pytest.mark.parametrize("asynchronous", (True, False), ids=("async", "sync"))
+@pytest.mark.parametrize("provider", ("openai", "text-completion-openai", "hosted_vllm"))
+@respx.mock
+async def test_a_text_stream_the_provider_refuses_to_open_is_retried_and_falls_back(
+    provider: str, asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    refused: Final = respx.post("https://primary.example.com/v1/completions").mock(
+        return_value=Response(503, json={"error": {"message": "overloaded", "type": "server_error"}})
+    )
+    served: Final = respx.post("https://backup.example.com/v1/completions").mock(return_value=_text_sse("hel", "lo"))
+    router: Final = _refusing_primary_with_backup(provider)
+    try:
+        chunks: Final = (
+            [chunk async for chunk in await router.atext_completion(model="primary", prompt="hi", stream=True)]
+            if asynchronous
+            else list(router.text_completion(model="primary", prompt="hi", stream=True))
+        )
+    finally:
+        router.retire()
+
+    assert "".join(chunk.choices[0].text or "" for chunk in chunks) == "hello"
+    assert (refused.call_count, served.call_count) == (2, 1)
+
+
+@respx.mock
+async def test_a_text_stream_the_provider_refuses_to_open_raises_before_the_stream_is_handed_out(
+    rejected_completions_endpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with pytest.raises(litellm.BadRequestError) as rejected:
+        await atext_completion(model="gpt-3.5-turbo-instruct", prompt="hello", stream=True)
+
+    _assert_carries_the_upstream_rejection(rejected.value)

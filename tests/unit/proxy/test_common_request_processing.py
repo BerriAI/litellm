@@ -13261,6 +13261,69 @@ class TestStreamingClientDisconnectBilling:
             model=model, text="partial answer", count_response_tokens=True
         )
 
+    @pytest.mark.parametrize(
+        ("model", "choice"),
+        [
+            pytest.param(
+                "openai/gpt-4o", {"delta": {"role": "assistant", "content": "partial answer"}}, id="chat-backed"
+            ),
+            pytest.param("openai/gpt-3.5-turbo-instruct", {"text": "partial answer"}, id="native-text"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_client_leaving_a_text_completion_stream_is_billed_for_what_it_read(
+        self, model: str, choice: dict[str, object]
+    ):
+        from litellm.proxy import proxy_server
+
+        prompt: Final = "Say something long"
+        recorder: Final = _RecordingSuccessLogger()
+        logging_obj: Final = self._recorded_logging_obj(
+            model, [{"role": "user", "content": prompt}], "text-stream-left-call", recorder, call_type="atext_completion"
+        )
+
+        async def provider_frames() -> AsyncGenerator[bytes, None]:
+            for finish_reason in (None, None, "stop"):
+                frame = {
+                    "id": "cmpl-left",
+                    "object": "chat.completion.chunk",
+                    "created": 1741037890,
+                    "model": model,
+                    "choices": [{"index": 0, **choice, "finish_reason": finish_reason}],
+                }
+                yield f"data: {json.dumps(frame)}\n\n".encode()
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(
+                    200, headers={"content-type": "text/event-stream"}, content=provider_frames()
+                )
+            )
+        ) as http_client:
+            response: Final = await litellm.atext_completion(
+                model=model,
+                prompt=prompt,
+                stream=True,
+                client=openai.AsyncOpenAI(api_key="<API_KEY>", http_client=http_client),
+                litellm_logging_obj=logging_obj,
+            )
+            served: Final = proxy_server.async_data_generator(
+                prepare_response_for_header_attachment(response),
+                ProxyUserAPIKeyAuth(),
+                {"model": model, "prompt": prompt, "stream": True, "litellm_logging_obj": logging_obj},
+            )
+            first_frame: Final = await anext(served)
+            await served.aclose()
+
+        await asyncio.wait_for(recorder.logged.wait(), timeout=5)
+
+        assert b"partial answer" in first_frame
+        assert len(recorder.success_events) == 1
+        logged: Final = recorder.success_events[0]["kwargs"]["standard_logging_object"]
+        assert logged["prompt_tokens"] > 0
+        assert logged["completion_tokens"] > 0
+        assert logged["response_cost"] > 0
+
     @staticmethod
     def _content_choice(index: int, text: str, finish_reason: str | None = None) -> StreamingChoices:
         return StreamingChoices(index=index, delta=Delta(role="assistant", content=text), finish_reason=finish_reason)
