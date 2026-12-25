@@ -447,6 +447,64 @@ def test_a_web_search_whose_result_comes_after_a_parallel_tool_call_keeps_the_se
     assert (result["messages"][1], result["messages"][3]) == (call_turn, search_result_turn)
 
 
+_FLOOR_PLAN_TURNS: Final = (
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Here is the floor plan."},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo" * 400}},
+        ],
+    },
+    {"role": "assistant", "content": "I see the floor plan."},
+)
+_WEB_SEARCH_TURNS: Final = (
+    {"role": "user", "content": "Search the web for the Paris climate."},
+    {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "I found pages on the Paris climate."},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "Paris climate"}},
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "title": f"Paris climate guide part {page} with monthly rainfall and temperature tables",
+                        "url": f"https://example.com/paris-climate/monthly-rainfall-and-temperature/part-{page}",
+                        "encrypted_content": "opaque",
+                    }
+                    for page in range(25)
+                ],
+            },
+        ],
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("turns", "kept_whole"), [(_FLOOR_PLAN_TURNS, 0), (_WEB_SEARCH_TURNS, 1)], ids=["image", "web_search_result"]
+)
+def test_an_image_or_search_result_kept_whole_counts_toward_the_compression_target(
+    turns: tuple[dict[str, object], dict[str, object]], kept_whole: int
+) -> None:
+    plumber_notes: Final = {"role": "user", "content": "The plumber visits the kitchen on Tuesday.\n" * 30}
+    messages: Final = [
+        *turns,
+        plumber_notes,
+        {"role": "assistant", "content": "Noted."},
+        {"role": "user", "content": "Here is a log:\n" + "worker restarted cleanly\n" * 1500},
+        {"role": "assistant", "content": "Logged."},
+        {"role": "user", "content": "Which day does the plumber visit the kitchen?"},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=1000, target=900)
+
+    assert result["messages"][kept_whole] == turns[kept_whole]
+    assert result["messages"][2] != plumber_notes, "the 300 token notes fit only if the kept turn counted as its text"
+    assert result["compressed_tokens"] < 1000
+
+
 def test_a_left_out_image_stays_until_the_request_could_overflow() -> None:
     floor_plan: Final = {
         "role": "user",

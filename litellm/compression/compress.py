@@ -470,6 +470,7 @@ def _select_kept_indices_for_budget(
     tool_exchange_spans: list[set[int]],
     tool_exchange_costs: Sequence[tuple[int, int]],
     notes_removed_parts: bool = True,
+    kept_whole_for_content: AbstractSet[int] = frozenset(),
 ) -> tuple[set[int], dict[int, dict[str, object]]]:
     kept_indices: Final = set(initial_kept_indices)
     current_tokens = sum(
@@ -478,9 +479,11 @@ def _select_kept_indices_for_budget(
         if not span & kept_indices
     )
     for i in kept_indices:
-        current_tokens += token_counter(
-            model=model,
-            text=cast(str, normalized_messages[i].get("content", "") or ""),
+        # An image or a server tool result has no text to count, so a message kept for one is counted as sent.
+        current_tokens += (
+            token_counter(model=model, messages=[original_messages[i]])
+            if i in kept_whole_for_content
+            else token_counter(model=model, text=cast(str, normalized_messages[i].get("content", "") or ""))
         )
 
     # Fill token budget from highest-scoring units.
@@ -932,10 +935,15 @@ def compress(
     # Protected messages are never compressed
     protected_indices: Final = get_protected_indices(original_messages)
     kept_indices: set[int] = set(protected_indices)
-    if not past_stub_threshold:
-        kept_indices.update(
+    attachments_kept_whole: Final = (
+        frozenset()
+        if past_stub_threshold
+        else frozenset(
             index for index, message in enumerate(original_messages) if _has_attachment(message.get("content"))
         )
+    )
+    kept_indices.update(attachments_kept_whole)
+    server_tool_turns: frozenset[int] = frozenset()
 
     tool_exchange_spans: list[set[int]] = []
     if _is_anthropic_call_type(call_type_str):
@@ -951,9 +959,10 @@ def compress(
                 compression_skipped_reason=tool_sequence_error,
             )
 
-        kept_indices.update(
-            _server_tool_turns_kept_whole(original_messages, tool_exchange_spans, drops_left_out_tool_exchanges)
+        server_tool_turns = _server_tool_turns_kept_whole(
+            original_messages, tool_exchange_spans, drops_left_out_tool_exchanges
         )
+        kept_indices.update(server_tool_turns)
         for span in tool_exchange_spans:
             # If any message in the span is protected, keep the whole span.
             if any(idx in kept_indices for idx in span):
@@ -978,6 +987,7 @@ def compress(
         tool_exchange_spans=tool_exchange_spans,
         tool_exchange_costs=tool_exchange_costs,
         notes_removed_parts=not drops_left_out_tool_exchanges,
+        kept_whole_for_content=attachments_kept_whole | server_tool_turns,
     )
 
     # Build compressed messages and cache
