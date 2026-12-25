@@ -6621,6 +6621,77 @@ async def test_acompletion_assembles_a_cached_stream_into_a_complete_response(mo
     assert provider.call_count == 1
 
 
+@respx.mock
+async def test_atext_completion_assembles_a_cached_stream_into_a_text_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    provider: Final = respx.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=lambda _request: _hello_openai_chat_stream()
+    )
+    request: Final = {key: value for key, value in _HELLO_STREAM_REQUEST.items() if key != "messages"}
+
+    responses: Final = [await litellm.atext_completion(**request, prompt="Say hello.", caching=True) for _ in range(2)]
+
+    assert [type(response) for response in responses] == [
+        litellm.TextCompletionResponse,
+        litellm.TextCompletionResponse,
+    ], responses
+    assert [response.choices[0].text for response in responses] == ["Hello", "Hello"]
+    assert provider.call_count == 1
+
+
+def _hello_anthropic_message_stream() -> httpx.Response:
+    events: Final = (
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_hello",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-6-luna",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 5, "output_tokens": 0},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+        {"type": "message_stop"},
+    )
+    sse: Final = "".join(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events)
+    return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+
+
+@respx.mock
+async def test_acompletion_assembles_the_stream_of_a_retried_call_into_a_complete_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    provider: Final = respx.post("https://api.anthropic.com/v1/messages").mock(
+        side_effect=[
+            httpx.Response(529, json={"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
+            _hello_anthropic_message_stream(),
+        ]
+    )
+
+    response: Final = await litellm.acompletion(
+        model="anthropic/claude-6-luna",
+        api_key="fake_api_key",
+        messages=[{"role": "user", "content": "Say hello."}],
+        stream=True,
+        complete_response=True,
+        num_retries=2,
+    )
+
+    assert isinstance(response, litellm.ModelResponse), response
+    assert response.choices[0].message.content == "Hello"
+    assert provider.call_count == 2
+
+
 _NESTED_CALL_ROUTING: Final = [
     pytest.param({}, id="direct"),
     pytest.param({"fallbacks": ["openai/gpt-6-sol"]}, id="fallbacks"),

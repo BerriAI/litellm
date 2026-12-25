@@ -1479,6 +1479,27 @@ def _is_async_stream_to_assemble(result: object, call_type: str) -> bool:
     return isinstance(result, AsyncIterable) and call_type in _ASYNC_COMPLETE_RESPONSE_CALL_TYPES
 
 
+async def _complete_response_of_replayed_stream(result: object, kwargs: Mapping[str, object], call_type: str) -> object:
+    from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+
+    if (
+        kwargs.get("complete_response") is not True
+        or call_type not in _ASYNC_COMPLETE_RESPONSE_CALL_TYPES
+        or not isinstance(result, CustomStreamWrapper)
+    ):
+        return result
+    assembled: Final = litellm.stream_chunk_builder(
+        [chunk async for chunk in result],
+        messages=kwargs.get("messages"),  # pyright: ignore[reportArgumentType]  # the untyped request messages
+    )
+    if call_type == CallTypes.atext_completion.value and isinstance(assembled, ModelResponse):
+        return LiteLLMResponseObjectHandler.convert_chat_to_text_completion(
+            response=assembled, text_completion_response=TextCompletionResponse()
+        )
+    return assembled
+
+
 def _replayed_when_run_unstreamed(result: object, runs_unstreamed: bool) -> object:
     from litellm.litellm_core_utils.audio_utils.transcription_streaming import GuardedTranscriptionReplay
 
@@ -2935,7 +2956,15 @@ def client(original_function):
             raise e
 
     @wraps(original_function)
-    async def wrapper_async(*args, **kwargs):
+    async def wrapper_async(
+        *args: object,
+        **kwargs: object,  # kwargs-ok: forwards the call unchanged
+    ) -> object:
+        return await _complete_response_of_replayed_stream(
+            await _call_async(*args, **kwargs), kwargs, _get_call_type_from_public_name(original_function.__name__)
+        )
+
+    async def _call_async(*args, **kwargs) -> object:
         print_args_passed_to_litellm(original_function, args, kwargs)
         start_time: Final = datetime.datetime.now()
         apply_best_effort_alias(cast("dict[str, object]", kwargs))  # cast-ok: Python keyword names are strings
@@ -3030,17 +3059,6 @@ def client(original_function):
                     if _is_converted_stream_result(_caching_handler_response.cached_result):
                         logging_obj.stream = True
                         logging_obj.model_call_details["stream"] = True
-                        from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-
-                        cached_stream: Final = _caching_handler_response.cached_result
-                        if (
-                            kwargs.get("complete_response") is True
-                            and call_type in _ASYNC_COMPLETE_RESPONSE_CALL_TYPES
-                            and isinstance(cached_stream, CustomStreamWrapper)
-                        ):
-                            return litellm.stream_chunk_builder(
-                                [chunk async for chunk in cached_stream], messages=kwargs.get("messages", None)
-                            )
                     return _replayed_when_run_unstreamed(
                         _caching_handler_response.cached_result, transcription_runs_unstreamed
                     )
