@@ -7,6 +7,7 @@ object and the response is ``{"output", "reasoning", "finish_reason", "usage_inf
 
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 import httpx
@@ -15,7 +16,7 @@ from pydantic import ConfigDict, TypeAdapter
 import litellm
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
@@ -248,3 +249,13 @@ class FalAIChatConfig(BaseConfig):
         headers: dict[str, object] | httpx.Headers,  # mutable-ok: inherited contract
     ) -> BaseLLMException:
         return FalAIError(status_code=status_code, message=error_message, headers=headers)
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        if target.stream:
+            raise FalAIError(status_code=400, message="fal_ai chat completions do not support streaming")
+        return replace(
+            target,
+            api_base=self.get_api_base(target.api_base),
+            api_key=self.get_api_key(target.api_key or litellm.api_key),
+            headers=target.headers or litellm.headers,
+        )

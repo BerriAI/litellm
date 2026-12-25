@@ -10,6 +10,7 @@ import pytest
 from pydantic import JsonValue
 
 import litellm
+from litellm.cost.shared.guardrail_cost import proxy_recorded
 from litellm.types.integrations.prometheus import (
     PrometheusMetricLabels,
     UserAPIKeyLabelNames,
@@ -951,7 +952,11 @@ def _completed_chat_failure(metadata: dict[str, JsonValue] | None = None, **logg
         ),
         pytest.param(
             _completed_chat_failure(
-                {"standard_logging_guardrail_information": [{"guardrail_name": "priced", "guardrail_cost": 0.3}]},
+                {
+                    "standard_logging_guardrail_information": [
+                        proxy_recorded({"guardrail_name": "priced", "guardrail_cost": 0.3})
+                    ]
+                },
                 cost_finalized=False,
                 response_cost=0.0,
                 prompt_tokens=0,

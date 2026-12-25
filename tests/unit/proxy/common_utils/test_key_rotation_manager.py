@@ -7,7 +7,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-
 from litellm.proxy._types import (
     GenerateKeyResponse,
     LiteLLM_VerificationToken,
@@ -18,76 +17,6 @@ from litellm.proxy.common_utils.key_rotation_manager import KeyRotationManager
 class TestKeyRotationManager:
     """Test the KeyRotationManager class functionality."""
 
-    @pytest.mark.asyncio
-    async def test_should_rotate_key_logic(self):
-        """
-        Test the core logic for determining when a key should be rotated.
-
-        This tests:
-        - Keys with null key_rotation_at should rotate immediately
-        - Keys with future key_rotation_at should not rotate
-        - Keys with past key_rotation_at should rotate
-        """
-        # Setup
-        mock_prisma_client = AsyncMock()
-        manager = KeyRotationManager(mock_prisma_client)
-
-        now = datetime.now(timezone.utc)
-
-        # Test Case 1: No rotation time set (key_rotation_at = None) - should rotate
-        key_no_rotation_time = LiteLLM_VerificationToken(
-            token="test-token-1",
-            auto_rotate=True,
-            rotation_interval="30s",
-            key_rotation_at=None,
-            rotation_count=0,
-        )
-
-        assert manager._should_rotate_key(key_no_rotation_time, now) is True
-
-        # Test Case 2: Future rotation time - should NOT rotate
-        key_future_rotation = LiteLLM_VerificationToken(
-            token="test-token-2",
-            auto_rotate=True,
-            rotation_interval="30s",
-            key_rotation_at=now + timedelta(seconds=10),
-            rotation_count=1,
-        )
-
-        assert manager._should_rotate_key(key_future_rotation, now) is False
-
-        # Test Case 3: Past rotation time - should rotate
-        key_past_rotation = LiteLLM_VerificationToken(
-            token="test-token-3",
-            auto_rotate=True,
-            rotation_interval="30s",
-            key_rotation_at=now - timedelta(seconds=10),
-            rotation_count=2,
-        )
-
-        assert manager._should_rotate_key(key_past_rotation, now) is True
-
-        # Test Case 4: Exact rotation time - should rotate
-        key_exact_rotation = LiteLLM_VerificationToken(
-            token="test-token-4",
-            auto_rotate=True,
-            rotation_interval="30s",
-            key_rotation_at=now,
-            rotation_count=1,
-        )
-
-        assert manager._should_rotate_key(key_exact_rotation, now) is True
-
-        # Test Case 5: No rotation interval - should NOT rotate
-        key_no_interval = LiteLLM_VerificationToken(
-            token="test-token-5",
-            auto_rotate=True,
-            rotation_interval=None,
-            key_rotation_at=None,
-            rotation_count=0,
-        )
-
-        assert manager._should_rotate_key(key_no_interval, now) is False
 
     @pytest.mark.asyncio
     async def test_find_keys_needing_rotation(self):

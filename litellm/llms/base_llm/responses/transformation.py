@@ -40,7 +40,7 @@ STANDARD_MODE_REASONING_FIELD_VALUES: Final[ReasoningFieldValues] = types.Mappin
     {**STANDARD_MODE_WITHOUT_CONTEXT_REASONING_FIELD_VALUES, "context": None}
 )
 ANY_REASONING_FIELD_VALUES: Final[ReasoningFieldValues] = types.MappingProxyType(
-    {**SUMMARY_ONLY_REASONING_FIELD_VALUES, "mode": None, "context": None}
+    {**SUMMARY_ONLY_REASONING_FIELD_VALUES, "mode": None, "context": None, "experimental": None}
 )
 
 
@@ -167,6 +167,14 @@ class BaseResponsesAPIConfig(ABC):
         self, headers: dict[str, object], model: str, litellm_params: GenericLiteLLMParams | None
     ) -> dict[str, str]:
         return {}
+
+    def pin_provider_owned_headers(
+        self,
+        headers: dict[str, object],  # mutable-ok: legacy HTTP handler methods require a dict of headers
+        litellm_params: GenericLiteLLMParams | None,
+    ) -> dict[str, object]:  # mutable-ok: legacy HTTP handler methods require a dict of headers
+        """Runs after caller extra_headers are merged, so a provider can keep headers the caller must not replace."""
+        return headers
 
     @abstractmethod
     def get_complete_url(

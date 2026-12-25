@@ -1,5 +1,6 @@
 import json
 import sys
+from collections.abc import Iterator
 from typing import Final
 from unittest.mock import AsyncMock, Mock
 
@@ -27,6 +28,7 @@ MODEL = "bytedance/seedance-2.5/text-to-video"
 H3_TEXT_MODEL = "minimax/h3/text-to-video"
 H3_REFERENCE_MODEL = "minimax/h3/reference-to-video"
 H3_MAX_TEXT_MODEL = "minimax/h3-max/text-to-video"
+H3_MAX_LOOP_MODEL = "minimax/h3-max/text-to-video/loop"
 H3_MAX_TURBO_IMAGE_MODEL = "minimax/h3-max-turbo/image-to-video"
 H3_MAX_MODEL = "minimax/h3-max/relight"
 
@@ -44,7 +46,6 @@ async def test_router_video_uses_configured_deployment_price(
     monkeypatch: pytest.MonkeyPatch, pricing_source: str, pricing: dict[str, object], expected_cost: float
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
     router: Final = litellm.Router(
         num_retries=0,
         model_list=[
@@ -85,7 +86,6 @@ async def test_mirelo_spend_covers_every_sample(
     monkeypatch: pytest.MonkeyPatch, request_params: dict[str, object], billed_seconds: float
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
     router: Final = litellm.Router(
         num_retries=0,
         model_list=[
@@ -109,6 +109,94 @@ async def test_mirelo_spend_covers_every_sample(
         "duration" if key == "seconds" else key for key in request_params
     }, sent
     assert video._hidden_params["response_cost"] == pytest.approx(0.5 * billed_seconds)
+
+
+@pytest.fixture
+def fractional_duration_rows(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    flagged: Final = {
+        f"fal_ai/{model}": {
+            **litellm.model_cost[f"fal_ai/{model}"],
+            "provider_specific_entry": {"fal_ai_supports_fractional_duration": True},
+        }
+        for model in (H3_MAX_LOOP_MODEL, H3_MAX_TEXT_MODEL)
+    }
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, **flagged})
+    litellm.get_model_info.cache_clear()
+    yield
+    litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("fractional_duration_rows")
+@pytest.mark.parametrize(
+    ("request_params", "sent_duration", "billed_seconds"),
+    [
+        ({"seconds": "2.125"}, "2.125", 2.125),
+        ({"seconds": 4.25}, "4.25", 4.25),
+        ({"duration": "2.125"}, "2.125", 2.125),
+        ({"duration": 6.375}, 6.375, 6.375),
+        ({"seconds": "4"}, "4", 4.0),
+        ({"seconds": 4.0}, "4", 4.0),
+        ({"duration": 4}, 4, 4.0),
+    ],
+)
+async def test_fractional_duration_is_sent_and_billed_as_given(
+    monkeypatch: pytest.MonkeyPatch,
+    request_params: dict[str, object],
+    sent_duration: str | float,
+    billed_seconds: float,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = litellm.Router(
+        num_retries=0,
+        model_list=[
+            {
+                "model_name": "loop",
+                "litellm_params": {
+                    "model": f"fal_ai/{H3_MAX_LOOP_MODEL}",
+                    "api_key": "synthetic-fal-key",
+                    "output_cost_per_second": 0.5,
+                },
+            }
+        ],
+    )
+    with respx.mock:
+        upstream: Final = respx.post(f"https://queue.fal.run/{H3_MAX_LOOP_MODEL}").mock(
+            return_value=httpx.Response(200, json={"request_id": "fractional-loop"})
+        )
+        video: Final = await router.avideo_generation(model="loop", prompt="clip", **request_params)
+    assert json.loads(upstream.calls.last.request.content)["duration"] == sent_duration
+    assert video.usage == {"duration_seconds": billed_seconds}
+    assert video._hidden_params["response_cost"] == pytest.approx(0.5 * billed_seconds)
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_duration"),
+    [(MODEL, "6"), ("fal-ai/veo3", "6s"), (H3_REFERENCE_MODEL, 6), (H3_MAX_MODEL, "6")],
+)
+def test_models_without_the_fractional_flag_still_receive_whole_seconds(model: str, sent_duration: str | int) -> None:
+    config: Final = FalAIVideoConfig()
+    assert config.map_openai_params({"seconds": "6.5"}, model, False) == {"duration": sent_duration}
+    video: Final = config.transform_video_create_response(
+        model=model,
+        raw_response=httpx.Response(200, json={"request_id": "whole-seconds"}),
+        logging_obj=None,
+        request_data={"duration": "6.5"},
+    )
+    assert (video.seconds, video.usage["duration_seconds"]) == ("6", 6.0)
+
+
+@pytest.mark.usefixtures("fractional_duration_rows")
+def test_negative_fractional_duration_is_not_billed_as_negative_seconds() -> None:
+    config: Final = FalAIVideoConfig()
+    assert config.map_openai_params({"seconds": "-0.5"}, H3_MAX_TEXT_MODEL, False) == {"duration": "0"}
+    video: Final = config.transform_video_create_response(
+        model=H3_MAX_TEXT_MODEL,
+        raw_response=httpx.Response(200, json={"request_id": "negative-seconds"}),
+        logging_obj=None,
+        request_data={"duration": "-0.5"},
+    )
+    assert (video.seconds, video.usage["duration_seconds"]) == ("0", 0.0)
 
 
 @pytest.mark.parametrize("drop_params", [False, True])
@@ -166,7 +254,6 @@ async def test_pixverse_duration_reaches_request_usage_and_clip_billing(
     expected_cost: float,
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
     router: Final = litellm.Router(
         model_list=[
             {
@@ -198,6 +285,130 @@ async def test_pixverse_duration_reaches_request_usage_and_clip_billing(
     assert video.seconds == expected_duration
     assert video.usage == {"duration_seconds": float(expected_duration), "video_resolution": "540p"}
     assert video._hidden_params["response_cost"] == pytest.approx(expected_cost)
+
+
+_SECONDS_SUFFIX_ROW: Final = {
+    "litellm_provider": "fal_ai",
+    "mode": "video_generation",
+    "output_cost_per_second": 0.25,
+    "output_cost_per_second_4k": 0.5,
+    "provider_specific_entry": {"fal_ai_default_duration_seconds": 8, "fal_ai_uses_duration_seconds_suffix": True},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seconds", "native_duration", "billed_seconds"),
+    [(None, None, 8), ("4", None, 4), (6, None, 6), ("8s", None, 8), (None, "4s", 4)],
+)
+async def test_cost_map_seconds_suffix_flag_sends_suffixed_duration_and_bills_its_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+    seconds: str | int | None,
+    native_duration: str | None,
+    billed_seconds: int,
+) -> None:
+    model: Final = "fal-ai/synthetic/suffixed-duration"
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, f"fal_ai/{model}": _SECONDS_SUFFIX_ROW})
+    litellm.get_model_info.cache_clear()
+    with respx.mock:
+        upstream: Final = respx.post(f"https://queue.fal.run/{model}").respond(200, json={"request_id": "suffixed"})
+        video: Final = await litellm.avideo_generation(
+            model=f"fal_ai/{model}",
+            api_key="synthetic-fal-key",
+            prompt="clip",
+            size="4k",
+            seconds=seconds,
+            extra_body={"duration": native_duration} if native_duration is not None else None,
+        )
+    litellm.get_model_info.cache_clear()
+    assert json.loads(upstream.calls.last.request.content) == {
+        "prompt": "clip",
+        "duration": f"{billed_seconds}s",
+        "resolution": "4k",
+    }
+    assert video.seconds == str(billed_seconds)
+    assert video.usage == {"duration_seconds": float(billed_seconds), "video_resolution": "4k"}
+    assert video._hidden_params["response_cost"] == pytest.approx(0.5 * billed_seconds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "luma/agent/ray/v3.2/text-to-video",
+        "luma/agent/ray/v3.2/image-to-video",
+        "luma/agent/ray/v3.2/video-to-video",
+        "luma/agent/ray/v3.2/reframe",
+    ],
+)
+@pytest.mark.parametrize(("seconds", "billed_seconds"), [("5s", 5), ("5", 5), (10, 10)])
+async def test_luma_ray_seconds_reach_fal_with_the_suffix_its_duration_enum_needs(
+    monkeypatch: pytest.MonkeyPatch,
+    local_model_cost_map: None,
+    model: str,
+    seconds: str | int,
+    billed_seconds: int,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        upstream: Final = respx.post(f"https://queue.fal.run/{model}").respond(200, json={"request_id": "luma"})
+        video: Final = await litellm.avideo_generation(
+            model=f"fal_ai/{model}",
+            api_key="synthetic-fal-key",
+            prompt="clip",
+            seconds=seconds,
+        )
+    assert json.loads(upstream.calls.last.request.content) == {"prompt": "clip", "duration": f"{billed_seconds}s"}
+    assert video.seconds == str(billed_seconds)
+    assert video.usage["duration_seconds"] == float(billed_seconds)
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ({"fal_ai_uses_duration_seconds_suffix": True}, {"duration": "6s"}),
+        ({"fal_ai_default_duration_seconds": 7}, {"duration": "6"}),
+        ({}, {"duration": "6"}),
+    ],
+)
+def test_duration_suffix_follows_the_cost_map_flag_alone(
+    monkeypatch: pytest.MonkeyPatch, entry: dict[str, object], expected: dict[str, object]
+) -> None:
+    model: Final = "fal-ai/veo3-named-but-unflagged"
+    row: Final = {**_SECONDS_SUFFIX_ROW, "provider_specific_entry": entry}
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost, f"fal_ai/{model}": row})
+    litellm.get_model_info.cache_clear()
+    mapped: Final = FalAIVideoConfig().map_openai_params({"seconds": "6"}, model, False)
+    litellm.get_model_info.cache_clear()
+    assert mapped == expected
+
+
+@pytest.mark.asyncio
+async def test_audio_off_veo_seconds_are_billed_at_the_listed_rate(
+    local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    with respx.mock:
+        respx.post("https://queue.fal.run/fal-ai/veo3.1/lite").respond(200, json={"request_id": "audio-off"})
+        video: Final = await litellm.avideo_generation(
+            model="fal_ai/fal-ai/veo3.1/lite",
+            api_key="synthetic-fal-key",
+            prompt="clip",
+            extra_body={"duration": "4s", "generate_audio": False},
+        )
+    assert video.usage == {"duration_seconds": 4.0}
+    assert video._hidden_params["response_cost"] == pytest.approx(0.05 * 4)
+
+
+def test_bundled_fal_veo_rows_send_suffixed_durations_with_fal_default_length(local_model_cost_map: None) -> None:
+    veo_models: Final = sorted(
+        key.removeprefix("fal_ai/") for key in litellm.model_cost if key.startswith("fal_ai/fal-ai/veo3")
+    )
+    assert veo_models, "the bundled cost map lists no fal_ai Veo rows"
+    mapped: Final = {model: FalAIVideoConfig().map_openai_params({}, model, False) for model in veo_models}
+    # https://fal.ai/api/openapi/queue/openapi.json?endpoint_id=<model> (2026-12-22): extend-video defaults to 7s
+    assert mapped == {model: {"duration": "7s" if model.endswith("/extend-video") else "8s"} for model in veo_models}
 
 
 @pytest.mark.parametrize("drop_params", [False, True])
@@ -1120,3 +1331,106 @@ def test_first_class_video_fields_are_rejected_or_dropped(field: str) -> None:
     assert config.map_openai_params({field: 1}, "video-model", True) == config.map_openai_params(
         {}, "video-model", True
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "request_params", "expected_body", "expected_usage", "expected_cost"),
+    [
+        (
+            "tbc/mischief/mischief-1/image-to-video",
+            {"seconds": "5", "size": "480p"},
+            {"duration": 5, "resolution": "480p"},
+            {"duration_seconds": 5.0, "video_resolution": "480p"},
+            5 * 0.25,
+        ),
+        (
+            "tbc/mischief/mischief-1/image-to-video",
+            {"seconds": "3", "size": "1280x720"},
+            {"duration": 3, "resolution": "720p"},
+            {"duration_seconds": 3.0, "video_resolution": "720p"},
+            3 * 0.5,
+        ),
+        (
+            "tbc/mischief-1/image-to-video",
+            {},
+            {"duration": 5},
+            {"duration_seconds": 5.0, "video_resolution": "720p"},
+            5 * 0.5,
+        ),
+        (
+            "tbc/mischief/mischief-2/image-to-video",
+            {"seconds": "10", "size": "1280x720"},
+            {"duration": 10, "aspect_ratio": "16:9"},
+            {"duration_seconds": 10.0, "video_resolution": "768p"},
+            10 * 0.75,
+        ),
+        (
+            "tbc/mischief/mischief-2/image-to-video",
+            {"size": "768x1344"},
+            {"duration": 5, "aspect_ratio": "9:16"},
+            {"duration_seconds": 5.0, "video_resolution": "768p"},
+            5 * 0.75,
+        ),
+        (
+            "tbc/mischief/mischief-2/image-to-video",
+            {"size": "720p"},
+            {"duration": 5},
+            {"duration_seconds": 5.0, "video_resolution": "768p"},
+            5 * 0.75,
+        ),
+        (
+            "tbc/mischief/mischief-1/image-to-video",
+            {"seconds": "auto", "size": "480p"},
+            {"duration": 5, "resolution": "480p"},
+            {"duration_seconds": 5.0, "video_resolution": "480p"},
+            5 * 0.25,
+        ),
+        (
+            "tbc/mischief/mischief-2/image-to-video",
+            {"seconds": "auto"},
+            {"duration": 5},
+            {"duration_seconds": 5.0, "video_resolution": "768p"},
+            5 * 0.75,
+        ),
+    ],
+)
+# Fal facts these cases rely on, read 2026-12-23
+# https://fal.ai/models/tbc/mischief/mischief-1/image-to-video/llms.txt
+#   duration is the integer 3 or 5 and defaults to 5, resolution is 480p or 720p and defaults to 720p
+# https://fal.ai/models/tbc/mischief/mischief-2/image-to-video/llms.txt
+#   duration is the integer 5, 10 or 15 and defaults to 5, there is no resolution field, output is 768p
+async def test_mischief_sends_only_fields_fal_accepts_and_bills_the_clip_fal_renders(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    request_params: dict[str, str],
+    expected_body: dict[str, object],
+    expected_usage: dict[str, object],
+    expected_cost: float,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    image_url: Final = "https://example.com/first-frame.png"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mischief-clip",
+                "litellm_params": {"model": f"fal_ai/{model}", "api_key": "synthetic-fal-key"},
+                "model_info": {
+                    "output_cost_per_second": 1.0,
+                    "output_cost_per_second_480p": 0.25,
+                    "output_cost_per_second_720p": 0.5,
+                    "output_cost_per_second_768p": 0.75,
+                },
+            }
+        ]
+    )
+    with respx.mock:
+        upstream: Final = respx.post(f"https://queue.fal.run/{model}").respond(200, json={"request_id": "mischief"})
+        video: Final = await router.avideo_generation(
+            model="mischief-clip", prompt="clip", input_reference=image_url, **request_params
+        )
+    sent: Final = json.loads(upstream.calls.last.request.content)
+    assert sent == {"prompt": "clip", "image_url": image_url, **expected_body}, sent
+    assert video.usage == expected_usage
+    assert video._hidden_params["response_cost"] == pytest.approx(expected_cost)

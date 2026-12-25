@@ -297,6 +297,34 @@ describe("MCPServers", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
   });
 
+  it("offers Delete only on servers stored in the database", async () => {
+    const server = { created_at: "", updated_at: "", created_by: "user", updated_by: "user" };
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue([
+      { ...server, server_id: "config-server", server_name: "Config fixture", alias: "config-alias", is_config: true },
+      { ...server, server_id: "db-server", server_name: "DB fixture", alias: "db-alias", is_config: false },
+    ]);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <MCPServers {...defaultProps} />
+      </QueryClientProvider>,
+    );
+    const openActions = async (serverName: string) => {
+      const card = await screen.findByRole("button", { name: new RegExp(serverName) });
+      await userEvent.click(within(card).getByRole("button", { name: "Server actions" }));
+      return screen.findByRole("menu");
+    };
+
+    const configMenu = await openActions("Config fixture");
+    expect(within(configMenu).getByRole("menuitem", { name: "Test Connection" })).toBeVisible();
+    expect(within(configMenu).queryByRole("menuitem", { name: "Delete" })).not.toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+
+    const dbMenu = await openActions("DB fixture");
+    expect(within(dbMenu).getByRole("menuitem", { name: "Delete" })).toBeVisible();
+  });
+
   it("filters servers by access group", async () => {
     const server = { created_by: "user", updated_by: "user" };
     vi.mocked(networking.fetchMCPServers).mockResolvedValue([

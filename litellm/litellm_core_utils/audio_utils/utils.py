@@ -9,7 +9,7 @@ import io
 import math
 import os
 import wave
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import accumulate, pairwise, repeat, takewhile
@@ -17,7 +17,7 @@ from typing import Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from litellm.litellm_core_utils.core_helpers import has_attributes
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes
 from litellm.types.files import (
     AUDIO_FILE_TYPES,
     FILE_EXTENSIONS,
@@ -26,6 +26,15 @@ from litellm.types.files import (
     get_file_mime_type_from_extension,
 )
 from litellm.types.utils import FileTypes
+
+
+def realtime_speech_characters(event: Mapping[str, object]) -> int:
+    if event.get("type") != "response.done":
+        return 0
+    response: Final = as_str_mapping(event.get("response"))
+    usage: Final = as_str_mapping(response.get("usage")) if response is not None else None
+    count: Final = usage.get("input_characters") if usage is not None else None
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
 
 
 def normalized_audio_duration_seconds(value: object) -> float | None:
@@ -198,6 +207,8 @@ class _SeekableFile(Protocol):
     def seek(self, offset: object, /) -> object: ...
 
 
+_DEFAULT_AUDIO_FILE_NAME: Final = "audio.wav"
+
 _FILE_TUPLE: Final = TypeAdapter(tuple[object, ...], config=ConfigDict(strict=True))
 
 
@@ -214,20 +225,20 @@ def _is_path_like(value: object) -> bool:
 
 def get_audio_file_name(file_obj: object) -> str:
     """
-    Safely get the name of a file-like object or return its string representation.
+    Name an audio upload for logging without ever rendering its content.
 
-    Args:
-        file_obj (Any): A file-like object or any other object.
-
-    Returns:
-        str: The name of the file if available, otherwise a string representation of the object.
+    A `(filename, content, ...)` tuple gives its filename, a named file gives its name, and raw
+    bytes or a tuple with no usable filename give the same default `process_audio_file` uploads under.
     """
+    if isinstance(file_obj, (bytes, bytearray)):
+        return _DEFAULT_AUDIO_FILE_NAME
+    file_parts: Final = _file_tuple(file_obj)
+    if file_parts is not None:
+        tuple_name: Final = file_parts[0] if file_parts else None
+        return tuple_name if isinstance(tuple_name, str) and tuple_name else _DEFAULT_AUDIO_FILE_NAME
     if has_attributes(file_obj, _NamedFile, "name"):
         return file_obj.name
-    elif hasattr(file_obj, "__str__"):
-        return str(file_obj)
-    else:
-        return repr(file_obj)
+    return str(file_obj)
 
 
 def get_audio_file_content_hash(file_obj: object) -> str:
