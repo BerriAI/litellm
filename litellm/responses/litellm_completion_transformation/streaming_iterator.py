@@ -232,6 +232,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.earlier_searches: Final = earlier_searches
         self.async_stream_cleanup = AsyncStreamCleanup()  # pyright: ignore[reportGeneralTypeIssues]  # the parent __init__ that sets it never runs
         self.litellm_custom_stream_wrapper: litellm.CustomStreamWrapper = litellm_custom_stream_wrapper
+        litellm_custom_stream_wrapper.retain_complete_streaming_response()
         self.request_input: str | ResponseInputParam = request_input
         self.responses_api_request: ResponsesAPIOptionalRequestParams = responses_api_request
         self.custom_llm_provider: str | None = custom_llm_provider
@@ -1056,13 +1057,31 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         for key, val in src.items():
             self._accumulated_provider_specific_fields[key] = val
 
+    def _streamed_model(self) -> str | None:
+        chunks: Final = self.collected_chat_completion_chunks
+        first_chunk_model: Final = chunks[0].get("model") if chunks else None
+        if not isinstance(first_chunk_model, str):
+            return None
+        return ChunkProcessor.get_model_from_chunks(chunks, first_chunk_model) or None
+
+    def _with_streamed_model(self, built: ModelResponse) -> ModelResponse:
+        streamed_model: Final = self._streamed_model()
+        if streamed_model is None or streamed_model == built.model:
+            return built
+        return built.model_copy(update={"model": streamed_model})
+
     def create_litellm_model_response(self) -> ModelResponse | None:
-        response: Final = cast(
-            ModelResponse | None,
-            stream_chunk_builder(
-                chunks=self.collected_chat_completion_chunks,
-                logging_obj=self.litellm_logging_obj,
-            ),
+        built_by_chat_stream: Final = self.litellm_custom_stream_wrapper.complete_streaming_response
+        response: Final = (
+            self._with_streamed_model(built_by_chat_stream)
+            if isinstance(built_by_chat_stream, ModelResponse)
+            else cast(
+                ModelResponse | None,
+                stream_chunk_builder(
+                    chunks=self.collected_chat_completion_chunks,
+                    logging_obj=self.litellm_logging_obj,
+                ),
+            )
         )
         if response is not None and self._accumulated_provider_specific_fields:
             response_hidden_params: Final = get_or_create_hidden_params(response)

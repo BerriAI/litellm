@@ -13,7 +13,7 @@ spend tracking stores, so a follow-up previous_response_id still finds the conve
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from itertools import accumulate, chain, islice, product
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
@@ -35,6 +36,7 @@ from litellm.types.llms.openai import (
 )
 from litellm.types.responses.main import build_web_search_call
 from litellm.types.utils import (
+    CallTypes,
     Delta,
     ModelResponse,
     ModelResponseStream,
@@ -71,6 +73,10 @@ class _FakeStreamWrapper:
         self._records_chunks: Final = records_chunks
         self.chunks: list[ModelResponseStream] = []
         self.logging_obj = MagicMock()
+        self.complete_streaming_response: ModelResponse | None = None
+
+    def retain_complete_streaming_response(self) -> None:
+        pass
 
     def _next_chunk(self) -> ModelResponseStream:
         chunk: Final = self._chunks.pop(0)
@@ -2820,6 +2826,449 @@ async def test_unsigned_reasoning_item_done_has_no_encrypted_content(sync_mode: 
     assert "encrypted_content" not in done_items[0]
 
 
+@pytest.mark.asyncio
+async def test_async_bridge_builds_the_chat_response_once_and_off_the_event_loop() -> None:
+    import queue
+    import sys
+    import threading
+    from types import FrameType
+
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-finishes-chat-stream",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+    )
+    provider_usage: Final = ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="claude-haiku-4-5",
+        choices=[],
+        usage=Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14),
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(
+                model_responses=[_chunk("Thurs"), _chunk("day", finish_reason="stop"), provider_usage]
+            ),
+            model="claude-haiku-4-5",
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+    building_threads: Final[queue.SimpleQueue[int]] = queue.SimpleQueue()
+
+    def observe(frame: FrameType, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code is litellm.stream_chunk_builder.__code__:
+            building_threads.put(threading.get_ident())
+
+    previous: Final = sys.getprofile()
+    previous_for_new_threads: Final = threading.getprofile()
+    sys.setprofile(observe)
+    threading.setprofile(observe)
+    try:
+        events: Final = [event async for event in stream]
+    finally:
+        threading.setprofile(previous_for_new_threads)
+        sys.setprofile(previous)
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.output_text == "Thursday"
+    assert completed.response.usage is not None
+    assert (completed.response.usage.input_tokens, completed.response.usage.output_tokens) == (12, 2)
+    assert building_threads.qsize() == 1, f"the finished chat stream was built {building_threads.qsize()} times"
+    assert building_threads.get_nowait() != threading.get_ident(), "the chat stream was built on the event loop"
+
+
+class _UpstreamReleasedAfterSuccessLog(ModelResponseListIterator):
+    def __init__(self, model_responses: list[ModelResponseStream], logging_obj: Logging) -> None:
+        super().__init__(model_responses=model_responses)
+        self.logging_obj: Final = logging_obj
+
+    async def aclose(self) -> None:
+        await self.logging_obj.stream_success_logged()
+
+
+@pytest.mark.asyncio
+async def test_async_bridge_completes_with_the_streamed_text_when_the_request_redacts_logging() -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-redacted-logging",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={"metadata": {"headers": {"litellm-enable-message-redaction": "true"}}},
+        optional_params={},
+        model="claude-haiku-4-5",
+        custom_llm_provider="anthropic",
+    )
+    provider_usage: Final = ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="claude-haiku-4-5",
+        choices=[],
+        usage=Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14),
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=_UpstreamReleasedAfterSuccessLog(
+                [_chunk("Thurs"), _chunk("day", finish_reason="stop"), provider_usage], logging_obj
+            ),
+            model="claude-haiku-4-5",
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.output_text == "Thursday"
+
+
+class _ReplacesTheFinalChunk(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        if not isinstance(response_chunk, ModelResponseStream):
+            return None
+        choice: Final = response_chunk.choices[0]
+        return response_chunk.model_copy(
+            update={
+                "choices": [
+                    choice.model_copy(
+                        update={"delta": Delta(role="assistant", content=f"{choice.delta.content or ''} [checked]")}
+                    )
+                ]
+            }
+        )
+
+
+class _EditsTheFinalChunkInPlace(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        if isinstance(response_chunk, ModelResponseStream):
+            delta: Final = response_chunk.choices[0].delta
+            delta.content = f"{delta.content or ''} [checked]"
+        return None
+
+
+class _FailsOnTheFinalChunk(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        raise RuntimeError("callback failed on the final chunk")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hooks",
+    [
+        (_ReplacesTheFinalChunk(),),
+        (_EditsTheFinalChunkInPlace(),),
+        (_ReplacesTheFinalChunk(), _FailsOnTheFinalChunk()),
+        (_EditsTheFinalChunkInPlace(), _FailsOnTheFinalChunk()),
+    ],
+)
+async def test_async_bridge_completes_with_a_callbacks_edit_to_the_final_chunk(
+    hooks: tuple[CustomLogger, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    monkeypatch.setattr(litellm, "callbacks", list(hooks))
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-hook-edits-final-chunk",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+    )
+    finish_with_usage: Final = _chunk("", finish_reason="stop").model_copy(
+        update={"usage": Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14)}
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(model_responses=[_chunk("Thurs"), _chunk("day"), finish_with_usage]),
+            model="claude-haiku-4-5",
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    streamed: Final = "".join(event.delta for event in events if isinstance(event, OutputTextDeltaEvent))
+    text_done: Final = [getattr(event, "text", None) for event in events if event.type == "response.output_text.done"]
+    assert (streamed, text_done, completed.response.output_text) == (
+        "Thursday [checked]",
+        ["Thursday [checked]"],
+        "Thursday [checked]",
+    )
+
+
+class _UndoesTheInPlaceEditWithACopy(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        if not isinstance(response_chunk, ModelResponseStream):
+            return None
+        restored: Final = response_chunk.model_copy(deep=True)
+        delta: Final = restored.choices[0].delta
+        delta.content = (delta.content or "").removesuffix(" [checked]") or None
+        return restored
+
+
+@pytest.mark.asyncio
+async def test_async_bridge_completes_with_the_streamed_text_when_a_later_callback_undoes_an_in_place_edit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    monkeypatch.setattr(litellm, "callbacks", [_EditsTheFinalChunkInPlace(), _UndoesTheInPlaceEditWithACopy()])
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-hook-undoes-in-place-edit",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(
+                model_responses=[_chunk("Thurs"), _chunk("day"), _chunk("", finish_reason="stop")]
+            ),
+            model="claude-haiku-4-5",
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    streamed: Final = "".join(event.delta for event in events if isinstance(event, OutputTextDeltaEvent))
+    assert (streamed, completed.response.output_text) == ("Thursday", "Thursday")
+
+
+_STAMP: Final = {"checked_by": "callback"}
+
+
+class _StampsTheFinalChunksHiddenParamsInPlace(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        from litellm.litellm_core_utils.hidden_params import get_hidden_params
+
+        hidden: Final = get_hidden_params(response_chunk)
+        if hidden is not None:
+            hidden["provider_specific_fields"] = dict(_STAMP)
+        return None
+
+
+class _StampsACopyOfTheFinalChunksHiddenParams(CustomLogger):
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> object | None:
+        from litellm.litellm_core_utils.hidden_params import get_hidden_params
+
+        if not isinstance(response_chunk, ModelResponseStream):
+            return None
+        stamped: Final = response_chunk.model_copy(deep=True)
+        stamped._hidden_params = {**(get_hidden_params(response_chunk) or {}), "provider_specific_fields": dict(_STAMP)}
+        return stamped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hook", [_StampsTheFinalChunksHiddenParamsInPlace(), _StampsACopyOfTheFinalChunksHiddenParams()])
+async def test_async_bridge_completes_with_a_callbacks_stamp_on_the_final_chunks_hidden_params(
+    hook: CustomLogger, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-hook-stamps-hidden-params",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+    )
+    finish_with_usage: Final = _chunk("", finish_reason="stop").model_copy(
+        update={"usage": Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14)}
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(model_responses=[_chunk("Thurs"), _chunk("day"), finish_with_usage]),
+            model="claude-haiku-4-5",
+            logging_obj=logging_obj,
+            custom_llm_provider="anthropic",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert (completed.response.output_text, completed.response.model_dump().get("provider_specific_fields")) == (
+        "Thursday",
+        _STAMP,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_bridge_completes_with_the_model_name_it_streamed(sync_mode: bool) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="my-model",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-streamed-model-name",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="my-model", custom_llm_provider="custom_openai"
+    )
+    chunks: Final = [
+        chunk.model_copy(update={"model": "my-model"})
+        for chunk in (
+            _chunk("Thurs"),
+            _chunk("day"),
+            _chunk("", finish_reason="stop").model_copy(
+                update={"usage": Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14)}
+            ),
+        )
+    ]
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="my-model",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(model_responses=chunks),
+            model="my-model",
+            logging_obj=logging_obj,
+            custom_llm_provider="openai",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="custom_openai",
+    )
+
+    events: Final = [event for event in stream] if sync_mode else [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.model == "custom_openai/my-model"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_bridge_completes_with_the_model_azure_model_router_picked(sync_mode: bool) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="model-router",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-azure-model-router-name",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="model-router", custom_llm_provider="azure_ai"
+    )
+    picked: Final = "gpt-4.1-nano-2025-04-14"
+    chunks: Final = [
+        _chunk("").model_copy(update={"model": ""}),
+        _chunk("Thurs").model_copy(update={"model": picked}),
+        _chunk("day").model_copy(update={"model": picked}),
+        _chunk("", finish_reason="stop").model_copy(
+            update={"model": picked, "usage": Usage(prompt_tokens=12, completion_tokens=2, total_tokens=14)}
+        ),
+    ]
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="model-router",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(model_responses=chunks),
+            model="model-router",
+            logging_obj=logging_obj,
+            custom_llm_provider="azure_ai",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="azure_ai",
+    )
+
+    events: Final = [event for event in stream] if sync_mode else [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.model == picked
+
+
 def _thinking_chunk(thinking: str, signature: str | None, text_offset: int | None) -> ModelResponseStream:
     placed: Final = {} if text_offset is None else {"text_offset": text_offset}
     block: Final = {"type": "thinking", "thinking": thinking, "signature": signature, **placed}
@@ -2960,3 +3409,167 @@ async def test_a_refusal_right_after_thinking_written_after_text_completes_as_it
         ["output_text"],
         ["refusal"],
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_bridge_completes_with_the_cost_the_stream_billed(sync_mode: bool) -> None:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="opencode_go/kimi-k2",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-billed-cost",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="kimi-k2", custom_llm_provider="opencode_go"
+    )
+    list_cost: Final = 0.00412
+    chunks: Final = [
+        _chunk("Thurs"),
+        _chunk("day"),
+        _chunk("", finish_reason="stop").model_copy(
+            update={
+                "usage": Usage(
+                    prompt_tokens=12, completion_tokens=2, total_tokens=14, cost=0, opencode={"list_cost": list_cost}
+                )
+            }
+        ),
+    ]
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="kimi-k2",
+        litellm_custom_stream_wrapper=CustomStreamWrapper(
+            completion_stream=ModelResponseListIterator(model_responses=chunks),
+            model="kimi-k2",
+            logging_obj=logging_obj,
+            custom_llm_provider="opencode_go",
+            stream_options={"include_usage": True},
+        ),
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="opencode_go",
+    )
+
+    events: Final = [event for event in stream] if sync_mode else [event async for event in stream]
+
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.model_dump()["usage"].get("cost") == pytest.approx(list_cost)
+
+
+def _delta_chunk(delta: Delta, finish_reason: str | None = None) -> ModelResponseStream:
+    return ModelResponseStream(
+        id=CHAT_COMPLETION_ID,
+        created=1748575031,
+        model="claude-haiku-4-5",
+        object="chat.completion.chunk",
+        choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish_reason)],
+    )
+
+
+_CLOSING_USAGE: Final = Usage(prompt_tokens=12, completion_tokens=20, total_tokens=32)
+_STREAM_SHAPES: Final = {
+    "text": (
+        _delta_chunk(Delta(role="assistant", content="Thurs")),
+        _delta_chunk(Delta(content="day")),
+        _delta_chunk(Delta(), finish_reason="stop").model_copy(update={"usage": _CLOSING_USAGE}),
+    ),
+    "reasoning then text": (
+        _delta_chunk(Delta(role="assistant", reasoning_content="The calendar says ")),
+        _delta_chunk(Delta(reasoning_content="it is Thursday.")),
+        _delta_chunk(Delta(content="Thursday")),
+        _delta_chunk(Delta(), finish_reason="stop").model_copy(update={"usage": _CLOSING_USAGE}),
+    ),
+    "tool call": (
+        _delta_chunk(
+            Delta(
+                role="assistant",
+                tool_calls=[
+                    {
+                        "index": 0,
+                        "id": "call_weather",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": '},
+                    }
+                ],
+            )
+        ),
+        _delta_chunk(Delta(tool_calls=[{"index": 0, "function": {"arguments": '"Linz"}'}}])),
+        _delta_chunk(Delta(), finish_reason="tool_calls").model_copy(update={"usage": _CLOSING_USAGE}),
+    ),
+}
+
+
+_RUN_IDENTITY_KEYS: Final = frozenset({"id", "item_id", "created_at", "completed_at"})
+
+
+def _without_run_identity(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {
+            key: _without_run_identity(item)
+            for key, item in value.items()
+            if key not in _RUN_IDENTITY_KEYS
+        }
+    if isinstance(value, list):
+        return [_without_run_identity(item) for item in value]
+    return value
+
+
+async def _completed_response(
+    chunks: tuple[ModelResponseStream, ...],
+    callbacks: list[CustomLogger],
+    sync_mode: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[object, bool]:
+    from litellm.types.llms.openai import ResponseCompletedEvent
+
+    logging_obj: Final = Logging(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "What day is it?"}],
+        stream=True,
+        call_type="completion",
+        start_time=1.0,
+        litellm_call_id="bridge-reuse-parity",
+        function_id="test",
+    )
+    logging_obj.update_environment_variables(
+        litellm_params={}, optional_params={}, model="claude-haiku-4-5", custom_llm_provider="anthropic"
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=ModelResponseListIterator(model_responses=[chunk.model_copy(deep=True) for chunk in chunks]),
+        model="claude-haiku-4-5",
+        logging_obj=logging_obj,
+        custom_llm_provider="anthropic",
+        stream_options={"include_usage": True},
+    )
+    stream: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-4-5",
+        litellm_custom_stream_wrapper=wrapper,
+        request_input="What day is it?",
+        responses_api_request={},
+        custom_llm_provider="anthropic",
+    )
+    monkeypatch.setattr(litellm, "callbacks", callbacks)
+    events: Final = [event for event in stream] if sync_mode else [event async for event in stream]
+    completed: Final = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    return _without_run_identity(completed.response.model_dump()), wrapper.complete_streaming_response is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.parametrize("shape", sorted(_STREAM_SHAPES))
+async def test_bridge_completes_the_same_whether_it_reuses_or_rebuilds_the_chat_response(
+    shape: str, sync_mode: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reused, kept_the_built_response = await _completed_response(_STREAM_SHAPES[shape], [], sync_mode, monkeypatch)
+    rebuilt, kept_after_a_failing_callback = await _completed_response(
+        _STREAM_SHAPES[shape], [_FailsOnTheFinalChunk()], False, monkeypatch
+    )
+
+    assert (kept_the_built_response, kept_after_a_failing_callback) == (True, False)
+    assert reused == rebuilt

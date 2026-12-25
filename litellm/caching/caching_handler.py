@@ -1652,7 +1652,9 @@ class LLMCachingHandler:
         covering_call_types: Final = ("aresponses", "responses") if call_type == "aresponses" else (call_type,)
         return any(name in litellm.cache.supported_call_types for name in covering_call_types)
 
-    async def add_streaming_response_to_cache(self, processed_chunk: ModelResponse) -> None:
+    async def add_streaming_response_to_cache(
+        self, processed_chunk: "ModelResponse | TextCompletionResponse | ModelResponseStream"
+    ) -> None:
         """
         Internal method to add the streaming response to the cache
 
@@ -1687,7 +1689,9 @@ class LLMCachingHandler:
 
     _add_streaming_response_to_cache = add_streaming_response_to_cache
 
-    def sync_add_streaming_response_to_cache(self, processed_chunk: ModelResponse) -> None:
+    def sync_add_streaming_response_to_cache(
+        self, processed_chunk: "ModelResponse | TextCompletionResponse | ModelResponseStream"
+    ) -> None:
         """
         Sync internal method to add the streaming response to the cache
         """

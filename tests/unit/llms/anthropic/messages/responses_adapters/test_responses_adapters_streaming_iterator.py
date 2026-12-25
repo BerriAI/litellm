@@ -1679,10 +1679,14 @@ def test_a_disconnect_right_after_the_search_blocks_bills_each_search_as_provide
 
 class _ChatCompletionChunks:
     chunks: tuple[ModelResponseStream, ...] = ()
+    complete_streaming_response: None = None
 
     def __init__(self, chunks: tuple[ModelResponseStream, ...]) -> None:
         self._unread: Final = iter(chunks)
         self.logging_obj: Final = Mock()
+
+    def retain_complete_streaming_response(self) -> None:
+        return None
 
     def __aiter__(self) -> "_ChatCompletionChunks":
         return self
