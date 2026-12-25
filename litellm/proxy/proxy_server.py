@@ -14821,7 +14821,10 @@ async def model_info(
         general_settings=settings,
     )
 
-    if all(response_id != requested_model_id for response_id, _ in listed_entries):
+    unlisted: Final = all(response_id != requested_model_id for response_id, _ in listed_entries)
+    if unlisted and requested_model_id != model_id and resolved_model_id not in all_models:
+        raise HTTPException(status_code=404, detail=f"The model `{model_id}` does not exist or is not accessible")
+    if unlisted:
         validate_model_access(model_id=resolved_model_id, available_models=all_models)
 
     # Get provider information from the router deployment

@@ -506,6 +506,25 @@ def test_claude_code_retrieves_each_model_under_the_id_its_listing_shows(
 
 
 @pytest.mark.usefixtures("router_for_model_retrieval")
+def test_claude_code_retrieve_refuses_a_listed_id_the_key_cannot_use_like_a_missing_one(
+    client: TestClient, auth_as: _AuthAs
+) -> None:
+    headers: Final = {**_ANTHROPIC_HEADERS, "user-agent": "claude-cli/2.1.299 (external, cli)"}
+    with auth_as():
+        listing: Final = client.get("/v1/models", headers=headers)
+    denied_id: Final = next(row["id"] for row in listing.json()["data"] if row["source_model"] == "plain")
+    missing_id: Final = denied_id.replace(b"plain".hex(), b"no-such-model".hex())
+    with auth_as(LitellmUserRoles.INTERNAL_USER, models=["named"]):
+        denied: Final = client.get(f"/v1/models/{denied_id}", headers=headers)
+        missing: Final = client.get(f"/v1/models/{missing_id}", headers=headers)
+
+    assert missing_id != denied_id
+    assert (denied.status_code, missing.status_code) == (404, 404)
+    assert denied.text.replace(denied_id, "<id>") == missing.text.replace(missing_id, "<id>"), denied.text
+    assert denied_id in denied.text
+
+
+@pytest.mark.usefixtures("router_for_model_retrieval")
 @pytest.mark.parametrize("prefix", ["/v1/models", "/models"])
 def test_a_client_without_anthropic_version_still_retrieves_the_openai_model_object(
     client: TestClient, auth_as: _AuthAs, prefix: str
