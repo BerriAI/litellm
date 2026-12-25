@@ -15551,6 +15551,20 @@ async def test_a_forwarded_x_api_key_holding_a_credential_document_is_forwarded_
 
 
 @pytest.mark.asyncio
+async def test_a_forwarded_x_api_key_naming_server_files_is_refused_even_with_proxy_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router())
+    key: Final = json.dumps({**json.loads(_SERVICE_KEY_TEXT), "cert_file_path": "/server/cert.pem"})
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _forwarded_x_api_key_call(key, {"model": "sap-grp"}, {"allow_client_side_credentials": True})
+
+    assert (exc_info.value.code, exc_info.value.type) == ("401", "auth_error")
+    assert "cannot name certificate or key files" in exc_info.value.message
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["PLAIN_KEY_STUB", "{opaque}"])
 @pytest.mark.parametrize("routing", [{"model": "sap-grp"}, {"model": "gdc-grp"}, {"model": None}, {}])
 async def test_a_forwarded_x_api_key_that_is_not_a_credential_document_is_forwarded(

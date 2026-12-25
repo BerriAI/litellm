@@ -21,7 +21,7 @@ from litellm.types.llms.openai import AllEmbeddingInputValues, AllMessageValues
 from litellm.types.utils import EmbeddingResponse
 
 from ..chat.handler import GenAIHubOrchestrationError
-from ..credentials import OAuthTokenCache, get_token_creator
+from ..credentials import OAuthTokenCache, get_token_creator, service_key_has_credentials
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -179,7 +179,7 @@ class GenAIHubEmbeddingConfig(BaseEmbeddingConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict[str, str]:
-        if api_key:
+        if service_key_has_credentials(api_key):
             self.run_env_setup(api_key)
         return self.headers
 

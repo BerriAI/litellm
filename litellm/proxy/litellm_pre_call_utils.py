@@ -130,6 +130,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_utils import (
     get_request_route,
     get_request_route_template,
+    reject_credential_document_naming_server_files,
     reject_unopted_credential_document,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
@@ -3693,6 +3694,7 @@ def refresh_proxy_server_request_body_snapshot(
 def _reject_unopted_credential_document(api_key: str, general_settings: Mapping[str, object] | None) -> None:
     try:
         reject_unopted_credential_document(api_key, general_settings or {})
+        reject_credential_document_naming_server_files(api_key)
     except ValueError as e:
         raise ProxyException(
             message=f"Authentication Error, {e}", type=ProxyErrorTypes.auth_error, param=None, code=401

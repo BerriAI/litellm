@@ -536,18 +536,40 @@ def _use_host_sap_credentials(source: str, monkeypatch: pytest.MonkeyPatch, tmp_
             raise AssertionError(source)
 
 
-@pytest.mark.parametrize("source", _HOST_SAP_SOURCES)
+_CALL_KEYS_WITHOUT_CREDENTIALS: Final = {
+    "no-known-fields": json.dumps({"unrelated": "field"}),
+    "empty-object": "{}",
+    "mapping-without-credentials": {"unrelated": "field"},
+    "cut-off-json": '{"clientid": "caller-client-id", "clientsecret": "caller',
+    "python-dict-printout": "{'clientid': 'caller-client-id'}",
+    "no-known-fields-encoded-twice": json.dumps(json.dumps({"unrelated": "field"})),
+}
+
+
+@pytest.mark.parametrize("source", ("aicore_env", "config_file", "vcap_services"))
 @pytest.mark.parametrize(
-    "call_service_key",
-    [json.dumps({"unrelated": "field"}), "{}", {"unrelated": "field"}, json.dumps(json.dumps({"unrelated": "field"}))],
-    ids=["no-known-fields", "empty-object", "mapping-without-credentials", "no-known-fields-encoded-twice"],
+    "call_service_key", _CALL_KEYS_WITHOUT_CREDENTIALS.values(), ids=_CALL_KEYS_WITHOUT_CREDENTIALS.keys()
 )
-def test_a_call_service_key_object_without_credentials_is_refused_instead_of_using_the_hosts(
+def test_a_call_service_key_without_credentials_falls_back_to_the_hosts_other_sources(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, call_service_key: str | Mapping[str, object]
 ) -> None:
     _use_host_sap_credentials(source, monkeypatch, tmp_path)
 
-    with pytest.raises(ValueError, match="passed as api_key"):
+    creds: Final = sap_credentials.fetch_credentials(service_key=call_service_key)
+
+    assert (creds["client_id"], creds["client_secret"]) == ("host-client-id", "host-client-secret")
+
+
+@pytest.mark.parametrize("source", ("service_key_env", "sap_service_key_setting"))
+@pytest.mark.parametrize(
+    "call_service_key", _CALL_KEYS_WITHOUT_CREDENTIALS.values(), ids=_CALL_KEYS_WITHOUT_CREDENTIALS.keys()
+)
+def test_a_call_service_key_without_credentials_never_runs_on_the_hosts_service_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str, call_service_key: str | Mapping[str, object]
+) -> None:
+    _use_host_sap_credentials(source, monkeypatch, tmp_path)
+
+    with pytest.raises(ValueError, match="No credentials found"):
         sap_credentials.fetch_credentials(service_key=call_service_key)
 
 
@@ -587,20 +609,19 @@ def test_a_call_service_key_with_only_a_resource_group_picks_the_group_for_the_h
     assert (creds["client_id"], creds["resource_group"]) == ("host-client-id", "team-a")
 
 
-@pytest.mark.parametrize("file_fields", [("cert_file_path",), ("key_file_path",), ("cert_file_path", "key_file_path")])
-def test_a_call_service_key_cannot_name_files_on_the_server(
-    monkeypatch: pytest.MonkeyPatch, file_fields: tuple[str, ...]
-) -> None:
+def test_an_sdk_service_key_may_name_its_own_certificate_files(monkeypatch: pytest.MonkeyPatch) -> None:
     _prep_env(monkeypatch)
-    call_service_key: Final = {
-        "clientid": "caller-client-id",
-        "url": "https://caller.mock-sap.com/auth",
-        "serviceurls": {"AI_API_URL": "https://caller.mock-sap.com/api"},
-        **{field: "/server/path.pem" for field in file_fields},
+    service_key: Final = {
+        "clientid": "sdk-client-id",
+        "certurl": "https://sdk.mock-sap.com/cert",
+        "serviceurls": {"AI_API_URL": "https://sdk.mock-sap.com/api"},
+        "cert_file_path": "/sdk/cert.pem",
+        "key_file_path": "/sdk/key.pem",
     }
 
-    with pytest.raises(ValueError, match="cannot name certificate or key files"):
-        sap_credentials.fetch_credentials(service_key=json.dumps(call_service_key))
+    creds: Final = sap_credentials.fetch_credentials(service_key=json.dumps(service_key))
+
+    assert (creds["cert_file_path"], creds["key_file_path"]) == ("/sdk/cert.pem", "/sdk/key.pem")
 
 
 def test_a_call_service_key_may_carry_inline_certificate_and_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -699,35 +720,19 @@ def test_sap_calls_authenticate_with_the_calls_service_key_over_the_hosts(
     assert (host_route.call_count + caller_route.call_count) == 1
 
 
-@pytest.mark.parametrize(("call", "path", "body"), _SAP_CALLS.values(), ids=_SAP_CALLS.keys())
 @pytest.mark.parametrize(
-    "call_service_key",
-    [
-        json.dumps({"unrelated": "field"}),
-        json.dumps(
-            {
-                "clientid": "caller-client-id",
-                "url": "https://caller.mock-sap.com/auth",
-                "serviceurls": {"AI_API_URL": "https://caller.mock-sap.com/api"},
-                "cert_file_path": "/server/cert.pem",
-                "key_file_path": "/server/key.pem",
-            }
-        ),
-    ],
-    ids=["no-known-fields", "server-file-paths"],
+    "api_key",
+    [json.dumps({"resource_group": "other-team"}), json.dumps({"unrelated": "field"}), '{"clientid": "cut-off'],
+    ids=["resource-group-only", "no-known-fields", "cut-off-json"],
 )
-def test_sap_call_with_an_unusable_service_key_is_a_bad_request_and_never_uses_the_hosts_credentials(
-    respx_mock: respx.MockRouter,
-    aicore: MockAICore,
-    call: Callable[[str | None], object],
-    path: str,
-    body: Mapping[str, object],
-    call_service_key: str,
+def test_sap_embeddings_with_a_key_that_has_no_credentials_run_on_the_hosts_credentials_and_group(
+    respx_mock: respx.MockRouter, aicore: MockAICore, monkeypatch: pytest.MonkeyPatch, api_key: str
 ) -> None:
+    monkeypatch.setenv("AICORE_RESOURCE_GROUP", "host-group")
     aicore.token.respond(json={"access_token": "host-token", "expires_in": 43200})
-    host_route: Final = respx_mock.post(f"{aicore.deployment_url}/{path}").respond(json=dict(body))
+    host_route: Final = respx_mock.post(f"{aicore.deployment_url}/v2/embeddings").respond(json=dict(_EMBEDDINGS_BODY))
 
-    with pytest.raises(litellm.BadRequestError, match="passed as api_key"):
-        call(call_service_key)
+    _sap_embedding(api_key)
 
-    assert (aicore.token.call_count, host_route.call_count) == (0, 0)
+    sent: Final = host_route.calls.last.request.headers
+    assert (sent["Authorization"], sent["AI-Resource-Group"]) == ("Bearer host-token", "host-group")

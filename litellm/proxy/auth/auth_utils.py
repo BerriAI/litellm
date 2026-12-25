@@ -43,6 +43,7 @@ from litellm.litellm_core_utils.clientside_credential_handler import (
     clientside_credential_keys,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
@@ -54,6 +55,7 @@ from litellm.litellm_core_utils.url_utils import (
 )
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
+from litellm.llms.sap.credentials import SERVICE_KEY_FILE_FIELDS
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -960,6 +962,30 @@ def _is_credential_document(api_key: object) -> bool:
         return True
 
 
+def _decoded_credential_document(api_key: object) -> Mapping[str, object] | None:
+    if isinstance(api_key, str) and not api_key.lstrip().startswith(("{", '"')):
+        return None
+    if not isinstance(api_key, (str, bytes, bytearray)):
+        return as_str_mapping(api_key)
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(api_key))
+        return as_str_mapping(
+            _DECODED_JSON.validate_python(json.loads(decoded)) if isinstance(decoded, str) else decoded
+        )
+    except (ValueError, RecursionError):
+        return None
+
+
+def reject_credential_document_naming_server_files(api_key: object) -> None:
+    """A caller's credential document must never make the proxy read certificate or key files from its own disk."""
+    document: Final = _decoded_credential_document(api_key)
+    if document is not None and document.keys() & SERVICE_KEY_FILE_FIELDS:
+        raise ValueError(
+            "Rejected Request: an api_key credential document cannot name certificate or key files on the server. "
+            "Put the PEM inline in the document's certificate and key fields instead."
+        )
+
+
 def reject_unopted_credential_document(api_key: object, general_settings: Mapping[str, object]) -> None:
     """A fallback may use a different provider, so a model group's permission cannot authorize a document."""
     if general_settings.get("allow_client_side_credentials") is not True and _is_credential_document(api_key):
@@ -1002,6 +1028,7 @@ def _check_banned_params(
             _reject_secret_references(body)
     if "api_key" in body:
         reject_unopted_credential_document(body["api_key"], general_settings)
+        reject_credential_document_naming_server_files(body["api_key"])
     for param in banned_params:
         if param not in body:
             continue
@@ -1323,6 +1350,7 @@ def is_request_body_safe(
             )
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
+        reject_credential_document_naming_server_files(user_config_params.get("api_key"))
         _reject_user_config_secret_references(user_config_params)
     return True
 
