@@ -990,7 +990,8 @@ def _skip_below(database_url: str, first_server_version: int, setting: str) -> N
 
 
 URL_TIMEOUTS: Final = pytest.mark.parametrize(
-    ("setting", "first_server_version"), (("lock_timeout", 0), ("transaction_timeout", 170000))
+    ("setting", "first_server_version"),
+    (("lock_timeout", 0), ("transaction_timeout", 170000), ("idle_session_timeout", 140000)),
 )
 
 
@@ -1039,6 +1040,28 @@ def test_a_pooled_server_session_gets_its_timeout_back_after_the_build(
         psycopg.Connection.close(session)
 
     assert shown == ("4s",)
+
+
+def _session_settings(session: "psycopg.Connection[tuple[object, ...]]") -> list[tuple[object, ...]]:
+    return session.execute(
+        "SELECT name, setting, source FROM pg_settings "
+        "WHERE name IN ('lock_timeout', 'transaction_timeout', 'idle_session_timeout', 'search_path') ORDER BY name"
+    ).fetchall()
+
+
+@requires_db
+def test_a_build_on_a_pooled_session_with_nothing_to_lift_leaves_its_settings_untouched(
+    scratch_database: str,
+) -> None:
+    session: Final = _PooledServerSession.connect(scratch_database, autocommit=True)
+    try:
+        before: Final = _session_settings(session)
+        assert ensure_request_log_indexes(scratch_database, "public", connect=lambda _: session) is True
+        after: Final = _session_settings(session)
+    finally:
+        psycopg.Connection.close(session)
+
+    assert after == before
 
 
 @requires_db

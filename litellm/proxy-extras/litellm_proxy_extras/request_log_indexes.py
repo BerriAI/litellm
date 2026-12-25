@@ -99,10 +99,11 @@ REQUEST_LOG_INDEXES: Final = (
 )
 
 _IDENTIFIER_MAX_BYTES: Final = 63
-_TIME_LIMITS: Final = ("statement_timeout", "lock_timeout", "transaction_timeout")
+_TIME_LIMITS: Final = ("statement_timeout", "lock_timeout", "transaction_timeout", "idle_session_timeout")
 _LIFT_TIME_LIMITS_SQL: Final = (
-    "SELECT name, set_config(name, CASE name WHEN 'lock_timeout' THEN %s ELSE '0' END, false) "
-    "FROM pg_settings WHERE name = ANY(%s)"
+    "SELECT name, set_config(name, CASE name WHEN 'lock_timeout' THEN %(lock_timeout)s ELSE '0' END, false) "
+    "FROM pg_settings WHERE name = ANY(%(names)s) "
+    "AND (setting <> '0' OR (name = 'lock_timeout' AND %(lock_timeout)s <> '0'))"
 )
 _DDL_LOCK_TIMEOUT: Final = "200ms"
 _DDL_LOCK_ATTEMPTS: Final = 10
@@ -221,13 +222,17 @@ def _put_back(connection: "psycopg.Connection[tuple[object, ...]]", statements: 
 
 @contextmanager
 def lifted_time_limits(connection: "psycopg.Connection[tuple[object, ...]]", lock_timeout: str = "0") -> Iterator[None]:
-    """Lift the timeouts that would cancel an online build or end its session, whether the URL's `options`, the
-    role or the server set them, and RESET only those on exit: a pooler can hand this server session to the next
-    client, and RESET ALL would also drop the search_path Prisma set on it."""
+    """Lift the timeouts that are set and would cancel an online build or end its session, whether the URL's
+    `options`, the role or the server set them, and RESET only those on exit: a pooler can hand this server session
+    to the next client, and RESET ALL would also drop the search_path Prisma set on it. A session with none set is
+    left untouched, so a transaction pooler that sends the next statement elsewhere has nothing to strand."""
     from psycopg import sql
 
     lifted: Final = tuple(
-        str(row[0]) for row in connection.execute(_LIFT_TIME_LIMITS_SQL, (lock_timeout, list(_TIME_LIMITS))).fetchall()
+        str(row[0])
+        for row in connection.execute(
+            _LIFT_TIME_LIMITS_SQL, {"lock_timeout": lock_timeout, "names": list(_TIME_LIMITS)}
+        ).fetchall()
     )
     try:
         yield
@@ -239,8 +244,13 @@ def lifted_time_limits(connection: "psycopg.Connection[tuple[object, ...]]", loc
 def _searching(connection: "psycopg.Connection[tuple[object, ...]]", schema: str) -> Iterator[None]:
     from psycopg import sql
 
-    row: Final = connection.execute("SELECT current_setting('search_path')").fetchone()
-    previous: Final = "" if row is None else str(row[0])
+    row: Final = connection.execute(
+        "SELECT (current_schemas(false))[1] IS NOT DISTINCT FROM %s, current_setting('search_path')", (schema,)
+    ).fetchone()
+    if row is None or row[0] is True:
+        yield
+        return
+    previous: Final = str(row[1])
     connection.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
     try:
         yield

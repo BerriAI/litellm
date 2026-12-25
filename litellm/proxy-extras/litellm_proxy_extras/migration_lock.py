@@ -19,6 +19,12 @@ MIGRATION_LOCK_KEY: Final = int.from_bytes(b"llm_mig2", "big")
 PRISMA_ADVISORY_LOCK_KEY: Final = 72707369
 PRISMA_DISABLE_ADVISORY_LOCK_ENV_VAR: Final = "PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK"
 MIGRATION_SESSION_PREFIX: Final = "litellm-migrate-"
+_OUTLIVE_THE_MIGRATION_SQL: Final = (
+    "SELECT set_config(s.name, v.value, true) FROM (VALUES "
+    "('idle_in_transaction_session_timeout', '0'), ('transaction_timeout', '0'), "
+    "('tcp_keepalives_idle', '30'), ('tcp_keepalives_interval', '10'), ('tcp_keepalives_count', '3')"
+    ") AS v(name, value) JOIN pg_settings s ON s.name = v.name"
+)
 PSYCOPG_UNAVAILABLE_HINT: Final = (
     "The litellm[extra_proxy] extra provides psycopg, and PSYCOPG_IMPL=python also needs a system libpq."
 )
@@ -107,12 +113,10 @@ def _try_lock(connection: "psycopg.Connection[tuple[object, ...]]", key: int = M
 
 def _outlive_the_migration(connection: "psycopg.Connection[tuple[object, ...]]") -> None:
     """The lock transaction sits idle while Prisma deploys, so a session timeout from the URL's `options` or the
-    role would end it and drop the lock mid-migration. The settings are local to the transaction, and
-    transaction_timeout exists from Postgres 17 only."""
-    connection.execute(
-        "SELECT set_config(name, '0', true) FROM pg_settings "
-        "WHERE name IN ('idle_in_transaction_session_timeout', 'transaction_timeout')"
-    )
+    role would end it and drop the lock mid-migration. With those off, TCP keepalives are what free the lock of a
+    holder whose host died, so they probe after 30 s instead of the OS's two hours. The settings are local to the
+    transaction, and transaction_timeout exists from Postgres 17 only."""
+    connection.execute(_OUTLIVE_THE_MIGRATION_SQL)
 
 
 def _coordination_failure(database_url: str, exc: "psycopg.Error", *, connecting: bool) -> str:
