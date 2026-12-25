@@ -319,6 +319,37 @@ async def test_post_call_stream_guardrail_blocks_anthropic_messages_stream(monke
     assert delivered == []
 
 
+@pytest.mark.asyncio
+async def test_post_call_stream_guardrail_blocks_responses_api_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
+
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter_guardrail("BLOCK")])
+    request_data: Final[dict[str, object]] = {"model": "gpt-4.1-mini", "input": "hi", "metadata": {}}
+
+    async def responses_api_stream() -> AsyncGenerator[OutputTextDeltaEvent, None]:
+        for delta in ("the ze", "bra runs"):
+            yield OutputTextDeltaEvent(
+                type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+                item_id="msg_1",
+                output_index=0,
+                content_index=0,
+                delta=delta,
+            )
+
+    guarded: Final = ProxyLogging(user_api_key_cache=DualCache()).async_post_call_streaming_iterator_hook(
+        response=responses_api_stream(),
+        user_api_key_dict=UserAPIKeyAuth(request_route="/v1/responses"),
+        request_data=request_data,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await anext(guarded)
+
+    assert exc_info.value.detail["keyword"] == "zebra"
+    assert [
+        entry["guardrail_status"] for entry in request_data["metadata"]["standard_logging_guardrail_information"]
+    ] == ["guardrail_intervened"]
+
+
 def _a2a_v03_sdk_stream_event(text: str) -> object:
     from a2a.compat.v0_3 import types as a2a_v03
 
