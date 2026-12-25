@@ -6603,6 +6603,7 @@ class ProxyConfig:
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
         self._db_environment_set_aside: Mapping[str, str] = MappingProxyType({})
+        self._jwt_auth_off_by_the_file: bool = False
         self._jwt_settings_at_start: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_unresolved: frozenset[str] = frozenset()
         self._litellm_setting_defaults: Final = MappingProxyType(
@@ -8398,6 +8399,7 @@ class ProxyConfig:
                 if key in self.settings
             }
         )
+        self._jwt_auth_off_by_the_file = self.settings.get("enable_jwt_auth") is not True
         return router, router.registry().deployments(), self.settings
 
     async def _init_non_llm_configs(self, config: dict, config_file_path: str | None = None):
@@ -9744,12 +9746,12 @@ class ProxyConfig:
         """
         An upload that turns JWT auth off applies at once, one that turns it on applies when the proxy can honor it.
 
-        A proxy with JWT auth on keeps it on. One with it off turns it on only for the litellm_jwtauth
+        A proxy with JWT auth on keeps it on. One the config file turned off turns it on only for the litellm_jwtauth
         restrictions it started with, since other restrictions load at a restart.
         """
         if not self._upload_turns_jwt_auth_on(uploaded.get("enable_jwt_auth"), set_by_the_file):
             return _jwt_auth_flag(self._jwt_settings_at_start if master_key is None else uploaded)
-        if self.settings.get("enable_jwt_auth") is True or self._restricts_jwt_auth_as_at_start(uploaded):
+        if not self._jwt_auth_off_by_the_file or self._restricts_jwt_auth_as_at_start(uploaded):
             return {"enable_jwt_auth": True}
         return _EMPTY_SETTINGS_MAPPING
 
@@ -10265,6 +10267,10 @@ class ProxyConfig:
         cache_size_was_db: Final = self.settings.source("user_api_key_cache_max_size") == "db"
         previous_cleanup_schedule: Final = self._resolved_cleanup_schedule()
         previous, current = self._reload_bucket_section("general_settings", upload)
+        self._jwt_auth_off_by_the_file = self.settings.get("enable_jwt_auth") is not True and (
+            self._jwt_auth_off_by_the_file
+            or _upload_turns_jwt_auth_off("enable_jwt_auth", current.get("enable_jwt_auth"))
+        )
         (
             self.claude_code_gateway,
             self.agentcore_caller_token_runtime_arns,
