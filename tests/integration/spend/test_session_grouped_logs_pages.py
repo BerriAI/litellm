@@ -510,25 +510,6 @@ _SUB_CALL_AFTER_THE_TURN_CALLS: Final = (
 )
 
 
-@pytest.mark.parametrize("status, expected", [("failure", ("compacted-turn",)), ("success", ("tool-turn",))])
-async def test_a_status_filter_reads_the_callers_call_over_a_newer_sub_call_the_proxy_made_for_it(
-    status: str, expected: tuple[str, ...]
-) -> None:
-    async with _spend_logs_copy(*_calls(_SUB_CALL_AFTER_THE_TURN_CALLS)) as database:
-        session_page: Final = await read_session_page(
-            _ExplainedReads(database),
-            where_clause=_COPY_WINDOW,
-            params=_COPY_WINDOW_PARAMS,
-            status=status,
-            page=1,
-            page_size=10,
-            sort_desc=True,
-            session_cursor=None,
-            cap=100,
-        )
-        assert tuple(session.key for session in session_page.sessions) == expected
-
-
 async def test_a_sessions_headline_is_the_callers_call_when_a_sub_call_the_proxy_made_for_it_ran_later() -> None:
     async with _spend_logs_copy(*_calls(_SUB_CALL_AFTER_THE_TURN_CALLS)) as database:
         representatives: Final = await _fetch_session_representatives(

@@ -11,15 +11,15 @@ from typing_extensions import ReadOnly, TypedDict
 MCP_CALL_TYPES_SQL: Final = "('call_mcp_tool', 'list_mcp_tools')"
 AGENT_CALL_TYPE_SQL: Final = "'asend_message'"
 SESSION_KEY_EXPR: Final = "COALESCE(NULLIF(session_id, ''), request_id)"
-_INTERNAL_CALL_ORIGIN_SQL: Final = "metadata->>'internal_call_origin'"
-SESSION_REPRESENTATIVE_ORDER_SQL: Final = (
+_AGENT_THEN_NON_MCP_ORDER_SQL: Final = (
     f"(call_type = {AGENT_CALL_TYPE_SQL}) DESC, "
     f'CASE WHEN call_type = {AGENT_CALL_TYPE_SQL} THEN "endTime" END DESC NULLS LAST, '
-    f"call_type IN {MCP_CALL_TYPES_SQL}, COALESCE({_INTERNAL_CALL_ORIGIN_SQL}, '') <> '', "
-    '"startTime" DESC, request_id'
+    f"call_type IN {MCP_CALL_TYPES_SQL}"
 )
-_ORIGIN_ONLY_METADATA_SQL: Final = (
-    f"jsonb_build_object('internal_call_origin', {_INTERNAL_CALL_ORIGIN_SQL}) AS metadata"
+SESSION_REPRESENTATIVE_ORDER_SQL: Final = f'{_AGENT_THEN_NON_MCP_ORDER_SQL}, "startTime" DESC, request_id'
+CALLER_FIRST_SESSION_REPRESENTATIVE_ORDER_SQL: Final = (
+    f"{_AGENT_THEN_NON_MCP_ORDER_SQL}, COALESCE(metadata->>'internal_call_origin', '') <> '', "
+    '"startTime" DESC, request_id'
 )
 
 
@@ -168,9 +168,7 @@ def _sql_reader(db: _SupportsQueryRaw, where_clause: str, params: Sequence[objec
         if request.cursor
         else ""
     )
-    outcome_columns: Final = (
-        f', status, call_type, "endTime", request_id, {_ORIGIN_ONLY_METADATA_SQL}' if request.status is not None else ""
-    )
+    outcome_columns: Final = ', status, call_type, "endTime", request_id' if request.status is not None else ""
     direction: Final = "DESC" if request.sort_desc else "ASC"
     page_rows: Final = request.page_limit + 1 if request.page_limit > 0 else 0
     skip: Final = f"OFFSET {request.offset}" if page_rows and request.offset else ""

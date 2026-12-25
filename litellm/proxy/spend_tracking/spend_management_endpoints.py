@@ -65,6 +65,7 @@ from litellm.proxy.spend_tracking.experimental_cost_features import (
 )
 from litellm.proxy.spend_tracking.session_page import (
     AGENT_CALL_TYPE_SQL,
+    CALLER_FIRST_SESSION_REPRESENTATIVE_ORDER_SQL,
     MCP_CALL_TYPES_SQL,
     SESSION_KEY_EXPR,
     SESSION_REPRESENTATIVE_ORDER_SQL,
@@ -3227,7 +3228,7 @@ async def _fetch_session_representatives(
     next_param_index: int,
     session_keys: Sequence[tuple[str, str]],
 ) -> list[dict[str, object]]:  # mutable-ok: _build_ui_spend_logs_response writes session counts onto each row
-    """Fetch the final agent outcome, or newest non-MCP row, of each ``(session_key, api_key)`` session, in ``session_keys`` order."""
+    """Fetch the final agent outcome, or newest non-MCP row the caller sent, of each ``(session_key, api_key)`` session, in ``session_keys`` order."""
     # Lets Postgres use the session_id and request_id indexes.
     rep_query: Final = f"""
         SELECT * FROM (
@@ -3239,7 +3240,7 @@ async def _fetch_session_representatives(
               AND ({_SESSION_GROUP_KEY_SQL}) IN (
                   SELECT * FROM unnest(${next_param_index}::text[], ${next_param_index + 1}::text[])
               )
-            ORDER BY {_SESSION_GROUP_KEY_SQL}, {SESSION_REPRESENTATIVE_ORDER_SQL}
+            ORDER BY {_SESSION_GROUP_KEY_SQL}, {CALLER_FIRST_SESSION_REPRESENTATIVE_ORDER_SQL}
         ) AS session_representatives
     """
     rep_rows: Final[Sequence[dict[str, object]]] = await _query_spend_logs(  # mutable-ok: rows are enriched in place
