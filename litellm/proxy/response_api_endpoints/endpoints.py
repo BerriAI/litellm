@@ -162,6 +162,7 @@ router: Final = APIRouter()
 _RESPONSES_WS_CONFIG_VALUE_ADAPTER: Final[TypeAdapter[object | None]] = TypeAdapter(object | None)
 _DECODED_JSON: Final = TypeAdapter(object)
 _PROXY_SERVER_REQUEST_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_QUERY_VALUES_ADAPTER: Final[TypeAdapter[tuple[object, ...]]] = TypeAdapter(tuple[object, ...])
 _RETRIEVE_QUERY_PARAMS: Final = tuple(sorted(RETRIEVE_INCLUDE_QUERY_KEYS | RETRIEVE_STREAM_QUERY_KEYS))
 _INPUT_ITEMS_QUERY_PARAMS: Final = tuple(sorted(INPUT_ITEMS_QUERY_KEYS))
 _RETRIEVE_QUERY_OPENAPI: Final = {
@@ -262,6 +263,10 @@ _TOOL_PAYLOAD_KEYS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
 _EMPTY_TOOL_PAYLOAD: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+def _listed(value: object) -> tuple[object, ...]:
+    return _QUERY_VALUES_ADAPTER.validate_python(value) if isinstance(value, list | tuple) else (value,)
+
+
 def _extra_query_with_query_params(
     body_extra_query: object, request: Request, keys: Sequence[str]
 ) -> Mapping[str, object] | None:
@@ -270,7 +275,15 @@ def _extra_query_with_query_params(
     }
     if not query:
         return None
-    return {**(body_extra_query if isinstance(body_extra_query, dict) else {}), **query}
+    body: Final[Mapping[str, object]] = (
+        _PROXY_SERVER_REQUEST_ADAPTER.validate_python(body_extra_query) if isinstance(body_extra_query, dict) else {}
+    )
+    merged_include: Final = {
+        key: (*_listed(body[key]), *_listed(query[key]))
+        for key in ("include", "include[]")
+        if key in body and key in query
+    }
+    return {**body, **query, **merged_include}
 
 
 def _convert_tool_payload_value(key: str, value: object, *, to_chat: bool) -> object:
@@ -993,8 +1006,11 @@ async def get_response(
     data: Final[dict[str, object]] = await read_request_body(request=request)
     read_settles_billing: Final = not carries_client_side_overrides(data)
     data["response_id"] = response_id
-    retrieve_extra_query: Final = _extra_query_with_query_params(
-        data.get("extra_query"), request, _RETRIEVE_QUERY_PARAMS
+    body_extra_query: Final = data.get("extra_query")
+    retrieve_extra_query: Final = (
+        None
+        if isinstance(body_extra_query, str | list | int | float)
+        else _extra_query_with_query_params(body_extra_query, request, _RETRIEVE_QUERY_PARAMS)
     )
     if retrieve_extra_query is not None:
         data["extra_query"] = retrieve_extra_query

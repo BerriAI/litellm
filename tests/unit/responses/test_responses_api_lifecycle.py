@@ -508,6 +508,26 @@ async def test_a_retrieve_include_that_is_not_strings_answers_400_naming_include
 
 
 @pytest.mark.parametrize("sync_mode", (True, False))
+@pytest.mark.parametrize("extra_query", ("include=message.output_text.logprobs", [_LOGPROBS]))
+@pytest.mark.asyncio
+async def test_a_retrieve_extra_query_that_is_not_an_object_answers_400_or_drops_under_drop_params(
+    sync_mode: bool, extra_query: object
+) -> None:
+    with respx.mock(assert_all_called=False) as mock_router:
+        route: Final = _retrieve_route(mock_router, "openai").mock(
+            return_value=httpx.Response(200, json=_stored_response("completed"))
+        )
+        with pytest.raises(litellm.BadRequestError) as raised:
+            await _retrieve(sync_mode, extra_query=extra_query, **_retrieve_kwargs("openai"))
+        dropped: Final = await _retrieve(sync_mode, extra_query=extra_query, drop_params=True, **_retrieve_kwargs("openai"))
+
+    assert isinstance(raised.value.body, dict)
+    assert raised.value.body["param"] == "extra_query"
+    assert isinstance(dropped, ResponsesAPIResponse)
+    assert [dict(call.request.url.params) for call in route.calls] == [{}]
+
+
+@pytest.mark.parametrize("sync_mode", (True, False))
 @pytest.mark.asyncio
 async def test_a_retrieve_include_that_is_not_strings_is_dropped_when_the_call_drops_params(sync_mode: bool) -> None:
     with respx.mock() as mock_router:

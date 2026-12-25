@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from .input_items_query import InvalidInputItemsQuery, parsed_include
 
@@ -85,11 +85,26 @@ def without_retrieve_stream_defaults(
     return {key: value for key, value in deployment_params.items() if key not in RETRIEVE_STREAM_QUERY_KEYS}
 
 
-def retrieve_include_query(
-    extra_query: Mapping[str, object], include_param: Literal["include", "include[]"], drop_malformed: bool
+def retrieve_extra_query(extra_query: object, drop_malformed: bool) -> Mapping[str, object] | InvalidInputItemsQuery:
+    if extra_query is None:
+        return {}
+    try:
+        return _QUERY_ADAPTER.validate_python(extra_query)
+    except ValidationError:
+        if drop_malformed:
+            return {}
+        return InvalidInputItemsQuery("extra_query", f"Invalid 'extra_query': expected an object, got {extra_query!r}")
+
+
+def caller_include_query(extra_query: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in extra_query.items() if key in RETRIEVE_INCLUDE_QUERY_KEYS}
+
+
+def bracketed_include_query(
+    extra_query: Mapping[str, object], drop_malformed: bool
 ) -> Mapping[str, object] | InvalidInputItemsQuery:
     include: Final = parsed_include(extra_query.get("include"), extra_query.get("include[]"), (), drop_malformed)
     if isinstance(include, InvalidInputItemsQuery):
         return include
     obfuscation: Final = {key: value for key, value in extra_query.items() if key == "include_obfuscation"}
-    return {include_param: include, **obfuscation} if include else obfuscation
+    return {"include[]": include, **obfuscation} if include else obfuscation

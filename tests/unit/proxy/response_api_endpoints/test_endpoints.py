@@ -1966,6 +1966,7 @@ async def _read_through_proxy(
     query: Mapping[str, str] | tuple[tuple[str, str], ...],
     upstream: httpx.Response,
     body: Mapping[str, object] | None = None,
+    drop_params: bool = False,
 ) -> tuple[httpx.Response, tuple[httpx.Request, ...]]:
     import litellm.proxy.proxy_server as ps
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1974,7 +1975,12 @@ async def _read_through_proxy(
         model_list=[
             {
                 "model_name": "gpt-5.6",
-                "litellm_params": {"model": "openai/gpt-5.6", "api_base": _RESUMED_UPSTREAM, "api_key": "fixture-key"},
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_base": _RESUMED_UPSTREAM,
+                    "api_key": "fixture-key",
+                    **({"drop_params": True} if drop_params else {}),
+                },
                 "model_info": {"id": "deployment-read"},
             }
         ],
@@ -2087,6 +2093,11 @@ async def test_a_plain_read_through_the_proxy_still_answers_json(monkeypatch: py
             {"extra_query": {"include": ["message.output_text.logprobs"]}},
             ["message.output_text.logprobs", "message.input_image.image_url"],
         ),
+        (
+            (("include", "message.output_text.logprobs"),),
+            {"extra_query": {"include": ["web_search_call.action.sources"]}},
+            ["web_search_call.action.sources", "message.output_text.logprobs"],
+        ),
     ],
 )
 async def test_a_read_through_the_proxy_sends_include_from_any_form_as_bracketed_items(
@@ -2106,6 +2117,31 @@ async def test_a_read_through_the_proxy_sends_include_from_any_form_as_bracketed
     assert [request.url.params.multi_items() for request in upstream_requests] == [
         [("include[]", value) for value in forwarded]
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query", [(), (("include", "message.output_text.logprobs"),)])
+@pytest.mark.parametrize("drop_params, status_code, forwarded", [(False, 400, []), (True, 200, None)])
+async def test_a_read_whose_body_extra_query_is_not_an_object_is_a_400_or_dropped_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch,
+    query: tuple[tuple[str, str], ...],
+    drop_params: bool,
+    status_code: int,
+    forwarded: list[list[tuple[str, str]]] | None,
+):
+    result, upstream_requests = await _read_through_proxy(
+        monkeypatch,
+        query,
+        httpx.Response(200, json=_background_response("resp_read", "completed", 100).model_dump(mode="json")),
+        {"extra_query": "include=message.output_text.logprobs"},
+        drop_params,
+    )
+
+    assert result.status_code == status_code, result.text
+    assert ("Invalid 'extra_query'" in result.text) is (status_code == 400)
+    assert [request.url.params.multi_items() for request in upstream_requests] == (
+        [[]] if forwarded is None else forwarded
+    )
 
 
 _PUBLIC_UPSTREAM: Final = "https://public.example/v1"
@@ -2402,6 +2438,27 @@ async def test_a_body_extra_query_that_is_not_an_object_is_a_400_or_dropped_unde
     assert result.status_code == status_code, result.text
     assert ("Invalid 'extra_query'" in result.text) is (status_code == 400)
     assert [sorted(request.url.params.multi_items()) for request in upstream_requests] == forwarded
+
+
+@pytest.mark.asyncio
+async def test_a_listing_keeps_a_body_include_next_to_a_query_include_of_the_same_name(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    result, upstream_requests = await _list_items_through_proxy(
+        monkeypatch,
+        (("include", "file_search_call.results"),),
+        body={"extra_query": {"include": ["message.input_image.image_url"]}},
+    )
+
+    assert result.status_code == 200, result.text
+    assert [request.url.params.multi_items() for request in upstream_requests] == [
+        [
+            ("include[]", "message.input_image.image_url"),
+            ("include[]", "file_search_call.results"),
+            ("limit", "20"),
+            ("order", "desc"),
+        ]
+    ]
 
 
 @pytest.mark.asyncio

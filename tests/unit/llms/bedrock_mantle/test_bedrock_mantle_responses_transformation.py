@@ -2213,7 +2213,7 @@ class TestStoredResponseLifecycle:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("is_async", [False, True])
     @pytest.mark.parametrize(("model", "responses_url"), _STORED_RESPONSE_MODEL_ROUTES)
-    async def test_a_bracketed_include_reaches_mantle_as_the_signed_plain_include_it_reads(
+    async def test_a_mantle_retrieval_keeps_the_callers_include_spelling_under_a_valid_signature(
         self, model: str, responses_url: str, is_async: bool
     ):
         request: Final = await self._dispatched_request(
@@ -2226,7 +2226,7 @@ class TestStoredResponseLifecycle:
 
         assert str(request.url) == (
             f"{responses_url}/{_STORED_RESPONSE_ID}"
-            "?include=message.output_text.logprobs&include=reasoning.encrypted_content"
+            "?include%5B%5D=message.output_text.logprobs&include%5B%5D=reasoning.encrypted_content"
         )
         assert request.headers["authorization"].endswith(f"Signature={_stored_response_sigv4_signature_of(request)}")
 

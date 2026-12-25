@@ -181,8 +181,10 @@ from .input_items_query import (
 from .retrieve_stream_query import (
     InvalidRetrieveStreamQuery,
     RetrieveStreamQuery,
+    bracketed_include_query,
+    caller_include_query,
     parse_retrieve_stream_query,
-    retrieve_include_query,
+    retrieve_extra_query,
 )
 from .streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
@@ -2790,11 +2792,14 @@ def get_responses(
             _raise_unsupported_responses_operation("GET responses", custom_llm_provider, str_param(kwargs, "model"))
 
         drop_malformed: Final = drops_unsupported_params(litellm_params.drop_params)
+        caller_extra_query: Final = retrieve_extra_query(extra_query, drop_malformed)
+        if isinstance(caller_extra_query, InvalidInputItemsQuery):
+            _raise_invalid_query_param(caller_extra_query, custom_llm_provider)
         stream_query: Final = _supported_retrieve_stream_query(
             requested=_requested_retrieve_stream_query(
                 stream=stream,
                 starting_after=starting_after,
-                extra_query=extra_query,
+                extra_query=caller_extra_query,
                 custom_llm_provider=custom_llm_provider,
                 drop_malformed=drop_malformed,
             ),
@@ -2802,11 +2807,13 @@ def get_responses(
             custom_llm_provider=custom_llm_provider,
             drop_params=litellm_params.drop_params,
         )
-        include_query: Final = retrieve_include_query(
-            extra_query or {}, responses_api_provider_config.retrieve_include_query_param(), drop_malformed
+        include_query: Final = (
+            bracketed_include_query(caller_extra_query, drop_malformed)
+            if responses_api_provider_config.requires_bracketed_include()
+            else caller_include_query(caller_extra_query)
         )
         if isinstance(include_query, InvalidInputItemsQuery):
-            _raise_invalid_input_items_query(include_query, custom_llm_provider)
+            _raise_invalid_query_param(include_query, custom_llm_provider)
         litellm_metadata: Final = _STR_DICT.validate_python(kwargs.get("litellm_metadata") or {})
 
         local_vars.update(kwargs)
@@ -2863,7 +2870,7 @@ def get_responses(
         )
 
 
-def _raise_invalid_input_items_query(invalid: InvalidInputItemsQuery, custom_llm_provider: str) -> NoReturn:
+def _raise_invalid_query_param(invalid: InvalidInputItemsQuery, custom_llm_provider: str) -> NoReturn:
     raise litellm.BadRequestError(
         message=invalid.message,
         model=None,
@@ -2880,10 +2887,10 @@ def _requested_input_items_query(
 ) -> InputItemsQuery:
     called_with: Final = parse_input_items_query(arguments, DEFAULT_INPUT_ITEMS_QUERY, drop_malformed=drop_malformed)
     if isinstance(called_with, InvalidInputItemsQuery):
-        _raise_invalid_input_items_query(called_with, custom_llm_provider)
+        _raise_invalid_query_param(called_with, custom_llm_provider)
     requested: Final = parse_input_items_extra_query(extra_query, called_with, drop_malformed=drop_malformed)
     if isinstance(requested, InvalidInputItemsQuery):
-        _raise_invalid_input_items_query(requested, custom_llm_provider)
+        _raise_invalid_query_param(requested, custom_llm_provider)
     return requested
 
 

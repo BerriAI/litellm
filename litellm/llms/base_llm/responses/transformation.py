@@ -99,8 +99,13 @@ class BaseResponsesAPIConfig(ABC):
     def supports_streamed_retrieval(self) -> bool:
         return self.custom_llm_provider in (LlmProviders.OPENAI, LlmProviders.AZURE, LlmProviders.AZURE_AI)
 
-    def retrieve_include_query_param(self) -> Literal["include", "include[]"]:
-        return "include[]"
+    def requires_bracketed_include(self) -> bool:
+        return self.custom_llm_provider in (
+            LlmProviders.OPENAI,
+            LlmProviders.AZURE,
+            LlmProviders.AZURE_AI,
+            LlmProviders.VOLCENGINE,
+        )
 
     def sign_request(
         self,

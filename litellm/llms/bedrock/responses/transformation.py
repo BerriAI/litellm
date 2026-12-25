@@ -38,7 +38,7 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final
 
 import httpx
 
@@ -299,9 +299,6 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         self.fetch_image = fetch_image
         self.async_fetch_image = async_fetch_image
         self.encrypted_agent_messages = encrypted_agent_messages
-
-    def retrieve_include_query_param(self) -> Literal["include", "include[]"]:
-        return "include"
 
     @staticmethod
     def supports_model(model: str) -> bool:

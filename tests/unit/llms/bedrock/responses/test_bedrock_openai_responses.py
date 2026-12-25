@@ -825,14 +825,14 @@ class TestStoredResponseLifecycle:
         ("extra_query", "expected_query"),
         [
             ({"include": "reasoning.encrypted_content"}, "include=reasoning.encrypted_content"),
-            ({"include[]": "reasoning.encrypted_content"}, "include=reasoning.encrypted_content"),
+            ({"include[]": "reasoning.encrypted_content"}, "include%5B%5D=reasoning.encrypted_content"),
             (
                 {"include[]": ["message.output_text.logprobs"], "include": "reasoning.encrypted_content"},
-                "include=reasoning.encrypted_content&include=message.output_text.logprobs",
+                "include%5B%5D=message.output_text.logprobs&include=reasoning.encrypted_content",
             ),
         ],
     )
-    async def test_sigv4_signature_covers_the_plain_include_bedrock_reads(
+    async def test_sigv4_signature_covers_the_include_spelling_the_caller_sent(
         self, is_async: bool, extra_query: dict[str, object], expected_query: str
     ):
         request: Final = await self._dispatched_request("get_responses", is_async, api_key=None, extra_query=extra_query)
