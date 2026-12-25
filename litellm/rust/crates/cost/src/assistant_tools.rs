@@ -88,7 +88,12 @@ pub struct Defaults {
 
 pub(crate) fn price<S: RowSource>(source: &S, query: &AssistantToolsQuery) -> PriceOutcome {
     let header = &query.header;
-    if header.reported.is_some() || header.source != PriceSource::Catalog {
+    if header.reported.is_some()
+        || matches!(
+            header.source,
+            PriceSource::FlatPerToken(_) | PriceSource::PerSecond { .. }
+        )
+    {
         return Unpriced::NotPorted(Kind::AssistantTools).into();
     }
     if let Some(file_search) = query.file_search {
@@ -109,7 +114,12 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &AssistantToolsQuery) -> Pr
             .flat()
             .get(&Price::online(meter.clone(), When::default()))
     };
-    let listed = |meter: &Meter| listed_on(candidate, meter);
+    let listed = |meter: &Meter| {
+        call_row(source, header, candidate)?
+            .prices()
+            .flat()
+            .get(&Price::online(meter.clone(), When::default()))
+    };
 
     let storage = query.vector_store.map_or(Some(Usd::ZERO), |used| {
         let rate = listed(&STORAGE).unwrap_or(query.defaults.vector_store_per_gb_per_day);
@@ -134,6 +144,18 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &AssistantToolsQuery) -> Pr
     }
 }
 
+/// The row that prices the call: the deployment's own row when the host passes one, else the candidate's catalog row
+fn call_row<'a, S: RowSource>(
+    source: &'a S,
+    header: &Header,
+    candidate: &Candidate,
+) -> Option<&'a S::Row> {
+    match &header.source {
+        PriceSource::Row { row: at, .. } => source.row(at),
+        _ => source.row(&source.resolve(candidate)?),
+    }
+}
+
 /// `get_cost_for_file_search`: Azure bills the stored gigabyte days at the row's price or the default and nothing
 /// without both counts. Any other provider bills the row's flat price or the OpenAI default
 fn file_search_cost<S: RowSource>(
@@ -146,8 +168,8 @@ fn file_search_cost<S: RowSource>(
     }
     let candidate = query.header.candidates.first();
     let listed = |meter: Meter| {
-        let row = source.row(&source.resolve(candidate?)?)?;
-        row.prices()
+        call_row(source, &query.header, candidate?)?
+            .prices()
             .flat()
             .get(&Price::online(meter, When::default()))
     };
@@ -294,6 +316,40 @@ mod tests {
         #[case] query: AssistantToolsQuery,
         #[case] expected: f64,
     ) {
+        assert_eq!(total_of(price(&source(), &query)), expected);
+    }
+
+    fn on_the_deployment_row(key: &str, query: AssistantToolsQuery) -> AssistantToolsQuery {
+        let mut query = query;
+        query.header.source = PriceSource::Row {
+            row: crate::testing::row_ref(key),
+            breakdown_by_name: false,
+        };
+        query
+    }
+
+    #[rstest]
+    #[case::add_ons_at_the_deployment_prices(
+        AssistantToolsQuery {
+            vector_store: STORED,
+            computer_use: USED,
+            code_interpreter_sessions: 3,
+            ..tools(azure(), "plain")
+        },
+        19.0
+    )]
+    #[case::file_search_storage_at_the_default(
+        AssistantToolsQuery {
+            file_search: Some(FileSearch { requested: true, storage: STORED }),
+            ..tools(azure(), "plain")
+        },
+        4.0
+    )]
+    fn a_deployment_row_prices_the_call_ahead_of_the_catalog_row(
+        #[case] query: AssistantToolsQuery,
+        #[case] expected: f64,
+    ) {
+        let query = on_the_deployment_row("listed", query);
         assert_eq!(total_of(price(&source(), &query)), expected);
     }
 }

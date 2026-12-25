@@ -13,7 +13,11 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import OPENAI_FILE_SEARCH_COST_PER_1K_CALLS
 from litellm.cost.shared.image_pricing import default_image_cost_calculator
-from litellm.cost.shared.rust_routes import rust_azure_assistant_tools_cost, rust_image_tool_token_cost
+from litellm.cost.shared.rust_routes import (
+    rust_azure_assistant_tools_cost,
+    rust_file_search_cost,
+    rust_image_tool_token_cost,
+)
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.shared.web_search_requests import (
     get_anthropic_web_search_requests_from_response,
@@ -527,6 +531,15 @@ class StandardBuiltInToolCostTracking:
         # Convert model_info to dict and extract usage parameters
         model_info_dict: Final = dict(model_info) if model_info is not None else None
         storage_gb, days = StandardBuiltInToolCostTracking._extract_file_search_params(file_search_usage)
+        rust_cost: Final = rust_file_search_cost(
+            model,
+            custom_llm_provider,
+            None if storage_gb is None or days is None else (storage_gb, days),
+            model_info_dict,
+            requested=file_search_usage is not None,
+        )
+        if rust_cost is not None:
+            return rust_cost
 
         return StandardBuiltInToolCostTracking.get_cost_for_file_search(
             file_search=file_search_usage,
@@ -547,12 +560,11 @@ class StandardBuiltInToolCostTracking:
         if custom_llm_provider != "azure":
             return 0.0
 
-        if deployment_row is None:
-            rust_cost: Final = StandardBuiltInToolCostTracking._rust_azure_assistant_costs(
-                model, standard_built_in_tools_params
-            )
-            if rust_cost is not None:
-                return rust_cost
+        rust_cost: Final = StandardBuiltInToolCostTracking._rust_azure_assistant_costs(
+            model, standard_built_in_tools_params, deployment_row
+        )
+        if rust_cost is not None:
+            return rust_cost
 
         model_info: Final = deployment_row or StandardBuiltInToolCostTracking._safe_get_model_info(
             model=model, custom_llm_provider=custom_llm_provider
@@ -573,7 +585,7 @@ class StandardBuiltInToolCostTracking:
 
     @staticmethod
     def _rust_azure_assistant_costs(
-        model: str, standard_built_in_tools_params: StandardBuiltInToolsParams
+        model: str, standard_built_in_tools_params: StandardBuiltInToolsParams, deployment_row: ModelInfo | None = None
     ) -> float | None:
         """The Rust cost core's price for the add-ons. None when a count is not a plain number, which Python reads
         its own way."""
@@ -587,7 +599,13 @@ class StandardBuiltInToolCostTracking:
         sessions: Final = StandardBuiltInToolCostTracking._safe_convert_to_int(
             standard_built_in_tools_params.get("code_interpreter_sessions", None)
         )
-        return rust_azure_assistant_tools_cost(model, storage, (input_tokens or 0, output_tokens or 0), sessions or 0)
+        return rust_azure_assistant_tools_cost(
+            model,
+            storage,
+            (input_tokens or 0, output_tokens or 0),
+            sessions or 0,
+            row=None if deployment_row is None else dict(deployment_row),
+        )
 
     @staticmethod
     def _extract_file_search_params(

@@ -42,5 +42,8 @@ pub use bound::estimate_cost_bound;
 pub use calculate::calculate;
 pub use engine::price;
 pub use error::*;
-pub use per_second::{PerSecondCost, cost_per_second};
+pub use per_second::{
+    CallLength, LengthRates, PerSecondCost, cost_per_second, custom_second_cost, length_cost,
+};
 pub use rates::rates;
+pub use tokens::{FlatAmounts, FlatCounts, flat_token_cost};

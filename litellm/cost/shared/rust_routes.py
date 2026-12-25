@@ -534,30 +534,62 @@ def rust_vector_store_search_cost(model: str, custom_llm_provider: str) -> tuple
     return _split(price_query("vector_store_search", _header(model, custom_llm_provider), {}))
 
 
+def _assistant_tool_defaults() -> Mapping[str, float]:
+    return {
+        "vector_store_per_gb_per_day": AZURE_VECTOR_STORE_COST_PER_GB_PER_DAY,
+        "computer_use_input_per_1k_tokens": AZURE_COMPUTER_USE_INPUT_COST_PER_1K_TOKENS,
+        "computer_use_output_per_1k_tokens": AZURE_COMPUTER_USE_OUTPUT_COST_PER_1K_TOKENS,
+        "file_search_per_gb_per_day": AZURE_FILE_SEARCH_COST_PER_GB_PER_DAY,
+        "file_search": OPENAI_FILE_SEARCH_COST_PER_1K_CALLS,
+    }
+
+
+def _gigabyte_days(storage: tuple[float, float] | None) -> Mapping[str, float] | None:
+    return None if storage is None else {"gigabytes": storage[0], "days": storage[1]}
+
+
 def rust_azure_assistant_tools_cost(
     model: str,
     vector_store: tuple[float, float] | None,
     computer_use_tokens: tuple[int, int],
     code_interpreter_sessions: int,
+    row: Mapping[str, object] | None = None,
 ) -> float | None:
     """The cost of the Azure Assistants add-ons: stored vector store gigabyte days, computer use tokens and code
-    interpreter sessions."""
+    interpreter sessions. ``row`` is the deployment's own row, whose prices win over the cost map's."""
     receipt: Final = price_query(
         "assistant_tools",
         _header(model, "azure"),
         {
-            "vector_store": None if vector_store is None else {"gigabytes": vector_store[0], "days": vector_store[1]},
+            "vector_store": _gigabyte_days(vector_store),
             "computer_use": {"input_tokens": computer_use_tokens[0], "output_tokens": computer_use_tokens[1]},
             "code_interpreter_sessions": code_interpreter_sessions,
             "container": {"model": "azure/container", "provider": "azure"},
-            "defaults": {
-                "vector_store_per_gb_per_day": AZURE_VECTOR_STORE_COST_PER_GB_PER_DAY,
-                "computer_use_input_per_1k_tokens": AZURE_COMPUTER_USE_INPUT_COST_PER_1K_TOKENS,
-                "computer_use_output_per_1k_tokens": AZURE_COMPUTER_USE_OUTPUT_COST_PER_1K_TOKENS,
-                "file_search_per_gb_per_day": AZURE_FILE_SEARCH_COST_PER_GB_PER_DAY,
-                "file_search": OPENAI_FILE_SEARCH_COST_PER_1K_CALLS,
-            },
+            "defaults": _assistant_tool_defaults(),
         },
+        row=row,
+    )
+    return None if receipt is None else receipt.total
+
+
+def rust_file_search_cost(
+    model: str,
+    custom_llm_provider: str | None,
+    storage: tuple[float, float] | None,
+    row: Mapping[str, object] | None,
+    *,
+    requested: bool,
+) -> float | None:
+    """The cost of a response's file search: Azure's stored gigabyte days, or the flat price any other provider
+    bills. ``row`` is the row Python resolved for the call."""
+    receipt: Final = price_query(
+        "assistant_tools",
+        _header(model, custom_llm_provider or ""),
+        {
+            "file_search": {"requested": requested, "storage": _gigabyte_days(storage)},
+            "defaults": _assistant_tool_defaults(),
+        },
+        row=row if row is not None else {},
     )
     return None if receipt is None else receipt.total
 

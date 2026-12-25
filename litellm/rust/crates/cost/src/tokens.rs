@@ -8,6 +8,8 @@ mod breakdown;
 mod custom;
 mod rule;
 
+pub use custom::{FlatAmounts, FlatCounts, flat_token_cost};
+
 use crate::adjust::{Adjusted, AdjustmentKey, Discount, Margin, adjust};
 use crate::calculate;
 use crate::call::CallContext;

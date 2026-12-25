@@ -2295,6 +2295,21 @@ def billable_service_tier(requested: str | None, served: str | None) -> str | No
 def cost_per_second(
     model: str, custom_llm_provider: str | None, duration: float = 0.0, row: Mapping[str, object] | None = None
 ) -> tuple[float, float]: ...
+def cost_per_token_custom_pricing_helper(
+    prompt_tokens: float = 0,
+    completion_tokens: float = 0,
+    response_time_ms: float | None = 0.0,
+    cached_tokens: float = 0,
+    cache_creation_tokens: float = 0,
+    custom_cost_per_token: Mapping[str, float] | None = None,
+    custom_cost_per_second: float | None = None,
+) -> tuple[float, float] | None: ...
+def per_second_pricing_cost_from_info(
+    model_info: Mapping[str, object],
+    response_time_ms: float | None,
+    audio_seconds: float = 0.0,
+    bills_audio_seconds: bool = False,
+) -> tuple[float, float] | None: ...
 def budget_check_decision(check: BudgetCheck) -> JsonValue: ...
 
 @final
@@ -2972,6 +2987,8 @@ __all__ = [
     "claude_code_read_back",
     "completion",
     "cost_per_second",
+    "cost_per_token_custom_pricing_helper",
+    "per_second_pricing_cost_from_info",
     "drain_post_call_redis_batches",
     "embedding",
     "fips_build",

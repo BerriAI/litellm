@@ -201,3 +201,35 @@ class TestAzureAssistantCostTracking:
         assert StandardBuiltInToolCostTracking.get_cost_for_code_interpreter(None) == 0.0
         assert StandardBuiltInToolCostTracking.get_cost_for_computer_use(None, None) == 0.0
         assert StandardBuiltInToolCostTracking.get_cost_for_vector_store(None) == 0.0
+
+
+def test_a_deployment_row_prices_the_add_ons_and_the_file_search_ahead_of_the_defaults():
+    row = {
+        "litellm_provider": "azure",
+        "mode": "chat",
+        "input_cost_per_token": 1e-6,
+        "output_cost_per_token": 2e-6,
+        "vector_store_cost_per_gb_per_day": 0.5,
+        "code_interpreter_cost_per_session": 0.25,
+        "file_search_cost_per_gb_per_day": 0.125,
+    }
+
+    add_ons = StandardBuiltInToolCostTracking.get_cost_for_built_in_tools(
+        model="gpt-4o",
+        response_object=None,
+        custom_llm_provider="azure",
+        standard_built_in_tools_params={
+            "vector_store_usage": {"storage_gb": 2, "days": 4},
+            "code_interpreter_sessions": 2,
+        },
+        deployment_row=row,
+    )
+    file_search = StandardBuiltInToolCostTracking._handle_file_search_cost(
+        model="gpt-4o",
+        custom_llm_provider="azure",
+        standard_built_in_tools_params={"file_search": {"storage_gb": 2, "days": 4}},
+        deployment_row=row,
+    )
+
+    assert add_ons == 2 * 4 * 0.5 + 2 * 0.25
+    assert file_search == 2 * 4 * 0.125
