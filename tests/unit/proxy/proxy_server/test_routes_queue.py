@@ -175,6 +175,33 @@ def test_queued_chat_drops_proxy_control_fields_the_caller_sent(
     assert field not in forwarded["proxy_server_request"]["body"]
 
 
+@pytest.mark.parametrize(
+    ("caller_timeout", "marker"),
+    [
+        ({"timeout": 5}, "client_side_timeout"),
+        ({"request_timeout": 5}, "client_side_timeout"),
+        ({"stream_timeout": 5}, "client_side_timeout"),
+        ({"stream_ttft_timeout": 2}, "client_side_stream_ttft_timeout"),
+    ],
+    ids=["timeout", "request_timeout", "stream_timeout", "stream_ttft_timeout"],
+)
+def test_queued_chat_marks_a_timeout_the_caller_chose_the_way_chat_does(
+    client: TestClient,
+    auth_as: Callable[..., AbstractContextManager[None]],
+    patched_queue: MagicMock,
+    caller_timeout: dict[str, object],
+    marker: str,
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], **caller_timeout},
+        )
+    assert response.status_code == 200, response.text
+    forwarded: Final = patched_queue.schedule_acompletion.call_args.kwargs
+    assert forwarded[marker] is True
+
+
 @pytest.mark.parametrize("granted_on", ["metadata", "team_metadata"])
 def test_queued_chat_keeps_mock_fields_for_a_key_or_team_allowed_to_send_them(
     client: TestClient,

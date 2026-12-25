@@ -1048,6 +1048,25 @@ def strip_untrusted_root_controls(
             data.pop(field, None)
 
 
+def _caller_chose_timeout(fields: Mapping[str, object]) -> bool:
+    return any(fields.get(name) is not None for name in ("timeout", "request_timeout", "stream_timeout"))
+
+
+def _caller_chose_stream_ttft_timeout(fields: Mapping[str, object]) -> bool:
+    from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
+
+    return is_requested_stream_ttft_timeout(fields.get("stream_ttft_timeout"))
+
+
+def caller_timeout_markers(fields: Mapping[str, object]) -> Mapping[str, bool]:
+    return MappingProxyType(
+        {
+            **({"client_side_timeout": True} if _caller_chose_timeout(fields) else {}),
+            **({"client_side_stream_ttft_timeout": True} if _caller_chose_stream_ttft_timeout(fields) else {}),
+        }
+    )
+
+
 def drop_client_set_user_api_key_fields(
     fields: MutableMapping[str, object],  # mutable-ok: strips the request dict later hooks and logging share
 ) -> None:
@@ -1270,10 +1289,6 @@ async def sanitize_client_billing_fields(
     user_api_key_dict: UserAPIKeyAuth,
     pricing_rates: ReferenceRateLookup = reference_rates,
 ) -> None:
-    """Drop or convert the caller's prices and drop the billing stamps only the proxy writes.
-
-    Runs after any JSON-string metadata is parsed into a dict, so the metadata strips see it.
-    """
     if not _key_or_team_allows_client_pricing_override(user_api_key_dict):
         _strip_client_pricing_overrides(data)
     if PRICING_CURRENCY_FIELD in data:
@@ -2824,18 +2839,10 @@ class LiteLLMProxyRequestSetup:
         # so this marker (never trusted verbatim from the client; stripped above) must cover
         # every source router_rust.surface.health.RustHealthCallbacks.blocked_failure_exempt needs to
         # distinguish from a real deployment health signal.
-        if (
-            header_timeout is not None
-            or header_stream_timeout is not None
-            or request_data.get("timeout") is not None
-            or request_data.get("request_timeout") is not None
-            or request_data.get("stream_timeout") is not None
-        ):
+        if header_timeout is not None or header_stream_timeout is not None or _caller_chose_timeout(request_data):
             data["client_side_timeout"] = True
         # This marker records that the caller chose the value. Cooldown exemption also requires the router's TTFT expiry.
-        from litellm.router_rust.invoke.shaping import is_requested_stream_ttft_timeout
-
-        if is_requested_stream_ttft_timeout(request_data.get("stream_ttft_timeout")):
+        if _caller_chose_stream_ttft_timeout(request_data):
             data["client_side_stream_ttft_timeout"] = True
 
         num_retries: Final = LiteLLMProxyRequestSetup._get_num_retries_from_request(headers)
@@ -4092,7 +4099,7 @@ async def add_litellm_data_to_request(
     # metadata (sent via multipart/form-data or extra_body) wouldn't be a
     # dict yet at the earlier strip point and the isinstance(dict) guard
     # would silently skip the field.
-    await sanitize_client_billing_fields(_body, request, user_api_key_dict, pricing_rates)
+    await sanitize_client_billing_fields(data, request, user_api_key_dict, pricing_rates)
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
