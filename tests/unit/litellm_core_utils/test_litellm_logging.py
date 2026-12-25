@@ -11079,6 +11079,48 @@ def test_get_standard_logging_object_payload_preserves_absent_end_user_as_none(l
     assert payload["end_user"] is None
 
 
+@pytest.mark.parametrize(
+    ("validate_end_user_id_in_db", "metadata", "body_user", "expected_end_user"),
+    [
+        pytest.param(True, {"user_api_key_end_user_id": None}, "dropped-end-user", None, id="validated-and-dropped"),
+        pytest.param(
+            True,
+            {"user_api_key_end_user_id": "kept-end-user"},
+            "body-end-user",
+            "kept-end-user",
+            id="validated-and-kept",
+        ),
+        pytest.param(False, {}, "body-end-user", "body-end-user", id="unvalidated-body-user"),
+    ],
+)
+def test_get_standard_logging_object_payload_logs_the_end_user_the_proxy_attributed(
+    logging_obj: LitellmLogging,
+    monkeypatch: pytest.MonkeyPatch,
+    validate_end_user_id_in_db: bool,
+    metadata: dict[str, object],
+    body_user: str,
+    expected_end_user: str | None,
+) -> None:
+    monkeypatch.setattr(litellm, "validate_end_user_id_in_db", validate_end_user_id_in_db)
+    now: Final = datetime_standard_logging(2026, 1, 1)
+
+    payload: Final = get_standard_logging_object_payload(
+        kwargs={
+            "model": "gpt-4o",
+            "messages": [],
+            "litellm_params": {"metadata": metadata, "proxy_server_request": {"body": {"user": body_user}}},
+        },
+        init_response_obj={},
+        start_time=now,
+        end_time=now,
+        logging_obj=logging_obj,
+        status="success",
+    )
+
+    assert payload is not None
+    assert payload["end_user"] == expected_end_user
+
+
 # ── Azure Model Router selected-model attribution ────────────────────────────
 
 

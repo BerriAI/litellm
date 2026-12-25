@@ -308,6 +308,7 @@ def _status_within(value: object, statuses: range) -> int | None:
 
 
 _MetadataBucket = TypeVar("_MetadataBucket", bound=MutableMapping[str, object])
+_RequestBodyUser = TypeVar("_RequestBodyUser")
 
 
 @dataclass(frozen=True, slots=True)
@@ -883,6 +884,16 @@ def get_litellm_metadata_from_kwargs(kwargs: dict):
             return metadata
 
     return {}
+
+
+def attributed_end_user_id(
+    resolved_end_user_id: str | None, request_body_user: _RequestBodyUser
+) -> str | _RequestBodyUser | None:
+    if resolved_end_user_id:
+        return resolved_end_user_id
+    if litellm.validate_end_user_id_in_db:
+        return None
+    return request_body_user
 
 
 def _budget_reservation_on_auth_object(user_api_key_auth: object) -> object:

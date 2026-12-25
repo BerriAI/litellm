@@ -167,6 +167,7 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     attribute_or_none,
+    attributed_end_user_id,
     claude_subscription_covers_cost,
     claude_subscription_usage,
     decoded_json_object,
@@ -10405,9 +10406,10 @@ def get_standard_logging_object_payload(
             "claude_subscription_usage": claude_subscription_usage(subscription_details, init_response_obj),
         }
         _request_body: Final = proxy_server_request.get("body", {})
-        end_user_id: Final = clean_metadata["user_api_key_end_user_id"] or _request_body.get(
-            "user", None
-        )  # maintain backwards compatibility with old request body check
+        end_user_id: Final = attributed_end_user_id(
+            clean_metadata["user_api_key_end_user_id"],
+            _request_body.get("user", None),  # pyright: ignore[reportUnknownArgumentType]  # proxy_server_request's body is untyped
+        )
 
         if cache_hit is True or served_from_cache(init_response_obj):
             id = f"{id}_cache_hit{time.time()}"  # do not duplicate the request id

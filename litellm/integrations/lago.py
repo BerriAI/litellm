@@ -12,7 +12,14 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes, require_get, subscript
+from litellm.litellm_core_utils.core_helpers import (
+    attributed_end_user_id,
+    has_attributes,
+    require_attributes,
+    require_get,
+    str_param,
+    subscript,
+)
 from litellm.llms.custom_httpx.http_handler import (
     HTTPHandler,
     get_async_httpx_client,
@@ -90,7 +97,12 @@ class LagoLogger(CustomLogger):
 
         litellm_params: Final = require_get(kwargs.get("litellm_params", {}) or {})
         proxy_server_request: Final = require_get(litellm_params.get("proxy_server_request") or {})
-        end_user_id: Final = require_get(proxy_server_request.get("body", {})).get("user", None)
+        resolved_end_user_id: Final = str_param(
+            require_get(litellm_params.get("metadata") or {}), "user_api_key_end_user_id"
+        ) or str_param(require_get(litellm_params.get("litellm_metadata") or {}), "user_api_key_end_user_id")
+        end_user_id: Final = attributed_end_user_id(
+            resolved_end_user_id, require_get(proxy_server_request.get("body", {})).get("user", None)
+        )
         user_id: Final = require_get(subscript(litellm_params, "metadata")).get("user_api_key_user_id", None)
         team_id: Final = require_get(subscript(litellm_params, "metadata")).get("user_api_key_team_id", None)
         require_get(subscript(litellm_params, "metadata")).get("user_api_key_org_id", None)
