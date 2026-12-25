@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.container_endpoints import endpoints, ownership
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.types.containers.main import ContainerListResponse, ContainerObject
 
 PROXY_SERVER_STUB = SimpleNamespace(
@@ -214,7 +215,7 @@ def test_create_container_records_the_mapped_header_user_for_a_caller_with_no_id
 
     async def provider_create_after_pre_call_attribution(**kwargs):
         user_ids_reaching_pre_call.append(kwargs["user_api_key_dict"].user_id)
-        endpoints.LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
             proxy_server.general_settings, kwargs["user_api_key_dict"], dict(kwargs["request"].headers.items())
         )
         return _container("cntr_header_user")
