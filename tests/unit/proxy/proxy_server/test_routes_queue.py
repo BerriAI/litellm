@@ -480,6 +480,33 @@ def test_a_queued_spend_row_stores_the_trace_id_the_caller_sent(
     assert payload["session_id"] == "queue-trace-1"
 
 
+def test_a_queued_request_gives_loggers_none_of_the_trusted_callback_vars_the_caller_sent(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _queue_router(monkeypatch, default_priority=0)
+    logger: Final = _QueueRequestLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    caller_values: Final = {
+        "newrelic_api_key": "caller-newrelic-value",
+        "signoz_ingestion_endpoint": "https://collector.caller.example",
+        "signoz_ingestion_key": "caller-signoz-value",
+        "mixpanel_project_token": "caller-mixpanel-value",
+    }
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "litellm_trusted_callback_vars": caller_values,
+            },
+        )
+    assert response.status_code == 200, response.text
+    dynamic_params: Final = logger.requests.get_nowait()["standard_callback_dynamic_params"]
+    assert isinstance(dynamic_params, dict)
+    assert {key: dynamic_params.get(key) for key in caller_values} == dict.fromkeys(caller_values)
+
+
 def test_a_queued_stream_error_carries_the_call_id_in_its_header_and_body(
     client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

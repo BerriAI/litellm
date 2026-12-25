@@ -1102,7 +1102,7 @@ def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
         )
 
 
-def _strip_client_callback_credentials(
+def strip_client_callback_credentials(
     data: dict[str, object],  # mutable-ok: strips in place on the request body the pre-call pipeline threads through
 ) -> None:
     """Drop callback credentials and destinations supplied by the caller.
@@ -4078,7 +4078,7 @@ async def add_litellm_data_to_request(
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
     # so JSON-string metadata cannot smuggle callback credentials past the dict guard.
-    _strip_client_callback_credentials(data)
+    strip_client_callback_credentials(data)
 
     if not _allow_client_message_redaction_opt_out and litellm.turn_off_message_logging is True:
         _strip_client_message_redaction_opt_out(data)
