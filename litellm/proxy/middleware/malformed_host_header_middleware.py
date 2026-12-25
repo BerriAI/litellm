@@ -1,8 +1,10 @@
 from urllib.parse import SplitResult
 
+from starlette import status
 from starlette.datastructures import URL
 from starlette.responses import PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.websockets import WebSocketClose
 
 
 def _parsed_url(scope: Scope) -> SplitResult | None:
@@ -17,7 +19,10 @@ class MalformedHostHeaderMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] in ("http", "websocket") and _parsed_url(scope) is None:
+        if scope["type"] == "http" and _parsed_url(scope) is None:
             await PlainTextResponse("Invalid host header", status_code=400)(scope, receive, send)
+            return
+        if scope["type"] == "websocket" and _parsed_url(scope) is None:
+            await WebSocketClose(code=status.WS_1008_POLICY_VIOLATION)(scope, receive, send)
             return
         await self.app(scope, receive, send)

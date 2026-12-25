@@ -1,10 +1,11 @@
 from typing import Final
 
 import pytest
+from starlette import status
 from starlette.applications import Starlette
 from starlette.routing import WebSocketRoute
-from starlette.testclient import TestClient, WebSocketDenialResponse
-from starlette.websockets import WebSocket
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from litellm.proxy.middleware.malformed_host_header_middleware import MalformedHostHeaderMiddleware
 
@@ -47,12 +48,12 @@ def test_proxy_serves_a_valid_host_header(host: str) -> None:
 
 
 @pytest.mark.parametrize("host", UNPARSEABLE_HOSTS)
-def test_websocket_with_unparseable_host_is_denied_with_400(host: str) -> None:
-    with _client() as client, pytest.raises(WebSocketDenialResponse) as denial:
+def test_websocket_with_unparseable_host_is_closed_before_accept(host: str) -> None:
+    with _client() as client, pytest.raises(WebSocketDisconnect) as closed:
         with client.websocket_connect("/ws", headers={"host": host}):
             pass
 
-    assert (denial.value.status_code, denial.value.text) == (400, "Invalid host header")
+    assert closed.value.code == status.WS_1008_POLICY_VIOLATION
 
 
 def test_websocket_with_valid_host_connects() -> None:

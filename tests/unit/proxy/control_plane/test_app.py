@@ -115,6 +115,14 @@ def test_health_routes_need_no_credentials() -> None:
     assert client.get("/readyz").json() == {"status": "ok"}
 
 
+@pytest.mark.parametrize("host", ("[1:2]", "[ffff:1]"))
+@pytest.mark.parametrize("route", ("/healthz", "/api/v1/dataplanes"))
+def test_control_plane_answers_400_for_a_host_header_starlette_cannot_parse(host: str, route: str) -> None:
+    response: Final = _client().get(route, headers={"host": host})
+
+    assert (response.status_code, response.text) == (400, "Invalid host header")
+
+
 @pytest.mark.parametrize("path", ("/healthz", "/readyz"))
 def test_control_plane_beneath_ui_root_preserves_health_redirect(
     control_plane_export: Path, monkeypatch: pytest.MonkeyPatch, path: str
