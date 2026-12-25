@@ -26,6 +26,7 @@ from litellm.models.budget import BudgetLimit, LiteLLM_BudgetTable
 from litellm.models.credentials import CredentialItem
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    LitellmUserRoles,
     LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
     LiteLLM_TeamTableCachedObj,
@@ -560,12 +561,20 @@ def test_google_route_reserves_on_the_model_its_path_param_selects(monkeypatch: 
 TEAM_MODEL_BODY: Final = {"model": "team-flash", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 10}
 
 
-async def _reserve_for_team_key(router: Router, team_id: str | None) -> dict[str, object] | None:
+def _reference_hold() -> float | None:
+    return estimate_request_max_cost(
+        request_body={**TEAM_MODEL_BODY, "model": "reference-flash"},
+        route="/chat/completions",
+        llm_router=Router(model_list=[_priced_group("reference-flash", 1e-03)]),
+    )
+
+
+async def _reserve_for(router: Router, caller: UserAPIKeyAuth) -> dict[str, object] | None:
     return await reserve_budget_for_request(
         request_body=TEAM_MODEL_BODY,
         route="/chat/completions",
         llm_router=router,
-        valid_token=UserAPIKeyAuth(token=f"team-key-{team_id}", team_id=team_id, max_budget=10000, spend=0.0),
+        valid_token=caller,
         team_object=None,
         user_object=None,
         prisma_client=None,
@@ -579,27 +588,51 @@ async def _reserve_for_team_key(router: Router, team_id: str | None) -> dict[str
 async def test_team_key_holds_its_team_model_public_name_at_the_team_deployment_price(
     spend_counter_store, team_prices: tuple[float, ...]
 ) -> None:
+    expected: Final = _reference_hold()
     team_router: Final = Router(
         model_list=[_priced_group("team-flash", price, team_id="team-a") for price in team_prices]
     )
-    reference_router: Final = Router(model_list=[_priced_group("reference-flash", 1e-03)])
-    expected: Final = estimate_request_max_cost(
-        request_body={**TEAM_MODEL_BODY, "model": "reference-flash"},
-        route="/chat/completions",
-        llm_router=reference_router,
-    )
 
-    own_team: Final = await _reserve_for_team_key(team_router, "team-a")
-    other_team: Final = await _reserve_for_team_key(team_router, "team-b")
+    own_team: Final = await _reserve_for(team_router, UserAPIKeyAuth(token="own", team_id="team-a", max_budget=10000))
+    other_team: Final = await _reserve_for(team_router, UserAPIKeyAuth(token="other", team_id="team-b", max_budget=10000))
 
     assert expected is not None and own_team is not None
     assert own_team["reserved_cost"] == pytest.approx(expected)
     assert other_team is None
 
 
-@pytest.mark.parametrize(("team_id", "price_ratio"), [("team-a", 1000), ("team-b", 1), (None, 1)])
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "owning_teams", "held"),
+    [
+        (LitellmUserRoles.PROXY_ADMIN, ("team-a",), True),
+        (LitellmUserRoles.PROXY_ADMIN, ("team-a", "team-b"), False),
+        (LitellmUserRoles.INTERNAL_USER, ("team-a",), False),
+    ],
+)
+async def test_teamless_key_holds_a_team_model_public_name_only_where_routing_serves_it(
+    spend_counter_store, role: LitellmUserRoles, owning_teams: tuple[str, ...], held: bool
+) -> None:
+    expected: Final = _reference_hold()
+    router: Final = Router(model_list=[_priced_group("team-flash", 1e-03, team_id=team) for team in owning_teams])
+
+    reservation: Final = await _reserve_for(router, UserAPIKeyAuth(token="teamless", user_role=role, max_budget=10000))
+
+    assert expected is not None
+    assert (reservation["reserved_cost"] if reservation else None) == (pytest.approx(expected) if held else None)
+
+
+@pytest.mark.parametrize(
+    ("caller", "price_ratio"),
+    [
+        (UserAPIKeyAuth(team_id="team-a"), 1000),
+        (UserAPIKeyAuth(team_id="team-b"), 1),
+        (UserAPIKeyAuth(), 1),
+        (UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN), 1),
+    ],
+)
 def test_team_model_that_shares_a_global_name_holds_the_callers_own_deployment_price(
-    team_id: str | None, price_ratio: int
+    caller: UserAPIKeyAuth, price_ratio: int
 ) -> None:
     router: Final = Router(
         model_list=[_priced_group("team-flash", 1e-06), _priced_group("team-flash", 1e-03, team_id="team-a")]
@@ -609,10 +642,10 @@ def test_team_model_that_shares_a_global_name_holds_the_callers_own_deployment_p
     )
 
     reserved: Final = estimate_request_max_cost(
-        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router, team_id=team_id
+        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router, caller=caller
     )
     floor: Final = estimate_request_input_cost(
-        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router, team_id=team_id
+        request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router, caller=caller
     )
     global_floor: Final = estimate_request_input_cost(
         request_body=TEAM_MODEL_BODY, route="/chat/completions", llm_router=router

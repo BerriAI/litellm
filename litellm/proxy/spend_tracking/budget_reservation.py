@@ -97,7 +97,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
 )
 from litellm.responses.main import will_bridge_to_chat_completions
 from litellm.router import Router
-from litellm.router_api import RoutingContext
+from litellm.router_api import RouterRegistry, RoutingContext
 from litellm.rust_bridge._rust import BOUND_DEFAULT_MAX_OUTPUT_TOKENS
 from litellm.types.proxy.auth.customer_hierarchy import (
     AppDurationLimit,
@@ -327,7 +327,7 @@ async def reserve_budget_for_request(
                 sent_body=sent_body,
                 route=route,
                 llm_router=llm_router,
-                team_id=valid_token.team_id,
+                caller=valid_token,
                 raw_body=raw_body if len(sent_bodies) == 1 else None,
                 path_params=path_params,
             )
@@ -388,7 +388,7 @@ async def _estimate_hold(
     sent_body: Mapping[str, object],
     route: str,
     llm_router: Router | None,
-    team_id: str | None,
+    caller: UserAPIKeyAuth,
     raw_body: bytes | None,
     path_params: Mapping[str, object] | None,
 ) -> _HoldEstimate:
@@ -397,7 +397,7 @@ async def _estimate_hold(
         request_body=request_body,
         route=route,
         llm_router=llm_router,
-        team_id=team_id,
+        team_id=caller.team_id,
         raw_body=raw_body,
         path_params=path_params,
     )
@@ -409,7 +409,7 @@ async def _estimate_hold(
             llm_router=llm_router,
             input_token_counts=input_token_counts,
             path_params=path_params,
-            team_id=team_id,
+            caller=caller,
         ),
         input_cost=estimate_request_input_cost(
             request_body=request_body,
@@ -417,7 +417,7 @@ async def _estimate_hold(
             llm_router=llm_router,
             input_token_counts=input_token_counts,
             path_params=path_params,
-            team_id=team_id,
+            caller=caller,
         ),
     )
 
@@ -1337,9 +1337,9 @@ def estimate_request_max_cost(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None = None,
     path_params: Mapping[str, object] | None = None,
-    team_id: str | None = None,
+    caller: UserAPIKeyAuth | None = None,
 ) -> float | None:
-    return _bound(request_body, route, llm_router, input_token_counts, path_params, team_id)[0]
+    return _bound(request_body, route, llm_router, input_token_counts, path_params, caller)[0]
 
 
 def estimate_request_input_cost(
@@ -1348,7 +1348,7 @@ def estimate_request_input_cost(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None = None,
     path_params: Mapping[str, object] | None = None,
-    team_id: str | None = None,
+    caller: UserAPIKeyAuth | None = None,
 ) -> float | None:
     """Cost of the request's input tokens alone.
 
@@ -1357,7 +1357,7 @@ def estimate_request_input_cost(
     cancelled in-flight request has already incurred. A cancelled reservation is
     reconciled to this instead of being refunded to zero.
     """
-    return _bound(request_body, route, llm_router, input_token_counts, path_params, team_id)[1]
+    return _bound(request_body, route, llm_router, input_token_counts, path_params, caller)[1]
 
 
 _GroupRates = TypedDict(
@@ -1423,14 +1423,14 @@ def _bound(
     llm_router: Router | None,
     input_token_counts: Mapping[str, int | None] | None,
     path_params: Mapping[str, object] | None,
-    team_id: str | None,
+    caller: UserAPIKeyAuth | None,
 ) -> tuple[float | None, float | None]:
     """The budget hold and the input cost floor, priced by the Rust pricing core's ``bound``. Every cost shape of every
     requested model is held against and the highest wins."""
     models: Final = _get_request_models(
         request_body=request_body, route=route, llm_router=llm_router, path_params=path_params
     )
-    priced: Final = tuple(_priced_groups(models, llm_router, team_id))
+    priced: Final = tuple(_priced_groups(models, llm_router, caller))
     body: Final = _WINDOW_OBJECT.validate_python(request_body)
     per_model: Final = tuple(_model_shapes(group, llm_router) for _, group in priced)
     offsets: Final = tuple(accumulate((len(shapes.rows) for shapes in per_model), initial=0))
@@ -1448,21 +1448,36 @@ def _bound(
     return model_cost_inputs.bound(document, tuple(chain.from_iterable(shapes.rows for shapes in per_model)))
 
 
-def _priced_groups(models: Sequence[str], llm_router: Router | None, team_id: str | None) -> Iterator[tuple[str, str]]:
+def _priced_groups(
+    models: Sequence[str], llm_router: Router | None, caller: UserAPIKeyAuth | None
+) -> Iterator[tuple[str, str]]:
     """Each requested model with every router group it is priced at. A team's model is held under the internal
-    group name each of its deployments has, since routing sends the team's public name only to those deployments."""
+    group name each of its deployments has, since routing sends the team's public name, or a teamless proxy admin's
+    call to it, only to those deployments."""
     for model in models:
-        yield from ((model, group) for group in _team_model_groups(model, llm_router, team_id) or (model,))
+        yield from ((model, group) for group in _team_model_groups(model, llm_router, caller) or (model,))
 
 
-def _team_model_groups(model: str, llm_router: Router | None, team_id: str | None) -> tuple[str, ...]:
-    if llm_router is None or team_id is None:
+def _team_model_groups(model: str, llm_router: Router | None, caller: UserAPIKeyAuth | None) -> tuple[str, ...]:
+    if llm_router is None or caller is None:
         return ()
     registry: Final = llm_router.registry()
-    if (team_id, model) not in registry.index("team_model"):
+    request: Final = MappingProxyType(
+        {"metadata": MappingProxyType({"user_api_key_team_id": caller.team_id, "user_api_key_auth": caller})}
+    )
+    if not _may_route_to_team_deployments(registry, model, caller.team_id):
         return ()
-    deployments: Final = registry.deployments(model, source="all", team_id=team_id)
+    try:
+        deployments: Final = registry.deployments(model, source="for_request", request=request)
+    except litellm.BadRequestError:
+        return ()
     return tuple(dict.fromkeys(deployment["model_name"] for deployment in deployments))
+
+
+def _may_route_to_team_deployments(registry: RouterRegistry, model: str, team_id: str | None) -> bool:
+    if team_id is not None:
+        return (team_id, model) in registry.index("team_model")
+    return model not in registry.index("model_name")
 
 
 def max_cost_for_cost_info(
