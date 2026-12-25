@@ -165,11 +165,15 @@ def _url_path(path: str) -> str:
 
 
 def _percent_decodings(path: str) -> tuple[str, ...]:
-    """``path`` and each further percent-decoding of it. An upstream decodes a path it already split from the query,
-    so a decoded ``?`` or ``#`` stays in the path."""
-    return tuple(
+    """
+    ``path`` and each further percent-decoding of it. An upstream decodes a path it already split from the query,
+    so a decoded ``?`` or ``#`` stays in the path. A path that still decodes after the last round could resolve
+    anywhere on an upstream that keeps decoding, so the root path joins it and only a grant of ``/`` covers it.
+    """
+    decodings: Final = tuple(
         accumulate(range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), lambda decoded, _: unquote(decoded), initial=path)
     )
+    return decodings if unquote(decodings[-1]) == decodings[-1] else (*decodings, "/")
 
 
 def _resolved_path(path: str) -> str:
