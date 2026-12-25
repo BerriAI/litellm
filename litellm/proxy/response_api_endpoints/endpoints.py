@@ -120,6 +120,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     _UNTRUSTED_METADATA_CONTROL_FIELDS,  # pyright: ignore[reportPrivateUsage]  # the HTTP path's own strip list
     _UNTRUSTED_ROOT_CONTROL_FIELDS,  # pyright: ignore[reportPrivateUsage]  # the HTTP path's own strip list
     ROUTER_RESERVED_METADATA_FIELDS,
+    LiteLLMProxyRequestSetup,
     add_guardrails_from_policy_engine,
     client_pricing_fields_stripped_for,
     is_chat_completions_body,
@@ -2501,13 +2502,14 @@ def _responses_ws_frame_guard(
         _refuse_vector_stores_the_key_may_not_use
     ),
     turn_end_user_auth: _TurnEndUserAuth | None = None,
+    frames_name_end_user: bool = True,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
     its body. during_call runs before the frame is forwarded, since a forwarded frame cannot be recalled, and like HTTP,
     which sends the model call beside during_call, the frame carries the pre_call output and not during_call rewrites.
     A frame that names its own end user on a socket opened without one is admitted and billed as that end user, the
-    way HTTP reads ``user`` from each body."""
+    way HTTP reads ``user`` from each body, and one that names the socket's own end user gets that end user's checks."""
     metadata_key: Final = get_metadata_variable_name_from_kwargs(admitted)
     admitted_bucket: Final = admitted.get(metadata_key)
     bucket: Final = {
@@ -2583,13 +2585,14 @@ def _responses_ws_frame_guard(
             )
 
         frame_end_user: Final = None if turn_end_user_auth is None else _frame_end_user_id(selection_sources)
+        admits_frame_end_user: Final = frame_end_user is not None and (
+            frames_name_end_user or frame_end_user == user_api_key_dict.end_user_id
+        )
         try:
             turn_auth: Final = (
-                rejected_frame_auth
-                if turn_end_user_auth is None
-                or frame_end_user is None
-                or frame_end_user == user_api_key_dict.end_user_id
-                else await turn_end_user_auth(rejected_frame_auth, frame_end_user, model)
+                await turn_end_user_auth(rejected_frame_auth, frame_end_user, model)
+                if turn_end_user_auth is not None and frame_end_user is not None and admits_frame_end_user
+                else rejected_frame_auth
             )
         except Exception as e:
             refused_as: Final = rejected_frame_auth.model_copy(update={"end_user_id": frame_end_user})
@@ -2667,6 +2670,7 @@ def _turn_end_user_fields(turn_auth: UserAPIKeyAuth) -> Mapping[str, object]:
             "user_api_key_end_user_id": turn_auth.end_user_id,
             "user_api_end_user_max_budget": turn_auth.end_user_max_budget,
             "user_api_key_end_user_model_max_budget": turn_auth.end_user_model_max_budget,
+            "user_api_key_auth": LiteLLMProxyRequestSetup.auth_for_request_metadata(turn_auth),
         }
     )
 
@@ -2684,15 +2688,14 @@ _END_USER_TOKEN_FIELDS: Final = MappingProxyType(
 )
 
 
-def _frames_may_name_end_user(request: Request, user_api_key_dict: UserAPIKeyAuth, query_end_user: str | None) -> bool:
-    """HTTP keeps an end user that a header, the JWT or custom auth named over the body's ``user``, and lets a body
-    ``user`` override the query string's. A socket cannot see which of those set its end user, so it reads one as the
-    query string's only when the query names it and a virtual or master key with no JWT opened the socket"""
-    if get_end_user_id_from_request_body({}, safe_get_request_headers(request)) is not None:
-        return False
-    end_user_id: Final = user_api_key_dict.end_user_id
-    return end_user_id is None or (
-        end_user_id == query_end_user and user_api_key_dict.via_virtual_key and user_api_key_dict.jwt_claims is None
+def _frames_may_name_end_user(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
+    """Frames name the turn's end user only on a socket opened without one. A socket that opened with an end user,
+    from a header, the JWT, custom auth or ``?user=``, holds that end user's budget from its admission, so a frame
+    naming another would charge both. A header that named an end user the proxy then dropped keeps the frames from
+    naming one too, as HTTP keeps the body's ``user`` behind any header"""
+    return (
+        user_api_key_dict.end_user_id is None
+        and get_end_user_id_from_request_body({}, safe_get_request_headers(request)) is None
     )
 
 
@@ -2730,13 +2733,19 @@ async def _turn_auth_for_end_user(
     )
     if end_user_id is None:
         return user_api_key_dict
-    turn_auth, end_user_object = await lookup_end_user_and_apply_budget(
+    looked_up, end_user_object = await lookup_end_user_and_apply_budget(
         valid_token=user_api_key_dict.model_copy(update={**_END_USER_TOKEN_FIELDS, "end_user_id": end_user_id}),
         route=route,
         parent_otel_span=user_api_key_dict.parent_otel_span,
         prisma_client=prisma_client,
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
+    )
+    own_budget: Final = end_user_object.litellm_budget_table if end_user_object is not None else None
+    turn_auth: Final = (
+        looked_up
+        if looked_up.end_user_max_budget is not None or own_budget is None
+        else looked_up.model_copy(update={"end_user_max_budget": own_budget.max_budget})
     )
     settings: Final = general_settings_view()
     checks_body_end_user: Final = not is_no_auth_dev_mode(master_key, settings) and (
@@ -3186,11 +3195,8 @@ async def _responses_websocket_session(
             user_api_key_dict,
             proxy_logging_obj,
             refused_turns.add,
-            turn_end_user_auth=(
-                partial(_turn_auth_for_end_user, request)
-                if _frames_may_name_end_user(request, user_api_key_dict, websocket.query_params.get("user"))
-                else None
-            ),
+            turn_end_user_auth=partial(_turn_auth_for_end_user, request),
+            frames_name_end_user=_frames_may_name_end_user(request, user_api_key_dict),
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
         **_routing_hints_from_first_ws_frame(first_message),
