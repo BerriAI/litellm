@@ -785,9 +785,13 @@ def previous_response_not_found(
 
 
 def _previous_response_refused(
-    client_response_ids: tuple[str, ...], message: str, model: str, provider: str | None
+    client_response_ids: tuple[str, ...],
+    message: str,
+    model: str,
+    provider: str | None,
+    refusal: type[UnresolvablePreviousResponseError] | None = None,
 ) -> UnresolvablePreviousResponseError:
-    return previous_response_refusal(client_response_ids)(
+    return (refusal or previous_response_refusal(client_response_ids))(
         message=message,
         model=model,
         llm_provider=provider,
@@ -1574,7 +1578,9 @@ def _cut_file_history_error(
         "from here, starting from its first user message, or ask the proxy admin to raise "
         "MAX_STRING_LENGTH_PROMPT_IN_DB so new turns store their files whole."
     )
-    return _previous_response_refused(client_response_ids, message, model, provider)
+    return _previous_response_refused(
+        client_response_ids, message, model, provider, refusal=UnresolvablePreviousResponseError
+    )
 
 
 _CUT_MEDIA_CAPABILITIES: Final = MappingProxyType(

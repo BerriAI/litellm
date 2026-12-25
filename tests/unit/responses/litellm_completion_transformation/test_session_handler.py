@@ -3332,6 +3332,54 @@ async def test_previous_response_refuses_a_cut_file_or_image_on_any_bedrock_conv
     assert bedrock.called is not refused
 
 
+async def test_previous_response_refused_for_a_cut_file_falls_back_to_a_model_that_never_reads_files(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _register_media_reader(monkeypatch)
+    _register_model(
+        monkeypatch,
+        "deepseek/qa-text-only",
+        supports_vision=False,
+        supports_pdf_input=False,
+        supports_audio_input=False,
+    )
+    response_id: Final = _gemini_response_id("chatcmpl-notes-turn")
+    turn_input: Final = _notes_turn({"type": "input_file", "filename": "notes.txt", "file_data": _NOTES_DATA_URL})
+    stored: Final = _StoredSpendLogs((_turn_stored_through_spend_logs(response_id, turn_input),))
+    deepseek_answer: Final = {
+        "id": "chatcmpl-fallback",
+        "object": "chat.completion",
+        "created": 1798000000,
+        "model": "qa-text-only",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Friday."}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10},
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "reader", "litellm_params": {"model": _MEDIA_READER, "api_key": "test-gemini-key"}},
+            {
+                "model_name": "text-only",
+                "litellm_params": {"model": "deepseek/qa-text-only", "api_key": "test-deepseek-key"},
+            },
+        ],
+        fallbacks=[{"reader": ["text-only"]}],
+        num_retries=0,
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)), respx.mock:
+        reader: Final = respx.post(url__regex=_ANY_GEMINI_MODEL_URL).mock(return_value=_gemini_answer())
+        text_only: Final = respx.post(url__regex=r"https://api\.deepseek\.com/.*chat/completions").mock(
+            return_value=httpx.Response(200, json=deepseek_answer)
+        )
+        response: Final = await router.aresponses(
+            model="reader", input="Which day was that again?", previous_response_id=response_id
+        )
+
+    assert response.output_text == "Friday."
+    assert text_only.called and not reader.called
+
+
 _TOKYO_REPLY: Final = [{"role": "assistant", "content": "Day 1: Asakusa."}]
 _CODE_WORD_QUESTION: Final = [{"role": "user", "content": "What is my code word?"}]
 _FEW_SHOT_INPUT: Final = [{"role": "user", "content": "Plan a Tokyo trip."}, *_TOKYO_REPLY, *_CODE_WORD_QUESTION]
