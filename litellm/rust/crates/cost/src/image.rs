@@ -71,6 +71,10 @@ pub struct ImageQuery {
     /// every other price
     #[cfg_attr(feature = "serde", serde(default))]
     pub billable_units: Option<f64>,
+    /// OpenAI and Azure: the deployment's own row prices tokens and no image unit, so the usage is billed whatever
+    /// the model is named
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub token_priced_row: bool,
     /// The response carries `svg_usage`, the tokens a second model spent authoring an SVG
     #[cfg_attr(feature = "serde", serde(default))]
     pub svg_authoring: bool,
@@ -280,6 +284,8 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
     });
     let rule = if query.first_listed_unit {
         Rule::FirstListedUnit
+    } else if query.token_priced_row {
+        Rule::TokensOnly
     } else {
         rule(&query.header)
     };
@@ -626,6 +632,7 @@ mod tests {
             edit: false,
             reports_billable_units: false,
             billable_units: None,
+            token_priced_row: false,
             svg_authoring: false,
             first_listed_unit: false,
             flat_price_per_image: false,
@@ -653,6 +660,7 @@ mod tests {
             edit: false,
             reports_billable_units: false,
             billable_units: None,
+            token_priced_row: false,
             svg_authoring: false,
             first_listed_unit: false,
             flat_price_per_image: false,
@@ -919,6 +927,10 @@ mod tests {
     #[case::vertex_ai_in_a_region_per_image_stays_in_python(
         in_region(ImageQuery { tokens: None, ..with_usage(Provider::VertexAi, "flux", usage(10, 20)) }),
         None
+    )]
+    #[case::a_token_priced_row_bills_usage_under_any_model_name(
+        ImageQuery { token_priced_row: true, ..with_usage(other("openai"), "dall-e-9", usage(10, 20)) },
+        Some(10.0 * 1.0 + 20.0 * 2.0)
     )]
     #[case::svg_authoring_stays_in_python(
         ImageQuery { svg_authoring: true, ..with_usage(other("openai"), "gpt-image-9", usage(10, 20)) },

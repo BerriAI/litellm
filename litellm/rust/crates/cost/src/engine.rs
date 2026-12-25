@@ -206,6 +206,7 @@ mod parity {
                 steps: case["steps"].as_u64(),
                 reports_billable_units: case["reports_billable_units"] == true,
                 billable_units: None,
+                token_priced_row: false,
                 ratio: case["ratio"].as_str().map(Into::into),
                 requested_size: case["requested_size"]
                     .as_str()

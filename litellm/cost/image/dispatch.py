@@ -70,26 +70,29 @@ def _openai_image_cost_from_usage(
         custom_llm_provider=custom_llm_provider,
         model_info=pricing,
     )
-    if "gpt-image" in model.lower() or (
-        _deployment_prices_image_from_usage(pricing, image_response) and bill_usage() > 0
-    ):
-        rust_cost: Final = (
-            _rust_first_token_image_cost(
-                model,
-                custom_llm_provider,
-                image_response,
-                pricing,
-                report_token_cost,
-                infer_full_cache_split=True,
-                reports_on_model_row=False,
-            )
-            if image_response.svg_usage is None and attribute_or_none(image_response.usage, "input_tokens") is not None
-            else None
-        )
-        if rust_cost is not None:
-            return rust_cost
-        return bill_usage(report_token_cost=report_token_cost)
-    return None
+    names_gpt_image: Final = "gpt-image" in model.lower()
+    rust_reads_usage: Final = (
+        image_response.svg_usage is None and attribute_or_none(image_response.usage, "input_tokens") is not None
+    )
+    bill_in_rust: Final = partial(
+        _rust_first_token_image_cost,
+        model,
+        custom_llm_provider,
+        image_response,
+        pricing,
+        infer_full_cache_split=True,
+        reports_on_model_row=False,
+        token_priced_row=not names_gpt_image,
+    )
+    if names_gpt_image:
+        rust_cost: Final = bill_in_rust(report_token_cost) if rust_reads_usage else None
+        return bill_usage(report_token_cost=report_token_cost) if rust_cost is None else rust_cost
+    if not _deployment_prices_image_from_usage(pricing, image_response):
+        return None
+    own_row_cost: Final = bill_in_rust(None) if rust_reads_usage else None
+    if own_row_cost is None:
+        return bill_usage(report_token_cost=report_token_cost) if bill_usage() > 0 else None
+    return bill_in_rust(report_token_cost) if own_row_cost > 0 else None
 
 
 _IMAGE_SIZE_PATTERN: Final = re.compile(r"\d+(?:x|-x-|\*)\d+")
@@ -483,6 +486,7 @@ def _rust_token_image_cost(
     vertex_location: str | None = None,
     service_tier: str | None = None,
     per_image_uplift: float = 1.0,
+    token_priced_row: bool = False,
 ) -> float | None:
     """The Rust cost core's price for a call billed on the tokens its response reports, else on each returned image,
     or on the ``images`` the request asked for where the provider bills those. ``flat`` leaves the tokens out.
@@ -507,6 +511,7 @@ def _rust_token_image_cost(
             "returned_images": len(image_response.data or ()),
             **({} if usage is None else {"tokens": {"usage": billed_usage(usage), "itemized": True}}),
             **({} if images is None else {"images": images}),
+            "token_priced_row": token_priced_row,
         },
         row,
         service_tier=service_tier,
@@ -563,6 +568,7 @@ def _rust_first_token_image_cost(
     bills_search_grounding: bool = False,
     vertex_location: str | None = None,
     service_tier: str | None = None,
+    token_priced_row: bool = False,
 ) -> float | None:
     """The Rust cost core's price for a token-billed image call, on the Vertex AI location and service tier it ran
     on."""
@@ -581,6 +587,7 @@ def _rust_first_token_image_cost(
         bills_search_grounding=bills_search_grounding,
         vertex_location=vertex_location,
         service_tier=service_tier,
+        token_priced_row=token_priced_row,
     )
 
 
