@@ -1558,6 +1558,24 @@ class TestARenewalStoppedMidSave:
 
         assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
 
+    def test_a_keychain_that_stops_answering_during_the_refresh_leaves_the_renewal_in_the_token_file(
+        self, isolated_home, install_fake_keyring
+    ):
+        """The pre-flight runs before the refresh request, and the proxy has spent the old refresh token by the
+        time the renewed pair comes back, so a staged write that never returns would cost the login."""
+        answering = install_fake_keyring(_DeleteThenAddKeyringModule())
+        save_cli_token(_about_to_expire(), vault=KeyringVault())
+        vault = KeyringVault(preflight_timeout_seconds=0.2)
+        vault.prepare_write()
+        blocking = install_fake_keyring(_NeverAnsweringKeyringModule())
+        blocking.entries = answering.entries
+
+        _answered_within(5, lambda: save_cli_token(_renewed(), vault=vault, renewal=True))
+        install_fake_keyring(answering)
+        record = load_cli_token(vault=KeyringVault())
+
+        assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
+
     def test_a_renewal_prepared_before_the_refresh_keeps_the_renewed_login_from_its_second_keychain_write(
         self, isolated_home, install_fake_keyring
     ):
