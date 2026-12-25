@@ -225,6 +225,59 @@ pub(crate) fn routing_group_has_alternatives(
     })
 }
 
+/// Distinct peer deployment IDs (excluding `deployment.id`) that could take `deployment`'s place
+/// for this call: peers in its own model group (or `fallback_candidates` when the group is
+/// absent), routing-group peers, and team-model siblings.
+pub(crate) fn alternative_peer_ids(
+    registry: &Registry,
+    deployment: &Deployment,
+    fallback_candidates: Option<&[Arc<Deployment>]>,
+    requested_group: Option<&str>,
+    routing_group_candidates: Option<&[Arc<Deployment>]>,
+    batch_call: bool,
+) -> Vec<String> {
+    let mut peers: Vec<String> = Vec::new();
+    let mut push_from = |slice: &[Arc<Deployment>]| {
+        for peer in slice {
+            if peer.id != deployment.id
+                && !peer.model_info.blocked
+                && deployment.shares_calls_with(peer, batch_call)
+                && !peers.iter().any(|existing| existing == &peer.id)
+            {
+                peers.push(peer.id.clone());
+            }
+        }
+    };
+
+    if let Some(group) = registry.group(&deployment.model_name) {
+        push_from(&group);
+    } else if let Some(cands) = fallback_candidates {
+        push_from(cands);
+    }
+
+    if let Some(cands) = routing_group_candidates {
+        push_from(cands);
+    } else if let Some(req_group) = requested_group {
+        let resolved = registry.alias_of(req_group).unwrap_or(req_group);
+        if let Some(rg) = registry.routing_group_named(resolved) {
+            for member in &rg.models {
+                if let Some(members) = registry.core_deployments_named(member) {
+                    push_from(&members);
+                }
+            }
+        }
+    }
+
+    let info = &deployment.model_info;
+    if let (Some(team_id), Some(public_name)) = (&info.team_id, &info.team_public_model_name)
+        && let Some(siblings) = registry.team_named(team_id, public_name)
+    {
+        push_from(&siblings);
+    }
+
+    peers
+}
+
 /// How a failure cools its deployment down. [`cooldown_rule`] decides it from the settings, the
 /// deployment, its group's shape and the failure alone, and [`Health`] then evaluates it against
 /// the cache.
@@ -251,7 +304,12 @@ impl CooldownRule {
     /// `_should_cooldown_deployment` without an `allowed_fails`: a 429 with other deployments
     /// to serve the group, a status no retry clears, or a minute that mostly failed. A group's
     /// only deployment needs a busy minute in which every request failed.
-    fn ratio_cools(status: u16, single_deployment: bool, outcomes: Outcomes) -> bool {
+    fn ratio_cools(
+        status: u16,
+        single_deployment: bool,
+        last_available: bool,
+        outcomes: Outcomes,
+    ) -> bool {
         let Outcomes { successes, fails } = outcomes;
         let total = successes + fails;
         let percent_fails = if total > 0 {
@@ -263,7 +321,7 @@ impl CooldownRule {
             || (percent_fails == 1.0 && total >= SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD)
             || (percent_fails > FAILURE_THRESHOLD_PERCENT
                 && total >= FAILURE_THRESHOLD_MINIMUM_REQUESTS
-                && !single_deployment)
+                && !last_available)
             || !should_retry_status(status)
     }
 }
@@ -515,6 +573,56 @@ impl<'a, C: RouterCache> Health<'a, C> {
             .unwrap_or(settings.cooldown_time)
     }
 
+    /// Returns true if at least one peer in `alternative_peers` is not currently cooled down
+    /// (and, when this deployment is still answering requests, is not an all-failing peer whose
+    /// cooldown just expired).
+    async fn has_available_alternative(
+        &self,
+        alternative_peers: &[String],
+        batch_call: bool,
+        current_outcomes: Outcomes,
+    ) -> Result<bool, Error> {
+        if alternative_peers.is_empty() {
+            return Ok(false);
+        }
+        let cooled_flags: Vec<bool> = if batch_call {
+            let mut keys = Vec::with_capacity(alternative_peers.len() * 2);
+            for id in alternative_peers {
+                keys.push(id.clone());
+                keys.push(batch_cooldown_id(id));
+            }
+            let values = self.cache.get_cooldowns(&keys).await?;
+            let mut flags = Vec::with_capacity(alternative_peers.len());
+            let mut iter = values.into_iter();
+            while let (Some(base), Some(batch)) = (iter.next(), iter.next()) {
+                flags.push(base.is_some() || batch.is_some());
+            }
+            flags
+        } else {
+            self.cache
+                .get_cooldowns(alternative_peers)
+                .await?
+                .into_iter()
+                .map(|v| v.is_some())
+                .collect()
+        };
+        for (peer_id, is_cooled) in alternative_peers.iter().zip(cooled_flags) {
+            if is_cooled {
+                continue;
+            }
+            if current_outcomes.successes > 0 {
+                let peer_outcomes = self.outcomes_this_minute(peer_id).await?;
+                if peer_outcomes.successes == 0
+                    && peer_outcomes.fails >= FAILURE_THRESHOLD_MINIMUM_REQUESTS
+                {
+                    continue;
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Record a failed attempt and cool the deployment down when the rules say so. Returns the
     /// cooldown applied, if any.
     pub async fn record_failure(
@@ -525,13 +633,46 @@ impl<'a, C: RouterCache> Health<'a, C> {
         call_cooldown: Option<f64>,
         failure: &AttemptError,
     ) -> Result<Option<Duration>, Error> {
+        self.record_failure_with_alternatives(
+            settings,
+            deployment,
+            shape,
+            call_cooldown,
+            failure,
+            &[],
+            false,
+        )
+        .await
+    }
+
+    /// Like [`Health::record_failure`], also checking `alternative_peers` so default overload
+    /// cooldowns do not take out the last available deployment.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_failure_with_alternatives(
+        &self,
+        settings: &Settings,
+        deployment: &Deployment,
+        shape: GroupShape,
+        call_cooldown: Option<f64>,
+        failure: &AttemptError,
+        alternative_peers: &[String],
+        batch_call: bool,
+    ) -> Result<Option<Duration>, Error> {
         if failure.outside_deployment {
             return Ok(None);
         }
         self.count_failure(&deployment.id).await?;
         let cooldown = Self::cooldown_for_call(settings, deployment, call_cooldown, failure);
-        self.cool_down_after(settings, deployment, shape, failure, cooldown)
-            .await
+        self.cool_down_after_with_alternatives(
+            settings,
+            deployment,
+            shape,
+            failure,
+            cooldown,
+            alternative_peers,
+            batch_call,
+        )
+        .await
     }
 
     /// `set_cooldown_deployments` for a failure already counted: cool the deployment down for
@@ -544,6 +685,31 @@ impl<'a, C: RouterCache> Health<'a, C> {
         failure: &AttemptError,
         cooldown: Duration,
     ) -> Result<Option<Duration>, Error> {
+        self.cool_down_after_with_alternatives(
+            settings,
+            deployment,
+            shape,
+            failure,
+            cooldown,
+            &[],
+            false,
+        )
+        .await
+    }
+
+    /// Like [`Health::cool_down_after`], skipping default overload cooldowns when none of
+    /// `alternative_peers` are currently available.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cool_down_after_with_alternatives(
+        &self,
+        settings: &Settings,
+        deployment: &Deployment,
+        shape: GroupShape,
+        failure: &AttemptError,
+        cooldown: Duration,
+        alternative_peers: &[String],
+        batch_call: bool,
+    ) -> Result<Option<Duration>, Error> {
         let cools = match cooldown_rule(settings, deployment, shape, failure, cooldown) {
             CooldownRule::Never => false,
             CooldownRule::Ratio {
@@ -551,7 +717,12 @@ impl<'a, C: RouterCache> Health<'a, C> {
                 single_deployment,
             } => {
                 let outcomes = self.outcomes_this_minute(&deployment.id).await?;
-                CooldownRule::ratio_cools(status, single_deployment, outcomes)
+                let last_available = single_deployment
+                    || (!alternative_peers.is_empty()
+                        && !self
+                            .has_available_alternative(alternative_peers, batch_call, outcomes)
+                            .await?);
+                CooldownRule::ratio_cools(status, single_deployment, last_available, outcomes)
             }
             // `should_cooldown_based_on_allowed_fails_policy`: count this failure, then compare.
             CooldownRule::Counter {
@@ -1172,7 +1343,7 @@ mod tests {
     ) {
         let outcomes = Outcomes { successes, fails };
         assert_eq!(
-            CooldownRule::ratio_cools(status, single_deployment, outcomes),
+            CooldownRule::ratio_cools(status, single_deployment, single_deployment, outcomes),
             cools
         );
     }

@@ -562,6 +562,59 @@ def _has_fallback_group(ctx: "RoutingContext", requested_model_group: str | None
     return bool(fallback_group)
 
 
+_MODEL_INFO_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+
+
+def _peer_deployment_ids(
+    model_group: Sequence[Mapping[str, object]] | None,
+    deployment: str,
+) -> tuple[str, ...]:
+    if model_group is None:
+        return ()
+    peer_ids: list[str] = []  # mutable-ok: collected locally into a tuple
+    for entry in model_group:
+        try:
+            model_info = _MODEL_INFO_ADAPTER.validate_python(entry.get("model_info"))
+        except ValidationError:
+            continue
+        peer_id = model_info.get("id")
+        if isinstance(peer_id, str) and peer_id != deployment and peer_id not in peer_ids:
+            peer_ids.append(peer_id)
+    return tuple(peer_ids)
+
+
+def _has_available_alternative_deployment(
+    ctx: "RoutingContext",
+    deployment: str,
+    model_group: Sequence[Mapping[str, object]] | None,
+    requested_model_group: str | None,
+    current_successes: int,
+) -> bool:
+    peer_ids: Final = _peer_deployment_ids(model_group=model_group, deployment=deployment)
+    if not peer_ids:
+        return True
+    active_cooldowns: Final = {
+        cooled_id
+        for cooled_id, _ in ctx.health().cooldowns.get_active_cooldowns(
+            model_ids=peer_ids,
+            parent_otel_span=None,
+        )
+    }
+    for peer_id in peer_ids:
+        if peer_id in active_cooldowns:
+            continue
+        if current_successes > 0:
+            peer_successes = get_deployment_successes_for_current_minute(ctx=ctx, deployment_id=peer_id)
+            peer_fails = get_deployment_failures_for_current_minute(ctx=ctx, deployment_id=peer_id)
+            if peer_successes == 0 and peer_fails >= DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS:
+                continue
+        return True
+    return bool(
+        ctx.registry().resolve(requested_model_group, kind="routing_group_alternatives")
+        or ctx.registry().resolve(deployment, kind="team_model_alternatives")
+    )
+
+
 def _should_cooldown_deployment(
     ctx: "RoutingContext",
     deployment: str,
@@ -636,6 +689,17 @@ def _should_cooldown_deployment(
             num_fails_this_minute,
         )
 
+        is_last_available_deployment: Final = (
+            is_single_deployment_model_group
+            or not _has_available_alternative_deployment(
+                ctx=ctx,
+                deployment=deployment,
+                model_group=model_group,
+                requested_model_group=requested_model_group,
+                current_successes=num_successes_this_minute,
+            )
+        )
+
         if exception_status_int == 429 and not is_single_deployment_model_group:
             return True
         elif percent_fails == 1.0 and total_requests_this_minute >= SINGLE_DEPLOYMENT_TRAFFIC_FAILURE_THRESHOLD:
@@ -644,7 +708,7 @@ def _should_cooldown_deployment(
         elif (
             percent_fails > DEFAULT_FAILURE_THRESHOLD_PERCENT
             and total_requests_this_minute >= DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
-            and not is_single_deployment_model_group  # by default we should avoid cooldowns on single deployment model groups
+            and not is_last_available_deployment  # by default we should avoid cooldowns on the last available deployment
         ):
             # Only apply error rate cooldown when we have enough requests to make the percentage meaningful
             return True

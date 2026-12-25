@@ -159,7 +159,10 @@ pub use crate::{
     settings::Settings,
 };
 use crate::{
-    health::{GroupShape, routing_group_has_alternatives, team_model_has_alternatives},
+    health::{
+        GroupShape, alternative_peer_ids, routing_group_has_alternatives,
+        team_model_has_alternatives,
+    },
     select::SelectInputs,
 };
 
@@ -381,8 +384,28 @@ impl Core {
                 })
                 && !team_model_has_alternatives(&snapshot.registry, &deployment, batch_call)
         });
+        let alternative_peers = if shape.single_deployment {
+            Vec::new()
+        } else {
+            alternative_peer_ids(
+                &snapshot.registry,
+                &deployment,
+                None,
+                report.requested_group.as_deref(),
+                None,
+                report.batch_api,
+            )
+        };
         health
-            .cool_down_after(&snapshot.settings, &deployment, shape, failure, cooldown)
+            .cool_down_after_with_alternatives(
+                &snapshot.settings,
+                &deployment,
+                shape,
+                failure,
+                cooldown,
+                &alternative_peers,
+                report.batch_api,
+            )
             .await
     }
 }

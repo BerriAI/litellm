@@ -15,7 +15,7 @@ use crate::{
     config::Op,
     error::{AttemptError, Error, FailureKind, RaisedBy},
     fallback::{FallbackKeys, FallbackTarget, Fallbacks, fallback_lookup_groups},
-    health::{GroupShape, should_retry_status, team_model_has_alternatives},
+    health::{GroupShape, alternative_peer_ids, should_retry_status, team_model_has_alternatives},
     health_routing::WhenAllUnhealthy,
     host::{
         Attempt, Blocked, PickError, RetryCause, RouterEvent, RouterHost, RouterRequest, Served,
@@ -2118,15 +2118,31 @@ impl<H: RouterHost> Call<'_, H> {
                 // (`team_model_alternatives`).
                 && !team_model_has_alternatives(&snapshot.registry, deployment, batch_call)
         });
+        let alternative_peers = if shape.single_deployment {
+            Vec::new()
+        } else {
+            let rg_cands =
+                (candidates.kind == ResolveKind::RoutingGroup).then_some(candidates.all.as_slice());
+            alternative_peer_ids(
+                &snapshot.registry,
+                deployment,
+                Some(&candidates.all),
+                Some(candidates.model_group.as_str()),
+                rg_cands,
+                batch_call,
+            )
+        };
         self.count_failed_request(deployment, failure).await;
         match self
             .health()
-            .record_failure(
+            .record_failure_with_alternatives(
                 &snapshot.settings,
                 deployment,
                 shape,
                 request.cooldown_time,
                 failure,
+                &alternative_peers,
+                batch_call,
             )
             .await
         {
