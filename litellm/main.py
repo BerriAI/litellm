@@ -224,12 +224,14 @@ from litellm.types.completion import (
 )
 from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
-    PROMPT_TEMPLATE_APPLIED,
+    PROMPT_MANAGEMENT_APPLIED_FIELD,
     ControlOptions,
+    PromptTemplateRendered,
     RetryStrategy,
     params_the_prompt_hook_changed,
     prompt_management_applied,
     prompt_template_applied,
+    prompt_template_rendered_by,
 )
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.router import ForwardedClientHeaders, GenericLiteLLMParams, validate_litellm_params_strictly
@@ -915,6 +917,7 @@ async def acompletion(
 
     prompt_id: Final = cast(str | None, kwargs.get("prompt_id", None))  # cast-ok: read from untyped kwargs
     model_routes_through_a_prompt_manager: Final = routes_through_a_prompt_manager(model)
+    prompt_integration: Final = model.split("/", 1)[0]
     each_fallback_applies_its_own_prompt: Final = fallbacks is not None and not model_routes_through_a_prompt_manager
     prompt_management_logger: Final = (
         litellm_logging_obj.get_custom_logger_for_prompt_management(
@@ -924,6 +927,7 @@ async def acompletion(
             prompt_id=prompt_id,
             dynamic_callback_params=litellm_logging_obj.standard_callback_dynamic_params,
             template_applied=prompt_template_applied(caller_kwargs),
+            template_rendered_by=prompt_template_rendered_by(caller_kwargs),
         )
         if isinstance(litellm_logging_obj, LiteLLMLoggingObj)
         and not each_fallback_applies_its_own_prompt
@@ -977,7 +981,7 @@ async def acompletion(
         if prompt_hook_result is not None
         and not model_routes_through_a_prompt_manager
         and (prompt_hook_result[0] != model or prompt_template_rendered)
-        else PROMPT_TEMPLATE_APPLIED
+        else MappingProxyType({PROMPT_MANAGEMENT_APPLIED_FIELD: PromptTemplateRendered(prompt_integration)})
         if prompt_template_rendered
         else MappingProxyType({})
     )
@@ -1076,7 +1080,9 @@ async def acompletion(
             **completion_kwargs,
             kwargs={**caller_kwargs, "fallbacks": fallbacks},
             applied_prompt_template=AppliedPromptTemplate(
-                caller_messages=messages_before_the_prompt_hook, settings=prompt_overrides
+                rendered_by=prompt_integration,
+                caller_messages=messages_before_the_prompt_hook,
+                settings=prompt_overrides,
             )
             if prompt_template_rendered
             else None,
@@ -5194,6 +5200,7 @@ def completion(
         else None
     )
     messages_before_the_prompt_hook: Final = tuple(messages) if prompt_hook_logging_obj is not None else ()
+    prompt_integration: Final = model.split("/", 1)[0]
     prompt_hook_result: Final = (
         None
         if prompt_hook_logging_obj is None
@@ -5207,6 +5214,7 @@ def completion(
             prompt_version=cast(int | None, kwargs.get("prompt_version", None)),  # cast-ok: read from untyped kwargs
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
+            template_rendered_by=prompt_template_rendered_by(routing_kwargs),
         )
     )
     if prompt_hook_result is not None:
@@ -5215,7 +5223,7 @@ def completion(
         args if prompt_hook_result is None else {**args, "model": model, "messages": messages}
     )
     applied_prompt_template: Final = (
-        AppliedPromptTemplate(caller_messages=messages_before_the_prompt_hook)
+        AppliedPromptTemplate(rendered_by=prompt_integration, caller_messages=messages_before_the_prompt_hook)
         if prompt_hook_result is not None
         and (
             tuple(messages) != messages_before_the_prompt_hook

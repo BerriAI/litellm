@@ -549,6 +549,14 @@ _ORIGINAL_RESPONSE_READER_CALLBACK_NAMES: Final = frozenset({"athina", "sentry",
 _FIRST_PARTY_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
 
 
+def _renders_the_integration(logger: CustomLogger, integration: str | None) -> bool:
+    return (
+        integration is not None
+        and isinstance(logger, CustomPromptManagement)
+        and logger.integration_name == integration
+    )
+
+
 def _attribute_defined_on(owner: object, name: str) -> object:
     return getattr(owner, "__dict__", {}).get(name)
 
@@ -2377,6 +2385,7 @@ class Logging(LiteLLMLoggingBaseClass):
         request_kwargs: dict[str, object] | None = None,  # mutable-ok: marker stamped into live request kwargs
         injected_for_every_deployment: bool = False,
         template_applied: bool = False,
+        template_rendered_by: str | None = None,
     ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
         from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 
@@ -2387,6 +2396,7 @@ class Logging(LiteLLMLoggingBaseClass):
             prompt_spec=prompt_spec,
             dynamic_callback_params=self.standard_callback_dynamic_params,
             template_applied=template_applied,
+            template_rendered_by=template_rendered_by,
         )
 
         if custom_logger:
@@ -2474,6 +2484,7 @@ class Logging(LiteLLMLoggingBaseClass):
         prompt_id: str,
         prompt_spec: PromptSpec | None,
         dynamic_callback_params: StandardCallbackDynamicParams,
+        rendered_integration: str | None = None,
     ) -> CustomLogger | None:
         """
         Auto-detect which prompt management system owns the given prompt_id.
@@ -2492,7 +2503,9 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         for logger in prompt_management_loggers:
-            if isinstance(logger, CustomPromptManagement):
+            if isinstance(logger, CustomPromptManagement) and not _renders_the_integration(
+                logger, rendered_integration
+            ):
                 try:
                     if logger.should_run_prompt_management(
                         prompt_id=prompt_id,
@@ -2533,6 +2546,7 @@ class Logging(LiteLLMLoggingBaseClass):
         prompt_spec: PromptSpec | None = None,
         dynamic_callback_params: StandardCallbackDynamicParams | None = None,
         template_applied: bool = False,
+        template_rendered_by: str | None = None,
     ) -> CustomLogger | None:
         """
         Get a custom logger for prompt management based on model name or available callbacks.
@@ -2545,6 +2559,8 @@ class Logging(LiteLLMLoggingBaseClass):
             dynamic_callback_params: Dynamic callback parameters for should_run_prompt_management checks
             template_applied: An earlier layer of this request already applied its prompt template, so only the
                 cache control and vector store passes may still run
+            template_rendered_by: The integration whose template an earlier layer already rendered, so a
+                registered manager of that integration does not render it again
 
         Returns:
             A CustomLogger instance if one is found, None otherwise
@@ -2557,6 +2573,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     prompt_id=prompt_id,
                     prompt_spec=prompt_spec,
                     dynamic_callback_params=dynamic_callback_params,
+                    rendered_integration=template_rendered_by,
                 )
             )
             is not None
@@ -2593,6 +2610,7 @@ class Logging(LiteLLMLoggingBaseClass):
         prompt_id: str | None,
         prompt_spec: PromptSpec | None,
         dynamic_callback_params: StandardCallbackDynamicParams | None,
+        rendered_integration: str | None = None,
     ) -> CustomLogger | None:
         # First check if model starts with a known custom logger compatible callback
         # This takes precedence for backward compatibility
@@ -2613,6 +2631,7 @@ class Logging(LiteLLMLoggingBaseClass):
                 prompt_id=prompt_id,
                 prompt_spec=prompt_spec,
                 dynamic_callback_params=dynamic_callback_params,
+                rendered_integration=rendered_integration,
             )
             if auto_detected_logger is not None:
                 return auto_detected_logger
@@ -2623,6 +2642,8 @@ class Logging(LiteLLMLoggingBaseClass):
         )
 
         for logger in prompt_management_loggers:
+            if _renders_the_integration(logger, rendered_integration):
+                continue
             if prompt_id is None and not self._prompt_manager_runs_without_prompt_id(
                 logger=logger,
                 prompt_spec=prompt_spec,

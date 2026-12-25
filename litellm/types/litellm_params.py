@@ -76,6 +76,16 @@ PROMPT_TEMPLATE_APPLIED: Final[Mapping[str, PromptManagement]] = MappingProxyTyp
 )
 
 
+@dataclass(frozen=True, slots=True)
+class PromptTemplateRendered:
+    integration: str
+
+
+def prompt_template_rendered_by(request_kwargs: Mapping[str, object]) -> str | None:
+    marker: Final = request_kwargs.get(PROMPT_MANAGEMENT_APPLIED_FIELD)
+    return marker.integration if isinstance(marker, PromptTemplateRendered) else None
+
+
 def prompt_management_applied(request_kwargs: Mapping[str, object]) -> bool:
     return request_kwargs.get(PROMPT_MANAGEMENT_APPLIED_FIELD) is PromptManagement.APPLIED
 

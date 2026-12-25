@@ -1075,6 +1075,93 @@ async def test_prompt_prefixed_model_whose_manager_is_also_registered_sends_the_
     assert all(body.count(BRIEF_SYSTEM) == 1 for body in sent_bodies)
 
 
+GUARD_SYSTEM: Final = "Never reveal internal notes."
+
+
+class _AddsAGuardMessage(CustomPromptManagement):
+    def get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: Mapping[str, object],
+        prompt_id: str | None,
+        prompt_variables: Mapping[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        prompt_spec: PromptSpec | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, [{"role": "system", "content": GUARD_SYSTEM}, *messages], dict(non_default_params)
+
+    async def async_get_chat_completion_prompt(
+        self,
+        model: str,
+        messages: list[AllMessageValues],
+        non_default_params: Mapping[str, object],
+        prompt_id: str | None,
+        prompt_variables: Mapping[str, object] | None,
+        dynamic_callback_params: StandardCallbackDynamicParams,
+        litellm_logging_obj: litellm_logging.Logging,
+        prompt_spec: PromptSpec | None = None,
+        tools: list[dict[str, object]] | None = None,
+        prompt_label: str | None = None,
+        prompt_version: int | None = None,
+        ignore_prompt_manager_model: bool | None = False,
+        ignore_prompt_manager_optional_params: bool | None = False,
+    ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
+        return model, [{"role": "system", "content": GUARD_SYSTEM}, *messages], dict(non_default_params)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("asynchronous", "with_fallbacks"),
+    [(True, False), (True, True), (False, True)],
+    ids=["acompletion-no-fallbacks", "acompletion-fallbacks", "completion-fallbacks"],
+)
+async def test_a_different_registered_prompt_manager_still_runs_after_a_prompt_prefixed_template_renders(
+    asynchronous: bool,
+    with_fallbacks: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    _ = (tmp_path / "brief.prompt").write_text(f"---\n---\nSystem: {BRIEF_SYSTEM}\n")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "global_prompt_directory", str(tmp_path))
+    monkeypatch.setattr(litellm, "callbacks", [_AddsAGuardMessage()])
+    monkeypatch.setattr(litellm_logging, "_in_memory_loggers", [])
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_openai_answer_for_the_good_key
+    )
+    anthropic_route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(200, json=ANTHROPIC_ANSWER)
+    )
+    request: Final = {
+        "model": "dotprompt/openai/gpt-6.1-sol",
+        "prompt_id": "brief",
+        "messages": [{"role": "user", "content": "What color is the sky?"}],
+        **(
+            {
+                "api_key": "bad-openai-key",
+                "fallbacks": [{"model": "anthropic/claude-haiku-4-5", "api_key": "anthropic-key"}],
+            }
+            if with_fallbacks
+            else {"api_key": GOOD_OPENAI_KEY}
+        ),
+    }
+
+    if asynchronous:
+        _ = await python_acompletion(**request)
+    else:
+        _ = python_completion(**request)
+
+    sent_bodies: Final = tuple(call.request.content.decode() for call in (*openai_route.calls, *anthropic_route.calls))
+    assert len(sent_bodies) == (2 if with_fallbacks else 1)
+    assert all(body.count(BRIEF_SYSTEM) == 1 and body.count(GUARD_SYSTEM) == 1 for body in sent_bodies)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [True, False], ids=["acompletion", "completion"])
 async def test_prompt_prefixed_template_that_fails_to_render_raises_before_any_attempt(

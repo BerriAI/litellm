@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.core_helpers import (
     safe_deep_copy,
     without,
 )
-from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD, PROMPT_TEMPLATE_APPLIED
+from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD, PromptTemplateRendered
 from litellm.types.utils import CallTypes, CustomPricingLiteLLMParams
 
 FALLBACK_ATTEMPT_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_attempt"
@@ -98,6 +98,7 @@ def resolve_fallbacks(request_kwargs: Mapping[str, object]) -> FallbackChain | N
 
 @dataclass(frozen=True, slots=True)
 class AppliedPromptTemplate:
+    rendered_by: str
     caller_messages: tuple[object, ...]
     settings: Mapping[str, object] = _NO_OVERRIDES
 
@@ -166,7 +167,11 @@ def _attempt_request(plan: _FallbackPlan, model: str, overrides: Mapping[str, ob
     inherited: Final = _inherited_kwargs(plan.base_kwargs, plan.original_model, model, overrides)
     applied: Final = plan.applied_prompt_template
     if not _renders_its_own_prompt(model, overrides):
-        reused: Final = _NO_OVERRIDES if applied is None else {**applied.settings, **PROMPT_TEMPLATE_APPLIED}
+        reused: Final = (
+            _NO_OVERRIDES
+            if applied is None
+            else {**applied.settings, PROMPT_MANAGEMENT_APPLIED_FIELD: PromptTemplateRendered(applied.rendered_by)}
+        )
         return {**inherited, **overrides, **reused}
     unrendered: Final = _NO_OVERRIDES if applied is None else {"messages": list(applied.caller_messages)}
     return {**without(inherited, PROMPT_MANAGEMENT_APPLIED_FIELD), **unrendered, **overrides}
