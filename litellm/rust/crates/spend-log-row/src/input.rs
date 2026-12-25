@@ -368,6 +368,9 @@ pub struct RowInput {
     /// The generateContent call type a chat completion served on a Google adapter route stands
     /// for, resolved from the route table in Python.
     pub(crate) route_call_type: Option<String>,
+    /// Whether the request's route ran the Anthropic chat transformation, looked up in Python, so
+    /// the stored response keeps that provider's web search ciphertexts whole.
+    pub(crate) keeps_web_search_ciphertext: bool,
     /// The cost breakdown a billed row without a logging payload carries in its kwargs.
     pub(crate) snapshotless_cost_breakdown: Value,
     /// Whether a forwarded Claude subscription token ran in its allowance or overage, read from
@@ -433,6 +436,7 @@ impl RowInput {
                 Value::Str(call_type) => Some(call_type.clone()),
                 _ => None,
             },
+            keeps_web_search_ciphertext: flag(value, "keeps_web_search_ciphertext"),
             snapshotless_cost_breakdown: get_owned(value, "snapshotless_cost_breakdown"),
             subscription_usage: get_owned(value, "subscription_usage"),
         })

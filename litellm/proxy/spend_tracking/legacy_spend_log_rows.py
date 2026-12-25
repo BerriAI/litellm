@@ -711,8 +711,10 @@ def _get_response_for_spend_logs_payload(
             {"response": response_obj}, keep_compaction_blocks=True
         )
 
-        sanitized_response: Final = _with_web_search_ciphertexts_kept(
-            response_obj, sanitized_wrapper.get("response", response_obj)
+        sanitized_response: Final = (
+            _with_web_search_ciphertexts_kept(response_obj, sanitized_wrapper.get("response", response_obj))
+            if spend_tracking_utils.keeps_web_search_ciphertext(payload)
+            else sanitized_wrapper.get("response", response_obj)
         )
 
         if sanitized_response is None:

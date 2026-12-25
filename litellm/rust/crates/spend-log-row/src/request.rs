@@ -275,7 +275,12 @@ impl SpendLogRowBuilder {
                 .unwrap_or(Value::None),
             _ => Value::None,
         };
-        match with_web_search_ciphertexts_kept(&body[0].1, sanitized) {
+        let stored = if input.keeps_web_search_ciphertext {
+            with_web_search_ciphertexts_kept(&body[0].1, sanitized)
+        } else {
+            sanitized
+        };
+        match stored {
             Value::None => Ok("{}".to_owned()),
             Value::Str(content) => Ok(content.replace('\0', "")),
             sanitized => safe_dumps(&sanitized, true),

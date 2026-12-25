@@ -6,7 +6,7 @@ import secrets
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from datetime import datetime as dt
-from functools import partial
+from functools import lru_cache, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
 
@@ -1039,6 +1039,30 @@ def _bounded_compaction_summary(
         return _compaction_summary_for_db(value)
     summary: Final = compaction_summary(parent) if key == "encrypted_content" else None
     return None if summary is None else with_compaction_summary(value, _compaction_summary_for_db(summary))
+
+
+@lru_cache(maxsize=1024)
+def _route_runs_anthropic_chat_transformation(model: str, provider: str) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.base_llm.chat.transformation import BaseLLMException
+    from litellm.utils import ProviderConfigManager
+
+    try:
+        config: Final = ProviderConfigManager.get_provider_chat_config(model=model, provider=LlmProviders(provider))
+    except (BadRequestError, BaseLLMException, ValueError, TypeError, KeyError):
+        return False
+    return isinstance(config, AnthropicConfig)
+
+
+def keeps_web_search_ciphertext(payload: Mapping[str, object] | None) -> bool:
+    model: Final = None if payload is None else payload.get("model")
+    provider: Final = None if payload is None else payload.get("custom_llm_provider")
+    return (
+        isinstance(model, str)
+        and isinstance(provider, str)
+        and _route_runs_anthropic_chat_transformation(model, provider)
+    )
 
 
 _WEB_SEARCH_RESULTS_PATH: Final = ("choices", "message", "provider_specific_fields", "web_search_results", "content")
