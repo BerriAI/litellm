@@ -1266,7 +1266,17 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
 
         assert record["modelInput"] == native_line
 
-    def test_profile_line_that_cannot_be_converted_goes_as_written_beside_the_lines_that_can(
+    def _uploaded_records(self, profile_arn: str, rows: str) -> list[Mapping[str, object]]:
+        request: Final = BedrockFilesConfig().transform_create_file_request(
+            model="",
+            create_file_data={"file": ("batch.jsonl", rows.encode(), "application/jsonl"), "purpose": "batch"},
+            optional_params={},
+            litellm_params={**self.AWS_KEYS, "s3_bucket_name": "litellm-batch-bucket", "model": f"bedrock/{profile_arn}"},
+        )
+        assert isinstance(request, dict)
+        return [json.loads(line) for line in request["data"].splitlines()]
+
+    def test_profile_line_that_cannot_be_converted_keeps_the_shape_it_had_before_beside_the_lines_that_can(
         self, caplog: pytest.LogCaptureFixture
     ):
         native_line: Final = {
@@ -1274,35 +1284,39 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
             "max_tokens": 16,
             "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
         }
-        system_only_line: Final = {"messages": [{"role": "system", "content": "Be brief."}], "max_tokens": 16}
         rows: Final = "\n".join(
-            json.dumps(
-                {"custom_id": custom_id, "method": "POST", "url": "/v1/chat/completions", "body": body}
-            )
-            for custom_id, body in (
-                ("native", {"model": "batch-profile", **native_line}),
-                ("system-only", {"model": "batch-profile", **system_only_line}),
+            json.dumps({"custom_id": custom_id, "method": "POST", "url": url, "body": {"model": "batch-profile", **body}})
+            for custom_id, url, body in (
+                ("native", "/v1/chat/completions", native_line),
+                (
+                    "system-only-chat",
+                    "/v1/chat/completions",
+                    {"messages": [{"role": "system", "content": "Be brief."}], "max_tokens": 16},
+                ),
+                (
+                    "system-only-responses",
+                    "/v1/responses",
+                    {"input": [{"role": "system", "content": "Be brief."}], "max_output_tokens": 16},
+                ),
             )
         )
+        denied_profile_arn: Final = self.PROFILE_ARN.replace("3oxno3nvbke8", "deniedlookup")
         with respx.mock(assert_all_called=False) as aws, caplog.at_level(logging.WARNING, logger="LiteLLM"):
             aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
-            request: Final = BedrockFilesConfig().transform_create_file_request(
-                model="",
-                create_file_data={"file": ("batch.jsonl", rows.encode(), "application/jsonl"), "purpose": "batch"},
-                optional_params={},
-                litellm_params={
-                    **self.AWS_KEYS,
-                    "s3_bucket_name": "litellm-batch-bucket",
-                    "model": f"bedrock/{self.PROFILE_ARN}",
-                },
+            aws.get(url__regex=r".*deniedlookup$").mock(
+                return_value=httpx.Response(403, json={"message": "not authorized to perform: bedrock:GetInferenceProfile"})
             )
+            records: Final = self._uploaded_records(self.PROFILE_ARN, rows)
+            records_with_no_model_found: Final = self._uploaded_records(denied_profile_arn, rows)
 
-        assert isinstance(request, dict)
-        assert [json.loads(line) for line in request["data"].splitlines()] == [
-            {"recordId": "native", "modelInput": native_line},
-            {"recordId": "system-only", "modelInput": system_only_line},
-        ]
-        assert any("line 2" in message and "as written" in message for message in caplog.messages)
+        assert records == records_with_no_model_found
+        assert records[0] == {"recordId": "native", "modelInput": native_line}
+        assert "anthropic_version" not in records[1]["modelInput"]
+        assert [
+            line
+            for line in (2, 3)
+            if any(f"line {line} for application inference profile bedrock/{self.PROFILE_ARN} " in m for m in caplog.messages)
+        ] == [2, 3]
 
     def test_bedrock_format_line_naming_a_model_is_translated_for_that_model_as_before(self):
         with respx.mock(assert_all_called=False) as aws:

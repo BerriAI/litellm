@@ -103,8 +103,8 @@ _S3_SIGNED_REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(
 LIST_FILES_PURPOSE_PARAM: Final = "_s3_list_files_purpose"
 
 LIST_FILES_LOCATION_PARAM: Final = "_s3_list_files_location"
-PROFILE_LINE_KEPT_AS_WRITTEN_WARNING: Final = (
-    "Bedrock batch input file line %s for application inference profile %s goes to Bedrock as written, since it %s"
+PROFILE_LINE_KEEPS_OPENAI_SHAPE_WARNING: Final = (
+    "Bedrock batch input file line %s for application inference profile %s keeps the OpenAI record shape, since it %s"
 )
 PROFILE_RECORD_SHAPE_UNKNOWN_WARNING: Final = (
     "Bedrock batch file for application inference profile %s keeps the OpenAI record shape, since LiteLLM could not "
@@ -235,6 +235,18 @@ def _is_bedrock_native_chat_body(body: Mapping[str, object]) -> bool:
         return True
     messages: Final = as_object_list(body.get("messages")) or ()
     return any(_has_untyped_content_part(message) for message in messages)
+
+
+def _line_keeps_its_shape(
+    record_kind: BedrockBatchRecordKind,
+    body: Mapping[str, object],
+    *,
+    profile_arn: str | None,
+    keep_openai_shape: bool,
+) -> bool:
+    if keep_openai_shape:
+        return record_kind is not BedrockBatchRecordKind.EMBEDDING
+    return profile_arn is not None and record_kind is BedrockBatchRecordKind.CHAT and _is_bedrock_native_chat_body(body)
 
 
 def _has_untyped_content_part(message: object) -> bool:
@@ -1365,11 +1377,11 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         target_model: str = "",
         model_info: Mapping[str, object] | None = None,
         deployment_drop_params: object = None,
-        keep_native_lines: bool = False,
+        profile_arn: str | None = None,
     ) -> tuple[_BedrockBatchRecord, ...]:
         return tuple(
             self._transform_batch_input_line(
-                idx, batch_input_line, target_model, model_info, deployment_drop_params, keep_native_lines
+                idx, batch_input_line, target_model, model_info, deployment_drop_params, profile_arn
             )
             for idx, batch_input_line in enumerate(batch_input_lines)
         )
@@ -1381,11 +1393,11 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         target_model: str,
         model_info: Mapping[str, object] | None,
         deployment_drop_params: object,
-        keep_native_lines: bool,
+        profile_arn: str | None,
     ) -> _BedrockBatchRecord:
         try:
-            return self._transform_openai_batch_record_or_keep_it(
-                idx, batch_input_line, target_model, model_info, deployment_drop_params, keep_native_lines
+            return self._transform_openai_batch_record_or_keep_openai_shape(
+                idx, batch_input_line, target_model, model_info, deployment_drop_params, profile_arn
             )
         except _S3MediaInBatchRecord as e:
             raise _batch_line_error(batch_input_line.line_number, str(e), target_model) from e
@@ -1395,14 +1407,14 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         except _BATCH_RECORD_CONVERSION_ERRORS as e:
             raise _batch_line_error(batch_input_line.line_number, _conversion_problem(e), target_model) from e
 
-    def _transform_openai_batch_record_or_keep_it(
+    def _transform_openai_batch_record_or_keep_openai_shape(
         self,
         idx: int,
         batch_input_line: _BatchInputLine,
         target_model: str,
         model_info: Mapping[str, object] | None,
         deployment_drop_params: object,
-        keep_native_lines: bool,
+        profile_arn: str | None,
     ) -> _BedrockBatchRecord:
         try:
             return self._transform_openai_batch_record(
@@ -1411,10 +1423,10 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 target_model,
                 model_info,
                 deployment_drop_params=deployment_drop_params,
-                keep_native_lines=keep_native_lines,
+                profile_arn=profile_arn,
             )
         except _LINE_CONVERSION_FAILURES as e:
-            if not keep_native_lines:
+            if profile_arn is None:
                 raise
             kept: Final = self._transform_openai_batch_record(
                 idx,
@@ -1422,11 +1434,14 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 target_model,
                 model_info,
                 deployment_drop_params=deployment_drop_params,
-                keep_native_lines=keep_native_lines,
-                as_written=True,
+                profile_arn=profile_arn,
+                keep_openai_shape=True,
             )
             verbose_logger.warning(
-                PROFILE_LINE_KEPT_AS_WRITTEN_WARNING, batch_input_line.line_number, target_model, _conversion_problem(e)
+                PROFILE_LINE_KEEPS_OPENAI_SHAPE_WARNING,
+                batch_input_line.line_number,
+                profile_arn,
+                _conversion_problem(e),
             )
             return kept
 
@@ -1437,8 +1452,8 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         target_model: str,
         model_info: Mapping[str, object] | None = None,
         deployment_drop_params: object = None,
-        keep_native_lines: bool = False,
-        as_written: bool = False,
+        profile_arn: str | None = None,
+        keep_openai_shape: bool = False,
     ) -> _BedrockBatchRecord:
         import litellm
 
@@ -1450,8 +1465,9 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         model_for_transform, provider = (
             (resolved_model, None)
             if record_provider is None
-            and record_kind is BedrockBatchRecordKind.CHAT
-            and (as_written or (keep_native_lines and _is_bedrock_native_chat_body(openai_body)))
+            and _line_keeps_its_shape(
+                record_kind, openai_body, profile_arn=profile_arn, keep_openai_shape=keep_openai_shape
+            )
             else self._resolve_batch_record_model_and_provider(
                 record_model=resolved_model, target_model=target_model, record_provider=record_provider
             )
@@ -1525,7 +1541,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 target_model=_model_behind_target(target_model, litellm_params) if profile_target else target_model,
                 model_info=_upload_deployment_model_info(litellm_params),
                 deployment_drop_params=litellm_params.get("drop_params"),
-                keep_native_lines=profile_target,
+                profile_arn=target_model if profile_target else None,
             )
             file_content = "\n".join(json.dumps(item) for item in bedrock_jsonl_content)
         elif isinstance(extracted_file_data_content, bytes):
