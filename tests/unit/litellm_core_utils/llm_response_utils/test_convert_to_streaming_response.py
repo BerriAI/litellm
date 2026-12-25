@@ -22,7 +22,7 @@ from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response impo
     convert_to_streaming_response_async,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import ModelResponseStream
+from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
 
 
 def _async_payload(content="Hello world! How are you?"):
@@ -627,3 +627,113 @@ async def test_a_cached_tool_turn_keeps_its_whitespace_only_text_between_the_rea
     assert reasoning and text and called and max(reasoning) < min(text) and max(text) < min(called)
     assert [deltas[i]["tool_calls"] for i in called] == [[tool_call]]
     assert [delta["finish"] for delta in deltas if delta["finish"]] == ["tool_calls"]
+
+
+_CACHED_PROVIDER_FIELDS: Final = {"access_programs": {"cyber": "standard"}, "service_tier": "default"}
+
+
+async def _replay(payload: dict, replay: Literal["async", "sync"]) -> list[ModelResponseStream]:
+    return await _collect_async(payload) if replay == "async" else list(convert_to_streaming_response(payload))
+
+
+async def _client_chunks(payload: dict, replay: Literal["async", "sync"]) -> list[ModelResponseStream]:
+    logging_obj: Final = litellm.Logging(
+        model="gpt-6.2-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="acompletion",
+        start_time=datetime.now(),
+        litellm_call_id="cached-provider-fields",
+        function_id="cached-provider-fields",
+    )
+    source: Final = (
+        convert_to_streaming_response_async(response_object=payload)
+        if replay == "async"
+        else convert_to_streaming_response(response_object=payload)
+    )
+    wrapper: Final = CustomStreamWrapper(
+        completion_stream=source, model="gpt-6.2-sol", custom_llm_provider="cached_response", logging_obj=logging_obj
+    )
+    return [chunk async for chunk in wrapper] if replay == "async" else list(wrapper)
+
+
+@pytest.mark.parametrize("content", ["", "Hello world! How are you?"], ids=["single_frame", "sliced"])
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_carries_the_cached_top_level_provider_fields_on_its_finish_chunk_only(replay, content):
+    cached: Final = {
+        **_async_payload(content=content),
+        **_CACHED_PROVIDER_FIELDS,
+        "prompt_token_ids": [151644, 872],
+        "unset_field": None,
+    }
+
+    chunks: Final = await _replay(cached, replay)
+
+    assert chunks[-1].choices[0].finish_reason == "stop"
+    assert chunks[-1].provider_specific_fields == _CACHED_PROVIDER_FIELDS
+    assert all(chunk.provider_specific_fields is None for chunk in chunks[:-1])
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_stream_merges_a_cached_response_level_provider_specific_fields_object(replay):
+    cached: Final = {**_async_payload(), "provider_specific_fields": {"original_response_id": "chatcmpl-ollama"}}
+
+    chunks: Final = await _replay(cached, replay)
+
+    assert chunks[-1].provider_specific_fields == {"original_response_id": "chatcmpl-ollama"}
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_replayed_multi_choice_stream_carries_the_cached_top_level_provider_fields(replay):
+    payload: Final = _async_payload()
+    cached: Final = {
+        **payload,
+        **_CACHED_PROVIDER_FIELDS,
+        "choices": [
+            payload["choices"][0],
+            {"index": 1, "message": {"role": "assistant", "content": "Hi there"}, "finish_reason": "stop"},
+        ],
+    }
+
+    (frame,) = await _replay(cached, replay)
+
+    assert frame.provider_specific_fields == _CACHED_PROVIDER_FIELDS
+
+
+@pytest.mark.parametrize("replay", ["async", "sync"])
+@pytest.mark.asyncio
+async def test_a_streamed_cache_hit_sends_the_provider_fields_its_miss_stored_on_the_final_chunk(replay):
+    miss_chunks: Final = [
+        ModelResponseStream(
+            id="resp_1",
+            model="gpt-6.2-sol",
+            choices=[StreamingChoices(index=0, delta=Delta(content="Mars", role="assistant"))],
+            provider_specific_fields={"phase": "final_answer"},
+        ),
+        ModelResponseStream(
+            id="resp_1",
+            model="gpt-6.2-sol",
+            choices=[StreamingChoices(index=0, delta=Delta(provider_specific_fields={"phase": "final_answer"}))],
+            provider_specific_fields={**_CACHED_PROVIDER_FIELDS, "tool_usage": {"web_search": {"num_requests": 0}}},
+        ),
+        ModelResponseStream(
+            id="resp_1",
+            model="gpt-6.2-sol",
+            choices=[StreamingChoices(index=0, delta=Delta(), finish_reason="stop")],
+            service_tier="default",
+        ),
+    ]
+    cache_entry: Final = litellm.stream_chunk_builder(chunks=miss_chunks).model_dump()
+
+    hit_chunks: Final = await _client_chunks(cache_entry, replay)
+    logged_hit: Final = litellm.stream_chunk_builder(chunks=hit_chunks).model_dump()
+
+    final_chunk: Final = hit_chunks[-1].model_dump()
+    assert final_chunk["access_programs"] == {"cyber": "standard"}
+    assert final_chunk["service_tier"] == "default"
+    assert final_chunk["tool_usage"] == {"web_search": {"num_requests": 0}}
+    assert logged_hit["access_programs"] == {"cyber": "standard"}
+    assert "phase" not in logged_hit

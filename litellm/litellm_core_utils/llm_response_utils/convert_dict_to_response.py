@@ -21,6 +21,7 @@ from litellm.constants import (
     STREAM_CHUNK_CHOICE_FIELDS,
     STREAM_FINISH_CHOICE_FIELDS,
     VLLM_CHOICE_FIELDS,
+    VLLM_STREAM_PROMPT_FIELDS,
 )
 from litellm.litellm_core_utils.core_helpers import iter_items, json_contains, require_attributes, subscript
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute, set_hidden_param
@@ -69,6 +70,10 @@ from .get_headers import get_response_headers
 _MESSAGE_FIELDS: Final[frozenset[str]] = frozenset(Message.model_fields.keys())
 _CHOICES_FIELDS: Final[frozenset[str]] = frozenset(Choices.model_fields.keys())
 _MODEL_RESPONSE_FIELDS: Final[frozenset[str]] = frozenset(ModelResponse.model_fields.keys()) | {"usage"}
+_REPLAYED_ELSEWHERE_FIELDS: Final[frozenset[str]] = _MODEL_RESPONSE_FIELDS | {
+    *VLLM_STREAM_PROMPT_FIELDS,
+    "provider_specific_fields",
+}
 
 
 _ANNOTATION_ENTRIES: Final = TypeAdapter(tuple[object, ...])
@@ -348,9 +353,22 @@ def _replay_frame(
     return frame
 
 
-def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, object]) -> Iterator[ModelResponseStream]:
+def _cached_response_fields(cached: Mapping[str, object]) -> Mapping[str, object]:
+    nested: Final = _cached_provider_specific_fields(_CACHED_MESSAGE_PROVIDER_FIELDS.validate_python(cached)) or {}
+    top_level: Final = {key: value for key, value in cached.items() if key not in _REPLAYED_ELSEWHERE_FIELDS}
+    return MappingProxyType({key: value for key, value in {**nested, **top_level}.items() if value is not None})
+
+
+def _replay_frames(
+    response: ModelResponseStream, prompt_fields: Mapping[str, object], response_fields: Mapping[str, object]
+) -> Iterator[ModelResponseStream]:
     if len(response.choices) != 1:
-        yield response.model_copy(update=dict(prompt_fields))
+        yield response.model_copy(
+            update={
+                **prompt_fields,
+                **({"provider_specific_fields": dict(response_fields)} if response_fields else {}),
+            }
+        )
         return
     usage: Final = getattr(response, "usage", None)
     if usage is not None:
@@ -367,7 +385,10 @@ def _replay_frames(response: ModelResponseStream, prompt_fields: Mapping[str, ob
             prompt_fields=prompt_fields if index == 0 else _NO_FIELDS,
         )
     finish_frame: Final = _replay_frame(
-        response, _ReplayChunk(Delta()), finish_reason=choice.finish_reason, keeps_choice_metadata=False
+        response,
+        _ReplayChunk(Delta(), response_fields),
+        finish_reason=choice.finish_reason,
+        keeps_choice_metadata=False,
     )
     if usage is not None:
         setattr(finish_frame, "usage", usage)
@@ -480,8 +501,11 @@ async def convert_to_streaming_response_async(
     if "model" in response_object:
         model_response_object.model = response_object["model"]
 
+    cached: Final = _FIELD_MAP.validate_python(response_object)
     for frame in _replay_frames(
-        model_response_object, _cached_prompt_fields(_CACHED_PROMPT_FIELDS.validate_python(response_object))
+        model_response_object,
+        _cached_prompt_fields(_CACHED_PROMPT_FIELDS.validate_python(cached)),
+        _cached_response_fields(cached),
     ):
         yield frame
         await asyncio.sleep(0)
@@ -549,8 +573,11 @@ def convert_to_streaming_response(
     if "model" in response_object:
         model_response_object.model = response_object["model"]
 
+    cached: Final = _FIELD_MAP.validate_python(response_object)
     yield from _replay_frames(
-        model_response_object, _cached_prompt_fields(_CACHED_PROMPT_FIELDS.validate_python(response_object))
+        model_response_object,
+        _cached_prompt_fields(_CACHED_PROMPT_FIELDS.validate_python(cached)),
+        _cached_response_fields(cached),
     )
 
 
