@@ -37,6 +37,7 @@ from typing_extensions import overload
 import litellm
 from litellm._logging import verbose_router_logger
 from litellm.constants import DEFAULT_MAX_LRU_CACHE_SIZE
+from litellm.cost.shared.deployment_pricing import deployment_pricing
 from litellm.cost.shared.model_resolution import provider_base_model_key, raw_cost_map_entry, unpriced_bedrock_arn
 from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
@@ -61,7 +62,6 @@ from litellm.litellm_core_utils.routing_common_utils import team_may_use_deploym
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.redis.stores.router_usage import RouterUsage, UsageCounter
 from litellm.router_python_host import python_host
-from litellm.router_utils.model_group_pricing import deployment_pricing
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import build_io_token_rate_limit_headers
 from litellm.router_utils.router_callbacks.track_deployment_metrics import find_deployment_metadata
 from litellm.types.router import (

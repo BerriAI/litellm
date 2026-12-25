@@ -4645,7 +4645,7 @@ async def test_a_pdf_the_counter_does_not_read_keeps_the_stand_in_count():
 
 
 async def test_repricing_reads_each_distinct_pdf_once_for_every_deployment(monkeypatch: pytest.MonkeyPatch):
-    import pypdf
+    from litellm.litellm_core_utils import charged_pdf_reader
 
     first: Final = _base64_pdf_document()
     other: Final = {"type": "file", "file": {"file_data": f"data:application/pdf;base64,{pdf_base64(('Q3 revenue',))}"}}
@@ -4655,12 +4655,12 @@ async def test_repricing_reads_each_distinct_pdf_once_for_every_deployment(monke
     router: Final = _window_router(1, *_GEMINI_MODELS, _CLAUDE_MODELS[0])
     opened: Final[list[None]] = []  # mutable-ok: one entry per PDF pypdf opens
 
-    class CountingPdfReader(pypdf.PdfReader):
+    class CountingPdfReader(charged_pdf_reader.ChargedPdfReader):
         def __init__(self, *args: object, **kwargs: object) -> None:
             opened.append(None)
-            super().__init__(*args, **kwargs)  # pyright: ignore[reportArgumentType]  # pypdf's own arguments
+            super().__init__(*args, **kwargs)  # pyright: ignore[reportArgumentType]  # the reader's own arguments
 
-    monkeypatch.setattr(pypdf, "PdfReader", CountingPdfReader)
+    monkeypatch.setattr(charged_pdf_reader, "ChargedPdfReader", CountingPdfReader)
     litellm.token_counter(model="", messages=prompt)
     shared_reads: Final = len(opened)
     with pytest.raises(litellm.ContextWindowExceededError) as sync_error:
@@ -4685,6 +4685,8 @@ async def test_repricing_keeps_no_page_text_alive_between_pages(monkeypatch: pyt
 
     import pypdf
 
+    from litellm.litellm_core_utils import charged_pdf_reader
+
     pages: Final = tuple(f"page {number} revenue grew while churn fell" for number in range(5))
     prompt: Final = [{"role": "user", "content": [{"type": "file", "file": {"file_data": _pdf_url_of(pages)}}]}]
     expected: Final = (f"Got={_repriced_pdf_tokens(prompt, 'single_image')}", f"Got={_stand_in_tokens(prompt)}")
@@ -4707,12 +4709,12 @@ async def test_repricing_keeps_no_page_text_alive_between_pages(monkeypatch: pyt
         copy.update(page)
         return copy
 
-    class TrackingPdfReader(pypdf.PdfReader):
+    class TrackingPdfReader(charged_pdf_reader.ChargedPdfReader):
         @property
         def pages(self) -> list[pypdf.PageObject]:
             return [tracked(page) for page in super().pages]
 
-    monkeypatch.setattr(pypdf, "PdfReader", TrackingPdfReader)
+    monkeypatch.setattr(charged_pdf_reader, "ChargedPdfReader", TrackingPdfReader)
     litellm.token_counter(model="", messages=prompt)
     shared_extracts: Final = len(alive_at_each_extract)
     with pytest.raises(litellm.ContextWindowExceededError) as sync_error:

@@ -11,10 +11,14 @@ import sys
 import threading
 import time
 import wave
+import zlib
+from bisect import bisect_left
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass
-from itertools import chain
+from functools import partial
+from itertools import accumulate, chain
 from queue import SimpleQueue
 from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch, sentinel
@@ -40,13 +44,16 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.token_counter import (
+    PdfCountBudgetExceeded,
     PdfDocumentPricing,
     TokenCountMemo,
     UnsupportedContentTypeError,
+    _charge_pdf_work,
     _count_content_list,
     _encoding_count,
     _get_extrapolating_count_function,
     _get_tiktoken_count_function,
+    _pdf_or_none,
     _resolve_exact_count,
     _stated_capability,
     calculate_img_tokens,
@@ -62,7 +69,9 @@ from litellm.litellm_core_utils.token_counter import (
     messages_reach_token_count,
     offload_token_count,
     openai_tokenizer_encoding,
+    pdf_count_budget,
     resize_image_high_res,
+    shared_pdf_reads,
     split_embedding_input_tokens,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
@@ -245,6 +254,23 @@ def test_count_at_or_below_the_cap_is_exact():
 
     assert _get_extrapolating_count_function(count_exactly, max_exact_chars=5_000)("a" * 5_000) == 5_000
     assert count_exactly.call_args_list == [(("a" * 5_000,),)]
+
+
+@pytest.mark.parametrize("max_exact_chars", [64, 1_000, 2_500])
+def test_a_byte_count_above_the_cap_extrapolates_to_every_byte_of_a_mixed_width_text(max_exact_chars: int):
+    mixed_width: Final = "a" * 4_000 + "中" * 1_000
+
+    count_bytes: Final = _get_extrapolating_count_function(
+        lambda chunk: len(chunk.encode()), max_exact_chars=max_exact_chars
+    )
+
+    assert count_bytes(mixed_width) == len(mixed_width.encode())
+
+
+def test_a_count_above_the_cap_extrapolates_a_text_holding_a_lone_surrogate():
+    text: Final = "a" * 1_000 + "\ud800" + "b" * 10
+
+    assert _get_extrapolating_count_function(len, max_exact_chars=64)(text) == pytest.approx(len(text), rel=0.01)
 
 
 class _SlowEncoder:
@@ -1478,6 +1504,7 @@ from litellm.utils import (
     _return_huggingface_tokenizer,
     _select_tokenizer_helper,
     encoding,
+    huggingface_tokenizer_loaded,
     huggingface_tokenizer_may_download,
     without_huggingface_tokenizer_downloads,
 )
@@ -1794,6 +1821,29 @@ def test_a_hub_tokenizer_may_download_only_until_it_has_loaded_once():
 
     assert before_loading
     assert not huggingface_tokenizer_may_download(model, outcomes)
+
+
+def test_a_hub_tokenizer_counts_its_model_only_once_loaded_and_while_online(monkeypatch: pytest.MonkeyPatch):
+    model: Final = "meta-llama/llama-3-8b-instruct"
+    outcomes: Final = _HuggingFaceTokenizerLoadOutcomes()
+    before_loading: Final = huggingface_tokenizer_loaded(model, outcomes)
+
+    with patch("litellm.utils.tokenizer_dispatch.from_pretrained", return_value=sentinel.tokenizer):
+        _return_huggingface_tokenizer(model, outcomes)
+    once_loaded: Final = huggingface_tokenizer_loaded(model, outcomes)
+    monkeypatch.setenv("LITELLM_OFFLINE_MODE", "true")
+
+    assert (before_loading, once_loaded, huggingface_tokenizer_loaded(model, outcomes)) == (False, True, False)
+
+
+def test_a_hub_tokenizer_that_failed_to_load_does_not_count_its_model():
+    model: Final = "meta-llama/llama-3-8b-instruct"
+    outcomes: Final = _HuggingFaceTokenizerLoadOutcomes(start_retry=_run_now)
+
+    with patch("litellm.utils.tokenizer_dispatch.from_pretrained", side_effect=RuntimeError("HF unavailable")):
+        _return_huggingface_tokenizer(model, outcomes)
+
+    assert not huggingface_tokenizer_loaded(model, outcomes)
 
 
 def test_a_count_that_must_not_wait_on_a_download_uses_only_a_tokenizer_already_loaded():
@@ -3441,12 +3491,17 @@ def test_pdf_page_rendering_cost_follows_anthropic_image_scaling(fields: dict[st
     assert strip == 328
 
 
+def _uninstall_pypdf(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "pypdf", None)
+    monkeypatch.delitem(sys.modules, "litellm.litellm_core_utils.charged_pdf_reader", raising=False)
+
+
 def test_pdf_document_without_pypdf_is_priced_like_an_image(monkeypatch: pytest.MonkeyPatch):
     prompt: Final = {"type": "text", "text": "Summarize this file."}
     source: Final = _pdf_source(_pdf_base64(("Revenue grew eleven percent while churn fell to two percent.",)))
     priced_by_page: Final = _count_user_content([prompt, {"type": "document", "source": source}])
 
-    monkeypatch.setitem(sys.modules, "pypdf", None)
+    _uninstall_pypdf(monkeypatch)
 
     priced_as_image: Final = _count_user_content([prompt, {"type": "document", "source": source}])
     assert priced_as_image == _count_user_content([prompt, {"type": "image", "source": source}])
@@ -3662,6 +3717,30 @@ def test_openai_model_reads_a_comment_in_a_content_stream_as_whitespace(drawing:
     assert _pdf_cost(model, _pdf_base64((_REVENUE_LINE,), xobjects=(_ONE_PIXEL_IMAGE,), drawing=drawing)) == (
         _text_cost(model, _REVENUE_LINE) + (_rendered_page_cost() if draws_image else 13)
     )
+
+
+@pytest.mark.parametrize("shown", [b" BT (50%) Tj ET", b" BT (/X0 Do) Tj ET"], ids=["percent-sign", "a-draw-in-text"])
+def test_openai_model_reads_a_shown_string_as_text_that_neither_draws_nor_hides_a_later_draw(shown: bytes):
+    """A string is text, so a `%` in it starts no comment that hides the image drawn after it, and a `Do` in it
+    draws nothing."""
+    model: Final = "gpt-4o"
+
+    def cost(drawing: bytes) -> int:
+        return _pdf_cost(model, _pdf_base64((_REVENUE_LINE,), xobjects=(_ONE_PIXEL_IMAGE,), drawing=drawing))
+
+    assert cost(shown + b" /X0 Do") - cost(shown) == _rendered_page_cost() - 13
+
+
+@pytest.mark.parametrize("nesting", [4, 5, 40])
+def test_openai_model_prices_a_draw_after_a_nested_string_like_a_draw_before_it(nesting: int):
+    """However deep a shown string nests its parentheses, a `%` in it hides no image drawn later on its line."""
+    model: Final = "gpt-4o"
+    shown: Final = b" BT (" + b"(" * nesting + b"x" + b")" * nesting + b" 50%) Tj ET"
+
+    def cost(drawing: bytes) -> int:
+        return _pdf_cost(model, _pdf_base64((_REVENUE_LINE,), xobjects=(_ONE_PIXEL_IMAGE,), drawing=drawing))
+
+    assert cost(shown + b" /X0 Do") == cost(b" /X0 Do\n" + shown)
 
 
 @pytest.mark.parametrize("escaped_name", ["/Im#231", "/#C4#E3", "/caf#C3#A9"], ids=["hex_escape", "gbk", "utf8"])
@@ -4013,6 +4092,371 @@ def test_a_line_wrapped_base64_pdf_keeps_its_page_price():
     assert _pdf_cost("", wrapped, _as_pdf_file) == _text_cost("", _REVENUE_LINE) + 2 * 1534
 
 
+def _counts_pdfs_within_pdf_work(pdfs_base64: Sequence[str], max_work: int) -> bool:
+    with pdf_count_budget(max_work):
+        try:
+            _count_user_content([_as_pdf_document(pdf_base64) for pdf_base64 in pdfs_base64])
+        except PdfCountBudgetExceeded:
+            return False
+    return True
+
+
+def _counts_within_pdf_work(pdf_base64: str, max_work: int) -> bool:
+    return _counts_pdfs_within_pdf_work((pdf_base64,), max_work)
+
+
+def _least_pdf_work_that_counts(pdf_base64: str) -> int:
+    return bisect_left(range(10**6), True, key=partial(_counts_within_pdf_work, pdf_base64))
+
+
+@pytest.mark.parametrize("finish", [partial(int, "1"), partial(int, "one")], ids=["returns", "raises"])
+def test_a_pdf_read_that_runs_past_the_pdf_work_limit_has_no_count_even_where_pypdf_carries_on(
+    finish: Callable[[], int],
+):
+    def read_carrying_on() -> int:
+        with suppress(PdfCountBudgetExceeded):
+            _charge_pdf_work((2,))
+        return finish()
+
+    with pdf_count_budget(1), pytest.raises(PdfCountBudgetExceeded):
+        _ = _pdf_or_none(read_carrying_on)
+
+
+def test_each_token_in_a_page_content_stream_adds_to_the_pdf_work_it_needs():
+    one_long_string: Final = _pdf_base64((_REVENUE_LINE,), drawing=b" (" + b"a" * 9_997 + b")")
+    many_short_tokens: Final = _pdf_base64((_REVENUE_LINE,), drawing=b" n" * 5_000)
+
+    assert _least_pdf_work_that_counts(many_short_tokens) > _least_pdf_work_that_counts(one_long_string)
+    assert _pdf_cost("", many_short_tokens) == _pdf_cost("", one_long_string)
+
+
+def test_each_stream_a_page_content_joins_adds_to_the_pdf_work_it_needs():
+    empty_stream: Final = b"<< /Length 0 >>\nstream\n\nendstream"
+    one_stream: Final = _pdf_base64((_REVENUE_LINE,), xobjects=(empty_stream,), drawing=b"\n")
+    many_streams: Final = _pdf_base64(
+        (_REVENUE_LINE,), xobjects=(empty_stream,), contents="[4 0 R" + " 6 0 R" * 100 + "]"
+    )
+
+    assert _least_pdf_work_that_counts(many_streams) > _least_pdf_work_that_counts(one_stream)
+    assert _pdf_cost("", many_streams) == _pdf_cost("", one_stream)
+
+
+def _pdf_joining(entries: Sequence[str], extra_bytes: int = 0) -> str:
+    empty_stream: Final = b"<< /Length 0 >>\nstream\n\nendstream"
+    unread_stream: Final = f"<< /Length {extra_bytes} >>\nstream\n".encode() + b"%" * extra_bytes + b"\nendstream"
+    return _pdf_base64(
+        (_REVENUE_LINE,), xobjects=(empty_stream, unread_stream), contents=f"[4 0 R {' '.join(entries)}]"
+    )
+
+
+def test_each_entry_a_page_content_cannot_join_needs_more_pdf_work_than_a_stream_it_joins():
+    streams: Final = _pdf_joining(("6 0 R",) * 20)
+    numbers: Final = _pdf_joining(("0",) * 20)
+    nulls: Final = _pdf_joining(("null",) * 20)
+
+    assert _least_pdf_work_that_counts(numbers) > _least_pdf_work_that_counts(streams)
+    assert _least_pdf_work_that_counts(nulls) <= _least_pdf_work_that_counts(streams)
+    assert _pdf_cost("", numbers) == _pdf_cost("", streams) == _pdf_cost("", nulls)
+
+
+def test_the_pdf_work_an_entry_pypdf_looks_up_across_the_file_needs_grows_with_the_file():
+    looked_up: Final = tuple(f"{100 + entry} 0 R" for entry in range(20))
+
+    def lookup_work(extra_bytes: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_joining(looked_up, extra_bytes)) - _least_pdf_work_that_counts(
+            _pdf_joining(("6 0 R",) * 20, extra_bytes)
+        )
+
+    assert lookup_work(100_000) > lookup_work(0) + 10_000
+
+
+def _pdf_with_noted_tokens(token: str, times: int = 2_000) -> str:
+    return _pdf_base64((_REVENUE_LINE,), page_resources=f"<< /Font << /F1 3 0 R >> /Note [{f' {token}' * times}] >>")
+
+
+@pytest.mark.parametrize(
+    ("repaired", "clean"), [("-", "0"), ("1.2.3", "1.234"), ("(\\q)", "(qq)")], ids=["number", "real", "string"]
+)
+def test_each_token_pypdf_repairs_adds_to_the_pdf_work_it_needs(repaired: str, clean: str):
+    assert _least_pdf_work_that_counts(_pdf_with_noted_tokens(repaired)) >= 2_000 + _least_pdf_work_that_counts(
+        _pdf_with_noted_tokens(clean)
+    )
+    assert _pdf_cost("", _pdf_with_noted_tokens(repaired)) == _pdf_cost("", _pdf_with_noted_tokens(clean))
+
+
+def test_pypdf_warnings_while_counting_with_no_pdf_work_limit_are_still_logged(caplog: pytest.LogCaptureFixture):
+    caplog.set_level("WARNING", logger="pypdf")
+
+    _ = _pdf_cost("", _pdf_with_noted_tokens("-", times=3))
+
+    assert _pypdf_warnings(caplog) == ["NumberObject(b'-') invalid; use 0 instead"] * 3
+
+
+def _pdf_reaching_a_page(times: int, entries: int) -> str:
+    page_entries: Final = "".join(f" /E{entry} 0" for entry in range(entries))
+    return _pdf_base64(
+        (_REVENUE_LINE,), page_resources=f"<< /Font << /F1 3 0 R >> >>{page_entries}", kids=("5 0 R",) * times
+    )
+
+
+def test_each_entry_of_a_page_adds_to_the_pdf_work_each_time_the_page_tree_reaches_it():
+    def work_of_20_more_reaches(entries: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_reaching_a_page(40, entries)) - _least_pdf_work_that_counts(
+            _pdf_reaching_a_page(20, entries)
+        )
+
+    assert work_of_20_more_reaches(500) >= work_of_20_more_reaches(0) + 20 * 500
+    assert _pdf_cost("", _pdf_reaching_a_page(20, 500)) == _pdf_cost("", _pdf_reaching_a_page(20, 0))
+
+
+def _pdf_reaching_a_node_of_pages(times: int, kids: int) -> str:
+    node: Final = f"<< /Type /Pages /Count 0 /Kids [{' null' * kids} ] >>".encode()
+    return _pdf_base64(
+        (_REVENUE_LINE,),
+        page_resources="<< /Font << /F1 3 0 R >> >>",
+        xobjects=(node,),
+        kids=("5 0 R", *("6 0 R",) * times),
+    )
+
+
+def test_each_kid_of_a_node_of_pages_adds_to_the_pdf_work_each_time_the_page_tree_reaches_it():
+    def work_of_20_more_reaches(kids: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_reaching_a_node_of_pages(40, kids)) - _least_pdf_work_that_counts(
+            _pdf_reaching_a_node_of_pages(20, kids)
+        )
+
+    assert work_of_20_more_reaches(500) >= work_of_20_more_reaches(0) + 20 * 500
+    assert _pdf_cost("", _pdf_reaching_a_node_of_pages(20, 500)) == _pdf_cost("", _pdf_reaching_a_node_of_pages(20, 0))
+
+
+def _pdf_with_object_stream(
+    index: bytes,
+    body: bytes,
+    looked_up: int = 8,
+    reads: int = 1,
+    size: int = 10,
+    xref_padding: int = 0,
+    compress_xref: bool = False,
+) -> str:
+    """A page whose /Contents reads object `looked_up` `reads` times, where the cross-reference stream (object 7)
+    declares `size` entries, followed by `xref_padding` zero bytes, and places objects 8 and 9 in object stream 6, which
+    lists `index` before `body`."""
+    text: Final = f"BT /F1 12 Tf 72 720 Td ({_REVENUE_LINE}) Tj ET".encode()
+    held: Final = index + body
+    bodies: Final = (
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Count 1 /Kids [ 5 0 R ] >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Length {len(text)} >>\nstream\n".encode() + text + b"\nendstream",
+        (
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+            f"/Contents [4 0 R{f' {looked_up} 0 R' * reads}] >>"
+        ).encode(),
+        f"<< /Type /ObjStm /N {len(index.split()) // 2} /First {len(index)} /Length {len(held)} >>\nstream\n".encode()
+        + held
+        + b"\nendstream",
+    )
+    header: Final = b"%PDF-1.5\n"
+    objects: Final = tuple(
+        f"{number} 0 obj\n".encode() + body + b"\nendobj\n" for number, body in enumerate(bodies, start=1)
+    )
+    offsets: Final = tuple(accumulate((len(header), *map(len, objects))))
+    entries: Final = (
+        (0, 0, 65535),
+        *((1, offset, 0) for offset in offsets),
+        (2, 6, 1),
+        (2, 6, 0),
+    )
+    xref: Final = b"".join(
+        bytes((kind,)) + first.to_bytes(4, "big") + second.to_bytes(2, "big") for kind, first, second in entries
+    ) + bytes(7 * (size - len(entries)) + xref_padding)
+    data: Final = zlib.compress(xref) if compress_xref else xref
+    xref_filter: Final = " /Filter /FlateDecode" if compress_xref else ""
+    xref_stream: Final = (
+        f"7 0 obj\n<< /Type /XRef /Size {size} /W [1 4 2] /Root 1 0 R /Length {len(data)}{xref_filter} >>\n".encode()
+        + b"stream\n"
+        + data
+        + b"\nendstream\nendobj\n"
+    )
+    return base64.b64encode(
+        header + b"".join(objects) + xref_stream + f"startxref\n{offsets[-1]}\n%%EOF\n".encode()
+    ).decode()
+
+
+def _pdf_reading_an_object_stream(looked_up: int, reads: int, padding: int) -> str:
+    return _pdf_with_object_stream(b"9 0 ", b"null" + b" " * padding, looked_up, reads)
+
+
+def test_each_read_from_an_object_stream_pypdf_has_not_cached_needs_pdf_work_for_the_whole_stream():
+    def extra_work(looked_up: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_reading_an_object_stream(looked_up, 20, 10_000)) - (
+            _least_pdf_work_that_counts(_pdf_reading_an_object_stream(looked_up, 20, 0))
+        )
+
+    assert extra_work(8) >= 20 * 10_000
+    assert 10_000 <= extra_work(9) < 2 * 10_000
+    assert _pdf_cost("", _pdf_reading_an_object_stream(8, 20, 10_000)) == _pdf_cost(
+        "", _pdf_reading_an_object_stream(8, 20, 0)
+    )
+
+
+@pytest.mark.parametrize("index", [b"9 0 8 1 ", b"9 0 8 +1 "], ids=["offsets", "signed_offset"])
+def test_a_pdf_whose_object_stream_entries_run_into_the_next_entry_has_no_count_at_any_pdf_work_limit(index: bytes):
+    assert not _counts_within_pdf_work(_pdf_with_object_stream(index, b"((x))"), 10**12)
+    assert _counts_within_pdf_work(_pdf_with_object_stream(b"9 0 8 4 ", b"(x) (y)"), 10**6)
+
+
+@pytest.mark.parametrize("index", [b"9 0 8 1 ", b"9 0 8 +1 "], ids=["offsets", "signed_offset"])
+def test_a_pdf_whose_stored_objects_overlap_keeps_its_page_count_outside_a_hold(index: bytes):
+    assert _pdf_cost("", _pdf_with_object_stream(index, b"((x))")) == _pdf_cost(
+        "", _pdf_with_object_stream(b"9 0 8 4 ", b"(x) (y)")
+    )
+
+
+def _without_a_usable_startxref(pdf_base64: str, trailing: bytes = b"") -> str:
+    before, _, _ = base64.b64decode(pdf_base64).rpartition(b"startxref\n")
+    return base64.b64encode(before + trailing + b"startxref\n1\n%%EOF\n").decode()
+
+
+def _pdf_with_a_note(note_bytes: int, padding: int = 0, line: str = _REVENUE_LINE) -> str:
+    unread_stream: Final = f"<< /Length {padding} >>\nstream\n".encode() + b"%" * padding + b"\nendstream"
+    return _pdf_base64(
+        (line,),
+        xobjects=(unread_stream,),
+        page_resources=f"<< /Font << /F1 3 0 R >> /Note ({'a' * note_bytes}) >>",
+    )
+
+
+@pytest.mark.parametrize("place", [str, _without_a_usable_startxref], ids=["placed", "found_by_a_scan"])
+@pytest.mark.parametrize("padding", [0, 1_000_000], ids=["small_file", "large_file"])
+def test_reads_of_the_pdf_file_past_a_share_each_count_gets_add_to_the_pdf_work_it_needs(
+    place: Callable[[str], str], padding: int
+):
+    least: Final = _least_pdf_work_that_counts(place(_pdf_with_a_note(0, padding)))
+
+    assert _counts_within_pdf_work(place(_pdf_with_a_note(20_000, padding)), least + 10_000)
+    assert not _counts_within_pdf_work(place(_pdf_with_a_note(400_000, padding)), least + 100_000)
+
+
+@pytest.mark.parametrize("reads", [nullcontext, shared_pdf_reads], ids=["own_reads", "shared_reads"])
+def test_the_pdfs_in_one_count_share_the_reads_of_the_pdf_file_it_gets_free(
+    reads: Callable[[], AbstractContextManager[None]],
+):
+    pdfs: Final = tuple(_pdf_with_a_note(60_000, line=line) for line in ("first", "second", "third"))
+
+    with reads():
+        assert all(_counts_within_pdf_work(pdf, 10_000) for pdf in pdfs)
+        assert not _counts_pdfs_within_pdf_work(pdfs, 50_000)
+
+
+def test_each_token_in_an_object_stream_adds_to_the_pdf_work_it_needs():
+    tokens: Final = _pdf_with_object_stream(b"9 0 ", b"[" + b"()" * 50_000 + b"]", 9)
+    spaces: Final = _pdf_with_object_stream(b"9 0 ", b"[" + b" " * 100_000 + b"]", 9)
+
+    assert _counts_within_pdf_work(spaces, 110_000)
+    assert not _counts_within_pdf_work(tokens, 200_000)
+
+
+def test_the_pdf_work_a_cross_reference_stream_needs_grows_with_the_entries_it_declares():
+    assert _least_pdf_work_that_counts(
+        _pdf_with_object_stream(b"9 0 ", b"null", 9, size=50_000)
+    ) > _least_pdf_work_that_counts(_pdf_with_object_stream(b"9 0 ", b"null", 9)) + 50_000
+
+
+def test_the_pdf_work_a_cross_reference_stream_needs_grows_with_the_bytes_it_decodes_to():
+    padding: Final = 640_000
+
+    assert _least_pdf_work_that_counts(
+        _pdf_with_object_stream(b"9 0 ", b"null", 9, xref_padding=padding, compress_xref=True)
+    ) > _least_pdf_work_that_counts(_pdf_with_object_stream(b"9 0 ", b"null", 9, compress_xref=True)) + padding // 128
+
+
+def test_a_pdf_whose_object_scan_finds_more_objects_than_the_pdf_work_pays_for_has_no_count_at_that_limit():
+    found: Final = _pdf_with_object_stream(b"9 0 ", b"null", 9)
+
+    assert not _counts_within_pdf_work(_without_a_usable_startxref(found, b"999 0 obj\n" * 1_000), 10_000)
+    assert _counts_within_pdf_work(_without_a_usable_startxref(found, b"999 0 xyz\n" * 1_000), 10_000)
+
+
+def test_an_object_stream_an_object_scan_finds_needs_pdf_work_for_its_whole_stream_when_no_page_reads_it():
+    padding: Final = 50_000
+
+    assert _least_pdf_work_that_counts(
+        _without_a_usable_startxref(_pdf_reading_an_object_stream(8, 0, padding))
+    ) >= _least_pdf_work_that_counts(_without_a_usable_startxref(_pdf_reading_an_object_stream(8, 0, 0))) + 2 * padding
+
+
+def _pdf_placing(objects: int, wrong_length: bool) -> str:
+    placed: Final = base64.b64decode(_pdf_base64((_REVENUE_LINE,), xobjects=(b"null",) * objects))
+    if not wrong_length:
+        return base64.b64encode(placed).decode()
+    before, marker, rest = placed.partition(b"<< /Length ")
+    digits: Final = rest[: rest.index(b" ")]
+    return base64.b64encode(before + marker + b"1".rjust(len(digits), b"0") + rest[len(digits) :]).decode()
+
+
+def test_the_pdf_work_a_stream_with_a_wrong_length_needs_grows_with_the_objects_the_file_places():
+    def extra_work(objects: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_placing(objects, True)) - _least_pdf_work_that_counts(
+            _pdf_placing(objects, False)
+        )
+
+    assert extra_work(2_000) >= extra_work(0) + 2_000 // 8
+    assert _pdf_cost("", _pdf_placing(2_000, True)) == _pdf_cost("", _pdf_placing(2_000, False))
+
+
+_REVENUE_CONTENT: Final = f"BT /F1 12 Tf 72 720 Td ({_REVENUE_LINE}) Tj ET".encode() + b" " * 4_000
+
+
+def _pdf_drawing_stream(data: bytes, dictionary: str) -> str:
+    stream: Final = f"<< /Length {len(data)} {dictionary} >>\nstream\n".encode() + data + b"\nendstream"
+    return _pdf_base64(("",), xobjects=(stream,), page_resources="<< /Font << /F1 3 0 R >> >>", contents="6 0 R")
+
+
+def _in_rows(data: bytes, width: int) -> bytes:
+    return b"".join(b"\x00" + data[start : start + width] for start in range(0, len(data), width))
+
+
+def _pdf_drawing_rows(width: int) -> str:
+    return _pdf_drawing_stream(
+        zlib.compress(_in_rows(_REVENUE_CONTENT, width)),
+        f"/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns {width} >>",
+    )
+
+
+def test_each_row_of_a_page_content_stream_with_decode_parameters_adds_to_the_pdf_work_it_needs():
+    plain: Final = _pdf_drawing_stream(zlib.compress(_REVENUE_CONTENT), "/Filter /FlateDecode")
+
+    def extra_work(width: int) -> int:
+        return _least_pdf_work_that_counts(_pdf_drawing_rows(width)) - _least_pdf_work_that_counts(plain)
+
+    assert extra_work(1) >= len(_REVENUE_CONTENT)
+    assert len(_REVENUE_CONTENT) // 4 <= extra_work(len(_REVENUE_CONTENT)) < len(_REVENUE_CONTENT)
+    assert _pdf_cost("", _pdf_drawing_rows(1)) == _pdf_cost("", plain) == _pdf_cost("", _pdf_base64((_REVENUE_LINE,)))
+
+
+def test_a_pdf_stream_with_decode_parameters_on_an_earlier_filter_has_no_count_at_any_pdf_work_limit():
+    rows: Final = "<< /Predictor 12 /Columns 1 >>"
+    earlier: Final = _pdf_drawing_stream(
+        zlib.compress(zlib.compress(_in_rows(zlib.compress(_REVENUE_CONTENT), 1))),
+        f"/Filter [/FlateDecode /FlateDecode] /DecodeParms [{rows} null]",
+    )
+    last: Final = _pdf_drawing_stream(
+        zlib.compress(zlib.compress(_in_rows(_REVENUE_CONTENT, 1))),
+        f"/Filter [/FlateDecode /FlateDecode] /DecodeParms [null {rows}]",
+    )
+
+    assert not _counts_within_pdf_work(earlier, 10**12)
+    assert _counts_within_pdf_work(last, 10**6)
+
+
+def test_a_page_content_stream_whose_stored_bytes_cannot_bound_its_decoding_has_no_count_at_any_pdf_work_limit():
+    stored: Final = base64.a85encode(_REVENUE_CONTENT, adobe=True)
+
+    assert not _counts_within_pdf_work(_pdf_drawing_stream(stored, "/Filter [/DCTDecode /ASCII85Decode]"), 10**12)
+    assert _counts_within_pdf_work(_pdf_drawing_stream(stored, "/Filter /ASCII85Decode"), 10**6)
+
+
 _THREE_PAGE_PDF: Final = _pdf_base64((_REVENUE_LINE,) * 3)
 _OTHER_PDF: Final = _pdf_base64((_HEADCOUNT_LINE, ""))
 
@@ -4185,7 +4629,7 @@ def test_repricing_a_line_wrapped_pdf_matches_the_unwrapped_one():
 def test_repricing_without_pypdf_moves_nothing(monkeypatch: pytest.MonkeyPatch):
     messages: Final = [{"role": "user", "content": [_document(_THREE_PAGE_PDF), _file(_OTHER_PDF)]}]
 
-    monkeypatch.setitem(sys.modules, "pypdf", None)
+    _uninstall_pypdf(monkeypatch)
 
     assert inline_pdf_token_deltas("", messages, ("openai", "single_image")) == {"openai": 0, "single_image": 0}
 
@@ -4629,8 +5073,6 @@ def test_image_estimate_prefers_each_backend_policy_over_the_requested_model(
     [
         ("unknown", "high"),
         ("claude-unregistered", "auto"),
-        ("gpt-4o", "original"),
-        ("gpt-5.2", "original"),
         ("gpt-6-astra", "invalid"),
         ("cohere/embed-english-v3.0", "auto"),
         ("bedrock/cohere.embed-multilingual-v3", "auto"),
@@ -4640,6 +5082,14 @@ def test_image_estimate_preserves_default_when_policy_is_unavailable(model: str,
     assert (
         estimate_image_tokens(model, _png_data_url(1024, 1024), detail) == litellm.constants.DEFAULT_IMAGE_TOKEN_COUNT
     )
+
+
+# OpenAI billed detail original exactly like high on these models in live /v1/responses calls on 2026-12-05
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "gpt-4o", "gpt-5.1", "gpt-4.1-mini", "gpt-5.2"])
+@pytest.mark.parametrize("side", [1024, 4096])
+def test_image_estimate_counts_original_detail_like_high_where_openai_bills_it_so(model: str, side: int) -> None:
+    data: Final = _png_data_url(side, side)
+    assert estimate_image_tokens(model, data, "original") == estimate_image_tokens(model, data, "high")
 
 
 @pytest.mark.parametrize(

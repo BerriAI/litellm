@@ -109,6 +109,7 @@ proxy = [
     "expression>=5.6.0,<6.0",
     "backports-zstd>=1.0.0,<2.0; python_version < '3.14'",
     "semver>=3.0.4,<4",
+    "pypdf>=7.2.0,<8.0",
 ]
 # Thin client install for the `lite` CLI on developer laptops. The CLI's heavy
 # imports are all guarded, so it runs on the base SDK plus these packages, and
@@ -206,7 +207,7 @@ proxy-runtime = [
     "mangum>=0.17.0,<1.0",
     "azure-ai-contentsafety>=1.0.0,<2.0",
     "azure-storage-file-datalake>=12.20.0,<13.0",
-    "pypdf>=7.0.0,<8.0",
+    "pypdf>=7.2.0,<8.0",
     "llm-sandbox>=0.3.39,<1.0",
     "detect-secrets>=1.5.0,<2.0",
 ]
@@ -341,7 +342,7 @@ benchmarks = [
     "fastapi>=0.136.3,<1.0",
     "mcp>=2.3.0,<3",
     "a2a-sdk==1.1.0",
-    "pypdf>=7.0.0,<8.0",
+    "pypdf>=7.2.0,<8.0",
 ]
 
 [build-system]
