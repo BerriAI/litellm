@@ -1145,12 +1145,15 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
             },
         )
 
-    def _uploaded_record(self, deployment: Mapping[str, object]) -> Mapping[str, object]:
+    def _uploaded_record(
+        self, deployment: Mapping[str, object], body: Mapping[str, object] | None = None
+    ) -> Mapping[str, object]:
         row: Final = {
             "custom_id": "req-001",
             "method": "POST",
             "url": "/v1/chat/completions",
-            "body": {
+            "body": body
+            or {
                 "model": "opus-batch-profile",
                 "messages": [{"role": "user", "content": "Reply with only the number 1."}],
                 "max_tokens": 16,
@@ -1211,6 +1214,53 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
         ]
         assert record["modelInput"]["inferenceConfig"] == {"maxTokens": 16}
         assert "anthropic_version" not in record["modelInput"]
+
+    @pytest.mark.parametrize(
+        ("profile_model", "native_line"),
+        [
+            (
+                "anthropic.claude-opus-5",
+                {
+                    "anthropic_version": "bedrock-2023-05-31",
+                    "max_tokens": 16,
+                    "top_k": 5,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "image",
+                                    "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="},
+                                },
+                                {"type": "text", "text": "What is this?"},
+                            ],
+                        },
+                        {
+                            "role": "assistant",
+                            "content": [{"type": "tool_use", "id": "t1", "name": "look", "input": {}}],
+                        },
+                        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "a cat"}]},
+                    ],
+                },
+            ),
+            (
+                "amazon.nova-pro-v1:0",
+                {"inferenceConfig": {"maxTokens": 16}, "messages": [{"role": "user", "content": [{"text": "Hi"}]}]},
+            ),
+            ("amazon.nova-pro-v1:0", {"messages": [{"role": "user", "content": [{"text": "Hi"}]}]}),
+        ],
+        ids=["anthropic-messages", "converse", "converse-without-inference-config"],
+    )
+    def test_profile_line_already_in_bedrocks_own_format_uploads_as_written(
+        self, profile_model: str, native_line: Mapping[str, object]
+    ):
+        with respx.mock(assert_all_called=False) as aws:
+            aws.get(self.PROFILE_URL).mock(return_value=self._profile(profile_model))
+            record: Final = self._uploaded_record(
+                {"model": f"bedrock/{self.PROFILE_ARN}"}, body={"model": "batch-profile", **native_line}
+            )
+
+        assert record["modelInput"] == native_line
 
     @pytest.mark.parametrize(
         ("deployment", "lookups"),

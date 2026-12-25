@@ -42,7 +42,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
     split_configured_cloud_bucket_name,
     validate_managed_cloud_file_id,
 )
-from litellm.litellm_core_utils.core_helpers import require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, require_attributes
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     text_completion_prompt_to_messages,
 )
@@ -231,6 +231,21 @@ def _configured_base_model(litellm_params: Mapping[str, object]) -> str | None:
         return None
     model_id: Final = strip_bedrock_routing_prefix(base_model)
     return model_id if BaseAWSLLM.get_bedrock_invoke_provider(model_id) is not None else None
+
+
+_BEDROCK_NATIVE_BODY_KEYS: Final = frozenset({"anthropic_version", "inferenceConfig"})
+
+
+def _is_bedrock_native_chat_body(body: Mapping[str, object]) -> bool:
+    if not _BEDROCK_NATIVE_BODY_KEYS.isdisjoint(body):
+        return True
+    messages: Final = as_object_list(body.get("messages")) or ()
+    return any(_has_untyped_content_part(message) for message in messages)
+
+
+def _has_untyped_content_part(message: object) -> bool:
+    content: Final = as_object_list((as_str_mapping(message) or {}).get("content")) or ()
+    return any(part is not None and "type" not in part for part in map(as_str_mapping, content))
 
 
 def _profile_lookup_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -1358,9 +1373,12 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         target_model: str = "",
         model_info: Mapping[str, object] | None = None,
         deployment_drop_params: object = None,
+        keep_native_lines: bool = False,
     ) -> tuple[_BedrockBatchRecord, ...]:
         return tuple(
-            self._transform_batch_input_line(idx, batch_input_line, target_model, model_info, deployment_drop_params)
+            self._transform_batch_input_line(
+                idx, batch_input_line, target_model, model_info, deployment_drop_params, keep_native_lines
+            )
             for idx, batch_input_line in enumerate(batch_input_lines)
         )
 
@@ -1371,10 +1389,16 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         target_model: str,
         model_info: Mapping[str, object] | None,
         deployment_drop_params: object,
+        keep_native_lines: bool,
     ) -> _BedrockBatchRecord:
         try:
             return self._transform_openai_batch_record(
-                idx, batch_input_line.record, target_model, model_info, deployment_drop_params=deployment_drop_params
+                idx,
+                batch_input_line.record,
+                target_model,
+                model_info,
+                deployment_drop_params=deployment_drop_params,
+                keep_native_lines=keep_native_lines,
             )
         except _S3MediaInBatchRecord as e:
             raise _batch_line_error(batch_input_line.line_number, str(e), target_model) from e
@@ -1391,14 +1415,20 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         target_model: str,
         model_info: Mapping[str, object] | None = None,
         deployment_drop_params: object = None,
+        keep_native_lines: bool = False,
     ) -> _BedrockBatchRecord:
         import litellm
 
         openai_body: Final = openai_record.get("body", {})
         record_model: Final = openai_body.get("model", "")
         resolved_model: Final = litellm.model_alias_map.get(record_model, record_model)
-        model_for_transform, provider = self._resolve_batch_record_model_and_provider(
-            record_model=resolved_model, target_model=target_model
+        record_kind: Final = self._classify_batch_record(openai_record)
+        model_for_transform, provider = (
+            (resolved_model, None)
+            if keep_native_lines
+            and record_kind is BedrockBatchRecordKind.CHAT
+            and _is_bedrock_native_chat_body(openai_body)
+            else self._resolve_batch_record_model_and_provider(record_model=resolved_model, target_model=target_model)
         )
 
         # Route to the embedding transformer when the OpenAI batch line
@@ -1406,7 +1436,6 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         # to chat completions first. We branch here (rather than inside
         # `_map_openai_to_bedrock_params`) so the chat helper keeps its
         # narrow contract and the embedding helper can evolve independently.
-        record_kind: Final = self._classify_batch_record(openai_record)
         model_input: Final = (
             self._map_openai_embedding_to_bedrock_params(openai_request_body=openai_body, model=model_for_transform)
             if record_kind is BedrockBatchRecordKind.EMBEDDING
@@ -1469,6 +1498,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 target_model=_model_behind_target(target_model, litellm_params),
                 model_info=_upload_deployment_model_info(litellm_params),
                 deployment_drop_params=litellm_params.get("drop_params"),
+                keep_native_lines=is_bedrock_application_inference_profile_arn(target_model),
             )
             file_content = "\n".join(json.dumps(item) for item in bedrock_jsonl_content)
         elif isinstance(extracted_file_data_content, bytes):
