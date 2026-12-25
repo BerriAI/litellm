@@ -371,6 +371,72 @@ async def test_cache_hit_reports_zero_response_cost(copilot_response_cache: Cach
     assert second._hidden_params["response_cost"] == 0
 
 
+class _BilledCostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.billed: Final[dict[str, object]] = {}
+
+    def log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.billed[str(kwargs["litellm_call_id"])] = kwargs.get("response_cost")
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.log_success_event(kwargs, response_obj, start_time, end_time)
+
+
+async def _streamed_usage_cost(sync_mode: bool, messages: list[dict[str, str]], call_id: str) -> object:
+    request: Final[dict[str, object]] = {
+        "model": "gpt-4o-mini",
+        "messages": messages,
+        "mock_response": "hi there " * 50,
+        "caching": True,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "litellm_call_id": call_id,
+    }
+    if sync_mode:
+        chunks: Final = tuple(litellm.completion(**request))
+    else:
+        stream: Final = await litellm.acompletion(**request)
+        chunks = tuple([chunk async for chunk in stream])
+    usage: Final = next(chunk.usage for chunk in reversed(chunks) if getattr(chunk, "usage", None) is not None)
+    return getattr(usage, "cost", None)
+
+
+async def _settle(condition: Callable[[], bool]) -> None:
+    for _ in range(200):
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        if condition():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("timed out waiting for the cache write and success logs")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_streamed_cache_hit_reports_the_cost_it_bills(
+    copilot_response_cache: Cache, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    recorder: Final = _BilledCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    messages: Final = [{"role": "user", "content": f"streamed cache cost {uuid.uuid4()}"}]
+    cache_backend: Final = copilot_response_cache.cache
+    assert isinstance(cache_backend, InMemoryCache)
+
+    miss_cost: Final = await _streamed_usage_cost(sync_mode, messages, "stream-miss")
+    await _settle(lambda: bool(cache_backend.cache_dict) and "stream-miss" in recorder.billed)
+    hit_cost: Final = await _streamed_usage_cost(sync_mode, messages, "stream-hit")
+    await _settle(lambda: "stream-hit" in recorder.billed)
+
+    assert isinstance(miss_cost, float) and miss_cost > 0
+    assert recorder.billed["stream-miss"] == pytest.approx(miss_cost)
+    assert (hit_cost, recorder.billed["stream-hit"]) == (0.0, 0.0)
+
+
 @pytest.mark.asyncio
 async def test_async_cache_hits_never_use_up_a_deployment_tpm_limit(copilot_response_cache: Cache) -> None:
     router: Final = litellm.Router(

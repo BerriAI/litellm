@@ -1461,6 +1461,7 @@ class LLMCachingHandler:
             convert_to_streaming_response_async,
         )
 
+        logging_obj.record_cache_hit()
         _stream_cached_result: AsyncGenerator[ModelResponseStream, None] | Generator[ModelResponseStream, None, None]
         if call_type == CallTypes.acompletion.value or call_type == CallTypes.atext_completion.value:
             _stream_cached_result = convert_to_streaming_response_async(

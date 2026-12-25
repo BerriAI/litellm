@@ -7626,6 +7626,12 @@ class Logging(LiteLLMLoggingBaseClass):
     def record_cached_model_prefix(self, model_prefix: str) -> None:
         self.cached_model_prefix = model_prefix
 
+    def record_cache_hit(self) -> None:
+        self.model_call_details["cache_hit"] = True
+
+    def served_from_cache(self) -> bool:
+        return self.model_call_details.get("cache_hit") is True
+
     def record_bridged_chat_request(
         self, optional_params: Mapping[str, object], litellm_params: Mapping[str, object]
     ) -> None:

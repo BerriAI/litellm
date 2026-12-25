@@ -1750,9 +1750,13 @@ def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_ob
     if (
         computed_cost > 0
         or isinstance(getattr(usage, "cost", None), (int, float))
-        or logging_obj.is_usage_explicitly_free(response)
+        or _bill_is_a_known_zero(response, logging_obj)
     ):
         stamp_litellm_bill_on_usage(response, usage, float(computed_cost))
+
+
+def _bill_is_a_known_zero(response: ModelResponse, logging_obj: "Logging") -> bool:
+    return logging_obj.served_from_cache() or logging_obj.is_usage_explicitly_free(response)
 
 
 def _field_of(value: object, name: str) -> object:
