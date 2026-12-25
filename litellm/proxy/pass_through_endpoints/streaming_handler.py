@@ -97,36 +97,43 @@ def _upstream_origin(upstream_url: str) -> str:
     return f"{upstream.scheme}://{upstream.netloc.decode()}" if upstream.host else ""
 
 
-_MODEL_NAME: Final = re.compile(r"[\w.:/@+-]{1,256}")
-_METADATA_BUCKETS: Final = ("metadata", "litellm_metadata")
+_MODEL_NAME: Final = re.compile(r"(?!.*//)[\w.:/@+-]{1,256}")
+_SERVER_SET_ALERT_FIELDS: Final = ("user_api_key_alias", "user_api_key_team_alias")
 
 
 def _model_name(value: object) -> str | None:
     return value if isinstance(value, str) and value != "unknown" and _MODEL_NAME.fullmatch(value) else None
 
 
-def _without_malformed_model_group(metadata: Mapping[str, object]) -> Mapping[str, object]:
-    return {key: value for key, value in metadata.items() if key != "model_group" or _model_name(value)}
+def _server_set_alert_metadata(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    metadata: Final = {
+        **(as_str_mapping(litellm_params.get("metadata")) or {}),
+        **(as_str_mapping(litellm_params.get("litellm_metadata")) or {}),
+    }
+    routed_model_group: Final = metadata.get("deployment_model_name")
+    return {
+        **{field: metadata[field] for field in _SERVER_SET_ALERT_FIELDS if field in metadata},
+        **({"model_group": routed_model_group} if isinstance(routed_model_group, str) else {}),
+    }
 
 
 def with_upstream_debug_info(error: Exception, litellm_logging_obj: LiteLLMLoggingObj, upstream_url: str) -> Exception:
     call_details: Final = as_str_mapping(litellm_logging_obj.model_call_details) or {}
     litellm_params: Final = as_str_mapping(call_details.get("litellm_params")) or {}
-    metadata_buckets: Final = {
-        bucket: _without_malformed_model_group(metadata)
-        for bucket, metadata in ((name, as_str_mapping(litellm_params.get(name))) for name in _METADATA_BUCKETS)
-        if metadata is not None
-    }
     model: Final = (
-        _model_name(litellm_logging_obj.model)
-        or _model_name(VertexPassthroughLoggingHandler.extract_model_from_url(upstream_url))
+        _model_name(VertexPassthroughLoggingHandler.extract_model_from_url(upstream_url))
+        or _model_name(litellm_logging_obj.model)
         or "unknown"
     )
     return with_deployment_debug_info(
         error,
         model,
         _custom_llm_provider_of(litellm_logging_obj) or "",
-        {**litellm_params, **metadata_buckets, "api_base": _upstream_origin(upstream_url)},
+        {
+            "litellm_call_id": litellm_logging_obj.litellm_call_id,
+            "metadata": _server_set_alert_metadata(litellm_params),
+            "api_base": _upstream_origin(upstream_url),
+        },
     )
 
 

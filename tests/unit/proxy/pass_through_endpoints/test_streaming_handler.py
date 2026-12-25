@@ -694,7 +694,8 @@ def test_a_flat_priced_fal_submit_relayed_as_a_stream_is_billed_its_request_pric
 GEMINI_ORIGIN: Final = "https://generativelanguage.example"
 GEMINI_STREAM_URL: Final = f"{GEMINI_ORIGIN}/v1beta/models/gemini-3.8-flash:streamGenerateContent"
 CALLER_METADATA: Final = {"user_api_key_alias": "alert-key", "user_api_key_team_alias": "alert-team"}
-ROUTED_METADATA: Final = {**CALLER_METADATA, "model_group": "vertex-alias", "deployment": "vertex_ai/gemini-3.8-flash"}
+ROUTED_METADATA: Final = {**CALLER_METADATA, "deployment_model_name": "vertex-alias"}
+CLIENT_METADATA: Final = {**CALLER_METADATA, "model_group": "client-group", "deployment": "client-deployment"}
 
 
 class _CutUpstreamStream(httpx.AsyncByteStream):
@@ -752,9 +753,10 @@ async def _relay_cut_stream(
     ("metadata", "deployment_lines"),
     [
         (CALLER_METADATA, ()),
-        (ROUTED_METADATA, ("model_group: `vertex-alias`", "deployment: `vertex_ai/gemini-3.8-flash`")),
+        (ROUTED_METADATA, ("model_group: `vertex-alias`",)),
+        (CLIENT_METADATA, ()),
     ],
-    ids=["no-router-deployment", "router-deployment"],
+    ids=["no-router-deployment", "router-deployment", "client-sent-routing-fields"],
 )
 async def test_a_pass_through_stream_cut_mid_way_raises_its_error_naming_the_upstream_and_the_caller(
     metadata: Mapping[str, object], deployment_lines: tuple[str, ...]
@@ -770,6 +772,7 @@ async def test_a_pass_through_stream_cut_mid_way_raises_its_error_naming_the_ups
     assert "Key Name: `alert-key`\nTeam: `alert-team`" in debug_info
     assert all(line in debug_info for line in deployment_lines), debug_info
     assert ("model_group" in debug_info) is bool(deployment_lines), debug_info
+    assert "deployment:" not in debug_info and "client-" not in debug_info, debug_info
     assert query_secret not in debug_info
 
 
@@ -788,25 +791,26 @@ async def test_a_pass_through_stream_cut_keeps_the_details_its_own_upstream_erro
     assert GEMINI_STREAM_URL not in debug_info
 
 
+ANTHROPIC_STREAM_URL: Final = "https://api.anthropic.example/v1/messages"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("logged_model", "model_line", "keeps_model_group"),
+    ("url_route", "logged_model", "model_line"),
     [
-        ("claude-haiku-5-5", "Model: claude-haiku-5-5\n", True),
-        ("free text <with> spaces", "Model: gemini-3.8-flash\n", False),
+        (ANTHROPIC_STREAM_URL, "claude-haiku-5-5", "Model: claude-haiku-5-5\n"),
+        (ANTHROPIC_STREAM_URL, "free text <with> spaces", "Model: unknown\n"),
+        (ANTHROPIC_STREAM_URL, "https://link.example/x", "Model: unknown\n"),
+        (GEMINI_STREAM_URL, "claude-haiku-5-5", "Model: gemini-3.8-flash\n"),
     ],
-    ids=["model-id", "free-text"],
+    ids=["body-model-id", "body-free-text", "body-url", "url-model-wins"],
 )
 async def test_a_pass_through_stream_cut_alert_names_only_well_formed_model_names(
-    logged_model: str, model_line: str, keeps_model_group: bool
+    url_route: str, logged_model: str, model_line: str
 ) -> None:
-    error: Final = await _relay_cut_stream(
-        {**CALLER_METADATA, "model_group": logged_model}, GEMINI_STREAM_URL, model=logged_model
-    )
+    error: Final = await _relay_cut_stream(CALLER_METADATA, url_route, model=logged_model)
 
     debug_info: Final = getattr(error, "litellm_debug_info", None)
     assert isinstance(debug_info, str)
     assert model_line in debug_info
-    assert (f"model_group: `{logged_model}`" in debug_info) is keeps_model_group
-    assert "<with>" not in debug_info
-
+    assert "<with>" not in debug_info and "link.example" not in debug_info
