@@ -90,3 +90,66 @@ def test_forwarded_client_header_on_rerank_is_excluded_from_the_sigv4_signature(
                 {"index": 0, "relevance_score": 0.1},
             ], response.text
             assert len(wire.drain()) == 1
+
+
+def _answer(request: Request) -> Reply:
+    return Reply(body=RESPONSE)
+
+
+def test_a_caller_chosen_api_base_on_bedrock_rerank_is_signed_only_with_the_callers_own_aws_keys(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    empty: Final = tmp_path / "empty-aws-config"
+    empty.write_text("")
+    overrides: Final = {
+        "AWS_CONFIG_FILE": str(empty),
+        "AWS_SHARED_CREDENTIALS_FILE": str(empty),
+        "AWS_EC2_METADATA_DISABLED": "true",
+        "AWS_ACCESS_KEY_ID": "proxy-identity-key-id",
+        "AWS_SECRET_ACCESS_KEY": "proxy-identity-secret",
+        "AWS_SESSION_TOKEN": "proxy-identity-session-token",
+        "LITELLM_RUST": "false",
+    }
+    with wire_server(_answer) as wire:
+        with (
+            owned_proxy(
+                gateway,
+                tmp_path,
+                overrides,
+                remove_environment=tuple(name for name in os.environ if name.startswith("AWS_")),
+            ) as candidate,
+            candidate.scenario() as scenario,
+        ):
+            model: Final = scenario.model(
+                model=MODEL,
+                api_key=None,
+                api_base=None,
+                aws_region_name="us-east-1",
+                aws_access_key_id="deployment-key-id",
+                aws_secret_access_key="deployment-secret",
+                aws_session_token="deployment-session-token",
+                configurable_clientside_auth_params=["api_base", "aws_access_key_id", "aws_secret_access_key"],
+            )
+            body: Final = {
+                "model": model,
+                "query": "synthetic rerank query",
+                "documents": ["first synthetic document", "second synthetic document"],
+                "api_base": wire.url,
+                "api_key": "caller-api-key",
+            }
+
+            refused: Final = candidate.request("POST", "/v1/rerank", body)
+            assert refused.status_code == 401, refused.text
+            assert "aws_access_key_id and aws_secret_access_key" in refused.text
+            assert wire.drain() == ()
+
+            signed: Final = candidate.request(
+                "POST",
+                "/v1/rerank",
+                {**body, "aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"},
+            )
+            assert signed.status_code == 200, signed.text
+            received: Final = wire.drain()
+            assert [request.target for request in received] == ["/rerank"]
+            assert received[0].headers["authorization"].startswith("AWS4-HMAC-SHA256 Credential=caller-key-id/")
+            assert "x-amz-security-token" not in received[0].headers

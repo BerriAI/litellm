@@ -283,6 +283,55 @@ async def test_request_level_api_key_replaces_the_deployment_key_on_the_host_cal
     )
 
 
+_DEPLOYMENT_AWS_IDENTITY: Final = {
+    "aws_access_key_id": "deployment-key-id",
+    "aws_secret_access_key": "deployment-secret",
+    "aws_session_token": "deployment-session-token",
+    "aws_profile_name": "deployment-profile",
+}
+
+
+def _aws_identity(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS
+
+    return {key: kwargs[key] for key in AWS_AUTH_PARAM_KEYS if kwargs.get(key) is not None}
+
+
+@pytest.mark.parametrize(
+    "caller_identity",
+    [
+        pytest.param({}, id="no caller keys"),
+        pytest.param(
+            {"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}, id="caller key pair"
+        ),
+    ],
+)
+async def test_a_rerank_whose_caller_sets_api_base_carries_none_of_the_deployments_aws_identity(
+    make_core: MakeCore, host: ScriptedHost, caller_identity: dict[str, str]
+):
+    core: Final = _one_group(make_core, model="bedrock/cohere.rerank-v3-5:0", **_DEPLOYMENT_AWS_IDENTITY)
+
+    await core.arerank(  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+        model="g", query="q", documents=["a"], api_base="https://caller.example", **caller_identity
+    )
+
+    sent: Final = host.calls_to("arerank")[0].kwargs
+    assert _aws_identity(sent) == caller_identity
+    assert sent["anthropic_disable_workload_identity_federation"] is True
+
+
+async def test_a_rerank_on_the_deployments_own_endpoint_keeps_its_aws_identity(
+    make_core: MakeCore, host: ScriptedHost
+):
+    core: Final = _one_group(make_core, model="bedrock/cohere.rerank-v3-5:0", **_DEPLOYMENT_AWS_IDENTITY)
+
+    await core.arerank(model="g", query="q", documents=["a"])  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+
+    sent: Final = host.calls_to("arerank")[0].kwargs
+    assert _aws_identity(sent) == _DEPLOYMENT_AWS_IDENTITY
+    assert "anthropic_disable_workload_identity_federation" not in sent
+
+
 async def test_construction_registers_no_outcome_callbacks(make_core: MakeCore, host: ScriptedHost):
     """The core records every attempt's outcome itself, so it registers no callbacks on its host."""
     core: Final = _one_group(make_core)

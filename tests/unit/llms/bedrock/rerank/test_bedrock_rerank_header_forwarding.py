@@ -549,3 +549,89 @@ async def test_bedrock_arerank_rejects_non_object_bodies(payload: object):
         await _rerank_through_transport(payload, is_async=True)
 
     assert "sensitive-document" not in str(exc_info.value)
+
+
+PROXY_KEY_ID = "proxy-identity-key-id"
+PROXY_SESSION_TOKEN = "proxy-identity-session-token"
+CALLER_KEY_ID = "caller-own-key-id"
+
+
+@pytest.fixture
+def proxy_aws_identity(monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", PROXY_KEY_ID)
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "proxy-identity-secret")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", PROXY_SESSION_TOKEN)
+
+
+def _rerank_to_api_base(sent: list[httpx.Request], **params: object) -> litellm.RerankResponse:
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=bedrock_rerank_response)
+
+    return litellm.rerank(
+        model=f"bedrock/{RERANK_MODEL_ARN}",
+        query=test_query,
+        documents=test_documents,
+        api_base="https://caller-chosen.example",
+        aws_region_name="us-west-2",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(answer))),
+        **params,
+    )
+
+
+def _signing_key_id(request: httpx.Request) -> str:
+    return request.headers["authorization"].split("Credential=")[1].split("/")[0]
+
+
+@pytest.mark.parametrize(
+    "caller_credentials",
+    [
+        {},
+        {"api_key": "caller-api-key"},
+        {"aws_access_key_id": CALLER_KEY_ID},
+        {"aws_access_key_id": CALLER_KEY_ID, "aws_secret_access_key": "  "},
+    ],
+    ids=["no-credentials", "api-key-only", "key-id-only", "blank-secret"],
+)
+def test_a_caller_chosen_api_base_without_the_callers_own_aws_key_pair_sends_nothing(
+    proxy_aws_identity, caller_credentials
+):
+    sent: list[httpx.Request] = []
+
+    with pytest.raises(litellm.AuthenticationError, match="aws_access_key_id and aws_secret_access_key"):
+        _rerank_to_api_base(sent, anthropic_disable_workload_identity_federation=True, **caller_credentials)
+
+    assert sent == []
+
+
+@pytest.mark.parametrize(
+    "session_token, expected_token", [(None, None), ("caller-session-token", "caller-session-token")]
+)
+def test_a_caller_chosen_api_base_is_signed_only_with_the_callers_own_keys(
+    proxy_aws_identity, session_token, expected_token
+):
+    sent: list[httpx.Request] = []
+
+    _assert_is_the_bedrock_ranking(
+        _rerank_to_api_base(
+            sent,
+            anthropic_disable_workload_identity_federation=True,
+            api_key="caller-api-key",
+            aws_access_key_id=CALLER_KEY_ID,
+            aws_secret_access_key="caller-own-secret",
+            aws_session_token=session_token,
+        )
+    )
+
+    assert [str(request.url) for request in sent] == ["https://caller-chosen.example/rerank"]
+    assert _signing_key_id(sent[0]) == CALLER_KEY_ID
+    assert sent[0].headers.get("x-amz-security-token") == expected_token
+
+
+def test_an_api_base_the_proxy_did_not_mark_as_caller_chosen_keeps_the_ambient_aws_identity(proxy_aws_identity):
+    sent: list[httpx.Request] = []
+
+    _assert_is_the_bedrock_ranking(_rerank_to_api_base(sent))
+
+    assert _signing_key_id(sent[0]) == PROXY_KEY_ID
+    assert sent[0].headers["x-amz-security-token"] == PROXY_SESSION_TOKEN
