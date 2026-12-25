@@ -161,6 +161,14 @@ def chunk_has_reported_usage(chunk: object) -> bool:
     return _reported_usage_from_chunk(chunk) is not None
 
 
+def _unreported_server_tool_use(chunk: object) -> ServerToolUse | None:
+    usage: Final = chunk_usage(chunk)
+    server_tool_use: Final[object] = (
+        getattr(usage, "server_tool_use", None) if isinstance(usage, UnreportedUsage) else None
+    )
+    return server_tool_use if isinstance(server_tool_use, ServerToolUse) else None
+
+
 def _choice_has_annotations(choice: object) -> bool:
     choice_map: Final = as_str_mapping(choice)
     delta: Final[object] = choice_map.get("delta") if choice_map is not None else getattr(choice, "delta", None)
@@ -1263,7 +1271,11 @@ class ChunkProcessor:
             completion_tokens=recovered_completion_tokens,
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
-            server_tool_use=server_tool_use,
+            server_tool_use=(
+                server_tool_use
+                if server_tool_use is not None
+                else next(filter(None, map(_unreported_server_tool_use, chunks)), None)
+            ),
             web_search_requests=web_search_requests,
             google_maps_grounding_requests=google_maps_grounding_requests,
             completion_tokens_details=None if cursor_was_reset else completion_tokens_details,
