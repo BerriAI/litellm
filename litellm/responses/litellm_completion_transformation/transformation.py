@@ -1389,7 +1389,11 @@ def target_binds_thinking_blocks(model: str, custom_llm_provider: str | None) ->
     from litellm.exceptions import BadRequestError
     from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
     from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+    from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 
+    chat_config: Final = _resolved_chat_config(model, custom_llm_provider)
+    if not (isinstance(chat_config, AmazonConverseConfig) or chat_config_builds_anthropic_request(chat_config)):
+        return False
     try:
         _, resolved_provider = resolve_model_and_provider_for_metadata(
             model=model, custom_llm_provider=custom_llm_provider
