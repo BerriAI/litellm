@@ -10,6 +10,8 @@ from typing import Final, Protocol, TypeVar
 from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.auth.master_key_boot_check import SALT_KEY_ENV_VAR
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # legacy module exports
@@ -72,21 +74,11 @@ def _stored_litellm_params(row: SearchToolRecord) -> Mapping[str, object] | None
         return None
 
 
-_NESTED_PARAMS: Final = TypeAdapter(Mapping[str, object])
-
-
-def nested_litellm_params(value: object) -> Mapping[str, object] | None:
-    if not isinstance(value, Mapping):
-        return None
-    try:
-        return _NESTED_PARAMS.validate_python(value)
-    except ValidationError:
-        return None
-
-
-def _one_level_down(value: object, transform: Callable[[object], object]) -> object:
-    nested: Final = nested_litellm_params(value)
-    return transform(value) if nested is None else {key: transform(inner) for key, inner in nested.items()}
+def _with_each_string(value: object, transform: Callable[[object], object], depth: int = 0) -> object:
+    nested: Final = as_str_mapping(value)
+    if nested is None or depth >= DEFAULT_MAX_RECURSE_DEPTH:
+        return transform(value)
+    return {key: _with_each_string(inner, transform, depth + 1) for key, inner in nested.items()}
 
 
 def _encrypted_search_tool_value(value: object) -> object:
@@ -101,8 +93,8 @@ def _encrypted_search_tool_value(value: object) -> object:
 
 
 def encrypt_search_tool_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
-    """Encrypt every string value of a search tool's litellm_params for storage, including one dict level down."""
-    return {key: _one_level_down(value, _encrypted_search_tool_value) for key, value in litellm_params.items()}
+    """Encrypt every string value of a search tool's litellm_params for storage, nested dict values included."""
+    return {key: _with_each_string(value, _encrypted_search_tool_value) for key, value in litellm_params.items()}
 
 
 def _search_tool_plaintext(value: str) -> str | None:
@@ -119,7 +111,7 @@ def _decrypted_search_tool_value(value: object) -> object:
 
 def decrypt_search_tool_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
     """Decrypt stored litellm_params values; values that are not ciphertext are returned unchanged."""
-    return {key: _one_level_down(value, _decrypted_search_tool_value) for key, value in litellm_params.items()}
+    return {key: _with_each_string(value, _decrypted_search_tool_value) for key, value in litellm_params.items()}
 
 
 def _reencrypt_search_tool_value(value: object, encryption_key: str) -> object:
@@ -142,7 +134,7 @@ async def _rotate_search_tool_row(
             data={
                 "litellm_params": safe_dumps(
                     {
-                        key: _one_level_down(value, lambda inner: _reencrypt_search_tool_value(inner, encryption_key))
+                        key: _with_each_string(value, lambda inner: _reencrypt_search_tool_value(inner, encryption_key))
                         for key, value in expected_litellm_params.items()
                     }
                 )

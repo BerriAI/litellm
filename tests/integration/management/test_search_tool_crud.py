@@ -180,7 +180,7 @@ def test_agentcore_params_created_through_the_api_reach_the_gateway_signed_after
             ).encode()
         )
 
-    name: Final = f"agentcore-tool-{uuid.uuid4().hex}"
+    name: Final = f"gateway-tool-{uuid.uuid4().hex}"
     with (
         wire_server(respond) as wire,
         owned_proxy(

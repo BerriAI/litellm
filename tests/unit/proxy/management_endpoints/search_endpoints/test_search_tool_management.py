@@ -4,7 +4,7 @@ import secrets
 from collections.abc import Callable
 from datetime import datetime
 from types import SimpleNamespace
-from typing import Final
+from typing import Final, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1146,8 +1146,8 @@ def test_update_search_tool_never_sends_the_stored_key_to_a_new_endpoint(endpoin
             json={"search_tool": {"search_tool_name": "web", "litellm_params": {**shown_params, **endpoint_change}}},
         )
 
-    assert response.status_code == 200
-    assert router.settings().search_tools[0]["litellm_params"]["api_key"] == shown_params["api_key"]
+    assert response.status_code == 400, response.text
+    assert router.settings().search_tools[0]["litellm_params"] == stored_row["litellm_params"]
 
 
 @pytest.mark.asyncio
@@ -1717,9 +1717,16 @@ def _generated(prefix: str) -> str:
     return "-".join((prefix, secrets.token_hex(12)))
 
 
+class _EditOutcome(NamedTuple):
+    shown_params: dict[str, object]
+    edit_status: int
+    loaded_params: dict[str, object]
+    stored_params: dict[str, object]
+
+
 def _create_then_edit(
     sent_params: dict[str, object], edit: Callable[[dict[str, object]], dict[str, object]]
-) -> tuple[dict[str, object], dict[str, object], Router, _InMemorySearchToolsTable]:
+) -> _EditOutcome:
     """Create a tool through the API, then PUT back what `edit` makes of its listed params, as the dashboard does."""
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
     from litellm.proxy.proxy_server import ProxyConfig
@@ -1755,11 +1762,15 @@ def _create_then_edit(
                     }
                 },
             )
-            assert edited.status_code == 200, edited.text
     finally:
         app.dependency_overrides.pop(user_api_key_auth, None)
     assert listed_params == shown_params
-    return shown_params, router.settings().search_tools[0]["litellm_params"], router, table
+    return _EditOutcome(
+        shown_params,
+        edited.status_code,
+        router.settings().search_tools[0]["litellm_params"],
+        next(iter(table.rows.values())).litellm_params,
+    )
 
 
 def _agentcore_params() -> dict[str, object]:
@@ -1778,17 +1789,16 @@ def _agentcore_params() -> dict[str, object]:
 async def test_provider_params_created_through_the_api_survive_a_dashboard_edit(salt_key):
     sent_params: Final = _agentcore_params()
 
-    shown_params, loaded_params, _, table = _create_then_edit(sent_params, lambda listed: listed)
+    outcome: Final = _create_then_edit(sent_params, lambda listed: listed)
 
-    assert shown_params == {
+    assert outcome.shown_params == {
         **sent_params,
         "aws_access_key_id": _masked(sent_params["aws_access_key_id"]),
         "aws_secret_access_key": _masked(sent_params["aws_secret_access_key"]),
     }
-    assert loaded_params == sent_params
-    stored_params: Final = next(iter(table.rows.values())).litellm_params
-    assert sorted(stored_params) == sorted(sent_params)
-    assert [key for key, value in sent_params.items() if isinstance(value, str) and stored_params[key] == value] == []
+    assert (outcome.edit_status, outcome.loaded_params) == (200, sent_params)
+    assert sorted(outcome.stored_params) == sorted(sent_params)
+    assert [k for k, v in sent_params.items() if isinstance(v, str) and outcome.stored_params[k] == v] == []
 
 
 @pytest.mark.parametrize(
@@ -1801,15 +1811,23 @@ async def test_provider_params_created_through_the_api_survive_a_dashboard_edit(
     ids=["sts-endpoint-added", "role-changed", "api-base-changed"],
 )
 @pytest.mark.asyncio
-async def test_an_edit_that_changes_where_the_keys_go_never_gets_the_stored_secrets_back(salt_key, setting_change):
+async def test_an_edit_that_can_move_the_keys_and_sends_them_masked_is_refused(salt_key, setting_change):
     sent_params: Final = _agentcore_params()
 
-    _, loaded_params, _, _ = _create_then_edit(sent_params, lambda listed: {**listed, **setting_change})
+    outcome: Final = _create_then_edit(sent_params, lambda listed: {**listed, **setting_change})
 
-    assert (loaded_params["aws_access_key_id"], loaded_params["aws_secret_access_key"]) == (
-        _masked(sent_params["aws_access_key_id"]),
-        _masked(sent_params["aws_secret_access_key"]),
-    )
+    assert (outcome.edit_status, outcome.loaded_params) == (400, sent_params)
+
+
+@pytest.mark.asyncio
+async def test_an_edit_that_can_move_the_keys_saves_secrets_typed_again(salt_key):
+    sent_params: Final = _agentcore_params()
+    retyped: Final = {"aws_access_key_id": _generated("access"), "aws_secret_access_key": _generated("secret")}
+    moved: Final = {"aws_sts_endpoint": "https://sts.other-host.example", **retyped}
+
+    outcome: Final = _create_then_edit(sent_params, lambda listed: {**listed, **moved})
+
+    assert (outcome.edit_status, outcome.loaded_params) == (200, {**sent_params, **moved})
 
 
 @pytest.mark.parametrize(
@@ -1821,26 +1839,28 @@ async def test_an_edit_that_changes_where_the_keys_go_never_gets_the_stored_secr
 async def test_an_edit_of_a_setting_that_does_not_move_the_keys_keeps_the_stored_secrets(salt_key, setting_change):
     sent_params: Final = _agentcore_params()
 
-    _, loaded_params, _, _ = _create_then_edit(sent_params, lambda listed: {**listed, **setting_change})
+    outcome: Final = _create_then_edit(sent_params, lambda listed: {**listed, **setting_change})
 
-    assert loaded_params == {**sent_params, **setting_change}
+    assert (outcome.edit_status, outcome.loaded_params) == (200, {**sent_params, **setting_change})
 
 
 @pytest.mark.asyncio
-async def test_a_secret_header_is_masked_where_shown_and_kept_across_a_dashboard_edit(salt_key):
+async def test_nested_secrets_are_masked_where_shown_encrypted_at_rest_and_kept_across_a_dashboard_edit(salt_key):
     authorization: Final = " ".join(("Bearer", _generated("header")))
+    client_secret: Final = _generated("client")
     sent_params: Final = {
         "search_provider": "tavily",
         "api_key": _generated("tvly"),
         "extra_headers": {"Authorization": authorization, "x-search-team": "research"},
+        "extra_body": {"auth": {"client_secret": client_secret, "audience": "search"}},
     }
 
-    shown_params, loaded_params, _, table = _create_then_edit(sent_params, lambda listed: listed)
+    outcome: Final = _create_then_edit(sent_params, lambda listed: listed)
 
-    assert shown_params["extra_headers"] == {"Authorization": _masked(authorization), "x-search-team": "research"}
-    assert loaded_params == sent_params
-    stored_headers: Final = next(iter(table.rows.values())).litellm_params["extra_headers"]
-    assert authorization not in json.dumps(stored_headers)
+    assert outcome.shown_params["extra_headers"] == {"Authorization": _masked(authorization), "x-search-team": "research"}
+    assert outcome.shown_params["extra_body"] == {"auth": {"client_secret": _masked(client_secret), "audience": "search"}}
+    assert (outcome.edit_status, outcome.loaded_params) == (200, sent_params)
+    assert [secret for secret in (authorization, client_secret) if secret in json.dumps(outcome.stored_params)] == []
 
 
 def test_test_connection_on_a_proxy_search_tool_calls_the_downstream_tool_it_names(

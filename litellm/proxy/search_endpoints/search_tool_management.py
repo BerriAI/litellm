@@ -3,7 +3,9 @@ CRUD ENDPOINTS FOR SEARCH TOOLS
 """
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
+from functools import reduce
 from typing import Any, Final, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -11,7 +13,8 @@ from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH, UI_SESSION_TOKEN_TEAM_ID
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.proxy._types import (
     LiteLLM_TeamTable,
     LitellmUserRoles,
@@ -22,7 +25,6 @@ from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.search_endpoints.search_tool_registry import (
     SearchToolRegistry,
     keep_loaded_search_tools_that_do_not_decrypt,
-    nested_litellm_params,
 )
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.search import (
@@ -56,18 +58,42 @@ def _convert_datetime_to_str(value: datetime | str | None) -> str | None:
     return value
 
 
-def _shown_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values, has_sensitive_keyword
+SecretPath: TypeAlias = tuple[str, ...]
 
-    masked: Final = get_masked_values(litellm_params, unmasked_length=4, number_of_asterisks=4)
+
+def _with_secrets_replaced(
+    params: Mapping[str, object],
+    replace: Callable[[SecretPath, object], object],
+    path: SecretPath = (),
+) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.litellm_logging import has_sensitive_keyword
+
     return {
         key: (
-            get_masked_values(nested, unmasked_length=4, number_of_asterisks=4)
-            if not has_sensitive_keyword(key) and (nested := nested_litellm_params(value)) is not None
+            replace((*path, key), value)
+            if has_sensitive_keyword(key)
+            else _with_secrets_replaced(nested, replace, (*path, key))
+            if (nested := as_str_mapping(value)) is not None and len(path) < DEFAULT_MAX_RECURSE_DEPTH
             else value
         )
-        for key, value in masked.items()
+        for key, value in params.items()
     }
+
+
+def _masked_secret(path: SecretPath, value: object) -> object:
+    from litellm.litellm_core_utils.litellm_logging import get_masked_values
+
+    return get_masked_values({path[-1]: value}, unmasked_length=4, number_of_asterisks=4)[path[-1]]
+
+
+def _shown_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    return _with_secrets_replaced(litellm_params, _masked_secret)
+
+
+def _value_at(params: Mapping[str, object], path: SecretPath) -> object:
+    return reduce(
+        lambda value, key: None if (fields := as_str_mapping(value)) is None else fields.get(key), path, params
+    )
 
 
 TeamObjectLookup: TypeAlias = Callable[[str, UserAPIKeyAuth], Awaitable[LiteLLM_TeamTable]]
@@ -385,29 +411,39 @@ _SETTINGS_THAT_DO_NOT_MOVE_SECRETS: Final = frozenset(
 )
 
 
-def _settings_other_than(params: Mapping[str, object], secret_keys: frozenset[str]) -> Mapping[str, object]:
+@dataclass(frozen=True, slots=True)
+class _MaskedSecretsSentWithMovedSettings:
+    detail: str
+
+
+def _settings_besides_secrets(params: Mapping[str, object]) -> Mapping[str, object]:
     return {
         key: value
-        for key, value in params.items()
-        if key not in secret_keys and key not in _SETTINGS_THAT_DO_NOT_MOVE_SECRETS and value is not None
+        for key, value in _with_secrets_replaced(params, lambda _path, _value: None).items()
+        if key not in _SETTINGS_THAT_DO_NOT_MOVE_SECRETS and value is not None
     }
 
 
-def _keep_stored_secrets_sent_back_masked(sent: SearchTool, stored: SearchTool) -> SearchTool:
+def _keep_stored_secrets_sent_back_masked(
+    sent: SearchTool, stored: SearchTool
+) -> SearchTool | _MaskedSecretsSentWithMovedSettings:
     sent_params: Final = sent["litellm_params"]
     stored_params: Final = stored["litellm_params"]
     shown_params: Final = _shown_litellm_params(stored_params)
-    secret_keys: Final = frozenset(key for key, value in stored_params.items() if shown_params[key] != value)
-    if _settings_other_than(sent_params, secret_keys) != _settings_other_than(stored_params, secret_keys):
+
+    def stored_if_sent_back_masked(path: SecretPath, value: object) -> object:
+        stored_value: Final = _value_at(stored_params, path)
+        return stored_value if value == _value_at(shown_params, path) != stored_value else value
+
+    restored_params: Final = _with_secrets_replaced(sent_params, stored_if_sent_back_masked)
+    if restored_params == sent_params:
         return sent
-    restored_secrets: Final[Mapping[str, object]] = {
-        key: value
-        for key, value in stored_params.items()
-        if key in secret_keys and sent_params.get(key) == shown_params[key]
-    }
-    if not restored_secrets:
-        return sent
-    return {**sent, "litellm_params": _SEARCH_TOOL_LITELLM_PARAMS.validate_python({**sent_params, **restored_secrets})}
+    if _settings_besides_secrets(sent_params) != _settings_besides_secrets(stored_params):
+        return _MaskedSecretsSentWithMovedSettings(
+            detail="Send the secret values again: this edit changes a setting that can decide where they are sent, "
+            "so the stored ones are not reused for masked values"
+        )
+    return {**sent, "litellm_params": _SEARCH_TOOL_LITELLM_PARAMS.validate_python(restored_params)}
 
 
 @router.put(
@@ -472,9 +508,13 @@ async def update_search_tool(search_tool_id: str, request: UpdateSearchToolReque
                 detail=f"Search tool with ID {search_tool_id} not found",
             )
 
+        search_tool: Final = _keep_stored_secrets_sent_back_masked(request.search_tool, existing_tool)
+        if isinstance(search_tool, _MaskedSecretsSentWithMovedSettings):
+            raise HTTPException(status_code=400, detail=search_tool.detail)
+
         result: Final = await SEARCH_TOOL_REGISTRY.update_search_tool_in_db(
             search_tool_id=search_tool_id,
-            search_tool=_keep_stored_secrets_sent_back_masked(request.search_tool, existing_tool),
+            search_tool=search_tool,
             prisma_client=prisma_client,
         )
 
