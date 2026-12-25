@@ -83,8 +83,14 @@ _WEB_SEARCH_OPTIONS: Final = TypeAdapter(dict[str, object] | None, config=Config
 _DROP_PARAM_NAMES: Final[TypeAdapter[Sequence[str] | None]] = TypeAdapter(
     Sequence[str] | None, config=ConfigDict(strict=True)
 )
+_DROP_PARAM_ENTRIES: Final[TypeAdapter[Sequence[object]]] = TypeAdapter(
+    Sequence[object], config=ConfigDict(strict=True)
+)
 _MALFORMED_DROP_PARAM_NAMES_MESSAGE: Final = (
     'additional_drop_params must be a list of parameter names, such as ["temperature"].'
+)
+_IGNORED_DROP_PARAMS_WARNING: Final = (
+    "Ignoring %s in the additional_drop_params configured for model=%s, which takes a list of parameter names."
 )
 
 
@@ -395,10 +401,29 @@ def _sent_by_the_client(kwargs: Mapping[str, object], field: str) -> bool:
     return field in (as_str_mapping(proxy_request.get("body")) or {})
 
 
-def _without_a_configured_malformed_drop_list(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+def _drop_param_entries(value: object) -> tuple[object, ...] | None:
+    try:
+        return tuple(_DROP_PARAM_ENTRIES.validate_python(value))
+    except ValidationError:
+        return None
+
+
+def _with_a_configured_drop_list_read_as_names(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     if _malformed_additional_drop_params(kwargs) is None or _sent_by_the_client(kwargs, "additional_drop_params"):
         return kwargs
-    return _without_additional_drop_params(kwargs)
+    configured: Final = kwargs.get("additional_drop_params")
+    entries: Final = _drop_param_entries(configured)
+    ignored: Final = (
+        (configured,) if entries is None else tuple(entry for entry in entries if not isinstance(entry, str))
+    )
+    verbose_logger.warning(
+        _IGNORED_DROP_PARAMS_WARNING,
+        _one_log_line(", ".join(map(repr, ignored))),
+        _one_log_line(str(kwargs.get("model"))),
+    )
+    if entries is None:
+        return _without_additional_drop_params(kwargs)
+    return {**kwargs, "additional_drop_params": [entry for entry in entries if isinstance(entry, str)]}
 
 
 def resolve_deployment_request_fields(
@@ -406,7 +431,7 @@ def resolve_deployment_request_fields(
 ) -> Mapping[str, object] | MalformedField:
     if "proxy_server_request" not in kwargs:
         return kwargs
-    request: Final = _without_a_configured_malformed_drop_list(kwargs)
+    request: Final = _with_a_configured_drop_list_read_as_names(kwargs)
     tool_fields: Final = _malformed_tool_fields(request) if route in ROUTES_WITH_TOOLS else ()
     return _resolve_malformed_fields(
         request, (_malformed_additional_drop_params(request), *tool_fields), lambda: (drop_policy(request),)

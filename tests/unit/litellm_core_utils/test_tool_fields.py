@@ -4,13 +4,19 @@ import logging
 from collections.abc import Callable, Mapping
 from typing import Final
 
+import httpx
 import pytest
+from openai import AsyncOpenAI
+from pydantic import TypeAdapter
 
 import litellm
 from litellm import Router
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.tool_fields import (
+    DropPolicy,
+    MalformedField,
+    resolve_tool_fields,
     tool_params_without_hosted_mcp,
     tools_without_hosted_mcp,
     tools_without_mcp_servers,
@@ -264,6 +270,219 @@ async def test_additional_drop_params_the_check_accepts_reach_the_deployment_unt
     )
 
     assert sent["additional_drop_params"] is additional_drop_params
+
+
+async def _sent_and_drop_list_warnings(kwargs: Mapping[str, object]) -> tuple[Mapping[str, object], tuple[str, ...]]:
+    records: Final = _Records()
+    verbose_logger.addHandler(records)
+    try:
+        sent: Final = await async_pre_call_deployment_hook(dict(kwargs), "acompletion")
+    finally:
+        verbose_logger.removeHandler(records)
+    return sent, tuple(message for message in records.messages if "additional_drop_params" in message)
+
+
+def _ignored_warning(shown: str) -> str:
+    return (
+        f"Ignoring {shown} in the additional_drop_params configured for model=configured, "
+        "which takes a list of parameter names."
+    )
+
+
+@pytest.mark.parametrize(
+    ("configured", "shown"),
+    [
+        (["temperature", 5], "5"),
+        (["temperature", None], "None"),
+        (("temperature", 5), "5"),
+        ([5, "temperature", None], "5, None"),
+    ],
+    ids=["int_entry", "null_entry", "tuple", "several_entries"],
+)
+@pytest.mark.asyncio
+async def test_a_configured_drop_list_passes_on_only_its_parameter_names_and_warns_about_the_rest(
+    configured: object, shown: str
+) -> None:
+    sent, warnings = await _sent_and_drop_list_warnings(
+        {**_proxy_request("configured"), "additional_drop_params": configured}
+    )
+
+    assert sent.get("additional_drop_params") == ["temperature"]
+    assert warnings == (_ignored_warning(shown),)
+
+
+@pytest.mark.parametrize(
+    ("configured", "shown"),
+    [(7, "7"), (True, "True"), ("temperature", "'temperature'"), ({"temperature": True}, "{'temperature': True}")],
+    ids=["int", "bool", "string", "object"],
+)
+@pytest.mark.asyncio
+async def test_a_configured_drop_list_that_is_not_a_list_is_left_out_with_a_warning(
+    configured: object, shown: str
+) -> None:
+    sent, warnings = await _sent_and_drop_list_warnings(
+        {**_proxy_request("configured"), "additional_drop_params": configured}
+    )
+
+    assert "additional_drop_params" not in sent
+    assert warnings == (_ignored_warning(shown),)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {**_proxy_request("configured"), "additional_drop_params": ["temperature"]},
+        {**_proxy_request("configured"), "additional_drop_params": ("temperature",)},
+        {**_proxy_request("configured"), "additional_drop_params": None},
+        _proxy_request("configured"),
+        _proxy_request("configured", drop_params=True, additional_drop_params=["temperature", 5]),
+    ],
+    ids=["names", "tuple_of_names", "null", "unset", "client_sent_and_dropped"],
+)
+@pytest.mark.asyncio
+async def test_a_drop_list_the_proxy_leaves_as_configured_or_sent_logs_no_warning(kwargs: Mapping[str, object]) -> None:
+    _, warnings = await _sent_and_drop_list_warnings(kwargs)
+
+    assert warnings == ()
+
+
+_UPSTREAM_BODY: Final = TypeAdapter(dict[str, object])
+_UPSTREAM_REPLIES: Final[Mapping[str, Mapping[str, object]]] = {
+    "acompletion": {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-5.2",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    },
+    "aembedding": {
+        "object": "list",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+        "model": "text-embedding-3-large",
+        "usage": {"prompt_tokens": 1, "total_tokens": 1},
+    },
+}
+
+
+class _Upstream:
+    def __init__(self, call: str) -> None:
+        self.reply: Final = _UPSTREAM_REPLIES[call]
+        self.bodies: Final[list[dict[str, object]]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.bodies.append(_UPSTREAM_BODY.validate_json(request.content))
+        return httpx.Response(200, json=self.reply)
+
+    def client(self) -> AsyncOpenAI:
+        return AsyncOpenAI(api_key="<API_KEY>", http_client=httpx.AsyncClient(transport=httpx.MockTransport(self)))
+
+
+def _upstream_router(call: str, additional_drop_params: object) -> Router:
+    model: Final = "openai/text-embedding-3-large" if call == "aembedding" else "openai/gpt-5.2"
+    return Router(
+        model_list=[
+            {
+                "model_name": "configured",
+                "litellm_params": {
+                    "model": model,
+                    "api_key": "<API_KEY>",
+                    "additional_drop_params": additional_drop_params,
+                },
+            }
+        ]
+    )
+
+
+async def _call_upstream(router: Router, call: str, upstream: _Upstream, **fields: object) -> None:
+    if call == "aembedding":
+        await router.aembedding(**_proxy_embedding_request("configured", **fields), client=upstream.client())
+        return
+    await router.acompletion(**_proxy_request("configured", **fields), client=upstream.client())
+
+
+_DROPPED_BY_CALL: Final[Mapping[str, tuple[str, object]]] = {
+    "acompletion": ("temperature", 0.2),
+    "aembedding": ("dimensions", 256),
+}
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [lambda name: [name, 5], lambda name: [name, None], lambda name: (name, 5)],
+    ids=["int_entry", "null_entry", "tuple"],
+)
+@_CALLS
+@pytest.mark.asyncio
+async def test_a_router_call_drops_the_parameter_a_configured_list_with_a_non_name_entry_names(
+    call: str, configured: Callable[[str], object]
+) -> None:
+    name, value = _DROPPED_BY_CALL[call]
+    upstream: Final = _Upstream(call)
+
+    await _call_upstream(_upstream_router(call, configured(name)), call, upstream, **{name: value})
+
+    (body,) = upstream.bodies
+    assert name not in body
+
+
+@pytest.mark.asyncio
+async def test_a_client_drop_list_replaces_a_configured_list_with_a_non_name_entry() -> None:
+    upstream: Final = _Upstream("acompletion")
+
+    await _call_upstream(
+        _upstream_router("acompletion", ["temperature", 5]),
+        "acompletion",
+        upstream,
+        temperature=0.2,
+        top_p=0.5,
+        additional_drop_params=["top_p"],
+    )
+
+    (body,) = upstream.bodies
+    assert ("temperature" in body, "top_p" in body) == (True, False)
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_client_drop_list_answers_400_over_a_configured_list_with_a_non_name_entry() -> None:
+    upstream: Final = _Upstream("acompletion")
+
+    with pytest.raises(litellm.BadRequestError) as raised:
+        await _call_upstream(
+            _upstream_router("acompletion", ["temperature", 5]),
+            "acompletion",
+            upstream,
+            temperature=0.2,
+            additional_drop_params=["top_p", 5],
+        )
+
+    assert (raised.value.status_code, raised.value.param) == (400, "additional_drop_params")
+    assert upstream.bodies == []
+
+
+_KEEPS_TOOLS: Final = DropPolicy(drop_params=False, additional_drop_params=frozenset())
+_DROPS_TOOLS: Final = DropPolicy(drop_params=False, additional_drop_params=frozenset({"tools"}))
+
+
+@pytest.mark.parametrize(
+    ("policies", "tools_sent_on"),
+    [((_DROPS_TOOLS, _DROPS_TOOLS), [_GOOD_TOOL]), ((_DROPS_TOOLS, _KEEPS_TOOLS), [_GOOD_TOOL, 5])],
+    ids=["every_candidate_drops", "one_candidate_keeps"],
+)
+def test_a_counted_request_drops_a_bad_tool_entry_only_when_every_candidate_deployment_drops_tools(
+    policies: tuple[DropPolicy, ...], tools_sent_on: list[object]
+) -> None:
+    resolved: Final = resolve_tool_fields({"tools": [_GOOD_TOOL, 5]}, lambda: policies)
+
+    assert not isinstance(resolved, MalformedField)
+    assert resolved["tools"] == tools_sent_on
+
+
+def test_a_counted_request_rejects_a_bad_tool_entry_no_candidate_deployment_drops() -> None:
+    resolved: Final = resolve_tool_fields({"tools": [_GOOD_TOOL, 5]}, lambda: (_KEEPS_TOOLS, _KEEPS_TOOLS))
+
+    assert isinstance(resolved, MalformedField)
+    assert resolved.field == "tools"
 
 
 @pytest.mark.parametrize(

@@ -548,6 +548,14 @@ def _assert_rejected(response: httpx.Response, message: str, param: str = "tools
     assert named in (param, None), response.text
 
 
+def _assert_drop_list_held_back(rig: _Rig, response: httpx.Response, marker: str, param: str | None) -> None:
+    assert response.status_code == 400, response.text
+    kind, said, named = _rejection(response)
+    assert (kind, named) == ("invalid_request_error", param), response.text
+    assert "additional_drop_params must be a list of parameter names" in said, response.text
+    assert _delivered(rig, marker) == ()
+
+
 def _spend_rows(call_id: str) -> list[dict[str, JsonValue]]:
     return read_rows(_SPEND_ROWS, (call_id, call_id))
 
@@ -1326,20 +1334,14 @@ def test_each_family_forwards_well_formed_tools_a_request_list_keeps(
     assert _tool_names(family, _one_delivery(rig, marker, family.target(False))) == ("get_weather",)
 
 
-_NOT_A_NAME_LIST: Final[Mapping[str, JsonValue]] = MappingProxyType(
-    {
-        "empty_list": [],
-        "null": None,
-        "string": "tools",
-        "empty_string": "",
-        "five_kb_string": "x" * 5120,
-        "int": 5,
-    }
+_NAMING_NOTHING: Final[Mapping[str, JsonValue]] = MappingProxyType({"empty_list": [], "null": None})
+_NOT_A_LIST_OF_NAMES: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {"string": "tools", "empty_string": "", "five_kb_string": "x" * 5120, "int": 5}
 )
 
 
-@pytest.mark.parametrize("value", _NOT_A_NAME_LIST.values(), ids=_NOT_A_NAME_LIST.keys())
-def test_a_request_additional_drop_params_that_is_no_list_of_names_still_replaces_the_deployment_list(
+@pytest.mark.parametrize("value", _NAMING_NOTHING.values(), ids=_NAMING_NOTHING.keys())
+def test_a_request_additional_drop_params_naming_nothing_still_replaces_the_deployment_list(
     rig: _Rig, value: JsonValue
 ) -> None:
     marker: Final = _marker()
@@ -1350,11 +1352,17 @@ def test_a_request_additional_drop_params_that_is_no_list_of_names_still_replace
     assert _delivered(rig, marker) == ()
 
 
-@pytest.mark.parametrize(
-    "value",
-    [[], None, "tools", "", "x" * 5120],
-    ids=["empty_list", "null", "string", "empty_string", "five_kb_string"],
-)
+@pytest.mark.parametrize("tools", [[CHAT.tool], [CHAT.tool, 5]], ids=["well_formed_tools", "a_bad_tool_entry"])
+@pytest.mark.parametrize("value", _NOT_A_LIST_OF_NAMES.values(), ids=_NOT_A_LIST_OF_NAMES.keys())
+def test_a_request_additional_drop_params_that_is_no_list_of_names_answers_400_over_the_deployment_list(
+    rig: _Rig, value: JsonValue, tools: list[JsonValue]
+) -> None:
+    marker: Final = _marker()
+    response: Final = _send(rig, CHAT, marker, False, model=rig.field_group, tools=tools, additional_drop_params=value)
+    _assert_drop_list_held_back(rig, response, marker, "additional_drop_params")
+
+
+@pytest.mark.parametrize("value", _NAMING_NOTHING.values(), ids=_NAMING_NOTHING.keys())
 def test_a_request_additional_drop_params_replacing_the_deployment_list_keeps_well_formed_tools(
     rig: _Rig, value: JsonValue
 ) -> None:
@@ -1856,7 +1864,7 @@ def test_a_router_default_list_replaces_the_list_of_a_deployment_named_by_id(
 
 
 @pytest.mark.timeout(_OWNED_PROXY_CELL_SECONDS)
-@pytest.mark.parametrize("value", [None, [], 5], ids=["null", "empty_list", "int"])
+@pytest.mark.parametrize("value", [None, []], ids=["null", "empty_list"])
 def test_a_request_list_naming_nothing_replaces_a_router_default_list(tools_default: _Owned, value: JsonValue) -> None:
     marker: Final = _marker()
     model: Final = _owned_name(tools_default.suffix, "plain", "openai")
@@ -1864,6 +1872,16 @@ def test_a_request_list_naming_nothing_replaces_a_router_default_list(tools_defa
         tools_default.rig, CHAT, marker, False, model=model, tools=[CHAT.tool, 5], additional_drop_params=value
     )
     _assert_held_back(tools_default.rig, response, marker)
+
+
+@pytest.mark.timeout(_OWNED_PROXY_CELL_SECONDS)
+def test_a_request_value_that_is_no_list_of_names_answers_400_over_a_router_default_list(tools_default: _Owned) -> None:
+    marker: Final = _marker()
+    model: Final = _owned_name(tools_default.suffix, "plain", "openai")
+    response: Final = _send(
+        tools_default.rig, CHAT, marker, False, model=model, tools=[CHAT.tool, 5], additional_drop_params=5
+    )
+    _assert_drop_list_held_back(tools_default.rig, response, marker, "additional_drop_params")
 
 
 @pytest.mark.timeout(_OWNED_PROXY_CELL_SECONDS)
@@ -2307,9 +2325,7 @@ def test_request_drop_params_on_a_fallback_chain_keeps_the_good_entries(rig: _Ri
 
 
 @_ENTRY_SHAPES
-def test_a_request_list_with_a_non_string_entry_drops_tools_it_names_on_messages(
-    rig: _Rig, bad_entry: _BadEntry
-) -> None:
+def test_a_request_list_with_a_non_string_entry_answers_400_on_messages(rig: _Rig, bad_entry: _BadEntry) -> None:
     marker: Final = _marker()
     checked: Final = _CHECKED["messages"]
     response: Final = checked.send(
@@ -2318,7 +2334,7 @@ def test_a_request_list_with_a_non_string_entry_drops_tools_it_names_on_messages
         marker,
         {"tools": [checked.tool, bad_entry(checked)], "additional_drop_params": ["tools", 5]},
     )
-    _assert_forwarded(rig, checked, response, marker, ())
+    _assert_drop_list_held_back(rig, response, marker, None)
 
 
 @_ENTRY_SHAPES
