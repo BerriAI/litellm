@@ -58,6 +58,7 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler, get_async_httpx_
 from litellm.responses.litellm_completion_transformation.code_execution_steps import (
     WrittenPiece,
     code_execution_blocks,
+    tool_calls_written_before_by_server_tool_call_id,
     turn_in_written_order,
 )
 from litellm.types.files import get_file_extension_from_mime_type, get_file_mime_type_from_extension
@@ -870,38 +871,6 @@ def construct_format_tool_for_claude_prompt(name: object, description: object, p
     return constructed_prompt
 
 
-def construct_tool_use_system_prompt(
-    tools: Iterable[object],
-):  # from https://github.com/anthropics/anthropic-cookbook/blob/main/function_calling/function_calling.ipynb
-    tool_str_list: Final = []
-    for tool in tools:
-        tool_function = get_attribute_or_key(tool, "function")
-        tool_str = construct_format_tool_for_claude_prompt(
-            get_attribute_or_key(tool_function, "name"),
-            get_attribute_or_key(tool_function, "description", ""),
-            get_attribute_or_key(tool_function, "parameters", {}),
-        )
-        tool_str_list.append(tool_str)
-    tool_use_system_prompt: Final = (
-        "In this environment you have access to a set of tools you can use to answer the user's question.\n"
-        "\n"
-        "You may call them like this:\n"
-        "<function_calls>\n"
-        "<invoke>\n"
-        "<tool_name>$TOOL_NAME</tool_name>\n"
-        "<parameters>\n"
-        "<$PARAMETER_NAME>$PARAMETER_VALUE</$PARAMETER_NAME>\n"
-        "...\n"
-        "</parameters>\n"
-        "</invoke>\n"
-        "</function_calls>\n"
-        "\n"
-        "Here are the tools available:\n"
-        "<tools>\n" + "\n".join([tool_str for tool_str in tool_str_list]) + "\n</tools>"
-    )
-    return tool_use_system_prompt
-
-
 def convert_generic_image_chunk_to_openai_image_obj(
     image_chunk: GenericImageParsingChunk,
 ) -> str:
@@ -1247,33 +1216,6 @@ def convert_to_azure_openai_messages(
 
 
 # ------------------------------------------------------------------------------
-
-
-def infer_protocol_value(
-    value: object,
-) -> Literal[
-    "string_value",
-    "number_value",
-    "bool_value",
-    "struct_value",
-    "list_value",
-    "null_value",
-    "unknown",
-]:
-    if value is None:
-        return "null_value"
-    if isinstance(value, int) or isinstance(value, float):
-        return "number_value"
-    if isinstance(value, str):
-        return "string_value"
-    if isinstance(value, bool):
-        return "bool_value"
-    if isinstance(value, dict):
-        return "struct_value"
-    if isinstance(value, list):
-        return "list_value"
-
-    return "unknown"
 
 
 def _parsed_gemini_function_call(name: str, arguments: object) -> VertexFunctionCall:
@@ -1789,6 +1731,7 @@ def _gemini_tool_media_part(
     from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES, gemini_fetches_url_itself
     from litellm.llms.vertex_ai.gemini.transformation import (
         encode_gemini_media_source,
+        size_gemini_image_part,
         vertex_supported_media_source,
     )
 
@@ -1845,8 +1788,13 @@ def _gemini_tool_media_part(
             or (inline_only and kept_source.url.startswith(("http://", "https://")))
             else kept_source
         )
-        part: Final = encode_gemini_media_source(
-            encoded_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+        part: Final = size_gemini_image_part(
+            encode_gemini_media_source(
+                encoded_source, model, vertex_project, vertex_credentials, custom_llm_provider=custom_llm_provider
+            ),
+            checked_source.detail,
+            model,
+            custom_llm_provider,
         )
         if vertex_nested and "file_data" in part and not part["file_data"].get("mime_type"):
             raise litellm.BadRequestError(
@@ -2432,16 +2380,52 @@ def _block_id(block: Mapping[str, object]) -> object:
 
 
 def _unrun_server_tool_uses_around_tool_uses(
-    unrun_server_tool_uses: Sequence[_AnthropicToolInvokeItem], tool_uses: Sequence[_AnthropicToolInvokeItem]
+    unrun_server_tool_uses: Sequence[_AnthropicToolInvokeItem],
+    tool_uses: Sequence[_AnthropicToolInvokeItem],
+    tool_calls_before_by_id: Mapping[object, int | None],
 ) -> tuple[_AnthropicToolInvokeItem, ...]:
-    """Claude writes an unrun server call after the tool calls of its reply, except a code run
-    that made one of them. Signed thinking in later turns is bound to that order."""
+    """Signed thinking in later turns is bound to the order Claude wrote these calls in. When the
+    reply did not record it, Claude usually writes an unrun server call after the tool calls of
+    its reply, except a code run that made one of them."""
+    written_before: Final = tuple(
+        tool_calls_before_by_id.get(message_field(use, "id")) for use in unrun_server_tool_uses
+    )
+    if unrun_server_tool_uses and all(count is not None for count in written_before):
+        return tuple(
+            itertools.chain.from_iterable(
+                (
+                    *(
+                        use
+                        for use, count in zip(unrun_server_tool_uses, written_before)
+                        if count == position or (position == len(tool_uses) and (count or 0) > position)
+                    ),
+                    *tool_uses[position : position + 1],
+                )
+                for position in range(len(tool_uses) + 1)
+            )
+        )
     calling_ids: Final = frozenset(
         message_field(message_field(tool_use, "caller"), "tool_id") for tool_use in tool_uses
     )
     callers: Final = tuple(use for use in unrun_server_tool_uses if message_field(use, "id") in calling_ids)
     others: Final = tuple(use for use in unrun_server_tool_uses if message_field(use, "id") not in calling_ids)
     return (*callers, *tool_uses, *others)
+
+
+def _tool_invokes_in_written_order(
+    tool_invokes: Sequence[_AnthropicToolInvokeItem], tool_calls_before_by_id: Mapping[object, int | None]
+) -> tuple[_AnthropicToolInvokeItem, ...]:
+    """A reply's unrun server calls go back among its tool calls where Claude wrote them, once the reply records where."""
+    unrun_ids: Final = _unrun_server_tool_use_ids(tool_invokes)
+    unrun: Final = tuple(item for item in tool_invokes if _block_id(item) in unrun_ids)
+    if not unrun or any(tool_calls_before_by_id.get(_block_id(use)) is None for use in unrun):
+        return tuple(tool_invokes)
+    regular: Final = tuple(item for item in tool_invokes if item.get("type") == "tool_use")
+    placed_ids: Final = unrun_ids | frozenset(map(_block_id, regular))
+    return (
+        *(item for item in tool_invokes if _block_id(item) not in placed_ids),
+        *_unrun_server_tool_uses_around_tool_uses(unrun, regular, tool_calls_before_by_id),
+    )
 
 
 def _unrun_server_tool_use_ids(blocks: Sequence[Mapping[str, object]]) -> frozenset[object]:
@@ -2818,7 +2802,8 @@ def _code_steps_in_written_order(message: AllMessageValues) -> tuple[AllMessageV
     Claude signs each thinking block over every block written before it, its code
     execution steps included, so an assistant message that records where its steps
     sat goes back as Claude wrote it: its text, thinking, and code blocks in order,
-    then the rest of the message.
+    then the rest of the message. A call that waits on the client's tool results
+    stays with the rest, which puts it among those tool calls where Claude wrote it.
     """
     fields: Final = as_str_mapping(message) or {}
     provider_fields: Final = as_str_mapping(fields.get("provider_specific_fields"))
@@ -2826,7 +2811,7 @@ def _code_steps_in_written_order(message: AllMessageValues) -> tuple[AllMessageV
     parts: Final = _text_parts(content)
     if fields.get("role") != "assistant" or provider_fields is None or parts is None:
         return (message,)
-    code_blocks: Final = code_execution_blocks(provider_fields)
+    code_blocks: Final = tuple(code for code in code_execution_blocks(provider_fields) if not code.awaits_result)
     thinking_blocks: Final = tuple(
         filter(None, map(as_str_mapping, as_object_list(fields.get("thinking_blocks")) or ()))
     )
@@ -4012,6 +3997,18 @@ def _converse_content_in_written_order(
     )
 
 
+def _has_thinking_after_text(written: Sequence[_AssistantContentPart] | None) -> bool:
+    """Content that opens with its thinking keeps the order Converse always got."""
+    if written is None:
+        return False
+    thinking_at: Final = tuple(_as_thinking_block(part) is not None for part in written)
+    first_text: Final = next(
+        (index for index, part in enumerate(written) if not thinking_at[index] and not _is_blank_text_block(part)),
+        len(written),
+    )
+    return any(thinking_at[first_text:])
+
+
 _STREAM_ONLY_THINKING_KEYS: Final = frozenset({"index", "text_offset"})
 _UNSUPPORTED_THINKING_KEYS: Final = frozenset({"index", "text_offset", "cache_control"})
 _SIGNATURE_KEYS: Final = frozenset({"signature"})
@@ -4446,7 +4443,13 @@ def anthropic_messages_pt(
                 if text_element is not None:
                     assistant_content.append(text_element)
 
-                for item in _unrun_server_tool_uses_around_tool_uses(pending_server_tool_uses, regular_tool_uses):
+                for item in _unrun_server_tool_uses_around_tool_uses(
+                    pending_server_tool_uses,
+                    regular_tool_uses,
+                    tool_calls_written_before_by_server_tool_call_id(
+                        parts_of(_provider_specific_fields.get("server_tool_calls")), assistant_tool_calls or ()
+                    ),
+                ):
                     item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
                     if item_id and item_id in unique_tool_ids:
                         continue
@@ -4530,7 +4533,12 @@ def anthropic_messages_pt(
             if assistant_tool_calls is not None:  # support assistant tool invoke conversion
                 # Prevent "tool_use ids must be unique" errors by filtering duplicates
                 # This can happen when merging history that already contains the tool calls
-                for item in replayed_tool_invokes:
+                for item in _tool_invokes_in_written_order(
+                    replayed_tool_invokes,
+                    tool_calls_written_before_by_server_tool_call_id(
+                        parts_of(_provider_specific_fields.get("server_tool_calls")), assistant_tool_calls
+                    ),
+                ):
                     # tool_use items are typically dicts, but handle objects just in case
                     item_id = item.get("id") if isinstance(item, dict) else getattr(item, "id", None)
 
@@ -4597,21 +4605,6 @@ def anthropic_messages_pt(
     return [_with_known_tool_callers(message, server_tool_use_ids) for message in new_messages]
 
 
-def extract_between_tags(tag: str, string: str, strip: bool = False) -> list[str]:
-    ext_list = re.findall(f"<{tag}>(.+?)</{tag}>", string, re.DOTALL)
-    if strip:
-        ext_list = list(_stripped(ext_list))
-    return ext_list
-
-
-def _stripped(values: Iterable[str]) -> Iterator[str]:
-    return (value.strip() for value in values)
-
-
-def contains_tag(tag: str, string: str) -> bool:
-    return bool(re.search(f"<{tag}>(.+?)</{tag}>", string, re.DOTALL))
-
-
 def parse_xml_params(xml_content: str | bytes, json_schema: dict | None = None):
     """
     Compare the xml output to the json schema
@@ -4660,19 +4653,6 @@ def parse_xml_params(xml_content: str | bytes, json_schema: dict | None = None):
 
 
 ### GEMINI HELPER FUNCTIONS ###
-
-
-def get_system_prompt(messages):
-    system_prompt_indices: Final = []
-    system_prompt = ""
-    for idx, message in enumerate(messages):
-        if message["role"] == "system":
-            system_prompt += message["content"]
-            system_prompt_indices.append(idx)
-    if len(system_prompt_indices) > 0:
-        for idx in reversed(system_prompt_indices):
-            messages.pop(idx)
-    return system_prompt, messages
 
 
 from litellm.types.llms.cohere import (
@@ -6235,7 +6215,29 @@ def _sort_bedrock_assistant_content_blocks(
             return 2
         return 1
 
-    return sorted(blocks, key=_sort_key)
+    ordered: Final = sorted(blocks, key=_sort_key)
+    return _cache_points_ahead_of_reasoning(ordered) if thinking_in_written_order else ordered
+
+
+def _cache_points_ahead_of_reasoning(
+    blocks: Sequence[BedrockContentBlock],
+) -> list[BedrockContentBlock]:  # mutable-ok: the Converse message content is a list
+    """
+    Bedrock rejects a cache point placed right after a reasoning block, so a
+    cache point that lands there moves back to the text it was set on.
+    """
+    placed: Final[list[BedrockContentBlock]] = []  # mutable-ok: built in order below
+    for block in blocks:
+        if "cachePoint" in block and placed and "reasoningContent" in placed[-1]:
+            reasoning_start = next(
+                (index + 1 for index in range(len(placed) - 1, -1, -1) if "reasoningContent" not in placed[index]),
+                0,
+            )
+            if reasoning_start > 0:
+                placed.insert(reasoning_start, block)
+                continue
+        placed.append(block)
+    return placed
 
 
 def _is_blank_text_block(block: object) -> bool:
@@ -6835,7 +6837,7 @@ class BedrockConverseMessagesProcessor:
                 )
                 _thinking_in_written_order = (
                     _thinking_in_written_order
-                    or _written_content is not None
+                    or _has_thinking_after_text(_written_content)
                     or (
                         not drop_signed_thinking
                         and _thinking_follows_earlier_text(assistant_content, assistant_message_block)
@@ -7357,7 +7359,7 @@ def _bedrock_converse_messages_pt(
             )
             _thinking_in_written_order = (
                 _thinking_in_written_order
-                or _written_content is not None
+                or _has_thinking_after_text(_written_content)
                 or (
                     not drop_signed_thinking
                     and _thinking_follows_earlier_text(assistant_content, assistant_message_block)

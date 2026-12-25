@@ -7,6 +7,7 @@ from typing import Final
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field
 from litellm.types.llms.anthropic import (
     ANTHROPIC_CODE_EXECUTION_RESULT_TYPES,
     CODE_EXECUTION_POSITIONS_FIELD,
@@ -38,6 +39,7 @@ class CodeExecutionBlock:
     thinking_offset: int
     block_offset: int
     block: Mapping[str, object]
+    awaits_result: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,8 +85,40 @@ def at_text_offset(position: AnthropicCodeExecutionPosition, text_offset: int) -
     )
 
 
+def _tool_calls_written_before(server_tool_call: object, tool_calls: Sequence[object]) -> int | None:
+    """How many of the reply's tool calls Claude wrote before this server call. A streamed reply
+    records the count on the server call, and an unstreamed one gives every call its ``index``."""
+    streamed_count: Final = message_field(server_tool_call, "tool_calls_before")
+    if isinstance(streamed_count, int):
+        return streamed_count
+    written_at: Final = message_field(server_tool_call, "index")
+    indexes: Final = tuple(message_field(tool_call, "index") for tool_call in tool_calls)
+    if not isinstance(written_at, int) or not all(isinstance(index, int) for index in indexes):
+        return None
+    return sum(1 for index in indexes if isinstance(index, int) and index < written_at)
+
+
+def tool_calls_written_before_by_server_tool_call_id(
+    server_tool_calls: Sequence[object], tool_calls: Sequence[object]
+) -> Mapping[object, int | None]:
+    server_tool_call_ids: Final = frozenset(message_field(call, "id") for call in server_tool_calls)
+    regular_tool_calls: Final = tuple(
+        call for call in tool_calls if message_field(call, "id") not in server_tool_call_ids
+    )
+    return {
+        message_field(call, "id"): _tool_calls_written_before(call, regular_tool_calls) for call in server_tool_calls
+    }
+
+
+def _unrun_call(use: Mapping[str, object], tool_calls_before: int | None) -> Mapping[str, object]:
+    return use if tool_calls_before is None else {**use, "tool_calls_before": tool_calls_before}
+
+
 def _step_blocks(
-    position: AnthropicCodeExecutionPosition, use: Mapping[str, object] | None, result: Mapping[str, object] | None
+    position: AnthropicCodeExecutionPosition,
+    use: Mapping[str, object] | None,
+    result: Mapping[str, object] | None,
+    tool_calls_before: int | None,
 ) -> tuple[CodeExecutionBlock, ...]:
     return (
         *(
@@ -96,7 +130,8 @@ def _step_blocks(
                     text_offset=position["text_offset"],
                     thinking_offset=position["thinking_offset"],
                     block_offset=position["block_offset"],
-                    block=use,
+                    block=use if result is not None else _unrun_call(use, tool_calls_before),
+                    awaits_result=result is None,
                 ),
             )
         ),
@@ -120,12 +155,16 @@ def _server_tool_call_id(entry: object) -> object:
     return (as_str_mapping(entry) or {}).get("id")
 
 
-def code_execution_blocks(provider_specific_fields: object) -> tuple[CodeExecutionBlock, ...]:
+def code_execution_blocks(
+    provider_specific_fields: object, tool_calls: Sequence[object] = ()
+) -> tuple[CodeExecutionBlock, ...]:
     """
     The blocks of each code execution step a reply wrote, the step's call, its
     result, or both: Claude runs a call written beside a client tool call only
-    once the client answers, so its result comes in the next reply. A step whose
-    call LiteLLM cannot rebuild stays out whole.
+    once the client answers, so its result comes in the next reply. Such a call
+    carries ``tool_calls_before``, how many of ``tool_calls`` Claude wrote before
+    it, which is what puts it back among them. A step whose call LiteLLM cannot
+    rebuild stays out whole.
     """
     positions: Final = code_execution_positions(provider_specific_fields)
     if not positions:
@@ -139,9 +178,12 @@ def code_execution_blocks(provider_specific_fields: object) -> tuple[CodeExecuti
         for result in filter(None, map(as_str_mapping, as_object_list(fields.get("tool_results")) or ()))
         if is_code_execution_result(result)
     }
+    tool_calls_before: Final = tool_calls_written_before_by_server_tool_call_id(server_tool_calls, tool_calls)
     return tuple(
         chain.from_iterable(
-            _step_blocks(position, uses.get(position["id"]), results.get(position["id"]))
+            _step_blocks(
+                position, uses.get(position["id"]), results.get(position["id"]), tool_calls_before.get(position["id"])
+            )
             for position in positions
             if position["id"] in uses or position["id"] not in called_ids
         )

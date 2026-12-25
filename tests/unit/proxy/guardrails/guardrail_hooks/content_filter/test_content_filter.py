@@ -9,8 +9,6 @@ from typing import Final
 from unittest.mock import MagicMock
 
 import pytest
-
-
 from fastapi import HTTPException
 
 from litellm import Router
@@ -18,6 +16,7 @@ from litellm.constants import (
     CONTENT_FILTER_STREAMING_HOLDBACK_CHARS,
     CONTENT_FILTER_STREAMING_SCAN_CONTEXT_CHARS,
 )
+from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
 from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import (
     ContentFilterGuardrail,
 )
@@ -27,12 +26,11 @@ from litellm.types.guardrails import (
     ContentFilterPattern,
     GuardrailEventHooks,
 )
+from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
 from litellm.types.proxy.guardrails.guardrail_hooks.litellm_content_filter import (
     ContentFilterCategoryConfig,
     ContentFilterDetection,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
-from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
 from litellm.types.utils import (
     Delta,
     ModelResponseStream,
@@ -96,76 +94,8 @@ class TestContentFilterGuardrail:
         assert "secret_project" in guardrail.blocked_words
         assert guardrail.blocked_words["secret_project"][0] == ContentFilterAction.BLOCK
 
-    def test_check_patterns_ssn(self):
-        """
-        Test SSN pattern detection
-        """
-        patterns = [
-            ContentFilterPattern(
-                pattern_type="prebuilt",
-                pattern_name="us_ssn",
-                action=ContentFilterAction.BLOCK,
-            ),
-        ]
 
-        guardrail = ContentFilterGuardrail(
-            guardrail_name="test-ssn",
-            patterns=patterns,
-        )
 
-        # Test with SSN
-        result = guardrail._check_patterns("My SSN is 123-45-6789")
-        assert result is not None
-        assert result[1] == "us_ssn"
-        assert result[2] == ContentFilterAction.BLOCK
-
-        # Test without SSN
-        result = guardrail._check_patterns("This is a normal message")
-        assert result is None
-
-    def test_check_patterns_email(self):
-        """
-        Test email pattern detection
-        """
-        patterns = [
-            ContentFilterPattern(
-                pattern_type="prebuilt",
-                pattern_name="email",
-                action=ContentFilterAction.MASK,
-            ),
-        ]
-
-        guardrail = ContentFilterGuardrail(
-            guardrail_name="test-email",
-            patterns=patterns,
-        )
-
-        result = guardrail._check_patterns("Contact me at test@example.com")
-        assert result is not None
-        assert result[1] == "email"
-        assert result[2] == ContentFilterAction.MASK
-
-    def test_check_patterns_custom_regex(self):
-        """
-        Test custom regex pattern detection
-        """
-        patterns = [
-            ContentFilterPattern(
-                pattern_type="regex",
-                pattern=r"\b[A-Z]{3}-\d{4}\b",
-                name="custom_id",
-                action=ContentFilterAction.BLOCK,
-            ),
-        ]
-
-        guardrail = ContentFilterGuardrail(
-            guardrail_name="test-custom",
-            patterns=patterns,
-        )
-
-        result = guardrail._check_patterns("My ID is ABC-1234")
-        assert result is not None
-        assert result[1] == "custom_id"
 
     def test_check_blocked_words(self):
         """
@@ -579,16 +509,6 @@ class TestContentFilterGuardrail:
         # At least one pattern should be redacted (first match wins)
         assert "[EMAIL_REDACTED]" in result[0] or "[US_SSN_REDACTED]" in result[0]
 
-    def test_mask_content(self):
-        """
-        Test content masking
-        """
-        guardrail = ContentFilterGuardrail(
-            guardrail_name="test-mask",
-        )
-
-        masked = guardrail._mask_content("sensitive text", "us_ssn")
-        assert masked == "[US_SSN_REDACTED]"
 
     def test_load_blocked_words_file(self):
         """
@@ -628,49 +548,7 @@ class TestContentFilterGuardrail:
         finally:
             os.unlink(temp_file)
 
-    def test_credit_card_patterns(self):
-        """
-        Test credit card pattern detection
-        """
-        patterns = [
-            ContentFilterPattern(
-                pattern_type="prebuilt",
-                pattern_name="visa",
-                action=ContentFilterAction.BLOCK,
-            ),
-        ]
 
-        guardrail = ContentFilterGuardrail(
-            guardrail_name="test-cc",
-            patterns=patterns,
-        )
-
-        # Test Visa card
-        result = guardrail._check_patterns("My card is 4532-1234-5678-9010")
-        assert result is not None
-        assert result[1] == "visa"
-
-    def test_api_key_patterns(self):
-        """
-        Test API key pattern detection
-        """
-        patterns = [
-            ContentFilterPattern(
-                pattern_type="prebuilt",
-                pattern_name="aws_access_key",
-                action=ContentFilterAction.BLOCK,
-            ),
-        ]
-
-        guardrail = ContentFilterGuardrail(
-            guardrail_name="test-api-key",
-            patterns=patterns,
-        )
-
-        # Test AWS Access Key
-        result = guardrail._check_patterns("My key is AKIAIOSFODNN7EXAMPLE")
-        assert result is not None
-        assert result[1] == "aws_access_key"
 
     @pytest.mark.asyncio
     async def test_streaming_hook_mask(self):

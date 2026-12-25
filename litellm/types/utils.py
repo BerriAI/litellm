@@ -234,6 +234,8 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_embedding_dimensions: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
+    gemini_supports_global_media_resolution: ReadOnly[bool | None]
+    gemini_supports_media_resolution: ReadOnly[bool | None]
     supports_part_media_resolution: ReadOnly[bool | None]
     supports_media_in_tool_response: ReadOnly[bool | None]
     supports_speech_metadata: ReadOnly[bool | None]
@@ -254,6 +256,7 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     thinking_on_by_default: ReadOnly[bool | None]
     supports_tool_search: bool | None
     supports_per_turn_control: ReadOnly[bool | None]
+    supports_thinking_token_count: ReadOnly[bool | None]
     supports_per_turn_effort: ReadOnly[bool | None]
     supports_logprobs: ReadOnly[bool | None]
     supports_server_side_fallback: ReadOnly[bool | None]
@@ -568,6 +571,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
     bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
+    bedrock_supports_converse_unsigned_reasoning_replay: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
     supports_bedrock_invoke_prompt: ReadOnly[bool | None]
     supports_bedrock_runtime_chat_completions_inline_reasoning: ReadOnly[bool | None]
@@ -726,6 +730,9 @@ class CallTypes(str, Enum):
     #########################################################
     create_interaction = "create_interaction"
     acreate_interaction = "acreate_interaction"
+    aget_interaction = "aget_interaction"
+    adelete_interaction = "adelete_interaction"
+    acancel_interaction = "acancel_interaction"
 
     #########################################################
     # Container Call Types
@@ -874,6 +881,10 @@ CallTypesLiteral = Literal[
     "compact_responses",
     "acompact_responses",
     "acreate_skill",
+    "acreate_interaction",
+    "aget_interaction",
+    "adelete_interaction",
+    "acancel_interaction",
     "acreate_realtime_client_secret",
     "arealtime_calls",
     "acreate_realtime_transcription_session",
@@ -2068,6 +2079,14 @@ def _carries_non_finite_number(cost: object) -> bool:
     return any(_is_non_finite_float(member) for member in _COST_BREAKDOWN_ADAPTER.validate_python(cost).values())
 
 
+def _with_cache_creation_split(
+    details: PromptTokensDetailsWrapper | None, split: CacheCreationTokenDetails | None
+) -> PromptTokensDetailsWrapper | None:
+    if split is None:
+        return details
+    return (details or PromptTokensDetailsWrapper()).model_copy(update={"cache_creation_token_details": split})
+
+
 class Usage(SafeAttributeModel, CompletionUsage):
     model_config = ConfigDict(defer_build=False)
 
@@ -2168,12 +2187,16 @@ class Usage(SafeAttributeModel, CompletionUsage):
             else:
                 _prompt_tokens_details.cache_write_tokens = params["cache_creation_input_tokens"]
 
+        prompt_tokens_details_with_split: Final = _with_cache_creation_split(
+            _prompt_tokens_details, _nested_cache_creation_token_details(params.get("cache_creation"))
+        )
+
         super().__init__(
             prompt_tokens=prompt_tokens or 0,
             completion_tokens=completion_tokens or 0,
             total_tokens=total_tokens or 0,
             completion_tokens_details=_completion_tokens_details or None,
-            prompt_tokens_details=_prompt_tokens_details or None,
+            prompt_tokens_details=prompt_tokens_details_with_split or None,
         )
 
         if isinstance(server_tool_use, dict):
@@ -2357,9 +2380,10 @@ class ModelResponseStream(ModelResponseBase):
         provider_specific_fields: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
-        if choices is not None and isinstance(choices, list):
+        choice_list: Final = [choices] if isinstance(choices, (dict, BaseModel)) else choices
+        if isinstance(choice_list, list):
             new_choices: Final = []
-            for choice in choices:
+            for choice in choice_list:
                 _new_choice = None
                 if isinstance(choice, StreamingChoices):
                     _new_choice = choice
@@ -3164,11 +3188,6 @@ class GenericImageParsingChunk(TypedDict):
     type: str
     media_type: str
     data: str
-
-
-class ResponseFormatChunk(TypedDict, total=False):
-    type: Required[Literal["json_object", "text"]]
-    response_schema: dict
 
 
 class LoggedLiteLLMParams(TypedDict, total=False):
@@ -4475,12 +4494,16 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_assistant_prefill",
         "supports_bedrock_native_structured_output",
         "supports_bedrock_native_structured_output_by_default",
+        "bedrock_supports_native_structured_output_by_default_v2",
         "supports_per_turn_control",
+        "supports_thinking_token_count",
         "supports_per_turn_effort",
         "supports_logprobs",
         "supports_server_side_fallback",
         "supports_pdf_input",
         "supports_continuation",
+        "gemini_supports_media_resolution",
+        "gemini_supports_global_media_resolution",
         "reasoning_modes",
         "reasoning_contexts",
         "supports_persistent_reasoning",

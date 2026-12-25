@@ -454,7 +454,7 @@ async def test_claim_token_sets_accepted_at_after_password_written():
     # Password was written
     prisma.db.litellm_invitationlink.update_many.assert_called_once()
     reserve_kwargs = prisma.db.litellm_invitationlink.update_many.call_args.kwargs
-    assert reserve_kwargs["where"] == {"id": "invite-abc", "is_accepted": False}
+    assert reserve_kwargs["where"] == {"id": "invite-abc", "is_accepted": False, "expires_at": invite.expires_at}
     assert reserve_kwargs["data"]["is_accepted"] is True
     prisma.db.litellm_usertable.update.assert_called_once()
     call_kwargs = prisma.db.litellm_usertable.update.call_args

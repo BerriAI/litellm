@@ -79,6 +79,12 @@ def wrap_sse_stream_with_keepalive_pings(
     )
 
 
+def _mark_failure_read(pending: asyncio.Future[str] | asyncio.Future[bytes]) -> None:
+    """Read a settled read's failure without raising it, so asyncio does not report it as never retrieved."""
+    if pending.done() and not pending.cancelled():
+        pending.exception()
+
+
 async def _keepalive_ping_stream(
     stream: AsyncGenerator[str, None],
     ping_interval_seconds: float,
@@ -111,7 +117,8 @@ async def _keepalive_ping_stream(
         pending.cancel()
         with anyio.CancelScope(shield=True):
             with contextlib.suppress(BaseException):
-                await pending
+                await asyncio.wait({pending})
+            _mark_failure_read(pending)
             await stream.aclose()
 
 
@@ -192,7 +199,8 @@ async def _keepalive_ping_byte_stream(
         pending.cancel()
         with anyio.CancelScope(shield=True):
             with contextlib.suppress(BaseException):
-                await pending
+                await asyncio.wait({pending})
+            _mark_failure_read(pending)
             await stream.aclose()
 
 

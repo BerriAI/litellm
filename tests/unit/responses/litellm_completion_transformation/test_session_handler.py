@@ -845,6 +845,92 @@ def test_stored_custom_tool_call_without_input_is_replayed_with_its_content_wrap
     assert replayed == {"apply_patch": {"content": ""}, "list_files": {}}
 
 
+@pytest.mark.parametrize(
+    ("tool_calls", "provider_specific_fields", "replays_thinking"),
+    [
+        pytest.param(None, None, False, id="text_answer"),
+        pytest.param(
+            [{"id": "toolu_1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}],
+            None,
+            True,
+            id="client_tool_call",
+        ),
+        pytest.param(
+            None,
+            {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_1",
+                        "type": "function",
+                        "function": {"name": "bash_code_execution", "arguments": '{"command": "ls"}'},
+                    }
+                ]
+            },
+            True,
+            id="server_tool_call",
+        ),
+    ],
+)
+def test_stored_multi_block_answer_replays_thinking_only_where_it_can_be_placed(
+    tool_calls: list[dict[str, object]] | None,
+    provider_specific_fields: dict[str, object] | None,
+    replays_thinking: bool,
+) -> None:
+    _assert_stored_answer_replays(
+        [{"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(2)],
+        tool_calls,
+        provider_specific_fields,
+        replays_thinking,
+    )
+
+
+def test_stored_text_answer_keeps_thinking_whose_place_in_the_text_was_recorded() -> None:
+    _assert_stored_answer_replays(
+        [
+            {"type": "thinking", "thinking": "", "signature": "sig-part-0"},
+            {"type": "thinking", "thinking": "", "signature": "sig-part-1", "text_offset": len("Part 1: no. ")},
+        ],
+        None,
+        None,
+        True,
+    )
+
+
+def _assert_stored_answer_replays(
+    blocks: list[dict[str, object]],
+    tool_calls: list[dict[str, object]] | None,
+    provider_specific_fields: dict[str, object] | None,
+    replays_thinking: bool,
+) -> None:
+    history: Final = []
+
+    ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={
+            "response": {
+                "id": "chatcmpl-stored",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls" if tool_calls else "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Part 1: no. Part 2: 97 x 103.",
+                            "thinking_blocks": blocks,
+                            "tool_calls": tool_calls,
+                            "provider_specific_fields": provider_specific_fields,
+                        },
+                    }
+                ],
+            }
+        },
+        proxy_server_request_dict={"input": "Answer in two parts"},
+        chat_completion_message_history=history,
+    )
+
+    assert history[-1].content == "Part 1: no. Part 2: 97 x 103."
+    assert (history[-1].thinking_blocks or []) == (blocks if replays_thinking else [])
+
+
 @pytest.mark.asyncio
 async def test_message_history_normalizes_redacted_tool_call_arguments():
     """Sessions stored with turn_off_message_logging hold the bare sentinel
@@ -3823,6 +3909,13 @@ _CODE_RUN_BETWEEN_TEXTS: Final = (
     {"type": "text", "text": "Looking up SKU-3379."},
     _CLAUDE_INVENTORY_LOOKUP,
 )
+_CODE_RUN_THEN_A_TEXT_ANSWER: Final = (
+    _claude_thinking("sig-plan"),
+    _claude_bash("calc", "echo $((37 * 91 + 12))"),
+    _claude_bash_result("calc", "3379\n"),
+    _claude_thinking("sig-check"),
+    {"type": "text", "text": "It is 3379."},
+)
 _CODE_EXECUTION_TURNS: Final = (
     pytest.param(_CODE_RUN_BEFORE_THINKING, id="code-run-before-thinking"),
     pytest.param(_PARALLEL_CODE_RUNS, id="parallel-code-runs"),
@@ -3917,6 +4010,43 @@ async def test_a_previous_response_id_turn_resends_code_steps_a_stored_input_car
     continued: Final = server.request_bodies[2]["messages"]
     assert isinstance(continued, list)
     assert continued[1] == {"role": "assistant", "content": list(written)}, json.dumps(continued[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_responses_output", [False, True], ids=["stored_as_chat", "stored_as_responses"])
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+async def test_a_previous_response_id_turn_keeps_every_thinking_block_of_a_code_run_answered_in_text(
+    stream: bool, stored_as_responses_output: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text answer whose thinking blocks sit between code steps records each block's place."""
+    logged_turns: Final = _LoggedTurns()
+    monkeypatch.setattr(litellm, "callbacks", [logged_turns])
+    server: Final = _ScriptedClaudeConversation(_CODE_RUN_THEN_A_TEXT_ANSWER)
+    transport: Final = _scripted_transport(server, stream)
+    first: Final = await _completed(
+        await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
+    )
+    stored: Final = _StoredSpendLogs(
+        (
+            _turn_stored_like_the_proxy(
+                await logged_turns.turn(0),
+                {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)},
+                first if stored_as_responses_output else None,
+            ),
+        )
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=stored)):
+        await _completed(
+            await litellm.aresponses(
+                input=[{"role": "user", "content": "Thanks."}],
+                previous_response_id=first.id,
+                **_CODE_EXECUTION_REQUEST,
+                **transport,
+            )
+        )
+
+    assert server.request_bodies[1]["messages"][1] == {"role": "assistant", "content": list(_CODE_RUN_THEN_A_TEXT_ANSWER)}
 
 
 _SCRIPT_WRITTEN_THEN_RUN: Final = (
@@ -4091,16 +4221,32 @@ _CODE_CALL_BESIDE_A_CLIENT_CALL: Final = (
     _claude_bash("note", "echo SKU-63 > /tmp/qa_sku.txt && cat /tmp/qa_sku.txt"),
     _CLAUDE_INVENTORY_LOOKUP,
 )
+_CODE_CALL_AFTER_A_CLIENT_CALL: Final = (
+    *_CODE_CALL_BESIDE_A_CLIENT_CALL[:2],
+    _CLAUDE_INVENTORY_LOOKUP,
+    _CODE_CALL_BESIDE_A_CLIENT_CALL[2],
+)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stored_as_responses_output", [False, True], ids=["stored_as_chat", "stored_as_responses"])
+@pytest.mark.parametrize(
+    "written",
+    [
+        pytest.param(_CODE_CALL_BESIDE_A_CLIENT_CALL, id="code-call-first"),
+        pytest.param(_CODE_CALL_AFTER_A_CLIENT_CALL, id="client-call-first"),
+    ],
+)
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
 async def test_a_previous_response_id_turn_runs_an_unrun_code_call_where_claude_wrote_it_in_its_container(
-    stream: bool, monkeypatch: pytest.MonkeyPatch
+    stream: bool,
+    written: tuple[dict[str, object], ...],
+    stored_as_responses_output: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     logged_turns: Final = _LoggedTurns()
     monkeypatch.setattr(litellm, "callbacks", [logged_turns])
-    server: Final = _ScriptedClaudeConversation(_CODE_CALL_BESIDE_A_CLIENT_CALL)
+    server: Final = _ScriptedClaudeConversation(written)
     transport: Final = _scripted_transport(server, stream)
     first: Final = await _completed(
         await litellm.aresponses(input=list(_COMPUTE_THEN_LOOK_UP), **_CODE_EXECUTION_REQUEST, **transport)
@@ -4108,7 +4254,9 @@ async def test_a_previous_response_id_turn_runs_an_unrun_code_call_where_claude_
     stored: Final = _StoredSpendLogs(
         (
             _turn_stored_like_the_proxy(
-                await logged_turns.turn(0), {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)}
+                await logged_turns.turn(0),
+                {**_CODE_EXECUTION_REQUEST, "input": list(_COMPUTE_THEN_LOOK_UP)},
+                first if stored_as_responses_output else None,
             ),
         )
     )
@@ -4121,8 +4269,8 @@ async def test_a_previous_response_id_turn_runs_an_unrun_code_call_where_claude_
         )
 
     resent: Final = server.request_bodies[1]
-    assert resent["messages"][1] == {"role": "assistant", "content": list(_CODE_CALL_BESIDE_A_CLIENT_CALL)}
-    assert resent.get("container") == "container_calc"
+    assert resent["messages"][1] == {"role": "assistant", "content": list(written)}
+    assert resent.get("container") == (None if stored_as_responses_output else "container_calc")
 
 
 def test_a_stored_claude_reply_that_ran_code_beside_a_remote_mcp_tool_goes_back_as_claude_wrote_it() -> None:

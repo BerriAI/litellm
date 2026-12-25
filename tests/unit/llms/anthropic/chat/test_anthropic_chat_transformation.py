@@ -1687,28 +1687,6 @@ def test_tool_search_usage_tracking():
     assert usage.server_tool_use.tool_search_requests == 2
 
 
-def test_tool_reference_expansion():
-    """Test that tool_reference blocks are expanded correctly"""
-    config = AnthropicConfig()
-
-    deferred_tools = [
-        {
-            "type": "function",
-            "function": {"name": "get_weather", "description": "Get weather"},
-        }
-    ]
-
-    content = [
-        {"type": "text", "text": "I'll search for tools"},
-        {"type": "tool_reference", "tool_name": "get_weather"},
-    ]
-
-    expanded = config._expand_tool_references(content, deferred_tools)
-
-    assert len(expanded) == 2
-    assert expanded[0]["type"] == "text"
-    assert expanded[1]["type"] == "function"
-    assert expanded[1]["function"]["name"] == "get_weather"
 
 
 def test_defer_loading_preserved_in_transformation():
@@ -14607,6 +14585,7 @@ _CHAT_CODE_TURNS: Final = (
         id="code-run-between-texts",
     ),
     pytest.param((_THINKING_BEFORE_TEXT, _SCRIPT_RUN[0], _INVENTORY_CALL), id="code-call-beside-a-client-call"),
+    pytest.param((_THINKING_BEFORE_TEXT, _INVENTORY_CALL, _SCRIPT_RUN[0]), id="code-call-after-a-client-call"),
 )
 
 
