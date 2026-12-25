@@ -9644,8 +9644,8 @@ class ProxyConfig:
         budget_error: Final = default_internal_user_params_error(value)
         if budget_error is not None and budget_error != self._db_default_user_params_refusal_logged:
             verbose_proxy_logger.error(
-                "Ignoring litellm_settings.default_internal_user_params stored in the DB and keeping the current "
-                "value, since /user/new refuses it: %s. Save a valid value in Default User Settings to replace it",
+                "Ignoring the litellm_settings.default_internal_user_params saved in the DB, which /user/new refuses, "
+                "and keeping the current value until a valid one is saved in Default User Settings: %s",
                 budget_error,
             )
         self._db_default_user_params_refusal_logged = budget_error

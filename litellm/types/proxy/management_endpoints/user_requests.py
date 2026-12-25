@@ -114,6 +114,8 @@ class DefaultInternalUserBudgets(LiteLLMPydanticObjectBase):
 
 
 def default_internal_user_params_error(params: object) -> str | None:
+    if not isinstance(params, Mapping):
+        return "default_internal_user_params: Input should be an object"
     try:
         _ = DefaultInternalUserBudgets.model_validate(params)
     except ValidationError as error:
