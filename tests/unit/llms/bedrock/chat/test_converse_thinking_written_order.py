@@ -106,6 +106,21 @@ def test_request_keeps_thinking_after_the_text_of_an_earlier_assistant_message(u
 
 
 @pytest.mark.parametrize("use_async", [False, True])
+def test_request_keeps_thinking_after_earlier_text_when_a_front_proxy_forwarded_its_position(use_async: bool):
+    """A front LiteLLM proxy moves ``text_offset`` off the block into ``thinking_text_offsets``."""
+    content: Final = _assistant_content(
+        {
+            "content": "Answer",
+            "thinking_blocks": [_thinking("t1", "s1")],
+            "provider_specific_fields": {"thinking_text_offsets": [0]},
+        },
+        use_async,
+        earlier_text="Plan",
+    )
+    assert content == [{"text": "Plan"}, _reasoning("t1", "s1"), {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
 def test_request_sends_thinking_first_when_an_unrelated_assistant_message_comes_before_it(use_async: bool):
     content: Final = _assistant_content(
         {"content": "Answer", "thinking_blocks": [_thinking("t0", "s0")]}, use_async, earlier_text="Sure, on it."
