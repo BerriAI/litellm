@@ -2423,12 +2423,13 @@ def configured_proxy_key_header() -> str | None:
 
 def _caller_key_headers_of(request: HTTPConnection) -> frozenset[str]:
     from litellm.proxy import proxy_server
-    from litellm.proxy.auth.user_api_key_auth import caller_key_header_names_for
+    from litellm.proxy.auth.user_api_key_auth import MAPPED_ROUTE_KEY_HEADER, caller_key_header_names_for
 
     settings: Final = as_str_mapping(attribute_or_none(proxy_server, "general_settings")) or {}
-    return caller_key_header_names_for(
+    served: Final = caller_key_header_names_for(
         request, get_request_route(request), as_object_list(settings.get("pass_through_endpoints"))
     )
+    return served | frozenset((MAPPED_ROUTE_KEY_HEADER,))
 
 
 def _is_caller_key_header(header: str, key_headers: frozenset[str]) -> bool:

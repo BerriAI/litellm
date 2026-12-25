@@ -1920,13 +1920,13 @@ def get_api_key(
     return api_key, passed_in_key
 
 
-_MAPPED_ROUTE_KEY_HEADER: Final = "litellm_user_api_key"
+MAPPED_ROUTE_KEY_HEADER: Final = "litellm_user_api_key"
 
 
 def _endpoint_key_header(endpoint: Mapping[str, object]) -> str | None:
     headers: Final = endpoint.get("headers")
     header_key: Final = (
-        _REQUEST_HEADERS_ADAPTER.validate_python(headers).get(_MAPPED_ROUTE_KEY_HEADER)
+        _REQUEST_HEADERS_ADAPTER.validate_python(headers).get(MAPPED_ROUTE_KEY_HEADER)
         if isinstance(headers, dict)
         else None
     )
@@ -1953,7 +1953,7 @@ def caller_key_header_names_for(
     """Lowercased names of the headers, beyond the standard credential headers, this module reads the caller's key
     from on this request: the serving pass-through endpoint's configured key header, and ``litellm_user_api_key``
     under a mapped provider route."""
-    mapped: Final = (_MAPPED_ROUTE_KEY_HEADER,) if _route_reads_mapped_key_header(route) else ()
+    mapped: Final = (MAPPED_ROUTE_KEY_HEADER,) if _route_reads_mapped_key_header(route) else ()
     configured: Final = _pass_through_key_header_names(pass_through_endpoints or (), route, request)
     return frozenset(name.lower() for name in (*mapped, *configured))
 
@@ -1993,7 +1993,7 @@ def pass_through_key(
     """The key a pass-through route authenticates: a ``litellm_user_api_key`` header on a mapped provider
     route, then each configured Langfuse endpoint's public key, else ``api_key``."""
     mapped_header: Final = (
-        request.headers.get(_MAPPED_ROUTE_KEY_HEADER) if _route_reads_mapped_key_header(route) else None
+        request.headers.get(MAPPED_ROUTE_KEY_HEADER) if _route_reads_mapped_key_header(route) else None
     )
     return reduce(
         _endpoint_key,
