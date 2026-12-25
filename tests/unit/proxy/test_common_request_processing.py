@@ -1275,19 +1275,6 @@ class TestProxyBaseLLMRequestProcessing:
             pytest.param({"query_image": _UNLISTED_QUERY_IMAGE}, id="top-level"),
             pytest.param({"extra_body": {"query_image": _UNLISTED_QUERY_IMAGE}}, id="extra-body"),
             pytest.param(
-                {"router_settings_override": {"fallbacks": [{"model": "kb", "query_image": _UNLISTED_QUERY_IMAGE}]}},
-                id="router-settings-override-fallback-target",
-            ),
-            pytest.param(
-                {
-                    "router_settings_override": {
-                        "fallbacks": [{"model": "kb", "extra_body": {"query_image": _UNLISTED_QUERY_IMAGE}}]
-                    }
-                },
-                id="router-settings-override-fallback-target-extra-body",
-            ),
-            pytest.param({"fallbacks": [{"model": "kb", "query_image": _UNLISTED_QUERY_IMAGE}]}, id="fallback-target"),
-            pytest.param(
                 {"user_config": {"default_litellm_params": {"query_image": _UNLISTED_QUERY_IMAGE}}},
                 id="user-config-defaults",
             ),
@@ -1298,7 +1285,7 @@ class TestProxyBaseLLMRequestProcessing:
             pytest.param({"litellm_params": {"query_image": _UNLISTED_QUERY_IMAGE}}, id="litellm-params"),
         ],
     )
-    async def test_a_search_refuses_an_unlisted_s3_query_image_from_every_source_of_its_params(
+    async def test_a_search_refuses_an_unlisted_s3_query_image_from_every_request_source_of_its_params(
         self, body: dict[str, object]
     ) -> None:
         caller: Final = ProxyUserAPIKeyAuth(api_key="sk-test", user_id="user-a", user_role=LitellmUserRoles.INTERNAL_USER)
@@ -1314,6 +1301,17 @@ class TestProxyBaseLLMRequestProcessing:
 
         assert refused.value.status_code == status.HTTP_403_FORBIDDEN
         assert _UNLISTED_QUERY_IMAGE["url"] in refused.value.detail
+
+    @pytest.mark.asyncio
+    async def test_a_search_by_a_base64_image_is_not_refused_for_a_stray_url_beside_it(self) -> None:
+        caller: Final = ProxyUserAPIKeyAuth(api_key="sk-test", user_id="user-a", user_role=LitellmUserRoles.INTERNAL_USER)
+        image: Final = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo=", "url": "s3://other-bucket/x"}
+
+        refusal: Final = await refuse_s3_media_the_key_may_not_read(
+            {"query": "", "query_image": image}, caller, {}, None, searches_by_query_image=True
+        )
+
+        assert refusal is None
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

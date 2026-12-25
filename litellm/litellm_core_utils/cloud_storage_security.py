@@ -266,8 +266,9 @@ def s3_media_uris(
 
 
 def _query_image_url(query_image: object) -> str | None:
-    url: Final = (as_str_mapping(query_image) or {}).get("url")
-    return url if isinstance(url, str) and is_s3_uri(url) else None
+    image: Final = as_str_mapping(query_image) or {}
+    url: Final = image.get("url")
+    return url if image.get("type") == "url" and isinstance(url, str) and is_s3_uri(url) else None
 
 
 def search_query_image_uris(request_body: Mapping[str, object]) -> tuple[str, ...]:

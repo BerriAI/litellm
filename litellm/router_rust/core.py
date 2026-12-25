@@ -609,6 +609,12 @@ def _shares_logging(request: Mapping[str, object]) -> bool:
     return isinstance(request.get("litellm_logging_obj"), Logging)
 
 
+def _without_search_image(params: Mapping[str, object]) -> Mapping[str, object]:
+    extra_body: Final = as_str_mapping(params.get("extra_body"))
+    kept: Final = without(params, "query_image")
+    return kept if extra_body is None else {**kept, "extra_body": without(extra_body, "query_image")}
+
+
 class RustCoreUnsupported(AttributeError):
     """A member or request the Rust core does not serve. It is never forwarded to a Python core."""
 
@@ -6004,7 +6010,7 @@ class _Driver:
         target: Final = as_str_mapping(step.get("params"))
         if target is None:
             return request
-        params: Final = canonical_drop_params(target)
+        params: Final = canonical_drop_params(_without_search_image(target))
         policy: Final = semantic_cache_policy(self._request) if "cache" in params else None
         if policy is None:
             return {**request, **params}

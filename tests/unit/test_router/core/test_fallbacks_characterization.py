@@ -145,6 +145,30 @@ async def test_a_dict_target_with_params_overrides_the_request_for_that_attempt(
 
 
 @pytest.mark.asyncio
+async def test_a_dict_target_never_swaps_in_its_own_search_image(make_core: MakeCore, host: ScriptedHost) -> None:
+    core = build(make_core)
+    host.answer("openai/a", rate_limit())
+    target_image = {"type": "url", "url": "s3://other-bucket/red.jpg"}
+
+    await complete(
+        core,
+        fallbacks=[
+            {
+                "model": "b",
+                "temperature": 0.3,
+                "query_image": target_image,
+                "extra_body": {"query_image": target_image, "kept": "value"},
+            }
+        ],
+    )
+
+    _, fallback = host.calls_to("acompletion")
+    assert (fallback.deployment_id, fallback.kwargs["temperature"]) == ("b", 0.3)
+    assert "query_image" not in fallback.kwargs
+    assert fallback.kwargs["extra_body"] == {"kept": "value"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "arguments",
     [
