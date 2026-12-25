@@ -248,34 +248,6 @@ class CustomOpenAPISpec:
         return schema
 
     @staticmethod
-    def _extract_field_schema(field_def: JsonObject) -> JsonValue:
-        """
-        Extract a simple schema from a Pydantic field definition for parameter display.
-
-        Args:
-            field_def: Pydantic field definition
-
-        Returns:
-            Simplified schema for OpenAPI parameter
-        """
-        # Handle simple types
-        if "type" in field_def:
-            return {"type": field_def["type"]}
-
-        # Handle anyOf (Optional fields in Pydantic v2)
-        if "anyOf" in field_def:
-            any_of: Final = CustomOpenAPISpec._as_array(field_def["anyOf"])
-            # Find the non-null type
-            for option in any_of:
-                if CustomOpenAPISpec._as_object(option).get("type") != "null":
-                    return option
-            # Fallback to string if all else fails
-            return {"type": "string"}
-
-        # Default fallback
-        return {"type": "string"}
-
-    @staticmethod
     def _expand_field_definition(field_def: JsonObject) -> JsonObject:
         """
         Expand a Pydantic field definition for inline use in OpenAPI schema.

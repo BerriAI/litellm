@@ -65,16 +65,6 @@ class SharedHealthCheckManager:
         """Get the Redis key for health check results cache."""
         return "health_check_results"
 
-    @staticmethod
-    def get_model_health_check_lock_key(model_name: str) -> str:
-        """Get the Redis key for model-specific health check lock."""
-        return f"health_check_lock:{model_name}"
-
-    @staticmethod
-    def get_model_health_check_cache_key(model_name: str) -> str:
-        """Get the Redis key for model-specific health check results cache."""
-        return f"health_check_results:{model_name}"
-
     @with_service_target(HEALTH_CHECKS_TARGET)
     async def acquire_health_check_lock(self) -> bool:
         """
