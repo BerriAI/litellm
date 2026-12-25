@@ -14055,6 +14055,7 @@ class ProxyStartupEvent:
         """
         from litellm.litellm_core_utils.dd_tracing import (
             _should_use_dd_tracer,
+            mask_key_queries_in_dd_traces,
             should_use_dd_profiler,
         )
 
@@ -14062,6 +14063,7 @@ class ProxyStartupEvent:
             import ddtrace
 
             ddtrace.patch_all(logging=True, openai=False)
+            mask_key_queries_in_dd_traces()
 
         if should_use_dd_profiler():
             from ddtrace.profiling import Profiler

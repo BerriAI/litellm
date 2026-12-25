@@ -142,7 +142,7 @@ from litellm.litellm_core_utils.recovered_provider_errors import (
     record_recovered_provider_errors_safely,
     snapshot_original_request_before_retry,
 )
-from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
+from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base, redact_key_query_param
 from litellm.llms.anthropic.common_utils import merge_anthropic_beta_headers
 from litellm.llms.anthropic.messages.utils import current_messages_key_hash_stamp
 from litellm.llms.base_llm.anthropic_messages.transformation import (
@@ -2554,7 +2554,7 @@ class BaseLLMHTTPHandler:
             api_key=api_key,
             additional_args={
                 "complete_input_dict": data or {},
-                "api_base": complete_url,
+                "api_base": redact_key_query_param(complete_url),
                 "headers": headers,
             },
         )
@@ -2820,7 +2820,7 @@ class BaseLLMHTTPHandler:
             api_key=api_key,
             additional_args={
                 "complete_input_dict": data,
-                "api_base": complete_url,
+                "api_base": redact_key_query_param(complete_url),
                 "headers": headers,
             },
         )
@@ -2923,7 +2923,7 @@ class BaseLLMHTTPHandler:
             api_key=api_key,
             additional_args={
                 "complete_input_dict": data,
-                "api_base": complete_url,
+                "api_base": redact_key_query_param(complete_url),
                 "headers": headers,
             },
         )

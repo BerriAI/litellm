@@ -4,7 +4,10 @@ Handles Tracing on DataDog Traces.
 If the ddtrace package is not installed, the tracer will be a no-op.
 """
 
+import importlib
+from collections.abc import Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar
 
 from litellm.litellm_core_utils.core_helpers import has_attributes
@@ -135,3 +138,37 @@ def set_active_span_tag(tag_key: str, tag_value: str) -> bool:
     except Exception:
         return False
     return False
+
+
+class _UrlTaggedSpan(Protocol):
+    def get_tag(self, key: str, /) -> object: ...
+
+    def set_tag(self, key: str, value: str, /) -> object: ...
+
+
+class _TraceProcessorConfigurable(Protocol):
+    def configure(self, *, trace_processors: Sequence[object]) -> object: ...
+
+
+def _mask_span_url(span: object) -> None:
+    from litellm.litellm_core_utils.url_utils import redact_key_query_param
+
+    if not has_attributes(span, _UrlTaggedSpan, "get_tag", "set_tag"):
+        return
+    url: Final = span.get_tag("http.url")
+    if isinstance(url, str):
+        span.set_tag("http.url", redact_key_query_param(url))
+
+
+@dataclass(frozen=True, slots=True)
+class KeyQueryMaskTraceFilter:
+    def process_trace(self, trace: Sequence[object]) -> Sequence[object]:
+        for span in trace:
+            _mask_span_url(span)
+        return trace
+
+
+def mask_key_queries_in_dd_traces() -> None:
+    dd_global_tracer: Final[object] = getattr(importlib.import_module("ddtrace.trace"), "tracer", None)
+    if has_attributes(dd_global_tracer, _TraceProcessorConfigurable, "configure"):
+        dd_global_tracer.configure(trace_processors=[KeyQueryMaskTraceFilter()])

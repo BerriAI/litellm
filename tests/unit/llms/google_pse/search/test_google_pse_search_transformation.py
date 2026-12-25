@@ -1,4 +1,5 @@
 import datetime
+from typing import Final
 
 import httpx
 import pytest
@@ -108,3 +109,36 @@ def test_google_pse_malformed_item_is_rejected_without_naming_its_position():
         _transform({"items": items})
 
     assert "429" not in str(exc_info.value)
+
+
+def test_google_pse_search_logs_its_upstream_url_with_the_key_masked(monkeypatch: pytest.MonkeyPatch) -> None:
+    import respx
+
+    import litellm
+    from litellm.constants import REDACTED_HEADER_VALUE
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _LoggedApiBases(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.api_bases: list[object] = []
+
+        def log_pre_api_call(self, model, messages, kwargs):
+            self.api_bases.append(kwargs["additional_args"]["api_base"])
+
+    logged: Final = _LoggedApiBases()
+    monkeypatch.setattr(litellm, "input_callback", [logged])
+    monkeypatch.setenv("GOOGLE_PSE_ENGINE_ID", "engine-1")
+    monkeypatch.setenv("GOOGLE_PSE_API_KEY", "pse-key-of-the-proxy")
+    with respx.mock(assert_all_called=True) as router:
+        router.get(url__startswith="https://www.googleapis.com/customsearch/v1").mock(
+            return_value=httpx.Response(200, json={"items": []})
+        )
+        litellm.search(
+            query="litellm", search_provider="google_pse"
+        )
+
+    assert len(logged.api_bases) == 1
+    assert "pse-key-of-the-proxy" not in str(logged.api_bases[0])
+    assert f"key={REDACTED_HEADER_VALUE}" in str(logged.api_bases[0])
+

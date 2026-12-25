@@ -131,3 +131,22 @@ def test_set_active_span_tag_reports_false_for_a_span_that_takes_no_tags(monkeyp
     monkeypatch.setattr(dd_tracing, "tracer", _CurrentSpanTracer(object()))
 
     assert set_active_span_tag("litellm.call_id", "call-1") is False
+
+
+def test_dd_tracer_startup_masks_the_key_query_in_span_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ddtrace.trace import tracer as dd_global_tracer
+
+    from litellm.constants import REDACTED_HEADER_VALUE
+    from litellm.proxy.proxy_server import ProxyStartupEvent
+
+    monkeypatch.setenv("USE_DDTRACE", "true")
+    monkeypatch.setenv("DD_TRACE_AGENT_URL", "http://127.0.0.1:9")
+    ProxyStartupEvent.init_dd_tracer()
+    try:
+        with dd_global_tracer.trace("fastapi.request") as span:
+            span.set_tag("http.url", "http://proxy.test/v1beta/models/m:generateContent?alt=sse&key=query-key-of-the-caller")
+    finally:
+        dd_global_tracer.configure(trace_processors=[])
+
+    assert span.get_tag("http.url") == f"http://proxy.test/v1beta/models/m:generateContent?alt=sse&key={REDACTED_HEADER_VALUE}"
+
