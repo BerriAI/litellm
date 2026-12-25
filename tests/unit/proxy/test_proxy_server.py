@@ -5199,3 +5199,68 @@ def test_raw_bytes_given_to_an_organization_member_request_model_raise_a_validat
         getattr(litellm.proxy._types, model_name).model_validate(b'{"model": "m"}')
 
     assert [error["type"] for error in raised.value.errors()] == ["model_type"]
+
+
+@pytest.mark.asyncio
+async def test_queue_request_logs_its_url_with_the_query_key_masked(monkeypatch: pytest.MonkeyPatch) -> None:
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from litellm.constants import REDACTED_HEADER_VALUE
+    from litellm.integrations.custom_logger import CustomLogger
+    from litellm.proxy import proxy_server
+    from litellm.proxy.proxy_server import async_queue_request
+
+    class _LoggedUrls(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.urls: asyncio.Queue[tuple[object, object]] = asyncio.Queue()
+
+        async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+            litellm_params = kwargs["litellm_params"]
+            self.urls.put_nowait(
+                (litellm_params["proxy_server_request"]["url"], litellm_params["metadata"]["endpoint"])
+            )
+
+    body: Final = json.dumps(
+        {"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "hi"}], "priority": 0}
+    ).encode()
+
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/queue/chat/completions",
+            "headers": [(b"content-type", b"application/json")],
+            "query_string": b"key=query-key-of-the-caller",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "root_path": "",
+        },
+        receive,
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.4-mini",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "sk-test", "mock_response": "hi"},
+            }
+        ],
+        num_retries=0,
+    )
+    logged: Final = _LoggedUrls()
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+
+    await async_queue_request(
+        request=request,
+        fastapi_response=Response(),
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin-1", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    expected: Final = f"http://testserver/queue/chat/completions?key={REDACTED_HEADER_VALUE}"
+    assert await asyncio.wait_for(logged.urls.get(), timeout=10) == (expected, expected)
+

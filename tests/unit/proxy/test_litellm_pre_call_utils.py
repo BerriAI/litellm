@@ -35,6 +35,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     COMPLEXITY_ROUTER_CHILD_SESSION_ID_METADATA_KEY,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    REDACTED_HEADER_VALUE,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
     SERVER_STREAMING_CLASSIFICATION_KEY,
     SERVER_STREAMING_CLASSIFICATION_MARKER,
@@ -15593,3 +15594,43 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+_QUERY_KEY: Final = "query-key-of-the-caller"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+        "/v1beta/models/gemini?x:streamGenerateContent",
+        "/v1beta/models/gemini#x:streamGenerateContent",
+    ],
+)
+async def test_native_generate_content_logs_its_url_with_the_query_key_masked(path: str) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": f"alt=sse&key={_QUERY_KEY}".encode(),
+            "headers": [(b"content-type", b"application/json")],
+        }
+    )
+    enriched: Final = await add_litellm_data_to_request(
+        data={"model": "gemini-3.8-flash"},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="qa-key"),
+        proxy_config=ProxyConfig(),
+        general_settings={},
+    )
+    metadata: Final = enriched[get_metadata_variable_name(request, enriched)]
+    expected: Final = f"http://localhost:4000{path}?alt=sse&key={REDACTED_HEADER_VALUE}"
+
+    assert (enriched["proxy_server_request"]["url"], metadata["endpoint"]) == (expected, expected)
+

@@ -16590,3 +16590,62 @@ def test_init_kwargs_for_pass_through_endpoint_reads_spend_logs_metadata_header(
 
     assert kwargs["litellm_params"]["metadata"].get("spend_logs_metadata") == expected
 
+
+def test_pass_through_logging_kwargs_carry_the_request_url_with_the_query_key_masked() -> None:
+    query_key: Final = "query-key-of-the-caller"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gemini/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "headers": [],
+            "query_string": f"alt=sse&key={query_key}".encode(),
+        }
+    )
+    kwargs: Final = HttpPassThroughEndpointHelpers.init_kwargs_for_pass_through_endpoint(
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(token="hash", user_id="u-1"),
+        passthrough_logging_payload=MagicMock(),
+        logging_obj=MagicMock(),
+        _parsed_body={"contents": []},
+    )
+
+    assert kwargs["litellm_params"]["proxy_server_request"]["url"] == (
+        "http://localhost:4000/gemini/v1beta/models/gemini-3.8-flash:streamGenerateContent"
+        f"?alt=sse&key={REDACTED_HEADER_VALUE}"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "incoming_query, logged_query",
+    [
+        ("key=query-key-of-the-caller&pageSize=5", f"key={REDACTED_HEADER_VALUE}&pageSize=5"),
+        ("x=%23&key=query-key-of-the-caller", f"x=%23&key={REDACTED_HEADER_VALUE}"),
+    ],
+)
+async def test_pass_through_logs_the_upstream_url_with_its_key_query_masked(
+    monkeypatch: pytest.MonkeyPatch, incoming_query: str, logged_query: str
+) -> None:
+    import litellm
+    from litellm.integrations.custom_logger import CustomLogger
+
+    class _LoggedApiBases(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.api_bases: list[object] = []
+
+        def log_pre_api_call(self, model, messages, kwargs):
+            self.api_bases.append(kwargs["additional_args"]["api_base"])
+
+    logged: Final = _LoggedApiBases()
+    monkeypatch.setattr(litellm, "input_callback", [logged])
+
+    await _run_pass_through_and_capture_wire_url(
+        target="https://upstream.example.test/v1beta/models", incoming_query=incoming_query
+    )
+
+    assert logged.api_bases == [f"https://upstream.example.test/v1beta/models?{logged_query}"]
+

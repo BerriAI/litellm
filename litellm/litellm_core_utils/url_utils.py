@@ -26,13 +26,14 @@ from collections.abc import Collection, Mapping, Sequence
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias
-from urllib.parse import quote, urlparse, urlsplit, urlunparse
+from urllib.parse import quote, unquote_plus, urlparse, urlsplit, urlunparse
 
 import httpx
 from typing_extensions import ReadOnly, TypedDict, Unpack
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.constants import REDACTED_HEADER_VALUE
 
 _SockAddr = tuple[str, int] | tuple[str, int, int, int] | tuple[int, bytes]
 
@@ -114,6 +115,32 @@ class SSRFError(ValueError):
 
 class OutboundDNSResolutionError(SSRFError):
     """Raised when a DNS lookup fails to produce a usable address."""
+
+
+def redact_key_query(query: str) -> str:
+    segments: Final = tuple(segment.partition("=") for segment in query.split("&"))
+    if not any(unquote_plus(name) == "key" for name, _, _ in segments):
+        return query
+    return "&".join(
+        f"{name}={REDACTED_HEADER_VALUE}" if unquote_plus(name) == "key" else f"{name}{equals}{value}"
+        for name, equals, value in segments
+    )
+
+
+def redact_key_query_param(url: str) -> str:
+    before_fragment, hash_mark, fragment = url.partition("#")
+    base, question_mark, query = before_fragment.partition("?")
+    masked: Final = redact_key_query(query)
+    if not question_mark or masked == query:
+        return url
+    return f"{base}?{masked}{hash_mark}{fragment}"
+
+
+def redact_key_query_suffix(url: str, query: str) -> str:
+    suffix: Final = f"?{query}"
+    if query and url.endswith(suffix):
+        return f"{url.removesuffix(suffix)}?{redact_key_query(query)}"
+    return redact_key_query_param(url)
 
 
 def is_https_url_with_host(url: str) -> bool:

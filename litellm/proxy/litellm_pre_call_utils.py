@@ -108,6 +108,7 @@ from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
     provider_url_destination_candidates,
+    redact_key_query_suffix,
 )
 from litellm.llms.anthropic.common_utils import ANTHROPIC_OAUTH_FORWARD_PROVIDERS
 from litellm.llms.anthropic.messages.utils import (
@@ -2421,6 +2422,12 @@ def configured_proxy_key_header() -> str | None:
     return configured.lower() if isinstance(configured, str) else None
 
 
+def logged_request_url(request: HTTPConnection) -> str:
+    scope: Final = as_str_mapping(getattr(request, "scope", None))
+    raw_query: Final = scope.get("query_string") if scope is not None else None
+    return redact_key_query_suffix(str(request.url), raw_query.decode() if isinstance(raw_query, bytes) else "")
+
+
 def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
     """Return a copy of `headers` with credential-bearing values masked.
 
@@ -3899,7 +3906,7 @@ async def add_litellm_data_to_request(
     arrival_time: Final = _litellm_received_at.timestamp() if _litellm_received_at is not None else time.time()
     sent_fields: Final = _REQUEST_FIELDS.validate_python(data)
     data["proxy_server_request"] = {
-        "url": str(request.url),
+        "url": logged_request_url(request),
         "method": request.method,
         "headers": _logging_safe_headers,
         "body": None,  # filled in post-strip; see below
@@ -4247,7 +4254,7 @@ async def add_litellm_data_to_request(
         user_api_key_dict, "team_object_permission_id", None
     )
     data[_metadata_variable_name]["headers"] = _logging_safe_headers
-    data[_metadata_variable_name]["endpoint"] = str(request.url)
+    data[_metadata_variable_name]["endpoint"] = logged_request_url(request)
     # Carry the proxy-receive instant via metadata (like `endpoint`) so the
     # OTel layer can compute pre-request latency, including on the failure
     # path after the logging object is popped.
