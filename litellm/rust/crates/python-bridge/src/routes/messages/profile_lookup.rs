@@ -1,3 +1,6 @@
+//! The Messages route hook that starts a Bedrock application inference profile lookup while the call's
+//! arguments are prepared, and prices the call as the profile's model once the provider answers.
+
 use std::sync::PoisonError;
 
 use litellm_host::{hooks::CallHooks, lifecycle::ExecutionEvent};
@@ -12,6 +15,8 @@ use pyo3::{
 
 use super::{agentic::HookedRequest, host::ROUTE_HOST_MODULE};
 
+/// Holds the request a profile lookup was started for, and prices that request, or the one a
+/// pre-request hook rewrote, through the Python host's `price_if_settled` when the provider responds.
 pub(super) struct ProfileLookup {
     base: Option<Py<PyDict>>,
     arguments: Option<Py<PyDict>>,
