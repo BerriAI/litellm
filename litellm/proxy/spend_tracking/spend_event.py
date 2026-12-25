@@ -24,6 +24,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
+from litellm.litellm_core_utils.litellm_logging import COMBINED_USAGE_BILLING_KWARGS
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.db.spend_log_tool_index import logged_full_tool_names, response_tool_call_names
 from litellm.types.interactions import InteractionsAPIResponse
@@ -165,7 +166,6 @@ class SpendCallbackKwargs(TypedDict):
 
 
 _NO_LITELLM_PARAMS: Final[_LitellmParams] = {}
-_COMBINED_USAGE_BILLING_KWARGS: Final = frozenset({"failed_attempts_billed_on_success", "continued_partial_usage"})
 _SUCCESS_KWARGS: Final = TypeAdapter(_SuccessKwargs)
 _OBJECT_MAPPING: Final = TypeAdapter(ObjectMapping)
 _COMPACT_RESPONSE: Final = TypeAdapter(CompactResponse)
@@ -334,7 +334,7 @@ def _compact_response(response_obj: object, full_names: Mapping[str, str]) -> Co
 
 def _combined_usage_billed_on_success(raw_kwargs: ObjectMapping) -> Usage | None:
     combined_usage: Final = raw_kwargs.get("combined_usage_object")
-    if not isinstance(combined_usage, Usage) or _COMBINED_USAGE_BILLING_KWARGS.isdisjoint(raw_kwargs):
+    if not isinstance(combined_usage, Usage) or COMBINED_USAGE_BILLING_KWARGS.isdisjoint(raw_kwargs):
         return None
     return combined_usage
 

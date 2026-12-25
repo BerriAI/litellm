@@ -180,7 +180,11 @@ def test_round_trip_preserves_identity_usage_reservation_and_tools():
         pytest.param(
             {
                 "continued_partial_usage": 1,
-                "combined_usage_object": {"prompt_tokens": 777777, "completion_tokens": 888888, "total_tokens": 1666665},
+                "combined_usage_object": {
+                    "prompt_tokens": 777777,
+                    "completion_tokens": 888888,
+                    "total_tokens": 1666665,
+                },
             },
             (5000, 4000, 9000),
             id="combined_usage_that_is_not_a_usage_object",
@@ -203,8 +207,16 @@ def test_collector_row_counts_the_tokens_the_success_billed(
     row: Final = get_logging_payload(
         kwargs=dict(args.kwargs), response_obj=args.response_obj, start_time=args.start_time, end_time=args.end_time
     )
+    in_process_row: Final = get_logging_payload(
+        kwargs=kwargs, response_obj=_response(), start_time=args.start_time, end_time=args.end_time
+    )
 
     assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == tokens
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (
+        in_process_row["prompt_tokens"],
+        in_process_row["completion_tokens"],
+        in_process_row["total_tokens"],
+    )
 
 
 def test_streaming_event_reconstructs_complete_streaming_response():
