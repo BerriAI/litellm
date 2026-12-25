@@ -162361,5 +162361,223 @@
         "supports_response_schema": true,
         "supports_tool_choice": true,
         "supports_vision": true
+    },
+"nexroute/aura-2-en": {
+        "input_cost_per_character": 1.5e-05,
+        "litellm_provider": "nexroute",
+        "mode": "audio_speech",
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/audio/speech"]
+    },
+    "nexroute/aura-2-es": {
+        "input_cost_per_character": 1.5e-05,
+        "litellm_provider": "nexroute",
+        "mode": "audio_speech",
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/audio/speech"]
+    },
+    "nexroute/bge-base-en-v1.5": {
+        "input_cost_per_token": 2.5e-09,
+        "litellm_provider": "nexroute",
+        "mode": "embedding",
+        "output_cost_per_token": 0,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/embeddings"]
+    },
+    "nexroute/bge-large-en-v1.5": {
+        "input_cost_per_token": 5e-09,
+        "litellm_provider": "nexroute",
+        "mode": "embedding",
+        "output_cost_per_token": 0,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/embeddings"]
+    },
+    "nexroute/bge-m3": {
+        "input_cost_per_token": 3.2181e-09,
+        "litellm_provider": "nexroute",
+        "mode": "embedding",
+        "output_cost_per_token": 0,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/embeddings"]
+    },
+    "nexroute/bge-small-en-v1.5": {
+        "input_cost_per_token": 5.5092e-09,
+        "litellm_provider": "nexroute",
+        "mode": "embedding",
+        "output_cost_per_token": 0,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/embeddings"]
+    },
+    "nexroute/embeddinggemma-2": {
+        "input_cost_per_token": 4.608e-10,
+        "litellm_provider": "nexroute",
+        "mode": "embedding",
+        "output_cost_per_token": 0,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/embeddings"]
+    },
+    "nexroute/flux-1-schnell": {
+        "litellm_provider": "nexroute",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.001,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/images/generations"]
+    },
+    "nexroute/flux-2-dev": {
+        "litellm_provider": "nexroute",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.0224727,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/images/generations"]
+    },
+    "nexroute/flux-2-klein-4b": {
+        "litellm_provider": "nexroute",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.001,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/images/generations"]
+    },
+    "nexroute/flux-2-klein-9b": {
+        "litellm_provider": "nexroute",
+        "mode": "image_generation",
+        "output_cost_per_image": 0.003,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/images/generations"]
+    },
+    "nexroute/gemma-4-26b-a4b-it": {
+        "input_cost_per_token": 1.6439e-08,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 6.0276e-08,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/gemma-sea-lion-v4-27b-it": {
+        "input_cost_per_token": 9.57273e-08,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 1.513635e-07,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/glm-4.7-flash": {
+        "input_cost_per_token": 1.65e-08,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 1.090908e-07,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/gpt-oss-120b": {
+        "input_cost_per_token": 1.5e-08,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 7.5e-08,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/gpt-oss-20b": {
+        "input_cost_per_token": 8.5e-09,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 4.25e-08,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/granite-4.0-h-micro": {
+        "input_cost_per_token": 4.6365e-09,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 3.05454e-08,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/llama-3.3-70b-instruct-fp8-fast": {
+        "input_cost_per_token": 5e-08,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 1.6e-07,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/llama-4-scout-17b-16e-instruct": {
+        "input_cost_per_token": 4e-08,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 1.2e-07,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/moondream3.1-9b-a2b": {
+        "input_cost_per_token": 8.18181e-08,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 2.727273e-07,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/nova-3": {
+        "input_cost_per_second": 3.5833333333333335e-05,
+        "litellm_provider": "nexroute",
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/audio/transcriptions"]
+    },
+    "nexroute/phonellm-mini-alpha-2": {
+        "input_cost_per_token": 1.63635e-08,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 6.54546e-08,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/plamo-embedding-1b": {
+        "input_cost_per_token": 5.0727e-09,
+        "litellm_provider": "nexroute",
+        "mode": "embedding",
+        "output_cost_per_token": 0,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/embeddings"]
+    },
+    "nexroute/qwen2.5-coder-32b-instruct": {
+        "input_cost_per_token": 1.8e-07,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 2.727273e-07,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/qwen3-embedding-0.6b": {
+        "input_cost_per_token": 3.2181e-09,
+        "litellm_provider": "nexroute",
+        "mode": "embedding",
+        "output_cost_per_token": 0,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/embeddings"]
+    },
+    "nexroute/qwen3.8-27b": {
+        "input_cost_per_token": 1.75e-08,
+        "litellm_provider": "nexroute",
+        "mode": "chat",
+        "output_cost_per_token": 5.25e-07,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/chat/completions"]
+    },
+    "nexroute/whisper": {
+        "input_cost_per_second": 3.75e-06,
+        "litellm_provider": "nexroute",
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/audio/transcriptions"]
+    },
+    "nexroute/whisper-large-v3-turbo": {
+        "input_cost_per_second": 1.65e-06,
+        "litellm_provider": "nexroute",
+        "mode": "audio_transcription",
+        "output_cost_per_second": 0.0,
+        "source": "https://nexroute.run/v1/models",
+        "supported_endpoints": ["/v1/audio/transcriptions"]
     }
 }
