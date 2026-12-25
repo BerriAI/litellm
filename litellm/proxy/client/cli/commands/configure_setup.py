@@ -119,19 +119,24 @@ def _listing_error(base_url: str, error: PiSyncError, target: str) -> str:
         return (
             f"Could not connect. Is the proxy at {base_url} running, and is --base-url (or LITELLM_PROXY_URL) correct?"
         )
-    if error.kind is ListingFailure.EMPTY:
+    if error.kind in (ListingFailure.EMPTY, ListingFailure.UNNAMED):
         name: Final = "Claude Code" if target == _CLAUDE_TARGET else "Codex"
         return f"{error.message} {name} would have nothing to run; give the key access to at least one model."
     return f"The proxy at {base_url} answered, so check that it is a LiteLLM proxy and is healthy."
 
 
 def _fetch_models(base_url: str, key: str, target: Target) -> tuple[ListedModel, ...] | PiSyncError:
-    return fetch_model_listing(
+    """The models the key lists. Claude Code runs on its own default model, so a key that lists only the
+    unrestricted access label still configures it, with no proxy model to pin."""
+    listed: Final = fetch_model_listing(
         base_url,
         key,
         get=partial(requests.get, allow_redirects=False),
         headers=_CLAUDE_CODE_VIEW if target == _CLAUDE_TARGET else MappingProxyType({}),
     )
+    if isinstance(listed, PiSyncError) and listed.kind is ListingFailure.UNNAMED and target == _CLAUDE_TARGET:
+        return ()
+    return listed
 
 
 def _connection_listing(

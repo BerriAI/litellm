@@ -468,9 +468,6 @@ class ToolPolicyRegistry:
             verbose_proxy_logger.exception("ToolPolicyRegistry sync_tool_policy_from_db error: %s", e)
             raise
 
-    def get_input_policy(self, tool_name: str) -> str:
-        return self._tool_input_policies.get(tool_name, "untrusted")
-
     def get_output_policy(self, tool_name: str) -> str:
         return self._tool_output_policies.get(tool_name, "untrusted")
 

@@ -101,6 +101,7 @@ from litellm.litellm_core_utils.tool_fields import (
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
     anthropic_server_tool_calls,
+    carries_anthropic_server_state,
     supports_anthropic_cache_control,
     validated_object_mapping,
 )
@@ -2569,8 +2570,12 @@ class LiteLLMCompletionResponsesConfig:
         same way. A message that only calls client tools, with or without plain
         text, keeps every block in order, since Claude binds each block to the
         one before it and rejects a replay with a block missing from the middle
-        of the run. Any other assistant
-        message keeps only the newest one, including
+        of the run. A plain text answer keeps only blocks whose place is known:
+        all of them when their text offsets place them or they follow their
+        own text item, else the blocks marked as written before any text, and
+        none when several carry no marks, since its text parts arrive joined
+        and nothing then records whether Claude wrote text before them. Any other
+        assistant message keeps only the newest one, including
         a reasoning message that hosted search text was merged onto. A reasoning item does not
         record where each block sat between the turn's server tool steps and
         text, and Claude rejects a latest assistant message whose thinking
@@ -2582,7 +2587,10 @@ class LiteLLMCompletionResponsesConfig:
 
         If the reasoning item is not followed by an assistant message (e.g. a
         stateless chain replays ``reasoning`` + ``user``), the standalone
-        reasoning message is preserved so the reasoning is still passed back.
+        reasoning message is preserved so the reasoning is still passed back,
+        with the blocks written before any text, or the first block when none
+        is marked. After a plain text answer it keeps its blocks only when they
+        follow that text item, and after any other answer only the newest.
         """
 
         def _role(msg: object) -> str:
@@ -2624,10 +2632,10 @@ class LiteLLMCompletionResponsesConfig:
                 for tool_call in parts_of(_tool_calls(msg))
             )
 
-        def _calls_only_client_tools(msg: object) -> bool:
-            call_ids: Final = tuple(
-                str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg))
-            )
+        def _call_ids(msg: object) -> tuple[str, ...]:
+            return tuple(str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg)))
+
+        def _has_only_plain_text(msg: object) -> bool:
             content: Final = _content(msg)
             texts: Final = (
                 (content,)
@@ -2637,12 +2645,72 @@ class LiteLLMCompletionResponsesConfig:
                     for part in parts_of(content)
                 )
             )
+            return (content is None or all(isinstance(text, str) for text in texts)) and not any(
+                isinstance(text, str) and text.startswith(_HOSTED_WEB_SEARCH_TEXT_PREFIX) for text in texts
+            )
+
+        def _calls_only_client_tools(msg: object) -> bool:
+            call_ids: Final = _call_ids(msg)
             return (
                 bool(call_ids)
                 and not any(call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX) for call_id in call_ids)
-                and (content is None or all(isinstance(text, str) for text in texts))
-                and not any(isinstance(text, str) and text.startswith(_HOSTED_WEB_SEARCH_TEXT_PREFIX) for text in texts)
+                and _has_only_plain_text(msg)
             )
+
+        def _answers_in_plain_text(msg: object) -> bool:
+            return (
+                _role(msg) == "assistant"
+                and not _call_ids(msg)
+                and _has_only_plain_text(msg)
+                and not carries_anthropic_server_state(msg)
+            )
+
+        def _written_after_text(block: object) -> bool:
+            return message_field(block, "text_offset") is not None
+
+        def _opening_blocks(
+            blocks: tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
+        ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+            return tuple(takewhile(lambda block: not _written_after_text(block), blocks))
+
+        def _kept_on_text_answer(
+            msg: object,
+            blocks: tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
+            follows_its_text: bool,
+        ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+            if text_split_at_thinking_blocks(_content(msg), blocks) is not None:
+                return blocks
+            if follows_its_text and _written_after_text(blocks[0]):
+                return blocks
+            if any(map(_written_after_text, blocks)):
+                return _opening_blocks(blocks)
+            return blocks if len(blocks) <= 1 else ()
+
+        def _kept_blocks(
+            msg: object,
+            blocks: tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
+            continues_into_client_tool_calls: bool,
+            follows_its_text: bool,
+        ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+            if continues_into_client_tool_calls or _calls_only_client_tools(msg):
+                return blocks
+            if blocks and _answers_in_plain_text(msg):
+                return _kept_on_text_answer(msg, blocks, follows_its_text)
+            if len(blocks) <= _server_tool_steps(msg) + 1:
+                return blocks
+            return blocks[-1:]
+
+        def _kept_without_answer(
+            blocks: tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
+            previous: object | None,
+        ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
+            if previous is not None and _answers_in_plain_text(previous):
+                return blocks if blocks and _written_after_text(blocks[0]) else ()
+            if previous is not None and _role(previous) == "assistant":
+                return blocks[-1:]
+            if any(map(_written_after_text, blocks)):
+                return _opening_blocks(blocks)
+            return blocks[:1]
 
         def _apply_pending(
             msg: object,
@@ -2653,15 +2721,13 @@ class LiteLLMCompletionResponsesConfig:
                 ]
             ],
             continues_into_client_tool_calls: bool,
+            follows_its_text: bool,
         ) -> None:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             own_blocks: Final = _thinking_blocks(msg) or ()
-            blocks: Final = pending_blocks + own_blocks
-            keeps_every_block: Final = (
-                _calls_only_client_tools(msg)
-                or continues_into_client_tool_calls
-                or len(blocks) <= _server_tool_steps(msg) + 1
+            kept_blocks: Final = _kept_blocks(
+                msg, pending_blocks + own_blocks, continues_into_client_tool_calls, follows_its_text
             )
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
@@ -2670,8 +2736,8 @@ class LiteLLMCompletionResponsesConfig:
                     cast(dict[str, object], msg)["reasoning_content"] = combined  # cast-ok: mutable reasoning carrier
                 else:
                     setattr(msg, "reasoning_content", combined)  # noqa: B010  # attribute name is fixed, not dynamic
-            if pending_blocks or (len(own_blocks) > 1 and not keeps_every_block):
-                replayed: Final = list(blocks if keeps_every_block else blocks[-1:])
+            if pending_blocks or len(kept_blocks) < len(own_blocks):
+                replayed: Final = list(kept_blocks)
                 if isinstance(msg, dict):
                     cast(dict[str, object], msg)["thinking_blocks"] = replayed  # cast-ok: mutable reasoning carrier
                 else:
@@ -2684,11 +2750,12 @@ class LiteLLMCompletionResponsesConfig:
                     tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...] | None,
                 ]
             ],
+            previous: object | None,
         ) -> ChatCompletionResponseMessage:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             return LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
-                "\n".join(pending_texts) or None, pending_blocks[-1:]
+                "\n".join(pending_texts) or None, _kept_without_answer(pending_blocks, previous)
             )
 
         merged: list[  # mutable-ok: accumulator  # rebind-ok: accumulator
@@ -2757,7 +2824,12 @@ class LiteLLMCompletionResponsesConfig:
                 continue
 
             if _role(msg) == "assistant":
-                _apply_pending(msg, pending, _continues_into_client_tool_calls(index))
+                _apply_pending(
+                    msg,
+                    pending,
+                    _continues_into_client_tool_calls(index),
+                    bool(merged) and _answers_in_plain_text(merged[-1]),
+                )
                 pending = []
                 if _is_blank_text_between_thinking(index, msg):
                     merged.append(
@@ -2769,13 +2841,13 @@ class LiteLLMCompletionResponsesConfig:
             elif pending:
                 # Not followed by an assistant message — keep the reasoning
                 # standalone instead of dropping it.
-                merged.append(_standalone(pending))
+                merged.append(_standalone(pending, merged[-1] if merged else None))
                 pending = []
 
             merged.append(msg)
 
         if pending:
-            merged.append(_standalone(pending))
+            merged.append(_standalone(pending, merged[-1] if merged else None))
 
         return merged
 
@@ -2843,18 +2915,6 @@ class LiteLLMCompletionResponsesConfig:
         return cast(  # cast-ok: preserves the assistant fields and content blocks
             ChatCompletionAssistantMessage, merged
         )
-
-    @staticmethod
-    def _ensure_tool_call_output_has_corresponding_tool_call(
-        messages: list[AllMessageValues | GenericChatCompletionMessage],
-    ) -> bool:
-        """
-        If any tool call output is present, ensure there is a corresponding tool call/tool_use block
-        """
-        for message in messages:
-            if message.get("role") == "tool":
-                return True
-        return False
 
     @staticmethod
     def _find_previous_assistant_idx(
@@ -3568,15 +3628,6 @@ class LiteLLMCompletionResponsesConfig:
             Dictionary with transformed file structure for Chat Completion
         """
         return _responses_file_part(item)
-
-    @staticmethod
-    def _transform_input_image_item_to_image_item(
-        item: Mapping[str, object],
-    ) -> ChatCompletionImageObject:
-        """
-        Transform a Responses API input_image item to a Chat Completion image item
-        """
-        return _responses_image_part(item)
 
     @staticmethod
     def _transform_responses_api_content_to_chat_completion_content(

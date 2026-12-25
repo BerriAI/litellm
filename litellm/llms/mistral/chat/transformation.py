@@ -1001,15 +1001,6 @@ class MistralConfig(OpenAIGPTConfig):
         return response_data
 
     @staticmethod
-    def _convert_thinking_block_to_reasoning_content(
-        thinking_blocks: MistralThinkingBlock,
-    ) -> str:
-        """
-        Convert Mistral thinking blocks to reasoning content.
-        """
-        return "\n".join([block.get("text", "") for block in thinking_blocks["thinking"]])
-
-    @staticmethod
     def _handle_content_list_to_str_conversion(response_data: dict) -> dict[str, object]:
         """
         Handle Mistral's content list format and extract thinking content.
