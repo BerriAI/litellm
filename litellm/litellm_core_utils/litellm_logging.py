@@ -4582,8 +4582,11 @@ class Logging(LiteLLMLoggingBaseClass):
         if isinstance(usage, Usage):
             self.record_partial_usage_for_failure(
                 usage_with_service_tier(usage, served_service_tier(assembled, None)),
-                self.response_cost_calculator(result=assembled) or 0.0,
+                0.0 if self._served_from_cache() else self.response_cost_calculator(result=assembled) or 0.0,
             )
+
+    def _served_from_cache(self) -> bool:
+        return self.caching_details is not None and self.caching_details.get("cache_hit") is True
 
     async def dispatch_failure_handlers(
         self,
