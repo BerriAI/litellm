@@ -729,6 +729,27 @@ def test_without_a_byte_limit_descriptions_pass_what_discovery_reads_only_for_a_
     _assert_descriptions_fit_what_discovery_reads(body.json, limits_discovery, len(rows))
 
 
+def _aliases_of_a_model_without_codex_text(count: int, description: str | None) -> tuple[CodexCatalogRow, ...]:
+    return tuple(_row(f"alias-{index}", upstream_model="gpt-5.5", description=description) for index in range(count))
+
+
+def test_tiny_descriptions_on_models_without_codex_text_are_left_out_rather_than_losing_the_discovered_catalog() -> None:
+    def size(count: int) -> int:
+        rows: Final = _aliases_of_a_model_without_codex_text(count, None)
+        return len(_body(*rows, byte_limit=None, client_version="0.180.0").json.encode())
+
+    one: Final = size(1)
+    estimate: Final = 1 + (CODEX_CATALOG_BYTE_LIMIT - one) // (size(2) - one)
+    count: Final = next(fits for fits in range(estimate, 0, -40) if size(fits) <= CODEX_CATALOG_BYTE_LIMIT)
+
+    body: Final = _body(
+        *_aliases_of_a_model_without_codex_text(count, "x"), byte_limit=None, client_version="0.180.0"
+    )
+
+    assert len(body.json.encode()) <= CODEX_CATALOG_BYTE_LIMIT
+    assert len(body.listed) == count
+
+
 _ONE_OVERSIZED: Final = (
     *(_row(f"model-{index}", description=f"About model-{index}") for index in range(5)),
     _row("model-huge", description="d" * CODEX_CATALOG_BYTE_LIMIT),

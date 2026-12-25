@@ -695,6 +695,9 @@ def _without_descriptions(rows: Sequence[CodexCatalogRow]) -> tuple[CodexCatalog
     return tuple(replace(row, description=None) for row in rows)
 
 
+_DESCRIPTION_FIELD_BYTES: Final = len(',"description":')
+
+
 def _utf8_json_bytes(text: str) -> int:
     return len(_JSON_STRING.dump_json(text))
 
@@ -724,6 +727,19 @@ def _without_longest_descriptions(
     return tuple(replace(row, description=None) if index in dropped else row for index, row in enumerate(rows))
 
 
+def _could_fit_without_descriptions(
+    rows: Sequence[CodexCatalogRow], excess: int, candidates: frozenset[int], description_bytes: Callable[[str], int]
+) -> bool:
+    """Whether leaving out every candidate description could save `excess` bytes, counting each whole field, since an
+    entry Codex gives no text of its own loses it."""
+    fields: Final = (
+        description_bytes(row.description) + _DESCRIPTION_FIELD_BYTES
+        for index, row in enumerate(rows)
+        if row.description and index in candidates
+    )
+    return sum(fields) >= excess
+
+
 def _dropped_count(before: Sequence[CodexCatalogRow], after: Sequence[CodexCatalogRow]) -> int:
     return sum(1 for old, new in zip(before, after, strict=True) if old.description != new.description)
 
@@ -734,17 +750,17 @@ def _descriptions_shortened_to_fit(
     """`rows` and `built` once the fewest longest candidate descriptions are left out for it to fit, or None when
     even all of them fall short of what it is over by. A JSON description's bytes misstate what leaving it out
     saves when Codex's own text takes its place, so a round that falls short leaves out the longest of the rest,
-    and the last round leaves out all of them."""
+    and the last round leaves out all of them. They understate it when an entry with no text of its own loses the
+    whole field, so when even all of them look too short but their whole fields would not, all of them go."""
     if fit.fits(built):
         return rows, built
-    longest: Final = (
-        None
-        if rounds_left == 0
-        else _without_longest_descriptions(rows, fit.excess(built), fit.candidates, fit.description_bytes)
-    )
-    if longest is None:
+    if rounds_left == 0:
         return None
-    if rounds_left == 1:
+    excess: Final = fit.excess(built)
+    longest: Final = _without_longest_descriptions(rows, excess, fit.candidates, fit.description_bytes)
+    if longest is None and not _could_fit_without_descriptions(rows, excess, fit.candidates, fit.description_bytes):
+        return None
+    if longest is None or rounds_left == 1:
         return _descriptions_shortened_to_fit(_without_descriptions(rows), fit.bare(), fit, 0)
     return _descriptions_shortened_to_fit(longest, fit.build(longest), fit, rounds_left - 1)
 
