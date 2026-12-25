@@ -1,8 +1,10 @@
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Final
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.llms.base_llm.decisions.transformation import (
@@ -115,6 +117,46 @@ def test_inline_images_audio_and_video_become_typed_blocks() -> None:
             {"type": "video", "data": "ZA==", "mime_type": "video/mp4"},
         ),
         "questions": {"ok": {"type": "noul", "instructions": "OK?"}},
+    }
+
+
+_GOOGLE_REQUEST: Final[Mapping[str, object]] = {
+    "input": [
+        {"type": "text", "text": "Is this the receipt for the mug?"},
+        {"type": "image", "data": "YQ==", "mime_type": "image/png", "resolution": "high"},
+        {"type": "text", "text": "Or this one?"},
+        {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"},
+    ],
+    "questions": {"receipt": {"type": "noul", "instructions": "Is one of them the receipt?"}},
+}
+
+
+def test_a_google_request_goes_to_gemini_as_sent_with_the_upstream_model(request_ir: DecisionsIRRequest) -> None:
+    request: Final = replace(request_ir, google_request=_GOOGLE_REQUEST)
+
+    assert GeminiDecisionsConfig().transform_decisions_request("gemini-decision-2", request, "gemini") == {
+        **_GOOGLE_REQUEST,
+        "model": "gemini-decision-2",
+    }
+
+
+def test_a_translated_google_request_without_text_sends_only_its_images() -> None:
+    request: Final = systemone_request_to_ir(
+        DecisionsRequestBody.model_validate(
+            {
+                "state": "",
+                "images": ["data:image/png;base64,YQ=="],
+                "questions": {"red": {"type": "noul", "instructions": "Is it red?"}},
+            }
+        )
+    )
+
+    assert GeminiDecisionsConfig().transform_decisions_request(
+        "gemini-decision-2", replace(request, google_route=True), "gemini"
+    ) == {
+        "model": "gemini-decision-2",
+        "input": ({"type": "image", "data": "YQ==", "mime_type": "image/png"},),
+        "questions": {"red": {"type": "noul", "instructions": "Is it red?"}},
     }
 
 
@@ -236,11 +278,71 @@ def test_missing_usage_is_not_invented(request_ir: DecisionsIRRequest) -> None:
     assert ir_to_systemone_response(response, request_ir).answers == {}
 
 
+_BLOCKED_PROMPT: Final[Mapping[str, object]] = {
+    "prompt_feedback": {"block_reason": "SAFETY", "block_reason_message": "The input was blocked"},
+    "usage": {"total_input_tokens": 40, "total_output_tokens": 0, "total_tokens": 40},
+}
+
+
+@pytest.mark.parametrize("google_request", (_GOOGLE_REQUEST, None), ids=("sent_as_is", "translated"))
+def test_a_blocked_google_request_returns_its_prompt_feedback_and_bills_its_input(
+    request_ir: DecisionsIRRequest, google_request: Mapping[str, object] | None
+) -> None:
+    google_request_ir: Final = replace(request_ir, google_request=google_request, google_route=True)
+    response: Final = GeminiDecisionsConfig().transform_decisions_response(
+        "gemini-decision-2", "gemini", httpx.Response(200, json=_BLOCKED_PROMPT), google_request_ir
+    )
+    systemone: Final = ir_to_systemone_response(response, google_request_ir).model_dump(exclude_none=True)
+    prompt_feedback: Final = _BLOCKED_PROMPT["prompt_feedback"]
+    assert (systemone["answers"], systemone["prompt_feedback"]) == ({}, prompt_feedback)
+    assert response.usage is not None
+    assert (response.usage.input_tokens, response.usage.output_tokens) == (40, 0)
+
+
+def test_an_input_the_safety_filter_blocks_comes_back_with_no_answers_not_a_500(request_ir: DecisionsIRRequest) -> None:
+    response: Final = GeminiDecisionsConfig().transform_decisions_response(
+        "gemini-decision-2",
+        "gemini",
+        httpx.Response(
+            200,
+            json={"prompt_feedback": {"block_reason": "safety"}, "usage": {"total_input_tokens": 12}},
+        ),
+        request_ir,
+    )
+
+    assert ir_to_systemone_response(response, request_ir).answers == {}
+    assert response.usage is not None
+    assert response.usage.input_tokens == 12
+
+
+@pytest.mark.parametrize("prompt_feedback", [{}, {"block_reason": None}, {"safety_ratings": []}])
+def test_answers_next_to_a_prompt_feedback_without_a_block_reason_still_come_back(
+    request_ir: DecisionsIRRequest, prompt_feedback: Mapping[str, object]
+) -> None:
+    answers: Final = {"damaged": {"type": "noul", "noul": 0.9, "confidence": 0.9}}
+    response: Final = GeminiDecisionsConfig().transform_decisions_response(
+        "gemini-decision-2",
+        "gemini",
+        httpx.Response(
+            200,
+            json={"answers": answers, "prompt_feedback": prompt_feedback, "usage": {"total_input_tokens": 12}},
+        ),
+        request_ir,
+    )
+
+    assert ir_to_systemone_response(response, request_ir).model_dump(exclude_none=True)["answers"] == answers
+
+
 @pytest.mark.parametrize(
     "payload",
     [
+        {},
+        {"usage": {"total_input_tokens": 12}},
+        {"prompt_feedback": {"block_reason": None}, "usage": {"total_input_tokens": 12}},
+        {"prompt_feedback": {}, "usage": {"total_input_tokens": 12}},
         {"answers": {}, "usage": {"total_input_tokens": -1}},
         {"answers": {}, "usage": {}},
+        {"prompt_feedback": None, "usage": {"total_input_tokens": 40}},
         {"answers": {"damaged": {"type": "noul", "noul": "not a probability"}}},
         {"answers": {"action": {"type": "choice", "choice": "replace", "probabilities": {"replace": 1.0}}}},
     ],
@@ -367,3 +469,268 @@ def test_message_captions_keep_their_position_next_to_each_image() -> None:
         {"type": "image", "data": "Yg==", "mime_type": "image/png"},
         {"type": "text", "text": "Done"},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api", "request_kwargs"),
+    [
+        ("systemone", {"state": "cracked mug", "questions": {"damaged": {"type": "noul", "instructions": "Damaged?"}}}),
+        (
+            "decisions",
+            {
+                "input": "cracked mug",
+                "questions": [{"type": "predicate", "name": "damaged", "instructions": "Damaged?"}],
+            },
+        ),
+    ],
+    ids=("systemone", "decisions"),
+)
+async def test_both_request_shapes_name_the_model_gemini_leaves_out_of_its_answer(
+    api: str, request_kwargs: Mapping[str, object], respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://generativelanguage.googleapis.com/v1beta/decisions").respond(
+        json={"answers": {"damaged": {"type": "noul", "noul": 0.9, "confidence": 0.9}}}
+    )
+
+    response: Final = await getattr(litellm, f"a{api}")(
+        model="gemini/gemini-decision-1", api_key="test-key", **request_kwargs
+    )
+
+    assert response.model == "gemini/gemini-decision-1"
+
+
+def test_input_file_parts_keep_their_position_for_inline_and_url_pdfs() -> None:
+    request: Final = openai_request_to_ir(
+        OpenAIDecisionRequestBody.model_validate(
+            {
+                "model": "gemini/gemini-decision-2",
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": "Invoice:"},
+                            {
+                                "type": "input_file",
+                                "file_data": "DATA:APPLICATION/PDF;base64,JVBERi0=",
+                                "filename": "invoice.pdf",
+                            },
+                            {"type": "input_text", "text": "Receipt:"},
+                            {"type": "input_file", "file_url": "https://example.com/receipt.pdf"},
+                        ],
+                    }
+                ],
+                "questions": [{"type": "predicate", "name": "is_invoice", "instructions": "Is this an invoice?"}],
+            }
+        )
+    )
+    transformed: Final = GeminiDecisionsConfig().transform_decisions_request("gemini-decision-2", request, "gemini")
+    assert not isinstance(transformed, UnsupportedDecisionsRequest)
+    assert transformed["input"] == (
+        {"type": "text", "text": "Invoice:"},
+        {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"},
+        {"type": "text", "text": "Receipt:"},
+        {"type": "document", "uri": "https://example.com/receipt.pdf", "mime_type": "application/pdf"},
+    )
+
+
+def test_systemone_documents_translate_data_url_https_url_and_base64_object() -> None:
+    request: Final = systemone_request_to_ir(
+        DecisionsRequestBody.model_validate(
+            {
+                "state": "Review the attached PDFs.",
+                "documents": [
+                    "data:application/pdf;base64,JVBERi0=",
+                    "https://example.com/contract.pdf",
+                    {"content_type": "application/pdf", "base64": "JVBERi0x"},
+                ],
+                "questions": {"signed": {"type": "noul", "instructions": "Is it signed?"}},
+            }
+        )
+    )
+    transformed: Final = GeminiDecisionsConfig().transform_decisions_request("gemini-decision-2", request, "gemini")
+    assert not isinstance(transformed, UnsupportedDecisionsRequest)
+    assert transformed["input"] == (
+        {"type": "text", "text": "Review the attached PDFs."},
+        {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"},
+        {"type": "document", "uri": "https://example.com/contract.pdf", "mime_type": "application/pdf"},
+        {"type": "document", "data": "JVBERi0x", "mime_type": "application/pdf"},
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"role": "user", "content": [{"type": "input_file"}]},
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_file",
+                    "file_data": "data:application/pdf;base64,JVBERi0=",
+                    "file_url": "https://example.com/a.pdf",
+                }
+            ],
+        },
+        {"role": "user", "content": [{"type": "input_file", "file_data": "data:text/plain;base64,YQ=="}]},
+        {"role": "developer", "content": [{"type": "input_file", "file_url": "https://example.com/a.pdf"}]},
+    ],
+    ids=("neither_source", "both_sources", "non_pdf_mime", "developer_role"),
+)
+def test_invalid_input_file_parts_are_rejected_with_bad_request(message: Mapping[str, object]) -> None:
+    with pytest.raises(litellm.BadRequestError) as error:
+        litellm.decisions(
+            model="gemini/gemini-decision-2",
+            input=[message],
+            questions=[{"type": "predicate", "instructions": "Is this an invoice?"}],
+            api_key="test-key",
+        )
+    assert error.value.status_code == 400
+
+
+def test_non_pdf_provider_rejects_input_file_and_documents_and_drops_when_drop_params_is_set() -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="input_file"):
+        litellm.decisions(
+            model="openai/gpt-6-luna",
+            input=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Check PDF"},
+                        {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="},
+                    ],
+                }
+            ],
+            questions=[{"type": "predicate", "instructions": "Is this an invoice?"}],
+            api_key="test-key",
+        )
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="documents"):
+        litellm.systemone(
+            model="openai/gpt-6-luna",
+            state="Check PDF",
+            documents=["data:application/pdf;base64,JVBERi0="],
+            questions={"invoice": {"type": "noul", "instructions": "Is this an invoice?"}},
+            api_key="test-key",
+        )
+
+    with pytest.raises(litellm.BadRequestError, match="leaves no input to decide on"):
+        litellm.decisions(
+            model="openai/gpt-6-luna",
+            input=[
+                {
+                    "role": "user",
+                    "content": [{"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="}],
+                }
+            ],
+            questions=[{"type": "predicate", "instructions": "Is this an invoice?"}],
+            drop_params=True,
+            api_key="test-key",
+        )
+
+
+def test_router_media_filter_recognizes_input_file_and_documents() -> None:
+    from litellm.decisions.call import deployment_refuses_media, routed_decision_input
+    from litellm.router_rust.steps.precall import request_carries_file_input
+
+    file_only_input: Final = [
+        {"role": "user", "content": [{"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="}]}
+    ]
+    assert request_carries_file_input(file_only_input) is True
+    assert request_carries_file_input([{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]) is False
+
+    parsed_input: Final = routed_decision_input(file_only_input)
+    assert parsed_input is not None
+    assert (
+        deployment_refuses_media(
+            "gemini-decision-2", "gemini", {}, {}, audio=False, videos=False, decision_input=parsed_input
+        )
+        is False
+    )
+    assert (
+        deployment_refuses_media("gpt-6-luna", "openai", {}, {}, audio=False, videos=False, decision_input=parsed_input)
+        is True
+    )
+    assert (
+        deployment_refuses_media(
+            "gpt-6-luna",
+            "openai",
+            {},
+            {"drop_params": True},
+            audio=False,
+            videos=False,
+            decision_input=parsed_input,
+        )
+        is True
+    )
+    assert (
+        deployment_refuses_media(
+            "gemini-decision-2", "gemini", {}, {}, audio=False, videos=False, documents=True, decision_input=None
+        )
+        is False
+    )
+    assert (
+        deployment_refuses_media(
+            "gpt-6-luna", "openai", {}, {}, audio=False, videos=False, documents=True, decision_input=None
+        )
+        is True
+    )
+
+
+def test_drop_params_keeps_request_when_supported_pdf_documents_survive() -> None:
+    from litellm.decisions.call import deployment_refuses_media, prepare_call, routed_decision_input
+    from litellm.decisions.call import OpenAIDecisionRequestFields
+
+    json_only_input: Final = [{"role": "user", "content": [{"type": "input_json", "data": {"amount": 42}}]}]
+    parsed_input: Final = routed_decision_input(json_only_input)
+    assert parsed_input is not None
+    assert (
+        deployment_refuses_media(
+            "gemini-decision-2",
+            "gemini",
+            {},
+            {"drop_params": True},
+            audio=False,
+            videos=False,
+            documents=True,
+            decision_input=parsed_input,
+        )
+        is False
+    )
+
+    prepared: Final = prepare_call(
+        model="gemini/gemini-decision-2",
+        fields=OpenAIDecisionRequestFields(
+            input=json_only_input,
+            questions=[{"type": "predicate", "name": "ok", "instructions": "Valid?"}],
+            documents=["data:application/pdf;base64,JVBERi0="],
+        ),
+        safety_identifier=None,
+        api_key="test-key",
+        api_base=None,
+        timeout=None,
+        custom_llm_provider=None,
+        extra_headers=None,
+        kwargs={"drop_params": True},
+    )
+    transformed: Final = prepared.provider_config.transform_decisions_request(
+        prepared.model, prepared.ir_request, prepared.custom_llm_provider
+    )
+    assert isinstance(transformed, Mapping)
+    assert transformed["input"] == ({"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"},)
+
+
+def test_public_sdk_functions_append_documents_after_existing_parameters() -> None:
+    import inspect
+
+    from litellm.decisions.main import adecisions, decisions
+    from litellm.systemone.main import asystemone, systemone
+
+    for fn in (systemone, asystemone):
+        params = list(inspect.signature(fn).parameters)
+        assert params.index("assets") < params.index("documents"), params
+    for fn in (decisions, adecisions):
+        params = list(inspect.signature(fn).parameters)
+        assert params.index("prompt_cache_options") < params.index("documents"), params

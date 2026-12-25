@@ -6,7 +6,7 @@ use std::{
     },
 };
 
-pub use litellm_coroutine::{Abandoned, Answer, Reply, reply};
+pub use litellm_coroutine::{Abandoned, PendingReply, Reply, reply};
 
 use crate::interceptors::{RawResponse, RequestContext, RetriedRequest, WireRequest};
 
@@ -37,7 +37,7 @@ impl UnobservedTail {
         self.0.store(true, Ordering::Release);
     }
 
-    pub fn begun(&self) -> bool {
+    pub fn has_begun(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }
@@ -76,7 +76,23 @@ pub enum InterceptRequest<E> {
     },
 }
 
+pub type ChunkStream<P> = futures_util::stream::BoxStream<
+    'static,
+    Result<<P as Protocol>::Chunk, <P as Protocol>::Error>,
+>;
+
 pub enum StreamDelivery<P: Protocol> {
+    /// The whole stream, which a host that serves it in process may take and read itself, with
+    /// no step through the call per chunk. A host that delivers chunks one by one declines it.
+    Offer(P::StreamHead, ChunkStream<P>, Reply<Offered<P>>),
     Open(P::StreamHead, Reply<ControlFlow<()>>),
     Chunk(P::Chunk, Reply<ControlFlow<()>>),
+}
+
+/// What a host answered a stream's offer.
+pub enum Offered<P: Protocol> {
+    /// The host reads the stream from here on.
+    Taken,
+    /// The stream, handed back to be delivered chunk by chunk.
+    Declined(P::StreamHead, ChunkStream<P>),
 }

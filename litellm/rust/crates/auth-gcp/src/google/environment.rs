@@ -330,13 +330,13 @@ impl GoogleEnvironment for OnGce {
         struct Granted(&'static str);
 
         impl GcpTokenSource for Granted {
-            fn project_id(&self) -> crate::GcpAuthFuture<'_, String> {
+            fn fetch_project_id(&self) -> crate::GcpAuthFuture<'_, String> {
                 Box::pin(async {
                     unreachable!("a GCE login names its project from the metadata server")
                 })
             }
 
-            fn token(&self) -> crate::GcpAuthFuture<'_, SecretValue> {
+            fn fetch_token(&self) -> crate::GcpAuthFuture<'_, SecretValue> {
                 Box::pin(async { Ok(SecretValue::new(self.0)) })
             }
         }
@@ -367,7 +367,7 @@ mod tests {
 
     /// What the fake metadata server does with one connection.
     #[derive(Clone, Copy, Debug)]
-    enum Answer {
+    enum MetadataReply {
         /// Closes the connection unanswered, a transport failure.
         Drop,
         /// Answers this status as Google's metadata server, with the body `project`.
@@ -376,28 +376,28 @@ mod tests {
         Other(u16),
     }
 
-    use Answer::{Drop, Google, Other};
+    use MetadataReply::{Drop, Google, Other};
 
     const QUICK: Retries = Retries {
         attempts: 0,
         first_wait: Duration::from_millis(1),
     };
 
-    /// A metadata server answering each connection with the next of `answers`, and how many
+    /// A metadata server answering each connection with the next of `replies`, and how many
     /// connections it took.
-    async fn metadata_server(answers: Vec<Answer>) -> (String, Arc<AtomicUsize>) {
+    async fn metadata_server(replies: Vec<MetadataReply>) -> (String, Arc<AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let taken = Arc::new(AtomicUsize::new(0));
         let counted = taken.clone();
-        let answers = Mutex::new(answers.into_iter());
+        let replies = Mutex::new(replies.into_iter());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 counted.fetch_add(1, Ordering::SeqCst);
-                let answer = answers.lock().unwrap().next().unwrap_or(Drop);
+                let next_reply = replies.lock().unwrap().next().unwrap_or(Drop);
                 let mut request = [0u8; 1024];
                 let _ = stream.read(&mut request).await;
-                let reply = match answer {
+                let reply = match next_reply {
                     Drop => continue,
                     Google(status) => format!(
                         "HTTP/1.1 {status} X\r\nMetadata-Flavor: Google\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproject"
@@ -424,11 +424,11 @@ mod tests {
     #[case::error_status_is_not_retried(vec![Google(503), Google(200)], false, 1)]
     #[tokio::test]
     async fn the_ping_is_tried_three_times_when_unreachable(
-        #[case] answers: Vec<Answer>,
+        #[case] replies: Vec<MetadataReply>,
         #[case] on_gce: bool,
         #[case] tries: usize,
     ) {
-        let (url, taken) = metadata_server(answers).await;
+        let (url, taken) = metadata_server(replies).await;
 
         let pinged = ping(
             &client(&url),
@@ -450,11 +450,11 @@ mod tests {
     #[case::not_found_is_not_retried(vec![Google(404), Google(200)], None, 1)]
     #[tokio::test]
     async fn the_project_lookup_retries_as_google_auth_does(
-        #[case] answers: Vec<Answer>,
+        #[case] replies: Vec<MetadataReply>,
         #[case] project: Option<&str>,
         #[case] tries: usize,
     ) {
-        let (url, taken) = metadata_server(answers).await;
+        let (url, taken) = metadata_server(replies).await;
 
         let found = metadata_text(
             &client(&url),

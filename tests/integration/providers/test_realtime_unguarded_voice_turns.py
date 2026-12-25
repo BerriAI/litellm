@@ -34,6 +34,8 @@ from pydantic import JsonValue
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
 
+from litellm.constants import REALTIME_GUARDRAIL_EVENT_ID_PREFIX
+from litellm.litellm_core_utils.core_helpers import without
 from tests.integration._support.client import (
     JSON_OBJECT,
     Gateway,
@@ -710,6 +712,42 @@ def test_vertex_live_voice_turn_sends_the_upstream_only_the_setup_and_the_audio(
         _assert_billed(key, 1)
 
 
+def test_vertex_live_session_closed_after_barge_in_bills_the_interrupted_frames_usage(gateway: Gateway) -> None:
+    interrupted_turn: Final = RealtimeResponse(
+        content_type="application/x-realtime",
+        events=(
+            {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "QUJD"}}]}}},
+            {
+                "serverContent": {"interrupted": True},
+                "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
+            },
+        ),
+    )
+    with gateway.scenario() as scenario:
+        handle: Final = _scripted(scenario, interrupted_turn)
+        key: Final = scenario.key()
+        model: Final = _live_deployment(gateway, scenario, handle.scenario_id)
+        session: Final = _drive(
+            _gateway_url(gateway), f"model={model}", key, (Step((APPEND,), "response.output_item.done"),)
+        )
+        item_done: Final = next(event for event in session.events if event["type"] == "response.output_item.done")
+        assert object_value(item_done["item"])["status"] == "incomplete", session
+        assert RESPONSE_DONE not in session.types, session
+        usage_sql: Final = (
+            "SELECT call_type, prompt_tokens, completion_tokens, total_tokens "
+            'FROM "LiteLLM_SpendLogs" WHERE api_key = %s'
+        )
+        rows: Final = eventually(
+            lambda: read_rows(usage_sql, (sha256(key.encode()).hexdigest(),)),
+            lambda found: len(found) == 1,
+            seconds=70,
+        )
+        billed: Final = [
+            (row["call_type"], row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) for row in rows
+        ]
+        assert billed == [("_arealtime", 30, 12, 42)], rows
+
+
 @pytest.mark.parametrize("fields", TRANSCRIPT_FIELDS)
 def test_transcript_field_shape_is_relayed_and_only_the_clients_response_create_follows(
     gateway: Gateway, fields: dict[str, JsonValue]
@@ -986,7 +1024,9 @@ def test_list_mode_transcript_guardrail_still_turns_auto_response_off_and_answer
         ), session
         assert session.transcript_fields == ({"transcript": TRANSCRIPT},), session
         assert session.error_messages == (), session
-        assert _sent(observed) == (
+        gate, *later = _sent(observed)
+        assert str(gate.get("event_id")).startswith(REALTIME_GUARDRAIL_EVENT_ID_PREFIX), gate
+        assert (without(gate, "event_id"), *later) == (
             _update_frame(INJECTED_UPDATE),
             _update_frame(VOICE_UPDATE_GATED),
             COMMIT,

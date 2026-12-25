@@ -15,6 +15,7 @@ from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.messages.transfor
 from litellm.llms.vertex_ai.vertex_ai_partner_models.main import VertexAIPartnerModels
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.router import GenericLiteLLMParams
+from tests.unit.conftest import write_cost_map_field
 
 
 def test_transform_anthropic_messages_request_removes_scope_from_cache_control():
@@ -240,7 +241,7 @@ def test_messages_thinking_shape_follows_exact_vertex_entry_flag(local_model_cos
     assert result.get("thinking") == {"type": "adaptive", "display": "summarized"}
     assert result.get("output_config") == {"effort": "medium"}
 
-    monkeypatch.setitem(litellm.model_cost["vertex_ai/claude-opus-4-8"], "supports_adaptive_thinking", False)
+    write_cost_map_field(monkeypatch, "vertex_ai/claude-opus-4-8", "supports_adaptive_thinking", False)
     litellm.get_model_info.cache_clear()
     assert litellm.model_cost["claude-opus-4-8"]["supports_adaptive_thinking"] is True
 
@@ -469,3 +470,24 @@ def test_beta_detection_preserves_unrecognized_thinking(thinking: object) -> Non
 
     assert params["thinking"] == thinking
     assert ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER not in headers.get("anthropic-beta", "").split(",")
+
+
+def test_vertex_messages_request_body_puts_messages_after_system_and_tools() -> None:
+    messages: Final = [{"role": "user", "content": "Hello"}]
+    system: Final = [{"type": "text", "text": "You are terse.", "cache_control": {"type": "ephemeral"}}]
+    tools: Final = [{"name": "lookup", "input_schema": {"type": "object", "properties": {}}}]
+    result: Final = VertexAIPartnerModelsAnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-opus-5-5",
+        messages=messages,
+        anthropic_messages_optional_request_params={"max_tokens": 256, "system": system, "tools": tools},
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert tuple(result.items()) == (
+        ("max_tokens", 256),
+        ("system", system),
+        ("tools", tools),
+        ("anthropic_version", "vertex-2023-10-16"),
+        ("messages", messages),
+    )

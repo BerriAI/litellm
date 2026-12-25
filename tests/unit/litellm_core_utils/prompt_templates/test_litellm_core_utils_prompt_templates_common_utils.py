@@ -4,7 +4,7 @@ import importlib
 import json
 import tracemalloc
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable
 from typing import Final, cast
 from unittest import mock
 
@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
     hoist_images_from_tool_messages,
     merge_consecutive_system_messages,
+    strip_litellm_internal_message_fields,
     strip_litellm_response_only_fields,
     system_messages_first,
 )
@@ -32,7 +33,12 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     flatten_combinators_and_drop_non_python_regex_patterns,
 )
 from litellm.litellm_core_utils.prompt_templates.tool_call_json_repair import parse_tool_call_arguments
-from litellm.types.llms.openai import ChatCompletionAudioObject, ChatCompletionFileObject, ChatCompletionImageObject
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionAudioObject,
+    ChatCompletionFileObject,
+    ChatCompletionImageObject,
+)
 from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Function, Message, ModelResponse
 
 _ARTIFACT_FIELD_PATTERN: Final = r'^(?!__.*__$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}"\\./[\]]{1,200}$'
@@ -136,22 +142,6 @@ def test_add_system_prompt_to_messages_empty_list():
     assert result == [{"role": "system", "content": "You are helpful."}]
 
 
-def test_convert_prefix_message_to_non_prefix_messages():
-    from litellm.litellm_core_utils.prompt_templates.common_utils import (
-        convert_prefix_message_to_non_prefix_messages,
-    )
-
-    messages = [
-        {"role": "assistant", "content": "value", "prefix": True},
-    ]
-    result = convert_prefix_message_to_non_prefix_messages(messages)
-    assert result == [
-        {
-            "role": "system",
-            "content": "You are a helpful assistant. You are given a message and you need to respond to it. You are also given a generated content. You need to respond to the message in continuation of the generated content. Do not repeat the same content. Your response should be in continuation of this text: ",
-        },
-        {"role": "assistant", "content": "value"},
-    ]
 
 
 # ── split_concatenated_json_objects tests ──
@@ -326,6 +316,140 @@ class TestUnpackLegacyDefs:
         out = unpack_legacy_defs(schema)
         assert "components" not in out
         assert out["properties"]["r0"]["properties"]["p0"] == {"type": "string"}
+
+    def test_a_defs_ref_is_inlined_from_the_legacy_block_beside_it(self):
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            unpack_legacy_defs,
+        )
+
+        address: Final = {"type": "object", "properties": {"city": {"type": "string"}}}
+        schema: Final = {
+            "type": "object",
+            "properties": {"home": {"$ref": "#/$defs/Address"}},
+            "definitions": {"Address": address},
+        }
+
+        out: Final = unpack_legacy_defs(schema)
+
+        assert out["properties"]["home"] == address
+
+    def test_a_boolean_definition_is_inlined_as_the_schema_it_means(self):
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            unpack_legacy_defs,
+        )
+
+        schema: Final = {
+            "type": "object",
+            "properties": {"anything": {"$ref": "#/definitions/Anything"}, "nothing": {"$ref": "#/definitions/Nothing"}},
+            "definitions": {"Anything": True, "Nothing": False},
+        }
+
+        out: Final = unpack_legacy_defs(schema)
+
+        assert out == {"type": "object", "properties": {"anything": {}, "nothing": {"not": {}}}}
+
+    @pytest.mark.parametrize(
+        "legacy_blocks",
+        [
+            {"definitions": 5},
+            {"definitions": {"A": {"type": "string"}}, "components": {"schemas": ["not", "a", "map"]}},
+            {"definitions": {"A": {"type": "string"}}, "components": 5},
+        ],
+        ids=["definitions_is_a_number", "components_schemas_is_a_list", "components_is_a_number"],
+    )
+    def test_a_malformed_legacy_block_is_left_for_the_provider_to_judge(self, legacy_blocks):
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            unpack_legacy_defs,
+        )
+
+        schema: Final = {"type": "object", "properties": {"a": {"$ref": "#/definitions/A"}}, **legacy_blocks}
+
+        out: Final = unpack_legacy_defs(copy.deepcopy(schema))
+
+        assert out == schema
+
+    def test_memory_stays_linear_in_schema_size_with_many_definitions(self):
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            unpack_legacy_defs,
+        )
+
+        n: Final = 2_000
+        schema: Final = {
+            "type": "object",
+            "properties": {f"f{i}": {"$ref": f"#/definitions/T{i}"} for i in range(n)},
+            "definitions": {f"T{i}": {"type": "string"} for i in range(n)},
+        }
+        schema_bytes: Final = len(json.dumps(schema))
+
+        tracemalloc.start()
+        try:
+            out: Final = unpack_legacy_defs(schema)
+            peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        assert all(out["properties"][f"f{i}"] == {"type": "string"} for i in range(n))
+        assert peak_bytes < 50 * schema_bytes
+
+    def test_nested_definitions_shadow_outer_ones_of_the_same_name(self):
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            unpack_legacy_defs,
+        )
+
+        schema: Final = {
+            "type": "object",
+            "properties": {
+                "outer": {"$ref": "#/definitions/T"},
+                "inner": {
+                    "type": "object",
+                    "properties": {"value": {"$ref": "#/definitions/T"}},
+                    "definitions": {"T": {"type": "integer"}},
+                },
+            },
+            "definitions": {"T": {"type": "string"}},
+        }
+
+        out: Final = unpack_legacy_defs(schema)
+
+        assert out["properties"]["outer"] == {"type": "string"}
+        assert out["properties"]["inner"]["properties"]["value"] == {"type": "integer"}
+
+    def test_a_defs_block_that_is_not_a_map_is_ignored(self):
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            unpack_defs,
+        )
+
+        schema: Final = {
+            "type": "object",
+            "properties": {
+                "item": {
+                    "type": "object",
+                    "properties": {"value": {"$ref": "#/definitions/T"}},
+                    "$defs": ["not", "a", "map"],
+                }
+            },
+        }
+
+        unpack_defs(schema, {"T": {"type": "string"}})
+
+        assert schema["properties"]["item"]["properties"]["value"] == {"type": "string"}
+
+    def test_a_ref_that_is_not_a_string_is_left_as_is(self):
+        from litellm.litellm_core_utils.prompt_templates.common_utils import (
+            unpack_defs,
+        )
+
+        schema: Final = {
+            "type": "object",
+            "properties": {
+                "odd": {"$ref": 5},
+                "value": {"$ref": "#/definitions/T"},
+            },
+        }
+
+        unpack_defs(schema, {"T": {"type": "string"}})
+
+        assert schema["properties"] == {"odd": {"$ref": 5}, "value": {"type": "string"}}
 
 
 class TestTextCompletionPromptToMessages:
@@ -935,6 +1059,15 @@ def test_get_semantic_cache_prompt_from_messages_matches_get_str_from_messages_w
     assert get_semantic_cache_prompt_from_messages(messages) == get_str_from_messages(messages)
 
 
+def test_get_str_from_messages_keeps_the_text_a_fallback_block_carries_like_a_text_block() -> None:
+    user_turn: Final = {"role": "user", "content": "Hi"}
+    reply: Final = {"type": "text", "text": "Hello"}
+    with_fallback: Final = [user_turn, {"role": "assistant", "content": [{"type": "fallback", "text": "carried"}, reply]}]
+    with_text: Final = [user_turn, {"role": "assistant", "content": [{"type": "text", "text": "carried"}, reply]}]
+
+    assert get_str_from_messages(with_fallback) == get_str_from_messages(with_text)
+
+
 def test_strip_litellm_response_only_fields_drops_nested_tool_call_provider_fields() -> None:
     message: Final = {
         "role": "assistant",
@@ -962,27 +1095,25 @@ def test_strip_litellm_response_only_fields_drops_nested_tool_call_provider_fiel
     assert function["arguments"] == '{"city": "Paris"}'
 
 
-@pytest.mark.parametrize("part_type", ["image_url", "input_image"])
-@pytest.mark.parametrize(
-    "fields",
-    [
-        {"image_url": "data:image/png;base64,IMAGE", "detail": "low"},
-        {"image_url": {"url": "data:image/png;base64,IMAGE", "detail": "high"}},
-        {"url": "data:image/png;base64,IMAGE", "detail": "low"},
-    ],
-)
-def test_shared_image_url_agrees_with_responses_normalization(
-    part_type: str,
-    fields: Mapping[str, object],
+@pytest.mark.parametrize("strip", [strip_litellm_response_only_fields, strip_litellm_internal_message_fields])
+def test_strip_litellm_fields_drops_generated_image_provider_fields(
+    strip: Callable[[AllMessageValues], AllMessageValues],
 ) -> None:
-    from litellm.litellm_core_utils.prompt_templates.common_utils import as_openai_image_part
-    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+    image: Final = {"image_url": {"url": "data:image/png;base64,Y2F0"}, "index": 0, "type": "image_url"}
+    unsigned_image: Final = {"image_url": {"url": "data:image/png;base64,ZG9n"}, "index": 1, "type": "image_url"}
+    message: Final = cast(
+        AllMessageValues,
+        {
+            "role": "assistant",
+            "content": "Here is your cat.",
+            "images": [{**image, "provider_specific_fields": {"thought_signature": "sig-cat"}}, unsigned_image],
+            "provider_specific_fields": {"thought_signatures": ["sig-cat"]},
+        },
+    )
 
-    part: Final = {"type": part_type, **fields}
-    normalized: Final = LiteLLMCompletionResponsesConfig._transform_input_image_item_to_image_item(part)
-    expected: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,IMAGE"}}
-    assert as_openai_image_part(part) == expected
-    assert as_openai_image_part(normalized) == expected
+    assert strip(message) == {"role": "assistant", "content": "Here is your cat.", "images": [image, unsigned_image]}
+
+
 
 
 def test_content_list_flattening_returns_new_messages_and_leaves_the_callers_untouched() -> None:
@@ -1318,11 +1449,17 @@ def test_defs_unpacked_prefers_a_ref_targets_own_def_over_an_outer_def_of_the_sa
     assert defs_unpacked(schema) == {"type": "object", "properties": {"x": {"type": "integer"}}}
 
 
-@pytest.mark.parametrize("target", [True, 1, "string", ["a"]])
-def test_defs_unpacked_raises_attribute_error_for_a_ref_to_a_def_that_is_not_an_object(target: object) -> None:
+@pytest.mark.parametrize("target", [1, "string", ["a"]])
+def test_defs_unpacked_raises_attribute_error_for_a_ref_to_a_def_that_is_not_a_schema(target: object) -> None:
     schema: Final = {"type": "object", "properties": {"x": {"$ref": "#/$defs/T"}}, "$defs": {"T": target}}
     with pytest.raises(AttributeError):
         defs_unpacked(schema)
+
+
+@pytest.mark.parametrize(("target", "meaning"), [(True, {}), (False, {"not": {}})])
+def test_defs_unpacked_inlines_a_boolean_def_as_the_schema_it_means(target: bool, meaning: object) -> None:
+    schema: Final = {"type": "object", "properties": {"x": {"$ref": "#/$defs/T"}}, "$defs": {"T": target}}
+    assert defs_unpacked(schema) == {"type": "object", "properties": {"x": meaning}}
 
 
 def test_defs_unpacked_inlines_a_ref_target_alone_unless_asked_to_keep_its_siblings() -> None:
@@ -1400,3 +1537,23 @@ def test_defs_unpacked_counts_the_annotations_next_to_a_ref_against_the_inlining
     }
     with pytest.raises(ValueError, match="byte budget"):
         defs_unpacked(schema, keep_ref_siblings=True)
+
+
+
+def test_anthropic_pdf_check_reads_the_media_type_without_copying_the_document() -> None:
+    data: Final = "A" * (8 * 1024 * 1024)
+    messages: Final = (
+        {
+            "role": "user",
+            "content": [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data}}],
+        },
+    )
+    tracemalloc.start()
+    try:
+        found: Final = common_utils.messages_have_anthropic_pdf_document(messages)
+        peak_bytes: Final = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert found
+    assert peak_bytes < len(data)

@@ -17,7 +17,7 @@ from litellm.redis.stores.router_usage.types import (
     CounterScope,
     UsageCounter,
 )
-from litellm.rust_bridge._native import NativeRedisStoreError
+from litellm.rust_bridge._rust import RedisStoreError
 
 if TYPE_CHECKING:
     from litellm.redis.stores.connection import RedisStores
@@ -85,6 +85,10 @@ class RouterUsage(Protocol):
 class RouterUsageStore:
     def __init__(self, handle: RouterUsageHandle) -> None:
         self._handle: Final = handle
+
+    def flush_local(self) -> None:
+        """Drops everything this process holds in memory and leaves Redis alone, for test harnesses that reuse a process."""
+        self._handle.flush_local()
 
     @property
     def has_redis(self) -> bool:
@@ -178,12 +182,13 @@ class RouterUsageStore:
         so ``log_redis_failure`` keeps an open breaker at DEBUG and throttles timeouts."""
         try:
             return await self._handle.increment_remote(increments)
-        except NativeRedisStoreError as e:
+        except RedisStoreError as e:
+            details: Final[tuple[object, ...]] = e.args[1:]
             match e.args[:1]:
                 case ("breaker_open",):
-                    raise RedisCircuitBreakerOpenError(*e.args[1:]) from e
+                    raise RedisCircuitBreakerOpenError(*details) from e
                 case ("timeout",):
-                    raise TimeoutError(*e.args[1:]) from e
+                    raise TimeoutError(*details) from e
                 case _:
                     raise
 

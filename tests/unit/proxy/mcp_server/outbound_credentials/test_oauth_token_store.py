@@ -1,7 +1,10 @@
 """Tests for the v2 OAuth token cache and refresh (CachedOAuthTokenStore, RefreshingTokenStore)."""
 
 import asyncio
-from typing import Dict, List, Optional, Tuple
+from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
+from typing import Final
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -11,16 +14,18 @@ from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import (
     RefreshingTokenStore,
     TokenStoreUnavailable,
 )
+from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok, Result
+from litellm.proxy.mcp_server.outbound_credentials.types import CredError
 
 
 class _FakeStore:
     """An OAuthTokenStore that records calls and returns canned tokens."""
 
-    def __init__(self, values: Dict[Tuple[str, str], Optional[OAuthToken]]) -> None:
+    def __init__(self, values: dict[tuple[str, str], OAuthToken | None]) -> None:
         self._values = values
-        self.calls: List[Tuple[str, str]] = []
+        self.calls: list[tuple[str, str]] = []
 
-    async def fetch(self, user_id: str, server_id: str) -> Optional[OAuthToken]:
+    async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
         self.calls.append((user_id, server_id))
         return self._values.get((user_id, server_id))
 
@@ -113,7 +118,7 @@ async def test_store_unavailable_is_not_cached():
         def __init__(self) -> None:
             self.calls = 0
 
-        async def fetch(self, user_id: str, server_id: str) -> Optional[OAuthToken]:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
             self.calls += 1
             raise TokenStoreUnavailable("down")
 
@@ -162,22 +167,22 @@ class _RefreshablePair:
     """A store + refresher pair that simulates persistence: refresh() updates what fetch returns,
     and yields once so concurrent callers actually contend on the single-flight lock."""
 
-    def __init__(self, initial: Optional[OAuthToken]) -> None:
+    def __init__(self, initial: OAuthToken | None) -> None:
         self._current = initial
         self.fetch_calls = 0
         self.refresh_calls = 0
-        self.refresh_args: List[Tuple[str, str]] = []
+        self.refresh_args: list[tuple[str, str]] = []
 
-    async def fetch(self, user_id: str, server_id: str) -> Optional[OAuthToken]:
+    async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
         self.fetch_calls += 1
         return self._current
 
-    async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> Optional[OAuthToken]:
+    async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> OAuthToken | None:
         self.refresh_calls += 1
         self.refresh_args.append((user_id, server_id))
         await asyncio.sleep(0)  # yield so other concurrent callers reach the lock and wait
         self._current = OAuthToken(access_token="refreshed", expires_at=9999.0)
-        return self._current
+        return Ok(self._current)
 
 
 async def test_refreshing_passes_through_a_fresh_token():
@@ -201,16 +206,25 @@ async def test_refreshing_mints_a_fresh_token_when_expired():
 
 async def test_refreshing_returns_none_when_it_cannot_refresh():
     class _NoRefresh:
-        async def fetch(self, user_id: str, server_id: str) -> Optional[OAuthToken]:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
             return OAuthToken(access_token="old", expires_at=900.0)
 
-        async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> Optional[OAuthToken]:
-            return None  # e.g. no refresh_token
+        async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> OAuthToken | None:
+            return Error(CredError.of_unauthorized("no refresh token"))
 
     src = _NoRefresh()
     store = RefreshingTokenStore(src, src, expiry_skew_seconds=30, clock=_Clock(1000.0))
     # expired and unrefreshable -> None (the arm challenges), never a stale bearer
     assert await store.fetch("u", "s") is None
+
+
+@pytest.mark.parametrize("replacement", [None, OAuthToken(access_token="new-consent", expires_at=9999.0)])
+async def test_rejected_refresh_returns_only_a_fresh_replacement(replacement: OAuthToken | None) -> None:
+    expired: Final = OAuthToken(access_token="old", expires_at=900.0)
+    inner: Final = SimpleNamespace(fetch=AsyncMock(side_effect=[expired, expired, replacement]))
+    refresher: Final = SimpleNamespace(refresh=AsyncMock(return_value=Error(CredError.of_unauthorized("rejected"))))
+    store: Final = RefreshingTokenStore(inner, refresher, clock=_Clock(1000.0))
+    assert await store.fetch("u", "s") == replacement
 
 
 async def test_refreshing_is_single_flight_under_concurrency():
@@ -233,7 +247,7 @@ class _StaleReadRacePair:
         self.stale_read_started = asyncio.Event()
         self.finish_stale_read = asyncio.Event()
 
-    async def fetch(self, user_id: str, server_id: str) -> Optional[OAuthToken]:
+    async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
         self.fetch_calls += 1
         if self.fetch_calls == 3:
             self.stale_read_started.set()
@@ -241,12 +255,12 @@ class _StaleReadRacePair:
             return self._old_token
         return self._current
 
-    async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> Optional[OAuthToken]:
+    async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> OAuthToken | None:
         self.refresh_calls += 1
         self.refresh_started.set()
         await self.finish_refresh.wait()
         self._current = OAuthToken(access_token="refreshed", expires_at=9999.0)
-        return self._current
+        return Ok(self._current)
 
 
 async def test_stale_read_after_refresh_rereads_before_starting_new_refresh():
@@ -273,10 +287,10 @@ async def test_refresh_failure_is_shared_by_joiners_not_re_run():
         def __init__(self) -> None:
             self.calls = 0
 
-        async def fetch(self, user_id: str, server_id: str) -> Optional[OAuthToken]:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
             return OAuthToken(access_token="old", expires_at=900.0)
 
-        async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> Optional[OAuthToken]:
+        async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> OAuthToken | None:
             self.calls += 1
             await asyncio.sleep(0)  # let the concurrent callers join the same task
             raise RuntimeError("refresh boom")
@@ -338,11 +352,11 @@ class _RecordingBackend:
     """A TokenCacheBackend that records calls, proving CachedOAuthTokenStore delegates storage."""
 
     def __init__(self) -> None:
-        self.sets: List[Tuple[str, str, OAuthToken, float]] = []
-        self.deletes: List[Tuple[str, str]] = []
-        self._store: Dict[Tuple[str, str], OAuthToken] = {}
+        self.sets: list[tuple[str, str, OAuthToken, float]] = []
+        self.deletes: list[tuple[str, str]] = []
+        self._store: dict[tuple[str, str], OAuthToken] = {}
 
-    async def get(self, user_id: str, server_id: str) -> Optional[OAuthToken]:
+    async def get(self, user_id: str, server_id: str) -> OAuthToken | None:
         return self._store.get((user_id, server_id))
 
     async def set(self, user_id: str, server_id: str, token: OAuthToken, ttl_seconds: float) -> None:
@@ -442,13 +456,13 @@ async def test_loser_rereads_the_fresh_token_a_successful_winner_persisted():
             self._reads = 0
             self.refresh_calls = 0
 
-        async def fetch(self, user_id: str, server_id: str) -> Optional[OAuthToken]:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken | None:
             self._reads += 1
             if self._reads == 1:
                 return OAuthToken(access_token="expired", expires_at=900.0)
             return OAuthToken(access_token="winner-fresh", expires_at=9999.0)
 
-        async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> Optional[OAuthToken]:
+        async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> OAuthToken | None:
             self.refresh_calls += 1
             raise AssertionError("a loser must not refresh")
 
@@ -464,3 +478,219 @@ async def test_loser_rereads_the_fresh_token_a_successful_winner_persisted():
     token = await store.fetch("u", "s")
     assert token is not None and token.access_token == "winner-fresh"
     assert src.refresh_calls == 0
+
+
+async def test_peek_reads_the_current_token_without_consuming_a_refresh():
+    pair: Final = _RefreshablePair(OAuthToken(access_token="old", expires_at=900.0))
+    store: Final = RefreshingTokenStore(pair, pair, expiry_skew_seconds=30, clock=_Clock(1000.0))
+
+    token: Final = await store.peek("u", "s")
+
+    assert token is not None and token.access_token == "old"
+    assert pair.refresh_calls == 0
+
+
+async def test_refresh_now_refreshes_the_exact_rejected_token_once():
+    pair: Final = _RefreshablePair(OAuthToken(access_token="old", expires_at=9999.0))
+    store: Final = RefreshingTokenStore(pair, pair, expiry_skew_seconds=30, clock=_Clock(1000.0))
+
+    outcome: Final = await store.refresh_now("u", "s", "old")
+
+    assert isinstance(outcome, Ok)
+    assert outcome.ok.access_token == "refreshed"
+    assert pair.refresh_calls == 1
+
+
+async def test_refresh_now_uses_a_replacement_grant_without_a_second_refresh():
+    pair: Final = _RefreshablePair(OAuthToken(access_token="replacement", expires_at=9999.0))
+    refreshing: Final = RefreshingTokenStore(pair, pair, expiry_skew_seconds=30, clock=_Clock(1000.0))
+    store: Final = CachedOAuthTokenStore(refreshing, default_ttl_seconds=60, clock=_Clock(1000.0))
+
+    outcome: Final = await store.refresh_now("u", "s", "old")
+
+    assert isinstance(outcome, Ok)
+    assert outcome.ok.access_token == "replacement"
+    assert pair.refresh_calls == 0
+
+
+async def test_refresh_now_refreshes_an_expired_replacement_grant_for_every_coalesced_caller() -> None:
+    pair: Final = _RefreshablePair(OAuthToken(access_token="replacement", expires_at=900.0))
+    store: Final = RefreshingTokenStore(pair, pair, expiry_skew_seconds=30, clock=_Clock(1000.0))
+
+    reactive, expiry = await asyncio.gather(store.refresh_now("u", "s", "old"), store.fetch_result("u", "s"))
+
+    assert isinstance(reactive, Ok) and isinstance(expiry, Ok)
+    assert (reactive.ok.access_token, expiry.ok.access_token) == ("refreshed", "refreshed")
+    assert pair.refresh_calls == 1
+
+
+async def test_refresh_now_rechecks_shared_outcome_when_concurrent_caller_rejected_that_token() -> None:
+    fetch_started: Final = asyncio.Event()
+    release_first_fetch: Final = asyncio.Event()
+
+    class _CoalescedPair:
+        def __init__(self) -> None:
+            self.token: OAuthToken = OAuthToken(access_token="token-b", expires_at=9999.0)
+            self.refresh_calls: int = 0
+            self._first_fetch_blocked: bool = True
+
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken:
+            if self._first_fetch_blocked:
+                self._first_fetch_blocked = False
+                fetch_started.set()
+                await release_first_fetch.wait()
+            return self.token
+
+        async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> Ok[OAuthToken]:
+            self.refresh_calls += 1
+            self.token = OAuthToken(access_token="token-c", expires_at=9999.0)
+            return Ok(self.token)
+
+    pair: Final = _CoalescedPair()
+    store: Final = RefreshingTokenStore(pair, pair, expiry_skew_seconds=30, clock=_Clock(1000.0))
+
+    caller_a: Final = asyncio.create_task(store.refresh_now("u", "s", "token-a"))
+    await fetch_started.wait()
+    caller_b: Final = asyncio.create_task(store.refresh_now("u", "s", "token-b"))
+    await asyncio.sleep(0)
+    release_first_fetch.set()
+
+    outcome_a, outcome_b = await asyncio.gather(caller_a, caller_b)
+    assert isinstance(outcome_a, Ok) and outcome_a.ok.access_token == "token-b"
+    assert isinstance(outcome_b, Ok) and outcome_b.ok.access_token == "token-c"
+    assert pair.refresh_calls == 1
+
+
+async def test_cached_refresh_now_still_invalidates_after_caller_cancellation_and_blocks_stale_recache() -> None:
+    refresh_started: Final = asyncio.Event()
+    finish_refresh: Final = asyncio.Event()
+    fetch_started: Final = asyncio.Event()
+    release_stale_fetch: Final = asyncio.Event()
+
+    class _SlowPair:
+        def __init__(self) -> None:
+            self.token: OAuthToken = OAuthToken(access_token="stale", expires_at=9999.0)
+
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken:
+            if not fetch_started.is_set():
+                fetch_started.set()
+                await release_stale_fetch.wait()
+            return self.token
+
+        async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> Ok[OAuthToken]:
+            refresh_started.set()
+            await finish_refresh.wait()
+            self.token = OAuthToken(access_token="fresh", expires_at=9999.0)
+            return Ok(self.token)
+
+    pair: Final = _SlowPair()
+    refreshing: Final = RefreshingTokenStore(pair, pair, expiry_skew_seconds=30, clock=_Clock(1000.0))
+    store: Final = CachedOAuthTokenStore(refreshing, default_ttl_seconds=60, clock=_Clock(1000.0))
+
+    stale_fetch: Final = asyncio.create_task(store.fetch_result("u", "s"))
+    await fetch_started.wait()
+
+    refresh_task: Final = asyncio.create_task(store.refresh_now("u", "s", "stale"))
+    await refresh_started.wait()
+    refresh_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await refresh_task
+
+    finish_refresh.set()
+    await asyncio.gather(*list(store._background_cleanups))
+    release_stale_fetch.set()
+    await stale_fetch
+
+    assert (await store.peek("u", "s")) == OAuthToken(access_token="fresh", expires_at=9999.0)
+
+
+async def test_refresh_now_runs_once_when_idp_returns_the_same_access_token() -> None:
+    class _SameTokenPair:
+        def __init__(self) -> None:
+            self.refresh_calls = 0
+            self.token = OAuthToken(access_token="same-tok", refresh_token="rt-1", expires_at=9999.0)
+
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken:
+            return self.token
+
+        async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> Ok[OAuthToken]:
+            self.refresh_calls += 1
+            return Ok(self.token)
+
+    pair: Final = _SameTokenPair()
+    store: Final = RefreshingTokenStore(pair, pair, expiry_skew_seconds=30, clock=_Clock(1000.0))
+
+    outcome: Final = await store.refresh_now("u", "s", "same-tok")
+    assert outcome == Ok(pair.token)
+    assert pair.refresh_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_refresh_now_waiter_accepts_same_access_token_without_503() -> None:
+    token: Final = OAuthToken(access_token="same-tok", refresh_token="rt-1", expires_at=9999.0)
+
+    class _AlwaysWaitCoordinator:
+        async def run(
+            self,
+            user_id: str,
+            server_id: str,
+            refresh: Callable[[], Awaitable[Result[OAuthToken, CredError]]],
+            reread: Callable[[], Awaitable[Result[OAuthToken, CredError]]],
+        ) -> Result[OAuthToken, CredError]:
+            return await reread()
+
+    class _Pair:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken:
+            return token
+
+        async def refresh(self, user_id: str, server_id: str, tok: OAuthToken) -> Ok[OAuthToken]:
+            return Ok(token)
+
+    pair: Final = _Pair()
+    store: Final = RefreshingTokenStore(
+        pair,
+        pair,
+        expiry_skew_seconds=30,
+        coordinator=_AlwaysWaitCoordinator(),
+        clock=_Clock(1000.0),
+    )
+
+    outcome: Final = await store.refresh_now("u", "s", "same-tok")
+    assert outcome == Ok(token)
+
+
+@pytest.mark.asyncio
+async def test_cached_fetch_invalidated_during_backend_set_does_not_leave_stale_token() -> None:
+    set_started: Final = asyncio.Event()
+    release_set: Final = asyncio.Event()
+    stale: Final = OAuthToken(access_token="stale-tok", expires_at=9999.0)
+
+    class _SlowSetBackend:
+        def __init__(self) -> None:
+            self.entries: dict[tuple[str, str], OAuthToken] = {}
+
+        async def get(self, user_id: str, server_id: str) -> OAuthToken | None:
+            return self.entries.get((user_id, server_id))
+
+        async def set(self, user_id: str, server_id: str, token: OAuthToken, ttl_seconds: float) -> None:
+            set_started.set()
+            await release_set.wait()
+            self.entries[(user_id, server_id)] = token
+
+        async def delete(self, user_id: str, server_id: str) -> None:
+            self.entries.pop((user_id, server_id), None)
+
+    class _Inner:
+        async def fetch(self, user_id: str, server_id: str) -> OAuthToken:
+            return stale
+
+    backend: Final = _SlowSetBackend()
+    cache: Final = CachedOAuthTokenStore(_Inner(), default_ttl_seconds=300.0, backend=backend, clock=_Clock(1000.0))
+
+    fetch_task: Final = asyncio.create_task(cache.fetch_result("u", "s"))
+    await set_started.wait()
+    await cache.invalidate("u", "s")
+    release_set.set()
+    await fetch_task
+
+    assert await backend.get("u", "s") is None

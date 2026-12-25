@@ -97,7 +97,14 @@ mod tests {
                 assert_eq!(options.max_long_side_pixel, Some(1024));
                 assert_eq!(options.extra["future"], Value::Null);
                 assert_eq!(
-                    video.cache_control.as_ref().unwrap().cache_type.as_deref(),
+                    video
+                        .cache_control
+                        .as_ref()
+                        .unwrap()
+                        .cache_type
+                        .as_ref()
+                        .and_then(crate::recognized::Recognized::as_known)
+                        .map(String::as_str),
                     Some("ephemeral")
                 );
             }

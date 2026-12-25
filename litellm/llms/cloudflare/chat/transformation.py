@@ -1,10 +1,13 @@
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import Final
 
 import httpx
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
 from litellm.secret_managers.main import (
     get_secret_str,
@@ -14,7 +17,7 @@ from litellm.types.llms.openai import AllMessageValues
 
 
 class CloudflareError(BaseLLMException):
-    def __init__(self, status_code, message):
+    def __init__(self, status_code: int, message: str) -> None:
         self.status_code = status_code
         self.message = message
         self.request = httpx.Request(method="POST", url="https://api.cloudflare.com")
@@ -33,8 +36,8 @@ class CloudflareChatConfig(OpenAIGPTConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         stream: bool | None = None,
     ) -> str:
         return super().get_complete_url(
@@ -65,11 +68,11 @@ class CloudflareChatConfig(OpenAIGPTConfig):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: dict[str, object],
         model: str,
         messages: list[AllMessageValues],
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: dict[str, object],
+        litellm_params: dict[str, object],
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> dict:
@@ -87,8 +90,20 @@ class CloudflareChatConfig(OpenAIGPTConfig):
             api_base=api_base,
         )
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | httpx.Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: Mapping[str, object] | httpx.Headers
+    ) -> BaseLLMException:
         return CloudflareError(
             status_code=status_code,
             message=error_message,
+        )
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_key=target.api_key
+            or litellm.cloudflare_api_key
+            or litellm.api_key
+            or get_secret_str("CLOUDFLARE_API_KEY"),
+            api_base=target.api_base or litellm.api_base or get_secret_str("CLOUDFLARE_API_BASE"),
         )
