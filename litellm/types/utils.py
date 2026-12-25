@@ -3178,11 +3178,6 @@ class GenericImageParsingChunk(TypedDict):
     data: str
 
 
-class ResponseFormatChunk(TypedDict, total=False):
-    type: Required[Literal["json_object", "text"]]
-    response_schema: dict
-
-
 class LoggedLiteLLMParams(TypedDict, total=False):
     force_timeout: float | None
     custom_llm_provider: str | None

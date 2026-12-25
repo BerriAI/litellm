@@ -226,20 +226,6 @@ def _get_cached_custom_guardrail():
     return _CustomGuardrail
 
 
-def _get_cached_caching_handler_response():
-    """
-    Get cached CachingHandlerResponse class.
-    Lazy imports on first call to avoid loading caching_handler at import time.
-    Subsequent calls use cached class for better performance.
-    """
-    global _CachingHandlerResponse
-    if _CachingHandlerResponse is None:
-        from litellm.caching.caching_handler import CachingHandlerResponse
-
-        _CachingHandlerResponse = CachingHandlerResponse
-    return _CachingHandlerResponse
-
-
 def _get_cached_llm_caching_handler():
     """
     Get cached LLMCachingHandler class.
@@ -5244,17 +5230,6 @@ def add_live_deployment_replay(replay: Callable[[], None]) -> None:
     _LiveDeploymentReplay.extra = (*_LiveDeploymentReplay.extra, replay)
 
 
-def set_live_deployment_replay(replay: Callable[[], None]) -> None:
-    """Install the callback that re-asserts live router deployments after a refresh.
-
-    ``litellm.router`` installs this at import time. The seam exists because the
-    deployment metadata a refresh has to restore belongs to whichever Router
-    objects are alive at that moment, which this module cannot see, and importing
-    the router here would be circular.
-    """
-    _LiveDeploymentReplay.callback = replay
-
-
 def reapply_runtime_model_cost_registrations() -> None:
     """Re-apply runtime model metadata on top of a freshly adopted cost map.
 
@@ -6229,23 +6204,6 @@ def remove_json_schema_refs(schema: _SchemaT, max_depth: int = 10) -> _SchemaT:
 
 
 _remove_json_schema_refs = remove_json_schema_refs
-
-
-def _remove_unsupported_params(
-    non_default_params: dict[str, object], supported_openai_params: list[str] | None
-) -> dict[str, object]:
-    """
-    Remove unsupported params from non_default_params
-    """
-    remove_keys: Final[list[str]] = []
-    if supported_openai_params is None:
-        return {}  # no supported params, so no optional openai params to send
-    for param in non_default_params:
-        if param not in supported_openai_params:
-            remove_keys.append(param)
-    for key in remove_keys:
-        non_default_params.pop(key, None)
-    return non_default_params
 
 
 def filter_out_litellm_params(
@@ -7265,6 +7223,7 @@ def get_optional_params(
             optional_params=optional_params,
             model=model,
             drop_params=bool(drop_params),
+            reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
         )
     elif custom_llm_provider == "azure":
         _azure_detection_model: Final = base_model or model
@@ -7606,31 +7565,6 @@ def get_order_filtered_deployments(
 
         return filtered_deployments
     return healthy_deployments
-
-
-def get_excluded_filtered_deployments(
-    healthy_deployments: list[dict],
-    excluded_deployment_ids: Iterable[str] | None = None,
-) -> list:
-    """
-    Filter out deployments whose `model_info.id` appears in `excluded_deployment_ids`.
-
-    Used by weighted-routing failover so a single logical request can re-pick
-    across the remaining deployments in the same model group after one of them
-    has failed.
-
-    If the filter would leave no deployments, an empty list is returned and the
-    caller decides what that means. Weighted failover lets it raise the usual
-    no-deployments error and fall through to the cross-group fallback path; the
-    retry skip in `async_get_healthy_deployments` deliberately falls back to the
-    unfiltered list, so a request every deployment refused still comes back with
-    the provider's own error rather than a no-deployments one.
-    """
-    if not excluded_deployment_ids:
-        return healthy_deployments
-
-    excluded_set: Final = set(excluded_deployment_ids)
-    return [d for d in healthy_deployments if (d.get("model_info") or {}).get("id") not in excluded_set]
 
 
 def _get_model_region(custom_llm_provider: str, litellm_params: LiteLLM_Params) -> str | None:
@@ -12324,6 +12258,8 @@ class ProviderConfigManager:
             from litellm.llms.deepseek.common_utils import DeepSeekModelInfo
 
             return DeepSeekModelInfo()
+        elif LlmProviders.NEBIUS == provider:
+            return litellm.NebiusConfig()
         elif LlmProviders.OPENROUTER == provider:
             from litellm.llms.openrouter.common_utils import OpenRouterModelInfo
 
@@ -12459,18 +12395,6 @@ class ProviderConfigManager:
             from litellm.llms.gemini.batches.transformation import GeminiBatchesConfig
 
             return GeminiBatchesConfig()
-        return None
-
-    @staticmethod
-    def get_provider_vector_store_config(
-        provider: LlmProviders,
-    ) -> CustomLogger | None:
-        from litellm.integrations.vector_store_integrations.bedrock_vector_store import (
-            BedrockVectorStore,
-        )
-
-        if LlmProviders.BEDROCK == provider:
-            return BedrockVectorStore.get_initialized_custom_logger()
         return None
 
     @staticmethod

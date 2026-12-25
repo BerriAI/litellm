@@ -39,7 +39,7 @@ from collections.abc import (
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import chain
-from types import MappingProxyType, TracebackType, UnionType
+from types import MappingProxyType, TracebackType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -56,7 +56,6 @@ from typing import (
     Union,
     cast,
     get_args,
-    get_origin,
     get_type_hints,
     overload,
 )
@@ -613,6 +612,8 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
 from litellm.proxy.common_utils.anthropic_error_payload import (
     anthropic_error_json_response,
     anthropic_internal_server_error_response,
+    anthropic_validation_error_response,
+    keeps_raised_http_status,
     uses_anthropic_error_envelope,
 )
 from litellm.proxy.common_utils.cache_invalidation_pubsub import publish_cache_invalidation
@@ -2795,7 +2796,10 @@ async def otlp_http_exception_handler(connection: Request | WebSocket, exc: Star
         _close_dangling_otel_server_span(connection, exc.status_code, exc=exc)
         return response
     if uses_anthropic_error_envelope(connection):
-        return anthropic_error_json_response(proxy_exception_from_http_exception(exc, headers), connection)
+        return anthropic_error_json_response(
+            proxy_exception_from_http_exception(exc, headers, keep_status=keeps_raised_http_status(connection)),
+            connection,
+        )
     return await http_exception_handler(connection, StarletteHTTPException(exc.status_code, exc.detail, headers))
 
 
@@ -2979,6 +2983,8 @@ async def otel_request_validation_exception_handler(request: Request, exc: Reque
     otlp_response: Final = tracing_endpoints.otlp_error_response(request, 422)
     if otlp_response is not None:
         return otlp_response
+    if uses_anthropic_error_envelope(request):
+        return anthropic_validation_error_response(request, public_errors)
     return JSONResponse(status_code=422, content={"detail": public_errors})
 
 
@@ -3378,35 +3384,6 @@ last_anthropic_beta_headers_reload = None
 ### DB WRITER ###
 db_writer_client: AsyncHTTPHandler | None = None
 ### logger ###
-
-
-def _resolve_typed_dict_type(typ: object):
-    """Resolve the actual TypedDict class from a potentially wrapped type."""
-    from typing_extensions import _TypedDictMeta
-
-    origin: Final[object] = get_origin(typ)
-    if origin is Union or origin is UnionType:  # Check if it's a Union (like Optional)
-        union_args: Final[tuple[object, ...]] = get_args(typ)
-        for arg in union_args:
-            if isinstance(arg, _TypedDictMeta):
-                return arg
-    elif isinstance(typ, type) and isinstance(typ, dict):
-        return typ
-    return None
-
-
-def _resolve_pydantic_type(typ: object) -> list:
-    """Resolve the actual TypedDict class from a potentially wrapped type."""
-    origin: Final[object] = get_origin(typ)
-    typs: Final = []
-    if origin is Union or origin is UnionType:  # Check if it's a Union (like Optional)
-        union_args: Final[tuple[object, ...]] = get_args(typ)
-        for arg in union_args:
-            if arg is not None and "NoneType" not in str(arg):
-                typs.append(arg)
-    elif isinstance(typ, type) and isinstance(typ, BaseModel):
-        return [typ]
-    return typs
 
 
 def load_from_azure_key_vault(use_azure_key_vault: bool = False):
@@ -11562,17 +11539,6 @@ async def initialize(
         dynamic_config["general"]["max_budget"] = litellm.max_budget
     if experimental:
         pass
-
-
-# for streaming
-def data_generator(response):
-    verbose_proxy_logger.debug("inside generator")
-    for chunk in response:
-        verbose_proxy_logger.debug("returned chunk: %s", chunk)
-        try:
-            yield f"data: {json.dumps(chunk.dict())}\n\n"
-        except Exception:
-            yield f"data: {json.dumps(chunk)}\n\n"
 
 
 def _get_client_requested_model_for_streaming(request_data: dict[str, object]) -> str:
