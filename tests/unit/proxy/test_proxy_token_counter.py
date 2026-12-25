@@ -6707,6 +6707,56 @@ async def test_a_claude_on_google_cloud_count_is_googles_count_for_the_deploymen
     assert "x-api-key" not in sent.headers
 
 
+@pytest.mark.asyncio
+async def test_a_claude_platform_on_aws_count_is_claude_platforms_count_for_the_deployments_workspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.anthropic_endpoints.endpoints as anthropic_endpoints
+    import litellm.proxy.proxy_server as proxy_server
+
+    for name in ("ANTHROPIC_AWS_API_KEY", "ANTHROPIC_AWS_BASE_URL", "ANTHROPIC_AWS_API_BASE", "AWS_BEARER_TOKEN_BEDROCK"):
+        monkeypatch.delenv(name, raising=False)
+    claude_platform: Final = _CountTokensPeer({"input_tokens": 10})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-aws",
+                "litellm_params": {
+                    "model": "bedrock/claude_platform/claude-sonnet-5-6",
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "<AWS_SECRET_ACCESS_KEY>",
+                    "aws_region_name": "us-east-1",
+                    "workspace_id": "wrkspc_01TEST",
+                },
+            }
+        ]
+    )
+    mock_request: Final = MagicMock(spec=Request)
+    mock_request.headers = {}
+
+    with (
+        patch.object(proxy_server, "llm_router", router),
+        patch.object(
+            anthropic_endpoints,
+            "read_request_body",
+            AsyncMock(return_value={"model": "claude-aws", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        patch.object(
+            anthropic_count_tokens_handler,
+            "get_async_httpx_client",
+            return_value=AsyncHTTPHandler(transport=httpx.MockTransport(claude_platform)),
+        ),
+    ):
+        response: Final = await anthropic_count_tokens(mock_request, Response(), MagicMock())
+
+    assert response == {"input_tokens": 10, "litellm_count_source": "provider"}
+    (sent,) = claude_platform.requests
+    assert str(sent.url) == "https://aws-external-anthropic.us-east-1.api.aws/v1/messages/count_tokens"
+    assert json.loads(sent.content)["model"] == "claude-sonnet-5-6"
+    assert sent.headers["anthropic-workspace-id"] == "wrkspc_01TEST"
+    assert "/us-east-1/aws-external-anthropic/aws4_request" in sent.headers["authorization"]
+
+
 class _BedrockInvokeModel(BaseModel):
     model_config = ConfigDict(frozen=True)
     body: str

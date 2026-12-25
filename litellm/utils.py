@@ -12198,11 +12198,25 @@ class ProviderConfigManager:
         return litellm.OpenAITextCompletionConfig()
 
     @staticmethod
-    def get_provider_token_counter(model: str, provider: LlmProviders) -> BaseTokenCounter | None:
+    def get_route_token_counter(model: str, provider: LlmProviders) -> BaseTokenCounter | None:
         if provider == LlmProviders.ANTHROPIC_GOOGLE_CLOUD:
             from litellm.llms.anthropic_google_cloud.count_tokens import anthropic_google_cloud_token_counter
 
             return anthropic_google_cloud_token_counter()
+        if provider == LlmProviders.BEDROCK:
+            from litellm.llms.bedrock.claude_platform.count_tokens import (
+                ClaudePlatformTokenCounter,
+                is_claude_platform_model,
+            )
+
+            return ClaudePlatformTokenCounter() if is_claude_platform_model(model) else None
+        return None
+
+    @staticmethod
+    def get_provider_token_counter(model: str, provider: LlmProviders) -> BaseTokenCounter | None:
+        route_counter: Final = ProviderConfigManager.get_route_token_counter(model=model, provider=provider)
+        if route_counter is not None:
+            return route_counter
         model_info: Final = ProviderConfigManager.get_provider_token_counter_model_info(model=model, provider=provider)
         return None if model_info is None else model_info.get_token_counter()
 

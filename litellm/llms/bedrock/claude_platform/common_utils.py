@@ -110,6 +110,22 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
             return str(workspace_id)
         return get_secret_str("ANTHROPIC_AWS_WORKSPACE_ID") or get_secret_str("ANTHROPIC_WORKSPACE_ID")
 
+    @staticmethod
+    def required_workspace_id(
+        optional_params: Mapping[str, object], litellm_params: Mapping[str, object], model: str
+    ) -> str:
+        workspace_id: Final = BedrockClaudePlatformMixin._get_workspace_id(optional_params, litellm_params)
+        if workspace_id is None:
+            raise litellm.AuthenticationError(
+                message=(
+                    "Missing workspace ID for Claude Platform on AWS. Pass "
+                    "`workspace_id` or configure the provider workspace setting."
+                ),
+                llm_provider="bedrock",
+                model=model,
+            )
+        return workspace_id
+
     def _get_required_aws_region_name(self, optional_params: Mapping[str, object]) -> str:
         aws_region_name: Final = (
             optional_params.get("aws_region_name")
@@ -153,13 +169,13 @@ class BedrockClaudePlatformMixin(BaseAWSLLM):
         self,
         headers: dict[str, object],
         optional_params: dict[str, object],
-        request_data: dict,
+        request_data: dict[str, object],
         api_base: str,
         api_key: str | None = None,
         model: str | None = None,
         stream: bool | None = None,
         fake_stream: bool | None = None,
-    ) -> tuple[dict, bytes | None]:
+    ) -> tuple[dict[str, object], bytes | None]:
         if api_key or get_secret_str("ANTHROPIC_AWS_API_KEY"):
             return headers, None
 

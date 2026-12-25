@@ -4,6 +4,7 @@ Anthropic Token Counter implementation using the CountTokens API.
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from types import MappingProxyType
 from typing import Final, Protocol
 
@@ -42,6 +43,10 @@ class AnthropicCountUpstream(Protocol):
         self, litellm_params: Mapping[str, object], model: str, client_oauth_token: str | None
     ) -> tuple[Mapping[str, str] | None, str | None]: ...
 
+    async def prepare_count_request(
+        self, litellm_params: Mapping[str, object], url: str, headers: Mapping[str, str], body: Mapping[str, JsonValue]
+    ) -> tuple[Mapping[str, str], Mapping[str, JsonValue] | bytes]: ...
+
 
 @dataclass(frozen=True, slots=True)
 class AnthropicApiCountUpstream:
@@ -64,6 +69,11 @@ class AnthropicApiCountUpstream:
         if configured_auth_header is not None or client_oauth_token is None:
             return configured_auth_header, api_base
         return AnthropicModelInfo.get_auth_header(api_key=client_oauth_token, api_base=api_base), api_base
+
+    async def prepare_count_request(
+        self, litellm_params: Mapping[str, object], url: str, headers: Mapping[str, str], body: Mapping[str, JsonValue]
+    ) -> tuple[Mapping[str, str], Mapping[str, JsonValue] | bytes]:
+        return headers, body
 
 
 ANTHROPIC_API_COUNT_UPSTREAM: Final = AnthropicApiCountUpstream()
@@ -92,11 +102,11 @@ class AnthropicTokenCounter(BaseTokenCounter):
     async def count_tokens(
         self,
         model_to_use: str,
-        messages: list[dict[str, JsonValue]] | None,
-        contents: list[dict[str, object]] | None,
-        deployment: dict[str, object] | None = None,
+        messages: Sequence[Mapping[str, JsonValue]] | None,
+        contents: Sequence[Mapping[str, object]] | None,
+        deployment: Mapping[str, object] | None = None,
         request_model: str = "",
-        tools: list[dict[str, JsonValue]] | None = None,
+        tools: Sequence[Mapping[str, JsonValue]] | None = None,
         system: JsonValue = None,
         messages_format: TokenCountMessagesFormat = "anthropic",
         output_format: JsonValue = None,
@@ -209,6 +219,7 @@ class AnthropicTokenCounter(BaseTokenCounter):
                 context_management=context_management.spec if context_management is not None else None,
                 drop_params=drops_unsupported_params(litellm_params.get("drop_params")),
                 timeout=deployment_timeout(litellm_params),
+                prepare_request=partial(self._upstream.prepare_count_request, litellm_params),
             )
 
             if result is not None:
