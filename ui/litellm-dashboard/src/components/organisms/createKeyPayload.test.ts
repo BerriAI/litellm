@@ -22,6 +22,13 @@ const baseInput: KeyCreateInput = {
 const build = (formValues: Record<string, unknown>, overrides: Partial<KeyCreateInput> = {}): KeyPayloadResult =>
   buildKeyCreatePayload({ ...baseInput, ...overrides, formValues });
 
+it.each([false, true])("preserves the prompt storage restriction %s in key metadata", (store) => {
+  const result = build({ metadata: JSON.stringify({ note: "keep", store_prompts_in_spend_logs: store }) });
+  expect(result.kind).toBe("ok");
+  if (result.kind !== "ok") throw new Error(result.kind);
+  expect(JSON.parse(String(result.payload.metadata))).toEqual({ note: "keep", store_prompts_in_spend_logs: store });
+});
+
 const payloadOf = (result: KeyPayloadResult): Record<string, unknown> => {
   expect(result.kind).toBe("ok");
   if (result.kind !== "ok") throw new Error("unreachable");
@@ -45,6 +52,7 @@ const DROPPED_AT_SERIALISATION = [
   "rpm_limit",
   "tags",
   "throttle_on_budget_exceeded",
+  "tpd_limit",
   "tpm_limit",
 ];
 
@@ -64,6 +72,7 @@ const OPTIONAL_SETTINGS_VALUES = {
   tpm_limit_type: "key",
   rpm_limit: undefined,
   rpm_limit_type: "key",
+  tpd_limit: undefined,
   throttle_on_budget_exceeded: undefined,
   enable_prompt_caching: undefined,
   guardrails: undefined,
@@ -456,6 +465,18 @@ describe("budget duration", () => {
   });
 });
 
+describe("tpd_limit", () => {
+  it("forwards the daily batch token budget alongside the minute limits", () => {
+    expect(payloadOf(build({ key_alias: "my-key", tpd_limit: 250000, rpm_limit: 5 }))).toStrictEqual(
+      aliasOnly({ tpd_limit: 250000, rpm_limit: 5 }),
+    );
+  });
+
+  it("keeps a zero tpd_limit rather than treating it as unset", () => {
+    expect(payloadOf(build({ key_alias: "my-key", tpd_limit: 0 }))).toStrictEqual(aliasOnly({ tpd_limit: 0 }));
+  });
+});
+
 describe("purity", () => {
   it("leaves the submitted form values untouched", () => {
     const values = {
@@ -499,9 +520,9 @@ describe("serialised wire shape", () => {
     expect(payloadOf(build({ ...CLOSED_SECTIONS_VALUES, team_id: "team-1" })).team_id).toBe("team-1");
   });
 
-  it("adds fifteen keys to the object and only the two limit types to the wire when Optional Settings opens", () => {
+  it("adds sixteen keys to the object and only the two limit types to the wire when Optional Settings opens", () => {
     const payload = payloadOf(build(OPTIONAL_SETTINGS_VALUES));
-    expect(Object.keys(payload)).toHaveLength(23);
+    expect(Object.keys(payload)).toHaveLength(24);
     expect(wireKeys(payload)).toStrictEqual([
       "team_id",
       "key_alias",
