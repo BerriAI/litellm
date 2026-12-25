@@ -37,7 +37,7 @@ class _Database:
         self.searches: Final[list[tuple[str, ...]]] = []
         self.saved: Final[list[dict[str, object]]] = []
 
-    async def query_raw(self, _query: str, identifiers: str | list[str]) -> list[dict[str, object]]:
+    async def query_raw(self, _query: str, identifiers: str | list[str], *_more: object) -> list[dict[str, object]]:
         if isinstance(identifiers, str):
             return self.saved
         self.searches.append(tuple(identifiers))

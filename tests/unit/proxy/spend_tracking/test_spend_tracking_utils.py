@@ -6770,12 +6770,20 @@ _REDACTION_ON: Final = MappingProxyType({"x-litellm-enable-message-redaction": "
             "arerank", _REDACTION_ON, dict.fromkeys(_RERANK_CONTENT, "redacted-by-litellm"), id="rerank_redaction_on"
         ),
         pytest.param("arerank", {}, _RERANK_CONTENT, id="rerank_redaction_off"),
-        pytest.param("asearch", _REDACTION_ON, _RERANK_CONTENT, id="search_redaction_on"),
-        pytest.param("avector_store_search", _REDACTION_ON, _RERANK_CONTENT, id="vector_store_search_redaction_on"),
+        pytest.param(
+            "asearch", _REDACTION_ON, {**_RERANK_CONTENT, "query": "redacted-by-litellm"}, id="search_redaction_on"
+        ),
+        pytest.param(
+            "avector_store_search",
+            _REDACTION_ON,
+            {**_RERANK_CONTENT, "query": "redacted-by-litellm"},
+            id="vector_store_search_redaction_on",
+        ),
+        pytest.param("avector_store_search", {}, _RERANK_CONTENT, id="vector_store_search_redaction_off"),
         pytest.param("aocr", _REDACTION_ON, _RERANK_CONTENT, id="ocr_redaction_on"),
     ],
 )
-def test_spend_log_redacts_query_and_documents_only_on_rerank_calls_with_message_logging_off(
+def test_spend_log_redacts_the_request_text_of_rerank_and_search_calls_with_message_logging_off(
     monkeypatch: pytest.MonkeyPatch,
     call_type: str,
     request_headers: Mapping[str, str],

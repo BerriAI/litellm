@@ -27,6 +27,8 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import text_split_at_thinking_blocks
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.tool_fields import (
     SentToolNames,
     chat_member_name,
@@ -35,6 +37,7 @@ from litellm.litellm_core_utils.tool_fields import (
     with_renamed_tool_calls,
     with_tool_calls_named_as_declared,
 )
+from litellm.llms.anthropic.common_utils import carries_anthropic_server_state
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 from litellm.responses.litellm_completion_transformation.client_tool_search import (
     bridge_client_tool_search,
@@ -95,6 +98,33 @@ def _normalize_redacted_function_arguments(tool_call: object, custom_tool_names:
     carrier.arguments = _replayable_arguments(carrier.arguments, attribute_or_none(function, "name"), custom_tool_names)
 
 
+def _without_unplaceable_thinking(message: Message) -> Message:
+    """
+    A stored answer with plain text, no tool calls or Claude server tool state,
+    and more than one signed thinking block with no recorded text offsets
+    replays without them, since its text parts were joined and
+    Claude rejects a block put back after text it was not written after.
+    """
+    if attribute_or_none(message, "tool_calls") or carries_anthropic_server_state(message):
+        return message
+    thinking_blocks: Final = parts_of(attribute_or_none(message, "thinking_blocks"))
+    if not isinstance(message.content, str) or len(thinking_blocks) < 2:
+        return message
+    if text_split_at_thinking_blocks(message.content, thinking_blocks) is not None:
+        return message
+    provider_fields: Final = as_str_mapping(attribute_or_none(message, "provider_specific_fields"))
+    return message.model_copy(
+        update={
+            "thinking_blocks": None,
+            **(
+                {"provider_specific_fields": {k: v for k, v in provider_fields.items() if k != "thinking_blocks"}}
+                if provider_fields is not None and "thinking_blocks" in provider_fields
+                else {}
+            ),
+        }
+    )
+
+
 def _normalize_redacted_tool_call_arguments(message: Message, custom_tool_names: frozenset[str] = frozenset()) -> None:
     """Redaction stores the bare sentinel in tool-call arguments, and a call without arguments is stored with an
     empty string. Neither is JSON, so normalize replayed history to "{}" for providers that parse it, or to an empty
@@ -128,6 +158,19 @@ def _offers_remote_mcp(proxy_server_request: Mapping[str, object] | None) -> boo
     hoisted: Final = with_additional_tools_hoisted(proxy_server_request, drop_params=False)
     tools: Final = as_object_list(hoisted.get("tools")) or ()
     return any((as_str_mapping(tool) or {}).get("type") == "mcp" for tool in tools)
+
+
+def _may_hold_an_unreplayed_remote_mcp_step(
+    spend_log: Mapping[str, object], proxy_server_request: Mapping[str, object] | None
+) -> bool:
+    from litellm.responses.litellm_completion_transformation.transformation import target_binds_thinking_blocks
+
+    fields: Final = as_str_mapping(spend_log) or {}
+    model: Final = fields.get("model")
+    provider: Final = fields.get("custom_llm_provider")
+    return _offers_remote_mcp(proxy_server_request) and not target_binds_thinking_blocks(
+        model if isinstance(model, str) else "", provider if isinstance(provider, str) else None
+    )
 
 
 def _with_only_the_newest_thinking_block(message: Message) -> Message:
@@ -978,7 +1021,7 @@ class ResponsesSessionHandler:
             _custom_tool_names_declared_in(proxy_server_request_dict)
             if custom_tool_names is None
             else custom_tool_names,
-            _offers_remote_mcp(proxy_server_request_dict),
+            _may_hold_an_unreplayed_remote_mcp_step(spend_log, proxy_server_request_dict),
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -991,7 +1034,7 @@ class ResponsesSessionHandler:
                 replay_tool_search=True,
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
-                request_has_remote_mcp=_offers_remote_mcp(proxy_server_request_dict),
+                request_has_remote_mcp=_may_hold_an_unreplayed_remote_mcp_step(spend_log, proxy_server_request_dict),
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(
@@ -1057,11 +1100,8 @@ class ResponsesSessionHandler:
         )
         for message in chat_completion_messages:
             _normalize_redacted_tool_call_arguments(message, custom_tool_names)
-        return (
-            tuple(map(_with_only_the_newest_thinking_block, chat_completion_messages))
-            if request_has_remote_mcp
-            else chat_completion_messages
-        )
+        stored: Final = tuple(map(_without_unplaceable_thinking, chat_completion_messages))
+        return tuple(map(_with_only_the_newest_thinking_block, stored)) if request_has_remote_mcp else stored
 
     @staticmethod
     async def get_proxy_server_request_from_spend_log(

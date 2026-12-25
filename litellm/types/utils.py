@@ -2079,6 +2079,14 @@ def _carries_non_finite_number(cost: object) -> bool:
     return any(_is_non_finite_float(member) for member in _COST_BREAKDOWN_ADAPTER.validate_python(cost).values())
 
 
+def _with_cache_creation_split(
+    details: PromptTokensDetailsWrapper | None, split: CacheCreationTokenDetails | None
+) -> PromptTokensDetailsWrapper | None:
+    if split is None:
+        return details
+    return (details or PromptTokensDetailsWrapper()).model_copy(update={"cache_creation_token_details": split})
+
+
 class Usage(SafeAttributeModel, CompletionUsage):
     model_config = ConfigDict(defer_build=False)
 
@@ -2179,12 +2187,16 @@ class Usage(SafeAttributeModel, CompletionUsage):
             else:
                 _prompt_tokens_details.cache_write_tokens = params["cache_creation_input_tokens"]
 
+        prompt_tokens_details_with_split: Final = _with_cache_creation_split(
+            _prompt_tokens_details, _nested_cache_creation_token_details(params.get("cache_creation"))
+        )
+
         super().__init__(
             prompt_tokens=prompt_tokens or 0,
             completion_tokens=completion_tokens or 0,
             total_tokens=total_tokens or 0,
             completion_tokens_details=_completion_tokens_details or None,
-            prompt_tokens_details=_prompt_tokens_details or None,
+            prompt_tokens_details=prompt_tokens_details_with_split or None,
         )
 
         if isinstance(server_tool_use, dict):
