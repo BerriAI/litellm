@@ -526,6 +526,109 @@ async def test_a_key_lists_its_no_default_models_team_s_alias_to_a_model_the_key
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("team_models", [["no-default-models"], ["gpt-4.1"]])
+@pytest.mark.parametrize(
+    ("key_models", "listed"),
+    [
+        (["gpt-4.1-mini"], ["b"]),
+        (["a", "gpt-4.1-mini"], ["b"]),
+        (["a"], []),
+    ],
+)
+async def test_a_team_alias_chat_leaves_at_another_team_alias_is_not_listed(
+    router: Router, team_models: list[str], key_models: list[str], listed: list[str]
+) -> None:
+    caller: Final = _team_member(
+        models=key_models, team_models=team_models, team_model_aliases={"a": "b", "b": "gpt-4.1-mini"}
+    )
+
+    assert await _v1_models(caller) == listed
+    assert list(await _model_group_rows(caller)) == listed
+    with pytest.raises(HTTPException) as retrieval:
+        await proxy_server.model_info(model_id="a", user_api_key_dict=caller)
+    assert retrieval.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team_models", [["no-default-models"], ["fast", "openai/gpt-4.1-mini"]])
+async def test_a_team_alias_chat_leaves_at_a_team_alias_a_wildcard_route_serves_stays_listed(
+    router: Router, monkeypatch: pytest.MonkeyPatch, team_models: list[str]
+) -> None:
+    wildcard_router: Final = Router(model_list=[_deployment("openai/*", "openai/*")])
+    monkeypatch.setattr(proxy_server, "llm_router", wildcard_router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", wildcard_router.model_list)
+    caller: Final = _team_member(
+        models=["fast", "openai/gpt-4.1-mini"],
+        team_models=team_models,
+        team_model_aliases={"fast": "openai/gpt-4.1-mini", "openai/gpt-4.1-mini": "openai/gpt-4.1"},
+    )
+
+    assert await _v1_models(caller) == ["fast", "openai/gpt-4.1-mini"]
+    assert list(await _model_group_rows(caller)) == ["fast", "openai/gpt-4.1-mini"]
+
+
+@pytest.mark.asyncio
+async def test_a_team_alias_to_a_deleted_team_model_is_not_listed(router: Router) -> None:
+    caller: Final = _team_member(
+        models=["model_name_team1_gone"],
+        team_models=["no-default-models"],
+        team_model_aliases={"x": "model_name_team1_gone"},
+    )
+
+    assert await _v1_models(caller) == []
+    assert await _model_group_rows(caller) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_no_default_models_team_s_alias_named_like_a_model_lists_only_as_the_model_chat_sends_it_to(
+    router: Router,
+) -> None:
+    aliases: Final = {"gpt-4.1": "gpt-4.1-mini"}
+    holds_only_the_name: Final = _team_member(
+        models=["gpt-4.1"], team_models=["no-default-models"], team_model_aliases=aliases
+    )
+    holds_the_target: Final = _team_member(
+        models=["gpt-4.1", "gpt-4.1-mini"], team_models=["no-default-models"], team_model_aliases=aliases
+    )
+    target_holder: Final = _team_member(models=["gpt-4.1-mini"])
+
+    assert await _v1_models(holds_only_the_name) == []
+    assert await _model_group_rows(holds_only_the_name) == {}
+    target_row: Final = (await _rows_by_id(target_holder))["gpt-4.1-mini"]
+    assert await _rows_by_id(holds_the_target) == {"gpt-4.1": {**target_row, "id": "gpt-4.1"}}
+    target_group: Final = (await _model_group_rows(target_holder))["gpt-4.1-mini"]
+    assert await _model_group_rows(holds_the_target) == {"gpt-4.1": {**target_group, "model_group": "gpt-4.1"}}
+
+
+@pytest.mark.asyncio
+async def test_aliases_to_one_model_are_described_by_reading_that_model_once(
+    router: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import utils as proxy_utils
+
+    read_model_ids: Final[list[str]] = []
+    create_model_info_response: Final = proxy_utils.create_model_info_response
+
+    def _recording(model_id: str, *args: object, **kwargs: object) -> object:
+        read_model_ids.append(model_id)
+        return create_model_info_response(model_id, *args, **kwargs)
+
+    monkeypatch.setattr(proxy_utils, "create_model_info_response", _recording)
+    alias_names: Final = [f"alias-{index:02d}" for index in range(40)]
+    caller: Final = _team_member(
+        models=["gpt-4.1-mini"],
+        team_models=["no-default-models"],
+        team_model_aliases=dict.fromkeys(alias_names, "gpt-4.1-mini"),
+    )
+
+    rows: Final = (await proxy_server.model_list(user_api_key_dict=caller, request=None))["data"]
+
+    assert [row["id"] for row in rows] == alias_names
+    assert read_model_ids == ["gpt-4.1-mini"]
+    assert len({id(row) for row in rows}) == len(alias_names)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("alias", "chain", "global_aliases"),
     [
