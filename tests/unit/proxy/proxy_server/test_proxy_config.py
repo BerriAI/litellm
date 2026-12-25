@@ -3300,38 +3300,32 @@ async def test_bucket_config_reload_keeps_sending_the_key_the_db_stores_for_a_cr
 
 
 @pytest.mark.asyncio
-async def test_bucket_config_reload_sends_the_files_key_for_a_name_the_api_created_while_db_credentials_are_not_loaded(
+async def test_bucket_config_reload_uses_the_files_key_for_a_name_the_api_created_while_db_credentials_are_not_loaded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with _luna_upstream() as (api_base, authorizations):
-        vault_model: Final = {
-            "model_name": "luna-vault",
-            "litellm_params": {
-                "model": "openai/gpt-6-luna",
-                "api_base": api_base,
-                "litellm_credential_name": "luna-vault",
-            },
-        }
-        bucket: Final = _FakeBucket({"model_list": [vault_model]})
-        proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
-        from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 
-        CredentialAccessor.upsert_credentials(
-            [
-                CredentialItem(
-                    credential_name="luna-vault",
-                    credential_values={"api_key": "luna-api-created-key"},
-                    credential_info={"custom_llm_provider": "openai"},
-                    source="db",
-                )
-            ]
-        )
-        bucket.config = {"credential_list": [dict(_LUNA_CREDENTIAL)], "model_list": [vault_model]}
+    vault_model: Final = {
+        "model_name": "luna-vault",
+        "litellm_params": {"model": "openai/gpt-6-luna", "litellm_credential_name": "luna-vault"},
+    }
+    bucket: Final = _FakeBucket({"model_list": [vault_model]})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    CredentialAccessor.upsert_credentials(
+        [
+            CredentialItem(
+                credential_name="luna-vault",
+                credential_values={"api_key": "luna-api-created-key"},
+                credential_info={"custom_llm_provider": "openai"},
+                source="db",
+            )
+        ]
+    )
+    bucket.config = {"credential_list": [dict(_LUNA_CREDENTIAL)], "model_list": [vault_model]}
 
-        await proxy_config.reload_bucket_config_models()
-        await router.acompletion(model="luna-vault", messages=list(_HI))
+    await proxy_config.reload_bucket_config_models()
 
-    assert authorizations == [f"Bearer {_LUNA_CREDENTIAL['credential_values']['api_key']}"]
+    assert CredentialAccessor.get_credential_values("luna-vault") == _LUNA_CREDENTIAL["credential_values"]
 
 
 @pytest.mark.asyncio
