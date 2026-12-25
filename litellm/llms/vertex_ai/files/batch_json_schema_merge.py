@@ -171,7 +171,7 @@ def _clash_problem(clash: _MergeClash) -> str:
 
 
 def _schema_digest(source_json: str) -> bytes:
-    return hashlib.blake2b(source_json.encode(), digest_size=16).digest()
+    return hashlib.sha256(source_json.encode()).digest()
 
 
 def _is_column(field: _SchemaPath) -> bool:
