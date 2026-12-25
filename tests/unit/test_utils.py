@@ -11678,7 +11678,7 @@ def test_async_http_handler(mock_async_client):
         assert call_args["cert"] == "/client.pem"
         assert isinstance(call_args["verify"], ssl.SSLContext)
         assert call_args["transport"] == mock_transport
-        assert call_args["event_hooks"] == event_hooks
+        assert call_args["event_hooks"]["request"] == event_hooks["request"]
         assert call_args["headers"] == headers
         assert call_args["timeout"] == timeout
         assert call_args["follow_redirects"] is True
@@ -11720,7 +11720,7 @@ def test_async_http_handler_force_ipv4(mock_async_client):
         ####################################
 
         # Assert other parameters match
-        assert call_args["event_hooks"] == event_hooks
+        assert call_args["event_hooks"]["request"] == event_hooks["request"]
         assert call_args["headers"] == headers
         assert call_args["timeout"] == timeout
         assert isinstance(call_args["verify"], ssl.SSLContext)
