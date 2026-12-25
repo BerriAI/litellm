@@ -10,9 +10,9 @@ use litellm_callbacks::{
 use litellm_callbacks_parallel_request_limiter::{
     Backend, CapSettings, Ctx, Descriptor, Engine, EnqueuedReservation, EnqueuedScope,
     EstimateRequest, IoReservation, LimiterState, LoggedCall, Op, Outcome, ParallelRequestLimiter,
-    PolicyFacts, REQUEST_KEYS, Response, Scoped, ScopedInputs, Settings, SlotAcquisition,
-    SocketClose, Stash, TokenRateLimitType, Unverifiable, WindowIdentity, input_and_output_tokens,
-    process_monotonic, tokens_for_request,
+    PolicyFacts, REQUEST_KEYS, ReservedTurn, Response, Scoped, ScopedInputs, Settings,
+    SlotAcquisition, SocketClose, Stash, TokenRateLimitType, Unverifiable, WindowIdentity,
+    input_and_output_tokens, process_monotonic, tokens_for_request,
 };
 use litellm_callbacks_python::RustCallback;
 use litellm_host_python::{
@@ -792,6 +792,23 @@ impl PyParallelRequestLimiter {
         to_py_value(py, &self.limiter.descriptors(&state.0))
     }
 
+    fn lend_parallel_slot(&self, state: PyRef<'_, ParallelRequestLimiterState>) -> bool {
+        state.0.lend_slot()
+    }
+
+    fn return_borrowed_slot<'py>(
+        &self,
+        py: Python<'py>,
+        state: PyRef<'py, ParallelRequestLimiterState>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let state = Arc::clone(&state.0);
+        let limiter = Arc::clone(&self.limiter);
+        limiter_async(py, async move {
+            limiter.return_borrowed_slot(&state).await;
+            Ok(())
+        })
+    }
+
     fn take_parallel_slot<'py>(
         &self,
         py: Python<'py>,
@@ -998,9 +1015,15 @@ impl PyParallelRequestLimiter {
                     outcome,
                 }) => {
                     let mut replied = match outcome {
-                        Outcome::Built => json!({}),
+                        Outcome::Built { min_tpm_limit } => json!({"min_tpm_limit": min_tpm_limit}),
                         Outcome::Checked(response) => reply(response),
                         Outcome::Allowed(allowed) => json!({"allowed": allowed}),
+                        Outcome::ReservedTurn(Err(Unverifiable)) => reply(Err(Unverifiable)),
+                        Outcome::ReservedTurn(Ok(ReservedTurn { response, refunds })) => {
+                            let mut replied = reply(Ok(response));
+                            replied["refunds"] = refunds.iter().map(op_json).collect();
+                            replied
+                        }
                     };
                     replied["descriptors"] = json!(descriptors);
                     replied

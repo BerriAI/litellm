@@ -83,6 +83,11 @@ async function openModelsTab(page: PlaywrightPage, tab: string): Promise<void> {
   await page.getByRole("tab", { name: tab, exact: true }).click();
 }
 
+async function openAddModel(page: PlaywrightPage): Promise<void> {
+  await navigateToPage(page, Page.Models);
+  await page.getByRole("button", { name: "Add Model", exact: true }).click();
+}
+
 async function pickOption(
   page: PlaywrightPage,
   trigger: Locator,
@@ -648,7 +653,7 @@ test("a proxy admin saves a federation credential from the Add Model tab and the
   let deploymentId = "";
   try {
     await logInAsAdmin(page);
-    await openModelsTab(page, "Add Model");
+    await openAddModel(page);
     await pickProvider(page, page.locator("body"), ANTHROPIC_LABEL);
     await expect(page.getByText(FEDERATION_HELP)).toBeVisible();
     await page
@@ -799,7 +804,7 @@ test("a team admin who is not a proxy admin gets no federation shortcut on the A
     ).team_id;
 
     await logInThroughLoginPage(page, email, password);
-    await openModelsTab(page, "Add Model");
+    await openAddModel(page);
     await expect(page.getByText("Team Selection Required")).toBeVisible();
     await page.getByPlaceholder("Search or select a team").click();
     await page

@@ -70,8 +70,8 @@ from claude_code.cli_driver import (
 # Haiku is excluded from this row. See module docstring for the
 # per-cell-aggregator rationale.
 AZURE_MODELS: Sequence[str] = (
-    "claude-sonnet-5-5-azure",
-    "claude-opus-5-5-azure",
+    "claude-sonnet-5-6-azure",
+    "claude-opus-5-6-azure",
     "claude-fable-5-2-azure",
 )
 
@@ -154,7 +154,6 @@ def _build_long_prompt(target_tokens: int = TARGET_INPUT_TOKENS) -> str:
     return preamble + "".join(pad_lines) + closing
 
 
-@pytest.mark.skip(reason="stage red: 1M long_context not green on stage Azure Foundry deployments yet")
 @pytest.mark.covers("llm.messages.azure_foundry.long_context_1m.nonstream.works")
 @meta(
     Subject(

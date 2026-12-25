@@ -10,7 +10,7 @@ from packaging.version import Version
 
 import litellm
 from litellm._logging import verbose_proxy_logger
-from litellm.cost.shared.utils import get_service_tier_cost_key
+from litellm.cost.shared.rate_keys import get_service_tier_cost_key
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.llms.bedrock.common_utils import bedrock_model_name_without_provider
 from litellm.proxy.common_utils.codex_model_catalog import (
@@ -491,6 +491,188 @@ def test_priority_is_listing_order():
         ("gpt-6-sol", 0),
         ("mystery", 1),
         ("gpt-5.5", 2),
+    ]
+
+
+def test_codex_priority_orders_the_catalog_lowest_first_and_unprioritized_rows_keep_listing_order_after() -> None:
+    entries: Final = _models(
+        _row("claude-first"),
+        _row("gpt-b", codex_priority=1),
+        _row("plain-middle"),
+        _row("gpt-a", codex_priority=0),
+        _row("gpt-c", codex_priority=1),
+        _row("gpt-negative", codex_priority=-1),
+    )
+
+    assert [(entry["slug"], entry["priority"]) for entry in entries] == [
+        ("gpt-negative", 0),
+        ("gpt-a", 1),
+        ("gpt-b", 2),
+        ("gpt-c", 3),
+        ("claude-first", 4),
+        ("plain-middle", 5),
+    ]
+
+
+def test_codex_priority_survives_the_byte_limit_ahead_of_a_tiered_unprioritized_row() -> None:
+    rows: Final = (
+        _row("tiered-first", service_tiers=["ultrafast"]),
+        _row("plain-middle"),
+        _row("prioritized-last", codex_priority=0),
+    )
+    limit: Final = len(_body(rows[2], byte_limit=None).json.encode())
+
+    body: Final = _body(*rows, byte_limit=limit)
+
+    assert body.listed == ("prioritized-last",)
+    assert body.left_out == ("tiered-first", "plain-middle")
+    assert [(entry["slug"], entry["priority"]) for entry in json.loads(body.json)["models"]] == [
+        ("prioritized-last", 0)
+    ]
+
+
+def test_merged_catalog_orders_added_rows_by_codex_priority_after_the_upstream_entries() -> None:
+    upstream: Final = json.dumps({"models": [{"slug": "upstream-model", "priority": 4}]}).encode()
+    rows: Final = (_row("claude-first"), _row("gpt-b", codex_priority=1), _row("gpt-a", codex_priority=0))
+
+    merged: Final = merged_codex_catalog(upstream, rows, stock=_STOCK, instructions=_PROMPT)
+
+    assert merged is not None
+    assert [(entry["slug"], entry["priority"]) for entry in json.loads(merged)["models"][1:]] == [
+        ("gpt-a", 5),
+        ("gpt-b", 6),
+        ("claude-first", 7),
+    ]
+
+
+def _chat_listing(*names: str) -> tuple[tuple[ModelInfoResponse, ...], tuple[tuple[str, str], ...]]:
+    rows: Final[tuple[ModelInfoResponse, ...]] = tuple(
+        {"id": name, "object": "model", "created": 0, "owned_by": "openai", "mode": "chat"} for name in names
+    )
+    return rows, tuple((name, name) for name in names)
+
+
+def test_model_list_body_orders_by_the_codex_priority_the_key_team_routes_to() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "claude-first", "litellm_params": {"model": "anthropic/claude-x"}},
+            {
+                "model_name": "gpt-second",
+                "litellm_params": {"model": "openai/gpt-x"},
+                "model_info": {"codex_priority": 5},
+            },
+            {
+                "model_name": "gpt-second",
+                "litellm_params": {"model": "openai/gpt-x", "api_base": "https://second.example"},
+                "model_info": {"codex_priority": 1},
+            },
+            {
+                "model_name": "shared-gpt",
+                "litellm_params": {"model": "openai/gpt-y"},
+                "model_info": {"codex_priority": 3},
+            },
+            {
+                "model_name": "shared-gpt",
+                "litellm_params": {"model": "openai/gpt-y", "api_base": "https://team.example"},
+                "model_info": {"team_id": "team-1", "codex_priority": 0},
+            },
+        ]
+    )
+    listing, entries = _chat_listing("claude-first", "gpt-second", "shared-gpt")
+
+    team_body: Final = json.loads(codex_model_list_body(listing, entries, router, team_id="team-1"))
+    teamless_body: Final = json.loads(codex_model_list_body(listing, entries, router))
+
+    assert [(entry["slug"], entry["priority"]) for entry in team_body["models"]] == [
+        ("shared-gpt", 0),
+        ("gpt-second", 1),
+        ("claude-first", 2),
+    ]
+    assert [(entry["slug"], entry["priority"]) for entry in teamless_body["models"]] == [
+        ("gpt-second", 0),
+        ("shared-gpt", 1),
+        ("claude-first", 2),
+    ]
+
+
+def test_a_wildcard_routes_codex_priority_orders_the_models_it_expands_to() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "claude-first", "litellm_params": {"model": "anthropic/claude-x"}},
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"codex_priority": 5},
+            },
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"codex_priority": 0}},
+        ]
+    )
+    listing, entries = _chat_listing("claude-first", "in-house-coder", "openai/gpt-x", "openai/gpt-y")
+
+    body: Final = json.loads(codex_model_list_body(listing, entries, router))
+
+    assert [(entry["slug"], entry["priority"]) for entry in body["models"]] == [
+        ("openai/gpt-x", 0),
+        ("openai/gpt-y", 1),
+        ("in-house-coder", 2),
+        ("claude-first", 3),
+    ]
+
+
+def test_a_paused_wildcard_deployment_does_not_choose_the_order_of_the_models_it_expands_to() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "claude-first", "litellm_params": {"model": "anthropic/claude-x"}},
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"codex_priority": 5},
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_base": "https://paused.example"},
+                "model_info": {"codex_priority": 0, "blocked": True},
+            },
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"codex_priority": 9}},
+        ]
+    )
+    listing, entries = _chat_listing("claude-first", "in-house-coder", "openai/gpt-x")
+
+    body: Final = json.loads(codex_model_list_body(listing, entries, router))
+
+    assert [(entry["slug"], entry["priority"]) for entry in body["models"]] == [
+        ("in-house-coder", 0),
+        ("openai/gpt-x", 1),
+        ("claude-first", 2),
+    ]
+
+
+@pytest.mark.parametrize("unusable", ["high", "18446744073709551616", 1e20], ids=["word", "past_64_bits", "huge_float"])
+def test_a_model_whose_codex_priority_is_not_a_usable_number_stays_listed_in_listing_order(unusable: object) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "typo-model",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"codex_priority": unusable},
+            },
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-nano"},
+                "model_info": {"codex_priority": 0},
+            },
+            {"model_name": "plain", "litellm_params": {"model": "openai/gpt-5.4-nano"}},
+        ]
+    )
+    listing, entries = _chat_listing("typo-model", "in-house-coder", "plain")
+
+    body: Final = json.loads(codex_model_list_body(listing, entries, router))
+
+    assert router.registry().deployments("typo-model", source="named") is not None
+    assert [(entry["slug"], entry["priority"]) for entry in body["models"]] == [
+        ("in-house-coder", 0),
+        ("typo-model", 1),
+        ("plain", 2),
     ]
 
 
@@ -1693,3 +1875,50 @@ def test_catalog_etag_ignores_the_order_a_process_iterates_priced_service_tiers_
     assert codex_catalog_etag("upstream", [row_with_tiers("flex", "priority")]) == codex_catalog_etag(
         "upstream", [row_with_tiers("priority", "flex")]
     )
+
+
+@pytest.mark.parametrize(
+    ("row_id", "upstream"),
+    [
+        ("gpt-6.1-sol", "openai/gpt-6.1-sol"),
+        ("team-openai-gpt", "openai/gpt-6.1-sol"),
+        ("team-azure-gpt", "azure/gpt-6.1-sol"),
+    ],
+)
+def test_stock_model_with_responses_lite_enabled_is_served_with_responses_lite_off(row_id: str, upstream: str) -> None:
+    bundled: Final = bundled_codex_models()["gpt-6.1-sol"]
+    assert bundled.use_responses_lite is True
+
+    (entry,) = json.loads(codex_models_response_json((_row(row_id, upstream_model=upstream),), byte_limit=None).json)[
+        "models"
+    ]
+
+    assert entry["use_responses_lite"] is False
+    assert entry["web_search_tool_type"] == bundled.model_dump(mode="json")["web_search_tool_type"]
+    assert entry["tool_mode"] == bundled.model_dump(mode="json")["tool_mode"]
+
+
+def test_stock_model_omitting_responses_lite_keeps_field_absent() -> None:
+    stock: Final = MappingProxyType({"legacy-gpt": _stock("legacy-gpt")})
+
+    (entry,) = json.loads(codex_models_response_json((_row("legacy-gpt"),), stock=stock, instructions=_PROMPT).json)[
+        "models"
+    ]
+
+    assert "use_responses_lite" not in entry
+
+
+def test_merged_catalog_disables_responses_lite_for_added_models_but_keeps_upstream_untouched() -> None:
+    upstream_entry: Final = {"slug": "gpt-6.1-sol", "priority": 0, "use_responses_lite": True}
+    upstream_body: Final = json.dumps({"models": [upstream_entry]}).encode()
+
+    merged: Final = merged_codex_catalog(
+        upstream_body,
+        (_row("team-gpt", upstream_model="openai/gpt-6.1-sol"),),
+        byte_limit=None,
+    )
+    assert merged is not None
+    by_slug: Final = {entry["slug"]: entry for entry in json.loads(merged)["models"]}
+
+    assert by_slug["gpt-6.1-sol"]["use_responses_lite"] is True
+    assert by_slug["team-gpt"]["use_responses_lite"] is False

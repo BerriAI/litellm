@@ -11,6 +11,7 @@ import math
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, TypedDict, TypeVar, cast
 
@@ -22,6 +23,7 @@ from litellm._internal_context import billed_separately
 from litellm._logging import verbose_logger
 from litellm.anthropic_interface import messages as anthropic_messages
 from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
+from litellm.integrations.custom_guardrail import web_search_was_denied
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.websearch_interception.tools import (
     get_litellm_web_search_tool,
@@ -35,6 +37,7 @@ from litellm.integrations.websearch_interception.tools import (
 )
 from litellm.integrations.websearch_interception.transformation import (
     WebSearchTransformation,
+    domain_host,
 )
 from litellm.litellm_core_utils.agentic_loop_settings import (
     DEFAULT_MAX_AGENTIC_LOOPS,
@@ -55,13 +58,16 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.fallback_utils import uses_fallbacks
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
+from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
 from litellm.litellm_core_utils.reasoning_effort_capability import (
     RequestedReasoningEffort,
     model_group_from_metadata,
     resolve_chat_reasoning,
 )
 from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
-from litellm.llms.base_llm.search.transformation import SearchResponse
+from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
+from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import AmazonAnthropicClaudeConfig
+from litellm.llms.bedrock.common_utils import get_bedrock_chat_config
 from litellm.responses.bridge_check import (
     bridge_reasoning_effort,
     chat_completion_ends_in_responses_api,
@@ -84,6 +90,7 @@ from litellm.types.integrations.websearch_interception import (
     RichWebSearchInput,
     SearchFailed,
     SearchOutcome,
+    WebSearchDomainFilter,
     WebSearchInterceptionConfig,
 )
 from litellm.types.llms.anthropic import AnthropicThinkingParam
@@ -125,6 +132,8 @@ WEBSEARCH_EMIT_NATIVE_BLOCKS_KEY: Final = "_websearch_interception_emit_native_b
 # Key on ``AgenticLoopPlan.metadata`` carrying the list of pre-built
 # ``web_search_tool_result`` blocks to inject into the final response.
 WEBSEARCH_NATIVE_BLOCKS_METADATA_KEY: Final = "websearch_native_blocks"
+
+WEBSEARCH_DOMAIN_FILTER_KEY: Final = "_litellm_websearch_domain_filter"
 
 _RESPONSE_CONTENT_FIELD: Final = "content"
 
@@ -181,6 +190,10 @@ class _DeploymentCallKwargsView(TypedDict):
     model: ReadOnly[str]
 
 
+class _RequestToolsView(TypedDict):
+    tools: ReadOnly[object]
+
+
 class _AcreateNamedParams(TypedDict, total=False):
     metadata: ReadOnly[Never]
     stop_sequences: ReadOnly[Never]
@@ -197,7 +210,7 @@ class _AcreateNamedParams(TypedDict, total=False):
 
 class _AsearchNamedParams(TypedDict, total=False):
     max_results: ReadOnly[int | None]
-    search_domain_filter: ReadOnly[Never]
+    search_domain_filter: ReadOnly[list[str] | None]  # mutable-ok: asearch takes list[str]
     max_tokens_per_page: ReadOnly[int | None]
     country: ReadOnly[str | None]
     api_key: ReadOnly[str | None]
@@ -255,6 +268,31 @@ _NO_ACREATE_NAMED: Final[_AcreateNamedParams] = {}
 _NO_ASEARCH_NAMED: Final[_AsearchNamedParams] = {}
 
 
+_TOOLS_ADAPTER: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_DOMAINS_ADAPTER: Final = TypeAdapter(tuple[str, ...])
+
+
+def _domain_entries(value: object) -> tuple[str, ...]:
+    try:
+        entries: Final = _DOMAINS_ADAPTER.validate_python(value or ())
+    except ValidationError:
+        return ()
+    return tuple(entry.strip() for entry in entries if entry.strip())
+
+
+def _web_search_domain_filter(tools: object) -> WebSearchDomainFilter | None:
+    try:
+        validated_tools: Final = _TOOLS_ADAPTER.validate_python(tools)
+    except ValidationError:
+        return None
+    native_tools: Final = tuple(tool for tool in validated_tools if is_anthropic_native_web_search_tool(tool))
+    domain_filter: Final = WebSearchDomainFilter(
+        allowed=tuple(chain.from_iterable(_domain_entries(tool.get("allowed_domains")) for tool in native_tools)),
+        blocked=tuple(chain.from_iterable(_domain_entries(tool.get("blocked_domains")) for tool in native_tools)),
+    )
+    return domain_filter if domain_filter.allowed or domain_filter.blocked else None
+
+
 def _as_str_mapping(value: object) -> Mapping[str, object] | None:
     return value if isinstance(value, Mapping) else None  # pyright: ignore[reportUnknownVariableType]  # str-keyed request metadata is not narrowable from object
 
@@ -262,6 +300,7 @@ def _as_str_mapping(value: object) -> Mapping[str, object] | None:
 _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH: Final = frozenset(
     {
         LlmProviders.ANTHROPIC.value,
+        LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
         LlmProviders.AZURE_AI.value,
         LlmProviders.GEMINI.value,
         LlmProviders.OPENAI.value,
@@ -379,8 +418,42 @@ def _tool_choice_naming_litellm_web_search(
     }
 
 
+def _forces_responses_web_search(tool_choice: object) -> bool:
+    choice: Final = _as_str_mapping(tool_choice)
+    return choice is not None and is_web_search_tool_responses(choice)
+
+
+def _responses_tool_choice_naming_litellm_web_search(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    if _forces_responses_web_search(kwargs.get("tool_choice")):
+        return MappingProxyType({"tool_choice": {"type": "function", "name": LITELLM_WEB_SEARCH_TOOL_NAME}})
+    return _tool_choice_naming_litellm_web_search(kwargs, is_web_search_tool_responses)
+
+
+def _chat_tool_choice_naming_litellm_web_search(
+    kwargs: Mapping[str, object], custom_llm_provider: str
+) -> Mapping[str, object]:
+    if _forces_responses_web_search(kwargs.get("tool_choice")):
+        if not _model_accepts_param("tool_choice", kwargs, str(kwargs.get("model")), custom_llm_provider):
+            return MappingProxyType({})
+        return MappingProxyType(
+            {"tool_choice": {"type": "function", "function": {"name": LITELLM_WEB_SEARCH_TOOL_NAME}}}
+        )
+    return _tool_choice_naming_litellm_web_search(kwargs, is_chat_completion_request_web_search_tool)
+
+
 def _kept_allowed_tools_tool_choice(optional_params: Mapping[str, object]) -> Mapping[str, object]:
     return allowed_tools_tool_choice_kept_on_follow_up(optional_params.get("tool_choice"))
+
+
+def _responses_tool_choice_once_a_search_ran(optional_params: Mapping[str, object]) -> Mapping[str, object]:
+    tool_choice: Final = optional_params.get("tool_choice")
+    if _forces_responses_web_search(tool_choice):
+        return MappingProxyType({"tool_choice": "auto"})
+    if tool_choice == "required":
+        # "required" can still be met by a tool of the client's own; with only the search left it would search forever
+        client_tools: Final = _tools_without_search(optional_params.get("tools"), is_web_search_tool_responses)
+        return MappingProxyType({"tool_choice": "required" if client_tools else "auto"})
+    return _kept_allowed_tools_tool_choice(optional_params)
 
 
 def _auto_keeping_parallel_tool_use_limit(tool_choice: object, auto_choice: str | Mapping[str, str]) -> object:
@@ -388,6 +461,20 @@ def _auto_keeping_parallel_tool_use_limit(tool_choice: object, auto_choice: str 
     if isinstance(auto_choice, str) or choice is None or "disable_parallel_tool_use" not in choice:
         return auto_choice
     return {**auto_choice, "disable_parallel_tool_use": choice["disable_parallel_tool_use"]}
+
+
+def _tool_choice_once_a_search_ran(
+    tools: object, tool_choice: object, is_search_tool: Callable[[Mapping[str, object]], bool]
+) -> object:
+    choice: Final = _as_str_mapping(tool_choice)
+    if choice is None:
+        return tool_choice
+    search_tool_names: Final = {
+        tool.get("name") for tool in _TOOL_MAPPINGS.validate_python(tools or ()) if is_search_tool(tool)
+    }
+    if choice.get("type") == "any" or (choice.get("type") == "tool" and choice.get("name") in search_tool_names):
+        return _auto_keeping_parallel_tool_use_limit(tool_choice, {"type": "auto"})
+    return tool_choice
 
 
 def _without_tool_only_chat_params(tool_params: Mapping[str, object]) -> Mapping[str, object]:
@@ -413,14 +500,15 @@ def _optional_str(value: object) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _web_search_options_pass_the_param_check(
-    kwargs: Mapping[str, object], model: str, custom_llm_provider: str, model_info: Mapping[str, object] | None
-) -> bool:
+def _deployment_drops_web_search_options(kwargs: Mapping[str, object]) -> bool:
     additional_drop_params: Final = kwargs.get("additional_drop_params")
-    if isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params:
-        return False
-    if "web_search_options" in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
+    return isinstance(additional_drop_params, (list, tuple)) and "web_search_options" in additional_drop_params
+
+
+def _model_accepts_param(param: str, kwargs: Mapping[str, object], model: str, custom_llm_provider: str) -> bool:
+    if param in allowed_openai_param_names(kwargs.get("allowed_openai_params")):
         return True
+    model_info: Final = str_keyed_mapping(kwargs.get("model_info"))
     resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
     deployment_base_model: Final = model_info.get("base_model") if model_info is not None else None
     supported: Final = _PARAM_NAMES.validate_python(
@@ -431,7 +519,15 @@ def _web_search_options_pass_the_param_check(
         )
         or []
     )
-    return "web_search_options" in supported
+    return param in supported
+
+
+def _web_search_options_pass_the_param_check(
+    kwargs: Mapping[str, object], model: str, custom_llm_provider: str
+) -> bool:
+    return not _deployment_drops_web_search_options(kwargs) and _model_accepts_param(
+        "web_search_options", kwargs, model, custom_llm_provider
+    )
 
 
 def _hands_the_request_to_another_model(kwargs: Mapping[str, object]) -> bool:
@@ -467,7 +563,50 @@ def _searches_through_web_search_options_on_the_responses_api(
         reasoning_summary=peek_reasoning_summary_aliases(kwargs),
         api_base=api_base,
         base_model=_optional_str(kwargs.get("base_model")),
-    ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider, model_info)
+    ) and _web_search_options_pass_the_param_check(kwargs, model, custom_llm_provider)
+
+
+def _bedrock_rejects_hosted_web_search(model: str, custom_llm_provider: str) -> bool:
+    resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+    return provider == LlmProviders.BEDROCK.value and isinstance(
+        get_bedrock_chat_config(resolved_model), AmazonAnthropicClaudeConfig
+    )
+
+
+def _tool_choice_leaves_room_for_a_search(tool_choice: object) -> bool:
+    return tool_choice in (None, "auto") or _forces_responses_web_search(tool_choice)
+
+
+def _request_rules_out_an_added_search(kwargs: Mapping[str, object]) -> bool:
+    drops_the_options: Final = drops_unsupported_params(
+        kwargs.get("drop_params")
+    ) or _deployment_drops_web_search_options(kwargs)
+    return (
+        bool(kwargs.get("stream"))
+        or drops_the_options
+        or not _tool_choice_leaves_room_for_a_search(kwargs.get("tool_choice"))
+    )
+
+
+def _needs_interception_to_search_through_web_search_options(
+    kwargs: Mapping[str, object], custom_llm_provider: str
+) -> bool:
+    if (
+        _request_rules_out_an_added_search(kwargs)
+        or _hands_the_request_to_another_model(kwargs)
+        or web_search_was_denied(kwargs)
+    ):
+        return False
+    model: Final = _optional_str(kwargs.get("model"))
+    if (
+        kwargs.get("web_search_options") is None
+        or model is None
+        or custom_llm_provider in _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS
+    ):
+        return False
+    return _bedrock_rejects_hosted_web_search(model, custom_llm_provider) or not _model_accepts_param(
+        "web_search_options", kwargs, model, custom_llm_provider
+    )
 
 
 def _requested_thinking(thinking: object) -> AnthropicThinkingParam | None:
@@ -808,8 +947,9 @@ class WebSearchInterceptionLogger(CustomLogger):
             return None
 
         tools: Final[Sequence[dict[str, object]] | None] = kwargs.get("tools")
-        if call_type == CallTypes.acompletion and _searches_through_web_search_options_on_the_responses_api(
-            kwargs, tools or (), custom_llm_provider
+        if call_type == CallTypes.acompletion and (
+            _searches_through_web_search_options_on_the_responses_api(kwargs, tools or (), custom_llm_provider)
+            or _needs_interception_to_search_through_web_search_options(kwargs, custom_llm_provider)
         ):
             return await self.async_pre_call_deployment_hook(
                 dict(_with_web_search_options_as_a_web_search_tool(kwargs, tools or ())), call_type
@@ -839,6 +979,9 @@ class WebSearchInterceptionLogger(CustomLogger):
         # so flagging here ensures the signal isn't lost regardless of order.
         if any(is_anthropic_native_web_search_tool(t) for t in tools):
             kwargs[WEBSEARCH_EMIT_NATIVE_BLOCKS_KEY] = True
+        deployment_domain_filter: Final = _web_search_domain_filter(tools)
+        if deployment_domain_filter is not None:
+            kwargs[WEBSEARCH_DOMAIN_FILTER_KEY] = deployment_domain_filter  # rebind-ok: hook returns kwargs
 
         # Convert native/custom web_search tools to LiteLLM standard
         converted_tools: Final = [
@@ -848,7 +991,11 @@ class WebSearchInterceptionLogger(CustomLogger):
         converted_request: Final = {
             **kwargs,
             "tools": converted_tools,
-            **_tool_choice_naming_litellm_web_search(kwargs, lambda tool: is_search_tool(dict(tool))),
+            **(
+                _chat_tool_choice_naming_litellm_web_search(kwargs, custom_llm_provider)
+                if call_type == CallTypes.acompletion
+                else _tool_choice_naming_litellm_web_search(kwargs, lambda tool: is_search_tool(dict(tool)))
+            ),
         }
         converted_kwargs: Final = (
             converted_request if call_type == CallTypes.acompletion else self._with_max_agentic_loops(converted_request)
@@ -876,7 +1023,7 @@ class WebSearchInterceptionLogger(CustomLogger):
         converted_kwargs: Final = {
             **_kept_on_the_responses_agentic_loop(kwargs, tools),
             "tools": converted_tools,
-            **_tool_choice_naming_litellm_web_search(kwargs, is_web_search_tool_responses),
+            **_responses_tool_choice_naming_litellm_web_search(kwargs),
         }
 
         if kwargs.get("stream"):
@@ -1013,6 +1160,10 @@ class WebSearchInterceptionLogger(CustomLogger):
         # prefix ensures it is stripped before the follow-up call kwargs.
         if any(is_anthropic_native_web_search_tool(t) for t in tools):
             kwargs[WEBSEARCH_EMIT_NATIVE_BLOCKS_KEY] = True
+        requested_tools: Final[_RequestToolsView] = {"tools": tools}
+        domain_filter: Final = _web_search_domain_filter(requested_tools["tools"])
+        if domain_filter is not None:
+            kwargs[WEBSEARCH_DOMAIN_FILTER_KEY] = domain_filter  # rebind-ok: this hook returns the kwargs it edits
 
         # Convert native web search tools to LiteLLM standard
         converted_tools: Final[list[dict[str, object]]] = []
@@ -1603,7 +1754,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                 if k
                 not in {"tools", "tool_choice", "stream", "model_alias_map", "stream_response", "custom_prompt_dict"}
             },
-            **_kept_allowed_tools_tool_choice(_OPTIONAL_PARAMS.validate_python(optional_params)),
+            **_responses_tool_choice_once_a_search_ran(_OPTIONAL_PARAMS.validate_python(optional_params)),
         }
 
         kwargs_for_followup: Final = {
@@ -1838,7 +1989,18 @@ class WebSearchInterceptionLogger(CustomLogger):
                     ),
                 }
                 if capped
-                else optional_params_without_max_tokens
+                else {
+                    **optional_params_without_max_tokens,
+                    **(
+                        {
+                            "tool_choice": _tool_choice_once_a_search_ran(
+                                anthropic_params.get("tools"), anthropic_params["tool_choice"], is_web_search_tool
+                            )
+                        }
+                        if "tool_choice" in anthropic_params
+                        else {}
+                    ),
+                }
             ),
             kwargs=kwargs_for_followup,
         )
@@ -1905,18 +2067,45 @@ class WebSearchInterceptionLogger(CustomLogger):
         return None
 
     @staticmethod
-    def _provider_supports_rich_search(search_provider: str | None) -> bool:
-        """Whether the provider's search config accepts objective + multi-query input."""
+    def _search_provider_config(search_provider: str | None) -> BaseSearchConfig | None:
         if not search_provider:
-            return False
+            return None
         try:
             from litellm.utils import ProviderConfigManager
         except ImportError:
-            return False
+            return None
         # SearchProviders is a str enum, so an unknown provider string simply
         # misses the config map and returns None rather than raising.
-        config = ProviderConfigManager.get_provider_search_config(search_provider)  # pyright: ignore[reportArgumentType] -- SearchProviders is a str enum, so the router's provider string hashes to the matching member; unknown strings miss the map and yield None
+        return ProviderConfigManager.get_provider_search_config(search_provider)  # pyright: ignore[reportArgumentType] -- SearchProviders is a str enum, so the router's provider string hashes to the matching member; unknown strings miss the map and yield None
+
+    @classmethod
+    def _provider_supports_rich_search(cls, search_provider: str | None) -> bool:
+        """Whether the provider's search config accepts objective + multi-query input."""
+        config: Final = cls._search_provider_config(search_provider)
         return config is not None and config.supports_rich_search_input()
+
+    @classmethod
+    def _provider_domain_filter(
+        cls,
+        search_provider: str | None,
+        configured_search_kwargs: Mapping[str, object],
+        domains: WebSearchDomainFilter | None,
+    ) -> list[str] | None:  # mutable-ok: passed to litellm.asearch's list[str] search_domain_filter
+        """
+        The client's ``allowed_domains`` hosts to send as ``search_domain_filter``, or None.
+
+        Only sent when the search tool config sets no domain filter of its own (the
+        operator's filter must never be replaced) and the provider applies every
+        entry; results are filtered by URL afterwards either way.
+        """
+        if domains is None or not domains.allowed:
+            return None
+        config: Final = cls._search_provider_config(search_provider)
+        if config is None or not config.domain_filter_params().isdisjoint(configured_search_kwargs):
+            return None
+        hosts: Final = list(dict.fromkeys(host for host in map(domain_host, domains.allowed) if host))
+        max_entries: Final = config.max_search_domain_filter_entries()
+        return hosts if hosts and (max_entries is None or len(hosts) <= max_entries) else None
 
     async def _execute_search(
         self,
@@ -1994,22 +2183,41 @@ class WebSearchInterceptionLogger(CustomLogger):
                 if rich_objective and "objective" not in configured_search_kwargs:
                     configured_search_kwargs["objective"] = rich_objective
             search_kwargs: Final = MappingProxyType(
-                {**configured_search_kwargs, **parent_correlation.as_search_kwargs()}
+                {
+                    **configured_search_kwargs,
+                    **parent_correlation.as_search_kwargs(),
+                    **sent_session_kwargs(kwargs, (kwargs or {}).get("litellm_params")),
+                }
+            )
+            requested_domains: Final = None if kwargs is None else kwargs.get(WEBSEARCH_DOMAIN_FILTER_KEY)
+            domains: Final = requested_domains if isinstance(requested_domains, WebSearchDomainFilter) else None
+            provider_domain_filter: Final = self._provider_domain_filter(
+                search_provider, configured_search_kwargs, domains
+            )
+            named_params: Final[_AsearchNamedParams] = (
+                _NO_ASEARCH_NAMED
+                if provider_domain_filter is None
+                else {"search_domain_filter": provider_domain_filter}
             )
             with billed_separately():
-                result: Final = (
+                unfiltered_result: Final = (
                     await litellm.asearch(
-                        query=query_arg, search_provider=search_provider, **_NO_ASEARCH_NAMED, **search_kwargs
+                        query=query_arg, search_provider=search_provider, **named_params, **search_kwargs
                     )
                     if search_metadata is None
                     else await litellm.asearch(
                         query=query_arg,
                         search_provider=search_provider,
                         litellm_metadata=search_metadata,
-                        **_NO_ASEARCH_NAMED,
+                        **named_params,
                         **search_kwargs,
                     )
                 )
+            result: Final = (
+                unfiltered_result
+                if domains is None
+                else WebSearchTransformation.filter_search_response(unfiltered_result, domains)
+            )
 
             # Format using transformation function
             search_result_text: Final = WebSearchTransformation.format_search_response(result)

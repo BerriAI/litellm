@@ -701,9 +701,7 @@ def test_kimi_k3_registry_context_is_exposed_by_model_info() -> None:
     row: Final = GetModelCostMap.load_local_model_cost_map()["moonshot/kimi-k3"]
     info: Final = litellm.get_model_info("moonshot/kimi-k3")
 
-    assert (info["max_input_tokens"], info["max_output_tokens"]) == (
-        row["max_input_tokens"], row["max_output_tokens"]
-    )
+    assert (info["max_input_tokens"], info["max_output_tokens"]) == (row["max_input_tokens"], row["max_output_tokens"])
 
 
 class TestMoonshotResponseSchemaSupport:
@@ -912,3 +910,96 @@ def test_models_before_kimi_k3_keep_their_tool_choice_handling(model: str):
         "What's the weather?",
         "Please select a tool to handle the current issue.",
     ]
+
+
+_EMPTY_TEXT_PART: Final = {"type": "text", "text": ""}
+_FOO_CALL: Final = {"id": "call_1", "type": "function", "function": {"name": "foo", "arguments": "{}"}}
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "https://example.com/image.jpg"}}
+
+
+def _sent_messages(messages: list[dict[str, object]], model: str = "moonshot-v1-8k") -> list[dict[str, object]]:
+    return MoonshotChatConfig().transform_request(
+        model=model, messages=messages, optional_params={}, litellm_params={}, headers={}
+    )["messages"]
+
+
+_EMPTY_CONTENTS: Final = [[_EMPTY_TEXT_PART], [_EMPTY_TEXT_PART, _EMPTY_TEXT_PART], "", [], None]
+
+
+@pytest.mark.parametrize("empty_content", _EMPTY_CONTENTS)
+def test_an_assistant_message_moonshot_rejects_as_empty_is_sent_with_a_single_space(empty_content: object):
+    sent: Final = _sent_messages(
+        [
+            {"role": "user", "content": "list files"},
+            {"role": "assistant", "content": empty_content},
+            {"role": "user", "content": "continue"},
+        ]
+    )
+
+    assert sent == [
+        {"role": "user", "content": "list files"},
+        {"role": "assistant", "content": " "},
+        {"role": "user", "content": "continue"},
+    ]
+
+
+@pytest.mark.parametrize("role", ["user", "system"])
+@pytest.mark.parametrize("empty_content", _EMPTY_CONTENTS)
+def test_an_empty_user_or_system_message_is_sent_as_written(role: str, empty_content: object):
+    message: Final = {"role": role, "content": empty_content}
+
+    assert _sent_messages([message, {"role": "user", "content": "continue"}])[0] == message
+
+
+def test_an_empty_text_part_is_replaced_in_a_request_that_also_carries_an_image():
+    image_message: Final = {"role": "user", "content": [{"type": "text", "text": "what is this?"}, _IMAGE_PART]}
+
+    sent: Final = _sent_messages(
+        [image_message, {"role": "assistant", "content": [_EMPTY_TEXT_PART]}, {"role": "user", "content": "continue"}]
+    )
+
+    assert sent == [image_message, {"role": "assistant", "content": " "}, {"role": "user", "content": "continue"}]
+
+
+@pytest.mark.parametrize(
+    ("message", "sent_content"),
+    [
+        ({"role": "assistant", "content": [_EMPTY_TEXT_PART], "tool_calls": [_FOO_CALL]}, ""),
+        ({"role": "assistant", "content": "", "tool_calls": [_FOO_CALL]}, ""),
+        ({"role": "assistant", "content": None, "tool_calls": [_FOO_CALL]}, None),
+        ({"role": "tool", "tool_call_id": "call_1", "content": [_EMPTY_TEXT_PART]}, ""),
+        ({"role": "tool", "tool_call_id": "call_1", "content": ""}, ""),
+        ({"role": "assistant", "content": [_EMPTY_TEXT_PART], "reasoning_content": "thinking"}, ""),
+        ({"role": "assistant", "content": "", "reasoning_content": "thinking"}, ""),
+    ],
+)
+def test_tool_call_reasoning_and_tool_result_messages_keep_empty_content_without_an_empty_text_part(
+    message: dict[str, object], sent_content: str | None
+):
+    sent: Final = _sent_messages([{"role": "user", "content": "hi"}, message])
+
+    assert sent[1] == {**message, "content": sent_content}
+
+
+def test_an_empty_text_part_is_dropped_from_content_that_has_other_parts():
+    sent: Final = _sent_messages(
+        [{"role": "user", "content": [_EMPTY_TEXT_PART, {"type": "text", "text": "what is this?"}, _IMAGE_PART]}]
+    )
+
+    assert sent == [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, _IMAGE_PART]}]
+
+
+@pytest.mark.parametrize("content", [" ", "hello", [{"type": "text", "text": " "}], [_IMAGE_PART]])
+def test_content_moonshot_accepts_is_sent_as_is(content: object):
+    image_message: Final = {"role": "user", "content": [_IMAGE_PART]}
+    message: Final = {"role": "assistant", "content": content}
+
+    assert _sent_messages([image_message, message])[1] is message
+
+
+def test_replacing_empty_content_leaves_the_caller_messages_untouched():
+    messages: Final = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": [dict(_EMPTY_TEXT_PART)]}]
+
+    _sent_messages(messages)
+
+    assert messages[1] == {"role": "assistant", "content": [_EMPTY_TEXT_PART]}

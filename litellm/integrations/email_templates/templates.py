@@ -63,14 +63,14 @@ USER_INVITED_EMAIL_TEMPLATE: Final = """
                     The LiteLLM team <br />
 """
 
-SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
+KEY_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
                     <p> Hi {recipient_email}, <br/>
 
                     Your LiteLLM API key has crossed its <b>soft budget limit of {soft_budget}</b>. <br /> <br />
 
-                    <b>Current Spend:</b> {spend} <br />
+                    {key_identity}<b>Current Spend:</b> {spend} <br />
                     <b>Soft Budget:</b> {soft_budget} <br />
                     {max_budget_info}
 
@@ -85,6 +85,9 @@ SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
 
                     {email_footer}
 """
+
+# litellm-enterprise 0.1.95 imports the original templates without passing key_identity.
+SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = KEY_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE.replace("{key_identity}", "")
 
 TEAM_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
@@ -109,14 +112,14 @@ TEAM_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     {email_footer}
 """
 
-MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
+KEY_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
                     <p> Hi {recipient_email}, <br/>
 
                     Your LiteLLM API key has reached <b>{percentage}% of its maximum budget</b>. <br /> <br />
 
-                    <b>Current Spend:</b> {spend} <br />
+                    {key_identity}<b>Current Spend:</b> {spend} <br />
                     <b>Maximum Budget:</b> {max_budget} <br />
                     <b>Alert Threshold:</b> {alert_threshold} ({percentage}%) <br />
 
@@ -132,27 +135,38 @@ MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     {email_footer}
 """
 
-TEAM_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
+MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = KEY_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.replace("{key_identity}", "")
+
+GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
                     <p> Hi, <br/>
 
-                    Team <b>{team_alias}</b> has reached <b>{percentage}% of its team budget</b>. <br /> <br />
+                    {group_title} <b>{alias}</b> has reached <b>{percentage}% of its {group} budget</b>{period}. <br /> <br />
 
-                    <b>Current Spend:</b> {spend} <br />
-                    <b>Team Budget:</b> {max_budget} <br />
+                    <b>{spend_label}:</b> {spend} <br />
+                    <b>{group_title} Budget:</b> {max_budget} <br />
                     <b>Alert Threshold:</b> {alert_threshold} ({percentage}%) <br />
 
                     <p style="color: #dc2626; font-weight: 500;">
-                    Warning: Once the team reaches its budget of {max_budget}, requests from all keys in this team will be rejected.
+                    Warning: Once the {group} reaches its budget of {max_budget}, requests from all keys in this {group} will be rejected.
                     </p>
 
-                    You can view usage and manage the team budget in the <a href="{base_url}">LiteLLM Dashboard</a>. <br /> <br />
+                    You can view usage and manage the {group} budget in the <a href="{base_url}">LiteLLM Dashboard</a>. <br /> <br />
 
                     If you have any questions, please send an email to {email_support_contact} <br /> <br />
 
                     {email_footer}
 """
+
+# The published sender imports the team template and supplies only team_alias.
+TEAM_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = (
+    GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.replace("{group_title}", "Team")
+    .replace("{group}", "team")
+    .replace("{alias}", "{team_alias}")
+    .replace("{period}", "")
+    .replace("{spend_label}", "Current Spend")
+)
 
 TEAM_MEMBER_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />

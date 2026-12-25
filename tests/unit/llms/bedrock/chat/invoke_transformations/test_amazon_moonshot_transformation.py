@@ -46,6 +46,22 @@ def test_transform_request_never_resolves_aws_credentials():
     assert "aws_profile_name" not in transformed
 
 
+@pytest.mark.parametrize("role", ["assistant", "user", "system"])
+def test_transform_request_sends_empty_content_as_written(role: str):
+    """Bedrock accepts empty content, so the Moonshot API placeholder must not reach it."""
+    messages = [{"role": "user", "content": "Hello"}, {"role": role, "content": ""}, {"role": "user", "content": "go"}]
+
+    transformed = AmazonMoonshotConfig().transform_request(
+        model="bedrock/invoke/moonshot.kimi-k2-thinking",
+        messages=messages,
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert transformed["messages"] == messages
+
+
 @pytest.mark.parametrize("aws_param", sorted(AWS_AUTH_PARAMS))
 def test_transform_request_keeps_aws_params_out_of_the_body(aws_param: str):
     config = AmazonMoonshotConfig()

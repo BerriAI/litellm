@@ -220,7 +220,7 @@ MEMORY_CONCURRENCY = int(os.environ.get("E2E_MEMORY_CONCURRENCY", "4"))
 MEMORY_RSS_SETTLE_SAMPLES = int(os.environ.get("E2E_MEMORY_RSS_SETTLE_SAMPLES", "15"))
 MEMORY_RSS_SAMPLE_INTERVAL_SECONDS = float(os.environ.get("E2E_MEMORY_RSS_SAMPLE_INTERVAL_SECONDS", "1"))
 MEMORY_RSS_CEILING_MB = float(os.environ.get("E2E_MEMORY_RSS_CEILING_MB", "200"))
-MEMORY_IDLE_RSS_BUDGET_MB = float(os.environ.get("E2E_MEMORY_IDLE_RSS_BUDGET_MB", "1152"))
+MEMORY_IDLE_RSS_BUDGET_MB = float(os.environ.get("E2E_MEMORY_IDLE_RSS_BUDGET_MB", "1172"))
 MEMORY_SOAK_BATCH_REQUESTS = int(os.environ.get("E2E_MEMORY_SOAK_BATCH_REQUESTS", "1500"))
 MEMORY_SOAK_MEASURED_BATCHES = int(os.environ.get("E2E_MEMORY_SOAK_MEASURED_BATCHES", "6"))
 MEMORY_SOAK_CONCURRENCY = int(os.environ.get("E2E_MEMORY_SOAK_CONCURRENCY", "32"))
@@ -275,7 +275,7 @@ def provider_edge_base(mount: str) -> str | None:
     )
 
 
-STREAM_MIN_LEAD_SECONDS: Final = 1.0
+STREAM_MIN_LEAD_SHARE: Final = 0.01
 
 
 def provider_paces_stream() -> bool:

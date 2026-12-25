@@ -54,6 +54,8 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
     effective_skip_system_message_for_guardrail,
     effective_skip_tool_message_for_guardrail,
+    message_speech_styles,
+    message_with_speech_styles_as_texts,
     scoped_structured_message_indices,
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, run_aws_signing
@@ -259,6 +261,7 @@ def _redacted_payload(payload: object) -> object:
 
 
 _RESPONSES_API_CALL_TYPES: Final = frozenset({CallTypes.responses, CallTypes.aresponses})
+_EMBEDDING_CALL_TYPES: Final = frozenset({CallTypes.embedding.value, CallTypes.aembedding.value})
 
 
 def _without_image_bytes(content: Sequence[BedrockContentItem]) -> tuple[BedrockContentItem, ...]:
@@ -804,20 +807,26 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         return None
 
     @staticmethod
-    def _count_message_texts(message: AllMessageValues) -> int:
+    def _count_message_texts(message: AllMessageValues, speech_styles_in_texts: bool = False) -> int:
         """Count the text segments the guardrail translation layer extracts from a message."""
         content: Final = message.get("content")
         if isinstance(content, str):
             return 1
         if isinstance(content, list):
-            return sum(1 for item in content if isinstance(item, dict) and item.get("text") is not None)
+            styles: Final = len(message_speech_styles(message)) if speech_styles_in_texts else 0
+            return styles + sum(1 for item in content if isinstance(item, dict) and item.get("text") is not None)
         return 0
+
+    def _speech_styles_in_texts(self, structured_messages: Sequence[AllMessageValues], texts: Sequence[str]) -> bool:
+        """The chat translation layer adds each speech style ahead of its message's texts, other layers do not."""
+        return sum(self._count_message_texts(message, True) for message in structured_messages) == len(texts)
 
     def _locate_message_texts_slice(
         self,
         structured_messages: Sequence[AllMessageValues],
         target_index: int,
         texts: Sequence[str],
+        speech_styles_in_texts: bool = False,
     ) -> tuple[int, int] | None:
         """
         Map one message's text segments to their (offset, length) slice in the
@@ -830,7 +839,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         total = 0
         target_count = 0
         for index, message in enumerate(structured_messages):
-            count = self._count_message_texts(message)
+            count = self._count_message_texts(message, speech_styles_in_texts)
             if index < target_index:
                 offset += count
             elif index == target_index:
@@ -902,18 +911,22 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             return ApplyGuardrailMessageSelection(None, None, True, skip_scan=True)
 
         selected_message: Final = structured_messages[latest_user_index]
-        if self._count_message_texts(selected_message) == 0:
+        speech_styles_in_texts: Final = self._speech_styles_in_texts(structured_messages, texts)
+        if self._count_message_texts(selected_message, speech_styles_in_texts) == 0:
             verbose_proxy_logger.debug(
                 "Bedrock Guardrail: latest user message has no text content, skipping INPUT scan"
             )
             return ApplyGuardrailMessageSelection(None, None, True, skip_scan=True)
 
         return ApplyGuardrailMessageSelection(
-            filtered_messages=[selected_message],
+            filtered_messages=[
+                message_with_speech_styles_as_texts(selected_message) if speech_styles_in_texts else selected_message
+            ],
             scanned_slice=self._locate_message_texts_slice(
                 structured_messages=structured_messages,
                 target_index=latest_user_index,
                 texts=texts,
+                speech_styles_in_texts=speech_styles_in_texts,
             ),
             scanned_role_subset=True,
         )
@@ -2948,11 +2961,12 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             messages=filtered_messages,
             bedrock_guardrail_response=bedrock_guardrail_response,
         )
-        data["messages"] = self._merge_filtered_messages(
-            original_messages=filter_result.original_messages or new_messages,
-            updated_target_messages=updated_subset,
-            target_indices=filter_result.target_indices,
-        )
+        if call_type not in _EMBEDDING_CALL_TYPES:
+            data["messages"] = self._merge_filtered_messages(
+                original_messages=filter_result.original_messages or new_messages,
+                updated_target_messages=updated_subset,
+                target_indices=filter_result.target_indices,
+            )
 
         #########################################################
         ########## 3. Add the guardrail to the applied guardrails header ##########
@@ -3012,11 +3026,13 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             log_when_nothing_new=True,
         )
         if session_scan is True:
-            data["messages"] = self._merge_filtered_messages(  # rebind-ok: post_call reads the request messages back
-                original_messages=filter_result.original_messages or new_messages,
-                updated_target_messages=filtered_messages,
-                target_indices=filter_result.target_indices,
-            )
+            if call_type not in _EMBEDDING_CALL_TYPES:
+                unchanged_messages: Final = self._merge_filtered_messages(
+                    original_messages=filter_result.original_messages or new_messages,
+                    updated_target_messages=filtered_messages,
+                    target_indices=filter_result.target_indices,
+                )
+                data["messages"] = unchanged_messages  # rebind-ok: post_call reads the request messages back
             add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
             return data
 
@@ -3051,11 +3067,12 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 bedrock_guardrail_response=bedrock_guardrail_response,
             )
         )
-        data["messages"] = self._merge_filtered_messages(
-            original_messages=filter_result.original_messages or new_messages,
-            updated_target_messages=updated_subset,
-            target_indices=filter_result.target_indices,
-        )
+        if call_type not in _EMBEDDING_CALL_TYPES:
+            data["messages"] = self._merge_filtered_messages(
+                original_messages=filter_result.original_messages or new_messages,
+                updated_target_messages=updated_subset,
+                target_indices=filter_result.target_indices,
+            )
 
         #########################################################
         ########## 3. Add the guardrail to the applied guardrails header ##########

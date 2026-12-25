@@ -1,7 +1,10 @@
+import asyncio
+import datetime
 import functools
+import io
 import json
 import traceback
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from types import MappingProxyType
 from typing import Any, Final, Literal, Optional, Union
 from unittest.mock import MagicMock, patch
@@ -9,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import openai
 import pytest
+import respx
 from fastapi import HTTPException
 from openai import AsyncOpenAI, OpenAI
 
@@ -26,7 +30,7 @@ from litellm.litellm_core_utils.exception_mapping_utils import (
     provider_origin_status,
 )
 from litellm.llms.anthropic.common_utils import AnthropicError
-from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.litellm_logging import Logging, StandardLoggingPayloadSetup
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.common_utils import BedrockError
@@ -44,7 +48,429 @@ from litellm.proxy.common_utils.openai_error_payload import (
     relayed_provider_specific_fields,
 )
 from litellm.proxy.common_utils.responses_stream_errors import ResponsesStreamErrorState
-from litellm.types.utils import LlmProviders
+from litellm.types.utils import CallTypes, LlmProviders
+
+
+# Body shape from a customer report (Pylon #12371) and a live OpenAI repro on 2026-11-24
+_MODERATION_BLOCKED_BODY: Final = {
+    "error": {
+        "message": "Your request was rejected by the safety system. If you believe this is an error, contact us "
+        "at help.openai.com and include the request ID req_unit.",
+        "type": "image_generation_user_error",
+        "param": None,
+        "code": "moderation_blocked",
+    }
+}
+_REFERENCE_PNG: Final = b"\x89PNG\r\n\x1a\nreference-image"
+
+
+# Body shape from a live Azure OpenAI gpt-image-1-mini repro (api-version 2025-04-01-preview) on 2026-12-15
+_AZURE_MODERATION_BLOCKED_BODY: Final = {
+    "error": {
+        "message": "Your request was rejected by the safety system. If you believe this is an error, contact us "
+        "at Azure support ticket and include the request ID 00000000-0000-4000-8000-000000000000. "
+        "safety_violations=[sexual].",
+        "type": "image_generation_user_error",
+        "param": None,
+        "code": "moderation_blocked",
+        "moderation_details": {"moderation_stage": "input", "categories": ["sexual"]},
+    }
+}
+_AZURE_API_BASE: Final = "https://unit-test.openai.azure.com"
+_AZURE_API_VERSION: Final = "2025-04-01-preview"
+
+
+@pytest.fixture
+def provider_upstream(respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> Iterator[respx.MockRouter]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    yield respx_mock
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+@pytest.fixture
+def moderation_blocked_upstream(provider_upstream: respx.MockRouter) -> respx.Route:
+    return provider_upstream.route().mock(return_value=httpx.Response(400, json=_MODERATION_BLOCKED_BODY))
+
+
+def _image_request_kwargs() -> dict[str, object]:
+    return {
+        "litellm_logging_obj": Logging(
+            model="gpt-image-1",
+            messages=[],
+            stream=False,
+            call_type=CallTypes.aimage_generation.value,
+            start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+            litellm_call_id="call-image",
+            function_id="fn-image",
+        )
+    }
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(
+            lambda: litellm.completion(
+                model="groq/openai/gpt-oss-120b", messages=[{"role": "user", "content": "hi"}], api_key="gsk-test"
+            ),
+            id="groq",
+        ),
+        pytest.param(
+            lambda: litellm.completion(
+                model="hosted_vllm/served-model",
+                messages=[{"role": "user", "content": "hi"}],
+                api_base="https://vllm.example/v1",
+            ),
+            id="hosted_vllm",
+        ),
+        pytest.param(
+            lambda: litellm.completion(
+                model="openai/gpt-6.2-sol", messages=[{"role": "user", "content": "hi"}], api_key="sk-test"
+            ),
+            id="openai_chat",
+        ),
+        pytest.param(
+            lambda: litellm.image_edit(
+                model="hosted_vllm/served-image-model",
+                prompt="a cat",
+                image=io.BytesIO(_REFERENCE_PNG),
+                api_base="https://vllm.example/v1",
+            ),
+            id="hosted_vllm_image_edit",
+        ),
+    ],
+)
+def test_moderation_blocked_outside_openai_image_calls_stays_a_bad_request(
+    call: Callable[[], object], moderation_blocked_upstream: respx.Route
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as caught:
+        call()
+    assert moderation_blocked_upstream.called
+    assert not isinstance(caught.value, litellm.ContentPolicyViolationError)
+    assert caught.value.status_code == 400
+    assert "rejected by the safety system" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(
+            lambda: litellm.image_generation(model="openai/gpt-image-1", prompt="a cat", api_key="sk-test"),
+            id="image_generation",
+        ),
+        pytest.param(
+            lambda: asyncio.run(
+                litellm.aimage_generation(model="openai/gpt-image-1", prompt="a cat", api_key="sk-test")
+            ),
+            id="aimage_generation",
+        ),
+        pytest.param(
+            lambda: litellm.image_edit(
+                model="openai/gpt-image-1", prompt="a cat", image=io.BytesIO(_REFERENCE_PNG), api_key="sk-test"
+            ),
+            id="image_edit",
+        ),
+        pytest.param(
+            lambda: asyncio.run(
+                litellm.aimage_edit(
+                    model="openai/gpt-image-1", prompt="a cat", image=io.BytesIO(_REFERENCE_PNG), api_key="sk-test"
+                )
+            ),
+            id="aimage_edit",
+        ),
+    ],
+)
+def test_openai_moderation_blocked_image_rejection_is_a_content_policy_violation(
+    call: Callable[[], object], moderation_blocked_upstream: respx.Route
+) -> None:
+    with pytest.raises(litellm.ContentPolicyViolationError) as caught:
+        call()
+    assert moderation_blocked_upstream.called
+    assert caught.value.status_code == 400
+    assert caught.value.llm_provider == "openai"
+
+
+def _azure_image_generation() -> object:
+    return litellm.image_generation(
+        model="azure/gpt-image-2",
+        prompt="a cat",
+        api_base=_AZURE_API_BASE,
+        api_key="azure-test-key",
+        api_version=_AZURE_API_VERSION,
+    )
+
+
+@pytest.mark.parametrize(
+    ("call", "carries_provider_body"),
+    [
+        pytest.param(_azure_image_generation, False, id="image_generation"),
+        pytest.param(
+            lambda: asyncio.run(
+                litellm.aimage_generation(
+                    model="azure/gpt-image-2",
+                    prompt="a cat",
+                    api_base=_AZURE_API_BASE,
+                    api_key="azure-test-key",
+                    api_version=_AZURE_API_VERSION,
+                )
+            ),
+            True,
+            id="aimage_generation",
+        ),
+        pytest.param(
+            lambda: litellm.image_edit(
+                model="azure/gpt-image-2",
+                prompt="a cat",
+                image=io.BytesIO(_REFERENCE_PNG),
+                api_base=_AZURE_API_BASE,
+                api_key="azure-test-key",
+                api_version=_AZURE_API_VERSION,
+            ),
+            True,
+            id="image_edit",
+        ),
+        pytest.param(
+            lambda: asyncio.run(
+                litellm.aimage_edit(
+                    model="azure/gpt-image-2",
+                    prompt="a cat",
+                    image=io.BytesIO(_REFERENCE_PNG),
+                    api_base=_AZURE_API_BASE,
+                    api_key="azure-test-key",
+                    api_version=_AZURE_API_VERSION,
+                )
+            ),
+            True,
+            id="aimage_edit",
+        ),
+    ],
+)
+def test_azure_moderation_blocked_image_rejection_is_a_content_policy_violation(
+    call: Callable[[], object], carries_provider_body: bool, provider_upstream: respx.MockRouter
+) -> None:
+    upstream: Final = provider_upstream.route().mock(
+        return_value=httpx.Response(400, json=_AZURE_MODERATION_BLOCKED_BODY)
+    )
+    with pytest.raises(litellm.ContentPolicyViolationError) as caught:
+        call()
+    assert upstream.called
+    assert caught.value.status_code == 400
+    assert caught.value.llm_provider == "azure"
+    upstream_error: Final = _AZURE_MODERATION_BLOCKED_BODY["error"]
+    assert caught.value.code in (None, upstream_error["code"])
+    upstream_fields: Final = {
+        "code": upstream_error["code"],
+        "moderation_details": upstream_error["moderation_details"],
+    }
+    relayed: Final = relayed_provider_specific_fields(caught.value)
+    assert relayed == upstream_fields or (relayed is None and not carries_provider_body)
+
+
+def test_azure_image_rejection_with_content_filter_details_keeps_them_when_it_is_also_moderation_blocked() -> None:
+    upstream_error: Final = {
+        **_AZURE_MODERATION_BLOCKED_BODY["error"],
+        "inner_error": {
+            "code": "ResponsibleAIPolicyViolation",
+            "content_filter_results": {"sexual": {"filtered": True}},
+        },
+    }
+    request: Final = httpx.Request("POST", f"{_AZURE_API_BASE}/openai/deployments/gpt-image-2/images/generations")
+    original: Final = openai.BadRequestError(
+        "Error code: 400",
+        response=httpx.Response(400, request=request, json={"error": upstream_error}),
+        body=upstream_error,
+    )
+    with pytest.raises(litellm.ContentPolicyViolationError) as caught:
+        exception_type(
+            model="gpt-image-2",
+            original_exception=original,
+            custom_llm_provider="azure",
+            completion_kwargs={},
+            extra_kwargs=_image_request_kwargs(),
+        )
+    assert (caught.value.provider_specific_fields or {}).get("inner_error") == upstream_error["inner_error"]
+
+
+# Event shape from a live Azure OpenAI gpt-image-1-mini streamed edit (api-version 2025-04-01-preview) on 2026-12-22
+_AZURE_STREAMED_MODERATION_BLOCKED: Final = {
+    "type": "error",
+    "error": {
+        "type": "image_generation_user_error",
+        "code": "moderation_blocked",
+        "message": "Your request was rejected by the safety system. If you believe this is an error, contact us "
+        "at Azure support ticket and include the request ID 00000000-0000-4000-8000-000000000000. "
+        "safety_violations=[sexual].",
+        "param": None,
+    },
+    "sequence_number": 0,
+}
+
+
+def test_azure_streamed_image_edit_blocked_by_moderation_is_a_content_policy_violation(
+    provider_upstream: respx.MockRouter,
+) -> None:
+    upstream: Final = provider_upstream.route().mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"event: error\ndata: {json.dumps(_AZURE_STREAMED_MODERATION_BLOCKED)}\n\n".encode(),
+        )
+    )
+    with pytest.raises(litellm.ContentPolicyViolationError) as caught:
+        list(
+            litellm.image_edit(
+                model="azure/gpt-image-2",
+                prompt="a cat",
+                image=io.BytesIO(_REFERENCE_PNG),
+                api_base=_AZURE_API_BASE,
+                api_key="azure-test-key",
+                api_version=_AZURE_API_VERSION,
+                stream=True,
+            )
+        )
+    assert upstream.called
+    assert caught.value.status_code == 400
+    assert caught.value.llm_provider == "azure"
+
+
+@pytest.mark.parametrize(
+    ("upstream_message", "expected"),
+    [
+        pytest.param("prompt is too long", litellm.ContextWindowExceededError, id="context_window_text"),
+        pytest.param("Connection error", litellm.APIConnectionError, id="connection_error_text"),
+    ],
+)
+def test_azure_image_rejection_an_earlier_azure_rule_claims_keeps_that_mapping_when_it_is_also_moderation_blocked(
+    upstream_message: str, expected: type[Exception]
+) -> None:
+    upstream_error: Final = {**_AZURE_MODERATION_BLOCKED_BODY["error"], "message": upstream_message}
+    request: Final = httpx.Request("POST", f"{_AZURE_API_BASE}/openai/deployments/gpt-image-2/images/generations")
+    original: Final = OpenAIError(
+        status_code=400,
+        message=json.dumps({"error": upstream_error}),
+        request=request,
+        response=httpx.Response(400, request=request, json={"error": upstream_error}),
+    )
+    with pytest.raises(expected):
+        exception_type(
+            model="gpt-image-2",
+            original_exception=original,
+            custom_llm_provider="azure",
+            completion_kwargs={},
+            extra_kwargs=_image_request_kwargs(),
+        )
+
+
+# Body shape from a live Azure OpenAI gpt-image-1-mini repro (api-version 2025-04-01-preview) on 2026-12-15
+_AZURE_INVALID_SIZE_BODY: Final = {
+    "error": {
+        "message": "Invalid size '17x17'. Supported sizes are 1024x1024, 1024x1536, 1536x1024, and auto.",
+        "type": "image_generation_user_error",
+        "param": "size",
+        "code": "invalid_value",
+    }
+}
+
+
+def test_azure_image_rejection_with_another_code_stays_a_bad_request(provider_upstream: respx.MockRouter) -> None:
+    upstream: Final = provider_upstream.route().mock(return_value=httpx.Response(400, json=_AZURE_INVALID_SIZE_BODY))
+    with pytest.raises(litellm.BadRequestError) as caught:
+        _azure_image_generation()
+    assert upstream.called
+    assert not isinstance(caught.value, litellm.ContentPolicyViolationError)
+    assert caught.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("call", "status_code", "expected"),
+    [
+        pytest.param(
+            lambda: litellm.completion(
+                model="azure/gpt-6.2-sol",
+                messages=[{"role": "user", "content": "hi"}],
+                api_base=_AZURE_API_BASE,
+                api_key="azure-test-key",
+                api_version=_AZURE_API_VERSION,
+            ),
+            400,
+            litellm.BadRequestError,
+            id="chat_400",
+        ),
+        pytest.param(_azure_image_generation, 401, litellm.AuthenticationError, id="image_401"),
+        pytest.param(_azure_image_generation, 429, litellm.RateLimitError, id="image_429"),
+        pytest.param(_azure_image_generation, 500, litellm.APIError, id="image_500"),
+    ],
+)
+def test_azure_moderation_blocked_outside_a_400_image_call_keeps_its_mapping(
+    call: Callable[[], object], status_code: int, expected: type[Exception], provider_upstream: respx.MockRouter
+) -> None:
+    upstream: Final = provider_upstream.route().mock(
+        return_value=httpx.Response(status_code, json=_AZURE_MODERATION_BLOCKED_BODY)
+    )
+    with pytest.raises(expected) as caught:
+        call()
+    assert upstream.called
+    assert not isinstance(caught.value, litellm.ContentPolicyViolationError)
+    assert caught.value.status_code == status_code
+
+
+@pytest.mark.parametrize(
+    ("status_code", "error_type", "code", "expected"),
+    [
+        (400, "invalid_request_error", "invalid_value", litellm.BadRequestError),
+        (401, "invalid_request_error", "invalid_api_key", litellm.AuthenticationError),
+        (500, "server_error", None, litellm.InternalServerError),
+    ],
+)
+def test_moderation_blocked_in_message_text_without_the_structured_code_keeps_its_status_mapping(
+    status_code: int, error_type: str, code: str | None, expected: type[Exception]
+) -> None:
+    body: Final = {"code": code, "message": "Prompt quotes the word moderation_blocked", "type": error_type}
+    request: Final = httpx.Request("POST", "https://provider.example/v1/images/generations")
+    original: Final = OpenAIError(
+        status_code=status_code,
+        message=json.dumps({"error": body}),
+        request=request,
+        response=httpx.Response(status_code, request=request, json={"error": body}),
+    )
+    with pytest.raises(expected) as caught:
+        exception_type(
+            model="gpt-image-1",
+            original_exception=original,
+            custom_llm_provider="openai",
+            completion_kwargs={},
+            extra_kwargs=_image_request_kwargs(),
+        )
+    assert not isinstance(caught.value, litellm.ContentPolicyViolationError)
+    assert caught.value.status_code == status_code
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected"), [(429, litellm.RateLimitError), (500, litellm.InternalServerError)]
+)
+def test_moderation_blocked_code_outside_a_400_keeps_its_status_mapping(
+    status_code: int, expected: type[Exception]
+) -> None:
+    body: Final = {"code": "moderation_blocked", "message": "Upstream hiccup", "type": "server_error"}
+    request: Final = httpx.Request("POST", "https://provider.example/v1/images/generations")
+    original: Final = OpenAIError(
+        status_code=status_code,
+        message=json.dumps({"error": body}),
+        request=request,
+        response=httpx.Response(status_code, request=request, json={"error": body}),
+        body=body,
+    )
+    with pytest.raises(expected) as caught:
+        exception_type(
+            model="gpt-image-1",
+            original_exception=original,
+            custom_llm_provider="openai",
+            completion_kwargs={},
+            extra_kwargs=_image_request_kwargs(),
+        )
+    assert not isinstance(caught.value, litellm.ContentPolicyViolationError)
+    assert caught.value.status_code == status_code
 
 
 @pytest.mark.parametrize("shape", ["sdk", "http"])
@@ -1619,6 +2045,9 @@ DEVIATIONS_FROM_THE_OPENAI_SHAPE = {
         422: (litellm.APIError, 422),
         500: (litellm.APIError, 500),
     },
+    "cysuo": {
+        422: (litellm.BadRequestError, 400),
+    },
     "inferenceapis": {
         422: (litellm.BadRequestError, 400),
     },
@@ -1658,6 +2087,7 @@ PROVIDERS_WITH_A_HANDLER = (
     "bedrock",
     "cloudflare",
     "cohere",
+    "cysuo",
     "databricks",
     "deepseek",
     "fireworks_ai",
@@ -1682,6 +2112,7 @@ PROVIDERS_WITH_A_HANDLER = (
 
 PROVIDER_ALIASES_WITH_A_HANDLER = (
     "aleph_alpha",
+    "anthropic_google_cloud",
     "anthropic_text",
     "azure_text",
     "bedrock_mantle",
@@ -1973,6 +2404,7 @@ PROVIDERS_THAT_RECOGNISE_A_FULL_CONTEXT_WINDOW = (
     "anthropic",
     "azure",
     "azure_ai",
+    "cysuo",
     "databricks",
     "deepseek",
     "fireworks_ai",
@@ -3119,10 +3551,7 @@ def test_completion_perplexity_exception_on_openai_client(monkeypatch):
             model="perplexity/mistral-7b-instruct",
             messages=[{"role": "user", "content": "hello"}],
         )
-    assert (
-        "The api_key client option must be set either by passing api_key to the client or by setting the PERPLEXITY_API_KEY environment variable"
-        in str(exc_info.value)
-    )
+    assert "No API key found for perplexity" in str(exc_info.value)
 
 
 @pytest.mark.asyncio
