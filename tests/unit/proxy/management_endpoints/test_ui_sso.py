@@ -1723,6 +1723,12 @@ def test_get_user_email_and_id_resolves_identity(result: CustomOpenID, expected_
     assert parsed.get("user_id") == expected_user_id
 
 
+def _prisma_client_with_stored_user(stored_user: LiteLLM_UserTable | None) -> MagicMock:
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_usertable.find_unique = AsyncMock(return_value=stored_user)
+    return prisma_client
+
+
 def _empty_identity_redirect_patches(
     custom_sso: Callable[[CustomOpenID], Awaitable[Mapping[str, object] | None]] | None,
     user_info_from_db: AsyncMock,
@@ -9786,7 +9792,7 @@ async def test_redirect_from_openid_persists_assertion_under_canonical_user_id()
 
     retain_mock = AsyncMock()
     with (
-        patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=MagicMock()),
+        patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=_prisma_client_with_stored_user(None)),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),
         patch("litellm.proxy.proxy_server.general_settings", {}),
         patch("litellm.proxy.proxy_server.premium_user", False),
@@ -9859,7 +9865,7 @@ async def test_redirect_from_openid_persists_the_login_exchanged_assertion():
     exchanged = assertion.model_copy(update={"exchanged_refresh_token": SecretStr("rt-from-login")})
     exchange_mock = AsyncMock(return_value=exchanged)
     with (
-        patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=MagicMock()),
+        patch("litellm.proxy.utils.get_prisma_client_or_throw", return_value=_prisma_client_with_stored_user(None)),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),
         patch("litellm.proxy.proxy_server.general_settings", {}),
         patch("litellm.proxy.proxy_server.premium_user", False),
@@ -10305,7 +10311,7 @@ async def test_browser_funnel_reports_an_uncaptured_assertion(monkeypatch, caplo
 
     with (
         patch(  # test-quality-ok: endpoint test stubs the Prisma client lookup
-            "litellm.proxy.utils.get_prisma_client_or_throw", return_value=MagicMock()
+            "litellm.proxy.utils.get_prisma_client_or_throw", return_value=_prisma_client_with_stored_user(None)
         ),
         patch("litellm.proxy.proxy_server.master_key", "sk-master"),  # test-quality-ok: endpoint reads proxy globals
         patch("litellm.proxy.proxy_server.general_settings", {}),  # test-quality-ok: endpoint reads proxy globals
@@ -12218,3 +12224,49 @@ def test_personal_key_creation_is_disabled_only_for_roles_outside_the_allowlist(
     monkeypatch.setattr(litellm, "key_generation_settings", key_generation_settings)
 
     assert get_disabled_non_admin_personal_key_creation(user_role) is disabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stored_role", "sso_role", "disabled"),
+    [
+        (None, None, True),
+        ("internal_user", "internal_user_viewer", True),
+        ("internal_user_viewer", None, False),
+        ("proxy_admin", None, False),
+    ],
+)
+async def test_sso_session_disables_personal_key_creation_by_the_stored_role_key_generate_enforces(
+    monkeypatch: pytest.MonkeyPatch, stored_role: str | None, sso_role: str | None, disabled: bool
+) -> None:
+    import jwt
+
+    stored_user: Final = LiteLLM_UserTable(user_id="sso-user", user_email="sso-user@example.com", user_role=stored_role)
+    prisma_client: Final = _prisma_client_with_stored_user(stored_user)
+    generate_key: Final = AsyncMock(return_value={"token": "ui-session-key", "user_id": "sso-user"})
+    mock_request, stack = _empty_identity_redirect_patches(None, AsyncMock(return_value=stored_user), generate_key)
+    monkeypatch.setattr(
+        litellm,
+        "key_generation_settings",
+        {"personal_key_generation": {"allowed_user_roles": ["proxy_admin", "internal_user_viewer"]}},
+    )
+    result: Final = CustomOpenID(
+        id="sso-user", email="sso-user@example.com", provider="generic", team_ids=[], user_role=sso_role
+    )
+
+    with stack, patch("litellm.proxy.utils.get_prisma_client_or_throw", MagicMock(return_value=prisma_client)):
+        response: Final = await SSOAuthenticationHandler.get_redirect_response_from_openid(
+            result=result,
+            request=mock_request,
+            received_response=None,
+            generic_client_id=None,
+            ui_access_mode=None,
+        )
+
+    session_cookie: Final = next(
+        value.decode().split(";")[0].removeprefix("token=")
+        for name, value in response.raw_headers
+        if name == b"set-cookie" and value.startswith(b"token=")
+    )
+    claims: Final = jwt.decode(session_cookie, options={"verify_signature": False})
+    assert claims["disabled_non_admin_personal_key_creation"] is disabled, claims

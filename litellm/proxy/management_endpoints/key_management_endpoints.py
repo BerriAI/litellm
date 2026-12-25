@@ -8331,31 +8331,6 @@ def _get_member_team_ids_from_objects(
     ]
 
 
-async def get_admin_team_ids(
-    complete_user_info: LiteLLM_UserTable | None,
-    user_api_key_dict: UserAPIKeyAuth,
-    prisma_client: PrismaClient,
-) -> list[str]:
-    """Get all team IDs where the user is an admin."""
-    team_objects: Final = await _fetch_user_team_objects(complete_user_info, prisma_client)
-    return _get_admin_team_ids_from_objects(user_api_key_dict, team_objects)
-
-
-async def get_member_team_ids(
-    complete_user_info: LiteLLM_UserTable | None,
-    user_api_key_dict: UserAPIKeyAuth,
-    prisma_client: PrismaClient,
-) -> list[str]:
-    """
-    Get all team IDs where the user is a member (any role, including admin).
-
-    Used to determine which teams' service accounts (keys with user_id=NULL)
-    a regular team member can see.
-    """
-    team_objects: Final = await _fetch_user_team_objects(complete_user_info, prisma_client)
-    return _get_member_team_ids_from_objects(user_api_key_dict, team_objects)
-
-
 VALID_EXPIRES_FILTER_VALUES: Final = frozenset({"active", "expired"})
 
 KeyStatus = Literal["active", "expired", "revoked", "deleted"]
@@ -8746,7 +8721,7 @@ def _validate_sort_params(
 
     direction: Final = sort_order.lower()
     nullable_sort_columns: Final = ("user_id", "expires", "last_active", "budget_reset_at", "tpm_limit", "rpm_limit")
-    if sort_by not in (*nullable_sort_columns, "total_spend"):
+    if sort_by == "token":
         return {sort_by: direction}
     return [
         {sort_by: {"sort": direction, "nulls": "last"}} if sort_by in nullable_sort_columns else {sort_by: direction},
@@ -8762,6 +8737,7 @@ async def _find_keys_page(
     skip: int,
     take: int,
     order: Mapping[str, object] | Sequence[Mapping[str, object]],
+    ownerless_order: Sequence[Mapping[str, object]],
     include: Mapping[str, object] | None = None,
 ) -> Sequence[_KeyRowT]:
     """Sorting by ``user_id`` counts both NULL and empty owners as ownerless and pages them last."""
@@ -8776,7 +8752,7 @@ async def _find_keys_page(
         where={"AND": [where, {"OR": [{"user_id": None}, {"user_id": ""}]}]},
         skip=max(skip - owned_count, 0),
         take=take - len(owned),
-        order={"token": "asc"},
+        order=ownerless_order,
         include=include,
     )
     return (*owned, *ownerless)
@@ -9036,14 +9012,15 @@ async def list_key_helper(
             where=where,
             skip=skip,
             take=size,
-            order=(
-                order_by
-                if order_by
-                else [
-                    {"created_at": "desc"},
-                    {"token": "desc"},  # fallback sort
-                ]
-            ),
+            order=[
+                *(
+                    ([order_by] if isinstance(order_by, Mapping) else order_by)
+                    if order_by
+                    else [{"created_at": "desc"}, {"token": "desc"}]
+                ),
+                {"id": "asc"},
+            ],
+            ownerless_order=[{"token": "asc"}, {"id": "asc"}],
         )
     else:
         keys = await _find_keys_page(
@@ -9060,6 +9037,7 @@ async def list_key_helper(
                     {"token": "desc"},  # fallback sort
                 ]
             ),
+            ownerless_order=[{"token": "asc"}],
             include={"object_permission": True, "litellm_budget_table": True},
         )
 

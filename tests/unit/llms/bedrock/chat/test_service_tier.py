@@ -4,14 +4,18 @@ Tests for Bedrock Converse API serviceTier support.
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
+import openai
 import pytest
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.llms.bedrock import ServiceTierBlock
@@ -460,6 +464,99 @@ def test_completion_bills_a_sent_service_tier_after_an_attempt_on_the_same_loggi
     assert sent_tiers == [None, {"type": "priority"}, {"type": "priority"}]
     assert priority_cost_on_reused_logging_object == pytest.approx(priority_cost), (
         "a tier that reached Bedrock must be billed even when an earlier attempt dropped one"
+    )
+
+
+def test_completion_bills_the_requested_service_tier_when_a_bedrock_attempt_sharing_the_logging_object_dropped_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    openai_request_sent: Final = threading.Event()
+    bedrock_request_sent: Final = threading.Event()
+    bedrock_attempt_started: Final = threading.Event()
+    bedrock_headers: Final[list[httpx.Headers]] = []
+
+    def openai_respond(request: httpx.Request) -> httpx.Response:
+        openai_request_sent.set()
+        assert bedrock_request_sent.wait(timeout=10), "the Bedrock attempt must be sent while this one is in flight"
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500},
+            },
+        )
+
+    def bedrock_respond(request: httpx.Request) -> httpx.Response:
+        bedrock_headers.append(request.headers)
+        bedrock_request_sent.set()
+        return httpx.Response(
+            200,
+            json={
+                "inputTextTokenCount": 1000,
+                "results": [{"tokenCount": 500, "outputText": "hi", "completionReason": "FINISH"}],
+            },
+        )
+
+    def openai_priority_cost(**request_params: object) -> float:
+        with httpx.Client(transport=httpx.MockTransport(openai_respond)) as transport:
+            return litellm.completion(
+                model="openai/gpt-5",
+                messages=[{"role": "user", "content": "Hello!"}],
+                service_tier="priority",
+                client=openai.OpenAI(api_key="test-key", http_client=transport),
+                **request_params,
+            )._hidden_params["response_cost"]
+
+    bedrock_request_sent.set()
+    priority_cost: Final = openai_priority_cost()
+    bedrock_request_sent.clear()
+    openai_request_sent.clear()
+
+    class LoggingThatRecordsOnceTheWinnerIsInFlight(Logging):
+        def record_service_tier_dropped_before_sending(self) -> None:
+            bedrock_attempt_started.set()
+            assert openai_request_sent.wait(timeout=10), "the winning attempt must be in flight first"
+            super().record_service_tier_dropped_before_sending()
+
+    shared_logging: Final = LoggingThatRecordsOnceTheWinnerIsInFlight(
+        model="openai/gpt-5",
+        messages=[{"role": "user", "content": "Hello!"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="shared-call",
+        function_id="shared-function",
+    )
+
+    def bedrock_attempt_that_drops_the_tier() -> None:
+        with httpx.Client(transport=httpx.MockTransport(bedrock_respond)) as transport:
+            litellm.completion(
+                model="bedrock/amazon.titan-text-express-v1",
+                messages=[{"role": "user", "content": "Hello!"}],
+                service_tier="priority",
+                drop_params=True,
+                api_key="test-bearer",
+                aws_region_name="us-east-1",
+                client=HTTPHandler(client=transport),
+                litellm_logging_obj=shared_logging,
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        loser: Final = pool.submit(bedrock_attempt_that_drops_the_tier)
+        assert bedrock_attempt_started.wait(timeout=10), "the Bedrock attempt must start before the winner"
+        cost_beside_a_dropping_bedrock_attempt: Final = openai_priority_cost(litellm_logging_obj=shared_logging)
+        loser.result(timeout=10)
+
+    assert len(bedrock_headers) == 1 and "x-amzn-bedrock-service-tier" not in bedrock_headers[0]
+    assert priority_cost > 0
+    assert cost_beside_a_dropping_bedrock_attempt == pytest.approx(priority_cost), (
+        "the deployment that answered was sent service_tier='priority', so another deployment dropping it "
+        "must not change the price"
     )
 
 

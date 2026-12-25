@@ -392,7 +392,7 @@ GATEWAY: Final = "https://gateway.example.com/v1"
     ("params", "held", "expected"),
     [
         ({"api_base": B_URL}, {"api_base": GATEWAY}, unresolved("a")),
-        ({}, {"api_base": B_URL}, NOT_REGISTERED),
+        ({}, {"api_base": B_URL}, unresolved("a")),
         ({"base_url": B_URL}, {"base_url": GATEWAY}, unresolved("a")),
         ({}, {"base_url": B_URL}, unresolved("a")),
         # A `responses/` model can still send these, though the agent's own value wins the first read.

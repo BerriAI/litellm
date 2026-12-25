@@ -636,14 +636,30 @@ def _intersect_key_and_team_models(
     team_public_names: Final = tuple(
         internal_to_public[model] for model in effective_team_models if model in internal_to_public
     )
+    deployed_model_names: Final = frozenset(proxy_model_list)
+    deleted_team_model_prefix: Final = f"model_name_{team_id}_"
     str_team_aliases: Final = (
-        {alias: target for alias, target in team_model_aliases.items() if isinstance(target, str)}
+        {
+            alias: target
+            for alias, target in team_model_aliases.items()
+            if isinstance(target, str)
+            and (
+                llm_router is None
+                or not target.startswith(deleted_team_model_prefix)
+                or target in llm_router.registry().index("model_name")
+            )
+        }
         if team_model_aliases
         else None
     )
     base_team_model_set: Final = frozenset((*effective_team_models, *expanded_team_models, *team_public_names))
     team_alias_names: Final = tuple(str_team_aliases) if str_team_aliases else ()
-    team_model_set: Final = frozenset((*base_team_model_set, *team_alias_names))
+    team_model_set: Final = frozenset(
+        (
+            *base_team_model_set,
+            *(alias for alias in team_alias_names if effective_team_models or alias not in deployed_model_names),
+        )
+    )
 
     def _owning_team_names(model: str) -> tuple[str, ...]:
         if llm_router is None or team_id is None or not model.startswith(f"model_name_{team_id}_"):
@@ -667,8 +683,6 @@ def _intersect_key_and_team_models(
             model_matches_any_wildcard_pattern_in_list(model=candidate, allowed_model_list=team_wildcard_patterns)
             for candidate in (*direct_candidates, *owning_names)
         )
-
-    deployed_model_names: Final = frozenset(proxy_model_list)
 
     def _key_access_group_reaches_team(model: str) -> bool:
         members: Final = () if model in deployed_model_names else (model_access_groups or {}).get(model, ())

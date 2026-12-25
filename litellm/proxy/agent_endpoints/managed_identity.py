@@ -17,9 +17,10 @@ from litellm.types.proxy.agent_identity import (
     AgentSubject,
     EntraIdentityConfig,
     OktaIdentityConfig,
+    is_okta_custom_issuer,
 )
 
-_MODE: Final = TypeAdapter(AgentExecutionMode)
+_MODE: Final[TypeAdapter[AgentExecutionMode]] = TypeAdapter(AgentExecutionMode)
 
 
 class IdentityFields(TypedDict, total=False):
@@ -93,6 +94,16 @@ def _configuration_failure(
     return None
 
 
+def _cannot_sign_in(
+    identity: EntraIdentityConfig | OktaIdentityConfig | AgentIdentityBinding | None, mode: AgentExecutionMode
+) -> bool:
+    if identity is None or identity.provider != "okta" or mode != "autonomous":
+        return False
+    if isinstance(identity, AgentIdentityBinding) and not identity.active:
+        return False
+    return not is_okta_custom_issuer(identity.issuer)
+
+
 def managed_write_fields(
     incoming: Mapping[str, object],
     existing: AgentResponse | None,
@@ -122,6 +133,16 @@ def managed_write_fields(
         identity_fields: Final = _identity_write(identity, existing, okta_orgs) if "identity" in incoming else empty
         if isinstance(identity_fields, AgentIdentityFailure):
             return identity_fields
+        if _cannot_sign_in(current_identity, mode) and not (
+            existing is not None and _cannot_sign_in(existing.identity, existing.execution_mode)
+        ):
+            return AgentIdentityFailure(
+                message=(
+                    "Autonomous mode requires a custom Okta authorization server issuer "
+                    "(https://<org>/oauth2/<id>). Use one, or set execution_mode to "
+                    "delegated (on behalf of a user) or both"
+                )
+            )
         result: Final[ManagedWriteFields] = {
             **({"enabled": incoming["enabled"] is True} if "enabled" in incoming else {}),
             **({"execution_mode": mode} if "execution_mode" in incoming else {}),

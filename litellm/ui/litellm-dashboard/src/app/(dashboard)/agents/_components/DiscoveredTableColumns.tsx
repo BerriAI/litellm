@@ -57,7 +57,10 @@ function AgentNameCell({ agent, source }: AgentRow) {
           className="size-4.5 shrink-0 object-contain"
         />
       )}
-      <span className="block max-w-72 truncate text-sm font-medium text-foreground max-lg:max-w-28" title={agent.name}>
+      <span
+        className="block max-w-72 truncate text-sm font-medium text-foreground max-[1440px]:max-w-48 max-xl:max-w-28"
+        title={agent.name}
+      >
         {agent.name}
       </span>
     </div>
@@ -102,7 +105,7 @@ function MatchCell({ agent, agentId, onOpenAgent }: AgentRow & Pick<ColumnDeps, 
   }
 
   return (
-    <div className="flex max-w-72 items-center gap-1.5 max-lg:max-w-40">
+    <div className="flex max-w-72 items-center gap-1.5 max-[1440px]:max-w-56 max-xl:max-w-40">
       <Icon aria-hidden="true" className={cn("size-3.5 shrink-0", className)} />
       {content()}
       {first && agents.length > 1 && <span className="text-muted-foreground">+{agents.length - 1}</span>}
@@ -192,8 +195,8 @@ export const getAgentColumns = ({ now, ...actions }: ColumnDeps): ColumnDef<Agen
     cell: ({ row: { original } }) =>
       original.source && (
         <CellTooltip
-          content={scopeOf(original.source)}
-          trigger={<span className="block max-w-44 truncate">{original.source.name}</span>}
+          content={`${original.source.name} · ${scopeOf(original.source)}`}
+          trigger={<span className="block max-w-44 truncate max-xl:max-w-32">{original.source.name}</span>}
         />
       ),
   },

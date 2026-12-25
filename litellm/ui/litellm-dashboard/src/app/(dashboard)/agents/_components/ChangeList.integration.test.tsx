@@ -1,6 +1,6 @@
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { renderWithProviders, screen, testQueryClient, waitFor } from "@/../tests/test-utils";
+import { fireEvent, renderWithProviders, screen, testQueryClient, waitFor } from "@/../tests/test-utils";
 import { ChangeList } from "./ChangeList";
 
 const network = vi.fn<typeof fetch>();
@@ -30,6 +30,7 @@ beforeEach(() => {
 afterEach(() => {
   testQueryClient.clear();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("ChangeList", () => {
@@ -40,11 +41,15 @@ describe("ChangeList", () => {
     const onSelect = vi.fn();
     renderWithProviders(<ChangeList admin={false} userId="alex" status="proposed" onSelect={onSelect} />);
 
-    const first = await screen.findByRole("button", { name: /Invoice reader · Edit/ });
-    expect(first).toHaveTextContent("Waiting for review · sam, ");
+    expect(screen.getByRole("status")).toHaveTextContent("Loading…");
+    const first = await screen.findByRole("button", { name: /Invoice reader.*Edit/ });
+    expect(screen.getByRole("row", { name: /Invoice reader/ })).toHaveTextContent(/Waiting for review.*sam/);
+    expect(first).toHaveTextContent(/sam.*Sep 1, 2026/);
+    expect(screen.getByRole("row", { name: /Invoice reader/ })).toHaveTextContent(/Waiting for review.*Sep 1, 2026$/);
     expect(screen.getByRole("button", { name: /^New agent/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Deleted agent · Edit/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Deleted agent.*Edit/ })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /new-id|gone-id/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Change|Date|By/ })).not.toBeInTheDocument();
     expect(asked()[0].pathname).toBe("/v1/change_requests");
     expect(Object.fromEntries(asked()[0].searchParams)).toEqual({ status: "proposed" });
 
@@ -67,14 +72,14 @@ describe("ChangeList", () => {
         ? page([row("p4", { created_by: "lee" })])
         : page([row("p1"), row("p2"), row("p3", { created_by: "kim" })], "next");
     });
-  const authors = () => screen.getAllByRole("button", { name: /Invoice reader/ }).map((item) => item.textContent);
+  const authors = () => screen.getAllByRole("row", { name: /Invoice reader/ }).map((item) => item.textContent);
 
   it("shows an admin emails, asked once per page, and the ID of someone without one", async () => {
     answering(() => Response.json({ users }));
     renderWithProviders(<ChangeList admin userId="alex" onSelect={vi.fn()} />);
 
-    await waitFor(() => expect(authors()[0]).toContain("sam@example.com,"));
-    expect(authors()[2]).toContain("kim,");
+    await waitFor(() => expect(authors()[0]).toContain("sam@example.com"));
+    expect(authors()[2]).toContain("kim");
     expect(lookups().map((url) => url.searchParams.get("user_ids"))).toEqual(["kim,sam"]);
 
     await userEvent.setup().click(screen.getByRole("button", { name: "Show more" }));
@@ -87,7 +92,7 @@ describe("ChangeList", () => {
 
     await screen.findAllByRole("button", { name: /Invoice reader/ });
     await waitFor(() => expect(testQueryClient.isFetching()).toBe(0));
-    expect(authors()[0]).toContain("sam,");
+    expect(authors()[0]).toContain("sam");
   });
 
   it("tells a member which requests are theirs and looks nobody up", async () => {
@@ -95,7 +100,7 @@ describe("ChangeList", () => {
     renderWithProviders(<ChangeList admin={false} userId="sam" onSelect={vi.fn()} />);
 
     await screen.findAllByRole("button", { name: /Invoice reader/ });
-    expect(authors()[0]).toContain("You,");
+    expect(authors()[0]).toContain("You");
     expect(lookups()).toEqual([]);
   });
 
@@ -108,21 +113,40 @@ describe("ChangeList", () => {
       <ChangeList admin={false} userId="alex" status="deployed" resourceId="agent-1" onSelect={onSelect} />,
     );
 
-    await userEvent.setup().click(await screen.findByRole("button", { name: /Version 2 · Edited by an admin/ }));
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Version 2.*Edited by an admin/ }));
 
     expect(onSelect).toHaveBeenCalledExactlyOnceWith("v2", 3);
     expect(Object.fromEntries(asked()[0].searchParams)).toEqual({ status: "deployed", resource_id: "agent-1" });
   });
 
+  it("opens a change once from any part of its row, and not while text is selected", async () => {
+    network.mockResolvedValue(page([row("p1")]));
+    const onSelect = vi.fn();
+    renderWithProviders(<ChangeList admin={false} userId="alex" onSelect={onSelect} />);
+    const user = userEvent.setup();
+    const state = await screen.findByRole("cell", { name: "Waiting for review" });
+
+    await user.click(state);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith("p1", null);
+    await user.click(screen.getByText("Invoice reader"));
+    expect(onSelect).toHaveBeenCalledTimes(2);
+
+    vi.spyOn(window, "getSelection").mockReturnValue({ isCollapsed: false } as Selection);
+    fireEvent.click(state);
+    expect(onSelect).toHaveBeenCalledTimes(2);
+  });
+
   it("adds the next page under the first", async () => {
     network.mockResolvedValueOnce(page([row("p1")], "after-p1")).mockResolvedValueOnce(page([row("p2")]));
-    renderWithProviders(<ChangeList admin={false} userId="alex" onSelect={vi.fn()} />);
+    const onSelect = vi.fn();
+    renderWithProviders(<ChangeList admin={false} userId="alex" onSelect={onSelect} />);
 
     await userEvent.setup().click(await screen.findByRole("button", { name: "Show more" }));
 
     expect(await screen.findAllByRole("button", { name: /Invoice reader/ })).toHaveLength(2);
     expect(asked()[1].searchParams.get("cursor")).toBe("after-p1");
     expect(screen.queryByRole("button", { name: "Show more" })).not.toBeInTheDocument();
+    expect(onSelect).not.toHaveBeenCalled();
   });
 
   it("says when there is nothing", async () => {

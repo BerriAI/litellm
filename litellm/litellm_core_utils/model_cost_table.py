@@ -9,6 +9,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Hashable, Mapping
 from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -323,8 +324,9 @@ class VersionCached(Generic[P, R]):
     """Decorates ``function`` with a ``maxsize`` ``lru_cache`` keyed on the ``litellm.model_cost`` version each call
     read, and exposes that cache's ``cache_clear`` and ``cache_info``. A result ``function`` wraps in ``FailedLookup`` is returned
     unwrapped and kept for ``FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS`` after the call that failed returned, or until
-    an ``AnsweredLate`` lookup is answered. ``rows_read`` fingerprints the table rows a result was built from, and a
-    cached result whose rows no longer match was edited in place, so this cache's results are rebuilt."""
+    an ``AnsweredLate`` lookup is answered. ``row_key`` names the table row a result was built from, read once when
+    the result is built, and a cached result whose row was edited in place since has this cache's results rebuilt.
+    ``refreshed_every`` keeps a result for at most that many seconds, for results that also read a server."""
 
     __slots__ = ("_call", "cache_clear", "cache_info")
 
@@ -332,7 +334,8 @@ class VersionCached(Generic[P, R]):
         self,
         function: Callable[P, R | FailedLookup[R]],
         maxsize: int = DEFAULT_MAX_LRU_CACHE_SIZE,
-        rows_read: Callable[[R], Hashable] | None = None,
+        row_key: Callable[[R], str] | None = None,
+        refreshed_every: float | None = None,
     ) -> None:
         clears: Final = _Writes()
 
@@ -342,24 +345,28 @@ class VersionCached(Generic[P, R]):
                 self.value: Final = value
 
         def at(
-            _generation: int,
+            _generation: tuple[int, int],
             _version: ModelCostVersion,
             *args: P.args,
             **kwargs: P.kwargs,  # kwargs-ok: forwards a ParamSpec unchanged
-        ) -> tuple[R, Hashable]:
+        ) -> tuple[R, tuple[str, int] | None]:
             result: Final = function(*args, **kwargs)
             if isinstance(result, FailedLookup):
                 raise Failed(result.value)
-            return result, rows_read(result) if rows_read is not None else None
+            if row_key is None:
+                return result, None
+            key: Final = row_key(result)
+            return result, (key, row_fingerprint(key))
 
         lasting: Final = lru_cache(maxsize=maxsize)(at)
         failures: Final = OrderedDict[Hashable, _Failure[R]]()
 
         def call(*args: P.args, **kwargs: P.kwargs) -> R:  # kwargs-ok: forwards a ParamSpec unchanged
             version: Final = model_cost_version()
-            generation: Final = clears.count
+            period: Final = int(time.monotonic() // refreshed_every) if refreshed_every else 0
+            generation: Final = (clears.count, period)
             late_answers: Final = _LATE_ANSWERS.count
-            key: Final = (generation, version, args, tuple(sorted(kwargs.items())))
+            key: Final = (clears.count, version, args, tuple(sorted(kwargs.items())))
             recent: Final = failures.get(key)
             if (
                 recent is not None
@@ -369,10 +376,10 @@ class VersionCached(Generic[P, R]):
                 return recent.value
             try:
                 result, read = lasting(generation, version, *args, **kwargs)
-                if rows_read is None or rows_read(result) == read:
+                if read is None or row_fingerprint(read[0]) == read[1]:
                     return result
                 clears.record()
-                return lasting(clears.count, version, *args, **kwargs)[0]
+                return lasting((clears.count, period), version, *args, **kwargs)[0]
             except Failed as failed:
                 failures.pop(key, None)
                 failures[key] = _Failure(failed.value, time.monotonic(), late_answers)
@@ -404,10 +411,9 @@ class Landing:
 def row_fingerprint(key: str) -> int:
     """Changes when the ``litellm.model_cost`` row at ``key`` is edited in place."""
     row: Final = published().get(key)
-    try:
+    with suppress(Exception):
         return hash(pickle.dumps(row, pickle.HIGHEST_PROTOCOL))
-    except (pickle.PicklingError, TypeError, AttributeError):
-        return hash(repr(row))
+    return hash(repr(row))
 
 
 def published() -> dict[str, object]:
