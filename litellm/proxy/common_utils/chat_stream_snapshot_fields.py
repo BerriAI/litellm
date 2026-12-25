@@ -33,6 +33,8 @@ class _ChoiceStep:
 def send_snapshots_on_finish(
     unsent: UnsentSnapshots, chunk: ModelResponseStream
 ) -> tuple[UnsentSnapshots, ModelResponseStream]:
+    if not unsent.by_choice and not any(map(_carries_a_resent_field, chunk.choices)):
+        return unsent, chunk
     steps: Final = tuple(_step(unsent.by_choice.get(choice.index, _NOTHING_HELD), choice) for choice in chunk.choices)
     if all(step.choice is choice for step, choice in zip(steps, chunk.choices, strict=True)):
         return unsent, chunk
@@ -41,6 +43,11 @@ def send_snapshots_on_finish(
         UnsentSnapshots(MappingProxyType({index: held for index, held in held_by_choice.items() if held})),
         chunk.model_copy(update={"choices": [step.choice for step in steps]}),
     )
+
+
+def _carries_a_resent_field(choice: StreamingChoices) -> bool:
+    fields: Final = choice.delta.provider_specific_fields
+    return bool(fields) and not PROVIDER_FIELDS_RESENT_WHOLE.isdisjoint(fields)
 
 
 def _step(held: Mapping[str, object], choice: StreamingChoices) -> _ChoiceStep:
