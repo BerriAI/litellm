@@ -131,20 +131,24 @@ def pass_through_serving_entries(
     return tuple(endpoint for endpoint in entries if pass_through_entry_serves(endpoint, route, as_get))
 
 
-def _forwarding_entry_enforces_auth(route: str, request: Request) -> bool:
+def _forwarded_by_a_closed_or_broader_entry(route: str, request: Request) -> bool:
+    """The handler forwards with the first registered entry for the path, which may be a broader include_subpath
+    entry whose own auth setting, missing included, the open entries at this exact path cannot speak for."""
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
 
     method: Final[object] = request.scope.get("method")
     forwarding: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
         route=route, method=method if isinstance(method, str) else None
     )
-    return forwarding is not None and forwarding.get("auth") is True
+    return forwarding is not None and (forwarding.get("auth") is True or forwarding.get("type") != "exact")
 
 
 def pass_through_request_is_open(
     endpoints: Sequence[object], route: str, request: Request, *, default_auth: bool
 ) -> bool:
-    if not request_dispatched_to_pass_through_endpoint(request) or _forwarding_entry_enforces_auth(route, request):
+    if not request_dispatched_to_pass_through_endpoint(request) or _forwarded_by_a_closed_or_broader_entry(
+        route, request
+    ):
         return False
     serving: Final = pass_through_serving_entries(endpoints, route, request)
     return bool(serving) and not any(pass_through_auth_enabled(endpoint, default=default_auth) for endpoint in serving)

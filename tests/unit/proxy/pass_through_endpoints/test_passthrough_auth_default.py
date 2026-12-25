@@ -715,14 +715,30 @@ _PROTECTED_PARENT: Final = {
     "include_subpath": True,
     "auth": True,
 }
+_PARENT_WITHOUT_AUTH: Final = {
+    "id": "nested-protected",
+    "path": "/nested",
+    "target": _PROTECTED_UPSTREAM,
+    "include_subpath": True,
+}
 _OPEN_CHILD: Final = {"id": "nested-open", "path": "/nested/inner", "target": _OPEN_UPSTREAM, "auth": False}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("entries", "status", "open_target_called"),
-    [([_PROTECTED_PARENT, _OPEN_CHILD], 401, False), ([_OPEN_CHILD, _PROTECTED_PARENT], 200, True)],
-    ids=["protected-registered-first", "open-registered-first"],
+    [
+        ([_PROTECTED_PARENT, _OPEN_CHILD], 401, False),
+        ([_PARENT_WITHOUT_AUTH, _OPEN_CHILD], 401, False),
+        ([_OPEN_CHILD, _PROTECTED_PARENT], 200, True),
+        ([_OPEN_CHILD, _PARENT_WITHOUT_AUTH], 200, True),
+    ],
+    ids=[
+        "auth-true-parent-first",
+        "parent-without-auth-first",
+        "open-child-before-auth-true-parent",
+        "open-child-before-parent-without-auth",
+    ],
 )
 async def test_an_open_entry_never_opens_the_protected_entry_that_forwards_its_path(
     monkeypatch: pytest.MonkeyPatch,
@@ -750,3 +766,38 @@ async def test_an_open_entry_never_opens_the_protected_entry_that_forwards_its_p
     assert response.status_code == status, response.text
     assert not protected.called
     assert open_target.called is open_target_called
+
+
+@pytest.mark.asyncio
+async def test_an_open_entry_at_a_builtin_websocket_path_does_not_open_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    from starlette.websockets import WebSocket
+
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_websocket_for_model
+
+    entry: Final = {"id": _ENDPOINT_ID, "path": "/v1/realtime", "target": _UPSTREAM, "auth": False}
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _MASTER_KEY_STUB)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": [entry]})
+
+    async def receive() -> dict[str, str]:
+        return {"type": "websocket.connect"}
+
+    async def send(message: object) -> None:
+        return None
+
+    websocket: Final = WebSocket(
+        {
+            "type": "websocket",
+            "path": "/v1/realtime",
+            "scheme": "ws",
+            "server": ("localhost", 4000),
+            "query_string": b"model=gpt-realtime",
+            "headers": [(b"authorization", b"Bearer not-a-proxy-key")],
+        },
+        receive=receive,
+        send=send,
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await user_api_key_auth_websocket_for_model(websocket, "gpt-realtime", close_on_auth_error=False)
+
+    assert raised.value.code == "401"
