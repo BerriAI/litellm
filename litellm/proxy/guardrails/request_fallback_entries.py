@@ -86,6 +86,7 @@ _GUARDRAIL_LOG_KEYS: Final = ("standard_logging_guardrail_information", PRE_CALL
 _TEMPLATE_FIELDS: Final = frozenset(
     {"prompt_id", "prompt_variables", "prompt_label", "prompt_version", "prompt_environment"}
 )
+_RENDER_KEEPS_ENTRY_FIELDS: Final = _TEMPLATE_FIELDS | {"model"}
 MAX_SCANNED_FALLBACK_ENTRIES: Final = 25
 _SNAPSHOT: Final = TypeAdapter(dict[str, object])
 
@@ -458,7 +459,7 @@ async def _rendered_entry(
     rendered: Final = {
         key: value
         for key, value in render_input.items()
-        if _overlaid(key) and key not in _TEMPLATE_FIELDS and (key not in before or value != before[key])
+        if _overlaid(key) and key not in _RENDER_KEEPS_ENTRY_FIELDS and (key not in before or value != before[key])
     }
     return {**kept, **rendered}
 

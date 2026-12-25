@@ -282,6 +282,23 @@ class TestRedaction:
         sessions = {call.kwargs["headers"]["X-Session-ID"] for call in mock.call_args_list}
         assert len(sessions) == 1
 
+    @pytest.mark.asyncio
+    async def test_a_fallbacks_entry_scan_of_the_same_request_redacts_into_its_vault(self):
+        """An entry scan hands the guardrail a copy of the request's own metadata, and its text must land in the
+        vault the reply is restored from, whichever of the primary or the entry answers."""
+        guardrail = _guardrail()
+        mock = _mock_post(guardrail, {"texts": ["[EMAIL_1]"]}, {"texts": ["[EMAIL_2]"]})
+        data = {"messages": [{"role": "user", "content": "a@b.com"}]}
+        await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+        entry_scan = {
+            "messages": [{"role": "user", "content": "c@d.com"}],
+            "litellm_metadata": dict(data["litellm_metadata"]),
+        }
+        await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=entry_scan, call_type="completion")
+
+        sessions = [call.kwargs["headers"]["X-Session-ID"] for call in mock.call_args_list]
+        assert sessions == [guardrail._session_id(data)] * 2
+
 
 class TestRequestCoverage:
     """Every request shape that carries caller text must be redacted.

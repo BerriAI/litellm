@@ -282,12 +282,16 @@ class LLMShieldProxyGuardrail(CustomGuardrail):
 
     @staticmethod
     def _mint_session_id(data: MutableRequest) -> str:
-        """Mints a vault id for this request, overwriting anything already there.
+        """Mints a vault id for this request, or reuses the one this process already minted for it.
 
         Redaction and restoration both happen inside one request/response pair, so
-        a fresh id per request is all that is needed, and it is what keeps one
-        caller from reaching another caller's vault.
+        one id per request is all that is needed, and it is what keeps one caller
+        from reaching another caller's vault. A request's fallbacks entries are
+        redacted into the same vault, so whichever of them answers is restored.
         """
+        existing: Final = LLMShieldProxyGuardrail._minted_session_id(data)
+        if existing is not None:
+            return existing
         session_id: Final = f"{_VAULT_PREFIX}-{uuid.uuid4().hex}"
         metadata: Final = data.setdefault("litellm_metadata", {})
         if isinstance(metadata, dict):

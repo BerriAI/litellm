@@ -1331,3 +1331,37 @@ async def test_a_blocked_word_in_a_fallbacks_entrys_prompt_variables_refuses_the
             call_type="acompletion",
         )
     assert refused.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_rendering_a_fallbacks_entrys_template_keeps_the_entrys_own_model(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="topic_prompt",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="topic_prompt",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\nmodel: openai/some-other-model\n---\nUser: Tell me about {{topic}}",
+            ),
+        )
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    data: Final = {
+        **_request_with_fallback_entry("unused"),
+        "fallbacks": [{"model": "backup-chat", "prompt_id": "topic_prompt", "prompt_variables": {"topic": "kiwi"}}],
+    }
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(), data=data, call_type="acompletion"
+    )
+    (entry,) = out["fallbacks"]
+    assert entry["model"] == "backup-chat"
+    assert entry["messages"][0]["content"] == "Tell me about kiwi"
