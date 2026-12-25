@@ -1138,6 +1138,45 @@ class TestModelManagementAuthChecks:
             assert exc_info.value.param == "access_groups"
             mock_update.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("requested", [["a", "b"], ["b"], []])
+    async def test_patch_model_lets_a_team_admin_keep_or_remove_access_groups(self, requested: list[str]):
+        from litellm.proxy.management_endpoints.model_management_endpoints import (
+            patch_model,
+        )
+
+        model_id = "access-group-keep-test"
+        db_model = Deployment(
+            model_name="team-model",
+            litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano"),
+            model_info={"id": model_id, "team_id": "test_team", "access_groups": ["a", "b"]},
+        )
+        with (
+            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.llm_router", MagicMock()),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch(  # test-quality-ok: stubs the DB row fetch; only the access group check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.get_db_model",
+                new=AsyncMock(return_value=db_model),
+            ),
+            patch(  # test-quality-ok: prior auth check needs a live DB; only the access group check is under test
+                "litellm.proxy.management_endpoints.model_management_endpoints.ModelManagementAuthChecks.can_user_make_model_call",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(  # test-quality-ok: the DB write is the boundary; reaching it means the check let the request through
+                "litellm.proxy.management_endpoints.model_management_endpoints._update_team_model_in_db",
+                new=AsyncMock(side_effect=RuntimeError("reached the model write")),
+            ) as mock_update,
+        ):
+            with pytest.raises(Exception, match="reached the model write"):
+                await patch_model(
+                    model_id=model_id,
+                    patch_data=updateDeployment(model_info=ModelInfo(id=model_id, access_groups=requested)),
+                    user_api_key_dict=self.team_admin_user,
+                )
+            mock_update.assert_awaited_once()
+
     def test_can_user_attach_credential_internal_user_fails(self):
         with pytest.raises(Exception, match="Only a proxy admin can attach a stored credential") as exc_info:
             ModelManagementAuthChecks.can_user_attach_credential(
