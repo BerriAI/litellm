@@ -9509,6 +9509,39 @@ async def test_bedrock_native_count_tokens_counts_the_aws_sdks_own_request_on_th
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_body",
+    (
+        {"input": _AWS_SDK_CONVERSE_INPUT},
+        {"model": _BEDROCK_COUNT_ALIAS, "messages": [{"role": "user", "content": "hi"}]},
+    ),
+    ids=("aws-sdk-body", "anthropic-body"),
+)
+async def test_bedrock_native_count_tokens_refuses_a_model_group_no_bedrock_deployment_serves(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    request_body: dict[str, object],
+) -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(200, json={"inputTokens": 12}),
+            Response(),
+            request_body=request_body,
+            model_list=(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS, "anthropic/claude-sonnet-4-6", {"id": "anthropic-api-deployment"}
+                ),
+            ),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert len(respx_mock.calls) == 0
+
+
+@pytest.mark.asyncio
 async def test_bedrock_native_count_tokens_answers_an_aws_sdk_request_with_bedrocks_own_error(
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,

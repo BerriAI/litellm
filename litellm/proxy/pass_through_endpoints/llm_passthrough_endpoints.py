@@ -1947,6 +1947,25 @@ async def handle_bedrock_count_tokens(
     )
 
 
+_BEDROCK_COUNT_TOKENS_PROVIDERS: Final = frozenset((LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value))
+
+
+def _is_bedrock_count_tokens_deployment(litellm_params: Mapping[str, object]) -> bool:
+    model: Final = litellm_params.get("model")
+    custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
+    if not isinstance(model, str):
+        return False
+    try:
+        return (
+            resolve_model_and_provider_for_metadata(
+                model, custom_llm_provider if isinstance(custom_llm_provider, str) else None
+            )[1]
+            in _BEDROCK_COUNT_TOKENS_PROVIDERS
+        )
+    except litellm.BadRequestError:
+        return False
+
+
 def is_bedrock_native_count_tokens_body(request_body: Mapping[str, object]) -> bool:
     return isinstance(request_body.get("input"), dict)
 
@@ -2014,6 +2033,17 @@ async def _bedrock_count_tokens(
                 model,
             )
         model_litellm_params: Final = as_str_mapping(None if deployment is None else deployment.get("litellm_params"))
+        if model_litellm_params is not None and not _is_bedrock_count_tokens_deployment(model_litellm_params):
+            raise rejected_token_count(
+                HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": f"{model} is not served by a Bedrock deployment, so Bedrock cannot count its tokens"
+                    },
+                ),
+                litellm_call_id,
+                model,
+            )
         deployment_model: Final = None if model_litellm_params is None else model_litellm_params.get("model")
         resolved_model: Final = deployment_model if isinstance(deployment_model, str) else model
         # Copy all litellm_params - BaseAWSLLM will handle AWS credential discovery
