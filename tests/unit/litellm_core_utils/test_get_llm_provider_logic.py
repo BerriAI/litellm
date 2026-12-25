@@ -934,6 +934,7 @@ def test_metadata_callers_never_log_in_for_a_declared_chatgpt_deployment(
         ("https://api.perplexity.ai", "PERPLEXITYAI_API_KEY", "perplexity"),
         ("https://api.deepinfra.com/v1/openai", "DEEPINFRA_API_KEY", "deepinfra"),
         ("https://api.mistral.ai/v1", "MISTRAL_API_KEY", "mistral"),
+        ("https://api.tokenfactory.nebius.com/v1", "NEBIUS_API_KEY", "nebius"),
     ],
 )
 @pytest.mark.parametrize(("caller_key", "expected_key"), [("caller-key", "caller-key"), (None, "env-key")])
