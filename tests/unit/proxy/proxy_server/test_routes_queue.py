@@ -797,21 +797,32 @@ class _QueueBilledTokensLogger(CustomLogger):
 
 
 @pytest.mark.parametrize(
-    ("stream_options", "client_reads_usage"),
-    [(None, False), ({"include_usage": False}, False), ({"include_usage": True}, True)],
+    ("deployment_stream_options", "stream_options", "client_reads_usage"),
+    [
+        (None, None, False),
+        (None, {"include_usage": False}, False),
+        (None, {"include_usage": True}, True),
+        ({"include_usage": True}, None, True),
+    ],
 )
 async def test_a_queued_stream_bills_the_usage_the_provider_reported(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
+    deployment_stream_options: Mapping[str, bool] | None,
     stream_options: Mapping[str, bool] | None,
     client_reads_usage: bool,
 ) -> None:
     respx_mock.post(f"{_PROVIDER_API_BASE}/chat/completions").mock(side_effect=_provider_stream)
+    provider_params: Final = {"model": "openai/gpt-4o", "api_base": _PROVIDER_API_BASE, "api_key": "queue-key"}
     router: Final = Router(
         model_list=[
             {
                 "model_name": "gpt-4",
-                "litellm_params": {"model": "openai/gpt-4o", "api_base": _PROVIDER_API_BASE, "api_key": "queue-key"},
+                "litellm_params": (
+                    {**provider_params, "stream_options": dict(deployment_stream_options)}
+                    if deployment_stream_options is not None
+                    else provider_params
+                ),
             }
         ]
     )

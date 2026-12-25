@@ -21747,16 +21747,7 @@ async def async_queue_request(
             raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
         router: Final = llm_router
 
-        data.update(
-            stream_usage_tracking_updates(
-                data=data,
-                general_settings=general_settings_view(),
-                route_type="acompletion",
-                supports_stream_options=lambda: model_deployments_support_stream_options(
-                    model=data.get("model"), llm_router=router, team_id=user_api_key_dict.team_id
-                ),
-            )
-        )
+        data.update(_queued_stream_usage_updates(data, router, user_api_key_dict.team_id))
         data.update(
             router.health().priority_header_fields(
                 model=request_body["model"], kwargs=data, header=request.headers.get(SCHEDULER_PRIORITY_HEADER)
@@ -21813,6 +21804,28 @@ async def async_queue_request(
         if failure is e:
             raise
         raise failure from e
+
+
+def _queued_stream_usage_updates(
+    data: Mapping[str, object], router: Router, team_id: str | None
+) -> Mapping[str, object]:
+    model: Final = data.get("model")
+    deployments_request_usage: Final = (
+        data.get("stream") is True
+        and "stream_options" not in data
+        and isinstance(model, str)
+        and RoutingContext(router).deployments_request_stream_usage(model, team_id)
+    )
+    if deployments_request_usage:
+        return MappingProxyType({})
+    return stream_usage_tracking_updates(
+        data=data,
+        general_settings=general_settings_view(),
+        route_type="acompletion",
+        supports_stream_options=lambda: model_deployments_support_stream_options(
+            model=model, llm_router=router, team_id=team_id
+        ),
+    )
 
 
 def _queued_call_failure(e: Exception) -> ProxyException:

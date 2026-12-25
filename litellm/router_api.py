@@ -45,6 +45,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, overload
 
 from litellm.litellm_core_utils.attribute_shapes import require_attributes
 from litellm.router_config import detached
+from litellm.router_utils.stream_usage_injection import configured_params_request_stream_usage
 
 if TYPE_CHECKING:
     from functools import _lru_cache_wrapper
@@ -1857,6 +1858,15 @@ class RoutingContext:
         """The router's ``default_litellm_params`` that are set (a None value is no default)."""
         configured: Final = self.settings().default_litellm_params
         return {key: value for key, value in (configured or {}).items() if value is not None}
+
+    def deployments_request_stream_usage(self, model_name: str, team_id: str | None) -> bool:
+        """Whether every deployment of the group asks its provider for stream usage through its own config."""
+        deployments: Final = self.registry().deployments(model_name, team_id=team_id) or ()
+        defaults: Final = self.default_litellm_params()
+        return bool(deployments) and all(
+            configured_params_request_stream_usage((deployment["litellm_params"], defaults))
+            for deployment in deployments
+        )
 
     def settings(self) -> RouterSettings:
         return self._router.settings()

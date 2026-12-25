@@ -6,6 +6,10 @@ def router_config_requests_stream_usage(
 ) -> bool:
     if request_kwargs.get("stream") is not True or "stream_options" in request_kwargs:
         return False
+    return configured_params_request_stream_usage(configured_params)
+
+
+def configured_params_request_stream_usage(configured_params: Sequence[Mapping[str, object]]) -> bool:
     return any(_includes_usage(params.get("stream_options")) for params in configured_params)
 
 
