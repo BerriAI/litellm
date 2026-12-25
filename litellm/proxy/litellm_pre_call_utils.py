@@ -719,7 +719,6 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     "_pipeline_managed_guardrails",
     "client_disconnected",
     "error_information",
-    "status",
     "_failover_excluded_ids",
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     "_agentic_loop_depth",
@@ -728,8 +727,15 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
 )
 
 
+_PROXY_BUCKET_CONTROL_FIELDS: Final = frozenset({"status"})
+
+
 def _is_proxy_owned_metadata_key(key: str) -> bool:
     return key.startswith("user_api_key_") or key in _UNTRUSTED_METADATA_CONTROL_FIELDS
+
+
+def _is_caller_copy_of_proxy_key(key: str, proxy_bucket: bool) -> bool:
+    return _is_proxy_owned_metadata_key(key) or (proxy_bucket and key in _PROXY_BUCKET_CONTROL_FIELDS)
 
 
 UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS: Final = frozenset(
@@ -3008,7 +3014,7 @@ class LiteLLMProxyRequestSetup:
         return {
             key: field
             for key, field in _REQUEST_FIELDS.validate_python(value).items()
-            if not _is_proxy_owned_metadata_key(key)
+            if not _is_caller_copy_of_proxy_key(key, proxy_bucket=True)
         }
 
     @staticmethod
@@ -4015,7 +4021,8 @@ async def add_litellm_data_to_request(
                 _user_meta.get("headers"),
                 allow_client_message_redaction_opt_out=(_allow_client_message_redaction_opt_out),
             )
-            for _k in [k for k in _user_meta if isinstance(k, str) and _is_proxy_owned_metadata_key(k)]:
+            _proxy_bucket = _meta_key in (_metadata_variable_name, "litellm_metadata")
+            for _k in [k for k in _user_meta if isinstance(k, str) and _is_caller_copy_of_proxy_key(k, _proxy_bucket)]:
                 _user_meta.pop(_k, None)
 
     data[_metadata_variable_name]["used_client_oauth_token"] = used_client_oauth_token
