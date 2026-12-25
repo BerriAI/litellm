@@ -122,8 +122,9 @@ def _event_from_sse_data(line: str) -> BaseModel | None:
     payload: Final = _EVENT_PAYLOAD.validate_python(json.loads(data))
     error: Final = payload.get("error")
     if error is not None or payload.get("type") == "error":
+        provider_error: Final = payload if error is None else error
         raise OpenAIError(
-            status_code=_error_event_status(error), message=json.dumps(payload if error is None else error)
+            status_code=_error_event_status(error), message=json.dumps(provider_error), body=provider_error
         )
     event_type: Final = payload.get("type")
     known_event: Final = _KNOWN_EVENTS.get(event_type) if isinstance(event_type, str) else None

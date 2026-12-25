@@ -299,6 +299,55 @@ def test_azure_ai_moderation_blocked_image_generation_is_a_content_policy_violat
     assert caught.value.llm_provider == "azure_ai"
 
 
+# Rejection shapes from Microsoft's image generation guide (Troubleshooting, API call rejection), read 2026-12-24,
+# and from Azure OpenAI content filter replies
+_AZURE_IMAGE_REJECTIONS: Final = {
+    "content_filter_code": {
+        "error": {"code": "contentFilter", "message": "Your task failed as a result of our safety system."}
+    },
+    "filtered_output": {
+        "error": {"code": "contentFilter", "message": "Generated image was filtered as a result of our safety system."}
+    },
+    "content_policy_violation": {
+        "error": {
+            "code": "content_policy_violation",
+            "inner_error": {"code": "ResponsibleAIPolicyViolation"},
+            "message": "Your request was rejected as a result of our safety system.",
+        }
+    },
+    "content_filter_inner_error": {
+        "error": {
+            "code": "content_filter",
+            "message": "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
+            "innererror": {"code": "ResponsibleAIPolicyViolation"},
+        }
+    },
+    "moderation_blocked": _AZURE_MODERATION_BLOCKED_BODY,
+    "invalid_size": {"error": {"code": "invalid_value", "message": "Invalid size.", "type": "invalid_request_error"}},
+}
+
+
+def _image_generation_error(provider_upstream: respx.MockRouter, model: str, api_base: str, body: object) -> type:
+    provider_upstream.route().mock(return_value=httpx.Response(400, json=body))
+    with pytest.raises(litellm.BadRequestError) as caught:
+        asyncio.run(
+            litellm.aimage_generation(
+                model=model, prompt="a cat", api_base=api_base, api_key="test-key", api_version=_AZURE_API_VERSION
+            )
+        )
+    return type(caught.value)
+
+
+@pytest.mark.parametrize("rejection", list(_AZURE_IMAGE_REJECTIONS))
+def test_azure_ai_image_rejection_maps_to_the_same_error_class_as_azure(
+    rejection: str, provider_upstream: respx.MockRouter
+) -> None:
+    body: Final = _AZURE_IMAGE_REJECTIONS[rejection]
+    azure_class: Final = _image_generation_error(provider_upstream, "azure/gpt-image-2", _AZURE_API_BASE, body)
+    azure_ai_class: Final = _image_generation_error(provider_upstream, "azure_ai/gpt-image-2", _AZURE_AI_API_BASE, body)
+    assert azure_ai_class is azure_class
+
+
 def test_azure_image_rejection_with_content_filter_details_keeps_them_when_it_is_also_moderation_blocked() -> None:
     upstream_error: Final = {
         **_AZURE_MODERATION_BLOCKED_BODY["error"],

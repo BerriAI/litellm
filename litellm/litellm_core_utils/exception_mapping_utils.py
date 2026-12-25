@@ -363,7 +363,18 @@ def _image_moderation_blocked(
     if getattr(original_exception, "status_code", None) != 400:
         return False
     error: Final = _openai_error_object(original_exception) or _reply_error_object(response)
-    return error is not None and error.get("code") == "moderation_blocked"
+    if error is None:
+        return False
+    return error.get("code") == "moderation_blocked" or (
+        custom_llm_provider == "azure_ai" and _azure_content_filter_block(error)
+    )
+
+
+def _azure_content_filter_block(error: Mapping[str, object]) -> bool:
+    message: Final = error.get("message")
+    return _azure_error_code(error) == "content_policy_violation" or (
+        isinstance(message, str) and ExceptionCheckers.is_azure_content_policy_violation_error(message)
+    )
 
 
 def _litellm_proxy_response(

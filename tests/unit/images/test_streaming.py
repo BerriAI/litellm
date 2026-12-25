@@ -15,6 +15,7 @@ from pydantic import BaseModel
 import litellm
 from litellm.images.streaming import AsyncImageStream, ImageStream
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
 from litellm.redis.stores.router_pod_sessions import PodAttemptLease, PodReservation, RouterPodSessionStore
 from litellm.types.utils import ImageResponse
 
@@ -438,6 +439,41 @@ async def test_a_request_error_event_raises_the_same_error_class_as_the_unstream
     assert raised.value.status_code == 400
     assert status == "failure" and type(exception) is expected
     assert await outcomes.has_no_more()
+
+
+async def _blocked_error(kind: str, stream: bool) -> BaseException:
+    with pytest.raises(litellm.ContentPolicyViolationError) as raised:
+        await _events(await _settled(_call(kind, True, **({"stream": True} if stream else {}))))
+    return raised.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_blocked_stream_carries_the_same_provider_error_fields_as_the_unstreamed_block(
+    respx_mock: respx.MockRouter, kind: str
+) -> None:
+    error: Final = {
+        "type": "image_generation_user_error",
+        "code": "moderation_blocked",
+        "message": "Your request was rejected by the safety system.",
+        "param": None,
+    }
+    frame: Final = json.dumps({"type": "error", "error": error, "sequence_number": 0})
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if b'"stream":true' in request.content.replace(b" ", b"") or b'name="stream"\r\n\r\ntrue' in request.content:
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=f"event: error\ndata: {frame}\n\n".encode()
+            )
+        return httpx.Response(400, json={"error": error})
+
+    respx_mock.post(ROUTES[kind].url).mock(side_effect=answer)
+
+    unstreamed: Final = await _blocked_error(kind, stream=False)
+    streamed: Final = await _blocked_error(kind, stream=True)
+
+    assert relayed_provider_specific_fields(unstreamed) == {"code": "moderation_blocked"}
+    assert relayed_provider_specific_fields(streamed) == relayed_provider_specific_fields(unstreamed)
 
 
 @pytest.mark.asyncio
