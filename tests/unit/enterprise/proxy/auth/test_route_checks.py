@@ -306,6 +306,18 @@ class TestEnterpriseRouteChecksMcpManagement:
             )
 
 
+@patch("litellm.proxy.proxy_server.premium_user", True)
+class TestEnterpriseRouteChecksQueuedInference:
+    def test_queue_chat_completions_blocked_when_llm_api_disabled(self):
+        with patch.dict(os.environ, {"DISABLE_LLM_API_ENDPOINTS": "true"}, clear=False):
+            os.environ.pop("DISABLE_ADMIN_ENDPOINTS", None)
+            with pytest.raises(HTTPException) as exc_info:
+                EnterpriseRouteChecks.should_call_route("/queue/chat/completions")
+
+        assert exc_info.value.status_code == 403
+        assert exc_info.value.detail == "LLM API routes are disabled for this instance."
+
+
 class TestEnterpriseRouteChecksErrorMessages:
     """Test that error messages correctly identify which feature requires Enterprise license"""
 

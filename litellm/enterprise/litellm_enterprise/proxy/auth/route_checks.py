@@ -63,7 +63,7 @@ class EnterpriseRouteChecks:
                 detail="Management routes are disabled for this instance.",
             )
         elif (
-            RouteChecks.is_llm_api_route(route=route)
+            RouteChecks.runs_inference_checks(route=route)
             and route not in EnterpriseRouteChecks.LLM_API_EXEMPT_ROUTES
             and EnterpriseRouteChecks.is_llm_api_route_disabled()
         ):
