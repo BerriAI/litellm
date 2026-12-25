@@ -3,9 +3,9 @@ import base64
 import os
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Final, TypeAlias
+from typing import Final, Protocol, TypeAlias, runtime_checkable
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -19,8 +19,13 @@ from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.secret_managers.get_azure_ad_token_provider import (
     get_azure_ad_token_provider,
 )
-from litellm.secret_managers.secret_manager_handler import get_secret_from_manager
+from litellm.secret_managers.secret_manager_handler import (
+    async_get_secret_from_manager,
+    get_secret_from_manager,
+    resolve_secret_manager_type,
+)
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 oidc_cache: Final = DualCache()
 
@@ -165,6 +170,127 @@ def get_secret_str(
         return None
 
     return value
+
+
+def _resolve_secret_manager_request(
+    secret_name: str,
+    *,
+    skip_unlisted_kms: bool = False,
+) -> tuple[object, str, KeyManagementSettings | None] | None:
+    key_management_system: Final = configured_key_management_system()
+    key_management_settings: Final = configured_key_management_settings()
+    client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
+    configured_manager: Final = (key_management_system or KeyManagementSystem.LOCAL).value
+    key_manager: Final = resolve_secret_manager_type(client, configured_manager)
+    if key_management_settings is not None and key_management_settings.hosted_keys is not None:
+        if secret_name not in key_management_settings.hosted_keys:
+            local_manager: Final = resolve_secret_manager_type(client, KeyManagementSystem.LOCAL.value)
+            return client, local_manager, key_management_settings
+    elif skip_unlisted_kms and key_manager in (
+        KeyManagementSystem.AWS_KMS.value,
+        KeyManagementSystem.GOOGLE_KMS.value,
+    ):
+        return None
+    return client, key_manager, key_management_settings
+
+
+def _read_secret_from_manager(
+    secret_name: str,
+    fallback_env: Mapping[str, str],
+    *,
+    skip_unlisted_kms: bool = False,
+) -> str | None:
+    try:
+        resolved: Final = _resolve_secret_manager_request(secret_name, skip_unlisted_kms=skip_unlisted_kms)
+        if resolved is None:
+            return fallback_env.get(secret_name)
+        client, key_manager, key_management_settings = resolved
+        if key_manager == KeyManagementSystem.LOCAL.value:
+            return fallback_env.get(secret_name)
+        return get_secret_from_manager(
+            client=client,
+            key_manager=key_manager,
+            secret_name=secret_name,
+            key_management_settings=key_management_settings,
+        )
+    except Exception as e:
+        verbose_logger.error(
+            "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
+            secret_name,
+            e,
+            traceback.format_exc(),
+        )
+        return fallback_env.get(secret_name)
+
+
+def get_secret_str_with_env_fallback(
+    secret_name: str,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve a string secret from the configured secret manager first, then ``env``.
+
+    A ``None`` or empty return from the secret manager (for example AWS Secrets Manager
+    returning ``None`` on a missing secret) or a manager lookup error falls back to ``env``
+    without mutating ``os.environ``.
+    """
+    env_key: Final = secret_name.removeprefix("os.environ/")
+    env_map: Final = os.environ if env is None else env
+    if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
+        secret: Final = _read_secret_from_manager(
+            secret_name=env_key,
+            fallback_env=env_map,
+            skip_unlisted_kms=True,
+        )
+        if isinstance(secret, str) and secret:
+            return secret
+    return env_map.get(env_key)
+
+
+async def _async_read_secret_from_manager(
+    secret_name: str,
+    fallback_env: Mapping[str, str],
+    *,
+    skip_unlisted_kms: bool = False,
+) -> str | None:
+    try:
+        resolved: Final = _resolve_secret_manager_request(secret_name, skip_unlisted_kms=skip_unlisted_kms)
+        if resolved is None:
+            return fallback_env.get(secret_name)
+        client, key_manager, key_management_settings = resolved
+        if key_manager == KeyManagementSystem.LOCAL.value:
+            return fallback_env.get(secret_name)
+        return await async_get_secret_from_manager(
+            client=client,
+            key_manager=key_manager,
+            secret_name=secret_name,
+            key_management_settings=key_management_settings,
+        )
+    except Exception as e:  # noqa: BLE001  # mirrors _read_secret_from_manager fallback on any manager failure
+        verbose_logger.error(
+            "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
+            secret_name,
+            e,
+            traceback.format_exc(),
+        )
+        return fallback_env.get(secret_name)
+
+
+async def async_get_secret_str_with_env_fallback(
+    secret_name: str,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Async counterpart to ``get_secret_str_with_env_fallback`` using async secret manager reads."""
+    env_key: Final = secret_name.removeprefix("os.environ/")
+    env_map: Final = os.environ if env is None else env
+    if secret_manager_would_be_consulted(env_key) and litellm.secret_manager_client is not None:
+        secret: Final = await _async_read_secret_from_manager(
+            secret_name=env_key,
+            fallback_env=env_map,
+            skip_unlisted_kms=True,
+        )
+        if isinstance(secret, str) and secret:
+            return secret
+    return env_map.get(env_key)
 
 
 LOCAL_OIDC_SECRET_PREFIXES: Final = ("oidc/file/", "oidc/env/")
@@ -356,12 +482,45 @@ def get_secret_bool(
         return str_to_bool(_secret_value)
 
 
+def configured_key_management_system() -> KeyManagementSystem | None:
+    return litellm._key_management_system
+
+
+def configured_key_management_settings() -> KeyManagementSettings | None:
+    return litellm._key_management_settings
+
+
+def read_secret_from_manager(secret_name: str) -> str | None:
+    """Read `secret_name` from the configured secret manager, raising what the manager raises instead of
+    falling back to the environment the way `get_secret` does."""
+    key_management_system: Final = configured_key_management_system()
+    key_management_settings: Final = configured_key_management_settings()
+    is_hosted: Final = secret_manager_would_be_consulted(secret_name)
+    return get_secret_from_manager(
+        client=_SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client),
+        key_manager=key_management_system.value if key_management_system is not None and is_hosted else "local",
+        secret_name=secret_name,
+        key_management_settings=key_management_settings,
+    )
+
+
+@runtime_checkable
+class _CachesSecrets(Protocol):
+    def forget_cached_secret(self, secret_name: str) -> None: ...
+
+
+def read_fresh_secret_from_manager(secret_name: str) -> str | None:
+    """`read_secret_from_manager`, past any copy of `secret_name` the secret manager client cached."""
+    client: Final = litellm.secret_manager_client
+    if isinstance(client, _CachesSecrets):
+        client.forget_cached_secret(secret_name)
+    return read_secret_from_manager(secret_name)
+
+
 def get_secret(
     secret_name: str,
     default_value: str | bool | None = None,
-):
-    key_management_system: Final = litellm._key_management_system
-    key_management_settings: Final = litellm._key_management_settings
+) -> str | bool | None:
     secret = None
 
     if secret_name.startswith("os.environ/"):
@@ -460,34 +619,7 @@ def get_secret(
 
     try:
         if _should_read_secret_from_secret_manager() and litellm.secret_manager_client is not None:
-            try:
-                client: Final = _SECRET_MANAGER_CLIENT.validate_python(litellm.secret_manager_client)
-                key_manager = "local"
-                if key_management_system is not None:
-                    key_manager = key_management_system.value
-
-                if key_management_settings is not None:
-                    if (
-                        key_management_settings.hosted_keys is not None
-                        and secret_name not in key_management_settings.hosted_keys
-                    ):  # allow user to specify which keys to check in hosted key manager
-                        key_manager = "local"
-
-                # Delegate to the secret manager handler
-                secret = get_secret_from_manager(
-                    client=client,
-                    key_manager=key_manager,
-                    secret_name=secret_name,
-                    key_management_settings=key_management_settings,
-                )
-            except Exception as e:  # check if it's in os.environ
-                verbose_logger.error(
-                    "Defaulting to os.environ value for key=%s. An exception occurred - %s.\n\n%s",
-                    secret_name,
-                    e,
-                    traceback.format_exc(),
-                )
-                secret = os.getenv(secret_name)
+            secret = _read_secret_from_manager(secret_name=secret_name, fallback_env=os.environ)
             try:
                 if isinstance(secret, str):
                     secret_value_as_bool = _PARSED_LITERAL.validate_python(ast.literal_eval(secret))
@@ -525,6 +657,14 @@ def secret_manager_would_be_consulted(secret_name: str) -> bool:
     if key_management_settings is None or key_management_settings.hosted_keys is None:
         return True
     return secret_name.removeprefix("os.environ/") in key_management_settings.hosted_keys
+
+
+def secret_is_listed_in_hosted_keys(secret_name: str) -> bool:
+    """Whether `hosted_keys` names `secret_name` and a `get_secret` read for it would reach the hosted manager."""
+    key_management_settings: Final = configured_key_management_settings()
+    if key_management_settings is None or key_management_settings.hosted_keys is None:
+        return False
+    return secret_manager_would_be_consulted(secret_name)
 
 
 def _should_read_secret_from_secret_manager() -> bool:

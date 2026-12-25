@@ -35,8 +35,8 @@ fn kind(kind: Option<&str>) -> PyResult<Option<FailureKind>> {
     .transpose()
 }
 
-/// `{"can_retry", "can_fall_back", "refusal_fallback", "retry_budget": int | None,
-/// "policy_applies": bool}`.
+/// `{"can_retry", "can_fall_back", "refusal_fallback", "context_window_fallback",
+/// "context_window_takeover", "retry_budget": int | None, "policy_applies": bool}`.
 pub(super) fn policy<'py>(
     py: Python<'py>,
     router: &Router,
@@ -49,12 +49,16 @@ pub(super) fn policy<'py>(
         can_retry,
         can_fall_back,
         refusal_fallback,
+        context_window_fallback,
+        context_window_takeover,
         retry_budget,
     } = router.stream_policy(&request, &origin(stream_origin)?, kind(failure_kind)?);
     let dict = PyDict::new(py);
     dict.set_item("can_retry", can_retry)?;
     dict.set_item("can_fall_back", can_fall_back)?;
     dict.set_item("refusal_fallback", refusal_fallback)?;
+    dict.set_item("context_window_fallback", context_window_fallback)?;
+    dict.set_item("context_window_takeover", context_window_takeover)?;
     dict.set_item("retry_budget", retry_budget.map(|(budget, _)| budget))?;
     dict.set_item(
         "policy_applies",
@@ -80,18 +84,22 @@ pub(super) fn recover(
     };
     let router = router.clone();
     Ok(RouterCall::new(async move {
-        let response = match recovery {
-            Recovery::Retry => {
-                router
-                    .retry_stream(&PythonRouterHost, op, request, stream_origin, failure)
-                    .await
-            }
-            Recovery::Fallback => {
-                router
-                    .fallback_stream(&PythonRouterHost, op, request, stream_origin, failure)
-                    .await
-            }
-        };
-        response.map(Finish::Call).map_err(|ended| ended.error)
+        match recovery {
+            Recovery::Retry => Ok(router
+                .retry_stream(&PythonRouterHost, op, request, stream_origin, failure)
+                .await
+                .map_or_else(
+                    |spent| Finish::StreamRetryFailed {
+                        error: spent.error.error,
+                        failover_excluded: spent.failover_excluded,
+                    },
+                    Finish::Call,
+                )),
+            Recovery::Fallback => router
+                .fallback_stream(&PythonRouterHost, op, request, stream_origin, failure)
+                .await
+                .map(Finish::Call)
+                .map_err(|ended| ended.error),
+        }
     }))
 }

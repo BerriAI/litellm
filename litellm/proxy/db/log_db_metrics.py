@@ -5,23 +5,26 @@ ServiceLogger() then sends DB logs to Prometheus, OTEL, Datadog etc
 """
 
 import asyncio
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from functools import wraps
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeVar
 
 from typing_extensions import ReadOnly, TypedDict, Unpack
 
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes, Span
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
 _PRISMA_CLIENT_CRUD: Final = frozenset({"get_data", "update_data", "delete_data"})
 _DEFAULT_TABLE_BY_KWARG: Final[Mapping[str, str]] = MappingProxyType(
     {"token": "key", "tokens": "key", "user_id": "user", "team_id": "team"}
 )
+_T = TypeVar("_T")
 
 
 class _DbCallKwargs(TypedDict, total=False, extra_items=object):
@@ -115,13 +118,13 @@ def claim_db_io() -> Generator[_DbIoWitness]:
         _db_io_witness.reset(token)
 
 
-def log_db_metrics(func):
+def log_db_metrics(func: Callable[..., Awaitable[_T]]):
     """
     Decorator to log the duration of a DB related function to ServiceLogger()
 
     Handles logging DB success/failure to ServiceLogger(), which logs to Prometheus, OTEL, Datadog
 
-    When logging Failure it checks if the Exception is a PrismaError or an httpx.TransportError and then logs that as a DB Service Failure
+    When logging Failure it checks if the Exception is a PrismaError, an httpx.TransportError or a DBLookupDeadlineExceeded and then logs that as a DB Service Failure
 
     Args:
         func: The function to be decorated
@@ -136,7 +139,7 @@ def log_db_metrics(func):
     metadata_of: Final = _table_metadata_reader(func.__name__ in _PRISMA_CLIENT_CRUD)
 
     @wraps(func)
-    async def wrapper(*args, **kwargs: Unpack[_DbCallKwargs]):
+    async def wrapper(*args: object, **kwargs: Unpack[_DbCallKwargs]) -> _T:
         start_time: Final[datetime] = datetime.now()
         witness: Final = _DbIoWitness(parent=_db_io_witness.get())
         witness_token: Final = _db_io_witness.set(witness)
@@ -184,11 +187,15 @@ def log_db_metrics(func):
 def is_exception_related_to_db(e: Exception) -> bool:
     """
     Returns True if the exception is related to the DB
+
+    With allow_requests_on_db_unavailable on, the auth fallback already reports a lookup timeout as get_key_object
     """
 
     import httpx
     from prisma.errors import PrismaError
 
+    if isinstance(e, DBLookupDeadlineExceeded):
+        return not PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
     return isinstance(e, (PrismaError, httpx.TransportError))
 
 
@@ -197,9 +204,9 @@ _is_exception_related_to_db: Final = is_exception_related_to_db
 
 async def _handle_logging_db_exception(
     e: Exception,
-    func: Callable,
+    func: Callable[..., object],
     kwargs: _DbCallKwargs,
-    args: tuple,
+    args: tuple[object, ...],
     start_time: datetime,
     end_time: datetime,
     metadata_of: Callable[[Mapping[str, object]], dict[str, str] | None],

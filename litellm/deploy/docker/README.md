@@ -36,11 +36,12 @@ The same compose file builds from source when you pass `--build`. It uses `litel
 
 ## FIPS image
 
-`Dockerfile.fips` builds the same image on Chainguard's FIPS base. Building it needs `docker login cgr.dev` and a token for the pinned apk repo, and it fails unless the FIPS provider self-test and the bundled-crypto scan pass:
+`--build-arg FLAVOR=fips` builds the same `Dockerfile` on Chainguard's FIPS base instead. Building it needs `docker login cgr.dev`, a token for the pinned apk repo, and this directory as the `fips-scan` build context, which is how the bundled-crypto scan gets its script and inventory without them reaching the default build. It fails unless the FIPS provider self-test and the bundled-crypto scan pass:
 
 ```bash
 CGR_TOKEN=$(chainctl auth token --audience apk.cgr.dev) \
-docker build --secret id=cgr-token,env=CGR_TOKEN -f litellm/deploy/docker/Dockerfile.fips .
+docker build --build-arg FLAVOR=fips --build-context fips-scan=litellm/deploy/docker \
+  --secret id=cgr-token,env=CGR_TOKEN -f litellm/deploy/docker/Dockerfile .
 ```
 
 It leaves out the LiteAdmin agent and the litellm-proxy Rust server. A PKCS#12 file passed as `sslidentity` in `DATABASE_URL` must use a PBMAC1 MAC (`openssl pkcs12 -export -pbmac1_pbkdf2 ...`), because the FIPS provider refuses the older PKCS#12 MAC. After a reviewed dependency change, regenerate `fips_elf_inventory.txt` with the command at the top of `scan_bundled_crypto.sh`

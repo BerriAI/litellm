@@ -11,11 +11,13 @@ populate ``litellm.anthropic_models`` at import, which is what lets a bare
 
 Sonnet 5.5 (``claude-sonnet-5-5``) is covered here too. It carries the same
 gen-5 profile but thinking cannot be turned off and forced tool use is not
-supported, same as Opus 5.5
+supported, same as Opus 5.5. The Vertex AI Sonnet 5.6 rows are covered too, and
+unlike 5.5 they cannot turn a disabled thinking request into between-tools thinking
 """
 
 import json
 import os
+from typing import Final
 
 import pytest
 
@@ -55,6 +57,8 @@ SONNET_5_5_VARIANTS = (
     "vertex_ai/claude-sonnet-5-5",
     "vertex_ai/claude-sonnet-5-5@default",
     "azure_ai/claude-sonnet-5-5",
+    "vertex_ai/claude-sonnet-5-6",
+    "vertex_ai/claude-sonnet-5-6@default",
 )
 
 
@@ -74,6 +78,7 @@ def test_sonnet_5_5_present_in_bundled_backup(model_name):
         ("anthropic/claude-sonnet-5-5", "anthropic"),
         ("vertex_ai/claude-sonnet-5-5", "vertex_ai"),
         ("azure_ai/claude-sonnet-5-5", "azure_ai"),
+        ("vertex_ai/claude-sonnet-5-6", "vertex_ai"),
     ],
 )
 def test_sonnet_5_5_thinking_profile(local_model_cost_map, model, provider):
@@ -84,3 +89,26 @@ def test_sonnet_5_5_thinking_profile(local_model_cost_map, model, provider):
     assert AnthropicModelInfo.is_adaptive_thinking_model(model, provider) is True
     assert AnthropicModelInfo._is_always_on_thinking_model(model, provider) is True
     assert AnthropicModelInfo.forced_tool_use_unsupported(model.removeprefix("anthropic/")) is True
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("claude-sonnet-5-5", {"type": "between_tools"}),
+        ("claude-sonnet-5-6", None),
+    ],
+)
+def test_vertex_sonnet_disabled_thinking_follows_between_tools_support(
+    local_model_cost_map: None, model: str, expected: dict[str, str] | None
+) -> None:
+    from litellm.llms.vertex_ai.vertex_ai_partner_models.anthropic.transformation import VertexAIAnthropicConfig
+
+    request: Final = VertexAIAnthropicConfig().transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"max_tokens": 64, "thinking": {"type": "disabled"}, "is_vertex_request": True},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request.get("thinking") == expected

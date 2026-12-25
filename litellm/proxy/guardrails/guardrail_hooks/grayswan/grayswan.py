@@ -2,7 +2,7 @@
 
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from enum import Enum
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, cast
 
@@ -244,7 +244,7 @@ class GraySwanGuardrail(CustomGuardrail):
     # Debug override to trace post_call issues
     # ------------------------------------------------------------------
 
-    def should_run_guardrail(self, data, event_type) -> bool:
+    def should_run_guardrail(self, data: object, event_type: GuardrailEventHooks) -> bool:
         """Override to add debug logging."""
         result: Final = super().should_run_guardrail(data, event_type)
         # Check if apply_guardrail is in __dict__
@@ -270,7 +270,7 @@ class GraySwanGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
         inputs: GenericGuardrailAPIInputs,
-        request_data: dict,
+        request_data: dict[str, object],
         input_type: Literal["request", "response"],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
     ) -> GenericGuardrailAPIInputs:
@@ -399,125 +399,6 @@ class GraySwanGuardrail(CustomGuardrail):
         return False
 
     # ------------------------------------------------------------------
-    # Legacy Test Interface (for backward compatibility)
-    # ------------------------------------------------------------------
-
-    async def run_grayswan_guardrail(self, payload: dict[str, object]) -> _GraySwanMonitorResponse:
-        """
-        Run the GraySwan guardrail on a payload.
-
-        This is a legacy method for testing purposes.
-
-        Args:
-            payload: The payload to scan
-
-        Returns:
-            Dict containing the GraySwan API response
-        """
-        response_json: Final = await self._call_grayswan_api(payload)
-        # Call the legacy response processor (for test compatibility)
-        self._process_grayswan_response(response_json)
-        return response_json
-
-    def _process_grayswan_response(
-        self,
-        response_json: _GraySwanMonitorResponse,
-        data: dict | None = None,
-        hook_type: GuardrailEventHooks | None = None,
-    ) -> None:
-        """
-        Legacy method for processing GraySwan API responses.
-
-        This method is maintained for backward compatibility with existing tests.
-        It handles the test scenarios where responses need to be processed with
-        knowledge of the request context (pre/during/post call hooks).
-
-        Args:
-            response_json: Response from GraySwan API
-            data: Optional request data (for passthrough exceptions)
-            hook_type: Optional GuardrailEventHooks for determining behavior
-        """
-        violation_score: Final = _require_violation_score(response_json)
-        violated_rules: Final = response_json.get("violated_rules", [])
-        mutation_detected: Final = response_json.get("mutation")
-        ipi_detected: Final = response_json.get("ipi")
-
-        flagged: Final = violation_score >= self.violation_threshold
-        if not flagged:
-            verbose_proxy_logger.debug(
-                "Gray Swan Guardrail: content passed (score=%s, threshold=%s)",
-                violation_score,
-                self.violation_threshold,
-            )
-            return
-
-        verbose_proxy_logger.warning(
-            "Gray Swan Guardrail: violation score %.3f exceeds threshold %.3f",
-            violation_score,
-            self.violation_threshold,
-        )
-
-        detection_info: Final = {
-            "guardrail": "grayswan",
-            "flagged": True,
-            "violation_score": violation_score,
-            "violated_rules": violated_rules,
-            "mutation": mutation_detected,
-            "ipi": ipi_detected,
-        }
-
-        # Determine if this is input (pre-call/during-call) or output (post-call)
-        if hook_type is not None:
-            is_input = hook_type in [
-                GuardrailEventHooks.pre_call,
-                GuardrailEventHooks.during_call,
-            ]
-        else:
-            is_input = True
-
-        if self.on_flagged_action == "block":
-            violation_location: Final = "output" if (not is_input) else "input"
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": GRAYSWAN_BLOCK_ERROR_MSG,
-                    "violation_location": violation_location,
-                    "violation": violation_score,
-                    "violated_rules": violated_rules,
-                    "mutation": mutation_detected,
-                    "ipi": ipi_detected,
-                },
-            )
-        elif self.on_flagged_action == "passthrough":
-            # For passthrough mode, we need to handle violations
-            detections: Final = [detection_info]
-            violation_message: Final = self._format_violation_message(detections, is_output=not is_input)
-            verbose_proxy_logger.info("Gray Swan Guardrail: Passthrough mode - handling violation")
-
-            # If hook_type is provided and in pre/during call, raise exception
-            if hook_type in [
-                GuardrailEventHooks.pre_call,
-                GuardrailEventHooks.during_call,
-            ]:
-                # Raise ModifyResponseException to short-circuit LLM call
-                if data is None:
-                    data = {}
-                self.raise_passthrough_exception(
-                    violation_message=violation_message,
-                    request_data=data,
-                    detection_info=detection_info,
-                )
-            elif hook_type == GuardrailEventHooks.post_call:
-                # For post-call, store detection info in metadata
-                if data is None:
-                    data = {}
-                if "metadata" not in data:
-                    data["metadata"] = {}
-                if "guardrail_detections" not in data["metadata"]:
-                    data["metadata"]["guardrail_detections"] = []
-                data["metadata"]["guardrail_detections"].append(detection_info)
-
-    # ------------------------------------------------------------------
     # Core GraySwan API interaction
     # ------------------------------------------------------------------
 
@@ -543,7 +424,7 @@ class GraySwanGuardrail(CustomGuardrail):
     def _process_response_internal(
         self,
         response_json: _GraySwanMonitorResponse,
-        request_data: dict,
+        request_data: dict[str, object],
         inputs: GenericGuardrailAPIInputs,
         is_output: bool,
     ) -> GenericGuardrailAPIInputs:
@@ -669,7 +550,7 @@ class GraySwanGuardrail(CustomGuardrail):
 
     def _post_call_context(
         self,
-        request_data: dict,
+        request_data: dict[str, object],
         logging_obj: Optional["LiteLLMLoggingObj"],
         scan_only_tool_results: bool,
     ) -> tuple[tuple[Mapping[str, object], ...], tuple[object, ...] | None]:
@@ -723,8 +604,8 @@ class GraySwanGuardrail(CustomGuardrail):
     def _prepare_payload(
         self,
         messages: tuple[Mapping[str, object], ...],
-        dynamic_body: dict,
-        request_data: dict,
+        dynamic_body: Mapping[str, object],
+        request_data: dict[str, object],
         logging_obj: Optional["LiteLLMLoggingObj"] = None,
         *,
         tools: tuple[object, ...] | None = None,
@@ -810,7 +691,7 @@ class GraySwanGuardrail(CustomGuardrail):
 
         return "\n".join(message_parts)
 
-    def _format_violated_rules(self, violated_rules: list) -> str:
+    def _format_violated_rules(self, violated_rules: Iterable[object]) -> str:
         """Format violated rules list into a readable string."""
         formatted: Final[list[str]] = []
         for rule in violated_rules:
@@ -856,7 +737,7 @@ class GraySwanGuardrail(CustomGuardrail):
     def _log_guardrail_failure(
         self,
         exc: Exception,
-        request_data: dict,
+        request_data: dict[str, object],
         start_time: float,
         end_time: float,
         status_code: int | None = None,

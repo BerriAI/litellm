@@ -3,6 +3,7 @@ Tests for litellm.litellm_core_utils.logging_utils — base64 truncation helpers
 """
 
 import asyncio, datetime, importlib, litellm, os, pytest_asyncio
+import copy
 import sys
 import threading
 from itertools import chain
@@ -10,13 +11,18 @@ from types import FrameType
 from unittest.mock import MagicMock
 
 import pytest
+from openai.types.responses.response_output_item import ImageGenerationCall
 
 from litellm.litellm_core_utils import logging_utils
 from litellm.litellm_core_utils.logging_utils import (
     assemble_complete_response_from_streaming_chunks,
     _set_duration_in_model_call_details,
     _truncate_base64_in_string,
+    content_leaves,
     format_base64_size,
+    logged_request_messages,
+    strip_file_parts_from_messages,
+    truncate_base64_data_uris_in_messages,
     truncate_base64_in_messages,
     truncate_base64_in_messages_async,
 )
@@ -24,16 +30,25 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from datetime import datetime as datetime_assemble_streaming
 from litellm import(
     Choices,
+    Message,
     ModelResponse,
     ModelResponseStream,
     TextChoices,
     TextCompletionResponse,
 )
-from litellm.constants import LOGGING_WORKER_MAX_TIME_PER_COROUTINE
+from litellm.constants import BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS, LOGGING_WORKER_MAX_TIME_PER_COROUTINE
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.types.llms.anthropic import (
+    AnthropicContentParamSource,
+    AnthropicMessagesDocumentParam,
+    AnthropicMessagesImageParam,
+    AnthropicMessagesTextParam,
+    AnthropicMessagesUserMessageParam,
+)
 from litellm.types.llms.openai import AllMessageValues
+from litellm.types.utils import ChatCompletionAudioResponse
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
-from typing import Final
+from typing import Final, Literal
 
 
 class TestSetDurationInModelCallDetails:
@@ -213,6 +228,153 @@ class TestTruncateBase64InMessages:
         result = truncate_base64_in_messages(messages)
         assert result[0]["content"][0]["image_url"]["url"] == f"data:image/png;base64,{short}"
 
+    @pytest.mark.parametrize(
+        ("block_type", "media_type"), [("image", "image/png"), ("document", "application/pdf")]
+    )
+    def test_anthropic_base64_source_data_is_replaced_by_a_size_placeholder(
+        self, block_type: Literal["image", "document"], media_type: str
+    ):
+        payload: Final = "M" * 4_000
+        messages: Final = _anthropic_source_messages(payload, block_type, media_type)
+
+        result: Final = truncate_base64_in_messages(messages)
+
+        assert result[0]["content"][1] == {
+            "type": block_type,
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": f"[base64_data truncated: {format_base64_size(len(payload))}]",
+            },
+        }
+        assert messages[0]["content"][1]["source"]["data"] == payload
+
+    def test_short_anthropic_base64_source_data_is_kept(self):
+        messages: Final = _anthropic_source_messages("AAAA", "image", "image/png")
+
+        assert truncate_base64_in_messages(messages) == messages
+
+    def test_data_outside_a_base64_source_is_kept(self):
+        messages: Final = [{"role": "user", "content": [{"type": "json", "data": "N" * 4_000}]}]
+
+        assert truncate_base64_in_messages(messages) == messages
+
+    def test_input_audio_data_is_replaced_by_a_size_placeholder_in_every_audio_part(self):
+        first: Final = "R" * 4_000
+        second: Final = "S" * 6_000
+        messages: Final = _input_audio_messages(first, second)
+
+        result: Final = truncate_base64_in_messages(messages)
+
+        assert result[0]["content"] == [
+            {"type": "text", "text": "transcribe"},
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": f"[base64_data truncated: {format_base64_size(len(first))}]",
+                    "format": "wav",
+                },
+            },
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": f"[base64_data truncated: {format_base64_size(len(second))}]",
+                    "format": "wav",
+                },
+            },
+        ]
+        assert messages == _input_audio_messages(first, second)
+
+    def test_short_input_audio_data_is_kept(self):
+        messages: Final = _input_audio_messages("AAAA")
+
+        assert truncate_base64_in_messages(messages) == messages
+
+    def test_data_under_a_key_other_than_input_audio_is_kept(self):
+        messages: Final = [
+            {"role": "user", "content": [{"type": "input_audio", "transcript": {"data": "T" * 4_000, "format": "wav"}}]}
+        ]
+
+        assert truncate_base64_in_messages(messages) == messages
+
+    def test_data_uri_inside_input_audio_data_keeps_its_media_type(self):
+        payload: Final = "W" * 3000
+        messages: Final = _input_audio_messages(f"data:audio/wav;base64,{payload}")
+        expected: Final = f"data:audio/wav;base64,[base64_data truncated: {format_base64_size(len(payload))}]"
+
+        assert truncate_base64_in_messages(messages)[0]["content"][1]["input_audio"]["data"] == expected
+        assert truncate_base64_data_uris_in_messages(messages)[0]["content"][1]["input_audio"]["data"] == expected
+
+    def test_short_data_uri_inside_input_audio_data_is_kept(self):
+        clip: Final = "data:audio/wav;base64," + "X" * 60
+        messages: Final = _input_audio_messages(clip)
+
+        assert truncate_base64_in_messages(messages)[0]["content"][1]["input_audio"]["data"] == clip
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "https://files.example.com/clips/" + "segment/" * 20 + "meeting.wav",
+            "the caller said hello and then asked about the weather " * 4,
+            "é" * 200,
+        ],
+    )
+    def test_long_input_audio_data_that_is_not_base64_is_kept(self, value: str):
+        messages: Final = _input_audio_messages(value)
+
+        assert truncate_base64_in_messages(messages)[0]["content"][1]["input_audio"]["data"] == value
+
+    def test_line_wrapped_and_url_safe_input_audio_data_is_replaced(self):
+        clip: Final = ("Zm9v-_Jh" * 9 + "\r\n") * 40
+
+        assert truncate_base64_in_messages(_input_audio_messages(clip))[0]["content"][1]["input_audio"]["data"] == (
+            f"[base64_data truncated: {format_base64_size(len(clip))}]"
+        )
+
+    def test_data_uri_only_truncation_keeps_input_audio_data_whole(self):
+        messages: Final = _input_audio_messages("U" * 4_000)
+
+        assert truncate_base64_data_uris_in_messages(messages) == messages
+
+    def test_data_uri_string_directly_inside_a_list_is_truncated(self):
+        payload: Final = "Q" * 4_000
+        messages: Final = [{"role": "user", "content": ["describe", f"data:image/png;base64,{payload}"]}]
+
+        result: Final = truncate_base64_in_messages(messages)
+
+        assert result[0]["content"] == [
+            "describe",
+            f"data:image/png;base64,[base64_data truncated: {format_base64_size(len(payload))}]",
+        ]
+
+
+def _input_audio_messages(*clips: str) -> list[dict[str, object]]:
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "transcribe"},
+                *({"type": "input_audio", "input_audio": {"data": clip, "format": "wav"}} for clip in clips),
+            ],
+        }
+    ]
+
+
+def _anthropic_source_messages(
+    payload: str, block_type: Literal["image", "document"], media_type: str
+) -> list[AnthropicMessagesUserMessageParam]:
+    source: Final = AnthropicContentParamSource(type="base64", media_type=media_type, data=payload)
+    block: Final = (
+        AnthropicMessagesImageParam(type="image", source=source)
+        if block_type == "image"
+        else AnthropicMessagesDocumentParam(type="document", source=source)
+    )
+    return [
+        AnthropicMessagesUserMessageParam(
+            role="user", content=[AnthropicMessagesTextParam(type="text", text="describe"), block]
+        )
+    ]
+
 
 # ---------------------------------------------------------------------------
 # truncate_base64_in_messages_async
@@ -283,6 +445,272 @@ def _tool_result_messages(tool_output: str) -> list[AllMessageValues]:  # mutabl
         },
         {"role": "tool", "tool_call_id": "call_1", "content": tool_output},
     ]
+
+
+_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+_FILE_PART: Final = {"type": "file", "file": {"filename": "scan.pdf", "file_data": "data:application/pdf;base64,QUJD"}}
+_AUDIO_PART: Final = {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}}
+_ANTHROPIC_IMAGE: Final = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}}
+_ANTHROPIC_DOCUMENT: Final = {
+    "type": "document",
+    "source": {"type": "base64", "media_type": "application/pdf", "data": "QUJD"},
+}
+
+
+class TestStripFilePartsFromMessages:
+    @pytest.mark.parametrize(
+        "part",
+        [
+            _IMAGE_PART,
+            {"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}},
+            _FILE_PART,
+            {"file": {"file_id": "file-123"}},
+            _AUDIO_PART,
+            {"type": "input_image", "image_url": "data:image/png;base64,QUJD"},
+            {"type": "input_file", "filename": "scan.pdf", "file_data": "data:application/pdf;base64,QUJD"},
+            _ANTHROPIC_IMAGE,
+            _ANTHROPIC_DOCUMENT,
+            {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}},
+            {"type": "image_file", "image_file": {"file_id": "file-123"}},
+            {"type": "document_url", "document_url": "data:application/pdf;base64,QUJD"},
+            {"type": "computer_screenshot", "image_url": "data:image/png;base64,QUJD"},
+            {"type": "container_upload", "file_id": "file-123"},
+        ],
+    )
+    def test_drops_the_attachment_wherever_it_sits_among_the_text_parts(self, part: dict[str, object]) -> None:
+        first: Final = {"type": "text", "text": "first"}
+        last: Final = {"type": "input_text", "text": "last"}
+
+        stripped: Final = strip_file_parts_from_messages([{"role": "user", "content": [part, first, part, last, part]}])
+
+        assert stripped == [{"role": "user", "content": [first, last]}]
+
+    def test_drops_responses_items_that_carry_media_outside_a_content_list(self) -> None:
+        screenshot: Final = {"type": "computer_screenshot", "image_url": "data:image/png;base64,QUJD"}
+        call: Final = {"type": "computer_call", "call_id": "call_1", "action": {"type": "screenshot"}}
+        items: Final = [
+            {"type": "image_generation_call", "id": "ig_1", "status": "completed", "result": "QUJD"},
+            call,
+            {"type": "computer_call_output", "call_id": "call_1", "output": screenshot},
+            {"role": "user", "content": "next"},
+        ]
+
+        assert strip_file_parts_from_messages(items) == [
+            call,
+            {"type": "computer_call_output", "call_id": "call_1"},
+            {"role": "user", "content": "next"},
+        ]
+        assert items[2]["output"] == screenshot
+
+    def test_drops_the_plots_of_a_replayed_code_interpreter_call_and_keeps_its_logs(self) -> None:
+        logs: Final = {"type": "logs", "logs": "42"}
+        plot: Final = {"type": "image", "url": "data:image/png;base64,QUJD"}
+        call: Final = {"type": "code_interpreter_call", "id": "ci_1", "code": "plot()", "outputs": [plot, logs]}
+
+        assert strip_file_parts_from_messages([call]) == [{**call, "outputs": [logs]}]
+
+    def test_drops_a_content_value_that_is_a_single_attachment(self) -> None:
+        assert strip_file_parts_from_messages([{"role": "user", "content": _IMAGE_PART}]) == [{"role": "user"}]
+
+    def test_drops_a_document_nested_in_a_replayed_web_fetch_result(self) -> None:
+        fetched: Final = {
+            "type": "web_fetch_result",
+            "url": "https://example.com/paper.pdf",
+            "content": _ANTHROPIC_DOCUMENT,
+            "retrieved_at": "2026-01-01T00:00:00Z",
+        }
+        fetch_result: Final = {"type": "web_fetch_tool_result", "tool_use_id": "srvtoolu_1", "content": fetched}
+        question: Final = {"type": "text", "text": "Summarize it"}
+        messages: Final = [{"role": "user", "content": [fetch_result, question]}]
+
+        assert strip_file_parts_from_messages(messages) == [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "web_fetch_tool_result",
+                        "tool_use_id": "srvtoolu_1",
+                        "content": {
+                            "type": "web_fetch_result",
+                            "url": "https://example.com/paper.pdf",
+                            "retrieved_at": "2026-01-01T00:00:00Z",
+                        },
+                    },
+                    question,
+                ],
+            }
+        ]
+        assert fetched["content"] == _ANTHROPIC_DOCUMENT
+
+    def test_drops_images_replayed_on_an_assistant_message(self) -> None:
+        untyped: Final = {"image_url": {"url": "data:image/png;base64,QUJD"}}
+        assistant: Final = {
+            "role": "assistant",
+            "content": "Here is the edit",
+            "images": [_IMAGE_PART, untyped, "data:image/png;base64,QUJD"],
+        }
+
+        assert strip_file_parts_from_messages([assistant]) == [
+            {"role": "assistant", "content": "Here is the edit", "images": []}
+        ]
+
+    def test_drops_attachments_from_tuples_an_sdk_caller_passes(self) -> None:
+        question: Final = {"type": "text", "text": "What is this?"}
+        turn: Final = {"role": "user", "content": (_IMAGE_PART, question, _FILE_PART)}
+
+        assert strip_file_parts_from_messages((turn,)) == [{"role": "user", "content": [question]}]
+        assert turn["content"] == (_IMAGE_PART, question, _FILE_PART)
+
+    def test_drops_images_from_a_reply_message_object_appended_to_the_history(self) -> None:
+        reply: Final = Message(role="assistant", content="Here is the edit", images=[{**_IMAGE_PART, "index": 0}])
+
+        stripped: Final = strip_file_parts_from_messages([reply, {"role": "user", "content": "Make it blue"}])
+
+        assert stripped == [{**reply.model_dump(), "images": []}, {"role": "user", "content": "Make it blue"}]
+        assert reply.images is not None and reply.images[0]["image_url"] == _IMAGE_PART["image_url"]
+
+    @pytest.mark.parametrize("as_object", [True, False])
+    def test_drops_the_audio_data_and_keeps_the_transcript_of_a_replayed_spoken_reply(self, as_object: bool) -> None:
+        spoken: Final = ChatCompletionAudioResponse(id="audio_1", data="QUJD", expires_at=1767225600, transcript="Hi")
+        reply: Final = Message(role="assistant", content=None, audio=spoken)
+
+        stripped: Final = strip_file_parts_from_messages([reply if as_object else reply.model_dump()])
+
+        assert stripped == [
+            {**reply.model_dump(), "audio": {"id": "audio_1", "expires_at": 1767225600, "transcript": "Hi"}}
+        ]
+        assert reply.audio is not None and reply.audio.data == "QUJD"
+
+    def test_drops_a_generated_image_object_replayed_as_a_responses_item(self) -> None:
+        generated: Final = ImageGenerationCall(
+            id="ig_1", type="image_generation_call", status="completed", result="QUJD"
+        )
+        item_holding_object: Final = {"type": "computer_call_output", "call_id": "call_1", "output": generated}
+        question: Final = {"role": "user", "content": "Make it blue"}
+
+        assert strip_file_parts_from_messages([generated, item_holding_object, question]) == [
+            {"type": "computer_call_output", "call_id": "call_1"},
+            question,
+        ]
+
+    def test_keeps_a_typed_text_part_that_carries_a_file_key(self) -> None:
+        text: Final = {"type": "text", "text": "keep me", "file": None}
+
+        assert strip_file_parts_from_messages([{"role": "user", "content": [text, _FILE_PART]}]) == [
+            {"role": "user", "content": [text]}
+        ]
+
+    def test_strips_every_message_and_keeps_string_content_and_other_keys(self) -> None:
+        messages: Final = [
+            {"role": "system", "content": "Be brief"},
+            {"role": "user", "content": [{"type": "text", "text": "one"}, _IMAGE_PART], "name": "ada"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function"}]},
+            {"role": "user", "content": [_FILE_PART, _AUDIO_PART, {"type": "text", "text": "two"}]},
+            {"type": "function_call", "call_id": "call_2", "name": "look", "arguments": "{}"},
+        ]
+
+        assert strip_file_parts_from_messages(messages) == [
+            {"role": "system", "content": "Be brief"},
+            {"role": "user", "content": [{"type": "text", "text": "one"}], "name": "ada"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function"}]},
+            {"role": "user", "content": [{"type": "text", "text": "two"}]},
+            {"type": "function_call", "call_id": "call_2", "name": "look", "arguments": "{}"},
+        ]
+
+    def test_keeps_tool_and_thinking_blocks_and_strips_inside_a_tool_result(self) -> None:
+        tool_use: Final = {"type": "tool_use", "id": "toolu_1", "name": "look", "input": {"q": "cat"}}
+        thinking: Final = {"type": "thinking", "thinking": "hmm", "signature": "sig"}
+        result_text: Final = {"type": "text", "text": "a cat"}
+        messages: Final = [
+            {"role": "assistant", "content": [thinking, tool_use]},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [_ANTHROPIC_IMAGE, result_text, _ANTHROPIC_DOCUMENT],
+                    },
+                    {"type": "tool_result", "tool_use_id": "toolu_2", "content": "plain"},
+                ],
+            },
+        ]
+
+        assert strip_file_parts_from_messages(messages) == [
+            {"role": "assistant", "content": [thinking, tool_use]},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [result_text]},
+                    {"type": "tool_result", "tool_use_id": "toolu_2", "content": "plain"},
+                ],
+            },
+        ]
+
+    def test_strips_the_output_list_of_a_responses_function_call_output(self) -> None:
+        output_text: Final = {"type": "input_text", "text": "a cat"}
+        image: Final = {"type": "input_image", "image_url": "data:image/png;base64,QUJD"}
+        items: Final = [
+            {"type": "function_call", "call_id": "call_1", "name": "look", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": [image, output_text, image]},
+            {"type": "function_call_output", "call_id": "call_2", "output": "plain"},
+        ]
+
+        assert strip_file_parts_from_messages(items) == [
+            {"type": "function_call", "call_id": "call_1", "name": "look", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": [output_text]},
+            {"type": "function_call_output", "call_id": "call_2", "output": "plain"},
+        ]
+
+    def test_leaves_the_request_messages_untouched(self) -> None:
+        nested: Final = {"type": "tool_result", "tool_use_id": "toolu_1", "content": [_ANTHROPIC_IMAGE]}
+        messages: Final = [{"role": "user", "content": [{"type": "text", "text": "one"}, _IMAGE_PART, nested]}]
+        before: Final = copy.deepcopy(messages)
+
+        stripped: Final = strip_file_parts_from_messages(messages)
+
+        assert messages == before
+        assert stripped == [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "one"},
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": []},
+                ],
+            }
+        ]
+
+    @pytest.mark.parametrize(
+        "messages",
+        [
+            None,
+            "a prompt with data:image/png;base64,QUJD",
+            {"role": "user", "content": [_IMAGE_PART]},
+            [],
+            ["plain", 3, None],
+            [{"role": "user", "content": [{"type": ["image_url"]}, {"type": None}, "text", 7]}],
+            [{"role": "user", "content": {"type": "text", "text": "hi"}}],
+        ],
+    )
+    def test_returns_an_equal_value_when_there_is_no_content_list_with_a_typed_attachment(
+        self, messages: object
+    ) -> None:
+        assert strip_file_parts_from_messages(messages) == messages
+
+    @pytest.mark.parametrize(("setting", "strips"), [(True, True), (False, False), (None, False), ("true", False)])
+    def test_logged_request_messages_strips_only_when_the_setting_is_true(
+        self, monkeypatch: pytest.MonkeyPatch, setting: object, strips: bool
+    ) -> None:
+        monkeypatch.setattr(litellm, "strip_base64_files_from_logs", setting)
+        text: Final = {"type": "text", "text": "one"}
+        messages: Final = [{"role": "user", "content": [text, _IMAGE_PART]}]
+
+        kept: Final = [text] if strips else [text, _IMAGE_PART]
+
+        assert logged_request_messages(messages) == [{"role": "user", "content": kept}]
+
+    def test_the_setting_is_off_by_default(self) -> None:
+        assert litellm.strip_base64_files_from_logs is False
 
 
 _PLAIN_TOOL_OUTPUT_CHARS: Final = 400 * 1024
@@ -359,6 +787,29 @@ class TestTruncateBase64InMessagesAsync:
         assert result == messages
         assert result is not messages
         assert scan_threads == []
+
+    def test_large_anthropic_base64_source_is_truncated_on_the_inline_copy(self):
+        payload: Final = "O" * BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS
+        messages: Final = _anthropic_source_messages(payload, "image", "image/png")
+
+        result: Final = _run_without_yielding(truncate_base64_in_messages_async(messages))
+
+        assert result == truncate_base64_in_messages(messages)
+        assert result[0]["content"][1]["source"]["data"] == (
+            f"[base64_data truncated: {format_base64_size(len(payload))}]"
+        )
+
+    def test_large_input_audio_is_truncated_on_the_inline_copy(self):
+        clip: Final = "V" * BASE64_TRUNCATION_OFFLOAD_THRESHOLD_CHARS
+        messages: Final = _input_audio_messages(clip)
+
+        result: Final = _run_without_yielding(truncate_base64_in_messages_async(messages))
+
+        assert result == truncate_base64_in_messages(messages)
+        assert result[0]["content"][1]["input_audio"] == {
+            "data": f"[base64_data truncated: {format_base64_size(len(clip))}]",
+            "format": "wav",
+        }
 
     @pytest.mark.asyncio
     async def test_long_plain_text_history_is_copied_off_the_event_loop(
@@ -824,3 +1275,19 @@ def test_assemble_complete_response_from_streaming_chunks_4(is_async):
     print("list_streaming_chunks", list_streaming_chunks)
 
     assert len(list_streaming_chunks) == 1
+
+
+def test_content_leaves_tells_a_self_referencing_prompt_from_its_copy_without_recursing():
+    prompt = {"role": "user", "content": "hi"}
+    prompt["metadata"] = {"prompt": prompt}
+    copied = copy.deepcopy(prompt)
+
+    assert content_leaves(prompt) == content_leaves(prompt)
+    assert content_leaves(copied) != content_leaves(prompt)
+
+
+def test_content_leaves_tells_apart_prompts_that_repeat_different_parts():
+    first = {"type": "text", "text": "first"}
+    second = {"type": "text", "text": "second"}
+
+    assert content_leaves([first, second, first]) != content_leaves([second, second, first])

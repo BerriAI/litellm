@@ -35,7 +35,13 @@ _SPEND_RESET_SET: Final = (
     " THEN 0 ELSE GREATEST(spend - $3::text::double precision, 0) END, budget_reset_at = $2::timestamp,"
     " updated_at = (NOW() AT TIME ZONE 'UTC')"
 )
-_SPEND_RESET_WHERE: Final = " AND budget_reset_at IS NOT DISTINCT FROM $4::timestamp"
+_SPEND_RESET_WHERE: Final = (
+    " AND budget_reset_at IS NOT DISTINCT FROM $4::timestamp"
+    # IS NOT DISTINCT FROM matches a row with no max_budget, which the tolerance compare cannot (NULL <= x is NULL)
+    " AND (max_budget IS NOT DISTINCT FROM $6::text::double precision"
+    " OR ABS(max_budget - $6::text::double precision) <= $7::text::double precision)"
+    " AND budget_duration IS NOT DISTINCT FROM $8::text"
+)
 _KEY_SPEND_RESET_SQL: Final = (
     'UPDATE "LiteLLM_VerificationToken"' + _SPEND_RESET_SET + " WHERE token = $1" + _SPEND_RESET_WHERE
 )
@@ -48,7 +54,7 @@ _USER_CREDIT_RESET_SQL: Final = (
     + ", rollover_credit = CASE WHEN budget_duration IS NOT NULL AND max_budget > 0"
     " AND rollover_max_budget > max_budget AND rollover_max_budget < 'Infinity'::double precision THEN"
     " LEAST(rollover_max_budget - max_budget, GREATEST(0, max_budget"
-    " + LEAST(rollover_max_budget - max_budget, GREATEST(0, COALESCE(rollover_credit, 0))) - $6::text::double precision))"
+    " + LEAST(rollover_max_budget - max_budget, GREATEST(0, COALESCE(rollover_credit, 0))) - $9::text::double precision))"
     " ELSE NULL END WHERE user_id = $1" + _SPEND_RESET_WHERE
 )
 _MEMBER_CREDIT_WINDOW_RESET_SQL: Final = """
@@ -85,6 +91,12 @@ def _reset_timestamp(value: datetime | None) -> str | None:
     return reset_at.replace(tzinfo=None).isoformat(timespec="microseconds")
 
 
+def _budget_config_guard(max_budget: float | None, budget_duration: str | None) -> tuple[str | None, str, str | None]:
+    # Prisma rounds Float reads, so the cap the worker read can sit a few ULPs from the stored one.
+    tolerance: Final = 4 * ulp(max_budget) if max_budget is not None and isfinite(max_budget) else 0.0
+    return (None if max_budget is None else repr(max_budget), str(tolerance), budget_duration)
+
+
 def _queue_guarded_spend_reset(
     batch: PrismaBatch,
     query: str,
@@ -93,6 +105,8 @@ def _queue_guarded_spend_reset(
     spend_decrement: float,
     expected_reset_at: datetime | None,
     spend_after_reset: float,
+    expected_max_budget: float | None,
+    expected_budget_duration: str | None,
 ) -> bool:
     if budget_reset_at is None or spend_decrement == 0 or not isfinite(spend_decrement):
         return False
@@ -105,6 +119,7 @@ def _queue_guarded_spend_reset(
         repr(spend_decrement),
         _reset_timestamp(expected_reset_at),
         str(tolerance),
+        *_budget_config_guard(expected_max_budget, expected_budget_duration),
     )
     return True
 
@@ -121,6 +136,9 @@ class KeySpendResetWrites:
         spend_decrement: float,
         expected_reset_at: datetime | None,
         spend_after_reset: float = 0.0,
+        *,
+        expected_max_budget: float | None,
+        expected_budget_duration: str | None,
     ) -> None:
         if _queue_guarded_spend_reset(
             self.batch,
@@ -130,10 +148,12 @@ class KeySpendResetWrites:
             spend_decrement,
             expected_reset_at,
             spend_after_reset,
+            expected_max_budget,
+            expected_budget_duration,
         ):
             return
         self.table.update_many(
-            where={"token": token, "budget_reset_at": expected_reset_at},
+            where={"token": token, "budget_reset_at": expected_reset_at, "budget_duration": expected_budget_duration},
             data=_spend_reset_data(budget_reset_at, spend_decrement),
         )
 
@@ -151,6 +171,8 @@ class UserSpendResetWrites:
         closed_spend: float,
         spend_decrement: float,
         spend_after_reset: float,
+        expected_max_budget: float | None,
+        expected_budget_duration: str | None,
     ) -> None:
         self.batch.execute_raw(
             _USER_CREDIT_RESET_SQL,
@@ -159,6 +181,7 @@ class UserSpendResetWrites:
             repr(spend_decrement),
             _reset_timestamp(expected_reset_at),
             str(4 * ulp(spend_decrement) if spend_after_reset == 0.0 else 0.0),
+            *_budget_config_guard(expected_max_budget, expected_budget_duration),
             repr(closed_spend),
         )
 
@@ -169,6 +192,9 @@ class UserSpendResetWrites:
         spend_decrement: float,
         expected_reset_at: datetime | None,
         spend_after_reset: float = 0.0,
+        *,
+        expected_max_budget: float | None,
+        expected_budget_duration: str | None,
     ) -> None:
         if _queue_guarded_spend_reset(
             self.batch,
@@ -178,10 +204,16 @@ class UserSpendResetWrites:
             spend_decrement,
             expected_reset_at,
             spend_after_reset,
+            expected_max_budget,
+            expected_budget_duration,
         ):
             return
         self.table.update_many(
-            where={"user_id": user_id, "budget_reset_at": expected_reset_at},
+            where={
+                "user_id": user_id,
+                "budget_reset_at": expected_reset_at,
+                "budget_duration": expected_budget_duration,
+            },
             data=_spend_reset_data(budget_reset_at, spend_decrement),
         )
 
@@ -198,6 +230,9 @@ class TeamSpendResetWrites:
         spend_decrement: float,
         expected_reset_at: datetime | None,
         spend_after_reset: float = 0.0,
+        *,
+        expected_max_budget: float | None,
+        expected_budget_duration: str | None,
     ) -> None:
         if _queue_guarded_spend_reset(
             self.batch,
@@ -207,10 +242,16 @@ class TeamSpendResetWrites:
             spend_decrement,
             expected_reset_at,
             spend_after_reset,
+            expected_max_budget,
+            expected_budget_duration,
         ):
             return
         self.table.update_many(
-            where={"team_id": team_id, "budget_reset_at": expected_reset_at},
+            where={
+                "team_id": team_id,
+                "budget_reset_at": expected_reset_at,
+                "budget_duration": expected_budget_duration,
+            },
             data=_spend_reset_data(budget_reset_at, spend_decrement),
         )
 

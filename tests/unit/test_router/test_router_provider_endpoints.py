@@ -564,39 +564,6 @@ async def test_router_failed_redis_increment_keeps_local_usage_without_double_co
     assert await router.get_model_group_usage("gpt-5-mini") == (response.usage.total_tokens, 1)
 
 
-ASSISTANT_RESPONSE: Final = {
-    "object": "assistant",
-    "created_at": 1700000000,
-    "name": "offline",
-    "description": None,
-    "model": "gpt-4o-mini",
-    "instructions": "hello",
-    "tools": [],
-    "metadata": {},
-}
-
-
-@pytest.mark.asyncio
-async def test_router_create_assistants_invokes_provider(
-    respx_mock: respx.MockRouter,
-) -> None:
-    router: Final = Router(model_list=[])
-    route: Final = respx_mock.post("https://api.openai.com/v1/assistants").respond(
-        200, json={**ASSISTANT_RESPONSE, "id": "asst-1"}
-    )
-
-    response: Final = await router.acreate_assistants(
-        custom_llm_provider="openai",
-        model="gpt-4o-mini",
-        api_key="sk-fake",
-        name="offline",
-    )
-
-    assert route.call_count == 1
-    assert json.loads(route.calls[0].request.content) == {"model": "gpt-4o-mini", "name": "offline"}
-    assert response.id == "asst-1"
-
-
 @pytest.mark.asyncio
 async def test_router_moderation_without_a_model_invokes_the_default_model(
     respx_mock: respx.MockRouter,

@@ -155,6 +155,7 @@ mod tests {
                 "/spend/calculate".to_owned(),
                 "/metrics".to_owned(),
                 "/metrics/".to_owned(),
+                "/v1/model*".to_owned(),
             ]))),
             ..GeneralSettings::default()
         };
@@ -247,6 +248,12 @@ mod tests {
     #[case::additional_wildcard("/public-api/users/1", true, Ok(Plan::Public))]
     #[case::additional_needs_license("/spend/calculate", false, Ok(Plan::Key))]
     #[case::builtin_without_license("/", false, Ok(Plan::Public))]
+    #[case::models_wildcard("/v1/models/gpt-4o", true, Ok(Plan::Public))]
+    #[case::models_wildcard_skips_gemini_v1(
+        "/v1/models/gemini-text:generateContent",
+        true,
+        Ok(Plan::Key)
+    )]
     fn public_routes(
         #[case] route: &str,
         #[case] premium: bool,

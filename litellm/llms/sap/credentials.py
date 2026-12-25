@@ -48,10 +48,6 @@ class AICoreDeploymentList(TypedDict, total=False):
     resources: ReadOnly[Sequence[AICoreDeployment]]
 
 
-class AICoreConfiguration(TypedDict):
-    executableId: ReadOnly[str]
-
-
 def _get_home() -> str:
     return os.getenv(HOME_PATH_ENV_VAR, DEFAULT_HOME_PATH)
 
@@ -191,13 +187,9 @@ def _config_credential(config: object, name: str) -> str | None:
     return _str_or_none(values.get(prefixed) if values.get(prefixed) is not None else values.get(name))
 
 
-def _env_name(name: str) -> str:
-    return f"AICORE_{name.upper()}"
-
-
 def extract_credentials(source: Source) -> dict[str, str]:
     """Extract all credentials from a source."""
-    credentials: Final = {}
+    credentials: Final[dict[str, str]] = {}
     for cv in CREDENTIAL_VALUES:
         value = source.get(cv)
         if value is not None:
@@ -227,7 +219,7 @@ def resolve_resource_group(sources: list[Source]) -> str | None:
 
 
 def _parse_service_key_once(
-    service_key: str | dict | None,
+    service_key: str | Mapping[str, object] | None,
 ) -> object:
     """
     Pre-parse service_key if it's a string to avoid repeated JSON parsing.
@@ -260,9 +252,9 @@ def _resolve_credential_from_service_key(service_key: object, cv: CredentialsVal
 
 
 def fetch_credentials(
-    service_key: str | dict | None = None,
+    service_key: str | Mapping[str, object] | None = None,
     profile: str | None = None,
-    **kwargs,
+    **kwargs: object,
 ) -> dict[str, str]:
     """
     Resolution order (first-source-wins):
@@ -503,13 +495,13 @@ class OAuthTokenCache:
 
 
 def get_token_creator(
-    service_key: str | dict | None = None,
+    service_key: str | Mapping[str, object] | None = None,
     profile: str | None = None,
     *,
     timeout: float = 30.0,
     expiry_buffer_minutes: int = 60,
     clock: Callable[[], datetime] = _utc_now,
-    **overrides,
+    **overrides: object,
 ) -> tuple[OAuthTokenCache, str, str]:
     """
     Creates a callable that fetches and caches an OAuth2 bearer token
