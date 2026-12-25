@@ -922,7 +922,15 @@ def get_spend_log_metadata_from_kwargs(kwargs: Mapping[str, object]) -> Mapping[
     )
     if not proxy_filled_metadata_under_a_plant:
         return litellm_metadata
-    return {**metadata, **litellm_metadata}
+    proxy_spend_metadata: Final = as_str_mapping(metadata.get("spend_logs_metadata"))
+    planted_spend_metadata: Final = as_str_mapping(litellm_metadata.get("spend_logs_metadata"))
+    if proxy_spend_metadata is None or planted_spend_metadata is None:
+        return {**metadata, **litellm_metadata}
+    return {
+        **metadata,
+        **litellm_metadata,
+        "spend_logs_metadata": {**proxy_spend_metadata, **planted_spend_metadata},
+    }
 
 
 def _budget_reservation_on_auth_object(user_api_key_auth: object) -> object:

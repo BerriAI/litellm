@@ -366,6 +366,37 @@ def test_spend_row_keeps_the_callers_spend_logs_metadata_beside_a_planted_litell
     assert planted == {"user_api_key_hash": "hash", "applied_guardrails": ["pre"]}
 
 
+@pytest.mark.parametrize("build_row", (legacy_logging_payload, spendlogs_payload_rust))
+def test_spend_row_keeps_the_callers_spend_logs_metadata_beside_a_planted_bucket_with_its_own(
+    build_row: Callable[[dict[str, object], object, datetime.datetime, datetime.datetime, None], SpendLogsPayload],
+) -> None:
+    hashes: Final = {"block_size": 16, "hash_ids": ["h1"]}
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = build_row(
+        {
+            "model": "gpt-4o-mini",
+            "litellm_params": {
+                "metadata": {
+                    "litellm_api_version": "1.0.0",
+                    "user_api_key_hash": "hash",
+                    "spend_logs_metadata": {"team": "search", "prefix_block_hashes": {"hash_ids": ["forged"]}},
+                },
+                "litellm_metadata": {
+                    "user_api_key_hash": "hash",
+                    "spend_logs_metadata": {"prefix_block_hashes": hashes},
+                },
+            },
+        },
+        litellm.ModelResponse(id="chatcmpl-test", choices=[]),
+        now,
+        now,
+        None,
+    )
+
+    stored: Final = TypeAdapter(Mapping[str, object]).validate_json(payload["metadata"])
+    assert stored["spend_logs_metadata"] == {"team": "search", "prefix_block_hashes": hashes}
+
+
 @pytest.mark.parametrize("no_log", [True, False])
 def test_get_logging_payload_stores_request_and_response_only_without_no_log(
     monkeypatch: pytest.MonkeyPatch, no_log: bool
