@@ -3950,3 +3950,24 @@ async def test_a_null_cache_key_reuses_a_keyless_requests_streamed_first_round(
     assert (keyless.output_text, null_key.output_text) == ("only answer", "only answer")
     assert upstream.call_count == 1, "A null cache_key must behave like no key"
 
+
+@pytest.mark.asyncio
+async def test_a_keyed_auto_execute_request_repeated_under_its_key_is_served_from_the_cache(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    response_cache: litellm.Cache,
+    echo_tool_run_after_the_round_is_cached: AsyncMock,
+    cache_writes_settled: Callable[[], Awaitable[None]],
+) -> None:
+    upstream: Final = _serve_responses(respx_mock, monkeypatch, (_ok(_ROUND_ONE_BODY), _ok(_ROUND_TWO_BODY)))
+    caller_key: Final = f"caller-{uuid.uuid4().hex}"
+
+    with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
+        first: Final = await _keyed_echo_response(caller_key, stream=False)
+        await cache_writes_settled()
+        repeat: Final = await _keyed_echo_response(caller_key, stream=False)
+
+    assert (first.output_text, repeat.output_text) == ("PING", "PING")
+    assert upstream.call_count == 2, "The repeat under the same cache_key must come from the cache"
+    assert echo_tool_run_after_the_round_is_cached.await_count == 1
+

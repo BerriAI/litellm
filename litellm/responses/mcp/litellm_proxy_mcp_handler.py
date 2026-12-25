@@ -1739,6 +1739,8 @@ class LiteLLM_Proxy_MCP_Handler:
 
     @staticmethod
     def gateway_round_params(params: Mapping[str, _V]) -> Mapping[str, _V | Mapping[str, object]]:
+        if params.get("cache_key") is None:
+            return params
         return MappingProxyType(
             {
                 **{key: value for key, value in params.items() if key != "cache_key"},

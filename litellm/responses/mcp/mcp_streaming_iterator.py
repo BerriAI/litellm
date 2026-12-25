@@ -1073,7 +1073,8 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
 
                 # Make follow-up call with streaming
                 follow_up_params: Final = self.original_request_params.copy()
-                follow_up_params.pop("cache_key", None)
+                if self.original_request_params.get("cache_key") is not None:
+                    follow_up_params.pop("cache_key")
                 follow_up_params.update(
                     {
                         "input": follow_up_input,
