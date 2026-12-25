@@ -3570,6 +3570,7 @@ async def test_a_call_to_a_name_two_servers_list_runs_the_tool_the_model_was_sho
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("alias_on", ["first", "second"], ids=["alias_on_the_first_server", "alias_on_the_second"])
 @pytest.mark.parametrize(
     ("held", "called", "ran"),
     [
@@ -3579,12 +3580,14 @@ async def test_a_call_to_a_name_two_servers_list_runs_the_tool_the_model_was_sho
     ],
 )
 async def test_a_call_runs_on_the_server_whose_short_prefix_it_was_listed_under(
-    monkeypatch: pytest.MonkeyPatch, held: tuple[str, ...], called: str, ran: tuple[str, str]
+    monkeypatch: pytest.MonkeyPatch, alias_on: str, held: tuple[str, ...], called: str, ran: tuple[str, str]
 ):
     monkeypatch.setenv("LITELLM_USE_SHORT_MCP_TOOL_PREFIX", "true")
+    named: Final = {"alias": "search"} if alias_on == "first" else {"server_name": "search"}
+    other: Final = {"server_name": "search"} if alias_on == "first" else {"alias": "search"}
     servers: Final = (
-        MCPServer(server_id="srv-10", name="search", alias="search", short_prefix="gqK", transport=MCPTransport.http),
-        MCPServer(server_id="srv-11", name="bsrv", server_name="search", short_prefix="bQz", transport=MCPTransport.http),
+        MCPServer(server_id="srv-10", name="search", short_prefix="gqK", transport=MCPTransport.http, **named),
+        MCPServer(server_id="srv-11", name="bsrv", short_prefix="bQz", transport=MCPTransport.http, **other),
         MCPServer(server_id="srv-3", name="clock", alias="clock", short_prefix="cLk", transport=MCPTransport.http),
     )
     _shown, routed = await _shown_and_ran(monkeypatch, _key_holding(*held), (_entry("litellm_proxy"),), servers, called)
