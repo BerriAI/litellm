@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial, reduce
+from itertools import chain, repeat
 from types import EllipsisType
 from typing import Final, NoReturn, Protocol, TypeAlias, overload
 from urllib.parse import urlsplit
@@ -1613,6 +1614,11 @@ async def _get_tools_from_mcp_servers(
             )
             aggregated = AggregateToolListing(
                 tools=[tool for tools, _ in results for tool in tools],
+                listed_by=tuple(
+                    chain.from_iterable(
+                        repeat(server.server_id, len(tools)) for server, (tools, _) in zip(admitted_servers, results)
+                    )
+                ),
                 outcomes={
                     _aggregate_server_key(server): outcome for server, (_, outcome) in zip(admitted_servers, results)
                 }

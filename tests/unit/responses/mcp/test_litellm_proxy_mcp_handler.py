@@ -59,6 +59,7 @@ from litellm.responses import main as responses_main
 from litellm.responses.mcp import litellm_proxy_mcp_handler as mcp_handler_module
 from litellm.responses.mcp.litellm_proxy_mcp_handler import (
     LiteLLM_Proxy_MCP_Handler,
+    MCPGatewayListing,
 )
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
@@ -2143,7 +2144,7 @@ async def test_get_mcp_tools_from_manager_enables_list_tools_logging(monkeypatch
     )
 
     user_auth = UserAPIKeyAuth(api_key="test_key", user_id="test_user")
-    tools, _server_names = await LiteLLM_Proxy_MCP_Handler._get_mcp_tools_from_manager(
+    tools, _server_names, _listed_by = await LiteLLM_Proxy_MCP_Handler._get_mcp_tools_from_manager(
         user_api_key_auth=user_auth,
         mcp_tools_with_litellm_proxy=[{"type": "mcp", "server_url": "litellm_proxy/mcp/deepwiki"}],
     )
@@ -2968,6 +2969,8 @@ UPSTREAM_TOOLS: Final = MappingProxyType(
         "team-docs": (MCPTool(name="lookup", inputSchema={"type": "object"}),),
         "kb_name": (MCPTool(name="lookup", inputSchema={"type": "object"}),),
         "docs_b": (MCPTool(name="lookup", inputSchema={"type": "object"}),),
+        "notes": (MCPTool(name="find", description="notes find", inputSchema={"type": "object"}),),
+        "clock2": (MCPTool(name="get_time", description="clock2 get_time", inputSchema={"type": "object"}),),
     }
 )
 CLOCK_SHOWING_TIME_AS_WEATHER: Final = MCPServer(
@@ -3069,7 +3072,7 @@ async def _listing_through_the_gateway(
     toolset_table: types.SimpleNamespace | None = None,
     agent_permission: LiteLLM_ObjectPermissionTable | None = None,
     servers: Sequence[MCPServer] = GATEWAY_SERVERS,
-) -> tuple[list[MCPTool], list[str]]:
+) -> MCPGatewayListing:
     async with _serving_the_gateway(
         monkeypatch, user_api_key_auth, granted_toolsets, toolset_table, agent_permission, servers
     ):
@@ -3088,7 +3091,7 @@ async def _tools_listed_through_the_gateway(
     toolset_table: types.SimpleNamespace | None = None,
     agent_permission: LiteLLM_ObjectPermissionTable | None = None,
 ) -> list[str]:
-    tools, _server_names = await _listing_through_the_gateway(
+    tools, _server_names, _listed_by = await _listing_through_the_gateway(
         monkeypatch,
         user_api_key_auth,
         [{"type": "mcp", "server_url": url} for url in server_urls],
@@ -3126,10 +3129,10 @@ async def _calls_the_entries_run(
     servers: Sequence[MCPServer] = GATEWAY_SERVERS,
     granted_toolsets: tuple[str, ...] = ("ts-granted",),
 ) -> tuple[str, ...]:
-    tools, server_names = await _listing_through_the_gateway(
+    tools, server_names, listed_by = await _listing_through_the_gateway(
         monkeypatch, user, mcp_tools, _team_grants(*granted_toolsets), servers=servers
     )
-    _deduplicated, tool_server_map = LiteLLM_Proxy_MCP_Handler._deduplicate_mcp_tools(tools, server_names)
+    _deduplicated, tool_server_map = LiteLLM_Proxy_MCP_Handler._deduplicate_mcp_tools(tools, server_names, listed_by)
     tool_choice: Final = {
         "type": "allowed_tools",
         "mode": "auto",
@@ -3503,6 +3506,97 @@ async def test_a_call_runs_on_the_server_that_listed_it_when_one_servers_name_is
     assert (routed.server_id, call_tool.await_args.kwargs["name"]) == (server_id, "lookup")
 
 
+NOTES_SHOWING_FIND_AS_CALC_ADD: Final = MCPServer(
+    server_id="srv-8",
+    name="notes",
+    alias="notes",
+    transport=MCPTransport.http,
+    tool_name_to_display_name={"find": "calc-add"},
+)
+SECOND_CLOCK_SHOWING_TIME_AS_WEATHER: Final = MCPServer(
+    server_id="srv-9",
+    name="clock2",
+    alias="clock2",
+    transport=MCPTransport.http,
+    tool_name_to_display_name={"get_time": "not-get_weather"},
+)
+async def _shown_and_ran(
+    monkeypatch: pytest.MonkeyPatch,
+    user: UserAPIKeyAuth,
+    mcp_tools: Sequence[Mapping[str, object]],
+    servers: Sequence[MCPServer],
+    called: str,
+) -> tuple[str | None, tuple[str, str]]:
+    async with _serving_the_gateway(monkeypatch, user, _no_toolset_grants, servers=servers):
+        tools, tool_server_map = await LiteLLM_Proxy_MCP_Handler.process_mcp_tools_without_openai_transform(
+            user, list(mcp_tools)
+        )
+        from litellm.proxy.mcp_server import mcp_server_manager
+
+        manager: Final = mcp_server_manager.global_mcp_server_manager
+        call_tool: Final = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="ran")]))
+        monkeypatch.setattr(manager, "call_tool", call_tool)
+        await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+            tool_server_map=tool_server_map,
+            tool_calls=[{"id": "call-1", "function": {"name": called, "arguments": "{}"}}],
+            user_api_key_auth=user,
+        )
+        assert call_tool.await_args is not None
+        routed: Final = manager.get_mcp_server_by_name(call_tool.await_args.kwargs["server_name"])
+    shown: Final = next(tool for tool in tools if tool.name == called)
+    assert routed is not None
+    return shown.description, (routed.server_id, call_tool.await_args.kwargs["name"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calc_first", [True, False], ids=["calc_entry_first", "notes_entry_first"])
+async def test_a_call_to_a_name_two_servers_list_runs_the_tool_the_model_was_shown(
+    monkeypatch: pytest.MonkeyPatch, calc_first: bool
+):
+    entries: Final = (_entry("litellm_proxy/mcp/calc"), _entry("litellm_proxy/mcp/notes"))
+    shown, ran = await _shown_and_ran(
+        monkeypatch,
+        _key_holding("srv-1", "srv-8"),
+        entries if calc_first else entries[::-1],
+        (*GATEWAY_SERVERS, NOTES_SHOWING_FIND_AS_CALC_ADD),
+        "calc-add",
+    )
+
+    assert ran == {None: ("srv-1", "add"), "notes find": ("srv-8", "find")}[shown]
+
+
+@pytest.mark.asyncio
+async def test_two_servers_showing_one_display_name_run_the_one_the_model_was_shown(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    shown, ran = await _shown_and_ran(
+        monkeypatch,
+        _key_holding("srv-3", "srv-9"),
+        (_entry("litellm_proxy"),),
+        (CLOCK_SHOWING_TIME_AS_WEATHER, SECOND_CLOCK_SHOWING_TIME_AS_WEATHER),
+        "not-get_weather",
+    )
+
+    assert ran == {None: ("srv-3", "get_time"), "clock2 get_time": ("srv-9", "get_time")}[shown]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calc_first", [True, False], ids=["calc_entry_first", "notes_entry_first"])
+async def test_an_entrys_allowed_tools_keep_its_own_servers_tool_when_another_server_shows_the_same_name(
+    monkeypatch: pytest.MonkeyPatch, calc_first: bool
+):
+    user: Final = _key_holding("srv-1", "srv-8")
+    entries: Final = (_entry("litellm_proxy/mcp/calc", ["add"]), _entry("litellm_proxy/mcp/notes"))
+    async with _serving_the_gateway(
+        monkeypatch, user, _no_toolset_grants, servers=(*GATEWAY_SERVERS, NOTES_SHOWING_FIND_AS_CALC_ADD)
+    ):
+        tools, _ = await LiteLLM_Proxy_MCP_Handler.process_mcp_tools_without_openai_transform(
+            user, list(entries if calc_first else entries[::-1])
+        )
+
+    assert [(tool.name, tool.description) for tool in tools] == [("calc-add", None)]
+
+
 @pytest.mark.asyncio
 async def test_a_non_string_allowed_tools_item_allows_nothing_and_leaves_an_openapi_servers_names_matching(
     monkeypatch: pytest.MonkeyPatch,
@@ -3525,7 +3619,7 @@ async def test_a_non_string_allowed_tools_item_allows_nothing_and_leaves_an_open
                 for tool in LiteLLM_Proxy_MCP_Handler._filter_mcp_tools_by_allowed_tools(
                     listed,
                     [{"type": "mcp", "server_url": "litellm_proxy/mcp/petstore", "allowed_tools": allowed_tools}],
-                    ["petstore"],
+                    (petstore, petstore),
                 )
             ]
             for allowed_tools in ([1, "get_pet"], [None])
@@ -4137,7 +4231,7 @@ async def test_toolset_url_next_to_server_urls_lists_only_the_toolset_and_the_he
     async def granted(context: UserAPIKeyAuth) -> frozenset[str]:
         return frozenset({"ts-1"})
 
-    _, server_names = await LiteLLM_Proxy_MCP_Handler._get_mcp_tools_from_manager(
+    _, server_names, _ = await LiteLLM_Proxy_MCP_Handler._get_mcp_tools_from_manager(
         user_api_key_auth=_key_with(mcp_servers=["id-direct"], mcp_toolsets=["ts-1"]),
         mcp_tools_with_litellm_proxy=[
             {"type": "mcp", "server_url": f"litellm_proxy/mcp/{name}"}
