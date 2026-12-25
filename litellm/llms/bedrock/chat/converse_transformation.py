@@ -3137,8 +3137,7 @@ class AmazonConverseConfig(BaseConfig):
                         AnthropicCacheControlHook.record_gateway_injection(litellm_params, 1)
                     break
 
-        history_has_tool_calls: Final = messages is not None and has_tool_call_blocks(messages)
-        if not bedrock_tools and "tools" in additional_request_params and history_has_tool_calls:
+        if not bedrock_tools and "tools" in additional_request_params:
             bedrock_tools.extend(_bedrock_tools_pt(add_dummy_tool(custom_llm_provider="bedrock_converse")))
 
         bedrock_tool_config: ToolConfigBlock | None = None

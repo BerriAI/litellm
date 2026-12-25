@@ -4563,7 +4563,6 @@ async def test_anthropic_messages_on_converse_sends_claude_toolset_as_sent(
     fields: Final = body["additionalModelRequestFields"]
     assert fields["tools"] == [toolset]
     assert not any("computer-use" in beta for beta in fields.get("anthropic_beta", []))
-    assert "toolConfig" not in body
     assert [block["name"] for block in response["content"] if block["type"] == "tool_use"] == ["screenshot"]
 
 
@@ -4583,25 +4582,35 @@ async def test_anthropic_messages_on_converse_keeps_custom_tools_in_tool_config_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("toolset", [_COMPUTER_TOOLSET, _BROWSER_TOOLSET], ids=["computer", "browser"])
-async def test_anthropic_messages_on_converse_defines_a_tool_config_for_a_continued_toolset_turn(
+async def test_anthropic_messages_on_converse_sends_one_tool_config_on_every_toolset_turn(
     respx_mock: respx.Router, monkeypatch: pytest.MonkeyPatch, toolset: dict[str, object]
 ) -> None:
-    """Bedrock Converse answers 400 "The toolConfig field must be defined when using toolUse and toolResult
-    content blocks." when the tools ride only in additionalModelRequestFields (live, us-east-1, 2026-12-25)."""
+    """Converse answers 400 "The toolConfig field must be defined when using toolUse and toolResult content blocks."
+    when every tool rides in additionalModelRequestFields, and 400 "The `tools` list differs from the one this block
+    was created with" when a resent thinking block's turn had other tools (live, us-east-1, 2026-12-25)."""
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
 
-    body, _ = await _messages_body_sent_to_converse(respx_mock, [toolset], _SCREENSHOT_HISTORY)
+    first_turn, _ = await _messages_body_sent_to_converse(respx_mock, [toolset], _SCREENSHOT_HISTORY[:1])
+    continued_turn, _ = await _messages_body_sent_to_converse(respx_mock, [toolset], _SCREENSHOT_HISTORY)
 
-    assert body["additionalModelRequestFields"]["tools"] == [toolset]
-    assert len(body["toolConfig"]["tools"]) == 1
-    assert [block for message in body["messages"] for block in message["content"] if "toolUse" in block]
+    assert len(continued_turn["toolConfig"]["tools"]) == 1
+    assert continued_turn["toolConfig"] == first_turn["toolConfig"]
+    assert continued_turn["additionalModelRequestFields"]["tools"] == [toolset]
 
 
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
     ("tool", "computer_use_beta"),
-    [(_BROWSER_TOOLSET, False), (_COMPUTER_TOOLSET, False), ({"type": "bash_20250124", "name": "bash"}, True)],
-    ids=["browser_toolset", "computer_toolset", "bash"],
+    [
+        (_BROWSER_TOOLSET, False),
+        (_COMPUTER_TOOLSET, False),
+        ({"type": "bash_20250124", "name": "bash"}, True),
+        (
+            {"type": "computer_20251124", "name": "computer", "display_width_px": 1024, "display_height_px": 768},
+            True,
+        ),
+    ],
+    ids=["browser_toolset", "computer_toolset", "bash", "computer"],
 )
 def test_chat_completion_on_converse_carries_a_typed_claude_tool_through_a_continued_turn(
     respx_mock: respx.Router, tool: dict[str, object], computer_use_beta: bool
@@ -4610,26 +4619,30 @@ def test_chat_completion_on_converse_carries_a_typed_claude_tool_through_a_conti
         return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
     )
     tool_call: Final = {"id": "tooluse_shot", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}
+    first_turn: Final = [{"role": "user", "content": "Take a screenshot of the screen."}]
+    continued_turn: Final = [
+        *first_turn,
+        {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": "tooluse_shot", "content": "A desktop with a browser open."},
+    ]
 
-    litellm.completion(
-        model=_CLAUDE_ON_CONVERSE,
-        messages=[
-            {"role": "user", "content": "Take a screenshot of the screen."},
-            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
-            {"role": "tool", "tool_call_id": "tooluse_shot", "content": "A desktop with a browser open."},
-        ],
-        tools=[tool],
-        aws_access_key_id="test-access-key",
-        aws_secret_access_key="test-secret-key",
-        aws_region_name="us-east-1",
-        client=HTTPHandler(),
-    )
+    for messages in (first_turn, continued_turn):
+        litellm.completion(
+            model=_CLAUDE_ON_CONVERSE,
+            messages=messages,
+            tools=[tool],
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+        )
 
-    body: Final = json.loads(route.calls.last.request.content)
-    fields: Final = body["additionalModelRequestFields"]
+    first_body, continued_body = (json.loads(call.request.content) for call in route.calls)
+    fields: Final = continued_body["additionalModelRequestFields"]
     assert fields["tools"] == [tool]
     assert any("computer-use" in beta for beta in fields.get("anthropic_beta", [])) is computer_use_beta
-    assert len(body["toolConfig"]["tools"]) == 1
+    assert len(continued_body["toolConfig"]["tools"]) == 1
+    assert continued_body["toolConfig"] == first_body["toolConfig"]
 
 
 def test_transform_request_with_bash_tool_only():
