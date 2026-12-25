@@ -19,18 +19,29 @@ from litellm.types.services import ServiceTypes
 ReadTagCreationTimes: TypeAlias = Callable[[Sequence[str]], Awaitable[Mapping[str, datetime]]]
 
 
-def _latest_billed_at(first: SpendUpdateQueueItem, second: SpendUpdateQueueItem) -> datetime | None:
-    """The later time, so a merged charge is never dropped because part of it is older than its tag."""
-    times: Final = (first.get("billed_at"), second.get("billed_at"))
-    return None if times[0] is None or times[1] is None else max(times[0], times[1])
+def _charges(update: SpendUpdateQueueItem) -> tuple[tuple[datetime | None, float], ...]:
+    """Each charge in ``update`` with the time it was billed. A merged update holds one per request."""
+    return update.get("charges") or ((update.get("billed_at"), update.get("response_cost") or 0),)
 
 
-def _belongs_to_its_tag(update: SpendUpdateQueueItem, created_at: Mapping[str, datetime]) -> bool:
-    billed_at: Final = update.get("billed_at")
-    if update.get("entity_type") != Litellm_EntityType.TAG or billed_at is None:
-        return True
+def _has_timed_tag_spend(update: SpendUpdateQueueItem) -> bool:
+    return update.get("entity_type") == Litellm_EntityType.TAG and any(
+        billed_at is not None for billed_at, _ in _charges(update)
+    )
+
+
+def _since_tag_creation(
+    update: SpendUpdateQueueItem, created_at: Mapping[str, datetime]
+) -> SpendUpdateQueueItem | None:
+    if not _has_timed_tag_spend(update):
+        return update
     tag_created_at: Final = created_at.get(update.get("entity_id") or "")
-    return tag_created_at is not None and tag_created_at <= billed_at
+    counted: Final = tuple(
+        cost
+        for billed_at, cost in _charges(update)
+        if billed_at is None or (tag_created_at is not None and tag_created_at <= billed_at)
+    )
+    return {**update, "response_cost": sum(counted)} if counted else None
 
 
 class SpendUpdateQueue(BaseUpdateQueue):
@@ -41,6 +52,8 @@ class SpendUpdateQueue(BaseUpdateQueue):
     def __init__(self):
         super().__init__()
         self.update_queue: asyncio.Queue[SpendUpdateQueueItem] = asyncio.Queue(maxsize=LITELLM_ASYNCIO_QUEUE_MAXSIZE)
+        # spend from a cancelled flush, kept outside the queue because the queue may have filled up since
+        self._cancelled_flush: tuple[SpendUpdateQueueItem, ...] = ()
 
     async def flush_and_get_aggregated_db_spend_update_transactions(
         self,
@@ -51,9 +64,11 @@ class SpendUpdateQueue(BaseUpdateQueue):
         With ``read_tag_creation_times``, spend billed before its tag's row was created is left out: it would
         otherwise be added to a row that is meant to start at zero.
         """
-        updates: Final[list[SpendUpdateQueueItem]] = (  # mutable-ok: the drained queue, only read here
+        drained: Final[list[SpendUpdateQueueItem]] = (  # mutable-ok: the drained queue, only read here
             await self.flush_all_updates_from_in_memory_queue()
         )
+        updates: Final = (*self._cancelled_flush, *drained)
+        self._cancelled_flush = ()
         await self._emit_new_item_added_to_queue_event(queue_size=self.update_queue.qsize())
         if len(updates) > 0:
             verbose_proxy_logger.info(
@@ -73,26 +88,19 @@ class SpendUpdateQueue(BaseUpdateQueue):
         self, updates: Sequence[SpendUpdateQueueItem], read_tag_creation_times: ReadTagCreationTimes
     ) -> tuple[SpendUpdateQueueItem, ...]:
         tag_names: Final = tuple(
-            sorted(
-                {
-                    update.get("entity_id") or ""
-                    for update in updates
-                    if update.get("entity_type") == Litellm_EntityType.TAG and update.get("billed_at") is not None
-                }
-            )
+            sorted({update.get("entity_id") or "" for update in updates if _has_timed_tag_spend(update)})
         )
         if not tag_names:
             return tuple(updates)
         try:
             created_at: Final = await read_tag_creation_times(tag_names)
         except asyncio.CancelledError:
-            for update in updates:
-                self.update_queue.put_nowait(update)
+            self._cancelled_flush = (*updates, *self._cancelled_flush)
             raise
         except Exception as e:  # noqa: BLE001  # a failed read must not lose the spend already taken off the queue
             verbose_proxy_logger.warning("Spend tracking - could not read tag creation times, keeping all: %s", e)
             return tuple(updates)
-        return tuple(update for update in updates if _belongs_to_its_tag(update, created_at))
+        return tuple(counted for update in updates if (counted := _since_tag_creation(update, created_at)) is not None)
 
     async def add_update(self, update: SpendUpdateQueueItem):
         """Enqueue an update to the spend update queue"""
@@ -168,6 +176,8 @@ class SpendUpdateQueue(BaseUpdateQueue):
         Key=entity_type:entity_id
         Value=SpendUpdateQueueItem
         """
+        # one time per charge, so a tag created between two merged requests is only charged for the later one
+        tag_charges: Final[dict[str, list[tuple[datetime | None, float]]]] = {}  # mutable-ok: local accumulator
         for update in updates:
             _key = f"{update.get('entity_type')}:{update.get('entity_id')}"
             if _key not in _in_memory_map:
@@ -176,13 +186,14 @@ class SpendUpdateQueue(BaseUpdateQueue):
             else:
                 current_cost = _in_memory_map[_key].get("response_cost", 0) or 0
                 update_cost = update.get("response_cost", 0) or 0
-                merged: SpendUpdateQueueItem = {**_in_memory_map[_key], "response_cost": current_cost + update_cost}
-                _in_memory_map[_key] = (
-                    {**merged, "billed_at": _latest_billed_at(merged, update)} if "billed_at" in merged else merged
-                )
+                _in_memory_map[_key]["response_cost"] = current_cost + update_cost
+            if update.get("entity_type") == Litellm_EntityType.TAG:
+                tag_charges.setdefault(_key, []).extend(_charges(update))
 
         for _key, update in _in_memory_map.items():
-            aggregated_spend_updates.append(update)
+            aggregated_spend_updates.append(
+                {**update, "charges": tuple(tag_charges[_key])} if _key in tag_charges else update
+            )
 
         verbose_proxy_logger.debug("Aggregated spend updates: %s", aggregated_spend_updates)
         return aggregated_spend_updates

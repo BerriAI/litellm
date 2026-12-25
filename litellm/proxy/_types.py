@@ -6007,6 +6007,7 @@ class SpendUpdateQueueItem(TypedDict, total=False):
     entity_id: str
     response_cost: float | None
     billed_at: ReadOnly[datetime | None]
+    charges: ReadOnly[tuple[tuple[datetime | None, float], ...]]
 
 
 class ToolDiscoveryQueueItem(TypedDict, total=False):
