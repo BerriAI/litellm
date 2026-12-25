@@ -30,6 +30,7 @@ from litellm.llms.base_llm.realtime.http_transformation import BaseRealtimeHTTPC
 from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig
 from litellm.llms.custom_httpx.llm_http_handler import BaseLLMHTTPHandler
 from litellm.llms.openai.common_utils import resolve_openai_compatible_api_key
+from litellm.llms.openai.data_residency import infer_openai_data_residency
 from litellm.llms.xai.common_utils import XAIModelInfo
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES, VertexAccessTokenResolver
@@ -1124,17 +1125,21 @@ async def _arealtime(
     user: Final = kwargs.get("user", None)
     litellm_params: Final = GenericLiteLLMParams(**kwargs)
 
-    litellm_params_dict: Final[dict[str, object]] = {  # mutable-ok: update_from_kwargs pops from it
-        **get_litellm_params(**kwargs),
-        CallTypes.arealtime.value: True,
-    }
-
     model, _custom_llm_provider, dynamic_api_key, dynamic_api_base = get_llm_provider(
         model=model,
         custom_llm_provider=litellm_params.custom_llm_provider,
         api_base=api_base,
         api_key=api_key,
     )
+    openai_websocket_api_base: Final = (
+        dynamic_api_base or litellm_params.api_base or litellm.api_base or "https://api.openai.com/"
+    )
+
+    litellm_params_dict: Final[dict[str, object]] = {  # mutable-ok: update_from_kwargs pops from it
+        **get_litellm_params(**kwargs),
+        "data_residency": infer_openai_data_residency(_custom_llm_provider, openai_websocket_api_base),
+        CallTypes.arealtime.value: True,
+    }
 
     upstream_query_params: Final = _query_params_with_provider_model(query_params, model)
 
@@ -1269,7 +1274,7 @@ async def _arealtime(
             drop_params=drop_params,
         )
     elif _custom_llm_provider == "openai":
-        api_base = dynamic_api_base or litellm_params.api_base or litellm.api_base or "https://api.openai.com/"
+        api_base = openai_websocket_api_base
         api_key = await resolve_openai_bearer_token_async(
             static_api_key=openai_static_api_key(dynamic_api_key), api_base=api_base, litellm_params=kwargs
         )

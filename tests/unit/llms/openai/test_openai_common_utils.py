@@ -871,9 +871,9 @@ def test_openai_api_base_from_secrets_prefers_openai_base_url(monkeypatch: pytes
 
 
 @pytest.mark.usefixtures("no_openai_api_base_env")
-def test_openai_api_base_from_secrets_asks_the_secret_manager_once_a_minute(monkeypatch: pytest.MonkeyPatch):
+def test_openai_api_base_from_secrets_asks_the_secret_manager_once_every_ten_seconds(monkeypatch: pytest.MonkeyPatch):
     manager: Final = _use_secret_manager(monkeypatch, {})
-    clock_readings: Final = iter((0.0, 30.0, 59.9, 60.0))
+    clock_readings: Final = iter((0.0, 5.0, 9.9, 10.0))
 
     answers: Final = [openai_api_base_from_secrets(clock=lambda: next(clock_readings)) for _ in range(4)]
 
@@ -882,13 +882,13 @@ def test_openai_api_base_from_secrets_asks_the_secret_manager_once_a_minute(monk
 
 
 @pytest.mark.usefixtures("no_openai_api_base_env")
-def test_openai_api_base_from_secrets_picks_up_a_rotated_base_in_the_next_minute(monkeypatch: pytest.MonkeyPatch):
+def test_openai_api_base_from_secrets_picks_up_a_rotated_base_ten_seconds_later(monkeypatch: pytest.MonkeyPatch):
     manager: Final = _use_secret_manager(monkeypatch, {"OPENAI_BASE_URL": "https://old.example/v1"})
-    first: Final = openai_api_base_from_secrets(clock=lambda: 10.0)
+    first: Final = openai_api_base_from_secrets(clock=lambda: 1.0)
     manager.secrets["OPENAI_BASE_URL"] = "https://new.example/v1"
 
-    assert (first, openai_api_base_from_secrets(clock=lambda: 20.0)) == ("https://old.example/v1", "https://old.example/v1")
-    assert openai_api_base_from_secrets(clock=lambda: 70.0) == "https://new.example/v1"
+    assert (first, openai_api_base_from_secrets(clock=lambda: 9.0)) == ("https://old.example/v1", "https://old.example/v1")
+    assert openai_api_base_from_secrets(clock=lambda: 11.0) == "https://new.example/v1"
 
 
 @pytest.mark.usefixtures("no_openai_api_base_env")

@@ -778,7 +778,7 @@ class OpenAICredentials(NamedTuple):
 
 
 OPENAI_API_BASE_SECRET_NAMES: Final = ("OPENAI_BASE_URL", "OPENAI_API_BASE")
-_SECRET_MANAGER_REFRESH_SECONDS: Final = 60
+_SECRET_MANAGER_REFRESH_SECONDS: Final = 10
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -801,7 +801,7 @@ class _SecretManagerWindow:
 def openai_api_base_from_secrets(clock: Callable[[], float] = time.monotonic) -> str | None:
     """
     The OPENAI_BASE_URL, else OPENAI_API_BASE, that requests read. Several host checks run per request, so a read
-    that reaches a secret manager is reused for up to a minute instead of costing each check a manager call, while
+    that reaches a secret manager is reused for up to ten seconds instead of costing each check a manager call, while
     an edit to either environment variable takes effect at once.
     """
     if not any(map(secret_manager_would_be_consulted, OPENAI_API_BASE_SECRET_NAMES)):
