@@ -3,6 +3,7 @@ A2A Streaming Iterator with token tracking and logging support.
 """
 
 import asyncio
+import traceback
 from collections.abc import AsyncIterator, Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
@@ -172,18 +173,32 @@ class A2AStreamingIterator:
             # Build result for logging
             result: Final = self._build_logging_result(usage)
 
-            # Call success handlers - they will build standard_logging_object
-            spawn_logging_task(
-                asyncio.get_running_loop(),
-                self.logging_obj.dispatch_success_handlers(
-                    result,
-                    start_time=self.start_time,
-                    end_time=end_time,
-                    cache_hit=None,
-                    prefer_async_handlers=True,
-                ),
-                task_name="A2A stream success log",
+            # Determine if the stream ended in failure (non-completed status or JSON-RPC error)
+            ended_in_failure = self.saw_error or (
+                self.final_chunk is not None and not self._is_completed_chunk(self.final_chunk)
             )
+
+            if ended_in_failure:
+                # Call failure handlers with the agent's status/message as the error
+                error_message = self._reply_text() or "A2A stream failure"
+                exc = Exception(error_message)
+                traceback_str = "".join(traceback.format_exception(exc))
+                await self.logging_obj.dispatch_failure_handlers(
+                    exc, traceback_str, prefer_async_handlers=True
+                )
+            else:
+                # Call success handlers - they will build standard_logging_object
+                spawn_logging_task(
+                    asyncio.get_running_loop(),
+                    self.logging_obj.dispatch_success_handlers(
+                        result,
+                        start_time=self.start_time,
+                        end_time=end_time,
+                        cache_hit=None,
+                        prefer_async_handlers=True,
+                    ),
+                    task_name="A2A stream success log",
+                )
 
             verbose_logger.info(
                 "A2A streaming completed: prompt_tokens=%s, completion_tokens=%s, total_tokens=%s, response_cost=%s",
