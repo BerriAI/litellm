@@ -58,6 +58,22 @@ class TestDigestMode(unittest.IsolatedAsyncioTestCase):
         bucket = list(self.slack_alerting.digest_buckets.values())[0]
         self.assertEqual(bucket["count"], 5)
 
+    async def test_a_digest_keeps_the_api_base_without_its_userinfo(self):
+        url_password = "pass" + "word-" + "x" * 8
+        await self.slack_alerting.send_alert(
+            message="`Requests are hanging`",
+            level="Medium",
+            alert_type=AlertType.llm_requests_hanging,
+            alerting_metadata={},
+            request_model="gpt-4",
+            api_base=f"https://user:{url_password}@host.test/v1",
+        )
+
+        self.assertEqual(
+            [(key, entry["api_base"]) for key, entry in self.slack_alerting.digest_buckets.items()],
+            [("llm_requests_hanging:gpt-4:https://*****@host.test/v1", "https://*****@host.test/v1")],
+        )
+
     async def test_different_models_get_separate_digests(self):
         """Different models should produce separate digest entries."""
         await self.slack_alerting.send_alert(

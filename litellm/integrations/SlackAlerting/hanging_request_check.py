@@ -15,6 +15,7 @@ import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.types.integrations.slack_alerting import (
     HANGING_ALERT_BUFFER_TIME_SECONDS,
     MAX_OLDEST_HANGING_REQUESTS_TO_CHECK,
@@ -69,13 +70,12 @@ class AlertingHangingRequestCheck:
             return
 
         model: Final = request_data.get("model", "")
-        api_base: str | None = None
-
-        if request_data.get("deployment", None) is not None and isinstance(request_data["deployment"], dict):
-            api_base = litellm.get_api_base(
-                model=model,
-                optional_params=request_data["deployment"].get("litellm_params", {}),
-            )
+        sent_api_base: Final = (
+            litellm.get_api_base(model=model, optional_params=request_data["deployment"].get("litellm_params", {}))
+            if isinstance(request_data.get("deployment", None), dict)
+            else None
+        )
+        api_base: Final = None if sent_api_base is None else mask_api_base_credentials(sent_api_base)
 
         hanging_request_data: Final = HangingRequestData(
             request_id=request_data.get("litellm_call_id", ""),

@@ -135,7 +135,7 @@ from litellm.litellm_core_utils.get_supported_openai_params import (
 )
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
-from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch
+from litellm.litellm_core_utils.litellm_logging import BilledRoundsDispatch, mask_url_userinfo
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.get_headers import (
     get_response_headers,
@@ -3848,7 +3848,7 @@ class ProxyBaseLLMRequestProcessing:
             "x-litellm-model-name": model_name,
             "x-litellm-cache-key": cache_key,
             "x-litellm-model-api-base": (
-                api_base.split("?")[0] if api_base else None
+                mask_url_userinfo(api_base).split("?")[0] if api_base else None
             ),  # don't include query params, risk of leaking sensitive info
             "x-litellm-version": version,
             "x-litellm-model-region": model_region,

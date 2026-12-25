@@ -523,8 +523,13 @@ def _logged_api_base(litellm_logging_obj: LitellmLoggingObject | None) -> str | 
     return api_base if isinstance(api_base, str) and api_base else None
 
 
+def _model_info_api_base(litellm_logging_obj: LitellmLoggingObject | None) -> str | None:
+    api_base: Final = getattr(litellm_logging_obj, "model_info_api_base", None)
+    return api_base if isinstance(api_base, str) and api_base else None
+
+
 def request_api_base(litellm_logging_obj: LitellmLoggingObject | None, response_api_base: str | None) -> str | None:
-    return _logged_api_base(litellm_logging_obj) or response_api_base
+    return _model_info_api_base(litellm_logging_obj) or _logged_api_base(litellm_logging_obj) or response_api_base
 
 
 def request_api_key(litellm_logging_obj: LitellmLoggingObject | None) -> str | None:

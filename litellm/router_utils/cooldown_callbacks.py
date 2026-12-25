@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.router_deprecated import renamed_router_param
 
 if TYPE_CHECKING:
@@ -41,7 +42,9 @@ async def router_cooldown_event_callback(
     temp_litellm_params = copy.deepcopy(_litellm_params)
     temp_litellm_params = dict(temp_litellm_params)
     _model_name: Final = _deployment.model_name or ""
-    _api_base: Final = litellm.get_api_base(model=_model_name, optional_params=temp_litellm_params) or ""
+    _api_base: Final = mask_api_base_credentials(
+        litellm.get_api_base(model=_model_name, optional_params=temp_litellm_params) or ""
+    )
     model_id: Final = _deployment.model_info.id
 
     litellm_model_name: Final = temp_litellm_params.get("model") or ""

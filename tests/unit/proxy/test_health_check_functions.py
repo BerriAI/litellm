@@ -1459,3 +1459,29 @@ def test_split_by_model_ids_passes_anything_without_a_listed_model_id_to_the_rou
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+@pytest.mark.asyncio
+async def test_a_health_check_result_shows_the_api_base_without_its_userinfo():
+    url_password: Final = "pass" + "word-" + "x" * 8
+
+    healthy, unhealthy, _ = _CHECK_RESULT_ADAPTER.validate_python(
+        await perform_health_check(
+            [
+                {
+                    "model_name": "userinfo-gpt",
+                    "litellm_params": {
+                        "model": "openai/gpt-5.6",
+                        "api_key": "test-key",
+                        "api_base": f"https://user:{url_password}@host.test/v1",
+                        "mock_response": "ok",
+                    },
+                    "model_info": {"id": "userinfo-deployment"},
+                }
+            ]
+        )
+    )
+
+    assert [(endpoint["api_base"], endpoint["model_id"]) for endpoint in (*healthy, *unhealthy)] == [
+        ("https://*****@host.test/v1", "userinfo-deployment")
+    ]

@@ -6754,6 +6754,27 @@ def spend_log_writer(request: pytest.FixtureRequest) -> Iterator[None]:
     forget()
 
 
+@pytest.mark.usefixtures("spend_log_writer")
+def test_a_spend_log_row_stores_the_api_base_without_its_userinfo_or_key() -> None:
+    url_password: Final = "pass" + "word-" + "x" * 8
+
+    row: Final = get_logging_payload(
+        kwargs={
+            "model": "group-y",
+            "custom_llm_provider": "openai",
+            "litellm_params": {
+                "api_base": f"https://user:{url_password}@host.test/v1?key=abcdefgh",
+                "metadata": {"user_api_key": "test-key", "model_group": "group-y", "model_info": {"id": "mid"}},
+            },
+        },
+        response_obj={},
+        start_time=_ATTRIBUTION_TIME,
+        end_time=_ATTRIBUTION_TIME,
+    )
+
+    assert row["api_base"] == "https://*****@host.test/v1?key=*****efgh"
+
+
 _RERANK_CONTENT: Final = MappingProxyType(
     {"query": "private query", "documents": ["private document"], "instruction": "private instruction"}
 )

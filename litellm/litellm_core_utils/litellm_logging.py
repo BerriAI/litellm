@@ -876,11 +876,33 @@ def _prompt_management_hooks_run_without_prompt_id(
     )
 
 
+_HOST_AND_PORT: Final = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::\d*)?")
+
+
+def mask_url_userinfo(url: str) -> str:
+    scheme, separator, rest = url.partition("://")
+    if not separator:
+        return url
+    authority: Final = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    searched: Final = authority if "@" in authority or _HOST_AND_PORT.fullmatch(authority) else rest
+    userinfo_end: Final = searched.rfind("@")
+    return url if userinfo_end == -1 else f"{scheme}://*****{rest[userinfo_end:]}"
+
+
 def mask_api_base_credentials(api_base: str) -> str:
-    if "key=" not in api_base:
-        return api_base
-    key_end: Final = api_base.find("key=") + 4
-    return api_base[:key_end] + "*" * 5 + api_base[-4:]
+    masked: Final = mask_url_userinfo(api_base)
+    if "key=" not in masked:
+        return masked
+    key_end: Final = masked.find("key=") + 4
+    return masked[:key_end] + "*" * 5 + masked[-4:]
+
+
+def _hidden_params_for_callbacks(hidden_params: object) -> object:
+    readable: Final = as_str_mapping(hidden_params)
+    api_base: Final = readable.get("api_base") if readable is not None else None
+    if readable is None or not isinstance(api_base, str):
+        return hidden_params
+    return {**readable, "api_base": mask_api_base_credentials(api_base)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1772,6 +1794,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self.passthrough_client_params_before_hooks: Mapping[str, object] = {}
 
         self.model_info_api_key: str | None = None
+        self.model_info_api_base: str | None = None
 
         self.model_call_details: dict[str, Any] = {
             "litellm_trace_id": self.litellm_trace_id,
@@ -2650,7 +2673,7 @@ class Logging(LiteLLMLoggingBaseClass):
         return data
 
     def _get_masked_api_base(self, api_base: str | None) -> str:
-        return str(mask_api_base_credentials(api_base or ""))
+        return mask_api_base_credentials(str(api_base or ""))
 
     def record_call_credential(self, api_key: object, headers: object) -> None:
         provider: Final = self.model_call_details.get("custom_llm_provider")
@@ -2660,6 +2683,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def record_call_target(self, api_base: str | None, api_key: object, headers: object) -> None:
         self.record_call_credential(api_key, headers)
+        self.model_info_api_base = api_base
         self.model_call_details["litellm_params"]["api_base"] = self._get_masked_api_base(api_base)
 
     def _pre_call(
@@ -4853,7 +4877,7 @@ class Logging(LiteLLMLoggingBaseClass):
         litellm_params["metadata"] = metadata
         if not has_attributes(metadata, _MetadataSlot, "__setitem__"):
             raise TypeError(f"'{type(metadata).__name__}' object does not support item assignment")
-        metadata["hidden_params"] = metadata_hidden_params
+        metadata["hidden_params"] = _hidden_params_for_callbacks(metadata_hidden_params)
 
     def _process_hidden_params_and_response_cost(
         self,
@@ -4873,8 +4897,8 @@ class Logging(LiteLLMLoggingBaseClass):
                 ).setdefault("metadata", {})
                 if self.model_call_details["litellm_params"]["metadata"] is None:
                     self.model_call_details["litellm_params"]["metadata"] = {}
-                self.model_call_details["litellm_params"]["metadata"]["hidden_params"] = getattr(
-                    logging_result, "_hidden_params", {}
+                self.model_call_details["litellm_params"]["metadata"]["hidden_params"] = _hidden_params_for_callbacks(
+                    getattr(logging_result, "_hidden_params", {})
                 )
 
         if self.finalized_cost is not None:
@@ -9735,6 +9759,9 @@ class StandardLoggingPayloadSetup:
                         )
                     else:
                         clean_hidden_params[key] = hidden_params[key]
+        logged_api_base: Final[object] = clean_hidden_params["api_base"]
+        if isinstance(logged_api_base, str):
+            clean_hidden_params["api_base"] = mask_api_base_credentials(logged_api_base)
         return clean_hidden_params
 
     @staticmethod
@@ -10458,7 +10485,7 @@ def get_standard_logging_object_payload(
             custom_pricing=custom_pricing,
             custom_llm_provider=kwargs.get("custom_llm_provider"),
             init_response_obj=init_response_obj,
-            api_base=litellm_params.get("api_base"),
+            api_base=logging_obj.model_info_api_base or litellm_params.get("api_base"),
             router_model_id=logging_obj.get_router_model_id(),
             api_key=logging_obj.model_info_api_key,
             custom_model_info=logging_obj.custom_model_info if custom_pricing else None,

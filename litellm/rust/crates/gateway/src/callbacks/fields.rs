@@ -22,6 +22,7 @@ use litellm_host::interceptors::Cost as Settled;
 use litellm_llms_types::formats::chat_completions::ChatCompletionsUsage;
 use litellm_python_compat::datetime::{IsoDateTime, UtcDateTime};
 use litellm_spend_log_row::jwt_session_key;
+use litellm_standard_logging::mask_api_base_credentials;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -406,7 +407,9 @@ fn facts(entries: &CallState) -> CallFacts {
                 .served_call()
                 .map(|served| served.model_group.clone()),
             provider: provider(entries),
-            api_base: deployment.and_then(|deployment| deployment.params.api_base.clone()),
+            api_base: deployment
+                .and_then(|deployment| deployment.params.api_base.as_deref())
+                .map(mask_api_base_credentials),
             deployment_id: deployment.map(|deployment| deployment.id.clone()),
             ..CallTarget::default()
         },
@@ -722,6 +725,35 @@ mod tests {
             charge: Charge::default(),
             first_event: None,
         }
+    }
+
+    #[rstest]
+    fn a_callback_is_told_the_api_base_without_its_userinfo_or_key() {
+        let spec = serde_json::from_value(json!({
+            "model_name": "primary",
+            "litellm_params": {
+                "model": "anthropic/test-model",
+                "api_base": "https://user:secret@host.test/v1?key=abcdefgh",
+            },
+            "model_info": {"id": "d1"},
+        }))
+        .expect("a deployment spec");
+        let deployment = std::sync::Arc::new(
+            litellm_router_core::Deployment::from_spec(spec).expect("a deployment"),
+        );
+
+        let told = on_a_call(|entries| {
+            entries.serve(ServedCall {
+                deployment,
+                ..served(None)
+            });
+            facts(entries).target.api_base
+        });
+
+        assert_eq!(
+            told.as_deref(),
+            Some("https://*****@host.test/v1?key=*****efgh")
+        );
     }
 
     #[rstest]

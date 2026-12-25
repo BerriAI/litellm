@@ -629,6 +629,9 @@ async def _send_s3_media(
     )
 
 
+_URL_PASSWORD: Final = "pass" + "word-" + "x" * 8
+
+
 class TestProxyBaseLLMRequestProcessing:
     @pytest.mark.asyncio
     async def test_base_passthrough_process_llm_request_preserves_litellm_headers_for_non_streaming_response(
@@ -2208,6 +2211,20 @@ class TestProxyBaseLLMRequestProcessing:
         # Discount headers should not be in the final dict
         assert "x-litellm-response-cost-original" not in headers
         assert "x-litellm-response-cost-discount-amount" not in headers
+
+    @pytest.mark.parametrize(
+        "api_base",
+        [
+            pytest.param(f"https://user:{_URL_PASSWORD}@host.test/v1?key=abcdefgh", id="userinfo_and_query"),
+            pytest.param(f"https://user:ab?{_URL_PASSWORD}@host.test/v1", id="unencoded_question_mark_in_password"),
+        ],
+    )
+    def test_get_custom_headers_sends_the_api_base_without_its_userinfo_or_query(self, api_base: str) -> None:
+        headers: Final = ProxyBaseLLMRequestProcessing.get_custom_headers(
+            user_api_key_dict=ProxyUserAPIKeyAuth(), api_base=api_base
+        )
+
+        assert headers["x-litellm-model-api-base"] == "https://*****@host.test/v1"
 
     def test_get_custom_headers_with_margin_info(self):
         """

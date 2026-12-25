@@ -1240,6 +1240,85 @@ async def test_daily_reports_unit_test(slack_alerting):
 
         mock_send_alert.assert_awaited_once()
 
+_URL_PASSWORD: Final = "pass" + "word-" + "x" * 8
+_USERINFO_API_BASE: Final = f"https://user:{_URL_PASSWORD}@host.test/v1"
+_USERINFO_DEPLOYMENT: Final = {
+    "model_name": "userinfo-gpt",
+    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "test-key", "api_base": _USERINFO_API_BASE},
+    "model_info": {"id": "userinfo-deployment"},
+}
+
+
+def _slack_alerting_for(alert_type: AlertType, **settings: object) -> SlackAlerting:
+    slack_alerting: Final = SlackAlerting(
+        alerting=["slack"],
+        alert_types=[alert_type],
+        internal_usage_cache=DualCache(),
+        default_webhook_url="https://hooks.example.test/alerts",
+        **settings,
+    )
+    slack_alerting.periodic_started = True
+    return slack_alerting
+
+
+def _api_base_shown(slack_alerting: SlackAlerting) -> tuple[tuple[int, bool], ...]:
+    return tuple(
+        (text.count("`https://*****@host.test/v1`"), _URL_PASSWORD in text)
+        for text in (item["payload"]["text"] for item in slack_alerting.log_queue)
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_slow_response_alert_shows_the_api_base_without_its_userinfo():
+    slack_alerting: Final = _slack_alerting_for(AlertType.llm_too_slow, alerting_threshold=1)
+    start_time: Final = datetime(2026, 1, 1)
+
+    await slack_alerting.response_taking_too_long_callback(
+        {"model": "openai/gpt-5.6", "messages": "hi", "litellm_params": {"api_base": _USERINFO_API_BASE}},
+        None,
+        start_time,
+        start_time + timedelta(seconds=5),
+    )
+
+    assert _api_base_shown(slack_alerting) == ((1, False),)
+
+
+@pytest.mark.asyncio
+async def test_a_daily_report_shows_each_api_base_without_its_userinfo():
+    slack_alerting: Final = _slack_alerting_for(AlertType.daily_reports)
+    await slack_alerting.async_update_daily_reports(
+        DeploymentMetrics(
+            id="userinfo-deployment",
+            failed_request=True,
+            latency_per_output_token=2.5,
+            updated_at=datetime(2026, 1, 1),
+        )
+    )
+
+    await slack_alerting.send_daily_reports(router=litellm.Router(model_list=[_USERINFO_DEPLOYMENT]))
+
+    assert _api_base_shown(slack_alerting) == ((2, False),)
+
+
+@pytest.mark.asyncio
+async def test_an_outage_alert_shows_the_api_base_without_its_userinfo():
+    slack_alerting: Final = _slack_alerting_for(
+        AlertType.outage_alerts, alerting_args={"minor_outage_alert_threshold": 1}
+    )
+    slack_alerting.update_values(llm_router=litellm.Router(model_list=[_USERINFO_DEPLOYMENT]))
+    outage: Final = litellm.ServiceUnavailableError(
+        message="API is unavailable",
+        model="gpt-5.6",
+        llm_provider="openai",
+        response=httpx.Response(503, request=httpx.Request("POST", "https://host.test/v1/chat/completions")),
+    )
+
+    await slack_alerting.outage_alerts(exception=outage, deployment_id="userinfo-deployment")
+    await slack_alerting.outage_alerts(exception=outage, deployment_id="userinfo-deployment")
+
+    assert _api_base_shown(slack_alerting) == ((1, False),)
+
+
 _GEMINI_ANSWER: Final = httpx.Response(400, request=httpx.Request("POST", "https://gemini.invalid"))
 
 

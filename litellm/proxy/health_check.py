@@ -31,6 +31,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.litellm_core_utils.health_check_helpers import native_health_check_mode
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.litellm_core_utils.routing_common_utils import deployment_model_id_pin, is_model_capability_field
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependency,
@@ -222,7 +223,11 @@ def clean_endpoint_data(endpoint_data: Mapping[str, object], details: bool | Non
     Keep only the explicitly approved, JSON-safe diagnostic fields for display to users.
     """
     displayed: Final = HEALTH_DISPLAY_PARAMS if details is not False else MINIMAL_DISPLAY_PARAMS
-    return {k: v for k, v in endpoint_data.items() if k in displayed}
+    return {k: _displayed_value(k, v) for k, v in endpoint_data.items() if k in displayed}
+
+
+def _displayed_value(key: str, value: object) -> object:
+    return mask_api_base_credentials(value) if key == "api_base" and isinstance(value, str) else value
 
 
 _clean_endpoint_data: Final = clean_endpoint_data

@@ -7,13 +7,14 @@ import json
 import random
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Final
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
 import respx
+from prometheus_client import REGISTRY
 
 import litellm
 from litellm import Router
@@ -21,6 +22,7 @@ from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.exceptions import MidStreamFallbackError, is_stream_ttft_expiry
+from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_cooldowns import RouterCooldowns, RouterCooldownStore
@@ -1379,6 +1381,51 @@ async def test_router_cooldown_event_callback_no_deployment():
 
     # Assert that the registry was asked for the deployment
     ctx.registry().deployment.assert_called_once_with("test-deployment")
+
+
+@pytest.fixture
+def _isolated_prometheus_registry() -> Iterator[None]:
+    def unregister_all() -> None:
+        for collector in tuple(REGISTRY._collector_to_names):
+            REGISTRY.unregister(collector)
+
+    unregister_all()
+    yield
+    unregister_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_isolated_prometheus_registry")
+async def test_router_cooldown_event_callback_labels_the_cooldown_with_the_masked_api_base(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url_password: Final = "pass" + "word-" + "x" * 8
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    monkeypatch.setattr(litellm, "callbacks", [PrometheusLogger()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "userinfo-gpt",
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": "test-key",
+                    "api_base": f"https://user:{url_password}@host.test/v1",
+                },
+                "model_info": {"id": "userinfo-deployment"},
+            }
+        ]
+    )
+
+    await router_cooldown_event_callback(
+        ctx=RoutingContext(router), deployment_id="userinfo-deployment", exception_status="429", cooldown_time=60.0
+    )
+
+    cooled_down: Final = next(
+        metric for metric in REGISTRY.collect() if metric.name == "litellm_deployment_cooled_down"
+    )
+    assert {sample.labels["api_base"] for sample in cooled_down.samples if sample.name.endswith("_total")} == {
+        "https://*****@host.test/v1"
+    }
 
 
 @pytest.fixture

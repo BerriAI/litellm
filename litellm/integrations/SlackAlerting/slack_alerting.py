@@ -50,6 +50,7 @@ from litellm.litellm_core_utils.duration_parser import duration_in_seconds
 from litellm.litellm_core_utils.exception_mapping_utils import (
     add_key_name_and_team_to_alert,
 )
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.litellm_core_utils.secret_redaction import redact_string
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -155,6 +156,10 @@ def _proxy_llm_router() -> Router | None:
     from litellm.proxy.proxy_server import llm_router
 
     return llm_router
+
+
+def _masked_api_base(api_base: str | None) -> str | None:
+    return None if api_base is None else mask_api_base_credentials(api_base)
 
 
 _DAILY_REPORT_TARGET: Final = "daily_report_schedule"
@@ -345,7 +350,7 @@ class SlackAlerting(CustomBatchLogger):
             time_difference_float: Final = time_difference.total_seconds()
             litellm_params: Final = kwargs.get("litellm_params", {})
             model: Final = kwargs.get("model", "")
-            api_base: Final = litellm.get_api_base(model=model, optional_params=litellm_params)
+            api_base: Final = _masked_api_base(litellm.get_api_base(model=model, optional_params=litellm_params))
             messages = kwargs.get("messages", None)
             # if messages does not exist fallback to "input"
             if messages is None:
@@ -564,9 +569,11 @@ class SlackAlerting(CustomBatchLogger):
             else:
                 return False
 
-            api_base = litellm.get_api_base(
-                model=deployment_name,
-                optional_params=(_deployment["litellm_params"] if _deployment is not None else {}),
+            api_base = _masked_api_base(
+                litellm.get_api_base(
+                    model=deployment_name,
+                    optional_params=(_deployment["litellm_params"] if _deployment is not None else {}),
+                )
             )
             if api_base is None:
                 api_base = ""
@@ -587,9 +594,11 @@ class SlackAlerting(CustomBatchLogger):
                 ).get("model", "")
             else:
                 deployment_name = ""
-            api_base = litellm.get_api_base(
-                model=deployment_name,
-                optional_params=(_deployment["litellm_params"] if _deployment is not None else {}),
+            api_base = _masked_api_base(
+                litellm.get_api_base(
+                    model=deployment_name,
+                    optional_params=(_deployment["litellm_params"] if _deployment is not None else {}),
+                )
             )
             value = round(replaced_slowest_values[top_5_slowest[i]], 3)
             message += f"\t{i + 1}. Deployment: `{deployment_name}`, Latency per output token: `{value}s/token`,  API Base: `{api_base}`\n\n"
@@ -1096,7 +1105,9 @@ class SlackAlerting(CustomBatchLogger):
                     model, provider, _, _ = litellm.get_llm_provider(model=model)
                 except Exception:
                     provider = ""
-            api_base: Final = litellm.get_api_base(model=model, optional_params=deployment.litellm_params)
+            api_base: Final = _masked_api_base(
+                litellm.get_api_base(model=model, optional_params=deployment.litellm_params)
+            )
 
             if outage_value is None:
                 outage_value = OutageModel(
@@ -1793,7 +1804,8 @@ Model Info:
         alert_type_name_str: Final = getattr(alert_type, "value", str(alert_type))
         _atc: Final = self.alert_type_config.get(alert_type_name_str)
         if _atc is not None and _atc.digest:
-            digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{api_base or ''}"
+            digest_api_base: Final = mask_api_base_credentials(api_base or "")
+            digest_key: Final = f"{alert_type_name_str}:{request_model or ''}:{digest_api_base}"
             async with self.digest_lock:
                 now: Final = datetime.now()
                 if digest_key in self.digest_buckets:
@@ -1803,7 +1815,7 @@ Model Info:
                     self.digest_buckets[digest_key] = DigestEntry(
                         alert_type=alert_type_name_str,
                         request_model=request_model or "",
-                        api_base=api_base or "",
+                        api_base=digest_api_base,
                         first_message=message,
                         level=level,
                         count=1,

@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use aws_lc_rs::digest::{SHA256, digest};
 use litellm_python_compat::{BigInt, Value, datetime::IsoDateTime, truthy::truthy, unicode};
-use litellm_standard_logging::reconstruct_model_name;
+use litellm_standard_logging::{mask_api_base_credentials, reconstruct_model_name};
 use num_traits::ToPrimitive;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -476,10 +476,12 @@ pub(crate) fn build(
         Some(attribution.fallback("model_group"))
     })
     .unwrap_or_default();
-    let api_base = first_non_empty(litellm_params.api_base.as_deref(), || {
-        Some(attribution.fallback("api_base"))
-    })
-    .unwrap_or_default();
+    let api_base = mask_api_base_credentials(
+        &first_non_empty(litellm_params.api_base.as_deref(), || {
+            Some(attribution.fallback("api_base"))
+        })
+        .unwrap_or_default(),
+    );
 
     let litellm_overhead_time_ms = attribution.hidden_param("litellm_overhead_time_ms").clone();
     let upstream_provider = match attribution.hidden_param("upstream_provider") {
@@ -1224,5 +1226,31 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             expected
         );
+    }
+
+    #[rstest]
+    fn a_spend_row_stores_the_api_base_without_its_userinfo_or_key(
+        row_builder: SpendLogRowBuilder,
+    ) {
+        let raw = litellm_python_compat::json::loads(
+            &serde_json::json!({
+                "request_id": "userinfo-api-base",
+                "call_type": "acompletion",
+                "metadata": {},
+                "start_time": {"utc": "2026-11-02T00:00:00+00:00", "raw": "2026-11-02T00:00:00+00:00"},
+                "end_time": {"utc": "2026-11-02T00:00:00+00:00", "raw": "2026-11-02T00:00:00+00:00"},
+                "now": 1_762_041_600.0,
+                "fallback_session_id": "session-1",
+                "litellm_params": {"api_base": "https://user:secret@host.test/v1?key=abcdefgh"},
+                "kwargs": {"model": "gpt-4o-mini", "custom_llm_provider": "openai"},
+            })
+            .to_string(),
+        )
+        .expect("json parses");
+        let input = RowInput::from_value(&raw).expect("input parses");
+
+        let row = row_builder.build_row(&input).expect("row builds");
+
+        assert_eq!(row.api_base, "https://*****@host.test/v1?key=*****efgh");
     }
 }
