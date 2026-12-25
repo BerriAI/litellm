@@ -234,3 +234,18 @@ def test_a_slash_redirect_to_the_registry_route_still_gets_the_404() -> None:
 
     _assert_google_not_found(response)
     assert handled == []
+
+
+def test_a_google_client_follows_the_slash_redirect_to_a_post_only_pass_through_behind_the_registry_route() -> None:
+    response, handled = _send(
+        "POST",
+        "/v1/agents/pt/",
+        _SDK_HEADERS,
+        pass_through_paths=("/v1/agents/pt",),
+        pass_through_methods=("POST",),
+        registry_route_first=True,
+        catch_all=False,
+    )
+
+    assert response.status_code == 200, response.text
+    assert handled == ["pass-through POST /v1/agents/pt"]

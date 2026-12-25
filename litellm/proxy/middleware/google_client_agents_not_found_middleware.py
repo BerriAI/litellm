@@ -48,7 +48,7 @@ def _dispatched_route(scope: Scope, routes: Sequence[BaseRoute]) -> BaseRoute | 
 def _slash_redirect_route(scope: Scope, routes: Sequence[BaseRoute]) -> BaseRoute | None:
     path: Final = _scope_path(scope)
     redirect_scope: Final = {**scope, "path": path.rstrip("/") if path.endswith("/") else path + "/"}
-    return next((route for route in routes if route.matches(redirect_scope)[0] is not Match.NONE), None)
+    return _dispatched_route(redirect_scope, routes)
 
 
 def _dispatches_to_pass_through(scope: Scope) -> bool:
