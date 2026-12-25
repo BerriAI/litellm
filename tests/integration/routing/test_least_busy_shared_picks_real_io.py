@@ -20,6 +20,7 @@ from redis import Redis
 import litellm
 from litellm import Router
 from litellm.caching.redis_cache import RedisCache
+from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.router_strategy.least_busy_picks import Candidate, RedisPicks
 
 pytestmark = pytest.mark.timeout(240)
@@ -43,9 +44,14 @@ _REPLY: Final = json.dumps(
 def own_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each test's routers register their least-busy handler on litellm's global lists, which would
     otherwise keep counting the next test's calls against a Redis that has stopped."""
-    for name in ("callbacks", "input_callback", "success_callback", "failure_callback"):
-        monkeypatch.setattr(litellm, name, [])
-    for name in ("_async_success_callback", "_async_failure_callback"):
+    for name in (
+        "callbacks",
+        "input_callback",
+        "success_callback",
+        "failure_callback",
+        "_async_success_callback",
+        "_async_failure_callback",
+    ):
         monkeypatch.setattr(litellm, name, [])
 
 
@@ -180,6 +186,24 @@ async def test_the_async_pick_and_release_behave_the_same_way(redis_server: Owne
     assert await picks.async_pick(key, _IDLE, counters, "") == 1
 
 
+def test_on_a_cluster_a_pick_counts_counters_in_other_slots_and_a_released_pick_lingers_its_grace(
+    cluster_port: int,
+) -> None:
+    picks: Final = RedisPicks(
+        RedisClusterCache(startup_nodes=[{"host": _HOST, "port": cluster_port}]), released_grace_ms=500
+    )
+    key: Final = _key()
+    counters: Final = (f"{key}-count-a", f"{key}-count-b")
+    picks.redis.increment_with_floor(counters[0], 1, 600)
+    token: Final = _token()
+
+    assert picks.pick(key, _IDLE, counters, "") == 1
+    assert picks.pick(key, _IDLE, (), token) == 0
+    picks.release(key, f"{token}:a")
+    assert picks.pick(key, _IDLE, (), "") == 1
+    assert eventually(lambda: picks.pick(key, _IDLE, (), ""), lambda index: index == 0) == 0
+
+
 def _held_until_both_arrive(arrived: threading.Barrier) -> Callable[[Request], Reply]:
     def respond(request: Request) -> Reply:
         arrived.wait()
@@ -207,7 +231,9 @@ def _router(group: str, deployment_ids: tuple[str, ...], api_base: str, redis: d
 
 def _settled(redis: Redis, group: str) -> bool:
     in_flight: Final = sum(int(redis.get(key) or 0) for key in redis.scan_iter(f"{group}_request_count:*"))
-    return in_flight == 0 and int(redis.zcard(f"least_busy_picks:{group}")) == 0
+    seconds, microseconds = redis.time()
+    live_picks: Final = redis.zcount(f"least_busy_picks:{group}", f"({seconds * 1000 + microseconds // 1000}", "+inf")
+    return in_flight == 0 and int(live_picks) == 0
 
 
 async def _bursts(routers: tuple[Router, ...], redis: Redis, group: str) -> tuple[Counter[str], ...]:
