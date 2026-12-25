@@ -459,7 +459,9 @@ def _served_models(registry: RouterRegistry, model_name: str) -> tuple[tuple[str
 
 
 _OWN_ID_CASES: Final = pytest.mark.parametrize(
-    "own_id", ["", "    model_info:\n      id: own-shadowed\n"], ids=["hashed-id", "own-id"]
+    "own_id",
+    ["", "    model_info:\n      id: own-shadowed\n", "    model_info:\n      db_model: true\n"],
+    ids=["hashed-id", "own-id", "yaml-db-model-flag"],
 )
 
 
@@ -502,6 +504,23 @@ async def test_a_db_model_saved_under_a_config_model_id_keeps_overriding_it_afte
     proxy_config._add_deployment(db_models=[db_row])
 
     assert ids_mid_sync == [config_id]
+    assert _served_models(registry, "azure-chat") == ((config_id, "openai/gpt-3.5-turbo"),)
+
+
+@pytest.mark.asyncio
+async def test_a_db_model_saved_under_the_id_a_config_model_moves_back_to_takes_over_from_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proxy_config, registry, config_id, db_row = await _config_model_shadowed_by_a_db_row(tmp_path, monkeypatch, "")
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-02-01-preview")
+    await proxy_config._delete_deployment(db_models=[])
+    assert config_id not in registry.names("azure-chat", kind="ids")
+    proxy_config._add_deployment(db_models=[db_row])
+
+    monkeypatch.setenv("AZURE_API_VERSION", "2025-04-01-preview")
+    await proxy_config._delete_deployment(db_models=[db_row])
+    proxy_config._add_deployment(db_models=[db_row])
+
     assert _served_models(registry, "azure-chat") == ((config_id, "openai/gpt-3.5-turbo"),)
 
 
@@ -644,10 +663,7 @@ async def test_a_config_model_keeps_its_values_when_its_changed_ones_are_rejecte
     assert kept.litellm_params == loaded.litellm_params
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("model_info", ["", "    model_info: {id: luna-pinned}\n"], ids=["hashed-id", "own-id"])
-@pytest.mark.parametrize("left_value", [None, ""], ids=["deleted", "blanked"])
-@pytest.mark.parametrize(
+_LUNA_KEY_REFERENCES: Final = pytest.mark.parametrize(
     "reference",
     [
         "      api_key: os.environ/QA_LUNA_KEY\n",
@@ -656,24 +672,48 @@ async def test_a_config_model_keeps_its_values_when_its_changed_ones_are_rejecte
     ],
     ids=["top-level", "nested", "in-a-list"],
 )
-async def test_a_config_model_keeps_its_values_when_an_env_var_it_reads_stops_resolving(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_info: str, left_value: str | None, reference: str
+_LUNA_MODEL_INFO: Final = pytest.mark.parametrize(
+    "model_info", ["", "    model_info: {id: luna-pinned}\n"], ids=["hashed-id", "own-id"]
+)
+
+
+class _FixedSecretManager(CustomSecretManager):
+    def __init__(self, secrets: Mapping[str, str]) -> None:
+        super().__init__(secret_manager_name="luna-vault")
+        self.secrets: Final = secrets
+
+    def sync_read_secret(
+        self, secret_name: str, optional_params: object = None, timeout: object = None, **kwargs: object
+    ) -> str | None:
+        return self.secrets.get(secret_name)
+
+    async def async_read_secret(
+        self, secret_name: str, optional_params: object = None, timeout: object = None, **kwargs: object
+    ) -> str | None:
+        return self.sync_read_secret(secret_name)
+
+
+@pytest.mark.asyncio
+@_LUNA_MODEL_INFO
+@_LUNA_KEY_REFERENCES
+async def test_a_config_model_keeps_its_values_when_the_secret_manager_stops_returning_a_value_it_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_info: str, reference: str
 ) -> None:
     config_file: Final = tmp_path / "config.yaml"
     config_file.write_text(
         "model_list:\n  - model_name: luna\n    litellm_params:\n      model: openai/gpt-chat\n" + reference + model_info
     )
-    monkeypatch.setenv("QA_LUNA_KEY", "key-from-the-secret-store")
+    monkeypatch.delenv("QA_LUNA_KEY", raising=False)
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings())
+    monkeypatch.setattr(litellm, "secret_manager_client", _FixedSecretManager({"QA_LUNA_KEY": "key-from-the-vault"}))
     proxy_config, router = await _load_config_onto_the_proxy(config_file, monkeypatch)
     (served_id,) = router.registry().names(kind="ids")
     loaded: Final = router.registry().deployment(served_id)
     assert loaded is not None
-    assert "key-from-the-secret-store" in loaded.litellm_params.model_dump_json()
+    assert "key-from-the-vault" in loaded.litellm_params.model_dump_json()
 
-    if left_value is None:
-        monkeypatch.delenv("QA_LUNA_KEY")
-    else:
-        monkeypatch.setenv("QA_LUNA_KEY", left_value)
+    monkeypatch.setattr(litellm, "secret_manager_client", _FixedSecretManager({}))
     desired: Final = await proxy_config._delete_deployment(db_models=[])
 
     assert tuple(router.registry().names(kind="ids")) == (served_id,)
@@ -681,6 +721,75 @@ async def test_a_config_model_keeps_its_values_when_an_env_var_it_reads_stops_re
     kept: Final = router.registry().deployment(served_id)
     assert kept is not None
     assert kept.litellm_params == loaded.litellm_params
+
+
+def _db_syncs_reading_environment_variables(
+    monkeypatch: pytest.MonkeyPatch, proxy_config: ProxyConfig
+) -> Callable[[Mapping[str, str]], Awaitable[object]]:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LITELLM_SALT_KEY", "sk-proxy-config-test-salt")
+    sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
+    db: Final = MagicMock()
+    db.db.litellm_config.find_first = AsyncMock(return_value=None)
+    monkeypatch.setattr(proxy_server, "prisma_client", db)
+
+    async def sync(stored: Mapping[str, str]) -> object:
+        row: Final = SimpleNamespace(
+            param_name="environment_variables",
+            param_value={key: encrypt_value_helper(value) for key, value in stored.items()},
+        )
+        monkeypatch.setattr(
+            proxy_server,
+            "get_config_param",
+            AsyncMock(side_effect=lambda _db, section: row if section == "environment_variables" else None),
+        )
+        return await sync_db_models()
+
+    return sync
+
+
+def _served_litellm_params(router: litellm.Router) -> tuple[tuple[str | None, str], ...]:
+    registry: Final = router.registry()
+    deployments: Final = (registry.deployment(model_id) for model_id in registry.names(kind="ids"))
+    return tuple((served.model_info.id, served.litellm_params.model_dump_json()) for served in deployments if served)
+
+
+async def _boot_with_the_luna_key(
+    config_file: Path, monkeypatch: pytest.MonkeyPatch, started_with: str | None
+) -> tuple[ProxyConfig, litellm.Router]:
+    if started_with is None:
+        monkeypatch.delenv("QA_LUNA_KEY", raising=False)
+    else:
+        monkeypatch.setenv("QA_LUNA_KEY", started_with)
+    return await _load_config_onto_the_proxy(config_file, monkeypatch)
+
+
+@pytest.mark.asyncio
+@_LUNA_MODEL_INFO
+@_LUNA_KEY_REFERENCES
+@pytest.mark.parametrize("started_with", ["key-the-process-started-with", None], ids=["exported", "never-exported"])
+async def test_a_config_model_reading_a_variable_blanked_in_the_db_serves_what_a_restarted_proxy_serves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_info: str, reference: str, started_with: str | None
+) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text(
+        "model_list:\n  - model_name: luna\n    litellm_params:\n      model: openai/gpt-chat\n" + reference + model_info
+    )
+    proxy_config, router = await _boot_with_the_luna_key(config_file, monkeypatch, started_with)
+    sync: Final = _db_syncs_reading_environment_variables(monkeypatch, proxy_config)
+    await sync({"QA_LUNA_KEY": "key-set-in-the-db"})
+    assert "key-set-in-the-db" in str(_served_litellm_params(router))
+
+    await sync({"QA_LUNA_KEY": ""})
+    await sync({"QA_LUNA_KEY": ""})
+    served_after_the_blank: Final = _served_litellm_params(router)
+    restarted_config, restarted_router = await _boot_with_the_luna_key(config_file, monkeypatch, started_with)
+    await _db_syncs_reading_environment_variables(monkeypatch, restarted_config)({"QA_LUNA_KEY": ""})
+
+    assert served_after_the_blank == _served_litellm_params(restarted_router)
+    assert "key-set-in-the-db" not in str(served_after_the_blank)
+    assert (started_with is not None) == ("key-the-process-started-with" in str(served_after_the_blank))
 
 
 @pytest.mark.asyncio

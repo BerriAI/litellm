@@ -6266,11 +6266,6 @@ def _ids_loaded_twice(loaded_ids: Sequence[str | None]) -> frozenset[str]:
     return frozenset(model_id for model_id, count in seen.items() if count > 1)
 
 
-def _is_a_deleted_db_row(served: Deployment, model: Mapping[str, object]) -> bool:
-    declared: Final = as_str_mapping(model.get("model_info"))
-    return bool(served.model_info.db_model) and (declared is None or declared.get("db_model") is not True)
-
-
 def _warn_kept_for_a_shared_id(entry: object) -> None:
     str_keyed_entry: Final = _str_keyed(entry)
     verbose_proxy_logger.warning(
@@ -6372,11 +6367,11 @@ def _litellm_params_of(entry: object) -> Mapping[str, object]:
     return _str_keyed((_str_keyed(entry) or {}).get("litellm_params")) or {}
 
 
-def _unresolved_env_reference_params(raw_entry: object, entry: object, served: Deployment) -> frozenset[str]:
+def _unresolved_secret_params(raw_entry: object, entry: object, served: Deployment) -> frozenset[str]:
     params: Final = _litellm_params_of(entry)
     return frozenset(
         chain.from_iterable(
-            _unresolved_env_references(raw_value, params.get(key), _configured_param(served, key), path=key)
+            _unresolved_secret_references(raw_value, params.get(key), _configured_param(served, key), path=key)
             for key, raw_value in _litellm_params_of(raw_entry).items()
         )
     )
@@ -6386,13 +6381,13 @@ def _configured_param(served: Deployment, key: str) -> object:
     return served.litellm_params.get(key) if key in served.litellm_params.model_fields_set else None
 
 
-def _unresolved_env_references(
+def _unresolved_secret_references(
     raw: object, resolved: object, served: object, *, path: str, depth: int = 0
 ) -> Iterator[str]:
     if depth > DEFAULT_MAX_RECURSE_DEPTH:
         return
-    if _is_env_reference(raw):
-        if _is_missing(resolved) and not _is_missing(served):
+    if isinstance(raw, str) and _is_env_reference(raw):
+        if _is_missing(resolved) and not _is_missing(served) and secret_manager_would_be_consulted(raw):
             yield path
         return
     raw_mapping: Final = _str_keyed(raw)
@@ -6400,14 +6395,14 @@ def _unresolved_env_references(
         resolved_mapping: Final = _str_keyed(resolved) or {}
         served_mapping: Final = _str_keyed(served) or {}
         for key, value in raw_mapping.items():
-            yield from _unresolved_env_references(
+            yield from _unresolved_secret_references(
                 value, resolved_mapping.get(key), served_mapping.get(key), path=f"{path}.{key}", depth=depth + 1
             )
         return
     resolved_items: Final = _list_items(resolved)
     served_items: Final = _list_items(served)
     for index, value in enumerate(_list_items(raw)):
-        yield from _unresolved_env_references(
+        yield from _unresolved_secret_references(
             value,
             _item_at(resolved_items, index),
             _item_at(served_items, index),
@@ -6422,6 +6417,37 @@ def _list_items(value: object) -> tuple[object, ...]:
 
 def _item_at(items: tuple[object, ...], index: int) -> object:
     return items[index] if index < len(items) else None
+
+
+def _as_a_restart_resolves(
+    raw: object, resolved: object, environment_at_start: Mapping[str, str], *, depth: int = 0
+) -> object:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return resolved
+    if isinstance(raw, str) and _is_env_reference(raw):
+        return _value_at_start(raw, resolved, environment_at_start)
+    raw_mapping: Final = _str_keyed(raw)
+    resolved_mapping: Final = _str_keyed(resolved)
+    if raw_mapping is not None and resolved_mapping is not None:
+        return {
+            key: _as_a_restart_resolves(raw_mapping.get(key), value, environment_at_start, depth=depth + 1)
+            for key, value in resolved_mapping.items()
+        }
+    resolved_items: Final = _list_items(resolved)
+    if not resolved_items:
+        return resolved
+    raw_items: Final = _list_items(raw)
+    return [
+        _as_a_restart_resolves(_item_at(raw_items, index), item, environment_at_start, depth=depth + 1)
+        for index, item in enumerate(resolved_items)
+    ]
+
+
+def _value_at_start(reference: str, resolved: object, environment_at_start: Mapping[str, str]) -> object:
+    if not _is_missing(resolved) or secret_manager_would_be_consulted(reference):
+        return resolved
+    at_start: Final = environment_at_start.get(reference.removeprefix("os.environ/"))
+    return resolved if _is_missing(at_start) else at_start
 
 
 def _is_env_reference(value: object) -> bool:
@@ -8957,18 +8983,23 @@ class ProxyConfig:
     async def _serve_current_config_models(
         self, config: _ConfigWithBaseline, loaded_ids: Sequence[str | None], db_model_ids: frozenset[str]
     ) -> tuple[str | None, ...]:
-        entries: Final = _config_model_entries(config.get("model_list"))
         raw_entries: Final = _aligned_raw_config_model_entries(config)
+        environment_at_start: Final = self._environment_before_db or MappingProxyType({})
+        entries: Final = tuple(
+            _as_a_restart_resolves(raw_entry, entry, environment_at_start)
+            for entry, raw_entry in zip(_config_model_entries(config.get("model_list")), raw_entries)
+        )
+        fingerprints: Final = tuple(map(_explicit_config_model_fingerprint, entries))
         loaded_fingerprints: Final = self._explicit_config_model_fingerprints
         with model_cost_registration_batch():
             shared_ids: Final = _ids_loaded_twice(loaded_ids) | _ids_loaded_twice(
-                tuple(pair[0] for pair in config.explicit_config_model_fingerprints if pair is not None)
+                tuple(pair[0] for pair in fingerprints if pair is not None)
             )
             self._explicit_config_model_fingerprints = _fingerprints_by_id(
                 [
                     fingerprint
                     async for fingerprint in self._served_explicit_id_fingerprints(
-                        entries, raw_entries, config.explicit_config_model_fingerprints, db_model_ids, shared_ids
+                        entries, raw_entries, fingerprints, db_model_ids, shared_ids
                     )
                 ]
             )
@@ -8981,7 +9012,7 @@ class ProxyConfig:
                     if loaded_id is None or loaded_id in db_model_ids
                     else _kept_shared_config_model_id(entry, loaded_id)
                     if loaded_id in shared_ids
-                    else await self._served_config_model_id(entry, raw_entry, loaded_id, still_served_ids)
+                    else await self._served_config_model_id(entry, raw_entry, loaded_id, still_served_ids, db_model_ids)
                     for entry, raw_entry, loaded_id in zip(entries, raw_entries, loaded_ids)
                 ]
             )
@@ -9036,11 +9067,20 @@ class ProxyConfig:
         return _raw_fingerprint(raw_entry) != self._loaded_raw_config_model_fingerprints.get(model_id)
 
     async def _served_config_model_id(
-        self, entry: object, raw_entry: object, loaded_id: str, still_served_ids: frozenset[str]
+        self,
+        entry: object,
+        raw_entry: object,
+        loaded_id: str,
+        still_served_ids: frozenset[str],
+        db_model_ids: frozenset[str],
     ) -> str:
         current_id: Final = _config_model_id(entry)
         if current_id is None or current_id == loaded_id or llm_router is None:
             return loaded_id
+        if current_id in db_model_ids:
+            if loaded_id not in still_served_ids:
+                llm_router.apply(ChangeSet(delete=[loaded_id]))
+            return current_id
         served_id: Final = self._swapped_config_model_id(
             entry,
             raw_entry,
@@ -9072,10 +9112,8 @@ class ProxyConfig:
         if not isinstance(model_name, str):
             return None
         served: Final = llm_router.registry().deployment(served_id)
-        previous: Final = None if served is None or _is_a_deleted_db_row(served, model) else served
-        unresolved: Final = (
-            () if previous is None else sorted(_unresolved_env_reference_params(raw_entry, model, previous))
-        )
+        previous: Final = None if served is None or served.model_info.db_model else served
+        unresolved: Final = () if previous is None else sorted(_unresolved_secret_params(raw_entry, model, previous))
         if unresolved:
             verbose_proxy_logger.warning(
                 "Config model %s keeps its previous values, since it can no longer resolve %s",
