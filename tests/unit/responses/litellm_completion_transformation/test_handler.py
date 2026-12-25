@@ -171,6 +171,8 @@ async def test_responses_chat_bridge_requires_roles_only_for_messages(
 _MALFORMED_BRIDGE_FIELDS: Final = [
     pytest.param("instructions", 5, "invalid_type", id="numeric_instructions"),
     pytest.param("instructions", {"text": "be brief"}, "invalid_type", id="object_instructions"),
+    pytest.param("instructions", ["be brief"], "invalid_type", id="list_of_strings_instructions"),
+    pytest.param("instructions", [1, 2], "invalid_type", id="list_of_numbers_instructions"),
     pytest.param("truncation", "foo", "invalid_value", id="unknown_truncation"),
     pytest.param("truncation", 1, "invalid_type", id="numeric_truncation"),
     pytest.param("text", "plain", "invalid_type", id="string_text"),
@@ -257,7 +259,6 @@ def test_bridged_turn_leaves_out_a_malformed_field_under_drop_params(
     assert result.model_dump(exclude_none=True).get(field) in (None, {})
 
 
-
 def test_drop_params_keeps_the_valid_fields_sent_beside_a_malformed_one(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -299,6 +300,7 @@ def test_bridged_turn_sends_instructions_given_as_content_parts_unchanged(
     sent: Final = json.loads(upstream.calls.last.request.content)
     assert sent["messages"][0] == {"role": "system", "content": parts}
     assert result.output[0].content[0].text == "BANANA"
+
 
 _UPSTREAM_PARAM_CASES: Final = [
     pytest.param("max_tokens", "max_output_tokens", id="renamed_by_the_bridge"),

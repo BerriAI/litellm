@@ -8512,10 +8512,12 @@ class TestNativeWebSocketEncryptedContentAffinity:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("connection_drop_params", [None, True, False], ids=["unset", "on", "off"])
 @pytest.mark.parametrize(("drop_params", "upstream_calls", "last_frame"), [(True, 1, "response.completed"), (False, 0, "error")])
 async def test_managed_socket_frame_drop_params_drops_a_malformed_field_as_http_does(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
+    connection_drop_params: bool | None,
     drop_params: bool,
     upstream_calls: int,
     last_frame: str,
@@ -8556,6 +8558,7 @@ async def test_managed_socket_frame_drop_params_drops_a_malformed_field_as_http_
         ),
         api_key="test-key",
         api_base=api_base,
+        **({} if connection_drop_params is None else {"drop_params": connection_drop_params}),
     )
 
     await handler._process_response_create(

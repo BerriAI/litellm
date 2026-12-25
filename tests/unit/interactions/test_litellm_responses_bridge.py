@@ -294,3 +294,45 @@ async def test_streamed_interaction_priced_per_second_reports_no_cost_before_it_
 
     assert "response_cost" not in at_open
     assert "callback_duration_ms" not in at_open
+
+
+@pytest.mark.parametrize(
+    "system_instruction",
+    [{"parts": [{"text": "Answer in French."}]}, 5, ["Answer in French."]],
+    ids=["object", "number", "list_of_strings"],
+)
+def test_an_unusable_system_instruction_answers_400_naming_it(system_instruction: object) -> None:
+    with pytest.raises(litellm.BadRequestError) as refused:
+        LiteLLMResponsesInteractionsConfig.transform_interactions_request_to_responses_request(
+            model="anthropic/claude-haiku-5-5", input="hi", optional_params={"system_instruction": system_instruction}
+        )
+
+    assert (refused.value.status_code, refused.value.param, refused.value.code) == (
+        400,
+        "system_instruction",
+        "invalid_type",
+    )
+
+
+def test_an_unusable_system_instruction_is_left_out_under_drop_params() -> None:
+    request: Final = LiteLLMResponsesInteractionsConfig.transform_interactions_request_to_responses_request(
+        model="anthropic/claude-haiku-5-5",
+        input="hi",
+        optional_params={"system_instruction": {"parts": [{"text": "Answer in French."}]}},
+        drop_params=True,
+    )
+
+    assert "instructions" not in request
+
+
+@pytest.mark.parametrize(
+    "system_instruction",
+    ["Answer in French.", [{"type": "text", "text": "Answer in French."}]],
+    ids=["string", "content_parts"],
+)
+def test_a_usable_system_instruction_becomes_the_instructions(system_instruction: object) -> None:
+    request: Final = LiteLLMResponsesInteractionsConfig.transform_interactions_request_to_responses_request(
+        model="anthropic/claude-haiku-5-5", input="hi", optional_params={"system_instruction": system_instruction}
+    )
+
+    assert request["instructions"] == system_instruction

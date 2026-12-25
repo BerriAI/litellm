@@ -12,8 +12,16 @@ from typing import Final, Protocol, cast
 
 from pydantic import BaseModel
 
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, billed_usage_cost, has_attributes
+from litellm.exceptions import BadRequestError
+from litellm.litellm_core_utils.core_helpers import (
+    attribute_or_none,
+    billed_usage_cost,
+    drops_unsupported_params,
+    has_attributes,
+)
 from litellm.litellm_core_utils.hidden_params import fireworks_provider_headers_hidden_params
+from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
+from litellm.responses.litellm_completion_transformation.transformation import malformed_bridge_fields
 from litellm.types.interactions import (
     InteractionInput,
     InteractionsAPIOptionalRequestParams,
@@ -30,6 +38,21 @@ _STEP_TYPE_ROLES: Final = MappingProxyType({"user_input": "user", "model_output"
 
 class _IsoFormattable(Protocol):
     def isoformat(self) -> object: ...
+
+
+def _invalid_system_instruction(value: object, model: str) -> BadRequestError:
+    message: Final = invalid_type_message("system_instruction", value, "a string or a list of content parts")
+    return BadRequestError(
+        message=message,
+        model=model,
+        llm_provider="",
+        body={
+            "message": message,
+            "type": "invalid_request_error",
+            "param": "system_instruction",
+            "code": "invalid_type",
+        },
+    )
 
 
 class LiteLLMResponsesInteractionsConfig:
@@ -61,9 +84,14 @@ class LiteLLMResponsesInteractionsConfig:
                 LiteLLMResponsesInteractionsConfig._transform_interactions_input_to_responses_input(input)
             )
 
-        # Transform system_instruction -> instructions
-        if optional_params.get("system_instruction"):
-            responses_request["instructions"] = optional_params["system_instruction"]
+        system_instruction: Final = optional_params.get("system_instruction")
+        unusable: Final = bool(system_instruction) and bool(
+            malformed_bridge_fields({"instructions": system_instruction})
+        )
+        if unusable and not drops_unsupported_params(kwargs.get("drop_params")):
+            raise _invalid_system_instruction(system_instruction, model)
+        if system_instruction and not unusable:
+            responses_request["instructions"] = system_instruction
 
         # Transform tools (similar format, pass through for now)
         if optional_params.get("tools"):

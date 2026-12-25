@@ -294,8 +294,23 @@ _FIELDS_THE_BRIDGE_CHECKS: Final = MappingProxyType(
 )
 
 
+class _InstructionPart(TypedDict):
+    text: ReadOnly[str]
+
+
+_INSTRUCTION_PARTS_ADAPTER: Final = TypeAdapter(list[_InstructionPart])
+
+
+def _is_instruction_part_list(value: object) -> bool:
+    try:
+        _ = _INSTRUCTION_PARTS_ADAPTER.validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
 def _bridge_can_send(name: str, value: object) -> bool:
-    return (name == "instructions" and isinstance(value, list)) or _is_echoable(name, value)
+    return (name == "instructions" and _is_instruction_part_list(value)) or _is_echoable(name, value)
 
 
 def malformed_bridge_fields(request: Mapping[str, object]) -> tuple[tuple[str, str, object], ...]:
