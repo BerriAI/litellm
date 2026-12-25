@@ -1313,6 +1313,62 @@ async def test_agentic_plan_returns_stored_original(guardrail: CompresrGuardrail
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "follow_up_choice"),
+    [
+        pytest.param(
+            {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [
+                    {"type": "function", "name": "issue_refund"},
+                    {"type": "function", "name": COMPRESR_RETRIEVE_TOOL_NAME},
+                ],
+            },
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "issue_refund"}]},
+            id="required_follow_up_must_call_a_caller_tool",
+        ),
+        pytest.param(
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "auto",
+                    "tools": [
+                        {"type": "function", "function": {"name": "issue_refund"}},
+                        {"type": "function", "function": {"name": COMPRESR_RETRIEVE_TOOL_NAME}},
+                    ],
+                },
+            },
+            None,
+            id="auto_follow_up_may_retrieve_again",
+        ),
+    ],
+)
+async def test_retrieve_follow_up_cannot_satisfy_a_required_choice_with_another_retrieve(
+    guardrail: CompresrGuardrail, tool_choice: dict[str, object], follow_up_choice: object
+):
+    hash_value: Final = hashlib.sha256(TOOL_OUTPUT.encode()).hexdigest()[:24]
+    guardrail._store_originals(_scoped_store_key(_logging_obj("call-id-1")), {hash_value: TOOL_OUTPUT})
+
+    plan: Final = await guardrail.async_build_agentic_loop_plan(
+        tools={"tool_calls": [_retrieve_tool_call(hash_value, "call_abc")]},
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "Refund the order"}],
+        response=_make_openai_response_with_tool_call(
+            COMPRESR_RETRIEVE_TOOL_NAME, {"hash": hash_value}, tool_id="call_abc"
+        ),
+        anthropic_messages_provider_config=None,
+        anthropic_messages_optional_request_params={"tool_choice": json.loads(json.dumps(tool_choice))},
+        logging_obj=_logging_obj("call-id-1"),
+        stream=False,
+        kwargs={},
+    )
+
+    assert plan.request_patch is not None
+    assert plan.request_patch.optional_params["tool_choice"] == (follow_up_choice or tool_choice)
+
+
+@pytest.mark.asyncio
 async def test_agentic_plan_preserves_list_shaped_assistant_text(guardrail: CompresrGuardrail):
     """Some providers return chat assistant content as list-of-parts; the
     retrieval follow-up must keep that text, not drop it to None."""

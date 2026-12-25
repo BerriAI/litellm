@@ -477,6 +477,26 @@ def allowed_tools_tool_choice_without(
     return _with_entries(layout, kept) if kept else "none"
 
 
+def _mode_of(layout: ChatAllowedToolsToolChoice | ResponsesAllowedToolsToolChoice) -> Literal["auto", "required"]:
+    match layout:
+        case ChatAllowedToolsToolChoice():
+            return layout.allowed_tools.mode
+        case ResponsesAllowedToolsToolChoice():
+            return layout.mode
+
+
+def _names_function(tool: Mapping[str, object], function_name: str) -> bool:
+    flattened: Final = _responses_allowed_tool(tool)
+    return flattened is not None and flattened.get("type") == "function" and flattened.get("name") == function_name
+
+
+def required_allowed_tools_tool_choice_without_function(tool_choice: object, function_name: str) -> object:
+    layout: Final = _callers_layout(tool_choice)
+    if layout is None or _mode_of(layout) != "required":
+        return tool_choice
+    return allowed_tools_tool_choice_without(tool_choice, lambda tool: _names_function(tool, function_name))
+
+
 def allowed_tools_tool_choice_kept_on_follow_up(tool_choice: object) -> Mapping[str, object]:
     if not is_allowed_tools_tool_choice(tool_choice):
         return MappingProxyType({})

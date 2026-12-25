@@ -24,6 +24,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     raise_if_hosted_tool_choice_unsupported,
     raise_if_mcp_tool_choice_forces_a_gateway_server,
     refuse_tool_calls_the_choice_excludes,
+    required_allowed_tools_tool_choice_without_function,
     tool_calls_the_choice_excludes,
     unenforced_allowed_tools_tool_choice,
     responses_allowed_tools_tool_choice,
@@ -726,3 +727,64 @@ def test_a_function_tool_choice_is_not_a_hosted_tool_anywhere():
         )
         is None
     )
+
+
+_RETRIEVE: Final = "server_retrieve"
+
+
+@pytest.mark.parametrize(
+    ("tool_choice", "expected"),
+    [
+        pytest.param(
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "required",
+                    "tools": [
+                        {"type": "function", "function": {"name": "issue_refund"}},
+                        {"type": "function", "function": {"name": _RETRIEVE}},
+                    ],
+                },
+            },
+            {
+                "type": "allowed_tools",
+                "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "issue_refund"}}]},
+            },
+            id="chat_layout_required",
+        ),
+        pytest.param(
+            {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": _RETRIEVE}],
+            },
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "function", "name": "issue_refund"}]},
+            id="responses_layout_required",
+        ),
+        pytest.param(
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "custom", "name": _RETRIEVE}]},
+            {"type": "allowed_tools", "mode": "required", "tools": [{"type": "custom", "name": _RETRIEVE}]},
+            id="custom_tool_with_the_same_name_is_kept",
+        ),
+    ],
+)
+def test_required_allowed_tools_choice_drops_only_that_function(tool_choice: object, expected: object):
+    assert required_allowed_tools_tool_choice_without_function(tool_choice, _RETRIEVE) == expected
+
+
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        {
+            "type": "allowed_tools",
+            "mode": "auto",
+            "tools": [{"type": "function", "name": "issue_refund"}, {"type": "function", "name": _RETRIEVE}],
+        },
+        "required",
+        "auto",
+        {"type": "function", "function": {"name": _RETRIEVE}},
+        None,
+    ],
+)
+def test_other_choices_keep_that_function(tool_choice: object):
+    assert required_allowed_tools_tool_choice_without_function(copy.deepcopy(tool_choice), _RETRIEVE) == tool_choice
