@@ -644,6 +644,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "pillar_response_headers",
     "_guardrail_pipelines",
     "_pipeline_managed_guardrails",
+    FALLBACK_ENTRY_CREDENTIALS_KWARG,
     # Callback-registration fields. ``callbacks``, ``service_callback``,
     # and ``logger_fn`` are read by ``litellm.utils.function_setup`` and
     # appended to process-wide ``litellm.{input,success,failure,_async_*,

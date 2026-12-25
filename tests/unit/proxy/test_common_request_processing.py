@@ -12458,7 +12458,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                         "api_base": "https://team-host.local/v1",
                         "litellm_credential_name": "team-credential",
                     },
-                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup"},
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
                 },
             ),
         )
@@ -12534,7 +12534,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                         "api_base": "https://team-host.local/v1",
                         "litellm_credential_name": "team-credential",
                     },
-                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup"},
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
                 },
             ),
         )
@@ -12640,7 +12640,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                         "api_base": "https://team-host.local/v1",
                         "litellm_credential_name": "team-credential",
                     },
-                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-team-only"},
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-team-only", "db_model": True},
                 },
             ),
         )
@@ -12698,7 +12698,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                         "api_base": "https://team-host.local/v1",
                         "litellm_credential_name": "team-credential",
                     },
-                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup"},
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
                 },
             ),
         )
@@ -12754,7 +12754,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                         "api_base": "https://team-host.local/v1",
                         "litellm_credential_name": "team-credential",
                     },
-                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup"},
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
                 },
             ),
         )
@@ -12798,7 +12798,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                         "api_base": "https://team-host.local/v1",
                         "litellm_credential_name": "team-credential",
                     },
-                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup"},
+                    "model_info": {"team_id": "team-1", "team_public_model_name": "chat-backup", "db_model": True},
                 },
             ),
         )
@@ -12990,7 +12990,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                         "litellm_credential_name": "team-credential",
                         "order": 2,
                     },
-                    "model_info": {"team_id": "team-1"},
+                    "model_info": {"team_id": "team-1", "db_model": True},
                 },
             ),
         )

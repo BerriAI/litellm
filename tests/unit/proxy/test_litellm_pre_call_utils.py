@@ -46,6 +46,7 @@ from litellm.constants import (
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
+from litellm.litellm_core_utils.clientside_credential_handler import FALLBACK_ENTRY_CREDENTIALS_KWARG
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, get_litellm_metadata_from_kwargs
 from litellm.litellm_core_utils.ecb_reference_rates import EcbReferenceRates
 from litellm.litellm_core_utils.get_provider_specific_headers import (
@@ -1723,6 +1724,7 @@ async def test_add_litellm_data_to_request_strips_string_encoded_admin_injection
         ("attempted_targets", ["forged"]),
         ("_excluded_deployment_ids", ["pinned-deployment"]),
         ("_retry_skipped_deployment_ids", ["pinned-deployment"]),
+        (FALLBACK_ENTRY_CREDENTIALS_KWARG, {"api_key": None}),
     ],
 )
 async def test_add_litellm_data_to_request_strips_forged_fallback_hop_state(

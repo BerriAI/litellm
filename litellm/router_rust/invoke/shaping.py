@@ -723,15 +723,16 @@ def _without_forwarded_headers(
     return {**rest, "headers": kept} if kept else rest
 
 
-def _is_team_scoped(deployment: Mapping[str, object]) -> bool:
-    team_id: Final = (as_str_mapping(deployment.get("model_info")) or {}).get("team_id")
-    return isinstance(team_id, str) and bool(team_id)
+def _is_team_owned(deployment: Mapping[str, object]) -> bool:
+    model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
+    team_id: Final = model_info.get("team_id")
+    return isinstance(team_id, str) and bool(team_id) and model_info.get("db_model") is True
 
 
 def attempt_target_params(
     target: Mapping[str, object] | None, deployment: Mapping[str, object]
 ) -> Mapping[str, object] | None:
-    if target is None or not _is_team_scoped(deployment):
+    if target is None or not _is_team_owned(deployment):
         return target
     return without_credential_and_endpoint_params(target)
 
@@ -739,7 +740,7 @@ def attempt_target_params(
 def attempt_base_request(request: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
     if FALLBACK_ENTRY_CREDENTIALS_KWARG not in request:
         return request
-    kept: Final = without_fallback_entry_holdings(request) if _is_team_scoped(deployment) else request
+    kept: Final = without_fallback_entry_holdings(request) if _is_team_owned(deployment) else request
     return without(kept, FALLBACK_ENTRY_CREDENTIALS_KWARG)
 
 

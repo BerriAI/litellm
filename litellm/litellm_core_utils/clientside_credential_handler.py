@@ -90,9 +90,14 @@ _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE: Final = _admin_config_fields_to_
 UPSTREAM_BOUND_PARAMS: Final = frozenset((*clientside_credential_keys, *_ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE))
 CREDENTIAL_AND_ENDPOINT_PARAMS: Final = UPSTREAM_BOUND_PARAMS | frozenset(
     (
+        "gemini_api_key",
+        "gigachat_access_token",
         "headers",
         "litellm_credential_name",
+        "provider_specific_header",
+        "secret_fields",
         "token",
+        "use_xai_oauth",
         "vertex_ai_credentials",
         "watsonx_credentials",
         "wx_credentials",
@@ -153,9 +158,10 @@ def _without_held_keys(value: object, keys: tuple[str, ...]) -> object:
 
 def without_fallback_entry_holdings(request: Mapping[str, object]) -> Mapping[str, object]:
     try:
-        holdings: Final = _ENTRY_HOLDINGS.validate_python(request.get(FALLBACK_ENTRY_CREDENTIALS_KWARG, {}))
+        stamped: Final = _ENTRY_HOLDINGS.validate_python(request.get(FALLBACK_ENTRY_CREDENTIALS_KWARG, {}))
     except ValidationError:
         return request
+    holdings: Final = {name: keys for name, keys in stamped.items() if name in CREDENTIAL_AND_ENDPOINT_PARAMS}
     trimmed: Final = {
         name: _without_held_keys(value, holdings[name] or ()) if name in holdings else value
         for name, value in request.items()
