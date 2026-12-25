@@ -446,14 +446,22 @@ def _served_or_priced_requested_model(
     if served in (requested, requested.partition("/")[2]):
         return served
     pricing_provider: Final = get_provider_for_cost_calc(requested, custom_llm_provider)
-    requested_sets_the_price: Final = _is_bedrock_cross_region_profile_of(
-        requested_model, served_model, pricing_provider
-    ) or _is_fireworks_router(requested_model, pricing_provider)
+    requested_sets_the_price: Final = (
+        _is_bedrock_cross_region_profile_of(requested_model, served_model, pricing_provider)
+        or _is_fireworks_router(requested_model, pricing_provider)
+        or _is_azure_ai_agent(requested_model, pricing_provider)
+    )
     if requested_sets_the_price and _resolves_to_rates(requested, pricing_provider):
         return requested
     if _resolves_to_rates(served, pricing_provider):
         return served
     return requested if _resolves_to_rates(requested, pricing_provider) else served
+
+
+def _is_azure_ai_agent(requested_model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
+
+    return custom_llm_provider == "azure_ai" and AzureFoundryModelInfo.get_azure_ai_route(requested_model) == "agents"
 
 
 def _is_fireworks_router(requested_model: str, custom_llm_provider: str | None) -> bool:

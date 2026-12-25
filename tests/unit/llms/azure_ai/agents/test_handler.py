@@ -391,6 +391,32 @@ async def test_a_completed_run_is_billed_for_its_model_and_usage(sync_mode: bool
 
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
+async def test_an_agent_with_its_own_registered_price_is_billed_at_that_price(
+    sync_mode: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    priced_agent: Final = "asst_registeredPriceAgent"
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    litellm.register_model(
+        model_cost={
+            f"azure_ai/agents/{priced_agent}": {
+                "litellm_provider": "azure_ai",
+                "mode": "chat",
+                "input_cost_per_token": 0.001,
+                "output_cost_per_token": 0.002,
+            }
+        }
+    )
+    router: Final = _assistants_api("thread_priced", "4", run=_completed_run("thread_priced", 0))
+
+    with router:
+        response: Final = await _complete(sync_mode, {**_billing_request(), "model": f"azure_ai/agents/{priced_agent}"})
+
+    assert response._hidden_params["response_cost"] == pytest.approx(56 * 0.001 + 10 * 0.002)
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
 async def test_a_run_polled_while_in_progress_is_billed_for_the_completed_run(sync_mode: bool) -> None:
     router: Final = _assistants_api("thread_polled", "4")
     in_progress: Final = {**_completed_run("thread_polled", 0), "status": "in_progress", "usage": None}
