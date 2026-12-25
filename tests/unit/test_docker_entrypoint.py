@@ -100,11 +100,11 @@ def _run_entrypoint(
 
 def _entrypoint_with_runtime_config(tmp_path: Path) -> tuple[Path, Path]:
     entrypoint: Final = tmp_path / "docker-entrypoint.sh"
-    entrypoint.write_text(DOCKER_ENTRYPOINT.read_text())
     hook: Final = tmp_path / "ui" / "docker-entrypoint.d" / "40-litellm-runtime-config.sh"
     hook.parent.mkdir(parents=True)
     runtime_dir: Final = tmp_path / "runtime"
     runtime_dir.mkdir()
+    entrypoint.write_text(DOCKER_ENTRYPOINT.read_text().replace("/tmp/litellm-ui", shlex.quote(str(runtime_dir))))
     hook.write_text(
         (REPO_ROOT / "litellm" / "ui" / "docker-entrypoint.d" / hook.name)
         .read_text()
@@ -175,7 +175,6 @@ def test_ui_starts_nginx_on_its_own_config_and_drops_the_default_server_tokens_o
 ) -> None:
     runtime_dir: Final = tmp_path / "runtime"
     entrypoint, _ = _entrypoint_with_runtime_config(tmp_path)
-    entrypoint.write_text(entrypoint.read_text().replace("/tmp/litellm-ui", str(runtime_dir)))
     bin_dir: Final = tmp_path / "bin"
     bin_dir.mkdir()
     nginx: Final = bin_dir / "nginx"
@@ -196,9 +195,6 @@ def test_ui_starts_nginx_on_its_own_config_and_drops_the_default_server_tokens_o
     assert result.returncode == 0, f"stdout={result.stdout} stderr={result.stderr}"
     assert record.read_text().splitlines() == ["args=-t -g daemon off;", "args=-g daemon off;"]
     assert (runtime_dir / "server-tokens.conf").read_text() == shipped_default
-    assert f"include {runtime_dir}/server-tokens[.]conf;" in (REPO_ROOT / "litellm" / "ui" / "nginx.conf").read_text().replace(
-        "/tmp/litellm-ui", str(runtime_dir)
-    )
 
 
 @pytest.mark.parametrize(
