@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Generator, Iterator, Mapping, MutableMapping
 from contextvars import ContextVar
 from types import MappingProxyType
-from typing import Final, TypeVar, cast  # noqa: TID251  # httpcore's get_extra_info returns Any
+from typing import Final, Protocol, TypeVar, cast, runtime_checkable  # noqa: TID251  # get_extra_info returns Any
 
 import httpcore
 import httpx
@@ -31,17 +31,32 @@ class FirstOutputDeadlinePassed(httpx.TimeoutException):
     pass
 
 
-def shut_down_connection(response: httpx.Response) -> None:
-    network_stream: Final[object] = response.extensions.get("network_stream")
-    if not isinstance(network_stream, httpcore.NetworkStream):
-        return
-    connection: Final = cast("object", network_stream.get_extra_info("socket"))  # cast-ok: httpcore returns Any
+@runtime_checkable
+class _TransportSocket(Protocol):
+    def dup(self) -> socket.socket: ...
+
+
+def _shut_down(connection: object) -> None:
     if isinstance(connection, socket.socket):
         with contextlib.suppress(OSError):
             socket.socket.shutdown(connection, socket.SHUT_RDWR)
+        return
+    if isinstance(connection, _TransportSocket):
+        with contextlib.suppress(OSError), connection.dup() as duplicate:
+            duplicate.shutdown(socket.SHUT_RDWR)
 
 
-class _ReleasedAfter(httpx.SyncByteStream):
+def shut_down_network_stream(network_stream: object) -> None:
+    if isinstance(network_stream, httpcore.NetworkStream | httpcore.AsyncNetworkStream):
+        _shut_down(cast("object", network_stream.get_extra_info("socket")))  # cast-ok: httpcore returns Any
+
+
+def shut_down_connection(response: httpx.Response) -> None:
+    network_stream: Final[object] = response.extensions.get("network_stream")
+    shut_down_network_stream(network_stream)
+
+
+class ReleasedAfter(httpx.SyncByteStream):
     __slots__ = ("_inner", "_release")
 
     def __init__(self, inner: httpx.SyncByteStream, release: Callable[[], None]) -> None:
@@ -83,7 +98,7 @@ class _OpenedResponses:
             if self._settled or response.is_closed or any(opened is response for opened in self._open):
                 return
             self._open = (*self._open, response)
-        released: Final = _ReleasedAfter(stream, functools.partial(self._forget, response))
+        released: Final = ReleasedAfter(stream, functools.partial(self._forget, response))
         response.stream = released  # rebind-ok: a close must stop a cut from reaching its connection first
 
     def _forget(self, response: httpx.Response) -> None:
