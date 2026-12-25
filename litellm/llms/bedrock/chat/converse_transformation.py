@@ -107,6 +107,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_chat_uses_native_structured_output,
     bedrock_cleaned_output_schema,
     bedrock_converse_rejects_assistant_prefill,
+    bedrock_deployment_may_serve_claude,
     bedrock_model_is_in_catalog,
     bedrock_model_is_unknown,
     bedrock_model_supports_regex_lookaround,
@@ -114,7 +115,6 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_native_output_retry_requested,
     bedrock_supports_tool_search,
     deployment_model_info,
-    is_bedrock_arn,
     resolve_bedrock_service_tier,
 )
 from litellm.llms.bedrock.request_metadata import (
@@ -344,9 +344,9 @@ def _anthropic_tool_choice(tool_choice: object) -> Mapping[str, str] | None:
 
 
 def _tools_without_claude_toolsets_off_claude(
-    tools: Sequence[object], model: str, base_model: str, drop_params: bool
+    tools: Sequence[object], model: str, deployment_base_model: object, drop_params: bool
 ) -> Sequence[object]:
-    if base_model.startswith("anthropic") or is_bedrock_arn(model):
+    if bedrock_deployment_may_serve_claude(model, deployment_base_model):
         return tools
     return tools_without_claude_toolsets(tools, model=model, route="bedrock", drop_params=drop_params)
 
@@ -1957,7 +1957,10 @@ class AmazonConverseConfig(BaseConfig):
                         list(
                             tools_without_unsupported_tool_search(
                                 tools=_tools_without_claude_toolsets_off_claude(
-                                    _TOOLS_AS_RECEIVED.validate_python(value), model, base_model, drop_params
+                                    _TOOLS_AS_RECEIVED.validate_python(value),
+                                    model,
+                                    None if model_info is None else model_info.get("base_model"),
+                                    drop_params,
                                 ),
                                 model=model,
                                 route="bedrock",

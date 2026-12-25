@@ -1281,6 +1281,17 @@ def is_bedrock_arn(model: str) -> bool:
     return "arn:" in model_lower and ":bedrock:" in model_lower
 
 
+_ARN_RESOURCES_THAT_NAME_THEIR_MODEL: Final = (":foundation-model/", ":inference-profile/")
+
+
+def bedrock_deployment_may_serve_claude(model: str, base_model: object) -> bool:
+    if isinstance(base_model, str) and base_model:
+        return get_bedrock_base_model(base_model).startswith("anthropic")
+    if get_bedrock_base_model(model).startswith("anthropic"):
+        return True
+    return is_bedrock_arn(model) and not any(resource in model for resource in _ARN_RESOURCES_THAT_NAME_THEIR_MODEL)
+
+
 def bedrock_capability_model(model: str, base_model: object) -> str:
     """The model id to look capabilities up by: the deployment's ``base_model`` for an
     application inference profile ARN, since the ARN names no model, else ``model``."""
