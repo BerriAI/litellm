@@ -741,7 +741,8 @@ async def test_saml_cli_device_login_completes_after_signed_assertion(
         SimpleNamespace(
             db=SimpleNamespace(
                 litellm_usertable=SimpleNamespace(update_many=AsyncMock()),
-            )
+            ),
+            writer_db=SimpleNamespace(litellm_usertable=SimpleNamespace(find_unique=AsyncMock(return_value=None))),
         ),
     )
     monkeypatch.setattr(proxy_server, "master_key", "sk-test-master")
