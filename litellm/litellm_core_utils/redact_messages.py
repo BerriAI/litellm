@@ -1284,7 +1284,8 @@ def _redact_standard_logging_object(
     model_parameters: Final = _as_mapping(standard_logging_object.get("model_parameters"))
     if model_parameters is not None and redact_shared_fields:
         standard_logging_object["model_parameters"] = _with_redacted_request_fields(
-            model_parameters, call_type if _is_rerank(call_type) else standard_logging_object.get("call_type")
+            model_parameters,
+            call_type if _is_rerank(call_type) or _is_search(call_type) else standard_logging_object.get("call_type"),
         )
     recovered_errors: Final = _redacted_recovered_provider_errors(
         standard_logging_object.get("recovered_provider_errors"), redacted_str

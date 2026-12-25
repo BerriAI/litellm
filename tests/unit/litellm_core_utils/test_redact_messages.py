@@ -4402,6 +4402,29 @@ def test_logger_that_turned_off_message_logging_receives_no_search_query(call_ty
     assert details == _search_query_details(call_type, query)
 
 
+@_SEARCH_CALL_TYPES
+def test_opted_out_callback_gets_a_redacted_search_query_when_call_type_is_an_excluded_field(call_type: str) -> None:
+    details: Final = _search_query_details(call_type, SECRET)
+    logged_without_call_type: Final = {
+        **details,
+        "standard_logging_object": {
+            "model_parameters": {"vector_store_id": "vs_1", "query": SECRET, "max_num_results": 2},
+            "messages": [],
+            "response": {},
+        },
+    }
+
+    redacted: Final = redacted_model_call_details_for_custom_logger(
+        logged_without_call_type, TestCustomLogger(message_logging=False)
+    )
+
+    assert redacted["standard_logging_object"]["model_parameters"] == {
+        "vector_store_id": "vs_1",
+        "query": REDACTED_BY_LITELLM,
+        "max_num_results": 2,
+    }
+
+
 def _rerank_request() -> dict[str, object]:
     return {"query": SECRET, "documents": [SECRET, {"text": SECRET}], "instruction": SECRET, "top_n": 3}
 
