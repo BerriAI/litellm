@@ -13,7 +13,6 @@ from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessin
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
-    safe_get_request_headers,
 )
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.openai_endpoint_utils import (
@@ -101,7 +100,7 @@ async def create_container(
         LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
             _GENERAL_SETTINGS.validate_python(general_settings),
             user_api_key_dict.model_copy(),
-            safe_get_request_headers(request),
+            dict(request.headers.items()),
         )
     )
 

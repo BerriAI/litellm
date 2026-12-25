@@ -189,7 +189,17 @@ def _proxy_server_with_user_header_mapping() -> SimpleNamespace:
     )
 
 
-def test_create_container_records_the_mapped_header_user_for_a_caller_with_no_identity_of_its_own(monkeypatch):
+@pytest.mark.parametrize(
+    "user_headers",
+    [
+        [("X-OpenWebUI-User-Email", "dev@example.com")],
+        [("X-OpenWebUI-User-Email", ""), ("X-OpenWebUI-User-Email", "dev@example.com")],
+    ],
+    ids=["one_header", "repeated_header_ending_with_the_user"],
+)
+def test_create_container_records_the_mapped_header_user_for_a_caller_with_no_identity_of_its_own(
+    monkeypatch, user_headers
+):
     proxy_server = _proxy_server_with_user_header_mapping()
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy_server)
     table = AsyncMock()
@@ -205,7 +215,7 @@ def test_create_container_records_the_mapped_header_user_for_a_caller_with_no_id
     async def provider_create_after_pre_call_attribution(**kwargs):
         user_ids_reaching_pre_call.append(kwargs["user_api_key_dict"].user_id)
         endpoints.LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
-            proxy_server.general_settings, kwargs["user_api_key_dict"], kwargs["request"].headers
+            proxy_server.general_settings, kwargs["user_api_key_dict"], dict(kwargs["request"].headers.items())
         )
         return _container("cntr_header_user")
 
@@ -216,16 +226,21 @@ def test_create_container_records_the_mapped_header_user_for_a_caller_with_no_id
         MagicMock(return_value=SimpleNamespace(base_process_llm_request=provider_create)),
     )
 
-    response = _client(UserAPIKeyAuth()).post(
-        "/v1/containers", json={"name": "mapped"}, headers={"X-OpenWebUI-User-Email": "dev@example.com"}
-    )
+    response = _client(UserAPIKeyAuth()).post("/v1/containers", json={"name": "mapped"}, headers=user_headers)
 
     assert response.status_code == 200
     assert user_ids_reaching_pre_call == [None]
     assert table.create.await_args.kwargs["data"]["created_by"] == "dev@example.com"
 
 
-def test_create_container_refuses_a_caller_with_no_identity_when_the_mapped_user_header_is_missing(monkeypatch):
+@pytest.mark.parametrize(
+    "user_headers",
+    [[], [("X-OpenWebUI-User-Email", "dev@example.com"), ("X-OpenWebUI-User-Email", "")]],
+    ids=["no_header", "repeated_header_ending_empty"],
+)
+def test_create_container_refuses_a_caller_with_no_identity_when_the_mapped_user_header_is_missing(
+    monkeypatch, user_headers
+):
     monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", _proxy_server_with_user_header_mapping())
     provider_create = AsyncMock(return_value=_container("cntr_unowned"))
     monkeypatch.setattr(
@@ -234,7 +249,7 @@ def test_create_container_refuses_a_caller_with_no_identity_when_the_mapped_user
         MagicMock(return_value=SimpleNamespace(base_process_llm_request=provider_create)),
     )
 
-    response = _client(UserAPIKeyAuth()).post("/v1/containers", json={"name": "unmapped"})
+    response = _client(UserAPIKeyAuth()).post("/v1/containers", json={"name": "unmapped"}, headers=user_headers)
 
     assert response.status_code == 403
     provider_create.assert_not_awaited()
