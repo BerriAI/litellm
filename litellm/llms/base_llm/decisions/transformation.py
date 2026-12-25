@@ -878,6 +878,9 @@ class BaseDecisionsConfig(ABC):
     def supports_assets(self, headers: Mapping[str, str]) -> bool:
         return False
 
+    def unsupported_params_hint(self, names: Sequence[str], headers: Mapping[str, str]) -> str:
+        return ""
+
     def supports_box_questions(
         self, model: str, custom_llm_provider: str, headers: Mapping[str, str], deployment_flag: bool | None
     ) -> bool:

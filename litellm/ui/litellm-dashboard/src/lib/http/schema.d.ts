@@ -87917,7 +87917,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, and on TypeSafe with its images header, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position. TypeSafe answers 400 when an asset name in `assets` overlaps one of those names
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -88128,7 +88128,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, and on TypeSafe with its images header, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position. TypeSafe answers 400 when an asset name in `assets` overlaps one of those names
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;
@@ -98252,7 +98252,7 @@ export interface operations {
                         }) | ({
                             /**
                              * Instructions
-                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
+                             * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, and on TypeSafe with its images header, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position. TypeSafe answers 400 when an asset name in `assets` overlaps one of those names
                              */
                             instructions: string | {
                                 [key: string]: unknown;
@@ -98463,7 +98463,7 @@ export interface operations {
                             }) | ({
                                 /**
                                  * Instructions
-                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position
+                                 * @description What to find, and in which image, such as 'the coffee mug in `photo`'. On Eevo, and on TypeSafe with its images header, images sent in `images` become assets named litellm_image_1, litellm_image_2 and so on, in the order they appear, skipping any name that starts the name of an asset in `assets`. From 10 images, or when that skip leaves too few names, the numbers share one zero-padded width (litellm_image_01), and a repeated image keeps the name of its first position. TypeSafe answers 400 when an asset name in `assets` overlaps one of those names
                                  */
                                 instructions: string | {
                                     [key: string]: unknown;

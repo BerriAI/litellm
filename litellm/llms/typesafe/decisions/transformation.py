@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import Final
 
 from litellm.constants import TYPESAFE_DANGER_ZONE_HEADER_PREFIX
@@ -17,6 +17,12 @@ from litellm.types.decisions import (
 
 _IMAGES_HEADER: Final = f"{TYPESAFE_DANGER_ZONE_HEADER_PREFIX}images"
 _LONG_CONTEXT_HEADER: Final = f"{TYPESAFE_DANGER_ZONE_HEADER_PREFIX}long-context"
+_IMAGE_PARAMS: Final = frozenset({"images", "input_image", "assets"})
+
+
+def _overlapping_asset_names(caller_names: Collection[str], sent_names: Collection[str]) -> tuple[str, ...]:
+    image_names: Final = frozenset(sent_names) - frozenset(caller_names)
+    return tuple(sorted(name for name in caller_names if any(name in image or image in name for image in image_names)))
 
 
 class TypeSafeDecisionsConfig(BaseDecisionsConfig):
@@ -56,12 +62,23 @@ class TypeSafeDecisionsConfig(BaseDecisionsConfig):
             model, custom_llm_provider, headers, deployment_flag
         )
 
+    def unsupported_params_hint(self, names: Sequence[str], headers: Mapping[str, str]) -> str:
+        if self.supports_assets(headers) or _IMAGE_PARAMS.isdisjoint(names):
+            return ""
+        return f"TypeSafe takes images only with the `{_IMAGES_HEADER}: true` header. "
+
     def transform_decisions_request(
         self,
         model: str,
         request: DecisionsIRRequest,
         custom_llm_provider: str,
     ) -> Mapping[str, object] | UnsupportedDecisionsRequest:
-        return super().transform_decisions_request(
-            model, with_state_images_as_assets(with_message_images_as_assets(request)), custom_llm_provider
-        )
+        named: Final = with_state_images_as_assets(with_message_images_as_assets(request))
+        overlapping: Final = _overlapping_asset_names(request.assets, named.assets)
+        if overlapping:
+            return UnsupportedDecisionsRequest(
+                f"TypeSafe finds asset names anywhere in the text, and the asset name(s) {list(overlapping)} overlap "
+                "the names LiteLLM gives `images` (litellm_image_1, litellm_image_2, ...), so TypeSafe would read the "
+                "wrong image. Rename those assets"
+            )
+        return super().transform_decisions_request(model, named, custom_llm_provider)

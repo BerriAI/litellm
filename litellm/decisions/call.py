@@ -1110,6 +1110,7 @@ def prepare_call(
         raise litellm.UnsupportedParamsError(
             message=(
                 f"{provider} does not support parameters: {list(ir_request.names)}, for model={model}. "
+                f"{provider_config.unsupported_params_hint(ir_request.names, headers)}"
                 "To drop these, set `litellm.drop_params=True` or for proxy:\n\n"
                 "`litellm_settings:\n drop_params: true`\n"
             ),

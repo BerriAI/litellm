@@ -370,6 +370,62 @@ def test_a_systemone_image_typesafe_cannot_take_as_an_asset_answers_400_before_h
     assert not route.called
 
 
+@pytest.mark.parametrize(
+    ("asset_name", "state"),
+    (
+        ("image", "Desk photo next to image"),
+        ("image_1", "Desk photo next to image_1"),
+        ("litellm", "Desk photo next to litellm"),
+        ("my_litellm_image_1", "Desk photo"),
+    ),
+    ids=("inside_the_prefix", "inside_an_image_name", "inside_the_brand", "holds_an_image_name_named_in_a_question"),
+)
+def test_a_caller_asset_name_overlapping_an_image_name_answers_400_before_typesafe_is_called(
+    asset_name: str, state: str, respx_mock: respx.MockRouter
+) -> None:
+    route: Final = respx_mock.post(_TYPESAFE_URL).respond(json=_BOX_RESPONSE)
+
+    with pytest.raises(litellm.BadRequestError, match=rf"overlap.*{asset_name}|{asset_name}.*overlap") as caught:
+        litellm.systemone(
+            model="typesafe/jev-1.14.0",
+            state=state,
+            assets={asset_name: {"type": "image", "format": "png", "data_base64": "AA=="}},
+            images=(_PNG_DATA_URL,),
+            questions={"is_red": {"type": "noul", "instructions": f"Is the mug in {asset_name} red?"}},
+            api_key="caller-key",
+            extra_headers=_IMAGES_HEADER,
+        )
+
+    assert caught.value.status_code == 400
+    assert not route.called
+
+
+@pytest.mark.asyncio
+async def test_a_caller_asset_whose_name_overlaps_no_image_name_reaches_typesafe_beside_the_images(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post(_TYPESAFE_URL).respond(json=_BOX_RESPONSE)
+
+    await litellm.asystemone(
+        model="typesafe/jev-1.14.0",
+        state="Desk photo next to photo",
+        assets={"photo": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="}},
+        images=(_PNG_DATA_URL,),
+        questions=_SYSTEMONE_QUESTIONS,
+        api_key="caller-key",
+        extra_headers=_IMAGES_HEADER,
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert (sent["state"], sent["assets"]) == (
+        "Desk photo next to photo\n\nlitellm_image_1",
+        {
+            "photo": {"type": "image", "format": "jpg", "data_base64": "/9j/AA=="},
+            "litellm_image_1": {"type": "image", "format": "png", "data_base64": "AA=="},
+        },
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scoped_provider", "expected_headers"),
@@ -447,11 +503,9 @@ def test_typesafe_refuses_images_and_assets_before_http_without_the_images_heade
             extra_headers=extra_headers,
         )
 
-    assert (
-        image_refusal.value.status_code,
-        asset_refusal.value.status_code,
-        systemone_image_refusal.value.status_code,
-    ) == (400, 400, 400)
+    refusals: Final = (image_refusal.value, asset_refusal.value, systemone_image_refusal.value)
+    assert [refusal.status_code for refusal in refusals] == [400, 400, 400]
+    assert all("typesafe-danger-zone-images: true" in refusal.message for refusal in refusals)
     assert not route.called
 
 
