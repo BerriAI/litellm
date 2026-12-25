@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -18466,3 +18467,80 @@ def test_sync_moderation_with_an_explicit_provider_never_sends_the_openai_key(on
 
     assert only_the_openai_key_is_set not in route.calls.last.request.headers["authorization"]
     assert json.loads(route.calls.last.request.content)["model"] == "some-model"
+
+
+_CONVERSATION_ENDING_IN_A_DEVELOPER_MESSAGE_WITHOUT_CONTENT: Final = (
+    {"role": "user", "content": "What is the capital of France?"},
+    {"role": "assistant", "content": "Paris."},
+    {"role": "developer"},
+)
+
+
+@pytest.mark.parametrize(
+    ("messages", "param", "error_message"),
+    [
+        (
+            _CONVERSATION_ENDING_IN_A_DEVELOPER_MESSAGE_WITHOUT_CONTENT,
+            "messages[2].content",
+            "Missing required parameter: 'messages[2].content'.",
+        ),
+        (
+            ({"role": "developer", "content": None}, {"role": "user", "content": "hi"}),
+            "messages[0].content",
+            "Invalid type for 'messages[0].content': expected one of a string or array of objects, but got null instead.",
+        ),
+    ],
+)
+@pytest.mark.parametrize("model", ["anthropic/claude-haiku-4-5", "fireworks_ai/kimi-k3", "openai/gpt-6.3-astra"])
+def test_completion_developer_message_without_content_is_a_400(
+    messages: tuple[Mapping[str, str | None], ...], param: str, error_message: str, model: str, local_model_cost_map: None
+) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError, match=re.escape(error_message)) as exc_info:
+        litellm.completion(model=model, messages=list(messages), api_key="test-key")
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.model == model.split("/", 1)[1]
+    assert exc_info.value.param == param
+
+
+def test_completion_names_the_callers_index_when_a_deployment_system_prompt_is_prepended(
+    local_model_cost_map: None,
+) -> None:
+    with pytest.raises(litellm.MalformedRequestFieldError) as exc_info:
+        litellm.completion(
+            model="fireworks_ai/kimi-k3",
+            messages=list(_CONVERSATION_ENDING_IN_A_DEVELOPER_MESSAGE_WITHOUT_CONTENT),
+            litellm_system_prompt="Answer in one word.",
+            api_key="test-key",
+        )
+    assert exc_info.value.param == "messages[2].content"
+
+
+def test_completion_developer_message_with_empty_content_is_sent(local_model_cost_map: None) -> None:
+    response: Final = litellm.completion(
+        model="anthropic/claude-haiku-4-5",
+        messages=[{"role": "developer", "content": ""}, {"role": "user", "content": "hi"}],
+        mock_response="Hello there!",
+    )
+    assert response.choices[0].message.content == "Hello there!"
+
+
+class _MessageRecordingLLM(CustomLLM):
+    def __init__(self) -> None:
+        super().__init__()
+        self.received: tuple[Sequence[object], ...] = ()
+
+    def completion(self, *args: object, **kwargs: object) -> ModelResponse:
+        self.received = (*self.received, cast(Sequence[object], kwargs["messages"]))
+        return litellm.completion(model="gpt-6.3-astra", messages=[{"role": "user", "content": "hi"}], mock_response="Paris.")
+
+
+def test_custom_handler_still_receives_a_developer_message_without_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    handler: Final = _MessageRecordingLLM()
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": "passthrough-llm", "custom_handler": handler}])
+
+    response: Final = litellm.completion(
+        model="passthrough-llm/any-model", messages=list(_CONVERSATION_ENDING_IN_A_DEVELOPER_MESSAGE_WITHOUT_CONTENT)
+    )
+
+    assert response.choices[0].message.content == "Paris."
+    assert handler.received[-1][-1] == {"role": "developer"}

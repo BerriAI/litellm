@@ -22,6 +22,7 @@ from typing_extensions import TypeIs  # noqa: TID251  # narrows a message to its
 
 from litellm._logging import verbose_logger
 from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX, DEFAULT_MAX_RECURSE_DEPTH
+from litellm.exceptions import MalformedRequestFieldError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -679,12 +680,59 @@ def type_to_response_format_param(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class DeveloperMessageWithoutContent:
+    index: int
+    content_is_null: bool
+
+
+def _developer_message_fields(message: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(message)
+    return fields if fields is not None and fields.get("role") == "developer" else None
+
+
+def find_developer_message_without_content(messages: Sequence[object]) -> DeveloperMessageWithoutContent | None:
+    developer_messages: Final = ((index, _developer_message_fields(message)) for index, message in enumerate(messages))
+    found: Final = next(
+        (
+            (index, fields)
+            for index, fields in developer_messages
+            if fields is not None and fields.get("content") is None
+        ),
+        None,
+    )
+    if found is None:
+        return None
+    index, fields = found
+    return DeveloperMessageWithoutContent(index=index, content_is_null="content" in fields)
+
+
+def developer_message_without_content_error(
+    missing: DeveloperMessageWithoutContent, *, model: str, llm_provider: str | None
+) -> MalformedRequestFieldError:
+    param: Final = f"messages[{missing.index}].content"
+    message: Final = (
+        f"Invalid type for '{param}': expected one of a string or array of objects, but got null instead."
+        if missing.content_is_null
+        else f"Missing required parameter: '{param}'."
+    )
+    return MalformedRequestFieldError(
+        message=message,
+        model=model,
+        llm_provider=llm_provider,
+        body={"type": "invalid_request_error", "param": param},
+    )
+
+
 def map_developer_role_to_system_role(
-    messages: Sequence[AllMessageValues],
+    messages: Sequence[AllMessageValues], *, model: str, llm_provider: str | None
 ) -> list[AllMessageValues]:
     """
     Translate `developer` role to `system` role for non-OpenAI providers.
     """
+    missing_content: Final = find_developer_message_without_content(messages)
+    if missing_content is not None:
+        raise developer_message_without_content_error(missing_content, model=model, llm_provider=llm_provider)
     new_messages: Final[list[AllMessageValues]] = []
     for m in messages:
         if m["role"] == "developer":

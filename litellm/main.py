@@ -177,6 +177,10 @@ from litellm.llms.base_llm.base_model_iterator import (
     MockResponseIterator,
     convert_model_response_to_streaming,
 )
+from litellm.llms.base_llm.base_utils import (
+    developer_message_without_content_error,
+    find_developer_message_without_content,
+)
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_attribution_headers
 from litellm.llms.bedrock.chat.profile_thinking_retry import complete_with_profile_thinking_retry
 from litellm.llms.bedrock.chat.signed_thinking_retry import call_with_signed_thinking_retry
@@ -4946,6 +4950,7 @@ def completion(
     ### VALIDATE Request ###
     if model is None:  # pyright: ignore[reportUnnecessaryComparison]  # untyped callers can pass None
         raise ValueError("model param not passed in.")
+    caller_developer_message_without_content: Final = find_developer_message_without_content(messages)
     # validate messages
     messages = validate_and_fix_openai_messages(
         messages=cast(list[object], messages),  # cast-ok: the validator rebuilds the caller's sequence as a list
@@ -5395,6 +5400,10 @@ def completion(
             provider_config=provider_config,
         )
 
+        if provider_config is not None and caller_developer_message_without_content is not None:
+            raise developer_message_without_content_error(
+                caller_developer_message_without_content, model=model, llm_provider=custom_llm_provider
+            )
         if provider_config is not None:
             translated_messages: Final = list(
                 provider_config.translate_developer_role_to_system_role(

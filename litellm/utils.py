@@ -11031,7 +11031,7 @@ def validate_chat_completion_user_messages(
 
     Raises:
         MissingMessageRoleError: If a message has no role
-        MalformedRequestFieldError: If a developer message has no content or a user content part has an unknown type
+        MalformedRequestFieldError: If a user content part has an unknown type
     """
     for idx, m in enumerate(messages):
         if "role" not in m or not m["role"]:
@@ -11043,13 +11043,6 @@ def validate_chat_completion_user_messages(
                     "type": "invalid_request_error",
                     "param": f"messages[{idx}].role",
                 },
-            )
-        if m["role"] == "developer" and "content" not in m:
-            raise MalformedRequestFieldError(
-                message=f"Missing required parameter: 'messages[{idx}].content'.",
-                model=model,
-                llm_provider=_deployment_provider({**(request_kwargs or {}), "model": model}),
-                body={"type": "invalid_request_error", "param": f"messages[{idx}].content"},
             )
         if m["role"] != "user":
             continue

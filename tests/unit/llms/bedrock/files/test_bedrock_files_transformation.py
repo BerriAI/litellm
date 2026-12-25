@@ -3,6 +3,7 @@ Test bedrock files transformation functionality
 """
 
 import json
+import re
 import os
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, closing
@@ -97,6 +98,25 @@ class TestBedrockFilesTransformation:
         model_input: Final = json.dumps(result[0]["modelInput"])
         assert "_litellm_undeclared_sentinel" not in model_input, model_input
         assert result[0]["modelInput"]["max_tokens"] == 10
+
+    def test_batch_row_with_a_developer_message_without_content_is_a_400_naming_it(self):
+        row: Final = {
+            "custom_id": "developer-without-content-1",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {
+                "model": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                "messages": [{"role": "user", "content": "hi"}, {"role": "developer"}],
+                "max_tokens": 10,
+            },
+        }
+
+        with pytest.raises(
+            litellm.MalformedRequestFieldError, match=re.escape("Missing required parameter: 'messages[1].content'.")
+        ) as exc_info:
+            BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content([row])
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.param == "messages[1].content"
 
     @staticmethod
     def _nova_row(
