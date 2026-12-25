@@ -530,7 +530,16 @@ def _model_payload(surface: str) -> Mapping[str, object]:
     }
 
 
-_BRIDGED_MESSAGES_CASES: Final = (("gpt-4.1", None), ("gpt-5.3-codex", None), ("gpt-5.3-codex", "max"))
+_BRIDGED_MESSAGES_CASES: Final = (
+    pytest.param("gpt-4.1", {}, id="chat-bridge"),
+    pytest.param("gpt-5.3-codex", {}, id="responses-bridge"),
+    pytest.param("gpt-5.3-codex", {"output_config": {"effort": "max"}}, id="effort-max"),
+    pytest.param(
+        "gpt-5.3-codex",
+        {"thinking": {"type": "enabled", "budget_tokens": 1024, "display": "summarized"}},
+        id="thinking-summarized",
+    ),
+)
 
 
 def _bridged_upstream_reply(request: httpx.Request) -> httpx.Response:
@@ -559,7 +568,11 @@ def _bridged_upstream_reply(request: httpx.Request) -> httpx.Response:
 
 
 def _app_messages_call(
-    private_key: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, model: str, effort: str | None
+    private_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    model: str,
+    request_fields: Mapping[str, object],
 ) -> Mapping[str, object]:
     clock: Final = Clock()
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
@@ -571,7 +584,7 @@ def _app_messages_call(
         "model": f"github_copilot/{model}",
         "messages": [{"role": "user", "content": "hi"}],
         "max_tokens": 16,
-        **({"output_config": {"effort": effort}} if effort is not None else {}),
+        **request_fields,
         "github_copilot_auth_type": "github_app",
         "github_copilot_app_id": _CONFIG.app_id,
         "github_copilot_app_installation_id": str(_CONFIG.installation_id),
@@ -585,18 +598,18 @@ def _text_of(message: Mapping[str, object]) -> list[object]:
     return [block["text"] for block in content if isinstance(block, dict) and block.get("type") == "text"]
 
 
-@pytest.mark.parametrize(("model", "effort"), _BRIDGED_MESSAGES_CASES)
+@pytest.mark.parametrize(("model", "request_fields"), _BRIDGED_MESSAGES_CASES)
 def test_sync_messages_call_on_an_app_deployment_never_starts_the_shared_device_login(
     private_key: str,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     tmp_path: Path,
     model: str,
-    effort: str | None,
+    request_fields: Mapping[str, object],
 ) -> None:
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
     device_login: Final = respx_mock.post("https://github.com/login/device/code").respond(503)
-    call_args: Final = _app_messages_call(private_key, monkeypatch, respx_mock, model, effort)
+    call_args: Final = _app_messages_call(private_key, monkeypatch, respx_mock, model, request_fields)
 
     message: Final = litellm.anthropic.messages.create(**call_args)
 
@@ -605,20 +618,20 @@ def test_sync_messages_call_on_an_app_deployment_never_starts_the_shared_device_
 
 
 @pytest.mark.parametrize("async_call", [False, True])
-@pytest.mark.parametrize(("model", "effort"), _BRIDGED_MESSAGES_CASES)
+@pytest.mark.parametrize(("model", "request_fields"), _BRIDGED_MESSAGES_CASES)
 async def test_messages_call_on_an_app_deployment_never_reads_a_stored_shared_login(
     private_key: str,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     tmp_path: Path,
     model: str,
-    effort: str | None,
+    request_fields: Mapping[str, object],
     async_call: bool,
 ) -> None:
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
     _ = (tmp_path / "access-token").write_text("shared-login-of-another-deployment")
     shared_login_lookup: Final = respx_mock.get("https://api.github.com/copilot_internal/user").respond(503)
-    call_args: Final = _app_messages_call(private_key, monkeypatch, respx_mock, model, effort)
+    call_args: Final = _app_messages_call(private_key, monkeypatch, respx_mock, model, request_fields)
 
     message: Final = (
         await litellm.anthropic.messages.acreate(**call_args)

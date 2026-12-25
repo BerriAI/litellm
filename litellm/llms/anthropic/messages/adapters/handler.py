@@ -20,7 +20,13 @@ from litellm.caching.caching import with_caller_message_count
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
+from litellm.litellm_core_utils.get_llm_provider_logic import (
+    declared_authenticating_provider,
+    resolve_model_and_provider_for_metadata,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
+from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
+from litellm.litellm_core_utils.model_latest_aliases import resolve_model_latest_alias
 from litellm.litellm_core_utils.model_param_helper import peek_reasoning_summary_aliases
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     is_encrypted_reasoning_block,
@@ -136,6 +142,27 @@ _PrepareReplay: TypeAlias = "Callable[[_AnthropicMessages], _CompletionKwargs]"
 class _ChatTargetReasoning:
     effort: str
     summary: str | None = None
+
+
+def _reasoning_target(
+    completion_kwargs: Mapping[str, object],
+    model: str,
+    custom_llm_provider: str | None,
+    api_base: str | None,
+    api_key: str | None,
+) -> tuple[str, str, str | None]:
+    declared: Final = declared_authenticating_provider(model, custom_llm_provider)
+    if declared is not None:
+        local_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider)
+        return (
+            resolve_model_latest_alias(local_model, provider),
+            provider,
+            get_api_base(model, completion_kwargs),
+        )
+    resolved_model, resolved_provider, _, resolved_api_base = litellm.utils.get_llm_provider(
+        model=model, custom_llm_provider=custom_llm_provider, api_base=api_base, api_key=api_key
+    )
+    return resolved_model, resolved_provider, resolved_api_base
 
 
 def model_info_with_request_base_model(kwargs: Mapping[str, object]) -> Mapping[str, object] | None:
@@ -732,11 +759,12 @@ class LiteLLMMessagesToCompletionTransformationHandler:
         api_base: Final = completion_kwargs.get("api_base")
         api_key: Final = completion_kwargs.get("api_key")
         try:
-            local_model, resolved_provider, _, resolved_api_base = litellm.utils.get_llm_provider(
-                model=model,
-                custom_llm_provider=custom_llm_provider if isinstance(custom_llm_provider, str) else None,
-                api_base=api_base if isinstance(api_base, str) else None,
-                api_key=api_key if isinstance(api_key, str) else None,
+            local_model, resolved_provider, resolved_api_base = _reasoning_target(
+                completion_kwargs,
+                model,
+                custom_llm_provider if isinstance(custom_llm_provider, str) else None,
+                api_base if isinstance(api_base, str) else None,
+                api_key if isinstance(api_key, str) else None,
             )
         except Exception:
             return None
