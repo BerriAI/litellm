@@ -117,7 +117,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_mcp_admitted_user_subject,
 )
-from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, verify_profile_token
+from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, takes_profiles, verify_profile_token
 from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles, profile_credentials_error
 from litellm.proxy.mcp_server.catalog import (
     _configuration_identity,
@@ -216,6 +216,7 @@ from litellm.proxy.mcp_server.stdio_gate import (
     is_mcp_stdio_blocked,
     warn_if_mcp_stdio_blocked,
 )
+from litellm.proxy.mcp_server.stored_auth_profiles import try_read_stored_auth_profiles, with_stored_auth_profiles
 from litellm.proxy.mcp_server.tool_catalog_guard import (
     BlockedTool,
     CatalogAlert,
@@ -280,7 +281,7 @@ from litellm.types.mcp import (
     MCPUpstreamProtocol,
     without_header,
 )
-from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, MCPAuthProfile
+from litellm.types.mcp_server.auth_profile import MCPAuthProfile
 from litellm.types.mcp_server.mcp_server_manager import (
     MAX_TOOLS_LIST_CACHE_TTL_SECONDS,
     BuiltinToolServer,
@@ -748,19 +749,18 @@ def _config_auth_profiles(name: str, config: MCPServerConfig) -> tuple[MCPAuthPr
         return ()
     if _pinned_config_server_id(config.get("server_id"), name) is None:
         raise _invalid_profile_config(name, "additional_auth requires a pinned server_id")
-    proxy_managed: Final = config.get("auth_type") == MCPAuth.oauth2 and not config.get("delegate_auth_to_upstream")
-    remote_mcp: Final = config.get("transport", MCPTransport.http) in (
-        MCPTransport.http,
-        MCPTransport.sse,
-    ) and not config.get("spec_path")
-    if not proxy_managed or not remote_mcp or _mapping_value(config, "is_byok", False):
-        raise _invalid_profile_config(name, "additional_auth requires proxy-managed OAuth over HTTP or SSE")
+    if not takes_profiles(
+        config.get("transport", MCPTransport.http),
+        spec_path=config.get("spec_path"),
+        is_byok=_mapping_value(config, "is_byok", False),
+        auth_type=config.get("auth_type"),
+    ):
+        raise _invalid_profile_config(
+            name, "additional_auth requires an HTTP or SSE server that is not BYOK, OpenAPI or true_passthrough"
+        )
     error: Final = profile_credentials_error(name, profiles)
     if error is not None:
         raise _invalid_profile_config(name, error.message)
-    for profile in profiles:
-        if not isinstance(profile, ClientCredentialsAuthProfile):
-            raise _invalid_profile_config(name, "additional_auth requires client_credentials profiles")
     return profiles
 
 
@@ -2976,7 +2976,7 @@ class MCPServerManager:
             upstream returns empty or fails),
           - a listing as an earlier caller timed out or found no instructions
             within the longer caller cooldown, so a hung upstream does not hold
-            every initialize. A listing the upstream answers with an error starts
+            every initialize. A listing the upstream answers with a 4xx starts
             no cooldown, since it says nothing about the next caller.
         """
         if server.spec_path:
@@ -3047,8 +3047,9 @@ class MCPServerManager:
             listing.result()
         except Exception as e:
             fault: Final = classify_list_exception(e)
-            # A 429 can be one caller's own rate limit, so it never quiets the server for everyone.
-            if fault.tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM and fault.status_code != 429:
+            # A 4xx can be the upstream refusing one caller, so it never quiets the server for everyone.
+            answered_for_every_caller: Final = fault.status_code is None or fault.status_code >= 500
+            if fault.tag in _INITIALIZE_LISTING_FAULTS_OF_THE_UPSTREAM and answered_for_every_caller:
                 self._initialize_listing_unanswered_at[server.server_id] = time.monotonic()
             raise
         if not self._upstream_initialize_instructions_by_server_id.get(server.server_id):
@@ -4198,6 +4199,12 @@ class MCPServerManager:
             if initialize_mapping:
                 self.initialize_tool_name_to_mcp_server_name_mapping()
 
+    async def _with_stored_accounts(self, server: MCPServer) -> MCPServer:
+        from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # lazy: proxy_server imports this module
+
+        stored: Final = await try_read_stored_auth_profiles(prisma_client, {server.server_id: server.updated_at})
+        return with_stored_auth_profiles(server, stored, self.registry.get(server.server_id))
+
     async def add_server(self, mcp_server: LiteLLM_MCPServerTable):
         # The runtime registry is the allowlist for tool calls and health
         # probes (which spawn the underlying transport, including stdio
@@ -4214,8 +4221,8 @@ class MCPServerManager:
                 # Re-decrypting plaintext would zero the values, so build with
                 # env_vars_are_encrypted=False.
                 self.warn_if_newly_blocked_stdio(mcp_server, None)
-                new_server: Final = await self.build_mcp_server_from_table(
-                    mcp_server, env_vars_are_encrypted=False, for_registry=True
+                new_server: Final = await self._with_stored_accounts(
+                    await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False, for_registry=True)
                 )
                 self.assign_unique_short_prefix(new_server)
                 self.invalidate_server_definition_caches(mcp_server.server_id)
@@ -4246,8 +4253,8 @@ class MCPServerManager:
             if mcp_server.server_id in self.registry:
                 # See add_server: db.py helpers already decrypted env var
                 # values, so don't decrypt them a second time here.
-                new_server: Final = await self.build_mcp_server_from_table(
-                    mcp_server, env_vars_are_encrypted=False, for_registry=True
+                new_server: Final = await self._with_stored_accounts(
+                    await self.build_mcp_server_from_table(mcp_server, env_vars_are_encrypted=False, for_registry=True)
                 )
                 # Carry the previously-resolved short prefix across so the
                 # tool names stay stable for clients holding cached lists.

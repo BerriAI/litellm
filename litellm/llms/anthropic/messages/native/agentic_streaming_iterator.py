@@ -10,8 +10,8 @@ follow-up response is chained as Phase 2 of the same iterator.
 In hold-back mode (``hold_back=True``) frames stream live until the first tool_use
 block or the frames that end the message, which are held behind keepalive pings while
 the hooks run. A follow-up then continues the same message (without its own thinking
-blocks once the client has live blocks), a server-fulfilled tool_use the hooks did not
-replace fails the turn with an error frame, and otherwise the held frames replay.
+blocks when the target is Claude), a server-fulfilled tool_use the hooks did not replace
+fails the turn with an error frame, and otherwise the held frames replay.
 """
 
 import asyncio
@@ -26,13 +26,15 @@ from pydantic import TypeAdapter
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_SSE_KEEPALIVE_PING_BYTES
 from litellm.litellm_core_utils.core_helpers import has_attributes, loads_json_object
+from litellm.llms.anthropic.common_utils import verifies_claude_thinking_signatures
 from litellm.llms.anthropic.messages.native.streaming_iterator import (
     SSE_FRAME_TERMINATORS,
+    is_anthropic_first_output_chunk,
     sse_frame_event,
     sse_frames,
 )
 from litellm.llms.anthropic.messages.utils import anthropic_sse_frame, object_mapping
-from litellm.llms.custom_httpx.stream_close import aclose_if_supported
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, first_output_arrived
 from litellm.types.integrations.custom_logger import AgenticLoopLimitError, AgenticLoopSafetyError
 
 if TYPE_CHECKING:
@@ -119,14 +121,16 @@ def _starts_thinking_block(event: Mapping[str, object]) -> bool:
     )
 
 
-async def _continuing_message(follow_up: AsyncIterator[bytes], block_offset: int) -> AsyncGenerator[bytes, None]:
+async def _continuing_message(
+    follow_up: AsyncIterator[bytes], block_offset: int, drop_thinking: bool
+) -> AsyncGenerator[bytes, None]:
     """
     Continue the message the client is reading with the follow-up's frames.
 
-    Once the client has blocks of the live response, the follow-up's own thinking blocks are dropped. They were
-    signed after a server-side tool round the client never sees, and Anthropic rejects a later request whose last
-    assistant message holds thinking blocks from two responses ("thinking ... blocks in the latest assistant
-    message cannot be modified").
+    With drop_thinking, the follow-up's own thinking blocks are dropped. Their signatures cover the follow-up's
+    conversation, which the client never holds, so Claude rejects them in the client's next request ("cannot be
+    modified" beside live thinking, "bound to a different conversation" on newer models). A dropped thinking delta
+    still counts as the model's first output, so the router's first-output deadline sees the model answer in time.
     """
     dropped_indices: Final[list[int]] = []  # mutable-ok: grows as the follow-up streams its thinking blocks
     async with contextlib.aclosing(sse_frames(follow_up)) as frames:
@@ -141,9 +145,11 @@ async def _continuing_message(follow_up: AsyncIterator[bytes], block_offset: int
             if not isinstance(index, int):
                 yield frame
                 continue
-            if block_offset and _starts_thinking_block(event):
+            if drop_thinking and _starts_thinking_block(event):
                 dropped_indices.append(index)
             if index in dropped_indices:
+                if is_anthropic_first_output_chunk(event):
+                    first_output_arrived()
                 continue
             yield _block_shifted(frame, event, block_offset - sum(1 for dropped in dropped_indices if dropped < index))
 
@@ -409,7 +415,9 @@ class AgenticAnthropicStreamingIterator:
 
     def _ending_frames(self) -> AsyncIterator[bytes]:
         if self._follow_up_iterator is not None:
-            return _continuing_message(self._follow_up_iterator, self._live_block_count())
+            return _continuing_message(
+                self._follow_up_iterator, self._live_block_count(), self._target_verifies_thinking_signatures()
+            )
         if self._buffer_holds_server_fulfilled_tool_use():
             verbose_logger.error(
                 "AgenticStreamingIterator: hooks did not replace a message containing a server-fulfilled "
@@ -423,6 +431,16 @@ class AgenticAnthropicStreamingIterator:
 
     def _live_block_count(self) -> int:
         return sum(1 for frame in self._collected_bytes[: self._live_frame_count] if _is_content_block_start(frame))
+
+    def _target_verifies_thinking_signatures(self) -> bool:
+        api_base: Final = self._kwargs.get("api_base")
+        base_model: Final = self._kwargs.get("base_model")
+        return any(
+            verifies_claude_thinking_signatures(
+                self._custom_llm_provider, name, api_base if isinstance(api_base, str) else None
+            )
+            for name in (self._model, base_model if isinstance(base_model, str) else "")
+        )
 
     def _buffer_holds_server_fulfilled_tool_use(self) -> bool:
         if not self._server_fulfilled_tool_names:

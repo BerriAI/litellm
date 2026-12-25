@@ -138,6 +138,11 @@ export function KeyOverview(props: KeyOverviewProps) {
         models={stringList(keyData.models)}
         team={props.team}
         access={access}
+        accessGroupScope={{
+          groupIds: keyData.access_group_ids ?? [],
+          teamId: keyData.team_id,
+          keyToken: keyData.token,
+        }}
         accessGroupNames={props.accessGroupNames}
       />
       {showGuardrails || showLogging ? (

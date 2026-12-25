@@ -12,6 +12,7 @@ import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { cn } from "@/lib/cva.config";
 import McpCrudPermissionPanel from "@/components/mcp_tools/McpCrudPermissionPanel";
 import { TOOL_DISPLAY_NAME_PATTERN } from "./utils";
+import { useCanEdit } from "./LockableSection";
 
 interface KeyTool {
   name: string;
@@ -30,6 +31,8 @@ interface MCPToolConfigurationProps {
   onToolNameToDescriptionChange: (map: Record<string, string>) => void;
   hasToolAllowlistInteraction?: boolean;
   onToolAllowlistInteraction?: () => void;
+  /** Never trim the selection to the loaded tools: for someone who cannot change where the server is. */
+  keepsUnlisted?: boolean;
   /** Curated key tools from the OpenAPI registry preset (shown before spec loads). */
   keyTools?: KeyTool[];
   /** External tool state lifted from parent to avoid duplicate fetch requests. */
@@ -38,6 +41,7 @@ interface MCPToolConfigurationProps {
   externalError?: string | null;
   externalErrorStatus?: number | null;
   externalCanFetch?: boolean;
+  signInAfterSave?: boolean;
   /** When true, do not auto-select all tools for servers with no stored allowlist. */
   isEditMode?: boolean;
 }
@@ -71,6 +75,9 @@ const ToolRow: React.FC<ToolRowProps> = ({
   onDescriptionChange,
 }) => {
   const { t } = useTranslation();
+  const canToggle = useCanEdit("connection");
+  const canRename = useCanEdit("proxy_admin");
+  const canDescribe = useCanEdit("metadata");
   const displayNameValue = toolNameToDisplayName[tool.name] || "";
   const isDisplayNameInvalid = displayNameValue !== "" && !TOOL_DISPLAY_NAME_PATTERN.test(displayNameValue);
 
@@ -83,7 +90,7 @@ const ToolRow: React.FC<ToolRowProps> = ({
     >
       <div className="cursor-pointer p-4" onClick={() => onToggle(tool.name)}>
         <div className="flex items-start gap-3">
-          <Checkbox checked={isEnabled} onCheckedChange={() => onToggle(tool.name)} />
+          <Checkbox checked={isEnabled} disabled={!canToggle} onCheckedChange={() => onToggle(tool.name)} />
           <div className="flex-1">
             <div className="flex items-center gap-2">
               <p className="text-sm font-medium">{toolNameToDisplayName[tool.name] || tool.name}</p>
@@ -107,14 +114,16 @@ const ToolRow: React.FC<ToolRowProps> = ({
                 : t("mcpServers.toolConfiguration.toolRow.notCallable")}
             </p>
           </div>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            onClick={(e) => onToggleExpand(tool.name, e)}
-            title={t("mcpServers.toolConfiguration.toolRow.editTitle")}
-          >
-            <Pencil />
-          </Button>
+          {(canRename || canDescribe) && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={(e) => onToggleExpand(tool.name, e)}
+              title={t("mcpServers.toolConfiguration.toolRow.editTitle")}
+            >
+              <Pencil />
+            </Button>
+          )}
         </div>
       </div>
       {isEditExpanded && (
@@ -127,6 +136,7 @@ const ToolRow: React.FC<ToolRowProps> = ({
               {t("mcpServers.toolConfiguration.toolRow.displayNameLabel")}
             </p>
             <Input
+              disabled={!canRename}
               placeholder={tool.name}
               value={toolNameToDisplayName[tool.name] || ""}
               onChange={(e) => onDisplayNameChange(tool.name, e.target.value)}
@@ -148,6 +158,7 @@ const ToolRow: React.FC<ToolRowProps> = ({
             </p>
             <Textarea
               className="field-sizing-fixed"
+              disabled={!canDescribe}
               placeholder={tool.description || t("mcpServers.toolConfiguration.toolRow.noDescription")}
               value={toolNameToDescription[tool.name] || ""}
               onChange={(e) => onDescriptionChange(tool.name, e.target.value)}
@@ -175,15 +186,18 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   onToolNameToDescriptionChange,
   hasToolAllowlistInteraction = false,
   onToolAllowlistInteraction,
+  keepsUnlisted = false,
   keyTools,
   externalTools,
   externalIsLoading,
   externalError,
   externalErrorStatus = null,
   externalCanFetch,
+  signInAfterSave = false,
   isEditMode = false,
 }) => {
   const { t } = useTranslation();
+  const canChangeAllowlist = useCanEdit("connection");
   const previousToolsRef = useRef<ToolEntry[]>([]);
   const [toolSearchTerm, setToolSearchTerm] = useState("");
   const [viewMode, setViewMode] = useState<"crud" | "flat">("crud");
@@ -281,7 +295,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
       }
     }
 
-    if (tools.length > 0 && toolsListChanged) {
+    if (tools.length > 0 && toolsListChanged && !keepsUnlisted) {
       const availableToolNames = tools.map((tool) => tool.name);
 
       if (!hasInitializedRef.current) {
@@ -320,6 +334,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
     suggestedTools,
     hasToolAllowlistInteraction,
     isEditMode,
+    keepsUnlisted,
   ]);
 
   const isLegacyUnrestrictedEdit =
@@ -331,6 +346,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
   const effectiveAllowedToolNames = useMemo(() => new Set(effectiveAllowedTools), [effectiveAllowedTools]);
 
   const handleAllowedToolsChange = (nextAllowedTools: string[]) => {
+    if (!canChangeAllowlist) return;
     onToolAllowlistInteraction?.();
     onAllowedToolsChange(nextAllowedTools);
   };
@@ -493,8 +509,16 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
         {!canFetchTools && (formValues.url || formValues.spec_path) && (
           <div className="rounded-lg border border-dashed py-6 text-center text-muted-foreground">
             <Wrench className="mx-auto mb-2 size-6" />
-            <p className="text-sm">{t("mcpServers.toolConfiguration.incomplete.title")}</p>
-            <p className="text-sm">{t("mcpServers.toolConfiguration.incomplete.hint")}</p>
+            <p className="text-sm">
+              {signInAfterSave
+                ? t("mcpServers.connectionStatus.signInAfterSave.title")
+                : t("mcpServers.toolConfiguration.incomplete.title")}
+            </p>
+            <p className="text-sm">
+              {signInAfterSave
+                ? t("mcpServers.connectionStatus.signInAfterSave.description")
+                : t("mcpServers.toolConfiguration.incomplete.hint")}
+            </p>
           </div>
         )}
 
@@ -505,7 +529,9 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
               <CircleCheck className="size-4" />
               <p className="text-sm font-medium">
                 {t("mcpServers.toolConfiguration.enabledSummary", {
-                  enabled: effectiveAllowedTools.length,
+                  enabled: keepsUnlisted
+                    ? tools.filter((tool) => effectiveAllowedToolNames.has(tool.name)).length
+                    : effectiveAllowedTools.length,
                   count: tools.length,
                 })}
               </p>
@@ -530,6 +556,7 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
                 searchFilter={toolSearchTerm}
                 value={isLegacyUnrestrictedEdit ? undefined : allowedTools}
                 onChange={handleAllowedToolsChange}
+                readOnly={!canChangeAllowlist}
               />
             )}
 
@@ -552,10 +579,20 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
                             {t("mcpServers.toolConfiguration.suggestedTools")}
                           </p>
                           <div className="flex gap-2">
-                            <Button variant="link" size="sm" onClick={handleEnableSuggested}>
+                            <Button
+                              variant="link"
+                              size="sm"
+                              disabled={!canChangeAllowlist}
+                              onClick={handleEnableSuggested}
+                            >
                               {t("mcpServers.toolConfiguration.enableAll")}
                             </Button>
-                            <Button variant="link" size="sm" onClick={handleDisableSuggested}>
+                            <Button
+                              variant="link"
+                              size="sm"
+                              disabled={!canChangeAllowlist}
+                              onClick={handleDisableSuggested}
+                            >
                               {t("mcpServers.toolConfiguration.disableAll")}
                             </Button>
                           </div>
@@ -585,10 +622,10 @@ const MCPToolConfiguration: React.FC<MCPToolConfigurationProps> = ({
                               : t("mcpServers.toolConfiguration.tools")}
                           </p>
                           <div className="flex gap-2">
-                            <Button variant="link" size="sm" onClick={handleEnableRest}>
+                            <Button variant="link" size="sm" disabled={!canChangeAllowlist} onClick={handleEnableRest}>
                               {t("mcpServers.toolConfiguration.enableAll")}
                             </Button>
-                            <Button variant="link" size="sm" onClick={handleDisableRest}>
+                            <Button variant="link" size="sm" disabled={!canChangeAllowlist} onClick={handleDisableRest}>
                               {t("mcpServers.toolConfiguration.disableAll")}
                             </Button>
                           </div>

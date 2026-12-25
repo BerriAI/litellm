@@ -171,6 +171,5 @@ class TestMcpHealthVisibility:
                 assert {row.server_id for row in health}.intersection(owned) == expected, (
                     f"health disclosed servers outside grants {grants}, requested {requested}: {health}"
                 )
-                assert all(row.status == "healthy" for row in health if row.server_id in owned), (
-                    f"upstream control unhealthy: {health}"
-                )
+            if grants:
+                client.await_healthy(key, grants)

@@ -105,6 +105,7 @@ describe("ProposalEditor", () => {
     };
     const earlier: ChangeDetail = {
       id: "p1",
+      resource_type: "agent",
       resource_id: "agent-1",
       team_id: "team-1",
       kind: "proposal_edit",
@@ -115,6 +116,7 @@ describe("ProposalEditor", () => {
       created_by: "sam",
       created_at: "2026-09-01T12:00:00Z",
       decided_by: "ada",
+      decided_at: "2026-09-02T12:00:00Z",
       note: null,
       config: null,
       diff: null,
@@ -165,6 +167,11 @@ describe("ProposalEditor", () => {
     write("Cost per request (USD)", "free");
 
     expect(screen.getByRole("status")).toHaveTextContent("Check the field: Cost per request (USD).");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.blur(box("Cost per request (USD)"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Check the field: Cost per request (USD).");
+    expect(box("Cost per request (USD)")).toHaveAttribute("aria-invalid", "true");
+    expect(box("Cost per request (USD)")).toHaveAccessibleDescription("Check the field: Cost per request (USD).");
     expect(send()).toBeDisabled();
     expect(network).not.toHaveBeenCalled();
   });
@@ -173,6 +180,23 @@ describe("ProposalEditor", () => {
     renderWithProviders(<Editor team="team-1" onSent={vi.fn()} />);
 
     expect(box("Name")).toHaveValue("");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Check the field: Name.");
+    fireEvent.blur(box("Name"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Check the field: Name.");
     expect(screen.getByRole("checkbox", { name: "Supports streaming" })).not.toBeChecked();
+  });
+
+  it("names the field in the way when it is inside closed settings", async () => {
+    renderWithProviders(<Editor team="team-1" agent={agent} onSent={vi.fn()} />);
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("button", { name: "More settings" }));
+    write("Skills", "{");
+    await user.click(screen.getByRole("button", { name: "More settings" }));
+
+    expect(screen.queryByRole("textbox", { name: "Skills" })).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Check the field: Skills.");
+    expect(send()).toBeDisabled();
   });
 });

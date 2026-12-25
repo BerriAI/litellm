@@ -4381,9 +4381,29 @@ export interface paths {
         post?: never;
         /**
          * Delete User Connection
-         * @description Disconnect the calling user's stored GitHub token for a per-user credential. Idempotent.
+         * @description Disconnect the calling user's per-user credential. Idempotent.
          */
         delete: operations["delete_user_connection_credentials__credential_name__user_connection_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/credentials/{credential_name}/user_connection/claude_code": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Claude Code Connection
+         * @description Record or compare the caller's local Claude Code account fingerprint. No inference or login tokens.
+         */
+        post: operations["claude_code_connection_credentials__credential_name__user_connection_claude_code_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -22139,6 +22159,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/{agent_id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rollback Agent
+         * @description Bring back an earlier version of an agent as its newest one. It keeps the credentials it has now.
+         */
+        post: operations["rollback_agent_v1_agents__agent_id__rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/audio/speech": {
         parameters: {
             query?: never;
@@ -22275,6 +22315,110 @@ export interface paths {
          *     ```
          */
         post: operations["cancel_batch_v1_batches__batch_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Agent Changes
+         * @description Changes to agents, newest first. With ``status=deployed`` and an agent, the versions it has had.
+         */
+        get: operations["list_agent_changes_v1_change_requests_get"];
+        put?: never;
+        /**
+         * Propose Agent Change
+         * @description Propose a change to an agent, for an admin to review. Answers 404 unless `enable_change_requests` is on.
+         */
+        post: operations["propose_agent_change_v1_change_requests_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Editable Agents
+         * @description The agents you may propose changes to for one of your teams, as they are now.
+         */
+        get: operations["list_editable_agents_v1_change_requests_agents_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{change_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Agent Change
+         * @description One change to an agent. Members see the ones they proposed.
+         */
+        get: operations["get_agent_change_v1_change_requests__change_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{change_id}/decide": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Decide Agent Change
+         * @description Approve or reject a member's proposed change. Another admin has to, never its author.
+         */
+        post: operations["decide_agent_change_v1_change_requests__change_id__decide_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/change_requests/{change_id}/withdraw": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Withdraw Agent Change
+         * @description Withdraw a proposal you made and no longer want.
+         */
+        post: operations["withdraw_agent_change_v1_change_requests__change_id__withdraw_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -26318,6 +26462,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1beta/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask named questions about an input (Google Decisions format)
+         * @description Judge an `input` against named `questions` the way Google's Decisions API does, so a google-genai client works
+         *     by pointing its `base_url` at the proxy.
+         *
+         *     `model` is any decision model in the proxy model list. Gemini models get the request as sent. Decision models of
+         *     other providers take this format too, and LiteLLM joins the text blocks in order, puts the media after them, and
+         *     translates the answers back. For those, a `document` block, a block field such as `resolution`, or an audio or
+         *     video block given by `uri` is refused with a 400 unless the request, the deployment or the proxy sets
+         *     `drop_params` or `best_effort`. Streaming is not supported.
+         *
+         *     [Docs](https://docs.litellm.ai/docs/decisions)
+         */
+        post: operations["google_decisions_v1beta_decisions_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1beta/interactions": {
         parameters: {
             query?: never;
@@ -28560,6 +28733,7 @@ export interface components {
         };
         /** AdminNewMCPServerRequest */
         AdminNewMCPServerRequest: {
+            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -28773,6 +28947,75 @@ export interface components {
             protected?: string;
             /** Signature */
             signature?: string;
+        };
+        /**
+         * AgentChangeDetail
+         * @description One change as the caller may see it. Only an admin gets the comparison.
+         */
+        AgentChangeDetail: {
+            /** Actions */
+            actions: ("deploy" | "reject" | "withdraw")[];
+            /** Config */
+            config: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Current Version */
+            current_version: number | null;
+            /** Decided At */
+            decided_at: string | null;
+            /** Decided By */
+            decided_by: string | null;
+            /** Diff */
+            diff: {
+                [key: string]: unknown;
+            } | null;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "baseline" | "admin_create" | "admin_edit" | "delete" | "rollback" | "proposal_create" | "proposal_edit";
+            /** Made From */
+            made_from: number | null;
+            /** Note */
+            note: string | null;
+            /** Resource Id */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Restored From */
+            restored_from: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "withdrawn" | "deployed" | "rejected";
+            /** Suggested Change */
+            suggested_change: {
+                [key: string]: unknown;
+            } | null;
+            /** Team Id */
+            team_id: string | null;
+            /** Version */
+            version: number | null;
+        };
+        /** AgentChangePage */
+        AgentChangePage: {
+            /** Items */
+            items: components["schemas"]["ListedAgentChange"][];
+            /** Next Cursor */
+            next_cursor: string | null;
         };
         /** AgentConfig */
         AgentConfig: {
@@ -30383,6 +30626,21 @@ export interface components {
              */
             classifier_cost: number | null;
             /**
+             * Compared Routers Classifier Cost
+             * @description Classifier cost included in compared_routers_spend; null when any of those requests predate subtotal recording
+             */
+            compared_routers_classifier_cost: number | null;
+            /**
+             * Compared Routers Spend
+             * @description Actual spend, including classifier cost, for compared_routers_turns
+             */
+            compared_routers_spend: number;
+            /**
+             * Compared Routers Turns
+             * @description Every request on the complexity and Switchyard routers that recorded savings, including the Switchyard requests with no savings estimate
+             */
+            compared_routers_turns: number;
+            /**
              * Router Name
              * @description The auto-router alias requests were sent to
              */
@@ -30482,6 +30740,21 @@ export interface components {
              * @description Recorded LLM classifier cost already included in spend; null when any session turns predate subtotal recording, and zero for an empty window
              */
             classifier_cost: number | null;
+            /**
+             * Compared Routers Classifier Cost
+             * @description Classifier cost included in compared_routers_spend; null when any of those requests predate subtotal recording
+             */
+            compared_routers_classifier_cost: number | null;
+            /**
+             * Compared Routers Spend
+             * @description Actual spend, including classifier cost, for compared_routers_turns
+             */
+            compared_routers_spend: number;
+            /**
+             * Compared Routers Turns
+             * @description Every request on the complexity and Switchyard routers that recorded savings, including the Switchyard requests with no savings estimate
+             */
+            compared_routers_turns: number;
             /**
              * Saved Pct
              * @description Recorded savings over baseline_spend, as a percentage
@@ -32825,7 +33098,7 @@ export interface components {
          * CallTypes
          * @enum {string}
          */
-        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "alist_batches" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
+        CallTypes: "embedding" | "aembedding" | "completion" | "acompletion" | "atext_completion" | "text_completion" | "image_generation" | "aimage_generation" | "image_edit" | "aimage_edit" | "moderation" | "amoderation" | "atranscription" | "transcription" | "aspeech" | "speech" | "rerank" | "arerank" | "search" | "asearch" | "decisions" | "adecisions" | "systemone" | "asystemone" | "extraction" | "aextraction" | "_arealtime" | "_aresponses_websocket" | "acreate_realtime_client_secret" | "arealtime_calls" | "acreate_realtime_transcription_session" | "acreate_realtime_translation_client_secret" | "arealtime_translation_calls" | "create_batch" | "acreate_batch" | "aretrieve_batch" | "retrieve_batch" | "acancel_batch" | "cancel_batch" | "alist_batches" | "pass_through_endpoint" | "anthropic_messages" | "aanthropic_messages" | "afile_retrieve" | "file_retrieve" | "afile_delete" | "file_delete" | "afile_list" | "file_list" | "acreate_file" | "create_file" | "afile_content" | "file_content" | "create_fine_tuning_job" | "acreate_fine_tuning_job" | "create_video" | "acreate_video" | "video_generation" | "avideo_generation" | "avideo_retrieve" | "video_retrieve" | "avideo_content" | "video_content" | "video_remix" | "avideo_remix" | "video_list" | "avideo_list" | "video_retrieve_job" | "avideo_retrieve_job" | "video_delete" | "avideo_delete" | "video_create_character" | "avideo_create_character" | "video_get_character" | "avideo_get_character" | "video_edit" | "avideo_edit" | "video_extension" | "avideo_extension" | "vector_store_file_create" | "avector_store_file_create" | "vector_store_file_list" | "avector_store_file_list" | "vector_store_file_retrieve" | "avector_store_file_retrieve" | "vector_store_file_content" | "avector_store_file_content" | "vector_store_file_update" | "avector_store_file_update" | "vector_store_file_delete" | "avector_store_file_delete" | "vector_store_create" | "avector_store_create" | "vector_store_search" | "avector_store_search" | "ingest" | "aingest" | "query" | "aquery" | "create_interaction" | "acreate_interaction" | "aget_interaction" | "adelete_interaction" | "acancel_interaction" | "create_container" | "acreate_container" | "list_containers" | "alist_containers" | "retrieve_container" | "aretrieve_container" | "delete_container" | "adelete_container" | "list_container_files" | "alist_container_files" | "upload_container_file" | "aupload_container_file" | "create_sandbox" | "acreate_sandbox" | "delete_sandbox" | "adelete_sandbox" | "run_code" | "arun_code" | "code_interpreter_tool" | "acode_interpreter_tool" | "acancel_fine_tuning_job" | "cancel_fine_tuning_job" | "alist_fine_tuning_jobs" | "list_fine_tuning_jobs" | "aretrieve_fine_tuning_job" | "retrieve_fine_tuning_job" | "responses" | "aresponses" | "get_responses" | "aget_responses" | "delete_responses" | "adelete_responses" | "cancel_responses" | "acancel_responses" | "compact_responses" | "acompact_responses" | "alist_input_items" | "llm_passthrough_route" | "allm_passthrough_route" | "generate_content" | "agenerate_content" | "generate_content_stream" | "agenerate_content_stream" | "ocr" | "aocr" | "call_mcp_tool" | "list_mcp_tools" | "asend_message" | "send_message" | "acreate_skill";
         /** CallbackDelete */
         CallbackDelete: {
             /** Callback Name */
@@ -33350,6 +33623,8 @@ export interface components {
             data?: string;
             /** Index */
             index?: number;
+            /** Text Offset */
+            text_offset?: number;
             /**
              * Type
              * @constant
@@ -33400,6 +33675,8 @@ export interface components {
             index?: number;
             /** Signature */
             signature?: string | null;
+            /** Text Offset */
+            text_offset?: number;
             /** Thinking */
             thinking?: string;
             /**
@@ -33768,6 +34045,21 @@ export interface components {
              * @default 1
              */
             max_images: number;
+        };
+        /** ClaudeCodeConnectionRequest */
+        ClaudeCodeConnectionRequest: {
+            /** Account Hash */
+            account_hash: string;
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "connect" | "check";
+        };
+        /** ClaudeCodeConnectionResponse */
+        ClaudeCodeConnectionResponse: {
+            /** Connected */
+            connected: boolean;
         };
         /**
          * Click
@@ -34506,6 +34798,12 @@ export interface components {
              */
             disable_spend_logs: boolean;
             /**
+             * Enable Change Requests
+             * @description Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.
+             * @default false
+             */
+            enable_change_requests: boolean;
+            /**
              * Enable Claude Code Gateway
              * @description serve the Claude Code gateway protocol (https://code.claude.com/docs/en/claude-apps-gateway) under /claude_code_gateway: OAuth device-flow sign-in reusing proxy SSO, plus managed settings and OTLP telemetry ingestion. Off by default
              */
@@ -34990,7 +35288,7 @@ export interface components {
             store_prompts_in_spend_logs?: boolean | null;
             /**
              * Supported Db Objects
-             * @description Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'vector_stores', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'tools', 'config_overrides'. If not set, all objects are loaded (default behavior).
+             * @description Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'policies', 'vector_stores', 'vector_store_indexes', 'agents', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'search_tools', 'tools', 'anthropic_beta_headers', 'sso_settings', 'cache_settings', 'semantic_filter_settings', 'config_overrides', 'websearch_interception_settings'. If not set, all objects are loaded (default behavior).
              */
             supported_db_objects?: components["schemas"]["SupportedDBObjectType"][] | null;
             /**
@@ -37034,6 +37332,26 @@ export interface components {
             /** Content */
             content: string;
         };
+        /**
+         * EditableAgent
+         * @description An agent a member may propose a change to. ``version`` is what an edit of it names as ``made_from``.
+         */
+        EditableAgent: {
+            /** Agent Card Params */
+            agent_card_params: {
+                [key: string]: unknown;
+            } | null;
+            /** Agent Id */
+            agent_id: string;
+            /** Agent Name */
+            agent_name: string;
+            /** Litellm Params */
+            litellm_params: {
+                [key: string]: unknown;
+            } | null;
+            /** Version */
+            version: number;
+        };
         /** EffectiveCollection */
         EffectiveCollection: {
             /** Enabled */
@@ -38354,6 +38672,27 @@ export interface components {
             /** Starttime */
             startTime?: string | null;
         };
+        /** GoogleDecisionsResponse */
+        GoogleDecisionsResponse: {
+            /** Answers */
+            answers?: {
+                [key: string]: components["schemas"]["NoulAnswer"] | components["schemas"]["SingleOrMultiChoiceAnswer"] | components["schemas"]["ScoreAnswer"] | components["schemas"]["BoxAnswer"];
+            } | null;
+            usage?: components["schemas"]["GoogleDecisionsUsage"] | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /** GoogleDecisionsUsage */
+        GoogleDecisionsUsage: {
+            /** Total Input Tokens */
+            total_input_tokens: number;
+            /** Total Output Tokens */
+            total_output_tokens: number;
+            /** Total Tokens */
+            total_tokens: number;
+        } & {
+            [key: string]: unknown;
+        };
         /**
          * Grammar
          * @description A grammar defined by the user.
@@ -39416,6 +39755,8 @@ export interface components {
             bind_password?: string | null;
             /** Ca Cert Path */
             ca_cert_path?: string | null;
+            /** Disabled User Filter */
+            disabled_user_filter?: string | null;
             /**
              * Dry Run
              * @default false
@@ -39785,6 +40126,52 @@ export interface components {
             has_more: boolean;
             /** Next Page */
             next_page?: string | null;
+        };
+        /**
+         * ListedAgentChange
+         * @description A row of a list. ``agent_name`` is None while the agent does not exist, before approval or after deletion.
+         */
+        ListedAgentChange: {
+            /** Agent Name */
+            agent_name: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Created By */
+            created_by: string;
+            /** Decided At */
+            decided_at: string | null;
+            /** Decided By */
+            decided_by: string | null;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "baseline" | "admin_create" | "admin_edit" | "delete" | "rollback" | "proposal_create" | "proposal_edit";
+            /** Made From */
+            made_from: number | null;
+            /** Resource Id */
+            resource_id: string;
+            /**
+             * Resource Type
+             * @constant
+             */
+            resource_type: "agent";
+            /** Restored From */
+            restored_from: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "proposed" | "withdrawn" | "deployed" | "rejected";
+            /** Team Id */
+            team_id: string | null;
+            /** Version */
+            version: number | null;
         };
         /** LiteLLMFineTuningJobCreate */
         LiteLLMFineTuningJobCreate: {
@@ -40846,6 +41233,8 @@ export interface components {
             aws_batch_role_arn?: string | null;
             /** Aws Bedrock Control Plane Endpoint */
             aws_bedrock_control_plane_endpoint?: string | null;
+            /** Aws Bedrock Control Plane Regional Fallback */
+            aws_bedrock_control_plane_regional_fallback?: boolean | null;
             /** Aws Bedrock Project Id */
             aws_bedrock_project_id?: string | null;
             /** Aws Bedrock Runtime Endpoint */
@@ -45127,6 +45516,7 @@ export interface components {
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
+            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -54254,7 +54644,7 @@ export interface components {
          *     Use in general_settings.supported_db_objects to specify which objects to load from DB.
          * @enum {string}
          */
-        SupportedDBObjectType: "models" | "mcp" | "guardrails" | "policies" | "vector_stores" | "pass_through_endpoints" | "prompts" | "model_cost_map" | "tools" | "config_overrides" | "websearch_interception_settings";
+        SupportedDBObjectType: "models" | "mcp" | "guardrails" | "policies" | "vector_stores" | "vector_store_indexes" | "agents" | "pass_through_endpoints" | "prompts" | "model_cost_map" | "search_tools" | "tools" | "anthropic_beta_headers" | "sso_settings" | "cache_settings" | "semantic_filter_settings" | "config_overrides" | "websearch_interception_settings";
         /** SupportedEndpoint */
         SupportedEndpoint: {
             /** Endpoint */
@@ -55491,6 +55881,8 @@ export interface components {
         /** TokenCountRequest */
         TokenCountRequest: {
             additional_drop_params?: components["schemas"]["JsonValue"];
+            allowed_openai_params?: components["schemas"]["JsonValue"];
+            chat_template_kwargs?: components["schemas"]["JsonValue"];
             /** Contents */
             contents?: {
                 [key: string]: unknown;
@@ -55508,6 +55900,7 @@ export interface components {
             parallel_tool_calls?: components["schemas"]["JsonValue"];
             /** Prompt */
             prompt?: string | null;
+            reasoning?: components["schemas"]["JsonValue"];
             reasoning_effort?: components["schemas"]["JsonValue"];
             response_format?: components["schemas"]["JsonValue"];
             /** System */
@@ -56427,6 +56820,12 @@ export interface components {
          * @description Response model for UI settings
          */
         UISettingsResponse: {
+            /**
+             * Enable Change Requests
+             * @description Whether agent change requests are turned on
+             * @default false
+             */
+            enable_change_requests: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -56819,6 +57218,7 @@ export interface components {
         };
         /** UpdateMCPServerRequest */
         UpdateMCPServerRequest: {
+            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -58969,6 +59369,8 @@ export interface components {
         litellm__proxy___types__ModelInfo: {
             /** Base Model */
             base_model: ("gpt-4-1106-preview" | "gpt-4-32k" | "gpt-4" | "gpt-3.5-turbo-16k" | "gpt-3.5-turbo" | "text-embedding-ada-002") | null;
+            /** Codex Priority */
+            codex_priority?: number | null;
             /** Discoverable */
             discoverable?: boolean | null;
             /** Id */
@@ -59042,6 +59444,8 @@ export interface components {
             cache_creation_input_token_cost_above_1hr?: number | null;
             /** Cache Read Input Token Cost */
             cache_read_input_token_cost?: number | null;
+            /** Codex Priority */
+            codex_priority?: number | null;
             /** Cost Per Ptu Per Hour */
             cost_per_ptu_per_hour?: number | null;
             /** Created At */
@@ -59284,6 +59688,8 @@ export interface components {
             aws_batch_role_arn?: string | null;
             /** Aws Bedrock Control Plane Endpoint */
             aws_bedrock_control_plane_endpoint?: string | null;
+            /** Aws Bedrock Control Plane Regional Fallback */
+            aws_bedrock_control_plane_regional_fallback?: boolean | null;
             /** Aws Bedrock Project Id */
             aws_bedrock_project_id?: string | null;
             /** Aws Bedrock Runtime Endpoint */
@@ -66924,6 +67330,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserConnectionDeleteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    claude_code_connection_credentials__credential_name__user_connection_claude_code_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The credential name, percent-decoded */
+                credential_name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaudeCodeConnectionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaudeCodeConnectionResponse"];
                 };
             };
             /** @description Validation Error */
@@ -92179,6 +92621,46 @@ export interface operations {
             };
         };
     };
+    rollback_agent_v1_agents__agent_id__rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** Expected Version */
+                    expected_version: number;
+                    /** Version */
+                    version: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     audio_speech_v1_audio_speech_post: {
         parameters: {
             query?: never;
@@ -92353,6 +92835,216 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_agent_changes_v1_change_requests_get: {
+        parameters: {
+            query?: {
+                status?: string | null;
+                resource_id?: string | null;
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangePage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    propose_agent_change_v1_change_requests_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** Change */
+                    change: {
+                        [key: string]: unknown;
+                    };
+                    /** Made From */
+                    made_from?: number | null;
+                    /** Resource Id */
+                    resource_id?: string | null;
+                    /**
+                     * Resource Type
+                     * @constant
+                     */
+                    resource_type: "agent";
+                    /** Team Id */
+                    team_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+        };
+    };
+    list_editable_agents_v1_change_requests_agents_get: {
+        parameters: {
+            query?: {
+                team_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EditableAgent"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_agent_change_v1_change_requests__change_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                change_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_agent_change_v1_change_requests__change_id__decide_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                change_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** Deploy */
+                    deploy: boolean;
+                    /** Note */
+                    note?: string | null;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    withdraw_agent_change_v1_change_requests__change_id__withdraw_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                change_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentChangeDetail"];
                 };
             };
             /** @description Validation Error */
@@ -99583,6 +100275,258 @@ export interface operations {
             };
         };
     };
+    google_decisions_v1beta_decisions_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                /**
+                 * @example {
+                 *       "input": [
+                 *         {
+                 *           "text": "Customer wrote: I was charged twice for order #4411 and want one charge refunded.",
+                 *           "type": "text"
+                 *         }
+                 *       ],
+                 *       "model": "gemini-decision-2",
+                 *       "questions": {
+                 *         "frustration": {
+                 *           "criteria": [
+                 *             "calm",
+                 *             "mildly annoyed",
+                 *             "angry"
+                 *           ],
+                 *           "instructions": "How frustrated is the customer?",
+                 *           "type": "score"
+                 *         },
+                 *         "is_refund_request": {
+                 *           "criteria": {
+                 *             "false_description": "anything else",
+                 *             "true_description": "asks for money back"
+                 *           },
+                 *           "instructions": "Is the customer asking for a refund?",
+                 *           "type": "noul"
+                 *         },
+                 *         "urgency": {
+                 *           "criteria": {
+                 *             "high": "needs action today",
+                 *             "low": "can wait a week"
+                 *           },
+                 *           "instructions": "How urgent is this?",
+                 *           "type": "choice"
+                 *         }
+                 *       }
+                 *     }
+                 */
+                "application/json": {
+                    /**
+                     * Input
+                     * @description Text, or text, image, audio, video and document blocks. Gemini models get the blocks as sent, other providers get the text blocks joined in order
+                     */
+                    input: string | (({
+                        /** Text */
+                        text: string;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "text";
+                    } & {
+                        [key: string]: unknown;
+                    }) | ({
+                        /**
+                         * Data
+                         * @description Base64-encoded bytes
+                         */
+                        data?: string | null;
+                        /** Mime Type */
+                        mime_type?: string | null;
+                        /**
+                         * Type
+                         * @enum {string}
+                         */
+                        type: "image" | "audio" | "video" | "document";
+                        /**
+                         * Uri
+                         * @description A URL. Other providers than Gemini take it for images and documents only
+                         */
+                        uri?: string | null;
+                    } & {
+                        [key: string]: unknown;
+                    })) | (({
+                        /** Text */
+                        text: string;
+                        /**
+                         * Type
+                         * @constant
+                         */
+                        type: "text";
+                    } & {
+                        [key: string]: unknown;
+                    }) | ({
+                        /**
+                         * Data
+                         * @description Base64-encoded bytes
+                         */
+                        data?: string | null;
+                        /** Mime Type */
+                        mime_type?: string | null;
+                        /**
+                         * Type
+                         * @enum {string}
+                         */
+                        type: "image" | "audio" | "video" | "document";
+                        /**
+                         * Uri
+                         * @description A URL. Other providers than Gemini take it for images and documents only
+                         */
+                        uri?: string | null;
+                    } & {
+                        [key: string]: unknown;
+                    }))[];
+                    /**
+                     * Model
+                     * @description A decision model from the proxy model_list
+                     */
+                    model: string;
+                    /**
+                     * Questions
+                     * @description Named noul, choice and score questions. Each key becomes a key in the answers
+                     */
+                    questions: {
+                        [key: string]: ({
+                            criteria?: ({
+                                /** False Description */
+                                false_description?: string | null;
+                                /** True Description */
+                                true_description?: string | null;
+                            } & {
+                                [key: string]: unknown;
+                            }) | null;
+                            /** Instructions */
+                            instructions?: string | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            })[] | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "noul";
+                        } & {
+                            [key: string]: unknown;
+                        }) | ({
+                            /**
+                             * Criteria
+                             * @description Candidate labels mapped to a description of each
+                             */
+                            criteria: {
+                                [key: string]: string;
+                            };
+                            /** Instructions */
+                            instructions?: string | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            })[] | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "choice";
+                        } & {
+                            [key: string]: unknown;
+                        }) | ({
+                            /**
+                             * Criteria
+                             * @description Scale levels from lowest to highest
+                             */
+                            criteria: string[];
+                            /** Instructions */
+                            instructions?: string | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            }) | ({
+                                /** Text */
+                                text: string;
+                                /**
+                                 * Type
+                                 * @constant
+                                 */
+                                type: "text";
+                            } & {
+                                [key: string]: unknown;
+                            })[] | null;
+                            /**
+                             * Type
+                             * @constant
+                             */
+                            type: "score";
+                        } & {
+                            [key: string]: unknown;
+                        });
+                    };
+                } & {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GoogleDecisionsResponse"];
+                };
+            };
+        };
+    };
     create_interaction_v1beta_interactions_post: {
         parameters: {
             query?: never;
@@ -99948,7 +100892,10 @@ export interface operations {
     };
     list_guardrails_v2_v2_guardrails_list_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description List only the guardrails that run for you, leaving out those you can only read */
+                usable_only?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -99962,6 +100909,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ListGuardrailsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

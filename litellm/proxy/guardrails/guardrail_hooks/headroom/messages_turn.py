@@ -13,10 +13,8 @@ from itertools import takewhile
 from typing import Final
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
-from litellm.llms.anthropic.messages.adapters.transformation import (
-    LiteLLMAnthropicMessagesAdapter,
-    create_tool_name_mapping,
-)
+from litellm.litellm_core_utils.tool_fields import truncate_tool_name
+from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
 from litellm.llms.anthropic.messages.responses_adapters.transformation import LiteLLMAnthropicToResponsesAPIAdapter
 from litellm.proxy.guardrails.guardrail_hooks.headroom.gateway_turn import RedriveRequest
 from litellm.types.llms.anthropic import AnthropicMessagesRequest
@@ -27,13 +25,21 @@ _SYSTEM_ROLES: Final = frozenset(("system", "developer"))
 _MESSAGES_ROLES: Final = frozenset(("system", "user", "assistant"))
 
 
+def _tool_name_mapping(tools: Sequence[Mapping[str, object]]) -> dict[str, str]:
+    """The truncated names a chat model saw, mapped back to the tool names the Messages request sent."""
+    names: Final = (tool.get("name") for tool in tools)
+    return {
+        truncate_tool_name(name): name for name in names if isinstance(name, str) and truncate_tool_name(name) != name
+    }
+
+
 def messages_answer(response: object, tools: Sequence[Mapping[str, object]]) -> Mapping[str, object] | None:
     """The answer in Messages shape, or None when it already is."""
     match response:
         case ModelResponse():
             return dict(
                 LiteLLMAnthropicMessagesAdapter().translate_openai_response_to_anthropic(
-                    response, tool_name_mapping=create_tool_name_mapping(tools)
+                    response, tool_name_mapping=_tool_name_mapping(tools)
                 )
             )
         case ResponsesAPIResponse():
