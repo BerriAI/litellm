@@ -1676,8 +1676,8 @@ class TestARenewalStoppedMidSave:
         assert fake.entries == {}
 
     def test_a_recovery_the_keychain_refused_is_finished_by_a_later_read(self, renewal_stopped_at):
-        """The stamp is what tells the next read a recovery is still unfinished, so the token file only takes it
-        once the keychain took the secret back."""
+        """A staged copy the live entry does not hold yet is what tells the next read the recovery is unfinished,
+        whatever stamp the token file already took."""
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
         fake.refused = frozenset((KEYRING_ACCOUNT,))
         load_cli_token(vault=KeyringVault())
@@ -1691,8 +1691,8 @@ class TestARenewalStoppedMidSave:
     def test_a_recovery_whose_staged_write_the_keychain_refused_still_stamps_the_token_file(
         self, renewal_stopped_at
     ):
-        """Once the live entry holds the recovered secret no later read sees the recovery as pending, so the stamp
-        has to land then, or a logout that cannot reach the keychain leaves a note that pairs with nothing."""
+        """The live entry already holds the recovered secret then, and a logout that cannot reach the keychain
+        leaves a note that pairs with nothing unless the token file carries its stamp."""
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
         fake.refused = frozenset((KEYRING_STAGING_ACCOUNT,))
         load_cli_token(vault=KeyringVault())
@@ -1711,6 +1711,44 @@ class TestARenewalStoppedMidSave:
         """The live entry then holds the recovered secret, so the copy the cleanup left is nothing pending."""
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
         fake.delete_error = RuntimeError("the keychain refused the delete")
+        load_cli_token(vault=KeyringVault())
+        locked = KeyringVault()
+        locked.stopped_answering.set()
+
+        clear_cli_token(vault=locked)
+        left = load_cli_token_left_in_keychain(vault=KeyringVault())
+
+        assert (left.key, left.refresh_token) == ("sk-renewed", "rt-renewed")
+
+    def test_a_recovery_stopped_once_the_live_entry_holds_the_secret_still_stamps_the_token_file(
+        self, renewal_stopped_at
+    ):
+        """No staged copy is pending once the live entry holds the recovered secret, so the next read has to tell
+        the unfinished recovery from the token file's stamp alone."""
+        fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
+        fake.kill_at = ("replace", KEYRING_STAGING_ACCOUNT)
+        with pytest.raises(_ProcessKilled):
+            load_cli_token(vault=KeyringVault())
+        load_cli_token(vault=KeyringVault())
+        locked = KeyringVault()
+        locked.stopped_answering.set()
+
+        clear_cli_token(vault=locked)
+        left = load_cli_token_left_in_keychain(vault=KeyringVault())
+
+        assert (left.key, left.refresh_token) == ("sk-renewed", "rt-renewed")
+
+    def test_a_renewal_stopped_before_its_token_file_was_committed_stays_revocable(
+        self, isolated_home, install_fake_keyring
+    ):
+        """The keychain already holds the renewed pair then, while the file still carries the replaced login's
+        stamp, which is all a logout that cannot reach the keychain leaves to pair with."""
+        install_fake_keyring(_DeleteThenAddKeyringModule())
+        save_cli_token(_about_to_expire(), vault=KeyringVault())
+        token_file = _token_file(isolated_home)
+        before_the_renewal = token_file.read_bytes()
+        save_cli_token(_renewed(), vault=KeyringVault(), renewal=True)
+        token_file.write_bytes(before_the_renewal)
         load_cli_token(vault=KeyringVault())
         locked = KeyringVault()
         locked.stopped_answering.set()
