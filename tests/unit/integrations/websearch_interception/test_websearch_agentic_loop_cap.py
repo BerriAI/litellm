@@ -14,7 +14,7 @@ config.yaml through to the settings the loop actually reads.
 import asyncio
 import json
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import suppress
 from datetime import datetime, timezone
 from types import MappingProxyType
@@ -65,6 +65,7 @@ from .conftest import (
     OPENAI_CHAT_URL,
     SEARCH_LIMIT_ERROR_CODE,
     RecordingUpstream,
+    _serve_anthropic_messages,
     offered_tool_names,
 )
 
@@ -1348,7 +1349,7 @@ class TestACappedTurnEndsWithTheModelAnswer:
             logging_obj=_logging_obj(callback),
             stream=False,
             custom_llm_provider="bedrock",
-            kwargs={"_agentic_loop_depth": 2, "max_agentic_loops": 2},
+            kwargs={"_agentic_loop_depth": 3, "max_agentic_loops": 2},
         )
 
         assert result["stop_reason"] == "end_turn"
@@ -1386,7 +1387,7 @@ class TestACappedTurnEndsWithTheModelAnswer:
             logging_obj=_logging_obj(callback),
             stream=False,
             custom_llm_provider="bedrock",
-            kwargs={"_agentic_loop_depth": 2, "max_agentic_loops": 2},
+            kwargs={"_agentic_loop_depth": 3, "max_agentic_loops": 2},
         )
 
         assert isinstance(result, ModelResponse)
@@ -1587,6 +1588,155 @@ async def test_anthropic_messages_never_hands_the_client_a_search_call_the_cappe
 
     assert len(always_searching_anthropic_messages_upstream.bodies) == _model_calls_in_a_turn_that_reaches_the_cap(1)
     assert _tool_use_names(response) == []
+
+
+BEDROCK_CONVERSE_URL: Final = r"^https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.+/converse$"
+BEDROCK_CONVERSE_CLAUDE: Final = "bedrock/converse/anthropic.claude-sonnet-4-5-20250929-v1:0"
+BEDROCK_INVOKE_CLAUDE: Final = "bedrock/invoke/anthropic.claude-sonnet-4-5-20250929-v1:0"
+
+
+def _converse_reply(request: httpx.Request, *, answers_when_refused: bool) -> httpx.Response:
+    content: Final = request.content.decode()
+    searches_done: Final = content.count('"toolResult"')
+    if searches_done and not (json.loads(content).get("toolConfig") or {}).get("tools"):
+        return httpx.Response(400, json={"message": "toolConfig must be defined when the messages hold tool calls."})
+    answers: Final = answers_when_refused and "answer now" in content
+    search_call: Final = {
+        "toolUse": {
+            "toolUseId": f"tooluse_{searches_done}",
+            "name": INTERNAL_TOOL_NAME,
+            "input": {"query": f"world cup winner, source {searches_done}"},
+        }
+    }
+    return httpx.Response(
+        200,
+        json={
+            "output": {
+                "message": {"role": "assistant", "content": [{"text": WORLD_CUP_ANSWER} if answers else search_call]}
+            },
+            "stopReason": "end_turn" if answers else "tool_use",
+            "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+            "metrics": {"latencyMs": 1},
+        },
+    )
+
+
+def _invoke_reply(content: bytes) -> Mapping[str, object]:
+    searches_done: Final = content.count(b'"tool_result"')
+    answers: Final = b"answer now" in content
+    search_call: Final = {
+        "type": "tool_use",
+        "id": f"toolu_{searches_done}",
+        "name": INTERNAL_TOOL_NAME,
+        "input": {"query": f"world cup winner, source {searches_done}"},
+    }
+    return {
+        "id": f"msg_{searches_done}",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4-5-20250929",
+        "content": [{"type": "text", "text": WORLD_CUP_ANSWER} if answers else search_call],
+        "stop_reason": "end_turn" if answers else "tool_use",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+
+@pytest.fixture
+def bedrock_interception(monkeypatch: pytest.MonkeyPatch, perplexity_search: respx.Route) -> respx.Route:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
+    monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    return perplexity_search
+
+
+@pytest.fixture
+def bedrock_invoke_upstream(
+    monkeypatch: pytest.MonkeyPatch, bedrock_interception: respx.Route
+) -> Iterator[RecordingUpstream]:
+    for upstream in _serve_anthropic_messages(monkeypatch, _invoke_reply):
+        monkeypatch.setenv("AWS_BEDROCK_RUNTIME_ENDPOINT", upstream.api_base)
+        yield upstream
+
+
+async def _bedrock_chat_turn() -> tuple[str, int]:
+    response: Final = await litellm.acompletion(
+        model=BEDROCK_CONVERSE_CLAUDE,
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        tools=[{"type": "web_search"}],
+        max_agentic_loops=1,
+    )
+    message: Final = response.choices[0].message
+    return message.content or "", len(message.tool_calls or [])
+
+
+async def _bedrock_responses_turn() -> tuple[str, int]:
+    response: Final = await litellm.aresponses(
+        model=BEDROCK_CONVERSE_CLAUDE,
+        input="Who won the last World Cup?",
+        tools=[{"type": "web_search"}],
+        max_agentic_loops=1,
+    )
+    return response.output_text, sum(item.type == "function_call" for item in response.output)
+
+
+async def _bedrock_messages_turn(model: str, *client_tools: dict[str, object]) -> tuple[str, int]:
+    response: Final = await litellm.anthropic_interface.messages.acreate(
+        model=model,
+        messages=[{"role": "user", "content": "Who won the last World Cup?"}],
+        max_tokens=1024,
+        tools=[get_litellm_web_search_tool(), *client_tools],
+        max_agentic_loops=1,
+    )
+    text: Final = "".join(block["text"] for block in response["content"] if block["type"] == "text")
+    return text, len(_tool_use_names(response))
+
+
+async def _bedrock_converse_messages_turn() -> tuple[str, int]:
+    return await _bedrock_messages_turn(
+        BEDROCK_CONVERSE_CLAUDE, {"name": "get_time", "input_schema": {"type": "object", "properties": {}}}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "run_turn",
+    [_bedrock_chat_turn, _bedrock_responses_turn, _bedrock_converse_messages_turn],
+    ids=["chat", "responses", "messages with a client tool"],
+)
+@pytest.mark.parametrize(
+    ("answers_when_refused", "expected_text"),
+    [(True, WORLD_CUP_ANSWER), (False, "")],
+    ids=["model answers", "model still searches"],
+)
+async def test_bedrock_converse_turn_at_the_agentic_loop_cap(
+    run_turn: Callable[[], Awaitable[tuple[str, int]]],
+    answers_when_refused: bool,
+    expected_text: str,
+    respx_mock: respx.MockRouter,
+    bedrock_interception: respx.Route,
+):
+    converse: Final = respx_mock.post(url__regex=BEDROCK_CONVERSE_URL).mock(
+        side_effect=lambda request: _converse_reply(request, answers_when_refused=answers_when_refused)
+    )
+
+    text, leaked_search_calls = await run_turn()
+
+    assert [call.response.status_code for call in converse.calls] == [200, 200, 200]
+    assert bedrock_interception.call_count == 1
+    assert (text, leaked_search_calls) == (expected_text, 0)
+
+
+@pytest.mark.asyncio
+async def test_bedrock_invoke_messages_turn_answers_at_the_agentic_loop_cap(
+    bedrock_invoke_upstream: RecordingUpstream, bedrock_interception: respx.Route
+):
+    turn: Final = await _bedrock_messages_turn(BEDROCK_INVOKE_CLAUDE)
+
+    assert [offered_tool_names(body) for body in bedrock_invoke_upstream.bodies] == [[INTERNAL_TOOL_NAME]] * 3
+    assert bedrock_interception.call_count == 1
+    assert turn == (WORLD_CUP_ANSWER, 0)
 
 
 def _chat_function_tool(name: str) -> dict[str, object]:
