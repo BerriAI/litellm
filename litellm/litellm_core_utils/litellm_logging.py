@@ -878,9 +878,11 @@ def _prompt_management_hooks_run_without_prompt_id(
 
 
 def mask_api_base_credentials(api_base: str) -> str:
-    if "key=" not in api_base or f"key={REDACTED_HEADER_VALUE}" in api_base:
+    if "key=" not in api_base:
         return api_base
     key_end: Final = api_base.find("key=") + 4
+    if api_base.endswith(REDACTED_HEADER_VALUE):
+        return api_base[:key_end] + REDACTED_HEADER_VALUE
     return api_base[:key_end] + "*" * 5 + api_base[-4:]
 
 

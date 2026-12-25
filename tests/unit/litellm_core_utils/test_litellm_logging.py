@@ -21681,9 +21681,17 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
             "https://upstream.test/v1beta/models?key=***REDACTED***",
             "https://upstream.test/v1beta/models?key=***REDACTED***",
         ),
+        (
+            "https://gateway.test/gemini?subscription-key=gateway-secret-1234&key=***REDACTED***",
+            "https://gateway.test/gemini?subscription-key=***REDACTED***",
+        ),
+        (
+            "https://upstream.test/v1beta/models?key=***REDACTED***&api-key=client-secret-9999",
+            "https://upstream.test/v1beta/models?key=*****9999",
+        ),
     ],
 )
-def test_mask_api_base_credentials_leaves_an_already_redacted_key_as_is(api_base: str, logged: str) -> None:
+def test_mask_api_base_credentials_hides_everything_after_the_first_key(api_base: str, logged: str) -> None:
     from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 
     assert mask_api_base_credentials(api_base) == logged
