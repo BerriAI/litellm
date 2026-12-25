@@ -1083,7 +1083,6 @@ async def test_non_list_tools_left_untouched_when_injecting(guardrail: CompresrG
     assert result["tools"] is odd_tools
 
 
-
 CHAT_ALLOWED_TOOLS_CHOICE: Final = {
     "type": "allowed_tools",
     "allowed_tools": {"mode": "required", "tools": [{"type": "function", "function": {"name": "web_search"}}]},
@@ -1104,8 +1103,13 @@ async def _apply_with_tool_choice(
     logging_obj: object,
     compressed_context: str = "compressed summary",
     tools: object = None,
+    stream: bool = False,
 ) -> tuple[GenericGuardrailAPIInputs, dict[str, object]]:
-    request_data: Final[dict[str, object]] = {"model": "gpt-5.6", "tool_choice": json.loads(json.dumps(tool_choice))}
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-5.6",
+        "tool_choice": json.loads(json.dumps(tool_choice)),
+        **({"stream": True} if stream else {}),
+    }
     inputs: Final = GenericGuardrailAPIInputs(
         structured_messages=[dict(m) for m in AGENT_MESSAGES], **({} if tools is None else {"tools": tools})
     )
@@ -1208,6 +1212,17 @@ async def test_allowed_tools_choice_is_untouched_when_no_retrieve_tool_goes_out(
 
     assert not has_compresr_retrieve_tool(result.get("tools"))
     assert request_data["tool_choice"] == CHAT_ALLOWED_TOOLS_CHOICE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_choice", [CHAT_ALLOWED_TOOLS_CHOICE, RESPONSES_ALLOWED_TOOLS_CHOICE])
+async def test_streamed_request_keeps_the_allowed_tools_choice_since_no_retrieve_call_is_answered(
+    guardrail: CompresrGuardrail, tool_choice: object
+):
+    _, request_data = await _apply_with_tool_choice(guardrail, tool_choice, _logging_obj("call-id-1"), stream=True)
+
+    assert request_data["tool_choice"] == tool_choice
+
 
 def test_extract_compresr_tool_calls_tolerates_missing_keys():
     # A retrieve call missing id/arguments must not KeyError in the post-call

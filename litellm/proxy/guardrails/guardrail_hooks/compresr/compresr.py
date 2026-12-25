@@ -1069,7 +1069,7 @@ class CompresrGuardrail(CustomGuardrail):
         merged_tools: Final = _merge_retrieve_tool(inputs.get("tools"))
         if merged_tools is not None:
             compressed_inputs["tools"] = merged_tools
-            if "tool_choice" in request_data:
+            if "tool_choice" in request_data and not request_data.get("stream"):
                 request_data["tool_choice"] = allowed_tools_tool_choice_with_function(  # rebind-ok: outgoing request
                     request_data["tool_choice"], COMPRESR_RETRIEVE_TOOL_NAME
                 )
