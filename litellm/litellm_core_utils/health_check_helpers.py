@@ -36,9 +36,7 @@ IMAGE_EDIT_HEALTH_CHECK_PROMPT: Final = (
 ANTHROPIC_MESSAGES_HEALTH_CHECK_MAX_TOKENS: Final = 16
 RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS: Final = 16
 INTERACTIONS_ENDPOINT: Final = "/v1beta/interactions"
-INTERACTIONS_HEALTH_CHECK_PROMPT: Final = (
-    "Respond only with plain text. Never generate video, audio, or images. Reply with only the word OK."
-)
+INTERACTIONS_HEALTH_CHECK_PROMPT: Final = "Reply with only the word OK."
 WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT: Final = 2
 WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT: Final = 3
 BEDROCK_ANY_MODEL_ROUTES: Final = frozenset({"converse", "invoke"})
