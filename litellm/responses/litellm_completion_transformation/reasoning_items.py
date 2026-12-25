@@ -1,3 +1,4 @@
+import hashlib
 import json
 import uuid
 from collections.abc import Mapping, Sequence
@@ -13,10 +14,16 @@ WRAPPED_ENCRYPTED_CONTENT_PREFIX: Final = "litellm_enc:"
 _JSON_LIST: Final = TypeAdapter(list[object])
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _HOSTED_TOOL_RESULT_TYPES: Final = frozenset(("web_search_tool_result", "web_fetch_tool_result"))
+_HOSTED_TOOL_RESULT_ORIGIN_TYPE: Final = "litellm_hosted_tool_result_origin"
 
 
 def mint_reasoning_item_id() -> str:
     return f"{REASONING_ITEM_ID_PREFIX}{uuid.uuid4()}"
+
+
+def hosted_tool_result_item_id(tool_use_id: str) -> str:
+    digest: Final = hashlib.sha256(tool_use_id.encode()).digest()[:16]
+    return f"{REASONING_ITEM_ID_PREFIX}{uuid.UUID(bytes=digest, version=4)}"
 
 
 def is_verifiable_thinking_block(block: Mapping[str, object]) -> bool:
@@ -71,6 +78,23 @@ def decode_thinking_blocks(encrypted_content: object) -> tuple[Mapping[str, obje
         if block is not None and is_verifiable_thinking_block(block)
     )
     return blocks or None
+
+
+def encode_hosted_tool_result(result: Mapping[str, object], custom_llm_provider: str) -> str:
+    """
+    Claude rejects a search result another platform encrypted, so the result
+    names the provider that returned it.
+    """
+    origin: Final = {"type": _HOSTED_TOOL_RESULT_ORIGIN_TYPE, "custom_llm_provider": custom_llm_provider}
+    return json.dumps([dict(result), origin], separators=(",", ":"))
+
+
+def decode_hosted_tool_results_from(
+    encrypted_content: object, custom_llm_provider: str
+) -> tuple[Mapping[str, object], ...]:
+    members: Final = tuple(filter(None, map(_json_object, _json_members(encrypted_content))))
+    origin: Final = {"type": _HOSTED_TOOL_RESULT_ORIGIN_TYPE, "custom_llm_provider": custom_llm_provider}
+    return tuple(filter(is_hosted_tool_result, members)) if origin in members else ()
 
 
 def decode_late_hosted_tool_results(encrypted_content: object) -> tuple[Mapping[str, object], ...]:

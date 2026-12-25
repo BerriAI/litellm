@@ -5880,7 +5880,11 @@ _ANTHROPIC_WEB_FETCH_TURN: Final[tuple[dict[str, object], ...]] = (
 )
 
 
-def _anthropic_turn_on_responses(content: Sequence[Mapping[str, object]]) -> ResponsesAPIResponse:
+def _anthropic_turn_on_responses(
+    content: Sequence[Mapping[str, object]],
+    stop_reason: str = "tool_use",
+    hosted_tool_results_provider: str | None = None,
+) -> ResponsesAPIResponse:
     from unittest.mock import MagicMock
 
     import httpx
@@ -5893,7 +5897,7 @@ def _anthropic_turn_on_responses(content: Sequence[Mapping[str, object]]) -> Res
         "role": "assistant",
         "model": "claude-sonnet-5-5",
         "content": list(content),
-        "stop_reason": "tool_use",
+        "stop_reason": stop_reason,
         "stop_sequence": None,
         "usage": {"input_tokens": 100, "output_tokens": 50},
     }
@@ -5918,6 +5922,7 @@ def _anthropic_turn_on_responses(content: Sequence[Mapping[str, object]]) -> Res
             ]
         },
         chat_completion_response=chat_response,
+        hosted_tool_results_provider=hosted_tool_results_provider,
     )
 
 
@@ -6001,6 +6006,118 @@ def test_anthropic_code_execution_is_never_a_client_function_call_on_responses()
         ("code_interpreter_call", "srvtoolu_01Bash"),
         ("function_call", "toolu_01Weather"),
     ]
+
+
+_TOKYO_SEARCH: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_01Tokyo",
+    "name": "web_search",
+    "input": {"query": "Tokyo sister cities"},
+}
+_TOKYO_SEARCH_RESULT: Final = {
+    "type": "web_search_tool_result",
+    "tool_use_id": "srvtoolu_01Tokyo",
+    "content": [
+        {
+            "type": "web_search_result",
+            "url": "https://example.com/tokyo",
+            "title": "Tokyo sister cities",
+            "encrypted_content": "EqoBCioIBhgCIiQ3",
+            "page_age": "3 days ago",
+        }
+    ],
+}
+_BEIJING_SEARCH: Final = {
+    "type": "server_tool_use",
+    "id": "srvtoolu_02Beijing",
+    "name": "web_search",
+    "input": {"query": "Beijing sister cities"},
+}
+_PAUSED_SEARCH_CHAIN: Final = (
+    _TOKYO_SEARCH,
+    _TOKYO_SEARCH_RESULT,
+    {"type": "text", "text": "Step 1: Tokyo leads to Beijing."},
+    _BEIJING_SEARCH,
+)
+
+
+def _resent_turn(response: ResponsesAPIResponse, keep_reasoning_items: bool = True) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Play the sister city chain."},
+        *(
+            item.model_dump(exclude_none=True)
+            for item in response.output
+            if keep_reasoning_items or item.type != "reasoning"
+        ),
+    ]
+
+
+def _claude_assistant_blocks(history: list[dict[str, object]], model: str) -> list[Mapping[str, object]]:
+    bridged: Final = _bridge_to(model, history, tools=[{"type": "web_search"}])
+    anthropic_turns: Final = anthropic_messages_pt(
+        messages=bridged["messages"], model="claude-sonnet-5-5", llm_provider="anthropic"
+    )
+    assert [turn["role"] for turn in anthropic_turns] == ["user", "assistant"]
+    return list(anthropic_turns[1]["content"])
+
+
+def test_a_resent_paused_claude_turn_gives_claude_its_finished_search_with_the_result() -> None:
+    response: Final = _anthropic_turn_on_responses(
+        _PAUSED_SEARCH_CHAIN, stop_reason="pause_turn", hosted_tool_results_provider="anthropic"
+    )
+
+    assistant_blocks: Final = _claude_assistant_blocks(_resent_turn(response), _ANTHROPIC_MODEL)
+
+    assert (response.output[-1].type, response.output[-1].status) == ("web_search_call", "in_progress")
+    assert [block for block in assistant_blocks if block["type"] != "text"] == [
+        _TOKYO_SEARCH,
+        _TOKYO_SEARCH_RESULT,
+        _BEIJING_SEARCH,
+    ]
+    assert not any("Tokyo sister cities" in str(block.get("text", "")) for block in assistant_blocks)
+
+
+def test_a_resent_claude_search_whose_result_item_was_dropped_goes_back_as_text() -> None:
+    response: Final = _anthropic_turn_on_responses(
+        _PAUSED_SEARCH_CHAIN, stop_reason="pause_turn", hosted_tool_results_provider="anthropic"
+    )
+
+    assistant_blocks: Final = _claude_assistant_blocks(
+        _resent_turn(response, keep_reasoning_items=False), _ANTHROPIC_MODEL
+    )
+
+    assert [block for block in assistant_blocks if block["type"] != "text"] == [_BEIJING_SEARCH]
+    assert any(
+        str(block.get("text", "")).startswith("Hosted web search:") and "Tokyo sister cities" in str(block["text"])
+        for block in assistant_blocks
+    )
+
+
+def test_a_claude_search_result_from_anthropic_goes_back_as_text_to_claude_on_vertex() -> None:
+    response: Final = _anthropic_turn_on_responses(
+        _PAUSED_SEARCH_CHAIN, stop_reason="pause_turn", hosted_tool_results_provider="anthropic"
+    )
+
+    assistant_blocks: Final = _claude_assistant_blocks(_resent_turn(response), "vertex_ai/claude-sonnet-5-5")
+
+    assert [block["type"] for block in assistant_blocks if block["type"] != "text"] == ["server_tool_use"]
+    assert any("Tokyo sister cities" in str(block.get("text", "")) for block in assistant_blocks)
+
+
+def test_a_resent_claude_search_reaches_a_non_anthropic_model_as_text() -> None:
+    response: Final = _anthropic_turn_on_responses(
+        _PAUSED_SEARCH_CHAIN[:3], stop_reason="end_turn", hosted_tool_results_provider="anthropic"
+    )
+
+    bridged: Final = _bridge_to("gemini/gemini-3.8-flash", _resent_turn(response))
+
+    replayed_text: Final = json.dumps([message_field(message, "content") for message in bridged["messages"]])
+    assert "Hosted web search:" in replayed_text
+    assert "Tokyo sister cities" in replayed_text
+    assert not any(
+        message_field(message_field(message, "provider_specific_fields") or {}, "server_tool_calls")
+        for message in bridged["messages"]
+    )
 
 
 class TestHostedWebSearchReplay:

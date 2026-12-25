@@ -215,6 +215,16 @@ def provider_chat_config(model: str, custom_llm_provider: str | None) -> "BaseCo
     return ProviderConfigManager.get_provider_chat_config(model=model, provider=llm_provider)
 
 
+def resolved_llm_provider(model: str, custom_llm_provider: str | None) -> str | None:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    try:
+        return resolve_model_and_provider_for_metadata(model, custom_llm_provider)[1]
+    except BadRequestError:
+        return None
+
+
 def provider_builds_anthropic_request(model: str, custom_llm_provider: str | None) -> bool:
     return chat_config_builds_anthropic_request(provider_chat_config(model, custom_llm_provider))
 

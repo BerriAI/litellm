@@ -215,9 +215,12 @@ from .custom_tools import (
     without_malformed_tool_flags,
 )
 from .reasoning_items import (
+    decode_hosted_tool_results_from,
     decode_late_hosted_tool_results,
     decode_thinking_blocks,
+    encode_hosted_tool_result,
     encode_thinking_blocks,
+    hosted_tool_result_item_id,
     mint_reasoning_item_id,
 )
 from .tool_search import (
@@ -235,6 +238,7 @@ from .tool_search import (
     provider_builds_anthropic_request,
     provider_chat_config,
     request_runs_tool_search,
+    resolved_llm_provider,
     route_runs_tool_search,
     tool_search_call_ids,
     tool_search_routing,
@@ -343,6 +347,18 @@ class _ResponsesImagePart(ChatCompletionImageObject, total=False):
 
 
 _ResponsesMediaPart: TypeAlias = _ResponsesImagePart | ChatCompletionAudioObject | _ResponsesFilePart
+_ResponsesOutputItem: TypeAlias = (
+    GenericResponseOutputItem
+    | OutputCodeInterpreterCall
+    | OutputFunctionToolCall
+    | OutputImageGenerationCall
+    | ResponseFunctionToolCall
+    | ResponseFunctionWebSearch
+    | CustomToolCallOutputItem
+    | OutputToolSearchCall
+    | OutputToolSearchOutput
+    | ResponseCompactionItem
+)
 
 
 if TYPE_CHECKING:
@@ -851,6 +867,7 @@ def _starts_a_turn(input_item: Mapping[str, object]) -> bool:
 
 
 _HOSTED_WEB_SEARCH_TEXT_PREFIX: Final = "Hosted web search: "
+_NO_SEARCH_RESULTS: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType({})
 
 
 def _hosted_search_sent(call: ChatCompletionAssistantToolCall) -> Mapping[str, object] | None:
@@ -922,6 +939,63 @@ def _without_superseded_hosted_searches(
     )
     return tuple(
         item for item in input_items if not (_is_unrun_hosted_search(item) and item.get("id") in superseded_ids)
+    )
+
+
+def hosted_tool_result_reasoning_item(
+    result: Mapping[str, object], custom_llm_provider: str
+) -> GenericResponseOutputItem:
+    """
+    Claude's result for a search it ran in the same response. A ``web_search_call``
+    item has no field for it, so it rides in a reasoning item right after the
+    search, which a client resends untouched and every route already drops for
+    providers that cannot take it.
+    """
+    return GenericResponseOutputItem.model_validate(
+        {
+            "type": "reasoning",
+            "id": hosted_tool_result_item_id(str(result.get("tool_use_id"))),
+            "status": "completed",
+            "role": "assistant",
+            "content": [],
+            "summary": [],
+            "encrypted_content": encode_hosted_tool_result(result, custom_llm_provider),
+        }
+    )
+
+
+def _with_its_hosted_tool_result(
+    item: _ResponsesOutputItem, results_by_search_id: Mapping[str, Mapping[str, object]], custom_llm_provider: str
+) -> tuple[_ResponsesOutputItem, ...]:
+    result: Final = (
+        results_by_search_id.get(item.id)
+        if isinstance(item, ResponseFunctionWebSearch) and item.status != "in_progress"
+        else None
+    )
+    return (item,) if result is None else (item, hosted_tool_result_reasoning_item(result, custom_llm_provider))
+
+
+def _finished_search_results_by_search_id(
+    input_items: Sequence[Mapping[str, object]], custom_llm_provider: str
+) -> Mapping[str, Mapping[str, object]]:
+    """
+    A result whose search the client also holds as ``in_progress`` arrived a
+    response late, and the pending copy already replays its ``server_tool_use``.
+    """
+    encrypted_contents: Final = (
+        item.get("encrypted_content") for item in input_items if item.get("type") == "reasoning"
+    )
+    results: Final = chain.from_iterable(
+        decode_hosted_tool_results_from(
+            ResponsesAPIRequestUtils.unwrap_encrypted_content_with_model_id(content)[1], custom_llm_provider
+        )
+        for content in encrypted_contents
+        if isinstance(content, str)
+    )
+    pending_ids: Final = frozenset(item.get("id") for item in input_items if _is_unrun_hosted_search(item))
+    by_search_id: Final = {f"{WEB_SEARCH_CALL_ID_PREFIX}{result.get('tool_use_id')}": result for result in results}
+    return MappingProxyType(
+        {search_id: result for search_id, result in by_search_id.items() if search_id not in pending_ids}
     )
 
 
@@ -1606,6 +1680,46 @@ def _pending_claude_server_tool_call(search: ResponseFunctionWebSearch) -> ChatC
     return claude_web_search_call_tool_call(search) if search.status == "in_progress" else None
 
 
+def _replayed_web_search(
+    search: ResponseFunctionWebSearch,
+    late_hosted_tool_results: Mapping[str, Mapping[str, object]],
+    finished_search_results: Mapping[str, Mapping[str, object]],
+) -> GenericChatCompletionMessage | ChatCompletionResponseMessage:
+    finished_search: Final = _finished_claude_search_with_its_result(search, finished_search_results)
+    if finished_search is not None:
+        return finished_search
+    hosted_search_text: Final = _HOSTED_WEB_SEARCH_TEXT_PREFIX + search.model_dump_json(exclude_none=True)
+    pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
+    late_result: Final = late_hosted_tool_results.get(search.id)
+    if pending_server_tool_call is None and late_result is not None:
+        return ChatCompletionResponseMessage(
+            role="assistant",
+            content=hosted_search_text,
+            provider_specific_fields={"web_search_results": [late_result]},
+        )
+    if pending_server_tool_call is None:
+        return GenericChatCompletionMessage(role="assistant", content=hosted_search_text)
+    return ChatCompletionResponseMessage(
+        role="assistant",
+        content=hosted_search_text,
+        provider_specific_fields={"server_tool_calls": [pending_server_tool_call]},
+    )
+
+
+def _finished_claude_search_with_its_result(
+    search: ResponseFunctionWebSearch, finished_search_results: Mapping[str, Mapping[str, object]]
+) -> ChatCompletionResponseMessage | None:
+    result: Final = None if search.status == "in_progress" else finished_search_results.get(search.id)
+    claude_call: Final = None if result is None else claude_web_search_call_tool_call(search)
+    if result is None or claude_call is None:
+        return None
+    return ChatCompletionResponseMessage(
+        role="assistant",
+        content=None,
+        provider_specific_fields={"server_tool_calls": [claude_call], "web_search_results": [dict(result)]},
+    )
+
+
 class LiteLLMCompletionResponsesConfig:
     @staticmethod
     def get_supported_openai_params(model: str) -> list[str]:
@@ -1915,6 +2029,12 @@ class LiteLLMCompletionResponsesConfig:
             request_input, context_management
         ) and provider_takes_compaction_blocks(model, custom_llm_provider)
         numbered_input: Final = request_input if caller_input is None else caller_input
+        builds_anthropic_request: Final = chat_config_builds_anthropic_request(
+            _resolved_chat_config(model, custom_llm_provider)
+        )
+        claude_search_results_provider: Final = (
+            resolved_llm_provider(model, custom_llm_provider) if builds_anthropic_request else None
+        )
         input_messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
             input=request_input,
             responses_api_request=responses_api_request,
@@ -1929,9 +2049,8 @@ class LiteLLMCompletionResponsesConfig:
             route_fills_empty_user_turns=partial(
                 target_fills_empty_user_turns, model, custom_llm_provider, _routed_base_model(request_kwargs)
             ),
-            keep_tool_references=chat_config_builds_anthropic_request(
-                _resolved_chat_config(model, custom_llm_provider)
-            ),
+            keep_tool_references=builds_anthropic_request,
+            claude_search_results_provider=claude_search_results_provider,
         )
         converted_messages: Final = (
             input_messages
@@ -2040,6 +2159,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool | None = None,
+        claude_search_results_provider: str | None = None,
     ) -> list[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -2127,6 +2247,7 @@ class LiteLLMCompletionResponsesConfig:
             member_name=member_name,
             keep_tool_references=keep_tool_references,
             use_tool_call_cache=use_tool_call_cache,
+            claude_search_results_provider=claude_search_results_provider,
             request_has_remote_mcp=(
                 any(tool.get("type") == "mcp" for tool in request_tools or ())
                 if request_has_remote_mcp is None
@@ -2372,6 +2493,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         request_has_remote_mcp: bool = False,
+        claude_search_results_provider: str | None = None,
     ) -> list[
         AllMessageValues | GenericChatCompletionMessage | ChatCompletionMessageToolCall | ChatCompletionResponseMessage
     ]:
@@ -2401,6 +2523,11 @@ class LiteLLMCompletionResponsesConfig:
             input_items: Final = _without_superseded_hosted_searches(
                 _without_paused_turn_thinking(input), late_hosted_tool_results
             )
+            finished_search_results: Final = (
+                _NO_SEARCH_RESULTS
+                if claude_search_results_provider is None
+                else _finished_search_results_by_search_id(input, claude_search_results_provider)
+            )
             turns: Final = tuple(accumulate(int(_starts_a_turn(item)) for item in input_items))
             turns_with_an_unreplayed_tool_step: Final = (
                 frozenset[int]()
@@ -2414,6 +2541,7 @@ class LiteLLMCompletionResponsesConfig:
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
                         input_item=_input,
                         late_hosted_tool_results=late_hosted_tool_results,
+                        finished_search_results=finished_search_results,
                         replay_reasoning=replay_reasoning,
                         native_compaction=native_compaction,
                         self_named_namespace_members=self_named_namespace_members,
@@ -3213,6 +3341,7 @@ class LiteLLMCompletionResponsesConfig:
         keep_tool_references: bool = False,
         use_tool_call_cache: bool = True,
         late_hosted_tool_results: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
+        finished_search_results: Mapping[str, Mapping[str, object]] = _NO_SEARCH_RESULTS,
     ) -> list[AllMessageValues | GenericChatCompletionMessage | ChatCompletionResponseMessage]:
         """
         Transform a Responses API input item into a Chat Completion message
@@ -3245,26 +3374,7 @@ class LiteLLMCompletionResponsesConfig:
                         content=_HOSTED_WEB_SEARCH_TEXT_PREFIX + replay.model_dump_json(exclude_none=True),
                     )
                 ]
-            hosted_search_text: Final = _HOSTED_WEB_SEARCH_TEXT_PREFIX + search.model_dump_json(exclude_none=True)
-            pending_server_tool_call: Final = _pending_claude_server_tool_call(search)
-            late_result: Final = late_hosted_tool_results.get(search.id)
-            if pending_server_tool_call is None and late_result is not None:
-                return [
-                    ChatCompletionResponseMessage(
-                        role="assistant",
-                        content=hosted_search_text,
-                        provider_specific_fields={"web_search_results": [late_result]},
-                    )
-                ]
-            if pending_server_tool_call is None:
-                return [GenericChatCompletionMessage(role="assistant", content=hosted_search_text)]
-            return [
-                ChatCompletionResponseMessage(
-                    role="assistant",
-                    content=hosted_search_text,
-                    provider_specific_fields={"server_tool_calls": [pending_server_tool_call]},
-                )
-            ]
+            return [_replayed_web_search(search, late_hosted_tool_results, finished_search_results)]
         if LiteLLMCompletionResponsesConfig._is_input_item_tool_call_output(input_item):
             # handle executed tool call results
             return (
@@ -4447,9 +4557,13 @@ class LiteLLMCompletionResponsesConfig:
         responses_api_request: ResponsesAPIOptionalRequestParams,
         chat_completion_response: ModelResponse | dict,
         earlier_searches: Sequence[Mapping[str, object]] = (),
+        hosted_tool_results_provider: str | None = None,
     ) -> ResponsesAPIResponse:
         """
         Transform a Chat Completion response into a Responses API response
+
+        ``hosted_tool_results_provider`` names the provider that returned the
+        response, so each finished Claude search keeps its result for a resend.
         """
         if isinstance(chat_completion_response, dict):
             chat_completion_response = ModelResponse(**chat_completion_response)
@@ -4485,6 +4599,7 @@ class LiteLLMCompletionResponsesConfig:
                 responses_api_request=responses_api_request,
                 request_input=request_input,
                 earlier_searches=earlier_searches,
+                hosted_tool_results_provider=hosted_tool_results_provider,
             ),
             parallel_tool_calls=echoed.get("parallel_tool_calls", False),
             temperature=echoed.get("temperature"),
@@ -4530,6 +4645,7 @@ class LiteLLMCompletionResponsesConfig:
         responses_api_request: ResponsesAPIOptionalRequestParams | None = None,
         request_input: str | ResponseInputParam | None = None,
         earlier_searches: Sequence[Mapping[str, object]] = (),
+        hosted_tool_results_provider: str | None = None,
     ) -> list[
         GenericResponseOutputItem
         | OutputCodeInterpreterCall
@@ -4600,7 +4716,7 @@ class LiteLLMCompletionResponsesConfig:
             ]
 
         server_tool_call_ids: Final = LiteLLMCompletionResponsesConfig._server_tool_call_ids(choices)
-        return [
+        kept_output: Final = [
             item
             for item in responses_output
             if not (
@@ -4608,6 +4724,28 @@ class LiteLLMCompletionResponsesConfig:
                 and getattr(item, "call_id", None) in server_tool_call_ids
             )
         ]
+        if hosted_tool_results_provider is None:
+            return kept_output
+        hosted_tool_results: Final = LiteLLMCompletionResponsesConfig._hosted_tool_results_by_search_id(
+            choices, server_tool_call_ids
+        )
+        return list(
+            chain.from_iterable(
+                _with_its_hosted_tool_result(item, hosted_tool_results, hosted_tool_results_provider)
+                for item in kept_output
+            )
+        )
+
+    @staticmethod
+    def _hosted_tool_results_by_search_id(
+        choices: Sequence[Choices], server_tool_call_ids: frozenset[str]
+    ) -> Mapping[str, Mapping[str, object]]:
+        results: Final = chain.from_iterable(
+            hosted_tool_results_of(choice.message.provider_specific_fields, server_tool_call_ids) for choice in choices
+        )
+        return MappingProxyType(
+            {f"{WEB_SEARCH_CALL_ID_PREFIX}{result.get('tool_use_id')}": result for result in results}
+        )
 
     @staticmethod
     def _unclaimed_web_search_calls(

@@ -1,11 +1,12 @@
 import time
 import uuid
 from bisect import bisect_right
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from itertools import filterfalse
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
+from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import TypeAdapter
 
 import litellm
@@ -42,11 +43,13 @@ from litellm.responses.litellm_completion_transformation.custom_tools import (
 )
 from litellm.responses.litellm_completion_transformation.reasoning_items import (
     encode_thinking_blocks,
+    hosted_tool_result_item_id,
     mint_reasoning_item_id,
 )
 from litellm.responses.litellm_completion_transformation.tool_search import (
     ToolSearchExecution,
     build_tool_search_call,
+    resolved_llm_provider,
     tool_search_routing,
 )
 from litellm.responses.litellm_completion_transformation.tool_search_results import (
@@ -56,6 +59,7 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
     echoed_reasoning,
+    hosted_tool_result_reasoning_item,
     hosted_tool_results_of,
 )
 from litellm.responses.streaming_iterator import (
@@ -120,9 +124,13 @@ class _CopiesWithUpdate(Protocol):
 
 
 def _output_items_with_ids(
-    items: tuple[object, ...], item_type: str, item_ids: Sequence[str | None]
+    items: tuple[object, ...], item_type: str, item_ids: Sequence[str | None], kept_ids: Container[object] = ()
 ) -> tuple[object, ...]:
-    positions: Final = (index for index, item in enumerate(items) if getattr(item, "type", None) == item_type)
+    positions: Final = (
+        index
+        for index, item in enumerate(items)
+        if getattr(item, "type", None) == item_type and getattr(item, "id", None) not in kept_ids
+    )
     id_by_position: Final = {position: item_id for position, item_id in zip(positions, item_ids) if item_id is not None}
     return tuple(
         require_attributes(item, _CopiesWithUpdate, "model_copy").model_copy(update={"id": id_by_position[index]})
@@ -130,6 +138,11 @@ def _output_items_with_ids(
         else item
         for index, item in enumerate(items)
     )
+
+
+def _web_search_status(web_search_call: object) -> object:
+    mapping: Final = as_str_mapping(web_search_call)
+    return mapping.get("status") if mapping is not None else getattr(web_search_call, "status", None)
 
 
 def _tool_call_objects(tool_calls: object) -> tuple[object, ...]:
@@ -235,6 +248,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self.request_input: str | ResponseInputParam = request_input
         self.responses_api_request: ResponsesAPIOptionalRequestParams = responses_api_request
         self.custom_llm_provider: str | None = custom_llm_provider
+        self._hosted_tool_results_provider: Final = resolved_llm_provider(model, custom_llm_provider)
         self.litellm_metadata: Mapping[str, object] | None = litellm_metadata or {}
         self.tool_call_provider_fields: Final = tool_call_provider_fields
         self._compaction_summary: Final = compaction_summary
@@ -303,6 +317,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._web_search_calls: dict[str, object] = {}  # mutable-ok: latest call by provider id
         self._queued_web_search_call_ids: set[str] = set()  # mutable-ok: emitted call ids
         self._late_web_search_call_ids: set[str] = set()  # mutable-ok: calls an earlier response started
+        self._hosted_tool_result_index_by_call_id: dict[str, int] = {}  # mutable-ok: one per finished search
         self._arrived_web_search_call_ids: tuple[str, ...] = ()
         self._tool_search = tool_search_routing(request_tools)
         self._tool_search_executions: Mapping[str, ToolSearchExecution] = MappingProxyType({})
@@ -553,6 +568,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 output_index = self._get_or_assign_tool_output_index(call_id)
                 if isinstance(call_id, str) and call_id not in self._web_search_calls and status != "in_progress":
                     self._arrived_web_search_call_ids = (*self._arrived_web_search_call_ids, call_id)
+                if (
+                    isinstance(call_id, str)
+                    and status != "in_progress"
+                    and _web_search_status(self._web_search_calls.get(call_id)) == "in_progress"
+                ):
+                    self._reserve_hosted_tool_result_index(call_id)
                 self._web_search_calls[call_id] = item
                 if status == "in_progress":
                     self._pending_tool_events = [
@@ -764,6 +785,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._late_web_search_call_ids.update(
             call_id for call_id in self._arrived_web_search_call_ids if call_id not in claimed
         )
+        for call_id in claimed.intersection(self._arrived_web_search_call_ids):
+            self._reserve_hosted_tool_result_index(call_id)
         if self._reasoning_active and not self._reasoning_done_emitted:
             return
         arrived: Final = self._arrived_web_search_call_ids
@@ -784,8 +807,6 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         return frozenset((*self._tool_call_id_by_index.values(), *map(_tool_call_id_of, delta_tool_calls)))
 
     def _web_search_events(self, call_id: str, web_search_call: object) -> tuple[BaseLiteLLMOpenAIResponseObject, ...]:
-        from openai.types.responses import ResponseFunctionWebSearch
-
         item: Final = with_requested_web_search_action(
             web_search_call
             if isinstance(web_search_call, ResponseFunctionWebSearch)
@@ -818,7 +839,47 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 output_index=output_index,
                 item=BaseLiteLLMOpenAIResponseObject(**item.model_dump()),
             ),
+            *self._hosted_tool_result_events(call_id, item),
         )
+
+    def _reserve_hosted_tool_result_index(self, call_id: str) -> None:
+        if (
+            self._hosted_tool_results_provider is None
+            or call_id in self._hosted_tool_result_index_by_call_id
+            or not hosted_tool_results_of(self._accumulated_provider_specific_fields, frozenset((call_id,)))
+        ):
+            return
+        self._hosted_tool_result_index_by_call_id[call_id] = self._allocate_output_index()
+
+    def _hosted_tool_result_events(
+        self, call_id: str, search: ResponseFunctionWebSearch
+    ) -> tuple[BaseLiteLLMOpenAIResponseObject, ...]:
+        output_index: Final = self._hosted_tool_result_index_by_call_id.get(call_id)
+        provider: Final = self._hosted_tool_results_provider
+        results: Final = (
+            ()
+            if output_index is None or provider is None or search.status == "in_progress"
+            else hosted_tool_results_of(self._accumulated_provider_specific_fields, frozenset((call_id,)))
+        )
+        if output_index is None or provider is None or not results:
+            return ()
+        item: Final = hosted_tool_result_reasoning_item(results[0], provider)
+        self._closed_item_output_indexes[item.id] = output_index
+        return (
+            self._next_output_item_added(
+                output_index,
+                BaseLiteLLMOpenAIResponseObject.model_validate(
+                    {"id": item.id, "type": "reasoning", "status": "in_progress", "summary": None}
+                ),
+            ),
+            OutputItemDoneEvent(type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE, output_index=output_index, item=item),
+        )
+
+    def _hosted_tool_result_item_ids(self) -> frozenset[str]:
+        results: Final = hosted_tool_results_of(
+            self._accumulated_provider_specific_fields, frozenset(self._web_search_calls)
+        )
+        return frozenset(hosted_tool_result_item_id(str(result.get("tool_use_id"))) for result in results)
 
     def _adopt_response_id_from_chunk(self, chunk: ModelResponseStream) -> None:
         if self._cached_response_id is not None:
@@ -1910,6 +1971,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             message_aligned,
             "reasoning",
             (*self._closed_reasoning_ids, self._cached_reasoning_item_id),
+            self._hosted_tool_result_item_ids(),
         )
         compaction_aligned: Final = _output_items_with_ids(reasoning_aligned, "compaction", (self._compaction_item_id,))
         streamed_items: Final = filterfalse(self._is_unstreamed_empty_message, compaction_aligned)
@@ -1995,6 +2057,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                 ),
                 responses_api_request=self.responses_api_request,
                 earlier_searches=self.earlier_searches,
+                hosted_tool_results_provider=self._hosted_tool_results_provider,
             )
         )
         partial: Final = self._with_encoded_response_id(
@@ -2020,6 +2083,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     chat_completion_response=self._split_where_the_stream_split(litellm_model_response),
                     responses_api_request=self.responses_api_request,
                     earlier_searches=self.earlier_searches,
+                    hosted_tool_results_provider=self._hosted_tool_results_provider,
                 )
             )
 

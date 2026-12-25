@@ -36,7 +36,10 @@ from litellm.responses.litellm_completion_transformation.session_handler import 
 from litellm.responses.litellm_completion_transformation.streaming_iterator import (
     LiteLLMCompletionStreamingIterator,
 )
-from litellm.responses.litellm_completion_transformation.tool_search import has_client_tool_search
+from litellm.responses.litellm_completion_transformation.tool_search import (
+    has_client_tool_search,
+    resolved_llm_provider,
+)
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
     holds_an_earlier_reply,
@@ -163,6 +166,7 @@ def _bridged_reply(
             request_input=request_input,
             responses_api_request=responses_api_request,
             earlier_searches=earlier_searches,
+            hosted_tool_results_provider=resolved_llm_provider(model, custom_llm_provider),
         )
     if isinstance(completion_response, litellm.CustomStreamWrapper):
         return LiteLLMCompletionStreamingIterator(
