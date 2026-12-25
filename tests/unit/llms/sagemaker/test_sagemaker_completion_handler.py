@@ -798,3 +798,5 @@ def test_sync_stream_cut_by_the_max_streaming_duration_closes_its_response(
 
     assert "max streaming duration" in str(exc_info.value)
     assert body.closed
+    with pytest.raises(litellm.Timeout):
+        _ = next(stream)

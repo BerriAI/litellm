@@ -80,6 +80,7 @@ from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
+from litellm.llms.custom_httpx.stream_close import close_if_supported
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -3049,7 +3050,7 @@ class CustomStreamWrapper:
         try:
             self._check_max_streaming_duration()
         except litellm.Timeout:
-            self.close()
+            close_if_supported(cast(object, self.completion_stream))  # cast-ok: completion_stream is untyped
             raise
         try:
             if self.completion_stream is None:
