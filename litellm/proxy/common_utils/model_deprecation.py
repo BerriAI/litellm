@@ -148,11 +148,16 @@ def _mapping_field(deployment: Mapping[str, object], key: str) -> Mapping[str, o
     return value if value is not None else _NO_MODEL_METADATA
 
 
-def _billed_under_the_model_id(regional: _ResolvedDeprecation | None) -> _ResolvedDeprecation | None:
-    """Spend rows record a Bedrock call without its region, so usage is looked up by the model id alone"""
+def _billed_under_the_deployment_model(
+    regional: _ResolvedDeprecation | None, model_name: str | None
+) -> _ResolvedDeprecation | None:
+    """Spend rows record a Bedrock call under the model the deployment is configured with, so usage is looked up by it
+
+    That model carries the region only when the deployment wrote it there, and a route such as converse when it has one.
+    """
     if regional is None or regional.litellm_model is None:
         return regional
-    return replace(regional, litellm_model=regional.litellm_model.rsplit("/", 1)[-1])
+    return replace(regional, litellm_model=model_name or regional.litellm_model.rsplit("/", 1)[-1])
 
 
 def _resolve_deployment_deprecation(
@@ -172,7 +177,7 @@ def _resolve_deployment_deprecation(
         if key is not None
     )
     candidates: Final = (
-        tuple(_billed_under_the_model_id(_cost_map_lookup(key, catalog)) for key in regional_keys)
+        tuple(_billed_under_the_deployment_model(_cost_map_lookup(key, catalog), model_name) for key in regional_keys)
         if regional_keys
         else (
             _first_own_row(_schedule_keys(provider, base_model), catalog),
