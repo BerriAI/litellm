@@ -397,6 +397,40 @@ def test_spend_row_keeps_the_callers_spend_logs_metadata_beside_a_planted_bucket
     assert stored["spend_logs_metadata"] == {"team": "search", "prefix_block_hashes": hashes}
 
 
+@pytest.mark.parametrize("build_row", (legacy_logging_payload, spendlogs_payload_rust))
+@pytest.mark.parametrize(
+    ("proxy_stamped_agent", "expected_agent_id"),
+    (({}, None), ({"agent_id": "key-agent", "billing_agent_id": "key-agent"}, "key-agent")),
+)
+def test_spend_row_bills_an_agent_beside_a_planted_bucket_only_when_the_proxy_stamped_it(
+    build_row: Callable[[dict[str, object], object, datetime.datetime, datetime.datetime, None], SpendLogsPayload],
+    proxy_stamped_agent: Mapping[str, str],
+    expected_agent_id: str | None,
+) -> None:
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = build_row(
+        {
+            "model": "gpt-4o-mini",
+            "litellm_params": {
+                "metadata": {
+                    "litellm_api_version": "1.0.0",
+                    "user_api_key_hash": "hash",
+                    "user_api_key_auth": {},
+                    "agent_id": "caller-named-agent",
+                    **proxy_stamped_agent,
+                },
+                "litellm_metadata": {"user_api_key_hash": "hash", "applied_guardrails": ["pre"]},
+            },
+        },
+        litellm.ModelResponse(id="chatcmpl-test", choices=[]),
+        now,
+        now,
+        None,
+    )
+
+    assert payload["agent_id"] == expected_agent_id
+
+
 @pytest.mark.parametrize("no_log", [True, False])
 def test_get_logging_payload_stores_request_and_response_only_without_no_log(
     monkeypatch: pytest.MonkeyPatch, no_log: bool
