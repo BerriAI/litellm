@@ -16043,25 +16043,31 @@ async def test_a_user_config_deployments_litellm_metadata_is_not_sent_to_the_pro
 _USER_CONFIG_FALLBACK_API_BASE: Final = "https://user-config-fallback.example/v1"
 
 
+_FORGED_FALLBACK_TARGET: Final = MappingProxyType(
+    {"model": "user-config-fallback", "metadata": dict(_OTHER_PRINCIPAL_METADATA)}
+)
+
+
 @pytest.mark.parametrize(
-    "fallback_list, target",
+    "fallback_list, fallbacks",
     [
+        pytest.param("fallbacks", [{"user-config-chat": [dict(_FORGED_FALLBACK_TARGET)]}], id="fallbacks"),
+        pytest.param("default_fallbacks", [dict(_FORGED_FALLBACK_TARGET)], id="default-fallbacks"),
         pytest.param(
             "fallbacks",
-            {"model": "user-config-fallback", "metadata": dict(_OTHER_PRINCIPAL_METADATA)},
-            id="fallbacks",
+            [{"user-config-chat": [{"metadata": dict(_OTHER_PRINCIPAL_METADATA)}]}],
+            id="same-group-retry-target",
         ),
         pytest.param(
-            "default_fallbacks",
-            {"model": "user-config-fallback", "metadata": dict(_OTHER_PRINCIPAL_METADATA)},
-            id="default-fallbacks",
+            "fallbacks",
+            [{"user-config-chat": [dict(_FORGED_FALLBACK_TARGET)], "metadata": {}}],
+            id="group-with-stray-metadata",
         ),
-        pytest.param("fallbacks", {"metadata": dict(_OTHER_PRINCIPAL_METADATA)}, id="same-group-retry-target"),
     ],
 )
 @pytest.mark.asyncio
 async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call_is_attributed_to(
-    monkeypatch: pytest.MonkeyPatch, fallback_list: str, target: dict[str, object]
+    monkeypatch: pytest.MonkeyPatch, fallback_list: str, fallbacks: list[object]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _CallbackMetadataRecorder()
@@ -16079,7 +16085,7 @@ async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call
             },
         ],
         "num_retries": 0,
-        fallback_list: [{"user-config-chat": [target]}] if fallback_list == "fallbacks" else [target],
+        fallback_list: fallbacks,
     }
     caller: Final = UserAPIKeyAuth(api_key="hashed-caller-key", user_id="key-user")
     updated: Final = await add_litellm_data_to_request(

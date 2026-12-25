@@ -1301,12 +1301,12 @@ def _fallback_entry_without_target_metadata(entry: object, depth: int) -> object
     fields: Final = as_str_mapping(entry)
     if fields is None:
         return entry
-    if _is_fallback_group_map(fields):
-        return {group: _fallbacks_without_target_metadata(targets, depth + 1) for group, targets in fields.items()}
+    kept: Final = {key: value for key, value in fields.items() if key not in _METADATA_SLOTS}
+    if _is_fallback_group_map(kept):
+        return {group: _fallbacks_without_target_metadata(targets, depth + 1) for group, targets in kept.items()}
     return {
         key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value
-        for key, value in fields.items()
-        if key not in _METADATA_SLOTS
+        for key, value in kept.items()
     }
 
 
