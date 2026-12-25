@@ -1176,7 +1176,8 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         blocks: Final = attribute_items(delta, "thinking_blocks")
         if blocks:
             return any((as_str_mapping(block) or {}).get("text_offset") for block in blocks)
-        return bool(getattr(delta, "reasoning_content", None)) and any(self._open_message_text_parts)
+        open_text: Final = "".join(self._open_message_text_parts)
+        return bool(getattr(delta, "reasoning_content", None)) and bool(open_text.strip())
 
     def _queue_reasoning_written_after_text(self, chunk: ModelResponseStream) -> None:
         """
@@ -1272,9 +1273,14 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         if not isinstance(choice, Choices):
             return response
-        if not blocks and self._closed_message_text_lengths:
+        if not any("text_offset" in block for block in blocks) and self._closed_message_text_lengths:
+            unsigned: Final = self._streamed_unsigned_reasoning_blocks()
             unsigned_message: Final = choice.message.model_copy(
-                update={"thinking_blocks": list(self._streamed_unsigned_reasoning_blocks())}
+                update={
+                    "thinking_blocks": [*blocks, *(block for block in unsigned if "text_offset" in block)]
+                    if blocks
+                    else list(unsigned)
+                }
             )
             return response.model_copy(
                 update={"choices": [choice.model_copy(update={"message": unsigned_message}), *response.choices[1:]]}

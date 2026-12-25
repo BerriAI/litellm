@@ -3063,6 +3063,45 @@ def test_unsigned_reasoning_streamed_on_both_sides_of_a_tool_call_after_text_is_
     assert [item.type for item in completed][0] == "message"
 
 
+def _streamed_and_completed_items(
+    chunks: list[ModelResponseStream],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    events: Final = list(_build_iterator(chunks))
+    completed: Final = next(event.response.output for event in events if event.type == "response.completed")
+    return (
+        [(event.item.id, event.item.type) for event in events if event.type == "response.output_item.done"],
+        [(item.id, item.type) for item in completed],
+    )
+
+
+def test_unsigned_reasoning_after_text_that_follows_a_thinking_block_completes_with_the_items_it_streamed() -> None:
+    streamed, completed = _streamed_and_completed_items(
+        [
+            _thinking_chunk("Which warehouse first?", "sig-over-nothing", None),
+            _chunk("I will check Linz first. "),
+            _unsigned_reasoning_chunk("Linz or Graz? Linz."),
+            _chunk("Checking Linz now.", finish_reason="stop"),
+        ]
+    )
+
+    assert [kind for _, kind in streamed] == ["reasoning", "message", "reasoning", "message"]
+    assert completed == streamed
+
+
+def test_unsigned_reasoning_after_whitespace_only_text_does_not_close_a_blank_message() -> None:
+    streamed, completed = _streamed_and_completed_items(
+        [
+            _unsigned_reasoning_chunk("Which warehouse first? "),
+            _chunk("\n"),
+            _unsigned_reasoning_chunk("Linz."),
+            _chunk("Checking Linz now.", finish_reason="stop"),
+        ]
+    )
+
+    assert [kind for _, kind in streamed] == ["reasoning", "message"]
+    assert completed == streamed
+
+
 def test_a_disconnect_during_unsigned_reasoning_after_text_keeps_that_reasoning_in_the_partial_response() -> None:
     plan: Final = "I will check Linz first. "
     iterator: Final = _build_iterator(
