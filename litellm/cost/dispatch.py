@@ -36,7 +36,7 @@ from litellm.cost.shared.duration import (
     per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
 )
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
-from litellm.cost.shared.model_resolution import raw_cost_map_entry
+from litellm.cost.shared.model_resolution import is_azure_model_router, raw_cost_map_entry
 from litellm.cost.shared.rust_routes import (
     rust_ocr_cost,
     rust_rerank_cost,
@@ -61,7 +61,6 @@ from litellm.litellm_core_utils.core_helpers import (
     claude_subscription_usage,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.cost.shared.model_resolution import is_azure_model_router
 from litellm.types.llms.anthropic import FIRST_PARTY_ANTHROPIC_API_PROVIDERS
 from litellm.types.rerank import RerankBilledUnits
 from litellm.types.utils import CallTypesLiteral, ModelInfo, PromptTokensDetailsWrapper, Usage
