@@ -4734,6 +4734,72 @@ def test_chat_completion_on_converse_sends_the_computer_use_beta_of_the_tool_ver
     assert [beta for beta in betas if beta.startswith("computer-use")] == [computer_use_beta]
 
 
+_SONNET_4_5_ON_CONVERSE: Final = "bedrock/converse/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+_COMPUTER_20250124: Final = {
+    "type": "computer_20250124",
+    "name": "computer",
+    "display_width_px": 1024,
+    "display_height_px": 768,
+}
+_SCREENSHOT_TOOL_CALL: Final = {
+    "id": "tooluse_shot",
+    "type": "function",
+    "function": {"name": "screenshot", "arguments": "{}"},
+}
+_CHAT_FIRST_TURN: Final = ({"role": "user", "content": "Take a screenshot of the screen."},)
+_CHAT_CONTINUED_TURN: Final = (
+    *_CHAT_FIRST_TURN,
+    {"role": "assistant", "content": None, "tool_calls": [_SCREENSHOT_TOOL_CALL]},
+    {"role": "tool", "tool_call_id": "tooluse_shot", "content": "A desktop with a browser open."},
+)
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("tools", "tool_choice", "messages", "sent_tool_choice", "sends_placeholder"),
+    [
+        (
+            [_COMPUTER_20250124],
+            {"type": "function", "function": {"name": "computer"}},
+            _CHAT_FIRST_TURN,
+            {"type": "tool", "name": "computer"},
+            False,
+        ),
+        ([_COMPUTER_TOOLSET], "required", _CHAT_FIRST_TURN, {"type": "any"}, False),
+        ([_COMPUTER_TOOLSET], "required", _CHAT_CONTINUED_TURN, {"type": "any"}, True),
+        ([_COMPUTER_TOOLSET], "auto", _CHAT_FIRST_TURN, {"type": "auto"}, True),
+    ],
+    ids=["named-first-turn", "required-first-turn", "required-continued-turn", "auto"],
+)
+def test_chat_completion_on_converse_sends_tool_choice_beside_tools_that_ride_outside_tool_config(
+    respx_mock: respx.Router,
+    tools: list[dict[str, object]],
+    tool_choice: object,
+    messages: Sequence[dict[str, object]],
+    sent_tool_choice: dict[str, str],
+    sends_placeholder: bool,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+
+    litellm.completion(
+        model=_SONNET_4_5_ON_CONVERSE,
+        messages=list(messages),
+        tools=tools,
+        tool_choice=tool_choice,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["additionalModelRequestFields"]["tool_choice"] == sent_tool_choice
+    assert "toolChoice" not in body.get("toolConfig", {})
+    assert ("toolConfig" in body) is sends_placeholder
+
+
 def test_transform_request_with_bash_tool_only():
     """Test transformation with only bash tool."""
     config = AmazonConverseConfig()

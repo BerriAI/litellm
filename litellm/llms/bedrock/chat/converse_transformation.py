@@ -322,6 +322,18 @@ def _system_text_converse_sends(message: AllMessageValues) -> AllMessageValues |
     )
 
 
+def _anthropic_tool_choice(tool_choice: object) -> Mapping[str, str] | None:
+    match tool_choice:
+        case {"tool": {"name": str() as name}}:
+            return {"type": "tool", "name": name}
+        case {"any": object()}:
+            return {"type": "any"}
+        case {"auto": object()}:
+            return {"type": "auto"}
+        case _:
+            return None
+
+
 def _tools_without_claude_toolsets_off_claude(
     tools: Sequence[object], model: str, base_model: str, drop_params: bool
 ) -> Sequence[object]:
@@ -3159,16 +3171,26 @@ class AmazonConverseConfig(BaseConfig):
                         AnthropicCacheControlHook.record_gateway_injection(litellm_params, 1)
                     break
 
-        if not bedrock_tools and "tools" in additional_request_params:
+        tools_ride_beside_tool_config: Final = not bedrock_tools and "tools" in additional_request_params
+        tool_choice_values: Final[ToolChoiceValuesBlock] = inference_params.pop("tool_choice", None)
+        anthropic_tool_choice: Final = _anthropic_tool_choice(tool_choice_values)  # pyright: ignore[reportUnknownArgumentType]  # inference_params is a bare dict
+        if tools_ride_beside_tool_config and anthropic_tool_choice is not None:
+            sent_tool_choice: Final[Mapping[str, object]] = (
+                as_str_mapping(additional_request_params.get("tool_choice"))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # additional_request_params is a bare dict
+                or {}
+            )
+            additional_request_params["tool_choice"] = {**sent_tool_choice, **anthropic_tool_choice}
+        forces_a_tool: Final = anthropic_tool_choice is not None and anthropic_tool_choice["type"] != "auto"
+        history_has_tool_calls: Final = messages is not None and has_tool_call_blocks(messages)
+        if tools_ride_beside_tool_config and (history_has_tool_calls or not forces_a_tool):
             bedrock_tools.extend(_bedrock_tools_pt(add_dummy_tool(custom_llm_provider="bedrock_converse")))
 
         bedrock_tool_config: ToolConfigBlock | None = None
         if len(bedrock_tools) > 0:
-            tool_choice_values: Final[ToolChoiceValuesBlock] = inference_params.pop("tool_choice", None)
             bedrock_tool_config = ToolConfigBlock(
                 tools=bedrock_tools,
             )
-            if tool_choice_values is not None:
+            if tool_choice_values is not None and not tools_ride_beside_tool_config:
                 bedrock_tool_config["toolChoice"] = tool_choice_values
                 self._drop_tool_choice_type_conflicting_with_tool_config(additional_request_params)
 
