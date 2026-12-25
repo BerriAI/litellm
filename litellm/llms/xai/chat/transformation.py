@@ -229,8 +229,6 @@ class XAIChatConfig(OpenAIGPTConfig):
 
         effort_options: Final = as_str_mapping(value)
         effort: Final = effort_options.get("effort") if effort_options is not None else value
-        if not isinstance(effort, str):
-            return False
         declared: Final = declared_reasoning_efforts_for_model(model, "xai")
         if declared is not None:
             return effort not in declared
