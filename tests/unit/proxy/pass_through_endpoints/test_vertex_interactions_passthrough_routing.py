@@ -1,11 +1,13 @@
+import asyncio
 import base64
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from datetime import datetime
 from queue import SimpleQueue
 from typing import Final
 from uuid import uuid4
 
+import httpx
 import pytest
 import responses
 import respx
@@ -16,6 +18,7 @@ import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.vertex_ai.interactions_passthrough.id_codec import InteractionIdCodec
 from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
@@ -479,6 +482,78 @@ def test_streaming_create_forwards_the_event_stream_without_rewriting_ids(
     assert result.status_code == 200, result.text
     assert json.loads(upstream.calls.last.request.content)["stream"] is True
     assert result.content == events
+
+
+@pytest.mark.asyncio
+async def test_streaming_interaction_keeps_its_deployment_busy_until_the_stream_ends(
+    proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deployments: Final = ("first", "second")
+    router: Final = litellm.Router(
+        routing_strategy="least-busy",
+        model_group_alias={"alias": "stream-group"},
+        model_list=[
+            {
+                "model_name": "stream-group",
+                "model_info": {"id": deployment},
+                "litellm_params": {
+                    "model": f"vertex_ai/{_MODEL}",
+                    "litellm_credential_name": "named",
+                    "use_in_pass_through": True,
+                },
+            }
+            for deployment in deployments
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(litellm, "_async_success_callback", list(litellm.callbacks))
+    opened: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    during_second: Final[set[str]] = set()
+
+    async def stream(first: bool) -> AsyncIterator[bytes]:
+        yield b'data: {"id":"first-event"}\n\n'
+        if first:
+            opened.set()
+            await release.wait()
+        else:
+            during_second.update(active())
+        yield b"data: [DONE]\n\n"
+
+    def active() -> set[str]:
+        return {d for d in deployments if router.health().store.get_cache(f"stream-group_request_count:{d}")}
+
+    respx_mock.post(_UPSTREAM).mock(
+        side_effect=[
+            httpx.Response(200, content=stream(first), headers={"content-type": "text/event-stream"})
+            for first in (True, False)
+        ]
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://test"
+        ) as client:
+            body: Final = {"model": "alias", "stream": True}
+            request: Final = asyncio.create_task(client.post(_SHORT, json=body))
+            try:
+                await asyncio.wait_for(opened.wait(), timeout=5)
+                busy: Final = active()
+                assert len(busy) == 1
+                second: Final = await client.post(_SHORT, json=body)
+                assert second.status_code == 200
+                assert during_second == set(deployments)
+                await GLOBAL_LOGGING_WORKER.flush()
+                assert active() == busy
+            finally:
+                release.set()
+                response: Final = await request
+            assert response.status_code == 200
+            assert response.content.endswith(b"data: [DONE]\n\n")
+            await GLOBAL_LOGGING_WORKER.flush()
+            assert not active()
+    finally:
+        router.retire()
 
 
 def test_same_model_continuation_stays_at_origin_after_the_named_credential_changes(

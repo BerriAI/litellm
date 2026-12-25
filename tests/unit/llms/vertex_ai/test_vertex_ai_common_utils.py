@@ -4352,7 +4352,7 @@ def test_vertex_interactions_url_identifies_only_the_item_id(prefix: str, suffix
 @pytest.mark.parametrize(
     "url",
     [
-        "/vertex_ai/v1/projects/p/locations/us/publishers/google/models/gemini-2.5-flash:generateContent",
+        "/vertex_ai/v1/projects/p/locations/us/publishers/google/models/gemini-3.8-flash:generateContent",
         "/vertex_ai/v1beta1/projects/interactions/locations/global/publishers/google/models/m:generateContent",
         "v1/interactions/id/other",
         "v1/models/test?next=/interactions/id/cancel",

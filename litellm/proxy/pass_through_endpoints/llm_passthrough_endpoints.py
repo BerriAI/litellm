@@ -236,7 +236,7 @@ from litellm.types.passthrough_endpoints.tinyfish import (
     TINYFISH_REJECTED_ENVELOPE_FIELDS,
     is_allowed_tinyfish_endpoint,
 )
-from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
+from litellm.types.passthrough_endpoints.vertex_ai import VertexDeploymentMetadata, VertexPassThroughCredentials
 from litellm.types.router import LiteLLMParamsTypedDict, RouterRateLimitError
 from litellm.types.utils import (
     DEPLOYMENT_SCOPED_PRICING_FIELDS,
@@ -2718,12 +2718,6 @@ async def transcribe_sdk_proxy_route(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class _ResolvedVertexDeployment:
-    model_info: Mapping[str, object]
-    model_name: str | None
-
-
 async def _resolve_vertex_model_from_router(
     model_id: str,
     llm_router: litellm.Router | None,
@@ -2732,7 +2726,7 @@ async def _resolve_vertex_model_from_router(
     endpoint: str,
     vertex_project: str | None,
     vertex_location: str | None,
-) -> tuple[str, str, str | None, str | None, _ResolvedVertexDeployment | None]:
+) -> tuple[str, str, str | None, str | None, VertexDeploymentMetadata | None]:
     """
     Resolve Vertex AI model configuration from router.
 
@@ -2759,13 +2753,7 @@ async def _resolve_vertex_model_from_router(
             return encoded_endpoint, endpoint, vertex_project, vertex_location, None
 
         litellm_params: Final[Mapping[str, object]] = cast(Mapping[str, object], deployment.get("litellm_params", {}))
-        model_info: Final = as_str_mapping(deployment.get("model_info"))
-        model_name: Final = deployment.get("model_name")
-        resolved_deployment: Final = (
-            _ResolvedVertexDeployment(model_info, model_name if isinstance(model_name, str) else None)
-            if model_info
-            else None
-        )
+        resolved_deployment: Final = VertexDeploymentMetadata.from_row(deployment)
 
         # Always override with router config values (they take precedence over URL values)
         config_vertex_project: Final = cast(str | None, litellm_params.get("vertex_project"))
@@ -3942,6 +3930,12 @@ async def _interaction_create_body(request: Request, endpoint: str) -> Mapping[s
     return as_str_mapping(payload.get("custom_body")) or payload
 
 
+def _set_vertex_deployment_metadata(request: Request, deployment: VertexDeploymentMetadata | None) -> None:
+    if deployment is not None:
+        setattr(request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY, deployment.model_info)
+        setattr(request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY, deployment.model_name)
+
+
 async def _resolve_interactions_input_routing(
     endpoint: str,
     request: Request,
@@ -3968,6 +3962,7 @@ async def _resolve_interactions_input_routing(
     )
     if isinstance(route, InvalidInteractionId):
         raise HTTPException(status_code=400, detail=route.detail)
+    _set_vertex_deployment_metadata(request, route.deployment)
     if route.body is not None:
         setattr(request.state, LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY, dict(route.body))
         model: Final = body.get("model") if body is not None else None
@@ -4077,13 +4072,7 @@ async def _relay_vertex_call(
                 vertex_project=vertex_project,
                 vertex_location=vertex_location,
             )
-            if resolved_deployment is not None:
-                setattr(
-                    request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY, resolved_deployment.model_info
-                )
-                setattr(
-                    request.state, LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_NAME_STATE_KEY, resolved_deployment.model_name
-                )
+            _set_vertex_deployment_metadata(request, resolved_deployment)
 
     codec: Final = _interaction_id_codec(endpoint, general_settings)
     route: Final = (
