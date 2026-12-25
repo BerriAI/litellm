@@ -7,7 +7,10 @@ from starlette.routing import WebSocketRoute
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from litellm.proxy.middleware.malformed_host_header_middleware import MalformedHostHeaderMiddleware
+from litellm.proxy.middleware.malformed_host_header_middleware import (
+    MalformedHostHeaderMiddleware,
+    proxy_invalid_host_response,
+)
 
 UNPARSEABLE_HOSTS: Final = ("[1:2]", "[ffff:1]", "[1:2]:4000")
 VALID_HOSTS: Final = ("[::1]", "[::1]:4000", "localhost:4000", "litellm.example.com")
@@ -21,21 +24,35 @@ async def _echo(websocket: WebSocket) -> None:
 
 def _client() -> TestClient:
     app: Final = Starlette(routes=[WebSocketRoute("/ws", _echo)])
-    app.add_middleware(MalformedHostHeaderMiddleware)
+    app.add_middleware(MalformedHostHeaderMiddleware, invalid_host_response=proxy_invalid_host_response)
     return TestClient(app, raise_server_exceptions=False)
+
+
+OPENAI_ERROR: Final = {
+    "error": {"message": "Invalid host header", "type": "invalid_request_error", "param": None, "code": "400"}
+}
+ANTHROPIC_ERROR: Final = {"type": "error", "error": {"type": "invalid_request_error", "message": "Invalid host header"}}
 
 
 @pytest.mark.parametrize("host", UNPARSEABLE_HOSTS)
 @pytest.mark.parametrize(
-    ("method", "route"),
-    [("POST", "/chat/completions"), ("POST", "/v1/messages"), ("GET", "/key/info"), ("GET", "/health/liveliness")],
+    ("method", "route", "error"),
+    [
+        ("POST", "/chat/completions", OPENAI_ERROR),
+        ("POST", "/v1/messages", ANTHROPIC_ERROR),
+        ("GET", "/key/info", OPENAI_ERROR),
+        ("GET", "/health/liveliness", OPENAI_ERROR),
+    ],
 )
-def test_proxy_answers_400_for_a_host_header_starlette_cannot_parse(host: str, method: str, route: str) -> None:
+def test_proxy_answers_400_in_the_route_api_error_shape_for_a_host_header_starlette_cannot_parse(
+    host: str, method: str, route: str, error: dict[str, object]
+) -> None:
     from litellm.proxy.proxy_server import app
 
     response: Final = TestClient(app, raise_server_exceptions=False).request(method, route, headers={"host": host})
 
-    assert (response.status_code, response.text) == (400, "Invalid host header")
+    assert (response.status_code, response.json()) == (400, error)
+    assert (response.headers["x-frame-options"], response.headers["x-content-type-options"]) == ("DENY", "nosniff")
 
 
 @pytest.mark.parametrize("host", VALID_HOSTS)

@@ -120,7 +120,8 @@ def test_health_routes_need_no_credentials() -> None:
 def test_control_plane_answers_400_for_a_host_header_starlette_cannot_parse(host: str, route: str) -> None:
     response: Final = _client().get(route, headers={"host": host})
 
-    assert (response.status_code, response.text) == (400, "Invalid host header")
+    assert (response.status_code, response.headers["content-type"]) == (400, "application/problem+json")
+    assert (response.json()["status"], response.json()["detail"]) == (400, "Invalid host header")
 
 
 @pytest.mark.parametrize("path", ("/healthz", "/readyz"))

@@ -15,6 +15,7 @@ from opentelemetry.semconv.attributes.server_attributes import SERVER_ADDRESS, S
 from opentelemetry.semconv.attributes.url_attributes import URL_PATH, URL_SCHEME
 from opentelemetry.trace import Span, SpanKind, StatusCode, Tracer, get_current_span, use_span
 from pydantic import AliasChoices
+from starlette.datastructures import URL
 from starlette.routing import Match, Mount
 from starlette.staticfiles import StaticFiles
 
@@ -205,7 +206,11 @@ def annotate_principal(principal: Principal, identity: bool) -> None:
     span.set_attribute(ENDUSER_ROLE, tuple(sorted(principal.roles)))
 
 
-def _url_with_path(attributes: Mapping[str, object], path: str) -> str | None:
+def _server_url(scope: Mapping[str, object], path: str) -> str:
+    return str(URL(scope={**scope, "headers": (), "path": path, "query_string": b""}))
+
+
+def _url_with_path(attributes: Mapping[str, object], path: str, scope: Mapping[str, object]) -> str | None:
     url: Final = next(
         (value for key in FULL_URL_ATTRIBUTES if isinstance(value := attributes.get(key), str)),
         None,
@@ -215,7 +220,7 @@ def _url_with_path(attributes: Mapping[str, object], path: str) -> str | None:
     try:
         parts: Final = urlsplit(url)
     except ValueError:
-        return path
+        return _server_url(scope, path)
     if not parts.scheme or not parts.netloc:
         return None
     return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
@@ -231,7 +236,7 @@ def redact_server_span(span: Span | None, scope: Mapping[str, object]) -> None:
     for key in PATH_ATTRIBUTES:
         span.set_attribute(key, path)
     attributes: Final = span.attributes if isinstance(span, ReadableSpan) else None
-    if full_url := (_url_with_path(attributes, path) if attributes is not None else None):
+    if full_url := (_url_with_path(attributes, path, scope) if attributes is not None else None):
         for key in FULL_URL_ATTRIBUTES:
             span.set_attribute(key, full_url)
     for key in QUERY_ATTRIBUTES:
