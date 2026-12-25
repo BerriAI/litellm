@@ -5121,8 +5121,11 @@ class ProxyLogging:
             data, user_api_key_dict, call_type, include_v2=not guardrails_only, guardrails_only=guardrails_only
         )
         if not guardrails_only and self._checks_fallback_entries_during_call(data, caps):
+            rendered: Final = await render_fallback_entry_templates(
+                data, lambda entry_request: self._render_fallback_entry_template(entry_request, call_type)
+            )
             _ = await scan_request_fallback_entries(
-                data,
+                rendered,
                 lambda entry_request: self._run_during_call(
                     entry_request, user_api_key_dict, call_type, include_v2=False, guardrails_only=False
                 ),
@@ -5130,7 +5133,7 @@ class ProxyLogging:
         return data
 
     def _checks_fallback_entries_during_call(self, data: Mapping[str, object], caps: _CallbackCapabilities) -> bool:
-        if not has_content_fallback_entries(data):
+        if not has_content_fallback_entries(data) and not has_fallback_entry_templates(data):
             return False
         return caps.has_moderation_override or self.request_has_pre_call_guardrails(
             data, GuardrailEventHooks.during_call

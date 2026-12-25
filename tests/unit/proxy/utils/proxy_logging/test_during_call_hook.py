@@ -173,3 +173,38 @@ async def test_a_moderation_callback_that_is_no_guardrail_checks_a_request_fallb
             call_type="acompletion",
         )
     assert refused.value.detail == "flagged by moderation"
+
+
+@pytest.mark.asyncio
+async def test_a_during_call_filter_checks_a_fallbacks_entrys_own_prompt_template(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="topic_prompt",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="topic_prompt",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\nmodel: backup-chat\n---\nUser: Tell me about {{topic}}",
+            ),
+        )
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_during_call_content_filter()])
+
+    with pytest.raises(HTTPException) as refused:
+        await proxy_logging.during_call_hook(
+            data={
+                **_request_with_fallback_entry("unused"),
+                "fallbacks": [
+                    {"model": "backup-chat", "prompt_id": "topic_prompt", "prompt_variables": {"topic": "pineapple"}}
+                ],
+            },
+            user_api_key_dict=make_user_api_key_auth(),
+            call_type="acompletion",
+        )
+    assert refused.value.status_code == 400

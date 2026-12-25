@@ -124,6 +124,16 @@ async def test_a_rerouted_model_lands_in_the_entry() -> None:
         [{"primary": ["backup-a"]}],
         [{"model": "backup", "metadata": {"tags": ["a"]}, "guardrails": [], "stream": False}],
         [{"model": "backup", "fallbacks": ["backup-b"]}],
+        [
+            {
+                "model": "backup",
+                "stop_sequences": ["END"],
+                "output_config": {"effort": "low"},
+                "container": "container-1",
+                "mcp_servers": [{"type": "url", "url": "https://mcp.example.com", "name": "docs"}],
+            }
+        ],
+        [{"model": "backup", "cache": {"no-cache": True}, "allowed_openai_params": ["tools"]}],
     ),
     ids=(
         "strings",
@@ -133,6 +143,8 @@ async def test_a_rerouted_model_lands_in_the_entry() -> None:
         "group-keyed-strings",
         "selection-keys-only",
         "nested-strings",
+        "messages-api-settings",
+        "litellm-settings",
     ),
 )
 @pytest.mark.asyncio
@@ -354,6 +366,41 @@ async def test_a_text_field_litellm_does_not_know_counts_as_content() -> None:
     assert [scan_input["contents"] for scan_input in scanner.inputs] == [entry["contents"]]
 
 
+@pytest.mark.asyncio
+async def test_a_litellm_param_that_writes_into_the_prompt_counts_as_content() -> None:
+    scanner: Final = _RecordingScanner()
+    entry: Final = {"model": "backup", "assistant_continue_message": {"role": "assistant", "content": BLOCKED_WORD}}
+    await scan_request_fallback_entries(_request(fallbacks=[entry]), scanner)
+    assert [scan_input["assistant_continue_message"] for scan_input in scanner.inputs] == [
+        entry["assistant_continue_message"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_later_entry_is_scanned_over_the_fields_the_entries_before_it_lay_down() -> None:
+    scanner: Final = _RecordingScanner()
+    fallbacks: Final = [_entry("first", BLOCKED_MESSAGES), {"model": "second", "system": "be terse"}]
+    await scan_request_fallback_entries(
+        _request(fallbacks=fallbacks, context_window_fallbacks=[{"primary": [{"model": "other", "system": "x"}]}]),
+        scanner,
+    )
+    assert [(scan_input["model"], scan_input.get("system"), scan_input["messages"]) for scan_input in scanner.inputs] == [
+        ("first", None, list(BLOCKED_MESSAGES)),
+        ("second", "be terse", MASKED_MESSAGES),
+        ("other", "x", list(CLEAN_MESSAGES)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_saved_fallbacks_list_the_request_replaces_with_its_own_is_left_unscanned() -> None:
+    scanner: Final = _RecordingScanner(blocks=True)
+    request: Final = _request(
+        fallbacks=["backup-a"], router_settings_override={"fallbacks": [_entry("backup", BLOCKED_MESSAGES)]}
+    )
+    assert await scan_request_fallback_entries(request, scanner) is request
+    assert scanner.inputs == []
+
+
 @pytest.mark.parametrize(
     ("entry", "expected"),
     (
@@ -409,6 +456,7 @@ async def test_content_entries_up_to_the_limit_are_each_scanned() -> None:
 
 class _LoggingObj:
     def __init__(self) -> None:
+        self.call_type: Final = "anthropic_messages"
         self.litellm_params: Final[dict[str, object]] = {"metadata": {}}  # mutable-ok: the logger's own params
         self.model_call_details: Final[dict[str, object]] = {}  # mutable-ok: the logger's own details
 
@@ -457,7 +505,7 @@ async def test_an_entry_scans_guardrail_runs_are_billed_in_the_requests_records_
     scanner: Final = _LoggingScanner()
     rebuilt: Final = await scan_request_fallback_entries(request, scanner)
     (scan_input,) = scanner.inputs
-    assert "litellm_logging_obj" not in scan_input
+    assert scan_input["litellm_logging_obj"] is not logging_obj
     assert scan_input["proxy_server_request"] is raw_request
     assert rebuilt["litellm_logging_obj"] is logging_obj
     filter_record, entry_only = rebuilt["metadata"]["standard_logging_guardrail_information"]
@@ -513,3 +561,47 @@ async def test_an_entry_scan_leaves_the_requests_own_metadata_objects_in_place()
     rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner())
     assert rebuilt["metadata"]["user_api_key_budget_reservation"] is reservation
     assert rebuilt["metadata"]["applied_guardrails"] == ["fake"]
+
+
+@pytest.mark.asyncio
+async def test_an_entry_scan_reads_the_requests_logger_but_writes_its_own_log() -> None:
+    logging_obj: Final = _LoggingObj()
+    logging_obj.litellm_params["metadata"] = {"standard_logging_guardrail_information": []}
+    seen: Final[list[object]] = []  # mutable-ok: what each scan read from its logger
+
+    async def scanner(scan_input: dict[str, object]) -> Mapping[str, object]:  # mutable-ok: payload
+        scan_logger: Final = scan_input["litellm_logging_obj"]
+        seen.append(getattr(scan_logger, "call_type", None))
+        scan_logger.litellm_params["metadata"]["standard_logging_guardrail_information"].append({"guardrail_name": "x"})
+        return scan_input
+
+    await scan_request_fallback_entries(
+        _request(litellm_logging_obj=logging_obj, metadata={}, fallbacks=[_entry("backup", CLEAN_MESSAGES)]), scanner
+    )
+    assert seen == ["anthropic_messages"]
+    assert logging_obj.litellm_params["metadata"] == {"standard_logging_guardrail_information": []}
+
+
+class _CostOnlyScanner:
+    async def __call__(self, scan_input: dict[str, object]) -> Mapping[str, object]:  # mutable-ok: payload
+        metadata: Final = scan_input["metadata"]
+        assert isinstance(metadata, dict)
+        metadata["standard_logging_guardrail_information"].append(
+            {"guardrail_name": "turn", "guardrail_mode": "pre_call", "guardrail_cost": 0.5}
+        )
+        return scan_input
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_that_records_only_a_cost_bills_every_entry_run() -> None:
+    request: Final = _request(
+        metadata={
+            "standard_logging_guardrail_information": [
+                {"guardrail_name": "turn", "guardrail_mode": "pre_call", "guardrail_cost": 0.25}
+            ]
+        },
+        fallbacks=[_entry("backup", CLEAN_MESSAGES)],
+    )
+    rebuilt: Final = await scan_request_fallback_entries(request, _CostOnlyScanner())
+    (record,) = rebuilt["metadata"]["standard_logging_guardrail_information"]
+    assert record["guardrail_cost"] == 0.75

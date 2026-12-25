@@ -21,11 +21,18 @@ from litellm.integrations.custom_guardrail import (
     add_guardrail_run_to_request_log,
     guardrail_log_entries,
 )
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, independent_snapshot
+from litellm.litellm_core_utils.core_helpers import (
+    as_object_list,
+    as_str_mapping,
+    attribute_or_none,
+    independent_snapshot,
+)
 from litellm.proxy.auth.auth_utils import REQUEST_FALLBACK_FIELDS, ROUTER_SETTINGS_OVERRIDE_FIELD
 from litellm.proxy.litellm_pre_call_utils import UNTRUSTED_ROOT_CONTROL_FIELDS
+from litellm.types.llms.anthropic import AnthropicMessagesRequestOptionalParams
 from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams, ResponsesAPIOptionalRequestParams
 from litellm.types.router import LiteLLMParamsTypedDict
+from litellm.types.utils import all_litellm_params
 
 EntryScanner: TypeAlias = Callable[[dict[str, object]], Awaitable[Mapping[str, object] | None]]
 EntryMapper: TypeAlias = Callable[[Mapping[str, object]], Mapping[str, object]]
@@ -37,14 +44,30 @@ _USER_CONFIG_FIELD: Final = "user_config"
 _NESTED_SOURCE_FIELDS: Final = (ROUTER_SETTINGS_OVERRIDE_FIELD, _USER_CONFIG_FIELD)
 _METADATA_FIELDS: Final = ("metadata", "litellm_metadata")
 _ROUTER_PARAM_KEYS: Final = frozenset(LiteLLMParamsTypedDict.__annotations__)
+_PROMPT_TEXT_PARAMS: Final = frozenset(
+    {
+        "litellm_system_prompt",
+        "custom_prompt_dict",
+        "initial_prompt_value",
+        "final_prompt_value",
+        "user_continue_message",
+        "assistant_continue_message",
+    }
+)
 _REQUEST_PARAM_KEYS: Final = (
-    frozenset(OPENAI_CHAT_COMPLETION_PARAMS)
-    | frozenset(OPENAI_EMBEDDING_PARAMS)
-    | frozenset(OPENAI_TRANSCRIPTION_PARAMS)
-    | frozenset(get_args(OpenAIImageGenerationOptionalParams))
-    | frozenset(ResponsesAPIOptionalRequestParams.__annotations__)
-    | _ROUTER_PARAM_KEYS
-) - PRE_CALL_CONTENT_KEYS
+    (
+        frozenset(OPENAI_CHAT_COMPLETION_PARAMS)
+        | frozenset(OPENAI_EMBEDDING_PARAMS)
+        | frozenset(OPENAI_TRANSCRIPTION_PARAMS)
+        | frozenset(get_args(OpenAIImageGenerationOptionalParams))
+        | frozenset(ResponsesAPIOptionalRequestParams.__annotations__)
+        | frozenset(AnthropicMessagesRequestOptionalParams.__annotations__)
+        | frozenset(all_litellm_params)
+        | _ROUTER_PARAM_KEYS
+    )
+    - PRE_CALL_CONTENT_KEYS
+    - _PROMPT_TEXT_PARAMS
+)
 _GUARDRAIL_SELECTION_FIELDS: Final = frozenset(
     {
         *_METADATA_FIELDS,
@@ -129,26 +152,38 @@ def _dict_targets(chain: Sequence[object]) -> Iterator[Mapping[str, object]]:
     return (entry for target in chain if (entry := as_str_mapping(target)) is not None)
 
 
-def _list_targets(field: str, value: object) -> Iterator[Mapping[str, object]]:
+def _list_chains(field: str, value: object) -> Iterator[tuple[Mapping[str, object], ...]]:
     entries: Final = as_object_list(value) or ()
     if _is_target_list(field, entries):
-        yield from _dict_targets(entries)
+        yield tuple(_dict_targets(entries))
         return
     for entry in entries:
-        yield from _dict_targets(_group_chain(entry) or ())
+        yield tuple(_dict_targets(_group_chain(entry) or ()))
 
 
-def _fallback_sources(request: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
-    yield request
-    for field in _NESTED_SOURCE_FIELDS:
-        if (source := as_str_mapping(request.get(field))) is not None:
-            yield source
+def _override_applies(request: Mapping[str, object], user_config: Mapping[str, object] | None, field: str) -> bool:
+    return field not in request and (user_config is None or field not in user_config)
+
+
+def _fallback_lists(request: Mapping[str, object]) -> Iterator[tuple[str, object]]:
+    user_config: Final = as_str_mapping(request.get(_USER_CONFIG_FIELD))
+    override: Final = as_str_mapping(request.get(ROUTER_SETTINGS_OVERRIDE_FIELD))
+    yield from ((field, request.get(field)) for field in REQUEST_FALLBACK_FIELDS)
+    if override is not None:
+        applied: Final = (field for field in REQUEST_FALLBACK_FIELDS if _override_applies(request, user_config, field))
+        yield from ((field, override.get(field)) for field in applied)
+    if user_config is not None:
+        yield from ((field, user_config.get(field)) for field in REQUEST_FALLBACK_FIELDS)
+
+
+def _request_fallback_chains(request: Mapping[str, object]) -> Iterator[tuple[Mapping[str, object], ...]]:
+    for field, value in _fallback_lists(request):
+        yield from _list_chains(field, value)
 
 
 def _request_fallback_targets(request: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
-    for source in _fallback_sources(request):
-        for field in REQUEST_FALLBACK_FIELDS:
-            yield from _list_targets(field, source.get(field))
+    for chain in _request_fallback_chains(request):
+        yield from chain
 
 
 def has_content_fallback_entries(request: Mapping[str, object]) -> bool:
@@ -263,6 +298,37 @@ def _scan_bucket(bucket: object) -> object:
     return {**fields, **logs}
 
 
+def _detached_params(params: object) -> object:
+    fields: Final = as_str_mapping(params)
+    if fields is None or "metadata" not in fields:
+        return params
+    return {**fields, "metadata": _scan_bucket(fields["metadata"])}
+
+
+def _detached_details(details: object) -> object:
+    fields: Final = as_str_mapping(details)
+    if fields is None or "litellm_params" not in fields:
+        return details
+    return {**fields, "litellm_params": _detached_params(fields["litellm_params"])}
+
+
+class _ScanLogger:
+    def __init__(self, logger: object) -> None:
+        self._logger: Final = logger
+        self.litellm_params: Final = _detached_params(attribute_or_none(logger, "litellm_params"))
+        self.model_call_details: Final = _detached_details(attribute_or_none(logger, "model_call_details"))
+
+    def __getattr__(self, name: str) -> object:
+        if not hasattr(self._logger, name):
+            raise AttributeError(name)
+        return attribute_or_none(self._logger, name)
+
+
+def _scan_logger(request: Mapping[str, object]) -> Mapping[str, object]:
+    logger: Final = request.get("litellm_logging_obj")
+    return {} if logger is None else {"litellm_logging_obj": _ScanLogger(logger)}
+
+
 def _scan_input(
     request: Mapping[str, object], overlay: Mapping[str, object], left_out: frozenset[str]
 ) -> dict[str, object]:  # mutable-ok: the payload a guardrail scan reads and edits
@@ -276,7 +342,7 @@ def _scan_input(
         independent_snapshot({key: value for key, value in base.items() if key in PRE_CALL_CONTENT_KEYS})
     )
     buckets: Final = {field: _scan_bucket(base[field]) for field in _METADATA_FIELDS if field in base}
-    return {**base, **content, **buckets, **copied}
+    return {**base, **content, **buckets, **_scan_logger(request), **copied}
 
 
 async def _scan_once(
@@ -309,27 +375,49 @@ class _ScanState:
     def with_entry(self, target: Mapping[str, object], entry: Mapping[str, object]) -> "_ScanState":
         return _ScanState(request=self.request, entries=MappingProxyType({**self.entries, id(target): entry}))
 
-    async def after_own_content(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
+    async def after_own_content(
+        self, target: Mapping[str, object], inherited: Mapping[str, object], scanner: EntryScanner
+    ) -> "_ScanState":
         if not _carries_own_content(target):
             return self.with_entry(target, target)
-        overlay: Final = {key: value for key, value in target.items() if _overlaid(key)}
+        overlay: Final = {**inherited, **{key: value for key, value in target.items() if _overlaid(key)}}
         result: Final = await _scan_once(self.request, overlay, scanner)
         return self.with_entry(target, {**_entry_after_scan(target, result.scanned), **result.rerouted})
 
-    async def after_extra_body_content(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
+    async def after_extra_body_content(
+        self, target: Mapping[str, object], inherited: Mapping[str, object], scanner: EntryScanner
+    ) -> "_ScanState":
         entry: Final = self.entries[id(target)]
         content: Final = _extra_body_content(entry)
         if not content:
             return self
         settings: Final = {
-            key: value for key, value in entry.items() if _overlaid(key) and key not in PRE_CALL_CONTENT_KEYS
+            key: value
+            for key, value in {**inherited, **entry}.items()
+            if _overlaid(key) and key not in PRE_CALL_CONTENT_KEYS
         }
         result: Final = await _scan_once(self.request, {**settings, **content}, scanner, PRE_CALL_CONTENT_KEYS)
         rebuilt: Final = _with_extra_body_after_scan(entry, content, result.scanned)
         return self.with_entry(target, {**rebuilt, **result.rerouted})
 
-    async def after(self, target: Mapping[str, object], scanner: EntryScanner) -> "_ScanState":
-        return await (await self.after_own_content(target, scanner)).after_extra_body_content(target, scanner)
+    async def after(
+        self, target: Mapping[str, object], inherited: Mapping[str, object], scanner: EntryScanner
+    ) -> "_ScanState":
+        own: Final = await self.after_own_content(target, inherited, scanner)
+        return await own.after_extra_body_content(target, inherited, scanner)
+
+    def inherited_after(self, target: Mapping[str, object], inherited: Mapping[str, object]) -> Mapping[str, object]:
+        entry: Final = self.entries.get(id(target), target)
+        return {**inherited, **{key: value for key, value in entry.items() if _overlaid(key) and key != "model"}}
+
+    async def after_chain(self, chain: Sequence[Mapping[str, object]], scanner: EntryScanner) -> "_ScanState":
+        state: _ScanState = self  # rebind-ok: each scanned entry adds its rebuilt entry
+        inherited: Mapping[str, object] = MappingProxyType({})  # rebind-ok: the router lays each entry over the last
+        for target in chain:
+            if _needs_scan(target):
+                state = await state.after(target, inherited, scanner)
+            inherited = state.inherited_after(target, inherited)
+        return state
 
 
 def _too_many_entries(count: int) -> HTTPException:
@@ -397,8 +485,8 @@ async def scan_request_fallback_entries(
         raise _too_many_entries(len(targets))
     if any(not isinstance(messages, list) for messages in _entry_messages(targets)):
         raise _malformed_messages()
-    state: _ScanState = _ScanState(request, MappingProxyType({}))  # rebind-ok: each scan adds its entry
-    for target in targets:
-        state = await state.after(target, scanner)
+    state: _ScanState = _ScanState(request, MappingProxyType({}))  # rebind-ok: each chain adds its entries
+    for chain in _request_fallback_chains(request):
+        state = await state.after_chain(chain, scanner)
     final: Final = state
     return map_request_fallback_targets(request, lambda entry: final.entries.get(id(entry), entry))

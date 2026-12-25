@@ -2329,9 +2329,14 @@ def _run_totals(
     earlier: StandardLoggingGuardrailInformation, later: StandardLoggingGuardrailInformation
 ) -> StandardLoggingGuardrailInformation:
     timed: Final = StandardLoggingGuardrailInformation(duration=_summed(_duration(earlier), _duration(later)))
+    costed: Final = (
+        timed
+        if "guardrail_cost" not in earlier and "guardrail_cost" not in later
+        else timed | StandardLoggingGuardrailInformation(guardrail_cost=_summed(_cost(earlier), _cost(later)))
+    )
     if "guardrail_usage" not in earlier and "guardrail_usage" not in later:
-        return timed
-    return timed | StandardLoggingGuardrailInformation(
+        return costed
+    return costed | StandardLoggingGuardrailInformation(
         guardrail_usage=_summed_usage(_usage(earlier), _usage(later)),
         guardrail_cost=_summed(_cost(earlier), _cost(later)),
         guardrail_cost_by_unit=_summed_unit_costs(_unit_costs(earlier), _unit_costs(later)),
