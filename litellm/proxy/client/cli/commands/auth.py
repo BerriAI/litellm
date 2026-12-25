@@ -21,7 +21,6 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm.litellm_core_utils.cli_keyring import (
     DISABLE_KEYRING_ENV_VAR,
     SYSTEM_KEYRING,
-    BoundedReadVault,
     KeyringDisabled,
     KeyringDiscardsWrites,
     KeyringNotInstalled,
@@ -32,6 +31,7 @@ from litellm.litellm_core_utils.cli_keyring import (
     SecretStored,
     SecretStranded,
     SecretVault,
+    with_bounded_reads,
 )
 from litellm.litellm_core_utils.cli_token_utils import (
     CliTokenRecord,
@@ -315,7 +315,7 @@ def _renewal_saver(vault: SecretVault, http: Http) -> Callable[[CliTokenData], N
     """
 
     def save(record: CliTokenData) -> None:
-        bounded: Final = BoundedReadVault(vault)
+        bounded: Final = with_bounded_reads(vault)
         left: Final = _login_left_in_keychain(bounded)
         outcome: Final = save_token(record, vault=bounded, renewal=True)
         if isinstance(outcome, (CredentialNotSaved, CredentialNotRecorded)):

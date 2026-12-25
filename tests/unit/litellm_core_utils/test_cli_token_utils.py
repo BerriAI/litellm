@@ -17,7 +17,6 @@ from litellm.litellm_core_utils.cli_keyring import (
     KEYRING_ACCOUNT,
     KEYRING_PREFLIGHT_ACCOUNT,
     KEYRING_SERVICE,
-    BoundedReadVault,
     KeyringDisabled,
     KeyringDiscardsWrites,
     KeyringNotInstalled,
@@ -28,6 +27,7 @@ from litellm.litellm_core_utils.cli_keyring import (
     SecretMissing,
     SecretStored,
     SecretStranded,
+    with_bounded_reads,
 )
 from litellm.litellm_core_utils.cli_token_utils import (
     CliTokenRecord,
@@ -1424,54 +1424,62 @@ class TestKeyringVault:
         assert KeyringVault().erase() == KeyringUnreachable()
 
 
-class _SilentReadsVault(FakeSecretVault):
-    """A keychain whose reads never answer until `released` is set, the way a paused daemon behaves"""
+class _SlowReadsKeyringModule(_FakeKeyringModule):
+    """A keychain whose reads answer only once `released` is set or `delay` passes, the way a
+    paused gnome-keyring-daemon or an unlock prompt the user has not answered yet behaves."""
 
-    def __init__(self, blob: str | None = None) -> None:
-        super().__init__(blob)
-        self.released: Final = threading.Event()
+    def __init__(self, stored=None, *, delay=30.0, get_error=None):
+        super().__init__(stored, get_error=get_error)
+        self.delay = delay
+        self.released = threading.Event()
 
-    def read(self):
-        self.released.wait(30)
-        return super().read()
+    def get_password(self, service_name, username):
+        self.released.wait(self.delay)
+        return super().get_password(service_name, username)
 
 
-class TestBoundedReadVault:
-    """The renewal's save runs after the proxy spent the old refresh token, so it must not wait on a
-    keychain that went silent, and must not report a keychain that answered as one that did not."""
+class TestKeyringVaultBoundedReads:
+    """The save after a renewal runs once the proxy spent the old refresh token, so its reads must
+    not wait on a silent keychain, and the rest of that command must not either. Every other read
+    keeps waiting, because a keychain asking the user to unlock it answers late."""
 
-    def test_a_silent_keychain_is_asked_nothing_more_after_one_timed_out_read(self):
-        silent: Final = _SilentReadsVault("blob-1")
-        vault: Final = BoundedReadVault(silent, timeout_seconds=0.05)
+    def test_a_bounded_read_gives_up_and_the_whole_vault_stops_asking(self, install_fake_keyring):
+        fake = install_fake_keyring(_SlowReadsKeyringModule("blob-1"))
+        vault = KeyringVault(preflight_timeout_seconds=0.05)
         try:
-            assert _answered_within(5, vault.read) == KeyringUnreachable()
-            reads_before: Final = silent.reads
+            assert _answered_within(5, with_bounded_reads(vault).read) == KeyringUnreachable()
+            calls_before = list(fake.calls)
 
             assert _answered_within(5, vault.read) == KeyringUnreachable()
             assert _answered_within(5, lambda: vault.write("blob-2")) == KeyringUnreachable()
             assert _answered_within(5, vault.erase) == KeyringUnreachable()
-            assert (silent.reads, silent.writes, silent.erases) == (reads_before, [], 0)
+            assert fake.calls == calls_before
         finally:
-            silent.released.set()
+            fake.released.set()
 
-    def test_a_keychain_that_answers_in_time_is_passed_through(self):
-        inner: Final = FakeSecretVault("blob-1")
-        vault: Final = BoundedReadVault(inner, timeout_seconds=5)
+    def test_reads_wait_for_a_late_keychain_unless_they_are_bounded(self, install_fake_keyring):
+        install_fake_keyring(_SlowReadsKeyringModule("blob-1", delay=0.5))
+
+        assert with_bounded_reads(KeyringVault(preflight_timeout_seconds=0.05)).read() == KeyringUnreachable()
+        assert KeyringVault(preflight_timeout_seconds=0.05).read() == SecretFound("blob-1")
+
+    def test_a_bounded_read_that_answers_in_time_is_the_keychain_s_answer(self, install_fake_keyring):
+        install_fake_keyring(_FakeKeyringModule("blob-1"))
+        vault = with_bounded_reads(KeyringVault(preflight_timeout_seconds=5))
 
         assert vault.read() == SecretFound("blob-1")
         assert vault.write("blob-2") == SecretStored()
-        assert inner.blob == "blob-2"
-        assert vault.erase() == SecretErased()
-        assert vault.read() == SecretMissing()
+        assert vault.read() == SecretFound("blob-2")
 
-    def test_an_error_the_keychain_raises_reaches_the_caller_unchanged(self):
-        class _RaisingVault(FakeSecretVault):
-            def read(self):
-                raise RuntimeError("backend crashed")
+    def test_a_crash_inside_a_bounded_read_reaches_the_caller(self, install_fake_keyring):
+        class _BackendCrash(BaseException):
+            pass
 
-        started: Final = time.monotonic()
-        with pytest.raises(RuntimeError, match="backend crashed"):
-            BoundedReadVault(_RaisingVault(), timeout_seconds=5).read()
+        install_fake_keyring(_SlowReadsKeyringModule("blob-1", delay=0, get_error=_BackendCrash()))
+
+        started = time.monotonic()
+        with pytest.raises(_BackendCrash):
+            with_bounded_reads(KeyringVault(preflight_timeout_seconds=5)).read()
         assert time.monotonic() - started < 4
 
 
