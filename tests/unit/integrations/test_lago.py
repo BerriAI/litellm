@@ -111,3 +111,20 @@ def test_lago_charges_the_end_user_the_proxy_kept(
     _log_success(logger, {**metadata_buckets, "proxy_server_request": {"body": {"user": "body-end-user"}}})
 
     assert [json.loads(request.content)["event"]["external_subscription_id"] for request in sent] == ["kept-end-user"]
+
+
+def test_lago_keeps_charging_the_body_user_when_validation_is_off(
+    lago_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "validate_end_user_id_in_db", False)
+    logger, sent = _lago_logger_recording_events()
+
+    _log_success(
+        logger,
+        {
+            "metadata": {"user_api_key_end_user_id": "header-end-user"},
+            "proxy_server_request": {"body": {"user": "body-end-user"}},
+        },
+    )
+
+    assert [json.loads(request.content)["event"]["external_subscription_id"] for request in sent] == ["body-end-user"]
