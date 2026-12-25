@@ -9,7 +9,12 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm.exceptions import UnsupportedParamsError
 from litellm.images.utils import ImageEditRequestUtils
-from litellm.types.videos.main import VideoCreateOptionalRequestParams, VideoFrameImage, VideoInputReference
+from litellm.types.videos.main import (
+    VideoCreateOptionalRequestParams,
+    VideoFrameImage,
+    VideoInputReference,
+    VideoObject,
+)
 from litellm.types.videos.utils import decode_video_id_with_provider, id_safe_name
 
 _FIELDS_ADAPTER: Final = TypeAdapter(dict[str, object])
@@ -210,3 +215,9 @@ def input_reference_url(image: object) -> str:
     content_type: Final = ImageEditRequestUtils.get_image_content_type(content)
     encoded: Final = base64.b64encode(content).decode("utf-8")
     return f"data:{content_type};base64,{encoded}"
+
+
+def with_provider_reported_cost(video: VideoObject, cost: float | None) -> VideoObject:
+    if cost is None:
+        return video
+    return video.model_copy(update={"usage": {**(video.usage or {}), "provider_reported_cost_usd": cost}})

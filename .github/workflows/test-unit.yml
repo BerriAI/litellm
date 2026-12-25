@@ -339,6 +339,7 @@ jobs:
               tests/unit/llms/gradium
               tests/unit/llms/groq
               tests/unit/llms/heroku
+              tests/unit/llms/higgsfield
               tests/unit/llms/hosted_vllm
               tests/unit/llms/huggingface
               tests/unit/llms/hyperbolic

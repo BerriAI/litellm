@@ -12683,14 +12683,8 @@ class ProviderConfigManager:
             )
 
             return get_dashscope_family_video_config(provider.value)
-        elif LlmProviders.RUNWAYML == provider:
-            from litellm.llms.runwayml.videos.transformation import RunwayMLVideoConfig
-
-            return RunwayMLVideoConfig()
-        elif LlmProviders.FAL_AI == provider:
-            from litellm.llms.fal_ai.videos.transformation import FalAIVideoConfig
-
-            return FalAIVideoConfig()
+        elif provider in (LlmProviders.RUNWAYML, LlmProviders.FAL_AI, LlmProviders.HIGGSFIELD):
+            return ProviderConfigManager._get_media_platform_video_config(provider)
         elif LlmProviders.REPLICATE == provider:
             from litellm.llms.replicate.videos.transformation import ReplicateVideoConfig
 
@@ -12710,6 +12704,20 @@ class ProviderConfigManager:
 
             return VolcEngineVideoConfig()
         return None
+
+    @staticmethod
+    def _get_media_platform_video_config(provider: LlmProviders) -> BaseVideoConfig:
+        if LlmProviders.RUNWAYML == provider:
+            from litellm.llms.runwayml.videos.transformation import RunwayMLVideoConfig
+
+            return RunwayMLVideoConfig()
+        if LlmProviders.FAL_AI == provider:
+            from litellm.llms.fal_ai.videos.transformation import FalAIVideoConfig
+
+            return FalAIVideoConfig()
+        from litellm.llms.higgsfield.videos.transformation import HiggsfieldVideoConfig
+
+        return HiggsfieldVideoConfig()
 
     @staticmethod
     def get_custom_llm_handler(provider: str | None) -> CustomLLM | None:

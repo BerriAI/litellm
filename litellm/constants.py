@@ -453,6 +453,8 @@ RUNWAYML_IMAGE_SIZE_TO_RATIO: Final[Mapping[object, str]] = MappingProxyType(
 RUNWAYML_RENDERED_RATIO_HIDDEN_PARAM: Final = "runwayml_rendered_ratio"
 RUNWAYML_POLLING_TIMEOUT = get_env_int("RUNWAYML_POLLING_TIMEOUT", 600)  # 10 minutes default for image generation
 
+HIGGSFIELD_API_BASE: Final = "https://api.higgsfield.ai"
+
 ########## Networking constants ##############################################################
 _DEFAULT_TTL_FOR_HTTPX_CLIENTS: Final = 3600  # 1 hour, re-use the same httpx client for 1 hour
 

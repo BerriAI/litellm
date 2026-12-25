@@ -190,6 +190,7 @@ from litellm.llms.base_llm.vector_store.transformation import (
 from litellm.llms.base_llm.vector_store_files.transformation import (
     BaseVectorStoreFilesConfig,
 )
+from litellm.llms.base_llm.videos.async_task_utils import with_provider_reported_cost
 from litellm.llms.base_llm.videos.transformation import BaseVideoConfig
 from litellm.llms.bedrock.base_aws_llm import SignsRequestsWithAWS, run_aws_signing, run_off_loop_if_aws
 from litellm.llms.custom_httpx.container_handler import raise_for_error_status
@@ -8767,6 +8768,15 @@ class BaseLLMHTTPHandler:
             },
         )
 
+        quoted_cost: Final = video_generation_provider_config.estimate_video_create_cost(
+            model=model,
+            body=data,
+            headers=headers,
+            litellm_params=litellm_params,
+            client=sync_httpx_client,
+            timeout=timeout,
+        )
+
         try:
             if files and len(files) > 0:
                 response = sync_httpx_client.post(
@@ -8797,7 +8807,7 @@ class BaseLLMHTTPHandler:
                 provider_config=video_generation_provider_config,
             )
 
-        return read_create_answer(
+        created: Final = read_create_answer(
             lambda: video_generation_provider_config.transform_video_create_response(
                 model=model,
                 raw_response=response,
@@ -8806,6 +8816,7 @@ class BaseLLMHTTPHandler:
                 request_data=data,
             )
         )
+        return with_provider_reported_cost(created, quoted_cost)
 
     async def async_video_generation_handler(
         self,
@@ -8878,6 +8889,15 @@ class BaseLLMHTTPHandler:
             },
         )
 
+        quoted_cost: Final = await video_generation_provider_config.async_estimate_video_create_cost(
+            model=model,
+            body=data,
+            headers=headers,
+            litellm_params=litellm_params,
+            client=async_httpx_client,
+            timeout=timeout,
+        )
+
         try:
             if files and len(files) > 0:
                 response = await async_httpx_client.post(
@@ -8908,7 +8928,7 @@ class BaseLLMHTTPHandler:
                 provider_config=video_generation_provider_config,
             )
 
-        return read_create_answer(
+        created: Final = read_create_answer(
             lambda: video_generation_provider_config.transform_video_create_response(
                 model=model,
                 raw_response=response,
@@ -8917,6 +8937,7 @@ class BaseLLMHTTPHandler:
                 request_data=data,
             )
         )
+        return with_provider_reported_cost(created, quoted_cost)
 
     ###### VIDEO CONTENT HANDLER ######
     def video_content_handler(
