@@ -1779,7 +1779,7 @@ impl Engine {
             .collect();
         self.increment_with_ttl_preservation(&plain, ctx).await;
         if !guarded.is_empty() {
-            self.settle_guarded(&guarded, self.batch(ctx)).await;
+            self.settle_guarded(&guarded).await;
         }
     }
 
@@ -1798,10 +1798,10 @@ impl Engine {
                 Op::Plain(_) => None,
             })
             .collect();
-        self.settle_guarded(&guarded, None).await;
+        self.settle_guarded(&guarded).await;
     }
 
-    async fn settle_guarded(&self, guarded: &[&GuardedOp], request: Option<&RequestRedis>) {
+    async fn settle_guarded(&self, guarded: &[&GuardedOp]) {
         let local: Vec<&GuardedOp> = guarded
             .iter()
             .copied()
@@ -1840,12 +1840,12 @@ impl Engine {
         join_all(
             remote
                 .into_iter()
-                .map(|operation| self.settle_remote_guarded(operation, request)),
+                .map(|operation| self.settle_remote_guarded(operation)),
         )
         .await;
     }
 
-    async fn settle_remote_guarded(&self, operation: &GuardedOp, request: Option<&RequestRedis>) {
+    async fn settle_remote_guarded(&self, operation: &GuardedOp) {
         let increment = &operation.increment;
         if self.store.has_redis() {
             let guarded = GuardedIncrement {
@@ -1854,18 +1854,6 @@ impl Engine {
                 amount: increment.amount,
                 ttl: increment.ttl,
             };
-            if let Some(request) = request
-                && self.store.guarded_increment_post_call(
-                    request,
-                    guarded.clone(),
-                    format!(
-                        "Window-guarded token adjustment failed for {}",
-                        python_counter(&increment.counter)
-                    ),
-                )
-            {
-                return;
-            }
             let outcome = match self.store.guarded_increment(RedisSend::Now, &guarded) {
                 Some(pending) => self
                     .run_with_call_tag("window_guarded_token_increment_script", pending)
