@@ -755,8 +755,8 @@ def warn_on_unpriced_bedrock_prompt_cache_ttl(deployment: Deployment) -> str | N
         return None
     warning: Final = (
         f"Deployment '{route.name}' sets bedrock_supports_prompt_cache_ttl but has no 1-hour cache write price, so "
-        "litellm bills its 1-hour cache writes at the 5-minute rate. Set cache_creation_input_token_cost_above_1hr "
-        "in its model_info to bill them at the 1-hour rate."
+        "litellm estimates what its 1-hour cache writes cost. Set cache_creation_input_token_cost_above_1hr in its "
+        "model_info to bill them at the 1-hour rate you pay."
     )
     verbose_router_logger.warning(warning)
     return warning

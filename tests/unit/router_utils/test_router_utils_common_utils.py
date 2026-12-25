@@ -1128,7 +1128,7 @@ def test_router_warns_only_for_a_bedrock_ttl_flag_with_no_one_hour_cache_write_p
     warnings: Final = _unpriced_ttl_warnings(caplog)
     assert len(warnings) == 1, warnings
     assert "'flag-without-price'" in warnings[0]
-    assert "5-minute rate" in warnings[0]
+    assert "no 1-hour cache write price" in warnings[0]
     assert "cache_creation_input_token_cost_above_1hr" in warnings[0]
 
 
