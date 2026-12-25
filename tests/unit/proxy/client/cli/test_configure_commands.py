@@ -1391,6 +1391,30 @@ class TestSavedAgentSetup:
         assert saved["model"] == ("auto" if fault == "key" else "replacement")
 
     @responses.activate
+    def test_terminal_resume_takes_a_replacement_key_that_lists_only_the_unrestricted_access_label(
+        self, runner: CliRunner, paths: tuple[Path, Path]
+    ) -> None:
+        _mock_models()
+        configured: Final = runner.invoke(cli, ["configure", "--gateway-url", PROXY, "--api-key", VALID_KEY, "claude"])
+        assert configured.exit_code == 0, configured.output
+        undone: Final = runner.invoke(cli, ["unconfigure", "claude"])
+        assert undone.exit_code == 0, undone.output
+        responses.reset()
+        responses.get(
+            f"{PROXY}/v1/models",
+            json={"data": [{"id": "all-proxy-models"}]},
+            match=[responses.matchers.header_matcher({"Authorization": "Bearer sk-repaired"})],
+        )
+        responses.get(f"{PROXY}/v1/models", status=401)
+
+        resumed: Final = runner.invoke(cli, ["configure"], input=_TerminalInput(b"sk-repaired\n"))
+
+        assert resumed.exit_code == 0, resumed.output
+        written: Final = json.loads(paths[0].read_text())
+        assert written["env"]["ANTHROPIC_AUTH_TOKEN"] == "sk-repaired"
+        assert "model" not in written
+
+    @responses.activate
     @pytest.mark.parametrize("target", ["claude", "codex"])
     @pytest.mark.parametrize("lost_receipt", [False, True], ids=["malformed-settings", "lost-receipt"])
     def test_forget_without_receipt_preserves_agent_settings_and_reports_unknown_connection(

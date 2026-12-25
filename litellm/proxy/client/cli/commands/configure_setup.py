@@ -126,12 +126,17 @@ def _listing_error(base_url: str, error: PiSyncError, target: str) -> str:
 
 
 def _fetch_models(base_url: str, key: str, target: Target) -> tuple[ListedModel, ...] | PiSyncError:
-    return fetch_model_listing(
+    """The models the key lists. Claude Code runs on its own default model, so a key that lists only the
+    unrestricted access label still configures it, with no proxy model to pin."""
+    listed: Final = fetch_model_listing(
         base_url,
         key,
         get=partial(requests.get, allow_redirects=False),
         headers=_CLAUDE_CODE_VIEW if target == _CLAUDE_TARGET else MappingProxyType({}),
     )
+    if isinstance(listed, PiSyncError) and listed.kind is ListingFailure.UNNAMED and target == _CLAUDE_TARGET:
+        return ()
+    return listed
 
 
 def _connection_listing(
@@ -144,8 +149,6 @@ def _connection_listing(
     listed: Final = _fetch_models(base_url, credential.token, target)
     if not isinstance(listed, PiSyncError):
         return credential, _Listing(listed)
-    if listed.kind is ListingFailure.UNNAMED and target == _CLAUDE_TARGET:
-        return credential, _Listing(())
     if not repair or listed.kind is not ListingFailure.REJECTED:
         raise click.ClickException(_listing_error(base_url, listed, target))
     replacement: Final = click.prompt("Replacement virtual key", hide_input=True, show_default=False)
