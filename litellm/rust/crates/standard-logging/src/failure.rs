@@ -7,6 +7,7 @@
 use std::sync::LazyLock;
 
 use litellm_python_compat::safe_json::DEFAULT_MAX_DEPTH;
+use litellm_python_compat::{Value as PyValue, dict, literal::literal_eval};
 use regex::Regex;
 use serde_json::Value;
 
@@ -455,7 +456,8 @@ fn carries_model_access_denial(body: &str, hops_left: usize) -> bool {
 }
 
 static EXCEPTION_NAMES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[\w.]*(?:Error|Exception):? (?:- )?)+").expect("the exception names compile")
+    Regex::new(r"^(?:Error code: \d+ - |[\w.]*(?:Error|Exception):? (?:- )?)+")
+        .expect("the exception names compile")
 });
 
 const UNKNOWN_FIELD: &str = "Extra inputs are not permitted";
@@ -486,16 +488,31 @@ fn opens_with_binding_mismatch(text: &str, hops_left: usize) -> bool {
     if hops_left == 0 || !message.starts_with('{') {
         return false;
     }
-    let Some(Ok(body)) = serde_json::Deserializer::from_str(message)
+    let relayed = match serde_json::Deserializer::from_str(message)
         .into_iter::<Value>()
         .next()
-    else {
-        return false;
+    {
+        Some(Ok(body)) => body
+            .pointer("/error/message")
+            .or_else(|| body.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        _ => sdk_error_message(message),
     };
-    body.pointer("/error/message")
-        .or_else(|| body.get("message"))
-        .and_then(Value::as_str)
-        .is_some_and(|relayed| opens_with_binding_mismatch(relayed, hops_left - 1))
+    relayed.is_some_and(|relayed| opens_with_binding_mismatch(&relayed, hops_left - 1))
+}
+
+/// The `message` of an error body the OpenAI SDK printed as a Python dict, which is how a 400
+/// from a `litellm_proxy`, `openai` or `azure` deployment reaches the router.
+fn sdk_error_message(printed: &str) -> Option<String> {
+    let body = literal_eval(printed).ok()?;
+    match dict::get(&body, "error")
+        .and_then(|error| dict::get(error, "message"))
+        .or_else(|| dict::get(&body, "message"))?
+    {
+        PyValue::Str(message) => Some(message.clone()),
+        _ => None,
+    }
 }
 
 /// `_STATUS_CODE_MAP`, else `UNCLASSIFIED`.
@@ -853,12 +870,42 @@ mod tests {
         .to_string()
     }
 
+    fn sdk_relayed(message: &str) -> String {
+        let body = PyValue::Dict(vec![(
+            PyValue::Str("error".to_owned()),
+            PyValue::Dict(vec![
+                (
+                    PyValue::Str("message".to_owned()),
+                    PyValue::Str(message.to_owned()),
+                ),
+                (
+                    PyValue::Str("type".to_owned()),
+                    PyValue::Str("invalid_request_error".to_owned()),
+                ),
+                (PyValue::Str("param".to_owned()), PyValue::None),
+                (
+                    PyValue::Str("code".to_owned()),
+                    PyValue::Str("400".to_owned()),
+                ),
+            ]),
+        )]);
+        format!(
+            "litellm.BadRequestError: Error code: 400 - {}",
+            litellm_python_compat::repr::repr(&body)
+        )
+    }
+
     #[rstest]
     #[case::anthropic(format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(MISMATCH)), true)]
     #[case::vertex(format!("litellm.BadRequestError: Vertex_aiException BadRequestError - {}", anthropic_body(MISMATCH)), true)]
     #[case::bedrock(format!("litellm.BadRequestError: BedrockException - {}", serde_json::json!({"message": MISMATCH})), true)]
     #[case::bedrock_converse(format!("litellm.BadRequestError: BedrockException - {}", serde_json::json!({"message": format!("The model returned the following errors: {MISMATCH}")})), true)]
     #[case::relayed_by_another_proxy(format!("litellm.BadRequestError: Litellm_proxyException - {}", anthropic_body(&format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(MISMATCH)))), true)]
+    #[case::relayed_through_the_openai_sdk(sdk_relayed(&format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(MISMATCH))), true)]
+    #[case::bedrock_relayed_through_the_openai_sdk(sdk_relayed(&format!("litellm.BadRequestError: BedrockException - {}", serde_json::json!({"message": MISMATCH}))), true)]
+    #[case::relayed_twice_through_the_openai_sdk(sdk_relayed(&sdk_relayed(&format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(MISMATCH)))), true)]
+    #[case::a_quote_relayed_through_the_openai_sdk(sdk_relayed(&format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(&format!("Tool '{MISMATCH}' not found in provided tools")))), false)]
+    #[case::an_unknown_field_relayed_through_the_openai_sdk(sdk_relayed(&format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(&format!("{MISMATCH}: Extra inputs are not permitted")))), false)]
     #[case::text_after_the_body(format!("litellm.BadRequestError: AnthropicException - {}. Received Model Group=claude", anthropic_body(MISMATCH)), true)]
     #[case::a_message_without_a_body(format!("litellm.BadRequestError: AnthropicException - {MISMATCH}"), true)]
     #[case::the_whole_sentence_quoted_from_the_request(format!("litellm.BadRequestError: AnthropicException - {}", anthropic_body(&format!("thinking: Input tag '{MISMATCH}' found using 'type' does not match any of the expected tags"))), false)]
