@@ -4664,9 +4664,16 @@ class LiteLLMCompletionResponsesConfig:
         thinking_blocks: tuple[Mapping[str, object], ...],
         choice: Choices,
         status: ResponsesAPIStatus,
+        follows_text: bool,
     ) -> GenericResponseOutputItem:
         if run_type == "thinking":
-            blocks: Final = tuple(thinking_blocks[cast(int, segment.get("index"))] for segment in run)
+            blocks: Final = tuple(
+                {
+                    **{key: value for key, value in block.items() if key != "text_offset"},
+                    **({"text_offset": 0} if follows_text else {}),
+                }
+                for block in (thinking_blocks[cast(int, segment.get("index"))] for segment in run)
+            )
             thinking_text: Final = "".join(
                 thinking for block in blocks if isinstance(thinking := block.get("thinking"), str)
             )
@@ -4750,8 +4757,15 @@ class LiteLLMCompletionResponsesConfig:
             (run_type, tuple(run)) for run_type, run in groupby(segments, key=lambda segment: segment.get("type"))
         )
         return [
-            LiteLLMCompletionResponsesConfig._segment_run_output_item(run_type, run, thinking_blocks, choice, status)
-            for run_type, run in runs
+            LiteLLMCompletionResponsesConfig._segment_run_output_item(
+                run_type,
+                run,
+                thinking_blocks,
+                choice,
+                status,
+                follows_text=any(earlier_type == "text" for earlier_type, _ in runs[:index]),
+            )
+            for index, (run_type, run) in enumerate(runs)
         ]
 
     @staticmethod

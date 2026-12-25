@@ -697,6 +697,46 @@ class TestInterleavedThinkingReplay:
             ("text", "Zweiter Teil."),
         ]
 
+    def test_replaying_interleaved_output_with_text_offsets_restores_the_original_block_order(self):
+        blocks = [
+            {"type": "thinking", "thinking": "Analyse eins.", "signature": "sig1"},
+            {
+                "type": "thinking",
+                "thinking": "Analyse zwei.",
+                "signature": "sig2",
+                "text_offset": len("Erster Teil."),
+            },
+        ]
+        segments = [
+            {"type": "thinking", "index": 0},
+            {"type": "text", "text": "Erster Teil."},
+            {"type": "thinking", "index": 1},
+            {"type": "text", "text": "Zweiter Teil."},
+        ]
+        output = _responses_output_for_answer(blocks, "Erster Teil.Zweiter Teil.", segments)
+        replayed_items = [
+            {**item.model_dump(exclude_none=True), "content": item.content[0].text}
+            if item.type == "message"
+            else item.model_dump(exclude_none=True)
+            for item in output
+        ]
+        messages = _transform_input(
+            [{"role": "user", "content": "first question"}]
+            + replayed_items
+            + [{"role": "user", "content": "second question"}]
+        )
+
+        anthropic_turns = anthropic_messages_pt(
+            messages=list(messages), model="claude-sonnet-5-5", llm_provider="anthropic"
+        )
+        assistant_turn = next(turn for turn in anthropic_turns if turn["role"] == "assistant")
+        assert _block_order(assistant_turn["content"]) == [
+            ("thinking", "sig1"),
+            ("text", "Erster Teil."),
+            ("thinking", "sig2"),
+            ("text", "Zweiter Teil."),
+        ]
+
     def test_single_thinking_block_output_is_unchanged(self):
         block = {"type": "thinking", "thinking": "hidden analysis", "signature": "sig-one"}
         output = _responses_output_for_answer(
