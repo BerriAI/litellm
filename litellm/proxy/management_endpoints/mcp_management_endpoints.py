@@ -40,6 +40,7 @@ from urllib.parse import urlparse
 
 from fastapi import (
     APIRouter,
+    Body,
     Depends,
     Form,
     Header,
@@ -82,7 +83,7 @@ from litellm.proxy.management_helpers.audit_logs import (
     get_audit_log_changed_by,
     is_audit_logging_enabled,
 )
-from litellm.proxy.mcp_server.role_toolsets import check_role_toolset
+from litellm.proxy.mcp_server.role_toolsets import check_role_toolset, servers_open_to_roles
 from litellm.proxy.mcp_server.role_view import server_shown, servers_shown, submission_shown
 from litellm.proxy.mcp_server.role_writes import (
     check_role_adds,
@@ -118,10 +119,6 @@ TEMPORARY_MCP_SERVER_TTL_SECONDS: Final = 300
 TEMPORARY_MCP_SERVER_REDIS_KEY_PREFIX: Final = "litellm:mcp:temporary_server"
 
 
-class _HasServerId(Protocol):
-    server_id: str
-
-
 class _TemporaryServerCacheWriter(Protocol):
     async def async_set_cache(self, *, key: str, value: str, ttl: int) -> object: ...
 
@@ -132,19 +129,6 @@ class _TemporaryServerCacheReader(Protocol):
 
 def _session_cookie_claims(claims: Mapping[str, object]) -> Mapping[str, object]:
     return claims
-
-
-def does_mcp_server_exist(mcp_server_records: Iterable[_HasServerId], mcp_server_id: str) -> bool:
-    """
-    Check if the mcp server with the given id exists in the iterable of mcp servers.
-
-    Defined at module level (outside ``if MCP_AVAILABLE``) so it can be imported
-    on Python < 3.10 where the ``mcp`` package is unavailable.
-    """
-    for mcp_server_record in mcp_server_records:
-        if mcp_server_record.server_id == mcp_server_id:
-            return True
-    return False
 
 
 DEFAULT_MCP_REGISTRY_VERSION: Final = "1.0.0"
@@ -4110,6 +4094,35 @@ if MCP_AVAILABLE:
         if not granted:
             return []
         return await list_mcp_toolsets(prisma_client, toolset_ids=sorted(granted))
+
+    _MOST_SERVERS_ASKED_ABOUT: Final = 10_000
+
+    @role_route(Permission.MCP_TOOLSET_WRITE)
+    @management_endpoint_wrapper
+    async def fetch_toolset_addable_servers(
+        server_ids: Annotated[tuple[str, ...], Body(embed=True, max_length=_MOST_SERVERS_ASKED_ABOUT)],
+        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+    ) -> Mapping[str, Sequence[str]]:
+        """Which of the named servers a role may add a tool of. A toolset picker asks this about the servers it
+        lists, so it offers no tool that saving would refuse. A proxy admin may add any of them."""
+        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
+        if not may(user_api_key_dict, Permission.MCP_TOOLSET_WRITE):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"error": "Only a role that changes MCP toolsets may ask which servers it can add."},
+            )
+        if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+            return {"server_ids": server_ids}
+        return {"server_ids": await servers_open_to_roles(prisma_client, server_ids)}
+
+    router.add_api_route(
+        "/toolset/addable_servers",
+        fetch_toolset_addable_servers,
+        methods=["POST"],
+        description="Which of the named MCP servers a role may add a tool of to a toolset",
+        dependencies=[Depends(user_api_key_auth)],
+        route_class_override=RolesGatedRoute,
+    )
 
     @router.get(
         "/toolset/{toolset_id}",

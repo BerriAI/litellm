@@ -3,7 +3,7 @@ use std::time::Duration;
 use litellm_http::{ClientVariant, HttpClientConfig};
 use litellm_model_catalog_refresh::{
     Access, Failed, Fetched, GcsAccess, Remote, RemoteSource, RetryPolicy, S3Access, Source,
-    redact_url,
+    names_a_local_file, redact_url,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -11,7 +11,7 @@ use pyo3::types::PyBytes;
 
 /// A cost map URL and how to connect to it. An `s3://` URL reaches S3 as an AWS SDK finds it in the environment,
 /// with LiteLLM's `AWS_REGION_NAME` winning over the region it finds. A `gs://` URL reaches Cloud Storage with Google
-/// application default credentials
+/// application default credentials. A `file://` URL is read from the local disk, with no network
 #[pyclass(frozen, name = "CostMapSource", module = "litellm.rust_bridge._rust")]
 pub(crate) struct CostMapSource(pub(super) Connection);
 
@@ -85,6 +85,12 @@ impl CostMapSource {
     #[getter]
     fn shown_url(&self) -> String {
         redact_url(&self.0.url).into_owned()
+    }
+
+    /// Whether the URL names a local file, which needs no network
+    #[getter]
+    fn reads_a_local_file(&self) -> bool {
+        names_a_local_file(&self.0.url)
     }
 
     /// Fetches on a throwaway runtime with a client of its own
