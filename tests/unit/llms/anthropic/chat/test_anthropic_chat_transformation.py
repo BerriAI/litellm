@@ -2943,6 +2943,34 @@ def test_anthropic_chat_request_keeps_max_effort_a_custom_deployment_declares_ad
     assert result.get("output_config") == {"effort": "max"}
 
 
+@pytest.mark.parametrize(
+    "litellm_params",
+    [
+        pytest.param(
+            {"base_model": "claude-opus-4-5", "model_info": {"supports_adaptive_thinking": True}}, id="no_drop_params"
+        ),
+        pytest.param(
+            {"drop_params": True, "base_model": "claude-opus-4-5", "model_info": {"supports_adaptive_thinking": True}},
+            id="drop_params",
+        ),
+    ],
+)
+def test_anthropic_chat_request_keeps_max_effort_a_deployment_declares_adaptive_over_an_older_base_model(
+    litellm_params: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    result: Final = AnthropicConfig().transform_request(
+        model="claude-house-declared-adaptive-only",
+        messages=[{"role": "user", "content": "Hello"}],
+        optional_params={"output_config": {"effort": "max"}},
+        litellm_params=litellm_params,
+        headers={},
+    )
+
+    assert result.get("output_config") == {"effort": "max"}
+
+
 def test_vertex_anthropic_request_strips_an_effort_the_deployment_disables_despite_a_capable_base_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

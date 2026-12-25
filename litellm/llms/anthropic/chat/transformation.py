@@ -3324,7 +3324,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             or self._model_supports_effort_param(model, provider)
         ):
             return model
-        if self._is_adaptive_thinking_model(model, provider):
+        if (
+            self._is_adaptive_thinking_model(model, provider)
+            or self._declared_effort_flags(model, litellm_params).get("supports_adaptive_thinking") is True
+        ):
             return None
         base_model: Final = litellm_params.get("base_model")
         declared: Final = base_model.rpartition("/")[2] if isinstance(base_model, str) else None
