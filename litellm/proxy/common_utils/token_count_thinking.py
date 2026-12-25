@@ -56,6 +56,7 @@ _OBJECT_SWITCHES: Final = (
     ("chat_template_args", ("thinking", "enable_thinking")),
 )
 _HOSTS_READING_MINIMAL_EFFORT_AS_OFF: Final = frozenset({LlmProviders.SAIL.value})
+_SWITCH_FIELDS: Final = (*_FIELD_SWITCHES, *(name for name, _ in _OBJECT_SWITCHES))
 _ANTHROPIC_REQUEST: Final = TypeAdapter(AnthropicMessagesRequest)
 _CHAT_THINKING: Final[TypeAdapter[AnthropicThinkingParam | None]] = TypeAdapter(AnthropicThinkingParam | None)
 _SENT_PARAMS: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
@@ -149,6 +150,14 @@ def _requested_effort(value: object) -> RequestedReasoningEffort:
     return value if isinstance(value, str) else as_str_mapping(value)
 
 
+def _switch_fields(sent: Mapping[str, object]) -> Mapping[str, object]:
+    fields: Final = {name: sent[name] for name in _SWITCH_FIELDS if name in sent}
+    extra_body: Final = as_str_mapping(sent.get("extra_body"))
+    if extra_body is None:
+        return fields
+    return {**fields, "extra_body": {name: extra_body[name] for name in _SWITCH_FIELDS if name in extra_body}}
+
+
 def _sent_chat_params(
     switches: Mapping[str, object], deployment: CountedDeployment, *, may_bridge_to_responses: bool
 ) -> Mapping[str, object]:
@@ -202,7 +211,7 @@ def _sent_chat_params(
         )
     except (BadRequestError, TypeError):
         return MappingProxyType({})
-    kept: Final = delete_nested_values(sent, nested_drops) if nested_drops else sent
+    kept: Final = delete_nested_values(_switch_fields(sent), nested_drops) if nested_drops else sent
     return (
         FireworksAIConfig().map_extra_body_params(optional_params=kept, model=model)
         if provider == LlmProviders.FIREWORKS_AI.value
