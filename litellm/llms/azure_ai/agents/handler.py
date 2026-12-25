@@ -150,6 +150,19 @@ def _parsed_run(run: object) -> _AzureRun:
         return _AzureRun()
 
 
+_FAILED_RUN_STATUSES: Final = frozenset({"failed", "cancelled", "expired"})
+_RUN_SNAPSHOT_EVENTS: Final = frozenset({"thread.run.created", "thread.run.completed", "thread.run.incomplete"})
+_RUN_FAILURE_EVENTS: Final = frozenset({"thread.run.failed", "thread.run.cancelled", "thread.run.expired"})
+
+
+def _run_failure(run: Mapping[str, object]) -> AzureAIAgentsError | None:
+    status: Final = run.get("status")
+    if status not in _FAILED_RUN_STATUSES:
+        return None
+    error_msg: Final = decoded_json_object(run.get("last_error") or {}).get("message", "Unknown error")
+    return AzureAIAgentsError(status_code=500, message=f"Run {status}: {error_msg}")
+
+
 def _estimated_usage(messages: Sequence[Mapping[str, object]], content: str) -> Usage | None:
     try:
         from litellm.utils import token_counter
@@ -284,10 +297,12 @@ class AzureAIAgentsHandler:
                 message=Message(content=content, role="assistant", annotations=annotations or None),
             )
         ]
-        model_response.model = run.model or model
+        model_response.model = model
 
         # Store thread_id for conversation continuity
         set_hidden_param(model_response, "thread_id", thread_id)
+        if run.model:
+            set_hidden_param(model_response, "provider_response_model", run.model)
 
         usage: Final = run.usage.as_usage() if run.usage is not None else _estimated_usage(messages, content)
         if usage is not None:
@@ -340,9 +355,9 @@ class AzureAIAgentsHandler:
         verbose_logger.debug("Run status: %s", status)
         if status == "completed":
             return _parsed_run(status_data)
-        if status in ["failed", "cancelled", "expired"]:
-            error_msg: Final = decoded_json_object(status_data.get("last_error", {})).get("message", "Unknown error")
-            raise AzureAIAgentsError(status_code=500, message=f"Run {status}: {error_msg}")
+        failure: Final = _run_failure(status_data)
+        if failure is not None:
+            raise failure
         return None
 
     def _poll_run_sync(self, make_request: _SyncAgentRequest, status_url: str) -> _AzureRun:
@@ -707,7 +722,12 @@ class AzureAIAgentsHandler:
                     thread_id = data["id"]
                     verbose_logger.debug("Stream created thread: %s", thread_id)
 
-                if current_event in ("thread.run.created", "thread.run.completed"):
+                if current_event in _RUN_FAILURE_EVENTS:
+                    stream_failure = _run_failure(decoded_json_object(data))
+                    if stream_failure is not None:
+                        raise stream_failure
+
+                if current_event in _RUN_SNAPSHOT_EVENTS:
                     run = _parsed_run(data)
 
                 # Extract annotations from completed message
@@ -731,7 +751,7 @@ class AzureAIAgentsHandler:
                                 chunk = ModelResponseStream(
                                     id=response_id,
                                     created=created,
-                                    model=run.model or model,
+                                    model=model,
                                     object="chat.completion.chunk",
                                     choices=[
                                         StreamingChoices(

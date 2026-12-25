@@ -13,6 +13,7 @@ import respx
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.azure_ai.agents.handler import AzureAIAgentsHandler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.utils import ModelResponse, Usage
@@ -229,6 +230,24 @@ async def test_a_run_that_ends_without_completing_raises_its_last_error_and_read
     )
 
 
+@pytest.mark.parametrize("status", ["cancelled", "expired"])
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_run_that_ends_with_no_last_error_raises_an_unknown_error(sync_mode: bool, status: str) -> None:
+    router: Final = _assistants_api(
+        "thread_new",
+        "never read",
+        run={"id": "run_1", "object": "thread.run", "thread_id": "thread_new", "status": status, "last_error": None},
+    )
+
+    with router:
+        with pytest.raises(openai.APIError) as raised:
+            await _complete(sync_mode, _billing_request())
+
+    assert raised.value.status_code == 500
+    assert f"Run {status}: Unknown error" in raised.value.message
+
+
 def _sse(event: str, data: dict[str, object] | str) -> str:
     return f"event: {event}\ndata: {data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)}\n\n"
 
@@ -347,7 +366,7 @@ def _billing_request() -> dict[str, object]:
 
 
 def _assert_billed_as_gpt_41_run(response: ModelResponse, cached_tokens: int) -> None:
-    assert response.model == "gpt-4.1"
+    assert response.model == f"agents/{AGENT_ID}"
     assert response.usage.model_dump(include={"prompt_tokens", "completion_tokens", "total_tokens"}) == {
         "prompt_tokens": 56,
         "completion_tokens": 10,
@@ -401,37 +420,37 @@ async def test_a_run_with_an_unreadable_usage_block_still_answers_with_estimated
     assert response.usage.prompt_tokens > 0
 
 
-class _LoggedSpend(CustomLogger):
+class _LoggedOutcomes(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
-        self.rows: queue.Queue[tuple[object, object, object]] = queue.Queue()
+        self.outcomes: queue.Queue[tuple[object, ...]] = queue.Queue()
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
         logged: Final = kwargs["standard_logging_object"]
-        self.rows.put((logged["prompt_tokens"], logged["completion_tokens"], logged["response_cost"]))
+        self.outcomes.put(("success", logged["prompt_tokens"], logged["completion_tokens"], logged["response_cost"]))
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.outcomes.put(("failure",))
 
 
-@pytest.mark.asyncio
-async def test_a_streamed_run_logs_its_usage_and_cost(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
-) -> None:
-    logged: Final = _LoggedSpend()
-    monkeypatch.setattr(litellm, "callbacks", [logged])
+def _stream_of_run(final_event: str, final_run: Mapping[str, object]) -> str:
     run: Final = {"id": "run_stream", "object": "thread.run", "thread_id": "thread_stream", "assistant_id": AGENT_ID}
-    stream_body: Final = "".join(
+    return "".join(
         (
             _sse("thread.created", {"id": "thread_stream", "object": "thread", "created_at": 1767225600}),
             _sse("thread.run.created", {**run, "status": "queued", "model": "gpt-4.1", "usage": None}),
             _sse("thread.message.delta", _message_delta("2 + 2 = 4")),
-            _sse("thread.run.completed", {**run, "status": "completed", "model": "gpt-4.1", "usage": _run_usage(0)}),
+            _sse(final_event, {**run, "model": "gpt-4.1", **final_run}),
             _sse("done", "[DONE]"),
         )
     )
+
+
+async def _stream_classic_agent(respx_mock: respx.MockRouter, stream_body: str) -> CustomStreamWrapper:
     _ = respx_mock.post(f"{API_BASE}/threads/runs").respond(
         200, text=stream_body, headers={"content-type": "text/event-stream"}
     )
-
-    response: Final = await litellm.acompletion(
+    return await litellm.acompletion(
         model=f"azure_ai/agents/{AGENT_ID}",
         messages=[{"role": "user", "content": "What is 2+2?"}],
         api_base=API_BASE,
@@ -439,7 +458,59 @@ async def test_a_streamed_run_logs_its_usage_and_cost(
         stream=True,
         stream_options={"include_usage": True},
     )
+
+
+@pytest.mark.parametrize("final_event", ["thread.run.completed", "thread.run.incomplete"])
+@pytest.mark.asyncio
+async def test_a_streamed_run_logs_its_usage_and_cost(
+    final_event: str, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    status: Final = final_event.removeprefix("thread.run.")
+
+    response: Final = await _stream_classic_agent(
+        respx_mock, _stream_of_run(final_event, {"status": status, "usage": _run_usage(0)})
+    )
     chunks: Final = [chunk async for chunk in response]
 
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices) == "2 + 2 = 4"
     assert (chunks[-1].usage.prompt_tokens, chunks[-1].usage.completion_tokens) == (56, 10)
-    assert await asyncio.to_thread(logged.rows.get, timeout=10) == pytest.approx((56, 10, _gpt_41_deployment_cost(0)))
+    assert await asyncio.to_thread(logged.outcomes.get, timeout=10) == pytest.approx(
+        ("success", 56, 10, _gpt_41_deployment_cost(0))
+    )
+
+
+_SERVER_ERROR: Final = {"code": "server_error", "message": "Sorry, something went wrong."}
+
+
+@pytest.mark.parametrize(
+    ("status", "last_error", "reason"),
+    [
+        ("failed", _SERVER_ERROR, "Sorry, something went wrong."),
+        ("cancelled", None, "Unknown error"),
+        ("expired", None, "Unknown error"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_streamed_run_that_ends_without_completing_raises_and_logs_a_failure(
+    status: str,
+    last_error: Mapping[str, object] | None,
+    reason: str,
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+) -> None:
+    logged: Final = _LoggedOutcomes()
+    monkeypatch.setattr(litellm, "callbacks", [logged])
+    ended: Final = {
+        "status": status,
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        "last_error": last_error,
+    }
+
+    response: Final = await _stream_classic_agent(respx_mock, _stream_of_run(f"thread.run.{status}", ended))
+    with pytest.raises(openai.APIError) as raised:
+        _ = [chunk async for chunk in response]
+
+    assert f"Run {status}: {reason}" in raised.value.message
+    assert await asyncio.to_thread(logged.outcomes.get, timeout=10) == ("failure",)
