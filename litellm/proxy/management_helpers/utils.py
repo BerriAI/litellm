@@ -870,6 +870,7 @@ _CREDENTIAL_FIELDS: Final = frozenset(
         "refresh_token",
         "private_key",
         "service_account_key",
+        "mcp_auth_profiles",
     }
 )
 
@@ -878,18 +879,19 @@ class _ObjectItems(Protocol):
     def __iter__(self) -> Iterator[object]: ...
 
 
-def _without_credential_fields(value: object, depth: int = 0) -> object:
+def _without_credential_fields(value: object, depth: int = 0, only: AbstractSet[str] | None = None) -> object:
     plain: Final[object] = dict(value) if isinstance(value, BaseModel) else value
     mapping: Final = _object_mapping(plain)
     within_bound: Final = depth < DEFAULT_MAX_RECURSE_DEPTH
     if mapping is not None:
+        hidden: Final = only or _CREDENTIAL_FIELDS
         return (
-            {k: _without_credential_fields(v, depth + 1) for k, v in mapping.items() if k not in _CREDENTIAL_FIELDS}
+            {k: _without_credential_fields(v, depth + 1, only) for k, v in mapping.items() if k not in hidden}
             if within_bound
             else None
         )
     if not isinstance(value, (str, bytes)) and has_attributes(value, _ObjectItems, "__iter__", "index", "count"):
-        return [_without_credential_fields(item, depth + 1) for item in value] if within_bound else None
+        return [_without_credential_fields(item, depth + 1, only) for item in value] if within_bound else None
     return value
 
 
@@ -968,7 +970,7 @@ async def _emit_management_endpoint_otel_span(
 
     logging_payload: Final = ManagementEndpointLoggingPayload(
         route=route,
-        request_data=request_body,
+        request_data={k: _without_credential_fields(v, only={"mcp_auth_profiles"}) for k, v in request_body.items()},
         response=_response,
         start_time=start_time,
         end_time=end_time,

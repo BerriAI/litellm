@@ -201,6 +201,7 @@ from litellm.proxy.management_helpers.holder_permissions import (
     plan_permission_edit,
     save_permission_edit,
     show_accounts,
+    show_saved_accounts,
 )
 from litellm.proxy.management_helpers.key_settings_audit import with_settings_updated_at
 from litellm.proxy.management_helpers.managed_resource_owner_sync import repoint_key_owned_managed_resources
@@ -291,6 +292,7 @@ from litellm.types.proxy.management_endpoints.key_management_endpoints import (
     BulkGenerateTeamKeysRequest,
     BulkGenerateTeamKeysResponse,
     BulkUpdateKeyRequest,
+    BulkUpdateKeyRequestItem,
     BulkUpdateKeyResponse,
     BulkUpdateTeamKeysRequest,
     CustomKeyPolicyRequest,
@@ -300,6 +302,7 @@ from litellm.types.proxy.management_endpoints.key_management_endpoints import (
     SkippedTeamKeyMember,
     SuccessfulKeyUpdate,
 )
+from litellm.types.proxy.management_endpoints.request_base import with_sent_permission
 from litellm.types.proxy.management_endpoints.ui_sso import LiteLLM_UpperboundKeyGenerateParams
 from litellm.types.router import Deployment
 from litellm.types.utils import (
@@ -687,7 +690,7 @@ def _regenerate_request_as_update_request(key: str, data: RegenerateKeyRequest) 
     )
     if not changed_fields:
         return None
-    return UpdateKeyRequest.model_validate(MappingProxyType({"key": key, **changed_fields}))
+    return UpdateKeyRequest.model_validate(with_sent_permission({"key": key, **changed_fields}, data.object_permission))
 
 
 class _LegacyDumpable(Protocol):
@@ -3495,6 +3498,9 @@ async def _update_key_row_in_transaction(
                 include=include_object_permission,
             )
         )
+        # Without accounts, a key that is gone is answered as a success with no fields.
+        if updated_row is None and permission is not None and permission.names_accounts:
+            raise HTTPException(status_code=404, detail={"error": "Key not found. It may have just been rotated."})
     updated_data: Final[Mapping[str, object]] = (
         updated_row.model_dump() if updated_row is not None else MappingProxyType({})
     )
@@ -3822,7 +3828,9 @@ async def prepare_key_update_data(
 
 async def _plan_key_permission_edit(
     object_permission_data: object,
+    data: UpdateKeyRequest | RegenerateKeyRequest | None,
     existing_key_row: LiteLLM_VerificationToken,
+    caller: UserAPIKeyAuth,
     prisma_client: PrismaClient,
 ) -> PermissionEdit | None:
     if object_permission_data is None:
@@ -3838,8 +3846,10 @@ async def _plan_key_permission_edit(
     )
     return await plan_permission_edit(
         prisma_client,
+        caller,
         PermissionHolder("key", existing_key_row.token, existing_key_row.object_permission_id),
         permission_data,
+        None if data is None else data.object_permission,
     )
 
 
@@ -4049,7 +4059,11 @@ async def _process_single_key_update(
         )
 
     permission: Final = await _plan_key_permission_edit(
-        non_default_values.get("object_permission"), existing_key_row, prisma_client
+        non_default_values.get("object_permission"),
+        update_key_request,
+        existing_key_row,
+        user_api_key_dict,
+        prisma_client,
     )
     key_update_values: Final[Mapping[str, object]] = MappingProxyType(
         {field: value for field, value in non_default_values.items() if field != "object_permission"}
@@ -4122,7 +4136,10 @@ async def _process_single_key_update(
 
     updated_key_info.pop("token", None)
 
-    return updated_key_info
+    updated: Final = cast("Mapping[str, object]", updated_key_info)  # cast-ok: the dumped key row
+    return dict(
+        await show_saved_accounts(prisma_client, user_api_key_dict, update_key_request.object_permission, updated)
+    )
 
 
 async def _validate_mcp_servers_for_key_update(
@@ -4656,7 +4673,8 @@ async def _validate_update_key_data(
             is_proxy_admin=_is_proxy_admin,
         )
         if normalized_object_permission is not None:
-            data.object_permission = LiteLLM_ObjectPermissionBase(**normalized_object_permission)
+            # A copy, not a rebuild from the dict, keeps the account map the request sent.
+            data.object_permission = data.object_permission.model_copy(update=normalized_object_permission)
 
 
 FLEET_KEY_PAGE_SIZE: Final = 500
@@ -4959,7 +4977,7 @@ async def update_key_fn(
             "Mapping[str, object]", non_default_values
         )
         permission: Final = await _plan_key_permission_edit(
-            update_fields.get("object_permission"), existing_key_row, prisma_client
+            update_fields.get("object_permission"), data, existing_key_row, user_api_key_dict, prisma_client
         )
         key_update_values: Final = MappingProxyType(
             {field: value for field, value in update_fields.items() if field != "object_permission"}
@@ -5076,7 +5094,10 @@ async def update_key_fn(
 
         if response is None:
             raise ValueError("Failed to update key got response = None")
-        return {"key": key, **response["data"]}
+        return {
+            "key": key,
+            **await show_saved_accounts(prisma_client, user_api_key_dict, data.object_permission, response["data"]),
+        }
         # update based on remaining passed in values
     except Exception as e:
         if fleet_key_id is not None:
@@ -5087,6 +5108,12 @@ async def update_key_fn(
         if isinstance(e, ProxyException):
             raise
         raise proxy_exception_for(e, default_status_code=status.HTTP_400_BAD_REQUEST) from e
+
+
+def _bulk_item_request(item: BulkUpdateKeyRequestItem) -> UpdateKeyRequest:
+    return UpdateKeyRequest.model_validate(
+        with_sent_permission(item.model_dump(exclude_unset=True), item.object_permission)
+    )
 
 
 @router.post(
@@ -5193,7 +5220,7 @@ async def bulk_update_keys(
     for key_update_item in data.keys:
         try:
             updated_key_info = await _process_single_key_update(
-                update_key_request=UpdateKeyRequest.model_validate(key_update_item.model_dump(exclude_unset=True)),
+                update_key_request=_bulk_item_request(key_update_item),
                 user_api_key_dict=user_api_key_dict,
                 litellm_changed_by=litellm_changed_by,
                 prisma_client=prisma_client,
@@ -7442,7 +7469,7 @@ async def _execute_virtual_key_regeneration(
         ),
     )
     permission: Final = await _plan_key_permission_edit(
-        non_default_values.get("object_permission"), key_in_db, prisma_client
+        non_default_values.get("object_permission"), data, key_in_db, user_api_key_dict, prisma_client
     )
     key_update_values: Final = MappingProxyType(
         {field: value for field, value in non_default_values.items() if field != "object_permission"}
@@ -7829,8 +7856,8 @@ async def regenerate_key_fn(
                 prisma_client=prisma_client,
                 is_proxy_admin=_regen_is_proxy_admin,
             )
-            if normalized_object_permission is not None:
-                data.object_permission = LiteLLM_ObjectPermissionBase(**normalized_object_permission)
+            if normalized_object_permission is not None and data.object_permission is not None:
+                data.object_permission = data.object_permission.model_copy(update=normalized_object_permission)
                 _regen_object_permission_dict = normalized_object_permission
             await validate_key_search_tools_against_team(
                 object_permission=_regen_object_permission_dict,
