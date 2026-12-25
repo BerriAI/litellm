@@ -288,6 +288,50 @@ async def test_a_per_call_query_price_replaces_the_catalog_price(
     await GLOBAL_LOGGING_WORKER.clear_queue()
 
 
+_PROXIED_PAYLOAD: Final = {
+    "model": "decision",
+    "answers": [{"type": "predicate", "name": "available", "probability": 0.9}],
+    "usage": {"input_tokens": 4212, "output_tokens": 0, "total_tokens": 4212},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_router", [False, True])
+async def test_a_per_call_query_price_beats_the_cost_a_litellm_proxy_reports(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, through_router: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    catalog_price: Final = litellm.model_cost["parallel_ai/decision"]["input_cost_per_query"]
+    respx_mock.post("https://proxy.example/v1/decisions").respond(
+        json=_PROXIED_PAYLOAD, headers={"x-litellm-response-cost": str(catalog_price)}
+    )
+    price: Final = 25 * catalog_price
+    connection: Final = {"api_base": "https://proxy.example/v1", "api_key": "proxy-key"}
+    request: Final = {
+        "input": "Example",
+        "questions": [{"type": "predicate", "name": "available", "instructions": "Available?"}],
+        "input_cost_per_query": price,
+    }
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "proxied-webjev",
+                "litellm_params": {"model": "litellm_proxy/parallel_ai/decision", **connection},
+            }
+        ]
+    )
+
+    response: Final = (
+        await router.adecisions(model="proxied-webjev", **request)
+        if through_router
+        else await litellm.adecisions(model="litellm_proxy/parallel_ai/decision", **connection, **request)
+    )
+
+    assert response._hidden_params["response_cost"] == pytest.approx(price)
+    await GLOBAL_LOGGING_WORKER.clear_queue()
+
+
 @pytest.mark.asyncio
 async def test_query_price_on_another_provider_leaves_its_token_billing_alone(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch

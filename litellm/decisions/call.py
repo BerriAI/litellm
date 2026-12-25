@@ -91,6 +91,7 @@ from litellm.types.llms.openai import ChatCompletionUserMessage
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import (
     LlmProviders,
+    ModelInfo,
     ProviderSpecificHeader,
     is_decisions_model_mode,
     normalize_legacy_decisions_mode,
@@ -1143,6 +1144,7 @@ def prepare_call(
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     served_location: Final = provider_config.served_location(canonical_model, kwargs)
     if isinstance(logging_obj, LiteLLMLoggingObj):
+        per_call_pricing: Final = per_call_model_info(canonical_model, provider, kwargs, "decisions")
         logging_obj.update_from_kwargs(
             kwargs=dict(kwargs),
             model=canonical_model,
@@ -1150,15 +1152,13 @@ def prepare_call(
                 "litellm_call_id": kwargs.get("litellm_call_id"),
                 "api_base": provider_config.get_complete_url(resolved_api_base, canonical_model),
                 "input_cost_per_query": (
-                    kwargs.get("input_cost_per_query") if provider in QUERY_PRICED_DECISIONS_PROVIDERS else None
+                    kwargs.get("input_cost_per_query") if _bills_per_query(provider, per_call_pricing) else None
                 ),
                 **({"vertex_location": served_location} if served_location is not None else {}),
             },
             custom_llm_provider=provider,
         )
-        logging_obj.set_per_call_pricing(
-            per_call_model_info(canonical_model, provider, kwargs, "decisions"), request_set_prices(kwargs)
-        )
+        logging_obj.set_per_call_pricing(per_call_pricing, request_set_prices(kwargs))
     return DecisionsCall(
         model=canonical_model,
         requested_model=model,
@@ -1173,6 +1173,12 @@ def prepare_call(
         timeout=timeout,
         litellm_params=kwargs,
         caller_questions=caller_ir_request.questions,
+    )
+
+
+def _bills_per_query(provider: str, per_call_pricing: ModelInfo | None) -> bool:
+    return provider in QUERY_PRICED_DECISIONS_PROVIDERS or (
+        per_call_pricing is not None and per_call_pricing.get("litellm_provider") in QUERY_PRICED_DECISIONS_PROVIDERS
     )
 
 
