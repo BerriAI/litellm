@@ -102,12 +102,14 @@ def default_image_cost_calculator(
     if type(image_count) is not int or min(image_count, height, width) < 0:
         return 0.0
     provider: Final = custom_llm_provider or ""
-    return (
-        rust_image_cost(
-            matched_model or "",
-            provider,
-            {"images": image_count, "size": {"height": height, "width": width}, "first_listed_unit": True},
-            {"litellm_provider": provider, **prices},
-        )
-        or 0.0
+    rust_cost: Final = rust_image_cost(
+        matched_model or "",
+        provider,
+        {"images": image_count, "size": {"height": height, "width": width}, "first_listed_unit": True},
+        {"litellm_provider": provider, **prices},
     )
+    if rust_cost is not None:
+        return rust_cost
+    # Rust declines a size its unsigned 64-bit fields cannot hold, and the provider may still have made the image
+    unit, price = next(iter(prices.items()))
+    return price * (height * width * image_count if unit == "input_cost_per_pixel" else image_count)
