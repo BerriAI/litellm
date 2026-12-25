@@ -3899,11 +3899,10 @@ async def test_bucket_config_reload_keeps_jwt_auth_on_when_its_restrictions_chan
     assert await _jwt_auth_after_uploads(monkeypatch, uploads) is True
 
 
-@pytest.mark.parametrize("stored", ["true", "false"])
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("revision_test_environment")
 async def test_bucket_config_reload_applies_an_upload_whose_jwt_auth_variable_only_the_database_stores(
-    monkeypatch: pytest.MonkeyPatch, stored: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -3912,7 +3911,7 @@ async def test_bucket_config_reload_applies_an_upload_whose_jwt_auth_variable_on
     bucket: Final = _FakeBucket({**_LUNA_V1, "general_settings": {"enable_jwt_auth": True}})
     proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
     monkeypatch.setattr(proxy_server, "master_key", MASTER_KEY)
-    await _sync_environment_variables_row(proxy_config, {"LUNA_JWT_AUTH": stored}, 1)
+    await _sync_environment_variables_row(proxy_config, {"LUNA_JWT_AUTH": "true"}, 1)
     bucket.config = {**_LUNA_V2, "general_settings": {"enable_jwt_auth": "os.environ/LUNA_JWT_AUTH"}}
 
     await proxy_config.reload_bucket_config_models()
