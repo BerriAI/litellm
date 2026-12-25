@@ -43072,6 +43072,7 @@
         "supports_vision": true
     },
     "gemini/lyria-3-clip-preview": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 131072,
@@ -43096,6 +43097,7 @@
         "supports_web_search": false
     },
     "gemini/lyria-3-pro-preview": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 131072,
@@ -91459,6 +91461,7 @@
         ]
     },
     "gemini/lyria-3.5-clip-preview": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 131072,
@@ -91483,6 +91486,7 @@
         "supports_web_search": false
     },
     "gemini/lyria-3.5-pro-preview": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 131072,
@@ -91507,6 +91511,7 @@
         "output_cost_per_image": 0.08
     },
     "gemini/lyria-3.5": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 131072,
@@ -91533,6 +91538,7 @@
     "gemini/lyria-realtime-exp": {
         "deprecation_date": "2026-12-15",
         "deprecation_source": "https://ai.google.dev/gemini-api/docs/deprecations",
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0,
         "litellm_provider": "gemini",
         "max_input_tokens": 1048576,
@@ -154340,6 +154346,7 @@
         "supports_vision": true
     },
     "gemini/lyria-4": {
+        "gemini_supports_text_only_output": false,
         "input_cost_per_token": 0.0,
         "litellm_provider": "gemini",
         "max_input_tokens": 1048576,

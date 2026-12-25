@@ -1344,6 +1344,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_pdf_input": {"type": "boolean"},
             "gemini_supports_global_media_resolution": {"type": "boolean"},
             "gemini_supports_media_resolution": {"type": "boolean"},
+            "gemini_supports_text_only_output": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
             "gemini_supports_function_call_id": {"type": "boolean"},

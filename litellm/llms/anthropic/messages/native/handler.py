@@ -34,7 +34,7 @@ from litellm.integrations.custom_logger_v2.legacy import (
 from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.integrations.custom_logger_v2.outcomes import Patch
 from litellm.litellm_core_utils.bridged_audio_output import (
-    AudioOnlyModel,
+    AudioOutputModel,
     AudioRequested,
     bridged_audio_output_request,
     raise_audio_output_refusal,
@@ -1033,7 +1033,7 @@ def anthropic_messages_handler(
             return responses_result if emulation is None else emulation.restored(responses_result)
 
         chat_kwargs: Final = bridged_audio_output_request(kwargs, model, custom_llm_provider)
-        if isinstance(chat_kwargs, AudioOnlyModel | AudioRequested):
+        if isinstance(chat_kwargs, AudioOutputModel | AudioRequested):
             raise_audio_output_refusal(chat_kwargs, "/v1/messages")
         # The in-gateway context_management polyfill runs inside
         # ``async_anthropic_messages_handler`` so it can ``await`` the

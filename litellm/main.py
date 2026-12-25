@@ -99,7 +99,7 @@ from litellm.litellm_core_utils.audio_utils.utils import (
     get_audio_file_for_health_check,
 )
 from litellm.litellm_core_utils.bridged_audio_output import (
-    AudioOnlyModel,
+    AudioOutputModel,
     AudioRequested,
     bridged_audio_output_request,
     raise_audio_output_refusal,
@@ -7644,7 +7644,7 @@ def text_completion(
         raise ValueError("model is not set. Set either via 'model' or 'engine' param.")
     kwargs["text_completion"] = True
     completion_kwargs: Final = bridged_audio_output_request(kwargs, _model, custom_llm_provider)
-    if isinstance(completion_kwargs, AudioOnlyModel | AudioRequested):
+    if isinstance(completion_kwargs, AudioOutputModel | AudioRequested):
         raise_audio_output_refusal(completion_kwargs, "/v1/completions")
     response = completion(
         model=model,

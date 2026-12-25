@@ -216,6 +216,11 @@ def vertex_ai_keeps_speaker_labels_with_custom_vocabulary(model: str) -> bool:
     )
 
 
+def gemini_supports_text_only_output(model: str, custom_llm_provider: str | None) -> bool:
+    flag: Final = _gemini_catalog_flag(model, "gemini_supports_text_only_output", custom_llm_provider)
+    return not is_gemini_tts_model(model) if flag is None else flag
+
+
 def gemini_takes_speech_metadata(model: str, custom_llm_provider: str | None, drop_params: bool) -> bool:
     flag: Final = _gemini_catalog_flag(model, "supports_speech_metadata", custom_llm_provider)
     return is_gemini_tts_model(model) and not drop_params if flag is None else flag

@@ -13,6 +13,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 import litellm
+from litellm.cost.chat.providers.gemini import cost_per_generated_song
 from litellm.cost.entry import completion_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
@@ -24,8 +25,12 @@ from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.proxy.common_utils.token_count_settings import resolve_token_count_settings
 from litellm.types.utils import (
     CacheCreationTokenDetails,
+    ChatCompletionAudioResponse,
+    Choices,
     CompletionTokensDetailsWrapper,
     LlmProviders,
+    Message,
+    ModelResponse,
     PromptTokensDetailsWrapper,
     SearchFreeRequests,
     Usage,
@@ -467,6 +472,30 @@ def test_google_early_access_guard_flags_only_google_eap_ids() -> None:
         "gemini/gemini-4-example-eap",
         "vertex_ai/gemini-4-example-eap@001",
     ]
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+def test_every_gemini_row_billed_per_song_says_it_cannot_answer_in_text_alone(path: Path) -> None:
+    prices: Final[CostMap] = json.loads(path.read_text())
+    one_song: Final = ModelResponse(
+        choices=[
+            Choices(
+                message=Message(
+                    content="La la la", audio=ChatCompletionAudioResponse(data="", expires_at=0, transcript="")
+                )
+            )
+        ]
+    )
+    billed_per_song: Final = tuple(
+        key
+        for key, row in prices.items()
+        if row.get("litellm_provider") == "gemini" and cost_per_generated_song(one_song, row) > 0
+    )
+
+    assert billed_per_song, f"No Gemini row in {path.name} is billed per generated song"
+    assert {key: prices[key].get("gemini_supports_text_only_output") for key in billed_per_song} == dict.fromkeys(
+        billed_per_song, False
+    ), "A row billed per song must set gemini_supports_text_only_output to false, or a bridge drops the billed song"
 
 
 def test_github_copilot_backup_rows_match_the_main_catalog() -> None:

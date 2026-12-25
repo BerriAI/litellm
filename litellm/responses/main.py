@@ -42,7 +42,7 @@ from litellm.litellm_core_utils.allowed_tools_tool_choice import (
 )
 from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.bridged_audio_output import (
-    AudioOnlyModel,
+    AudioOutputModel,
     AudioRequested,
     bridged_audio_output_request,
     raise_audio_output_refusal,
@@ -887,7 +887,7 @@ def _chat_completions_bridge_kwargs(
     if isinstance(bridge_kwargs, _UntranslatableResponsesFields):
         _raise_untranslatable_responses_fields(bridge_kwargs, model, custom_llm_provider)
     chat_kwargs: Final = bridged_audio_output_request({**bridge_kwargs, **prompt_kwargs}, model, custom_llm_provider)
-    if isinstance(chat_kwargs, AudioOnlyModel | AudioRequested):
+    if isinstance(chat_kwargs, AudioOutputModel | AudioRequested):
         raise_audio_output_refusal(chat_kwargs, "/v1/responses")
     return chat_kwargs
 

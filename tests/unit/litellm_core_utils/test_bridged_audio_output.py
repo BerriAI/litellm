@@ -19,6 +19,8 @@ TTS_MODEL: Final = "gemini/gemini-3.8-flash-tts"
 TTS_MODELS: Final = (TTS_MODEL, "vertex_ai/gemini-3.8-flash-tts", "vertex_ai_beta/gemini-3.8-flash-tts")
 TTS_NAMED_GATEWAY_MODEL: Final = "custom_openai/gemini-3.8-flash-tts"
 SINGER_MODEL: Final = "gemini/litellm-test-singer"
+SONGWRITER_MODEL: Final = "gemini/litellm-test-songwriter"
+TEXT_CAPABLE_TTS_MODEL: Final = "gemini/gemini-litellm-test-tts-chat"
 VOICE_MODEL: Final = "custom_openai/litellm-test-voice"
 UNLISTED_MODEL: Final = "custom_openai/litellm-test-unlisted"
 SPOKEN_REPLY: Final = {
@@ -102,6 +104,18 @@ def _providers_over_httpx(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     litellm.register_model(
         {
             SINGER_MODEL: {"litellm_provider": "gemini", "mode": "chat", "supported_output_modalities": ["audio"]},
+            SONGWRITER_MODEL: {
+                "litellm_provider": "gemini",
+                "mode": "chat",
+                "supported_output_modalities": ["audio", "text"],
+                "gemini_supports_text_only_output": False,
+            },
+            TEXT_CAPABLE_TTS_MODEL: {
+                "litellm_provider": "gemini",
+                "mode": "chat",
+                "supported_output_modalities": ["text", "audio"],
+                "gemini_supports_text_only_output": True,
+            },
             VOICE_MODEL: {
                 "litellm_provider": "custom_openai",
                 "mode": "chat",
@@ -125,17 +139,20 @@ def _sent_body(route: respx.Route) -> dict[str, object]:
 
 @pytest.mark.respx(assert_all_called=False)
 @pytest.mark.parametrize(("bridge", "endpoint"), BRIDGES)
-@pytest.mark.parametrize("tts_model", TTS_MODELS)
-async def test_tts_model_is_refused_before_any_upstream_call(
-    respx_mock: respx.MockRouter, bridge: Bridge, endpoint: str, tts_model: str
+@pytest.mark.parametrize("audio_model", (*TTS_MODELS, SONGWRITER_MODEL))
+@pytest.mark.parametrize("drop_params", [True, False], ids=["drop_params", "no-drop_params"])
+async def test_model_that_always_returns_audio_is_refused_before_any_upstream_call(
+    respx_mock: respx.MockRouter, bridge: Bridge, endpoint: str, audio_model: str, drop_params: bool
 ) -> None:
     upstream: Final = respx_mock.post().mock(return_value=httpx.Response(200, json=SPOKEN_REPLY))
 
     with pytest.raises(litellm.UnsupportedParamsError) as refusal:
-        await bridge(tts_model, drop_params=True)
+        await bridge(audio_model, drop_params=drop_params)
 
     assert refusal.value.status_code == 400
-    assert f"{tts_model} returns audio, which {endpoint} cannot carry. Call /v1/chat/completions" in str(refusal.value)
+    assert f"{audio_model} returns audio, which {endpoint} cannot carry. Call /v1/chat/completions" in str(
+        refusal.value
+    )
     assert upstream.call_count == 0
 
 
@@ -160,6 +177,19 @@ async def test_model_listed_with_only_audio_output_still_reaches_upstream(
     upstream: Final = _upstream(respx_mock, GEMINI_API, SUNG_REPLY)
 
     reply: Final = await bridge(SINGER_MODEL)
+
+    assert upstream.call_count == 1
+    assert "La la la" in str(reply)
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("bridge", SURFACES)
+async def test_tts_named_model_whose_row_allows_text_only_answers_reaches_upstream(
+    respx_mock: respx.MockRouter, bridge: Bridge
+) -> None:
+    upstream: Final = _upstream(respx_mock, GEMINI_API, SUNG_REPLY)
+
+    reply: Final = await bridge(TEXT_CAPABLE_TTS_MODEL)
 
     assert upstream.call_count == 1
     assert "La la la" in str(reply)
@@ -266,11 +296,17 @@ async def test_text_request_passes_through(respx_mock: respx.MockRouter, bridge:
 
 
 @pytest.mark.respx(assert_all_called=True)
-async def test_chat_completions_still_returns_audio_from_tts_model(respx_mock: respx.MockRouter) -> None:
-    upstream: Final = _upstream(respx_mock, GEMINI_API, SPOKEN_REPLY)
+@pytest.mark.parametrize(
+    ("audio_model", "audio_reply"),
+    [pytest.param(TTS_MODEL, SPOKEN_REPLY, id="tts"), pytest.param(SONGWRITER_MODEL, SUNG_REPLY, id="song")],
+)
+async def test_chat_completions_still_returns_audio_from_a_model_that_always_returns_audio(
+    respx_mock: respx.MockRouter, audio_model: str, audio_reply: dict[str, object]
+) -> None:
+    upstream: Final = _upstream(respx_mock, GEMINI_API, audio_reply)
 
     response: Final = await litellm.acompletion(
-        model=TTS_MODEL, messages=[{"role": "user", "content": "Say hello"}], api_key="test-key"
+        model=audio_model, messages=[{"role": "user", "content": "Say hello"}], api_key="test-key"
     )
 
     assert upstream.call_count == 1
