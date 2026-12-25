@@ -11,15 +11,10 @@ from typing_extensions import ReadOnly, TypedDict
 MCP_CALL_TYPES_SQL: Final = "('call_mcp_tool', 'list_mcp_tools')"
 AGENT_CALL_TYPE_SQL: Final = "'asend_message'"
 SESSION_KEY_EXPR: Final = "COALESCE(NULLIF(session_id, ''), request_id)"
-_AGENT_THEN_NON_MCP_ORDER_SQL: Final = (
+SESSION_REPRESENTATIVE_ORDER_SQL: Final = (
     f"(call_type = {AGENT_CALL_TYPE_SQL}) DESC, "
     f'CASE WHEN call_type = {AGENT_CALL_TYPE_SQL} THEN "endTime" END DESC NULLS LAST, '
-    f"call_type IN {MCP_CALL_TYPES_SQL}"
-)
-SESSION_REPRESENTATIVE_ORDER_SQL: Final = f'{_AGENT_THEN_NON_MCP_ORDER_SQL}, "startTime" DESC, request_id'
-CALLER_FIRST_SESSION_REPRESENTATIVE_ORDER_SQL: Final = (
-    f"{_AGENT_THEN_NON_MCP_ORDER_SQL}, COALESCE(metadata->>'internal_call_origin', '') <> '', "
-    '"startTime" DESC, request_id'
+    f'call_type IN {MCP_CALL_TYPES_SQL}, "startTime" DESC, request_id'
 )
 
 

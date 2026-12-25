@@ -275,7 +275,6 @@ class _Call:
     call_type: str
     status: str | None
     second: int
-    internal_call_origin: str | None = None
 
 
 def _calls(calls: tuple[_Call, ...]) -> tuple[sql.SQL, tuple[object, ...]]:
@@ -287,15 +286,14 @@ def _calls(calls: tuple[_Call, ...]) -> tuple[sql.SQL, tuple[object, ...]]:
             "session_id": call.session,
             "status": call.status,
             "start_time": (_COPY_START + timedelta(seconds=call.second)).replace(tzinfo=None).isoformat(),
-            "metadata": {"internal_call_origin": call.internal_call_origin},
         }
         for call in calls
     )
     return sql.SQL(
-        'INSERT INTO {table} (request_id, call_type, api_key, "startTime", "endTime", session_id, status, metadata) '
-        "SELECT request_id, call_type, 'key-1', start_time, start_time + INTERVAL '1 second', session_id, status, "
-        "metadata FROM jsonb_to_recordset(%s::jsonb) AS calls(request_id text, call_type text, session_id text, "
-        "status text, start_time timestamp, metadata jsonb)"
+        'INSERT INTO {table} (request_id, call_type, api_key, "startTime", "endTime", session_id, status) '
+        "SELECT request_id, call_type, 'key-1', start_time, start_time + INTERVAL '1 second', session_id, status "
+        "FROM jsonb_to_recordset(%s::jsonb) AS calls(request_id text, call_type text, session_id text, status text, "
+        "start_time timestamp)"
     ), (json.dumps(seeded),)
 
 
@@ -500,23 +498,3 @@ async def test_a_status_filter_keeps_sessions_whose_representative_call_has_that
         )
         assert tuple(session.key for session in session_page.sessions) == expected
         assert (session_page.total, session_page.total_is_capped) == (len(expected), False)
-
-
-_SUB_CALL_AFTER_THE_TURN_CALLS: Final = (
-    _Call("tool-turn", "anthropic_messages", "success", 10),
-    _Call("tool-turn", "acompletion", "failure", 20, internal_call_origin="safeguards_classifier"),
-    _Call("compacted-turn", "anthropic_messages", "failure", 30),
-    _Call("compacted-turn", "acompletion", "success", 40, internal_call_origin="context_management_summary"),
-)
-
-
-async def test_a_sessions_headline_is_the_callers_call_when_a_sub_call_the_proxy_made_for_it_ran_later() -> None:
-    async with _spend_logs_copy(*_calls(_SUB_CALL_AFTER_THE_TURN_CALLS)) as database:
-        representatives: Final = await _fetch_session_representatives(
-            prisma_client=_ExplainedPrisma(_ExplainedReads(database)),  # pyright: ignore[reportArgumentType]  # only .read_db is used
-            where_clause=_COPY_WINDOW,
-            sql_params=_COPY_WINDOW_PARAMS,
-            next_param_index=len(_COPY_WINDOW_PARAMS) + 1,
-            session_keys=(("tool-turn", "key-1"), ("compacted-turn", "key-1")),
-        )
-        assert tuple(row["request_id"] for row in representatives) == ("tool-turn-10", "compacted-turn-30")
