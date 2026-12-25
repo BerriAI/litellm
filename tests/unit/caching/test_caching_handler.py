@@ -47,6 +47,7 @@ from litellm.types.utils import (
 from litellm.types.llms.openai import ResponsesAPIResponse
 from collections import Counter, OrderedDict, UserDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from itertools import chain
 from datetime import timedelta, datetime
 from typing import Final, cast
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
@@ -4612,12 +4613,11 @@ def _replayed_logprob_tokens(cached_reply: dict[str, object]) -> list[str]:
         model="gpt-4o-mini",
         stored_model_prefix=None,
     )
-    return [
-        entry.token
-        for chunk in stream
-        for choice in chunk.choices
-        for entry in (getattr(getattr(choice, "logprobs", None), "content", None) or ())
-    ]
+    choices: Final = chain.from_iterable(chunk.choices for chunk in stream)
+    entries: Final = chain.from_iterable(
+        getattr(getattr(choice, "logprobs", None), "content", None) or () for choice in choices
+    )
+    return [entry.token for entry in entries]
 
 
 def test_cached_reply_replayed_as_a_stream_keeps_its_logprobs(monkeypatch: pytest.MonkeyPatch) -> None:
