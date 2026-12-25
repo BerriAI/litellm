@@ -93,13 +93,18 @@ def _map_function_tools(
     if not all(_has_object_schema(tool) for tool in function_tools):
         return _INVALID_TOOLS
 
-    from litellm.llms.vertex_ai.common_utils import gemini_row_flag, with_integer_enums_that_fit
+    from litellm.llms.vertex_ai.common_utils import (
+        gemini_constrained_declarations_view,
+        gemini_row_flag,
+        with_integer_enums_that_fit,
+    )
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
     chat_tools: Final = tuple(
         chat_tool for tool in function_tools for chat_tool in chat_completion_tools_for(tool)
     )  # comprehension-ok: flattens each tool's translation
     config: Final = VertexGeminiConfig()
+    budgeted_part: Final = gemini_constrained_declarations_view(None, sends_response_schema=False)
     try:
         mapped_tools: Final = with_integer_enums_that_fit(
             lambda send_integer_enums: config.map_function(
@@ -107,8 +112,10 @@ def _map_function_tools(
                 optional_params={},
                 send_integer_enums=send_integer_enums,
                 allow_parameters_json_schema=allow_parameters_json_schema,
+                budgeted_part=budgeted_part,
             ),
             gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
+            budgeted_part,
         )
     except (AttributeError, TypeError, ValueError):
         return _INVALID_TOOLS

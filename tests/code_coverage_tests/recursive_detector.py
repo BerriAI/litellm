@@ -65,6 +65,7 @@ IGNORE_FUNCTIONS = [
     "_without_credential_fields",  # DEFAULT_MAX_RECURSE_DEPTH bound, drops the containers past it from the span.
     "_without_nul",  # DEFAULT_MAX_RECURSE_DEPTH bound, deeper values reach CrowdStrike AIDR unchanged.
     "_pin_scalar_consts",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); leaves the subtree past the cap untouched.
+    "_without_integer_enums",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); leaves the subtree past the cap untouched.
     "_replace_boolean_subschemas",  # max depth set (DEFAULT_MAX_RECURSE_DEPTH); leaves the subtree past the cap untouched.
     "_collect_argument_paths",  # max depth set.
     "_split_text",  # max depth set.

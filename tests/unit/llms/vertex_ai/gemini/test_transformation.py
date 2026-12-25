@@ -525,12 +525,17 @@ def test_sync_transform_rejects_a_resolution_the_model_cannot_take_before_creati
             messages=[
                 {
                     "role": "system",
-                    "content": [{"type": "text", "text": "Long context " * 600, "cache_control": {"type": "ephemeral"}}],
+                    "content": [
+                        {"type": "text", "text": "Long context " * 600, "cache_control": {"type": "ephemeral"}}
+                    ],
                 },
                 {
                     "role": "user",
                     "content": [
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "high"}}
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,iVBORw0KGgo=", "detail": "high"},
+                        }
                     ],
                 },
             ],
@@ -1425,6 +1430,92 @@ def test_an_extra_body_function_calling_config_keeps_the_tool_choice_it_does_not
     )
 
     assert body["toolConfig"]["functionCallingConfig"] == expected
+
+
+_RECORD_SCHEMA_PAST_THE_ENUM_BUDGET: Final = {
+    "type": "object",
+    "properties": {"record_id": {"type": "integer", "enum": list(range(10**12, 10**12 + 200))}},
+    "required": ["record_id"],
+}
+_RECORD_PARAMETERS: Final[Mapping[str, Mapping[str, object]]] = {
+    "plain-parameters": _RECORD_SCHEMA_PAST_THE_ENUM_BUDGET,
+    "root-anyof-parameters-json-schema": {
+        "anyOf": [
+            _RECORD_SCHEMA_PAST_THE_ENUM_BUDGET,
+            {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]},
+        ]
+    },
+}
+_LEVEL_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "set_level",
+        "parameters": {"type": "object", "properties": {"level": {"type": "integer", "enum": [1, 2, 5]}}},
+    },
+}
+_ANSWER_SCHEMA_FORMAT: Final = {
+    "type": "json_schema",
+    "json_schema": {"name": "answer", "schema": {"type": "object", "properties": {"answer": {"type": "string"}}}},
+}
+
+
+@pytest.mark.parametrize(
+    ("map_params", "caller_calling", "kept"),
+    [
+        ({}, {"mode": "ANY"}, False),
+        ({}, {"mode": "any", "allowedFunctionNames": ["set_level"]}, True),
+        ({}, {"mode": "ANY", "allowed_function_names": ["open_record"]}, False),
+        ({}, {"mode": "AUTO"}, True),
+        ({}, {"streamFunctionCallArguments": True}, True),
+        ({"tool_choice": "none"}, {"mode": "AUTO"}, True),
+        ({"tool_choice": "none", "response_format": _ANSWER_SCHEMA_FORMAT}, {"mode": "AUTO"}, False),
+        (
+            {"tool_choice": "none", "response_format": _ANSWER_SCHEMA_FORMAT},
+            {"streamFunctionCallArguments": True},
+            True,
+        ),
+    ],
+    ids=[
+        "any",
+        "any-allowing-the-small-tool",
+        "any-allowing-the-large-tool",
+        "auto",
+        "no-mode",
+        "auto-over-none",
+        "auto-over-none-with-response-schema",
+        "no-mode-over-none-with-response-schema",
+    ],
+)
+@pytest.mark.parametrize("record_shape", list(_RECORD_PARAMETERS))
+def test_an_extra_body_tool_mode_drops_integer_enums_only_when_the_declarations_it_constrains_pass_the_enum_budget(
+    map_params: dict[str, object], caller_calling: dict[str, object], kept: bool, record_shape: str
+) -> None:
+    model: Final = "gemini-3.8-flash"
+    record_tool: Final = {
+        "type": "function",
+        "function": {"name": "open_record", "parameters": _RECORD_PARAMETERS[record_shape]},
+    }
+    params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={"tools": [record_tool, _LEVEL_TOOL], **map_params},
+        optional_params={},
+        model=model,
+        drop_params=False,
+    )
+
+    body: Final = transformation.transform_request_body(
+        messages=[{"role": "user", "content": "Open record 1000000000000"}],
+        model=model,
+        optional_params={**params, "extra_body": {"toolConfig": {"functionCallingConfig": caller_calling}}},
+        custom_llm_provider="vertex_ai",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    level_declaration: Final = body["tools"][0]["function_declarations"][1]
+    assert level_declaration["name"] == "set_level"
+    assert level_declaration["parameters"]["properties"]["level"] == (
+        {"type": "integer", "enum": ["1", "2", "5"]} if kept else {"type": "integer"}
+    )
 
 
 _GEMINI_ANSWER: Final = {

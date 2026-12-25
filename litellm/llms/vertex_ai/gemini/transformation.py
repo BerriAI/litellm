@@ -92,6 +92,7 @@ from litellm.types.utils import LlmProviders
 from ..common_utils import (
     SpeechMetadataRejected,
     check_text_in_content,
+    gemini_constrained_declarations_view,
     gemini_fetches_url_itself,
     gemini_rejects_part_media_resolution,
     gemini_row_flag,
@@ -106,6 +107,7 @@ from ..common_utils import (
     raise_speech_metadata_rejected,
     with_forced_bare_root_unions_on_parameters,
     with_integer_enums_that_fit,
+    without_integer_enums_in_parameters,
     youtube_video_mime_type,
 )
 from .long_decode import with_default_output_budget
@@ -1774,15 +1776,44 @@ def _with_settled_tool_fields(optional_params: Mapping[str, object]) -> Mapping[
     }
 
 
+def _picks_functions(tool_config: JsonValue) -> bool:
+    match tool_config:
+        case {"functionCallingConfig": dict() as calling} | {"function_calling_config": dict() as calling}:
+            return not _CALLER_PICKS_FUNCTIONS.isdisjoint(calling)
+        case _:
+            return False
+
+
+_RESPONSE_SCHEMA_KEYS: Final = frozenset(("response_schema", "response_json_schema"))
+
+
+def _sends_response_schema(params: Mapping[str, object]) -> bool:
+    return any(
+        value is not None and _get_equivalent_key(key, _RESPONSE_SCHEMA_KEYS) is not None
+        for key, value in params.items()
+    )
+
+
 def _tools_fit_for_caller_tool_config(
-    tools: Tools, tool_config: JsonValue | None, model: str, custom_llm_provider: str | None = None
+    tools: Tools,
+    tool_config: JsonValue | None,
+    sends_response_schema: bool,
+    model: str,
+    custom_llm_provider: str | None = None,
 ) -> Tools:
-    if tool_config is None:
+    if tool_config is None or not _picks_functions(tool_config):
         return tools
     json_tools: Final = cast(JsonValue, tools)  # cast-ok: LiteLLM built these tools as JSON request data
+    budgeted_part: Final = gemini_constrained_declarations_view(tool_config, sends_response_schema)
     fitted: Final = with_integer_enums_that_fit(
-        partial(with_forced_bare_root_unions_on_parameters, json_tools, tool_config),
+        lambda send_integer_enums: with_forced_bare_root_unions_on_parameters(
+            json_tools if send_integer_enums else without_integer_enums_in_parameters(json_tools),
+            tool_config,
+            send_integer_enums,
+            budgeted_part,
+        ),
         gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=custom_llm_provider),
+        budgeted_part,
     )
     return cast(Tools, fitted)  # cast-ok: same shape back
 
@@ -1944,7 +1975,11 @@ def transform_request_body(
                 data["system_instruction"] = system_instructions
             if tool_fields.tools is not None:
                 data["tools"] = _tools_fit_for_caller_tool_config(
-                    tool_fields.tools, caller_tool_config, model, custom_llm_provider
+                    tool_fields.tools,
+                    caller_tool_config,
+                    _sends_response_schema(generation_config),
+                    model,
+                    custom_llm_provider,
                 )
             if tool_fields.tool_config is not None:
                 data["toolConfig"] = tool_fields.tool_config

@@ -29,6 +29,7 @@ from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
     convert_anyof_null_to_nullable,
     convert_vertex_datetime_to_openai_datetime,
+    gemini_constrained_declarations,
     gemini_row_flag,
     get_vertex_location_from_url,
     get_vertex_project_id_from_url,
@@ -3620,6 +3621,64 @@ def test_forced_bare_root_unions_skip_anyof_merges_whose_enum_copies_pass_the_re
     assert "parameters" in converted[1]["function_declarations"][0]
 
 
+_LOOKUP_DECLARATION: Final[JsonValue] = {
+    "name": "lookup",
+    "parameters": {"type": "object", "properties": {"zone": {"type": "integer", "enum": ["1", "2"]}}},
+}
+_WEATHER_DECLARATION: Final[JsonValue] = {
+    "name": "weather",
+    "parametersJsonSchema": {"type": "object", "properties": {"unit": {"enum": ["celsius", "fahrenheit"]}}},
+}
+
+
+@pytest.mark.parametrize(
+    ("tool_config", "sends_response_schema", "constrained_names"),
+    [
+        (None, False, ()),
+        (None, True, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": "AUTO"}}, False, ()),
+        ({"functionCallingConfig": {"mode": "AUTO"}}, True, ("lookup", "weather")),
+        ({"function_calling_config": {"mode": "validated"}}, False, ()),
+        ({"functionCallingConfig": {"mode": "VALIDATED"}}, True, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": "NONE"}}, True, ()),
+        ({"functionCallingConfig": {"mode": "ANY"}}, False, ("lookup", "weather")),
+        ({"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": []}}, False, ("lookup", "weather")),
+        ({"function_calling_config": {"mode": "any", "allowed_function_names": ["weather"]}}, False, ("weather",)),
+        ({"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["lookup"]}}, True, ("lookup",)),
+        ({"functionCallingConfig": {"streamFunctionCallArguments": True}}, False, ()),
+        ({"retrievalConfig": {"languageCode": "en"}}, True, ("lookup", "weather")),
+    ],
+    ids=[
+        "no-config",
+        "no-config-with-response-schema",
+        "auto",
+        "auto-with-response-schema",
+        "validated",
+        "validated-with-response-schema",
+        "none-with-response-schema",
+        "any",
+        "any-with-empty-allowed-names",
+        "any-allowing-one",
+        "any-allowing-one-with-response-schema",
+        "no-mode",
+        "no-calling-config-with-response-schema",
+    ],
+)
+def test_gemini_constrained_declarations_are_the_ones_the_call_mode_compiles(
+    tool_config: JsonValue, sends_response_schema: bool, constrained_names: tuple[str, ...]
+) -> None:
+    tools: Final[JsonValue] = [
+        {"function_declarations": [_LOOKUP_DECLARATION]},
+        {"googleSearch": {}},
+        {"functionDeclarations": [_WEATHER_DECLARATION]},
+    ]
+
+    constrained: Final = gemini_constrained_declarations(tools, tool_config, sends_response_schema)
+
+    by_name: Final = {"lookup": _LOOKUP_DECLARATION, "weather": _WEATHER_DECLARATION}
+    assert constrained == [by_name[name] for name in constrained_names]
+
+
 def test_map_function_types_each_const_it_sends_unpinned_by_its_value():
     from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
 
@@ -4310,9 +4369,7 @@ def test_build_vertex_schema_sends_a_union_written_with_no_branches_as_written()
 def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -> None:
     parameters: Final = {
         "type": "object",
-        "properties": {
-            "source": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}
-        },
+        "properties": {"source": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"evidence": True}}]}},
     }
     tools: Final = [{"type": "function", "function": {"name": "browse", "parameters": parameters}}]
 

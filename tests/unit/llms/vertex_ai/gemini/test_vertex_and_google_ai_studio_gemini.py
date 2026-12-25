@@ -1327,12 +1327,6 @@ def test_streaming_chunk_with_tool_calls_no_thought_no_reasoning_content():
     assert streaming_chunk.choices[0].delta.tool_calls[0].function.name == "get_current_time"
 
 
-
-
-
-
-
-
 def test_vertex_ai_usage_metadata_response_token_count():
     """For Gemini Live API"""
 
@@ -4601,9 +4595,12 @@ def _tool(name: str, properties: dict[str, object]) -> dict[str, object]:
 _SentDeclarations = list[dict[str, list[dict[str, dict[str, dict[str, object]]]]]]
 
 
-def _tools_through_chat(tools: list[dict[str, object]]) -> _SentDeclarations:
+def _tools_through_required_chat(tools: list[dict[str, object]]) -> _SentDeclarations:
     return VertexGeminiConfig().map_openai_params(
-        non_default_params={"tools": tools}, optional_params={}, model="gemini-4-argon", drop_params=False
+        non_default_params={"tools": tools, "tool_choice": "required"},
+        optional_params={},
+        model="gemini-4-argon",
+        drop_params=False,
     )["tools"]
 
 
@@ -4611,7 +4608,9 @@ def _tools_through_map_function(tools: list[dict[str, object]]) -> _SentDeclarat
     return cast(_SentDeclarations, VertexGeminiConfig().map_function(value=tools, optional_params={}))
 
 
-@pytest.mark.parametrize("map_tools", [_tools_through_chat, _tools_through_map_function], ids=["chat", "map-function"])
+@pytest.mark.parametrize(
+    "map_tools", [_tools_through_required_chat, _tools_through_map_function], ids=["required-chat", "map-function"]
+)
 @pytest.mark.parametrize(
     ("const_count", "pinned"),
     [(_TEN_CHARACTER_CONSTS_IN_BUDGET, True), (_TEN_CHARACTER_CONSTS_IN_BUDGET + 1, False)],
@@ -4707,7 +4706,10 @@ def test_gemini_tools_keep_integer_enums_that_fit_when_const_pins_pass_the_enum_
     )
 
     request_params: Final = VertexGeminiConfig().map_openai_params(
-        non_default_params={"tools": [tool]}, optional_params={}, model="gemini-3.8-flash", drop_params=False
+        non_default_params={"tools": [tool], "tool_choice": "required"},
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
     )
 
     sent_properties: Final = request_params["tools"][0]["function_declarations"][0]["parameters"]["properties"]
@@ -4831,12 +4833,13 @@ def _ten_digit_integer_enum_tool(name: str, value_count: int) -> dict[str, objec
     ],
     ids=["one-tool-at-budget", "one-tool-over-budget", "two-tools-at-budget", "two-tools-over-budget"],
 )
-def test_gemini_tool_mapping_drops_every_integer_enum_when_the_request_exceeds_the_enum_budget(
+def test_gemini_tool_mapping_drops_every_integer_enum_when_a_required_call_exceeds_the_enum_budget(
     value_counts: tuple[int, ...], integer_enums_sent: bool
 ) -> None:
     request_params: Final = VertexGeminiConfig().map_openai_params(
         non_default_params={
-            "tools": [_ten_digit_integer_enum_tool(f"tool_{i}", count) for i, count in enumerate(value_counts)]
+            "tools": [_ten_digit_integer_enum_tool(f"tool_{i}", count) for i, count in enumerate(value_counts)],
+            "tool_choice": "required",
         },
         optional_params={},
         model="gemini-3.8-flash",
@@ -4857,7 +4860,7 @@ def test_gemini_tool_mapping_drops_every_integer_enum_when_the_request_exceeds_t
     ]
 
 
-def test_gemini_tool_mapping_counts_string_enums_toward_the_enum_budget() -> None:
+def test_gemini_tool_mapping_counts_string_enums_toward_the_enum_budget_of_a_required_call() -> None:
     names: Final = [f"name{n:06d}" for n in range(GEMINI_MAX_ENUM_BYTES // 10)]
     tool: Final = {
         "type": "function",
@@ -4874,7 +4877,10 @@ def test_gemini_tool_mapping_counts_string_enums_toward_the_enum_budget() -> Non
     }
 
     request_params: Final = VertexGeminiConfig().map_openai_params(
-        non_default_params={"tools": [tool]}, optional_params={}, model="gemini-3.8-flash", drop_params=False
+        non_default_params={"tools": [tool], "tool_choice": "required"},
+        optional_params={},
+        model="gemini-3.8-flash",
+        drop_params=False,
     )
 
     sent_properties: Final = request_params["tools"][0]["function_declarations"][0]["parameters"]["properties"]
@@ -4914,6 +4920,121 @@ def test_gemini_response_schema_drops_integer_enums_past_the_enum_budget(
     )
 
     assert request_params["response_schema"]["properties"]["level"] == expected_level
+
+
+_REGION_PROPERTIES_PAST_THE_ENUM_BUDGET: Final[dict[str, object]] = {
+    "region": {
+        "type": "string",
+        "enum": [f"region_{n:03d}".ljust(32, "x") for n in range(GEMINI_MAX_ENUM_BYTES // 16)],
+    },
+    "zone": {"type": "integer", "enum": [1, 2]},
+}
+_LARGE_TOOL_PARAMETERS: Final[Mapping[str, dict[str, object]]] = {
+    "plain-parameters": {
+        "type": "object",
+        "properties": _REGION_PROPERTIES_PAST_THE_ENUM_BUDGET,
+        "required": ["region"],
+    },
+    "root-anyof-parameters-json-schema": {
+        "anyOf": [
+            {"type": "object", "properties": _REGION_PROPERTIES_PAST_THE_ENUM_BUDGET, "required": ["region"]},
+            {"type": "object", "properties": {"near": {"type": "string"}}, "required": ["near"]},
+        ]
+    },
+}
+_SMALL_TOOL: Final = _tool(
+    "set_level",
+    {
+        "level": {"type": "integer", "enum": [1, 2, 5]},
+        "mode": {"type": "string", "const": "fast"},
+        "entry": {
+            "type": "object",
+            "properties": {"status": {"type": "string", "enum": ["open", "closed"]}, "kind": {"type": "string"}},
+            "anyOf": [{"properties": {"kind": {"const": "kind_0"}}}],
+        },
+    },
+)
+_ANSWER_SCHEMA_FORMAT: Final = {
+    "type": "json_schema",
+    "json_schema": {"name": "answer", "schema": {"type": "object", "properties": {"answer": {"type": "string"}}}},
+}
+
+
+@pytest.mark.parametrize(
+    ("call_params", "kept"),
+    [
+        ({}, True),
+        ({"tool_choice": "auto"}, True),
+        ({"tool_choice": "validated"}, True),
+        ({"tool_choice": "none"}, True),
+        ({"tool_choice": "required"}, False),
+        ({"tool_choice": {"type": "function", "function": {"name": "set_level"}}}, True),
+        ({"tool_choice": {"type": "function", "function": {"name": "pick_region"}}}, False),
+        ({"response_format": _ANSWER_SCHEMA_FORMAT}, False),
+        ({"response_format": {"type": "json_object"}}, True),
+    ],
+    ids=[
+        "no-tool-choice",
+        "auto",
+        "validated",
+        "none",
+        "required",
+        "named-small-tool",
+        "named-large-tool",
+        "json-schema-response",
+        "json-object-response",
+    ],
+)
+@pytest.mark.parametrize("large_tool_shape", list(_LARGE_TOOL_PARAMETERS))
+@pytest.mark.parametrize(("model", "sends_integer_enums"), [("gemini-3.8-flash", True), ("gemini-2.5-flash", False)])
+def test_gemini_tool_enums_count_only_the_declarations_the_call_mode_constrains(
+    call_params: dict[str, object], kept: bool, large_tool_shape: str, model: str, sends_integer_enums: bool
+) -> None:
+    large_tool: Final = {
+        "type": "function",
+        "function": {"name": "pick_region", "parameters": _LARGE_TOOL_PARAMETERS[large_tool_shape]},
+    }
+
+    body: Final = _mapped_request_body("vertex", model, {"tools": [large_tool, _SMALL_TOOL], **call_params})
+
+    declarations: Final = cast(list[dict[str, dict[str, object]]], body["tools"][0]["function_declarations"])
+    small: Final = cast(
+        dict[str, dict[str, list[dict[str, dict[str, object]]]]],
+        next(declaration for declaration in declarations if declaration["name"] == "set_level")["parameters"][
+            "properties"
+        ],
+    )
+    assert small["level"] == (
+        {"type": "integer", "enum": ["1", "2", "5"]} if kept and sends_integer_enums else {"type": "integer"}
+    )
+    assert small["mode"] == ({"type": "string", "enum": ["fast"]} if kept else {"type": "string"})
+    assert ("status" in small["entry"]["anyOf"][0]["properties"]) is kept
+
+
+@pytest.mark.parametrize(
+    ("const", "pinned"),
+    [("a" * GEMINI_MAX_ENUM_BYTES, True), ("账" * (GEMINI_MAX_ENUM_BYTES // 3 + 1), False)],
+    ids=["at-budget", "one-byte-past"],
+)
+def test_gemini_named_tool_choice_measures_only_the_named_tool_against_the_enum_budget(
+    const: str, pinned: bool
+) -> None:
+    request_params: Final = VertexGeminiConfig().map_openai_params(
+        non_default_params={
+            "tools": [
+                _tool("record", {"source": {"type": "string", "const": const}}),
+                _tool("pick_region", _REGION_PROPERTIES_PAST_THE_ENUM_BUDGET),
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "record"}},
+        },
+        optional_params={},
+        model="gemini-4-argon",
+        drop_params=False,
+    )
+
+    assert request_params["tools"][0]["function_declarations"][0]["parameters"]["properties"]["source"] == (
+        {"type": "string", "enum": [const]} if pinned else {"type": "string"}
+    )
 
 
 def test_vertex_ai_transform_parts():
@@ -9358,7 +9479,11 @@ def _cut_tool_call_completion_tokens(respx_mock: respx.MockRouter, credentials: 
                             "role": "model",
                             "parts": [
                                 {
-                                    "functionCall": {"id": "call_weather", "name": "get_weather", "args": {"city": "Paris"}},
+                                    "functionCall": {
+                                        "id": "call_weather",
+                                        "name": "get_weather",
+                                        "args": {"city": "Paris"},
+                                    },
                                     "thoughtSignature": thought_signature,
                                 }
                             ],
@@ -15060,9 +15185,9 @@ async def test_gemini_malformed_finish_with_no_output_bills_the_tokens_on_the_fa
     ids=["ascii-at-budget", "multibyte-over-budget"],
 )
 def test_gemini_tools_measure_the_enum_budget_in_utf8_bytes(const: str, pinned: bool) -> None:
-    declarations: Final = _tools_through_chat([_tool("record", {"source": {"type": "string", "const": const}})])[0][
-        "function_declarations"
-    ]
+    declarations: Final = _tools_through_required_chat(
+        [_tool("record", {"source": {"type": "string", "const": const}})]
+    )[0]["function_declarations"]
 
     assert declarations[0]["parameters"]["properties"]["source"] == (
         {"type": "string", "enum": [const]} if pinned else {"type": "string"}

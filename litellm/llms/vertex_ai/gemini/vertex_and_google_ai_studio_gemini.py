@@ -130,12 +130,14 @@ from ..common_utils import (
     build_vertex_schema,
     build_vertex_schema_within,
     enums_fit,
+    gemini_constrained_declarations_view,
     gemini_media_capability,
     gemini_row_flag,
     has_bare_root_union,
     has_const,
     parameters_json_schema_for,
     supports_response_json_schema,
+    whole_part,
     with_enums_that_fit,
     with_merges_that_fit,
     with_pins_that_fit,
@@ -1061,6 +1063,50 @@ def _function_names_forced_by(tool_choice: object, tools: JsonValue) -> frozense
             return frozenset()
 
 
+def _tool_config_for(tool_choice: object, tools: JsonValue) -> JsonValue:
+    match tool_choice:
+        case None | "auto":
+            return {"functionCallingConfig": {"mode": "AUTO"}}
+        case "none":
+            return {"functionCallingConfig": {"mode": "NONE"}}
+        case "validated":
+            return {"functionCallingConfig": {"mode": "VALIDATED"}}
+        case {"function": {"name": str() as name}}:
+            forced: Final = list[JsonValue](_forced_function_names(name, tools))
+            return {"functionCallingConfig": {"mode": "ANY", "allowed_function_names": forced}}
+        case _:
+            return {"functionCallingConfig": {"mode": "ANY"}}
+
+
+def _response_format_schemas(response_format: Mapping[str, object]) -> tuple[object, ...]:
+    json_schema: Final = as_str_mapping(response_format.get("json_schema"))
+    match response_format:
+        case {"response_schema": schema}:
+            return (schema,)
+        case {"type": "json_schema"} if json_schema is not None and "schema" in json_schema:
+            return (json_schema["schema"],)
+        case _:
+            return ()
+
+
+def _sends_response_schema(response_format: object) -> bool:
+    fields: Final = as_str_mapping(response_format)
+    return fields is not None and any(
+        isinstance(schema, dict) and schema != {} for schema in _response_format_schemas(fields)
+    )
+
+
+def _tools_gemini_constrains(request_params: Mapping[str, object]) -> Callable[[object], JsonValue]:
+    tools: Final[JsonValue] = [
+        *_listed(cast(JsonValue, request_params.get("tools"))),  # cast-ok: tools are JSON request data
+        *_listed(cast(JsonValue, request_params.get("functions"))),  # cast-ok: functions are JSON request data
+    ]
+    return gemini_constrained_declarations_view(
+        _tool_config_for(_TOOL_CHOICE_PARAM.validate_python(request_params).get("tool_choice"), tools),
+        _sends_response_schema(request_params.get("response_format")),
+    )
+
+
 class VertexAIBaseConfig:
     def get_mapped_special_auth_params(self) -> dict[str, str]:
         """
@@ -1677,6 +1723,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         allow_parameters_json_schema: bool = True,
         outside_declarations: JsonValue = None,
         tool_choice: object = None,
+        budgeted_part: Callable[[object], JsonValue] = whole_part,
     ) -> list[Tools]:  # mutable-ok: mirrors override contract
         return with_pins_that_fit(
             partial(
@@ -1687,8 +1734,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 allow_parameters_json_schema=allow_parameters_json_schema,
                 outside_declarations=outside_declarations,
                 tool_choice=tool_choice,
+                budgeted_part=budgeted_part,
             ),
             has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
+            budgeted_part,
         )
 
     def _build_function_tools_that_fit(
@@ -1701,6 +1750,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         outside_declarations: JsonValue = None,
         tool_choice: object = None,
         keep_search_tools_with_functions: bool = False,
+        budgeted_part: Callable[[object], JsonValue] = whole_part,
     ) -> list[Tools]:
         return with_merges_that_fit(
             lambda may_copy_enums: self._build_function_tools(
@@ -1713,7 +1763,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 tool_choice,
                 keep_search_tools_with_functions,
                 may_copy_enums,
-            )
+            ),
+            budgeted_part,
         )
 
     def _build_function_tools(
@@ -1940,8 +1991,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         optional_params: dict[str, object],  # mutable-ok: mirrors override contract
         send_integer_enums: bool = False,
         allow_parameters_json_schema: bool = True,
+        budgeted_part: Callable[[object], JsonValue] = whole_part,
     ) -> list[Tools]:  # mutable-ok: mirrors override contract
-        return self._map_function(value, optional_params, send_integer_enums, allow_parameters_json_schema)
+        return self._map_function(
+            value, optional_params, send_integer_enums, allow_parameters_json_schema, budgeted_part=budgeted_part
+        )
 
     def _map_response_schema(
         self,
@@ -1983,15 +2037,12 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         elif new_value.get("type") == "text":
             optional_params["response_mime_type"] = "text/plain"
 
-        # Extract schema from response_format
-        schema = None
-        if "response_schema" in new_value:
+        schemas: Final = _response_format_schemas(
+            cast(Mapping[str, object], new_value)  # cast-ok: response_format is a JSON object
+        )
+        if schemas:
             optional_params["response_mime_type"] = "application/json"
-            schema = new_value["response_schema"]
-        elif new_value.get("type") == "json_schema":
-            if "json_schema" in new_value and "schema" in new_value["json_schema"]:
-                optional_params["response_mime_type"] = "application/json"
-                schema = new_value["json_schema"]["schema"]
+        schema: Final = next(iter(schemas), None)
 
         if schema and isinstance(schema, dict):
             if use_json_schema:
@@ -2409,6 +2460,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         allow_parameters_json_schema: bool,
         *,
         keep_search_tools_with_functions: bool,
+        budgeted_part: Callable[[object], JsonValue],
     ) -> Callable[[bool, bool], Sequence[Tools]]:
         return partial(
             self._build_function_tools_that_fit,
@@ -2420,6 +2472,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             ),
             tool_choice=_TOOL_CHOICE_PARAM.validate_python(request_params).get("tool_choice"),
             keep_search_tools_with_functions=keep_search_tools_with_functions,
+            budgeted_part=budgeted_part,
         )
 
     def _schema_pins_fit(
@@ -2429,6 +2482,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         allow_integer_enums: bool,
         allow_parameters_json_schema: bool,
         keep_search_tools_with_functions: bool,
+        budgeted_part: Callable[[object], JsonValue],
     ) -> bool:
         tool_params: Final = tuple(
             param
@@ -2451,14 +2505,16 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     {},
                     allow_parameters_json_schema,
                     keep_search_tools_with_functions=keep_search_tools_with_functions,
+                    budgeted_part=budgeted_part,
                 ),
                 allow_integer_enums
                 and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                 has_const(cast(JsonValue, request_params[param])),  # cast-ok: tools are JSON request data
+                budgeted_part,
             )
             for param in tool_params
         ]
-        return enums_fit(cast(JsonValue, [response_params, tools]))  # cast-ok: built tools and schemas are JSON
+        return enums_fit([whole_part(response_params), *map(budgeted_part, tools)])
 
     def map_openai_params(
         self,
@@ -2494,12 +2550,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
         if isinstance(candidate_count, UnsupportedParamsError) and not allow_unsupported_n:
             raise candidate_count
+        budgeted_tools: Final = _tools_gemini_constrains(typed_request_params)
         pins_fit: Final = self._schema_pins_fit(
             typed_request_params,
             model,
             allow_integer_enums,
             allow_parameters_json_schema,
             keeps_search_tools_with_functions,
+            budgeted_tools,
         )
         for param, value in request_params.items():
             if param in ("temperature", "top_p", "top_k") and not supports_sampling_params:
@@ -2576,10 +2634,12 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         optional_params,
                         allow_parameters_json_schema,
                         keep_search_tools_with_functions=keeps_search_tools_with_functions,
+                        budgeted_part=budgeted_tools,
                     ),
                     allow_integer_enums
                     and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                     pins_fit and has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
+                    budgeted_tools,
                 )
                 optional_params = self._add_tools_to_optional_params(optional_params, list(mapped_tools))
             elif param == "tool_choice" and (isinstance(value, str) or isinstance(value, dict)):
