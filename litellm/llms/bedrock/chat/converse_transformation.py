@@ -72,6 +72,7 @@ from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
     native_redacted_thinking_data,
     parse_content_for_reasoning,
 )
+from litellm.litellm_core_utils.provider_content_filter import is_remapped_filter_reason
 from litellm.litellm_core_utils.reasoning_effort_utils import (
     OPAQUE_VALUE,
     reasoning_effort_from_thinking_silently,
@@ -4162,7 +4163,8 @@ class AmazonConverseConfig(BaseConfig):
 
         ## HANDLE TOOL CALLS
         _message: Final = Message(**chat_completion_message)
-        mapped_finish_reason: Final = map_finish_reason(completion_response["stopReason"])
+        raw_stop_reason: Final = completion_response["stopReason"]
+        mapped_finish_reason: Final = map_finish_reason(raw_stop_reason)
 
         initial_finish_reason: Final = (
             "stop"
@@ -4184,6 +4186,11 @@ class AmazonConverseConfig(BaseConfig):
                 finish_reason=returned_finish_reason,
                 index=0,
                 message=returned_message,
+                provider_specific_fields=(
+                    {"native_finish_reason": raw_stop_reason}
+                    if is_remapped_filter_reason(raw_stop_reason, returned_finish_reason)
+                    else None
+                ),
             )
         ]
         model_response.created = int(time.time())

@@ -95,6 +95,7 @@ from litellm.types.utils import (
     StandardLoggingModelInformation,
     StandardLoggingPayload,
     StandardLoggingPayloadErrorInformation,
+    StandardLoggingProviderBlock,
     StandardLoggingVectorStoreRequest,
     VectorStoreSearchResponse,
 )
@@ -189,6 +190,9 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
         "used_client_oauth_token",
         "claude_subscription_usage",
         "upstream_provider",
+        "response_finish_reason",
+        "provider_block",
+        "provider_request_id",
         KUBERNETES_POD_ROUTING_KEY,
         "litellm_roi_estimator",
         "is_silent_experiment",
@@ -211,6 +215,12 @@ _STAMPED_METADATA_KEYS: Final = frozenset(
 
 class _UpstreamProviderMetadata(TypedDict, total=False):
     upstream_provider: ReadOnly[str]
+
+
+class _ProviderBlockMetadata(TypedDict, total=False):
+    response_finish_reason: ReadOnly[str]
+    provider_block: ReadOnly[StandardLoggingProviderBlock]
+    provider_request_id: ReadOnly[str]
 
 
 class _RouteCallTypeMetadata(TypedDict, total=False):
@@ -301,7 +311,19 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
     kubernetes_pod_routing: StandardLoggingKubernetesPodRouting | None = None,
     is_silent_experiment: bool = False,
     route_call_type: str | None = None,
+    response_finish_reason: str | None = None,
+    provider_block: StandardLoggingProviderBlock | None = None,
+    provider_request_id: str | None = None,
 ) -> SpendLogsMetadata:
+    finish_metadata: Final[_ProviderBlockMetadata] = (
+        {"response_finish_reason": response_finish_reason} if response_finish_reason is not None else {}
+    )
+    with_block: Final[_ProviderBlockMetadata] = (
+        {**finish_metadata, "provider_block": provider_block} if provider_block is not None else finish_metadata
+    )
+    block_metadata: Final[_ProviderBlockMetadata] = (
+        {**with_block, "provider_request_id": provider_request_id} if provider_request_id is not None else with_block
+    )
     upstream_provider_metadata: Final[_UpstreamProviderMetadata] = (
         {"upstream_provider": upstream_provider} if upstream_provider is not None else {}
     )
@@ -342,6 +364,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
             cold_storage_object_key=cold_storage_object_key,
             litellm_overhead_time_ms=None,
             **upstream_provider_metadata,
+            **block_metadata,
             attempted_retries=None,
             max_retries=None,
             attempted_fallbacks=None,
@@ -372,6 +395,7 @@ def _get_spend_logs_metadata(  # pyright: ignore[reportUnusedFunction]  # shared
         agent_actor_chain=_stored_actor_chain(customer_metadata),
         **_stored_customer_identity(customer_metadata),
         **upstream_provider_metadata,
+        **block_metadata,
         **route_call_type_metadata,
         autorouter_savings=autorouter_savings,
         autorouter_savings_estimate=autorouter_savings_estimate,
