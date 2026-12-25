@@ -2587,27 +2587,39 @@ mod tests {
         assert_eq!(request.security_token.as_deref(), expected_session_token);
     }
 
+    const TEMPORARY_ENVIRONMENT_CREDENTIALS_BESIDE_IRSA: &[(&str, &str)] = &[
+        (AWS_ACCESS_KEY_ID, "ambient-access"),
+        (AWS_SECRET_ACCESS_KEY, "ambient-secret"),
+        (AWS_SESSION_TOKEN, "ambient-token"),
+        (AWS_ROLE_ARN, TARGET_ROLE),
+        (AWS_WEB_IDENTITY_TOKEN_FILE, "/var/run/token"),
+    ];
+
     #[rstest::rstest]
     #[case::environment_keys(
         None,
+        TEMPORARY_ENVIRONMENT_CREDENTIALS,
         vec![Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
         Ok(("ambient-access", Some("ambient-token"))),
         &["GetCallerIdentity"]
     )]
     #[case::params_keys_naming_the_environment_pair(
         Some(("ambient-access", "ambient-secret")),
+        TEMPORARY_ENVIRONMENT_CREDENTIALS,
         vec![Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
         Ok(("ambient-access", Some("ambient-token"))),
         &["GetCallerIdentity"]
     )]
     #[case::params_keys_of_the_role(
         Some(("source-access", "source-secret")),
+        TEMPORARY_ENVIRONMENT_CREDENTIALS,
         vec![Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
         Err(()),
         &["AssumeRole"]
     )]
     #[case::keys_of_another_role(
         None,
+        TEMPORARY_ENVIRONMENT_CREDENTIALS,
         vec![
             Some("arn:aws:sts::123456789012:assumed-role/other/i-1"),
             Some("arn:aws:sts::123456789012:assumed-role/other/i-1"),
@@ -2615,8 +2627,16 @@ mod tests {
         Err(()),
         &["GetCallerIdentity", "AssumeRole", "GetCallerIdentity"]
     )]
+    #[case::keys_of_another_role_beside_irsa_of_the_role(
+        None,
+        TEMPORARY_ENVIRONMENT_CREDENTIALS_BESIDE_IRSA,
+        vec![Some("arn:aws:sts::123456789012:assumed-role/other/i-1")],
+        Err(()),
+        &["GetCallerIdentity", "AssumeRole"]
+    )]
     #[case::keys_sts_rejects(
         None,
+        TEMPORARY_ENVIRONMENT_CREDENTIALS,
         vec![None, None],
         Err(()),
         &["GetCallerIdentity", "AssumeRole", "GetCallerIdentity"]
@@ -2624,6 +2644,7 @@ mod tests {
     #[tokio::test]
     async fn environment_keys_that_already_are_the_role_sign_without_assuming_it(
         #[case] keys: Option<(&str, &str)>,
+        #[case] environment: &'static [(&'static str, &'static str)],
         #[case] caller_arns: Vec<Option<&'static str>>,
         #[case] expected: Result<(&str, Option<&str>), ()>,
         #[case] actions: &[&str],
@@ -2633,7 +2654,7 @@ mod tests {
             caller_arns: Arc::new(std::sync::Mutex::new(caller_arns)),
             ..Sts::default()
         };
-        let environment = lookup(TEMPORARY_ENVIRONMENT_CREDENTIALS);
+        let environment = lookup(environment);
         let params = AwsParams {
             aws_access_key_id: keys.map(|(key, _)| key.to_string()),
             aws_secret_access_key: keys.map(|(_, secret)| secret.to_string()),
@@ -2669,6 +2690,10 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .contains(&format!("Credential={signing_key}/"))
+        );
+        assert_eq!(
+            sent[0].security_token.as_deref(),
+            (signing_key == "ambient-access").then_some("ambient-token")
         );
     }
 
