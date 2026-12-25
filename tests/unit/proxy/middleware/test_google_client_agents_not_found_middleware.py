@@ -31,7 +31,13 @@ _SDK_AGENT_REQUESTS: Final = (
 )
 
 
-def _recording_app(handled: list[str], pass_through_paths: tuple[str, ...] = ()) -> Starlette:
+def _recording_app(
+    handled: list[str],
+    pass_through_paths: tuple[str, ...] = (),
+    *,
+    pass_through_methods: tuple[str, ...] = ("GET",),
+    registry_route_first: bool = False,
+) -> Starlette:
     async def record(request: Request) -> JSONResponse:
         handled.append(f"{request.method} {request.url.path}")
         return JSONResponse({"handled": True})
@@ -41,9 +47,16 @@ def _recording_app(handled: list[str], pass_through_paths: tuple[str, ...] = ())
         return JSONResponse({"forwarded": True})
 
     setattr(pass_through, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
-    pass_through_routes: Final = tuple(Route(path, pass_through, methods=["GET"]) for path in pass_through_paths)
+    registry_route: Final = Route("/v1/agents/{agent_id}", record, methods=["GET", "PATCH", "DELETE"])
+    pass_through_routes: Final = tuple(
+        Route(path, pass_through, methods=list(pass_through_methods)) for path in pass_through_paths
+    )
     app: Final = Starlette(
-        routes=[*pass_through_routes, Route("/{path:path}", record, methods=["GET", "POST", "PATCH", "DELETE"])]
+        routes=[
+            *((registry_route,) if registry_route_first else ()),
+            *pass_through_routes,
+            Route("/{path:path}", record, methods=["GET", "POST", "PATCH", "DELETE"]),
+        ]
     )
     app.add_middleware(GoogleClientAgentsNotFoundMiddleware)
     return app
@@ -57,12 +70,21 @@ def _send(
     root_path: str = "",
     mount_prefix: str = "",
     pass_through_paths: tuple[str, ...] = (),
+    pass_through_methods: tuple[str, ...] = ("GET",),
+    registry_route_first: bool = False,
 ) -> tuple[httpx.Response, list[str]]:
     handled: Final[list[str]] = []
-    app: Final = _recording_app(handled, pass_through_paths)
+    app: Final = _recording_app(
+        handled,
+        pass_through_paths,
+        pass_through_methods=pass_through_methods,
+        registry_route_first=registry_route_first,
+    )
     served: Final = Starlette(routes=[Mount(mount_prefix, app=app)]) if mount_prefix else app
     with TestClient(served, root_path=root_path) as client:
-        response: Final = client.request(method, path, headers=headers, json={} if method in ("POST", "PATCH") else None)
+        response: Final = client.request(
+            method, path, headers=headers, json={} if method in ("POST", "PATCH") else None
+        )
     return response, handled
 
 
@@ -145,3 +167,47 @@ def test_a_pass_through_under_v1_agents_leaves_the_other_agent_paths_answering_4
 
     _assert_google_not_found(response)
     assert handled == []
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE"])
+def test_a_google_client_gets_404_where_the_registry_route_answers_ahead_of_a_pass_through(method: str) -> None:
+    response, handled = _send(
+        method,
+        "/v1/agents/agent-1",
+        _SDK_HEADERS,
+        pass_through_paths=("/v1/agents/{subpath:path}",),
+        pass_through_methods=("GET", "DELETE"),
+        registry_route_first=True,
+    )
+
+    _assert_google_not_found(response)
+    assert handled == []
+
+
+def test_a_google_client_reaches_a_pass_through_on_a_path_the_registry_route_does_not_match() -> None:
+    response, handled = _send(
+        "GET",
+        "/v1/agents/gemini/models",
+        _SDK_HEADERS,
+        pass_through_paths=("/v1/agents/{subpath:path}",),
+        registry_route_first=True,
+    )
+
+    assert response.status_code == 200, response.text
+    assert handled == ["pass-through GET /v1/agents/gemini/models"]
+
+
+@pytest.mark.parametrize(
+    "method,status,handled_by",
+    [("POST", 200, ["pass-through POST /v1/agents/pt"]), ("GET", 404, [])],
+    ids=["method_it_serves", "method_another_route_answers"],
+)
+def test_a_post_only_pass_through_opens_only_the_method_it_serves(
+    method: str, status: int, handled_by: list[str]
+) -> None:
+    response, handled = _send(
+        method, "/v1/agents/pt", _SDK_HEADERS, pass_through_paths=("/v1/agents/pt",), pass_through_methods=("POST",)
+    )
+
+    assert response.status_code == status, response.text
+    assert handled == handled_by

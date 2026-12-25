@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 
 from starlette.applications import Starlette
@@ -32,13 +32,21 @@ def _is_configured_pass_through(route: BaseRoute) -> bool:
     return isinstance(route, Route) and getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is True
 
 
-def _pass_through_owns_path(scope: Scope) -> bool:
+def _dispatched_route(scope: Scope, routes: Sequence[BaseRoute]) -> BaseRoute | None:
+    full: Final = next((route for route in routes if route.matches(scope)[0] is Match.FULL), None)
+    return (
+        full
+        if full is not None
+        else next((route for route in routes if route.matches(scope)[0] is Match.PARTIAL), None)
+    )
+
+
+def _dispatches_to_pass_through(scope: Scope) -> bool:
     app: Final[object] = scope.get("app")
     if not isinstance(app, Starlette):
         return False
-    return any(
-        _is_configured_pass_through(route) and route.matches(scope)[0] is not Match.NONE for route in app.router.routes
-    )
+    route: Final = _dispatched_route(scope, app.router.routes)
+    return route is not None and _is_configured_pass_through(route)
 
 
 def _answers_not_found(scope: Scope) -> bool:
@@ -46,7 +54,7 @@ def _answers_not_found(scope: Scope) -> bool:
         scope["type"] == "http"
         and _is_agents_route(scope)
         and _has_google_client_header(scope)
-        and not _pass_through_owns_path(scope)
+        and not _dispatches_to_pass_through(scope)
     )
 
 
