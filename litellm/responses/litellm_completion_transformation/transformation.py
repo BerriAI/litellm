@@ -3197,7 +3197,7 @@ class LiteLLMCompletionResponsesConfig:
                     msg,
                     pending,
                     _continues_into_client_tool_calls(index),
-                    bool(merged) and _answers_in_plain_text(merged[-1]),
+                    bool(merged) and (_answers_in_plain_text(merged[-1]) or carries_anthropic_server_state(merged[-1])),
                 )
                 pending = []
                 if _is_blank_text_between_thinking(index, msg):
