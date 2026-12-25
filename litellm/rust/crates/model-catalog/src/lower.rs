@@ -768,6 +768,10 @@ mod tests {
         json!({"input_cost_per_token_batches": 1e-6}),
         Price { meter: TEXT_INPUT, channel: Channel::Batch, when: When::default() }
     )]
+    #[case::latency_optimized(
+        json!({"input_cost_per_token_latency_optimized": 1e-6}),
+        online(TEXT_INPUT, ServiceTier::LatencyOptimized, Band::Base)
+    )]
     #[case::first_token_tier_is_the_base_band(
         json!({"tiered_pricing": [{"range": [0.0, 256000.0], "input_cost_per_token": 1e-6}]}),
         online(TEXT_INPUT, ServiceTier::Standard, Band::Base)

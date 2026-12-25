@@ -10,11 +10,18 @@ from litellm import verbose_logger
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE as _ATTRIBUTE_VALUE
 from litellm.cost.shared.constants import SupportsGet as _SupportsGet
 from litellm.cost.shared.constants import SupportsGetWithDefault as _SupportsGetWithDefault
+from litellm.cost.shared.rate_keys import prices_a_service_tier
 from litellm.cost.shared.usage import InteractionsUsageObjectTransformation, TranscriptionUsageObjectTransformation
 from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, require_attributes
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import requests_background
-from litellm.litellm_core_utils.service_tier_utils import GEMINI_TRAFFIC_TYPE_SERVICE_TIERS
+from litellm.litellm_core_utils.service_tier_utils import (
+    GEMINI_TRAFFIC_TYPE_SERVICE_TIERS,
+    LATENCY_OPTIMIZED_SERVICE_TIER,
+    OPTIMIZED_LATENCY,
+    PERFORMANCE_CONFIG_LATENCY_FIELD,
+)
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.rust_bridge._rust import billable_service_tier
 from litellm.types.agents import LiteLLMSendMessageResponse
@@ -173,6 +180,25 @@ def served_service_tier(completion_response: object, usage_object: Usage | None)
     if not raw_traffic_type:
         return None
     return _map_traffic_type_to_service_tier(raw_traffic_type) or "default"
+
+
+def served_performance_latency(completion_response: object) -> str | None:
+    """The latency Bedrock reports it served the call at (``performanceConfig.latency``), kept in the
+    response's hidden provider-specific fields."""
+    provider_specific: Final = as_str_mapping(
+        (get_hidden_params(completion_response) or {}).get("provider_specific_fields")
+    )
+    latency: Final = (provider_specific or {}).get(PERFORMANCE_CONFIG_LATENCY_FIELD)
+    return latency if isinstance(latency, str) and latency else None
+
+
+def billable_tier_with_served_latency(billable_tier: str | None, completion_response: object) -> str | None:
+    """A standard call Bedrock served at optimized latency bills its row's latency-optimized prices. A priced
+    tier keeps its own price, since AWS lists no price for a priced tier at optimized latency."""
+    served_latency: Final = served_performance_latency(completion_response)
+    if prices_a_service_tier(billable_tier) or served_latency is None or served_latency.lower() != OPTIMIZED_LATENCY:
+        return billable_tier
+    return LATENCY_OPTIMIZED_SERVICE_TIER
 
 
 def _extract_service_tier(source: object) -> str | None:

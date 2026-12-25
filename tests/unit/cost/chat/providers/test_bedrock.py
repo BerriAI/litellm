@@ -5,7 +5,8 @@ from typing import Final
 import pytest
 
 import litellm
-from litellm.types.utils import Usage
+from litellm.cost.shared.token_cost import generic_cost_per_token
+from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 CLAUDE_PLATFORM_PREFIX: Final = "bedrock/claude_platform/"
 CLAUDE_PLATFORM_KEYS: Final = tuple(
@@ -92,3 +93,39 @@ def test_a_bedrock_service_tier_request_is_billed_at_the_tier_rate_aws_publishes
     assert cost == pytest.approx((1_000 * input_rate, 200 * output_rate)), (
         f"{model} at service_tier={service_tier}, expected rates from the {AWS_TIER_PRICE_SOURCE}"
     )
+
+
+@pytest.mark.parametrize("cached_tokens", [0, 300])
+@pytest.mark.parametrize(
+    ("key", "rate_suffix"),
+    [
+        pytest.param("us.amazon.nova-pro-v1:0", "_latency_optimized", id="nova-pro-profile"),
+        pytest.param("us.meta.llama3-1-70b-instruct-v1:0", "_latency_optimized", id="llama-70b-profile"),
+        pytest.param("amazon.nova-pro-v1:0", "", id="row-without-latency-prices"),
+    ],
+)
+def test_both_bedrock_pricers_bill_the_latency_optimized_tier_at_the_row_rates(
+    local_model_cost_map: None, key: str, rate_suffix: str, cached_tokens: int
+) -> None:
+    row: Final = litellm.model_cost[key]
+    usage: Final = Usage(
+        prompt_tokens=1_000,
+        completion_tokens=200,
+        total_tokens=1_200,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=cached_tokens) if cached_tokens else None,
+    )
+    expected: Final = (
+        (1_000 - cached_tokens) * row[f"input_cost_per_token{rate_suffix}"]
+        + cached_tokens * row.get("cache_read_input_token_cost", row[f"input_cost_per_token{rate_suffix}"]),
+        200 * row[f"output_cost_per_token{rate_suffix}"],
+    )
+
+    rust_priced: Final = litellm.cost_per_token(
+        model=key, custom_llm_provider="bedrock", usage_object=usage, service_tier="latency_optimized"
+    )
+    python_priced: Final = generic_cost_per_token(
+        model=key, usage=usage, custom_llm_provider="bedrock", service_tier="latency_optimized"
+    )
+
+    assert rust_priced == pytest.approx(expected)
+    assert python_priced == pytest.approx(expected)

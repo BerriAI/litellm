@@ -1183,6 +1183,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "input_cost_per_token_priority": {"type": "number"},
             "input_cost_per_token_balanced": {"type": "number"},
             "input_cost_per_token_ultrafast": {"type": "number"},
+            "input_cost_per_token_latency_optimized": {"type": "number"},
             "input_cost_per_token_above_200k_tokens_priority": {"type": "number"},
             "input_cost_per_token_above_272k_tokens_priority": {"type": "number"},
             "input_cost_per_token_above_272k_tokens_batches": {"type": "number"},
@@ -1192,6 +1193,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "output_cost_per_token_priority": {"type": "number"},
             "output_cost_per_token_balanced": {"type": "number"},
             "output_cost_per_token_ultrafast": {"type": "number"},
+            "output_cost_per_token_latency_optimized": {"type": "number"},
             "output_cost_per_token_above_200k_tokens_priority": {"type": "number"},
             "output_cost_per_token_above_272k_tokens_priority": {"type": "number"},
             "output_cost_per_token_above_272k_tokens_ultrafast": {"type": "number"},
@@ -1759,6 +1761,17 @@ def test_get_model_info_bedrock_regional_inference_profile_pricing(local_model_c
 
     control = litellm.get_model_info(model="eu.amazon.nova-pro-v1:0", custom_llm_provider="bedrock")
     assert control["key"] == "eu.amazon.nova-pro-v1:0"
+
+
+@pytest.mark.parametrize("key", ["us.amazon.nova-pro-v1:0", "us.meta.llama3-1-70b-instruct-v1:0"])
+def test_get_model_info_carries_the_bedrock_latency_optimized_prices(local_model_cost_map: None, key: str) -> None:
+    row: Final = litellm.model_cost[key]
+    info: Final = litellm.get_model_info(model=f"bedrock/{key}")
+
+    assert (info["input_cost_per_token_latency_optimized"], info["output_cost_per_token_latency_optimized"]) == (
+        row["input_cost_per_token_latency_optimized"],
+        row["output_cost_per_token_latency_optimized"],
+    )
 
 
 @pytest.mark.parametrize("route", ["bedrock/", "bedrock/converse/", "bedrock/invoke/", "bedrock/eu-west-1/"])

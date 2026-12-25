@@ -68,6 +68,7 @@ from litellm.cost.shared.response_costs import (
     without_provider_stated_cost,
 )
 from litellm.cost.shared.response_usage import (
+    billable_tier_with_served_latency,
     get_response_model,
     get_usage_object,
     infer_call_type,
@@ -225,14 +226,17 @@ def _cost_request(
     billable_service_tier: Final = (
         explicit_tier
         if explicit_tier is not None
-        else resolve_billable_service_tier(
-            requested=(
-                optional_params.get("service_tier")
-                if optional_params is not None
-                and not _bedrock_dropped_the_service_tier(litellm_logging_obj, completion_response)
-                else None
+        else billable_tier_with_served_latency(
+            resolve_billable_service_tier(
+                requested=(
+                    optional_params.get("service_tier")
+                    if optional_params is not None
+                    and not _bedrock_dropped_the_service_tier(litellm_logging_obj, completion_response)
+                    else None
+                ),
+                served=served_service_tier(completion_response, cost_per_token_usage_object),
             ),
-            served=served_service_tier(completion_response, cost_per_token_usage_object),
+            completion_response,
         )
     )
 

@@ -25,7 +25,12 @@ from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.llms.bedrock.chat.invoke_handler import make_call, make_sync_call
-from litellm.llms.bedrock.common_utils import BEDROCK_SERVICE_TIER_HEADER, BedrockError
+from litellm.llms.bedrock.common_utils import (
+    BEDROCK_SERVICE_TIER_HEADER,
+    BedrockError,
+    served_performance_latency,
+    with_served_latency,
+)
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
     merge_bedrock_invoke_headers,
@@ -499,7 +504,7 @@ class AmazonInvokeConfig(BaseConfig, BaseAWSLLM):
         )
         setattr(model_response, "usage", usage)
 
-        return model_response
+        return with_served_latency(model_response, served_performance_latency(raw_response.headers))
 
     def validate_environment(
         self,

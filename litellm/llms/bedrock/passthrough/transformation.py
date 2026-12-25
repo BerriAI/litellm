@@ -50,8 +50,10 @@ from ..common_utils import (
     bedrock_capability_model,
     bedrock_price_region,
     bedrock_runtime_endpoint,
+    served_performance_latency,
     served_service_tier,
     strip_bedrock_routing_prefix,
+    with_served_latency,
 )
 from ..request_metadata import (
     BEDROCK_REQUEST_METADATA_HEADER,
@@ -549,14 +551,17 @@ def _with_served_service_tier(response: _TieredResponse, service_tier: str | Non
 
 
 def _build_logged_response(
-    chunks: Sequence[ModelResponseStream], litellm_logging_obj: "LiteLLMLoggingObj", service_tier: str | None
+    chunks: Sequence[ModelResponseStream],
+    litellm_logging_obj: "LiteLLMLoggingObj",
+    service_tier: str | None,
+    served_latency: str | None,
 ) -> Optional["CostResponseTypes"]:
     from litellm.litellm_core_utils.streaming_chunk_builder_utils import stream_chunk_builder
 
     if len(chunks) == 0:
         return None
     return stream_chunk_builder(
-        chunks=[*chunks[:-1], _with_served_service_tier(chunks[-1], service_tier)],
+        chunks=[*chunks[:-1], with_served_latency(_with_served_service_tier(chunks[-1], service_tier), served_latency)],
         logging_obj=litellm_logging_obj,
         count_prompt_tokens=partial(
             _count_prompt_tokens, litellm_logging_obj.model, litellm_logging_obj.model_call_details.get("input")
@@ -572,12 +577,14 @@ class BedrockEventStreamCollector:
         parse_event: Callable[["EventStreamMessage"], str | None],
         decoder: Optional["AWSEventStreamDecoder"],
         service_tier: str | None = None,
+        served_latency: str | None = None,
     ) -> None:
         from botocore.eventstream import EventStreamBuffer
 
         self._parse_event = parse_event
         self._decoder = decoder
         self._service_tier: Final = service_tier
+        self._served_latency: Final = served_latency
         self._event_stream_buffer: Final[EventStreamBuffer] = EventStreamBuffer()
         self._chunks: Final = _CoalescedChunks()
         self._llama_usage: ChatCompletionUsageBlock | None = None
@@ -600,7 +607,10 @@ class BedrockEventStreamCollector:
 
     def build_logged_response(self, litellm_logging_obj: "LiteLLMLoggingObj") -> Optional["CostResponseTypes"]:
         return _build_logged_response(
-            _with_llama_usage(self._chunks.chunks(), self._llama_usage), litellm_logging_obj, self._service_tier
+            _with_llama_usage(self._chunks.chunks(), self._llama_usage),
+            litellm_logging_obj,
+            self._service_tier,
+            self._served_latency,
         )
 
 
@@ -813,6 +823,7 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
             parse_event=self._parse_message_from_event,
             decoder=self._get_event_stream_decoder(model=model, endpoint=endpoint, base_model=base_model),
             service_tier=served_service_tier(response_headers),
+            served_latency=served_performance_latency(response_headers),
         )
 
     def _get_event_stream_decoder(

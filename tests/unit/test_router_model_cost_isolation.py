@@ -3486,6 +3486,8 @@ _TIER_BACKEND_ENTRY: Final = {
     "output_cost_per_token_flex": 0.00082,
     "input_cost_per_token_balanced": 0.00091,
     "output_cost_per_token_balanced": 0.00102,
+    "input_cost_per_token_latency_optimized": 0.00111,
+    "output_cost_per_token_latency_optimized": 0.00122,
     "cache_read_input_token_cost_ultrafast": 0.00013,
     "input_cost_per_token_above_272k_tokens_ultrafast": 0.00014,
     "output_cost_per_token_above_272k_tokens_ultrafast": 0.00015,
@@ -5133,6 +5135,10 @@ def test_deployment_model_cost_payload_includes_builtin_service_tier_pricing() -
         assert payload["input_cost_per_token_ultrafast"] == _TIER_BACKEND_ENTRY["input_cost_per_token_ultrafast"]
         assert payload["output_cost_per_token_ultrafast"] == _TIER_BACKEND_ENTRY["output_cost_per_token_ultrafast"]
         assert payload["input_cost_per_token_balanced"] == _TIER_BACKEND_ENTRY["input_cost_per_token_balanced"]
+        assert (
+            payload["output_cost_per_token_latency_optimized"]
+            == _TIER_BACKEND_ENTRY["output_cost_per_token_latency_optimized"]
+        )
         assert payload["input_cost_per_token"] == _CUSTOM_STANDARD_INPUT_RATE
         assert payload["output_cost_per_token"] == _CUSTOM_STANDARD_OUTPUT_RATE
     finally:

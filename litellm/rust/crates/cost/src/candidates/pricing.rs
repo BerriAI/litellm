@@ -278,6 +278,7 @@ pub fn service_tier_named(name: Option<&str>) -> ServiceTier {
         Some("balanced") => ServiceTier::Balanced,
         Some("priority" | "fast") => ServiceTier::Priority,
         Some("ultrafast") => ServiceTier::Ultrafast,
+        Some("latency_optimized") => ServiceTier::LatencyOptimized,
         _ => ServiceTier::Standard,
     }
 }
@@ -305,6 +306,7 @@ mod tests {
     #[case::fast_is_priority(Some("fast"), ServiceTier::Priority)]
     #[case::ultrafast(Some("ultrafast"), ServiceTier::Ultrafast)]
     #[case::balanced(Some("balanced"), ServiceTier::Balanced)]
+    #[case::latency_optimized(Some("latency_optimized"), ServiceTier::LatencyOptimized)]
     #[case::auto_is_standard(Some("auto"), ServiceTier::Standard)]
     #[case::unknown_is_standard(Some("scale"), ServiceTier::Standard)]
     fn a_service_tier_name_picks_the_tier_main_priced_it_at(

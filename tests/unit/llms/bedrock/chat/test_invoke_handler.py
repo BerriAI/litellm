@@ -7,11 +7,13 @@ import json
 import re
 import struct
 from collections.abc import AsyncIterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import pytest
+import respx
 from botocore.credentials import Credentials
 
 import litellm
@@ -2110,15 +2112,18 @@ async def test_invoke_stream_with_empty_generation_assembles_a_complete_response
 
 
 async def _completed_llama_invoke_stream(
-    events: Sequence[Mapping[str, object]], async_mode: bool
+    events: Sequence[Mapping[str, object]],
+    async_mode: bool,
+    model: str = "meta.llama4-maverick-17b-instruct-v1:0",
+    reply_headers: Mapping[str, str] = MappingProxyType({}),
 ) -> litellm.ModelResponse:
     stream: Final = b"".join(_bedrock_event_stream_frame(event) for event in events)
 
     def handle_request(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=stream, headers=_event_stream_headers())
+        return httpx.Response(200, content=stream, headers={**_event_stream_headers(), **reply_headers})
 
     request: Final = {
-        "model": "bedrock/invoke/meta.llama4-maverick-17b-instruct-v1:0",
+        "model": f"bedrock/invoke/{model}",
         "messages": [{"role": "user", "content": "Say hi in one word"}],
         "aws_region_name": "us-east-1",
         "stream": True,
@@ -2919,8 +2924,11 @@ NOVA_INVOKE_STREAM_EVENTS: Final = (
 )
 
 
-def _nova_invoke(served_tier: str | None) -> httpx.MockTransport:
-    tier_header: Final = {} if served_tier is None else {"X-Amzn-Bedrock-Service-Tier": served_tier}
+def _nova_invoke(served_tier: str | None, served_latency: str | None = None) -> httpx.MockTransport:
+    tier_header: Final = {
+        **({} if served_tier is None else {"X-Amzn-Bedrock-Service-Tier": served_tier}),
+        **({} if served_latency is None else {"X-Amzn-Bedrock-PerformanceConfig-Latency": served_latency}),
+    }
 
     def reply(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/invoke-with-response-stream"):
@@ -2943,14 +2951,14 @@ def _nova_invoke(served_tier: str | None) -> httpx.MockTransport:
 
 
 async def _nova_invoke_calls(
-    requested_tier: Mapping[str, object], served_tier: str | None
+    requested_tier: Mapping[str, object], served_tier: str | None, served_latency: str | None = None
 ) -> tuple[litellm.ModelResponse, Sequence[ModelResponseStream], Sequence[ModelResponseStream]]:
     def completion(stream: bool) -> object:
         return litellm.completion(
             model="bedrock/invoke/us.amazon.nova-pro-v1:0",
             messages=[{"role": "user", "content": "hi"}],
             stream=stream,
-            client=HTTPHandler(client=httpx.Client(transport=_nova_invoke(served_tier))),
+            client=HTTPHandler(client=httpx.Client(transport=_nova_invoke(served_tier, served_latency))),
             aws_access_key_id="fake",
             aws_secret_access_key="fake",
             aws_region_name="us-east-1",
@@ -2961,7 +2969,7 @@ async def _nova_invoke_calls(
         model="bedrock/invoke/us.amazon.nova-pro-v1:0",
         messages=[{"role": "user", "content": "hi"}],
         stream=True,
-        client=AsyncHTTPHandler(transport=_nova_invoke(served_tier)),
+        client=AsyncHTTPHandler(transport=_nova_invoke(served_tier, served_latency)),
         aws_access_key_id="fake",
         aws_secret_access_key="fake",
         aws_region_name="us-east-1",
@@ -3112,4 +3120,208 @@ async def test_a_streamed_converse_call_is_priced_for_the_region_that_served_it(
     assert [url for url in served if re.fullmatch(served_url, url)] == served
     assert logged["response_cost"] == pytest.approx(
         1000 * (price["input_cost_per_token"] + price["output_cost_per_token"])
+    )
+
+
+LATENCY_OPTIMIZED_NOVA: Final = "us.amazon.nova-pro-v1:0"
+LATENCY_OPTIMIZED_LLAMA: Final = "us.meta.llama3-1-70b-instruct-v1:0"
+SERVED_LATENCIES: Final = (
+    pytest.param("optimized", "_latency_optimized", id="optimized"),
+    pytest.param("standard", "", id="standard"),
+    pytest.param(None, "", id="not-reported"),
+)
+
+
+def _served_latency(response: object) -> object:
+    hidden: Final = getattr(response, "_hidden_params", None) or {}
+    return (hidden.get("provider_specific_fields") or {}).get("performance_config_latency")
+
+
+def _latency_priced_cost(key: str, rate_suffix: str, prompt_tokens: int, completion_tokens: int) -> float:
+    row: Final = litellm.model_cost[key]
+    return (
+        prompt_tokens * row[f"input_cost_per_token{rate_suffix}"]
+        + completion_tokens * row[f"output_cost_per_token{rate_suffix}"]
+    )
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize(
+    ("served_tier", "served_latency", "rate_suffix"),
+    [
+        pytest.param(None, "optimized", "_latency_optimized", id="optimized"),
+        pytest.param(None, "standard", "", id="standard"),
+        pytest.param(None, None, "", id="not-reported"),
+        pytest.param("priority", "optimized", "_priority", id="served-priority"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_converse_stream_bills_the_latency_reported_in_metadata(
+    _aws_test_credentials: None,
+    async_mode: bool,
+    served_tier: str | None,
+    served_latency: str | None,
+    rate_suffix: str,
+) -> None:
+    usage: Final = {"inputTokens": 9, "outputTokens": 12, "totalTokens": 21}
+    performance: Final = {
+        **({} if served_latency is None else {"performanceConfig": {"latency": served_latency}}),
+        **({} if served_tier is None else {"serviceTier": {"type": served_tier}}),
+    }
+    metadata: Final = _converse_event_frame("metadata", {"usage": usage, "metrics": {"latencyMs": 1}, **performance})
+    sent: Final[list[object]] = []
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content).get("performanceConfig"))
+        return httpx.Response(
+            200, content=b"".join((*_CONVERSE_CONTENT_FRAMES, metadata)), headers=_event_stream_headers()
+        )
+
+    chunks: Final = await _stream_chunks(
+        {
+            "model": f"bedrock/{LATENCY_OPTIMIZED_NOVA}",
+            "messages": [{"role": "user", "content": "hi"}],
+            "aws_region_name": "us-east-1",
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "performanceConfig": {"latency": "optimized"},
+        },
+        httpx.MockTransport(handle_request),
+        async_mode,
+    )
+    assembled: Final = litellm.stream_chunk_builder(list(chunks))
+    expected_cost: Final = _latency_priced_cost(LATENCY_OPTIMIZED_NOVA, rate_suffix, 9, 12)
+
+    assert sent == [{"latency": "optimized"}]
+    assert _served_latency(assembled) == served_latency
+    assert chunks[-1].model_dump().get("service_tier") == served_tier
+    assert chunks[-1].usage.cost == pytest.approx(expected_cost)
+    assert litellm.completion_cost(
+        completion_response=assembled, model=f"bedrock/{LATENCY_OPTIMIZED_NOVA}"
+    ) == pytest.approx(expected_cost)
+    assert "performance_config_latency" not in json.dumps([chunk.model_dump() for chunk in chunks])
+
+
+@pytest.mark.parametrize(("served_latency", "rate_suffix"), SERVED_LATENCIES)
+@pytest.mark.asyncio
+async def test_a_nova_invoke_call_bills_the_latency_bedrock_served_streamed_or_not(
+    served_latency: str | None, rate_suffix: str
+) -> None:
+    non_streaming, sync_chunks, async_chunks = await _nova_invoke_calls({}, None, served_latency)
+    sync_streamed: Final = litellm.stream_chunk_builder(list(sync_chunks))
+    async_streamed: Final = litellm.stream_chunk_builder(list(async_chunks))
+    expected_cost: Final = _latency_priced_cost(LATENCY_OPTIMIZED_NOVA, rate_suffix, 1000, 1000)
+
+    assert (
+        _served_latency(non_streaming),
+        _served_latency(sync_streamed),
+        _served_latency(async_streamed),
+    ) == (served_latency, served_latency, served_latency)
+    assert non_streaming._hidden_params["response_cost"] == pytest.approx(expected_cost)
+    assert litellm.completion_cost(sync_streamed) == pytest.approx(expected_cost)
+    assert litellm.completion_cost(async_streamed) == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize(("served_latency", "rate_suffix"), SERVED_LATENCIES)
+@pytest.mark.asyncio
+async def test_a_llama_invoke_stream_bills_the_latency_bedrock_served(
+    _aws_test_credentials: None, async_mode: bool, served_latency: str | None, rate_suffix: str
+) -> None:
+    response: Final = await _completed_llama_invoke_stream(
+        (
+            {"generation": "Hi", "prompt_token_count": 9, "generation_token_count": 1, "stop_reason": None},
+            {"generation": "", "prompt_token_count": None, "generation_token_count": 12, "stop_reason": "stop"},
+        ),
+        async_mode,
+        model=LATENCY_OPTIMIZED_LLAMA,
+        reply_headers={} if served_latency is None else {"X-Amzn-Bedrock-PerformanceConfig-Latency": served_latency},
+    )
+
+    assert response.choices[0].message.content == "Hi"
+    assert _served_latency(response) == served_latency
+    assert litellm.completion_cost(
+        completion_response=response, model=f"bedrock/invoke/{LATENCY_OPTIMIZED_LLAMA}"
+    ) == pytest.approx(_latency_priced_cost(LATENCY_OPTIMIZED_LLAMA, rate_suffix, 9, 12))
+
+
+def _latency_optimized_converse_reply(stream: bool) -> httpx.Response:
+    usage: Final = {"inputTokens": 9, "outputTokens": 12, "totalTokens": 21}
+    performance: Final = {"performanceConfig": {"latency": "optimized"}}
+    if stream:
+        metadata: Final = _converse_event_frame("metadata", {"usage": usage, "metrics": {"latencyMs": 1}, **performance})
+        return httpx.Response(
+            200, content=b"".join((*_CONVERSE_CONTENT_FRAMES, metadata)), headers=_event_stream_headers()
+        )
+    return httpx.Response(
+        200,
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+            "stopReason": "end_turn",
+            "usage": usage,
+            **performance,
+        },
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_responses_api_call_on_bedrock_bills_the_latency_bedrock_served(
+    _aws_test_credentials: None, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    sent: Final[list[object]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content).get("performanceConfig"))
+        return _latency_optimized_converse_reply(stream)
+
+    with respx.mock(assert_all_called=False) as bedrock:
+        bedrock.post(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*").mock(side_effect=reply)
+        response: Final = litellm.responses(
+            model=f"bedrock/{LATENCY_OPTIMIZED_NOVA}",
+            input="hi",
+            stream=stream,
+            extra_body={"performanceConfig": {"latency": "optimized"}},
+        )
+        completed: Final = (
+            next(event.response for event in response if event.type == "response.completed") if stream else response
+        )
+
+    assert sent == [{"latency": "optimized"}]
+    assert _served_latency(completed) == "optimized"
+    assert litellm.completion_cost(
+        completion_response=completed, model=f"bedrock/{LATENCY_OPTIMIZED_NOVA}", call_type="responses"
+    ) == pytest.approx(_latency_priced_cost(LATENCY_OPTIMIZED_NOVA, "_latency_optimized", 9, 12))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_an_anthropic_messages_call_on_nova_bills_the_latency_bedrock_served(
+    _aws_test_credentials: None, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    callback: Final = _LoggedCall()
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    sent: Final[list[object]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content).get("performanceConfig"))
+        return _latency_optimized_converse_reply(stream)
+
+    with respx.mock(assert_all_called=False) as bedrock:
+        bedrock.post(url__regex=r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/.*").mock(side_effect=reply)
+        response: Final = await litellm.anthropic_messages(
+            model=f"bedrock/{LATENCY_OPTIMIZED_NOVA}",
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=20,
+            stream=stream,
+            extra_body={"performanceConfig": {"latency": "optimized"}},
+        )
+        if stream:
+            _ = [event async for event in response]
+        logged: Final = await asyncio.wait_for(callback.logged, timeout=10)
+
+    assert sent == [{"latency": "optimized"}]
+    assert logged["response_cost"] == pytest.approx(
+        _latency_priced_cost(LATENCY_OPTIMIZED_NOVA, "_latency_optimized", 9, 12)
     )
