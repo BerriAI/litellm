@@ -12,6 +12,7 @@ import respx
 import litellm
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
+    INTERNAL_CALL_ORIGIN_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
@@ -185,6 +186,7 @@ async def test_non_stream_response_carries_a_verdict_for_the_tool_use_and_bills_
         "user_api_key_team_id": "team-1",
         "headers": {},
         SESSION_ID_INHERITED_METADATA_KEY: True,
+        INTERNAL_CALL_ORIGIN_METADATA_KEY: "safeguards_classifier",
     }
     assert json.dumps({"command": "npm ci"}) in str(classifier_call["messages"][1]["content"])
 
@@ -655,6 +657,27 @@ async def test_the_classifier_and_summary_spend_rows_land_in_the_parent_requests
         "classifier": parent_session,
         "summarizer": parent_session,
     }
+
+
+@pytest.mark.asyncio
+async def test_the_classifier_and_summary_spend_rows_record_which_internal_call_made_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _drain_logging_worker()
+    spend: Final = _SpendRows()
+    monkeypatch.setattr(litellm, "callbacks", [spend])
+    monkeypatch.setattr(litellm, "_async_success_callback", [spend])
+
+    await _send_parent_request(
+        _classifier_and_summarizer_router(),
+        {},
+        LITELLM_METADATA,
+        {"litellm_session_id": "claude-code-session", "litellm_trace_id": "claude-code-session"},
+    )
+
+    assert {
+        row["model_group"]: json.loads(row["metadata"]).get(INTERNAL_CALL_ORIGIN_METADATA_KEY) for row in spend.rows
+    } == {"classifier": "safeguards_classifier", "summarizer": "context_management_summary"}
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from litellm.llms.anthropic.messages.utils import proxy_sub_call_metadata
+from litellm.types.utils import CONTEXT_MANAGEMENT_SUMMARY_CALL_ORIGIN
 from litellm.router_strategy.adaptive_router.config import (
     ADAPTIVE_ROUTER_CHOSEN_MODEL_KEY,
     SIGNAL_GATE_MIN_MESSAGES,
@@ -234,7 +235,7 @@ async def test_hook_never_records_a_sub_call_as_a_turn_of_the_parent_session_it_
         messages=[{"role": "user", "content": "Summarize the conversation so far"}],
         extra_litellm_params={
             "litellm_session_id": "parent-session",
-            "litellm_metadata": proxy_sub_call_metadata({"user_api_key_hash": "key-hash"}),
+            "litellm_metadata": proxy_sub_call_metadata({"user_api_key_hash": "key-hash"}, CONTEXT_MANAGEMENT_SUMMARY_CALL_ORIGIN),
         },
     )
     await hook.async_log_success_event(kwargs, _resp_with_content("summary"), 0.0, 1.0)

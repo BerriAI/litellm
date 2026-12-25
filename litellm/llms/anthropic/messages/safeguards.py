@@ -37,7 +37,7 @@ from litellm.types.llms.anthropic_messages.anthropic_response import AnthropicMe
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.guardrails.guardrail_hooks.decision_model import DEFAULT_DECISION_MODEL_THRESHOLD
 from litellm.types.router import RouterErrors
-from litellm.types.utils import is_decisions_model_mode
+from litellm.types.utils import SAFEGUARDS_CLASSIFIER_CALL_ORIGIN, is_decisions_model_mode
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -532,7 +532,7 @@ def build_safeguards_evaluator(
         classifier_model=classifier_model,
         classifier_context=render_classifier_context(request.get("classifier_context")),
         transcript=render_transcript(messages, read_transcript_limits_setting()),
-        litellm_metadata=proxy_sub_call_metadata(litellm_metadata),
+        litellm_metadata=proxy_sub_call_metadata(litellm_metadata, SAFEGUARDS_CLASSIFIER_CALL_ORIGIN),
         allowed_model_region=getattr(user_api_key_auth, "allowed_model_region", None),
         acompletion=router_acompletion if router_acompletion is not None else litellm.acompletion,
         caller_model_verdict=caller_verdict,

@@ -3500,6 +3500,8 @@ InternalCallOrigin = Literal[
     "llm_as_a_judge_guardrail",
     "background_response_cost_poll",
     "background_response_status_poll",
+    "safeguards_classifier",
+    "context_management_summary",
 ]
 """Which internal litellm feature originated a billed sub-call, so a spend log row
 records that it is not traffic the caller sent."""
@@ -3510,6 +3512,8 @@ SHADOW_EVAL_JUDGE_CALL_ORIGIN: Final[InternalCallOrigin] = "shadow_eval_judge"
 LLM_AS_A_JUDGE_GUARDRAIL_CALL_ORIGIN: Final[InternalCallOrigin] = "llm_as_a_judge_guardrail"
 BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN: Final[InternalCallOrigin] = "background_response_cost_poll"
 BACKGROUND_RESPONSE_STATUS_POLL_CALL_ORIGIN: Final[InternalCallOrigin] = "background_response_status_poll"
+SAFEGUARDS_CLASSIFIER_CALL_ORIGIN: Final[InternalCallOrigin] = "safeguards_classifier"
+CONTEXT_MANAGEMENT_SUMMARY_CALL_ORIGIN: Final[InternalCallOrigin] = "context_management_summary"
 
 
 class StandardLoggingHeuristicV2Forecast(TypedDict):

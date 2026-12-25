@@ -22,8 +22,13 @@ use crate::{
     state::RateLimitedModel,
 };
 
-/// The one internal call origin that still consumes the caller's token limits.
-const COMPACTION_ORIGIN: &str = "autorouter_compaction";
+/// The internal call origins that still consume the caller's token limits: the sub-calls the proxy makes inside
+/// the caller's own request to serve it.
+const CHARGED_ORIGINS: [&str; 3] = [
+    "autorouter_compaction",
+    "safeguards_classifier",
+    "context_management_summary",
+];
 
 /// A usage object, by its Python class.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -400,10 +405,15 @@ impl LoggedCall {
             .is_some_and(|call_type| EMBEDDING_CALL_TYPES.contains(&call_type))
     }
 
-    /// Background evaluations are exempt from the caller's token limits; foreground compaction is
-    /// caller traffic and is charged.
+    /// Background evaluations and the auto-router classifier are exempt from the caller's token limits;
+    /// foreground compaction, the safeguards classifier, and the compaction summary are caller traffic and are
+    /// charged.
     fn exempt(&self) -> bool {
-        json_truthy(&self.origin) && self.origin.as_str() != Some(COMPACTION_ORIGIN)
+        json_truthy(&self.origin)
+            && !self
+                .origin
+                .as_str()
+                .is_some_and(|origin| CHARGED_ORIGINS.contains(&origin))
     }
 
     fn targets(&self) -> TargetFacts {
@@ -779,6 +789,29 @@ mod tests {
                 cached_tokens: 0,
             })
         );
+    }
+
+    #[rstest]
+    #[case::caller_traffic(json!(null), false)]
+    #[case::router_compaction(json!("autorouter_compaction"), false)]
+    #[case::safeguards_classifier(json!("safeguards_classifier"), false)]
+    #[case::compaction_summary(json!("context_management_summary"), false)]
+    #[case::router_classifier(json!("autorouter_classifier"), true)]
+    #[case::shadow_eval_judge(json!("shadow_eval_judge"), true)]
+    fn only_sub_calls_made_inside_the_callers_request_charge_its_token_limits(
+        #[case] origin: Value,
+        #[case] exempt: bool,
+    ) {
+        let call = LoggedCall {
+            call_type: Some("acompletion".to_owned()),
+            origin,
+            combined: LoggedObject::Usage {
+                usage: chat(json!({"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7})),
+            },
+            ..LoggedCall::default()
+        };
+        let facts = call.success_facts(&Resolved::default(), TokenRateLimitType::Total, true);
+        assert_eq!(facts.exempt, exempt);
     }
 
     #[rstest]

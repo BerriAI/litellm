@@ -18,6 +18,7 @@ import litellm
 from litellm._logging import redact_string
 from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
+    INTERNAL_CALL_ORIGIN_METADATA_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_INHERITED_METADATA_KEY,
     X_LITELLM_DISABLE_CALLBACKS,
@@ -29,6 +30,7 @@ from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import REASONING_EFFORT
 from litellm.types.utils import (
     TRUSTED_CALLBACK_VARS_FIELD,
+    InternalCallOrigin,
     ModelInfo,
     StandardCallbackDynamicParams,
     StandardLoggingRecoveredProviderError,
@@ -360,6 +362,7 @@ def proxy_general_settings() -> Mapping[str, object]:
 
 def proxy_sub_call_metadata(
     parent_litellm_metadata: Mapping[str, object] | None,
+    call_origin: InternalCallOrigin,
 ) -> dict[str, object]:  # mutable-ok: the router writes model_group and fallback keys into the metadata it is handed
     """The parent request's auth, budget, and header fields, so a sub-call bills the same key, team, and end
     user, the router filters deployments by the caller's access groups, and header-driven logging options
@@ -368,13 +371,17 @@ def proxy_sub_call_metadata(
     just as they do on the parent, and the caller's session an ``x-litellm-trace-id`` header displaced, so the
     sub-call logs in the session the parent does. The sub-call is marked as inheriting that session, so session-keyed
     routers never count it as a turn of the parent's conversation. The caller's auth object goes without its budget
-    reservation, which belongs to the parent request."""
+    reservation, which belongs to the parent request. The sub-call is stamped with its origin, so its spend log row
+    reads as a litellm-made call rather than one more request the caller sent."""
+    stamps: Final[Mapping[str, object]] = MappingProxyType(
+        {SESSION_ID_INHERITED_METADATA_KEY: True, INTERNAL_CALL_ORIGIN_METADATA_KEY: call_origin}
+    )
     if not parent_litellm_metadata:
-        return {SESSION_ID_INHERITED_METADATA_KEY: True}
+        return {**stamps}
     carried: Final = {
         **{key: parent_litellm_metadata[key] for key in PROXY_SUB_CALL_METADATA_KEYS if key in parent_litellm_metadata},
         **minted_session_metadata(parent_litellm_metadata),
-        SESSION_ID_INHERITED_METADATA_KEY: True,
+        **stamps,
     }
     caller: Final = parent_litellm_metadata.get(_USER_API_KEY_AUTH_METADATA_KEY)
     if caller is None:
