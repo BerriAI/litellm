@@ -5779,6 +5779,8 @@ class TestModelInfoCostMapEchoFilter:
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_tool_framing", 0),
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_responses_framing", 0),
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_responses_tool_framing", 0),
+            ("azure_ai/grok-4-1-fast-non-reasoning", "token_count_user_turn_framing", 0),
+            ("azure_ai/grok-4-1-fast-non-reasoning", "token_count_tool_call_framing", 0),
         ],
     )
     def test_token_count_setting_is_stored_only_when_the_operator_changed_it(

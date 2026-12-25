@@ -176,8 +176,10 @@ attributes! {
     /// The request fields this host reads to turn thinking on or off.
     token_count_thinking_switches: Vec<TokenCountThinkingSwitch>,
     token_count_tokenizer: TokenCountTokenizer,
+    token_count_tool_call_framing: u64 as NumericCount,
     token_count_tool_framing: u64 as NumericCount,
     token_count_tool_template: TokenCountToolTemplate,
+    token_count_user_turn_framing: u64 as NumericCount,
     /// Provider default tokens-per-minute limit.
     tpm: u64 as Count,
     use_openai_responses_path: bool,
@@ -901,6 +903,10 @@ mod tests {
     #[case::responses_framing_as_a_flag("token_count_responses_framing", json!(false), false)]
     #[case::responses_tool_framing("token_count_responses_tool_framing", json!(267), true)]
     #[case::responses_tool_framing_written_as_text("token_count_responses_tool_framing", json!("267"), false)]
+    #[case::user_turn_framing("token_count_user_turn_framing", json!(19), true)]
+    #[case::negative_user_turn_framing("token_count_user_turn_framing", json!(-1), false)]
+    #[case::tool_call_framing("token_count_tool_call_framing", json!(21), true)]
+    #[case::tool_call_framing_written_as_text("token_count_tool_call_framing", json!("21"), false)]
     #[case::thinking_framing("token_count_thinking_framing", json!(24), true)]
     #[case::thinking_framing_as_a_flag("token_count_thinking_framing", json!(true), false)]
     #[case::non_thinking_framing("token_count_non_thinking_framing", json!(23), true)]

@@ -1575,6 +1575,39 @@ def sends_function_tools(tools: Sequence[object] | None) -> bool:
     return tools is not None and any(_named_function_definitions(tools))
 
 
+def _block_type(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    return None if fields is None else fields.get("type")
+
+
+def _is_user_turn(message: Mapping[str, object]) -> bool:
+    if message.get("role") != "user":
+        return False
+    blocks: Final = as_object_list(message.get("content"))
+    return not blocks or any(_block_type(block) != "tool_result" for block in blocks)
+
+
+def _tool_call_count(message: Mapping[str, object]) -> int:
+    if message.get("role") != "assistant":
+        return 0
+    tool_calls: Final = as_object_list(message.get("tool_calls")) or ()
+    tool_use_blocks: Final = sum(
+        _block_type(block) == "tool_use" for block in as_object_list(message.get("content")) or ()
+    )
+    return len(tool_calls) + int(message.get("function_call") is not None) + tool_use_blocks
+
+
+@dataclass(frozen=True, slots=True)
+class TurnFraming:
+    user_turn: int = 0
+    tool_call: int = 0
+
+    def tokens(self, messages: Sequence[object] | None) -> int:
+        conversation: Final = tuple(message for message in map(as_str_mapping, messages or ()) if message is not None)
+        later_user_turns: Final = max(sum(map(_is_user_turn, conversation)) - 1, 0)
+        return self.user_turn * later_user_turns + self.tool_call * sum(map(_tool_call_count, conversation))
+
+
 def _without_false_strict(function: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in function.items() if key != "strict" or value}
 

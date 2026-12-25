@@ -286,6 +286,8 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     token_count_tool_framing: ReadOnly[int | None]
     token_count_responses_framing: ReadOnly[int | None]
     token_count_responses_tool_framing: ReadOnly[int | None]
+    token_count_user_turn_framing: ReadOnly[int | None]
+    token_count_tool_call_framing: ReadOnly[int | None]
     token_count_model: ReadOnly[TokenCountModelInfo | None]
     token_count_tokenizer: ReadOnly[TokenCountTokenizer | None]
 
@@ -4520,6 +4522,8 @@ DEPLOYMENT_SCOPED_TOKEN_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
         "token_count_tool_framing",
         "token_count_responses_framing",
         "token_count_responses_tool_framing",
+        "token_count_user_turn_framing",
+        "token_count_tool_call_framing",
         "token_count_model",
     }
 )

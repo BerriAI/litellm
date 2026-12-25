@@ -2537,6 +2537,54 @@ async def test_an_xai_count_adds_the_framing_of_its_request_kind(
 
 
 
+@pytest.mark.asyncio
+async def test_an_xai_count_adds_the_turn_framing_for_each_later_user_turn_and_each_tool_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setattr(
+        proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {
+                    "model_name": "grok",
+                    "litellm_params": {"model": "xai/grok-4.7", "api_key": "xai-deployment-key"},
+                    "model_info": {
+                        "token_count_framing": 7,
+                        "token_count_user_turn_framing": 5,
+                        "token_count_tool_call_framing": 9,
+                    },
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    conversation: Final = [
+        {"role": "user", "content": "Weather in Paris and Rome?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+                {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_0", "content": "18C"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "19C"},
+        {"role": "assistant", "content": "18C in Paris and 19C in Rome."},
+        {"role": "user", "content": "And tomorrow?"},
+    ]
+    with respx.mock:
+        respx.post("https://api.x.ai/v1/tokenize-text").mock(return_value=_xai_token_ids(11))
+        response: Final = await count_request_tokens(
+            request=TokenCountRequest(model="grok", messages=conversation), call_endpoint=True
+        )
+
+    assert (response.total_tokens, response.count_source) == (11 + REPLY_PRIMER_TOKENS + 7 + 5 + 2 * 9, "provider")
+
+
 def test_responses_input_tokens_sends_a_json_schema_text_format_to_xai_with_the_prompt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4887,6 +4935,254 @@ async def test_a_host_whose_tool_prompt_grows_with_the_schema_counts_at_or_a_bou
     assert (
         billed_prompt_tokens <= counted <= billed_prompt_tokens + most_over
     ), f"{model} counted {counted} for a request billed {billed_prompt_tokens}"
+
+
+_EARLIER_TURN_TOPICS: Final = (
+    "the tallest mountain",
+    "how bees make honey",
+    "the speed of light",
+    "why the sky is blue",
+    "the largest ocean",
+    "how tides work",
+    "the boiling point of water",
+    "who wrote Hamlet",
+    "the capital of Japan",
+    "how rainbows form",
+    "the longest river",
+    "what a black hole is",
+)
+_WEATHER_CITIES: Final = ("Paris", "Rome", "Oslo", "Lima", "Cairo", "Tokyo")
+_WEATHER_TASK: Final = "What is the weather in Paris, Rome, Oslo, Lima, Cairo and Tokyo?"
+
+
+def _earlier_pairs(count: int) -> tuple[dict[str, object], ...]:
+    return (
+        *itertools.chain.from_iterable(
+            (
+                {"role": "user", "content": f"Tell me one short fact about {topic}."},
+                {"role": "assistant", "content": f"Here is a short fact about {topic}: it is well studied."},
+            )
+            for topic in _EARLIER_TURN_TOPICS[:count]
+        ),
+        {"role": "user", "content": "What is the weather in Paris?"},
+    )
+
+
+def _tool_use(index: int, city: str) -> dict[str, object]:
+    return {"type": "tool_use", "id": f"toolu_{index}", "name": "get_weather", "input": {"city": city}}
+
+
+def _tool_result(index: int, city: str) -> dict[str, object]:
+    return {"type": "tool_result", "tool_use_id": f"toolu_{index}", "content": f"18C and sunny in {city}"}
+
+
+def _anthropic_tool_round_trips(count: int, result_text: str | None = None) -> tuple[dict[str, object], ...]:
+    note: Final = () if result_text is None else ({"type": "text", "text": result_text},)
+    return (
+        {"role": "user", "content": _WEATHER_TASK},
+        *itertools.chain.from_iterable(
+            (
+                {"role": "assistant", "content": [_tool_use(index, city)]},
+                {"role": "user", "content": [_tool_result(index, city), *note]},
+            )
+            for index, city in enumerate(_WEATHER_CITIES[:count])
+        ),
+    )
+
+
+def _anthropic_parallel_tool_calls(count: int) -> tuple[dict[str, object], ...]:
+    cities: Final = tuple(enumerate(_WEATHER_CITIES[:count]))
+    return (
+        {"role": "user", "content": _WEATHER_TASK},
+        {"role": "assistant", "content": [_tool_use(index, city) for index, city in cities]},
+        {"role": "user", "content": [_tool_result(index, city) for index, city in cities]},
+    )
+
+
+def _openai_function(tool: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "type": "function",
+        "function": {"name": tool["name"], "description": tool["description"], "parameters": tool["input_schema"]},
+    }
+
+
+def _openai_tool_call(index: int, city: str) -> dict[str, object]:
+    return {
+        "id": f"call_{index}",
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+    }
+
+
+def _openai_tool_round_trips(count: int) -> tuple[dict[str, object], ...]:
+    return (
+        {"role": "user", "content": _WEATHER_TASK},
+        *itertools.chain.from_iterable(
+            (
+                {"role": "assistant", "content": None, "tool_calls": [_openai_tool_call(index, city)]},
+                {"role": "tool", "tool_call_id": f"call_{index}", "content": f"18C and sunny in {city}"},
+            )
+            for index, city in enumerate(_WEATHER_CITIES[:count])
+        ),
+    )
+
+
+def _responses_tool_round_trips(count: int) -> tuple[dict[str, object], ...]:
+    return (
+        {"type": "message", "role": "user", "content": _WEATHER_TASK},
+        *itertools.chain.from_iterable(
+            (
+                {
+                    "type": "function_call",
+                    "call_id": f"call_{index}",
+                    "name": "get_weather",
+                    "arguments": json.dumps({"city": city}),
+                },
+                {"type": "function_call_output", "call_id": f"call_{index}", "output": f"18C and sunny in {city}"},
+            )
+            for index, city in enumerate(_WEATHER_CITIES[:count])
+        ),
+    )
+
+
+def _as_responses_input(messages: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
+    return tuple({"type": "message", **message} for message in messages)
+
+
+async def _route_count(route: str, conversation: tuple[dict[str, object], ...], tools: bool) -> int:
+    from litellm.proxy.response_api_endpoints.endpoints import responses_input_tokens
+
+    match route:
+        case "messages":
+            body: Final = {"model": "counted", "messages": list(conversation), **({"tools": [_GET_WEATHER]} if tools else {})}
+            counted: Final = await anthropic_count_tokens(
+                _json_request(body, "python-httpx/0.28.1"), Response(), UserAPIKeyAuth()
+            )
+            assert isinstance(counted, dict)
+            return counted["input_tokens"]
+        case "utils":
+            utils_counted: Final = await token_counter(
+                request=TokenCountRequest(
+                    model="counted",
+                    messages=list(conversation),
+                    tools=[_openai_function(_GET_WEATHER)] if tools else None,
+                ),
+                http_request=_json_request({}, "python-httpx/0.28.1"),
+                fastapi_response=Response(),
+                user_api_key_dict=UserAPIKeyAuth(),
+            )
+            return utils_counted.total_tokens
+        case _:
+            responses_body: Final = {
+                "model": "counted",
+                "input": list(conversation),
+                **({"tools": [_responses_function(_GET_WEATHER)]} if tools else {}),
+            }
+            responses_counted: Final = await responses_input_tokens(
+                request=_json_request(responses_body, "python-httpx/0.28.1"),
+                fastapi_response=Response(),
+                general_settings=MappingProxyType({}),
+                token_counter=count_request_tokens,
+                llm_router=litellm.proxy.proxy_server.llm_router,
+                user_api_key_dict=UserAPIKeyAuth(),
+                response_id_security=None,
+                managed_files=None,
+            )
+            assert isinstance(responses_counted, dict)
+            return responses_counted["input_tokens"]
+
+
+# usage.input_tokens (plus cache_read_input_tokens on POST /v1/messages) that POST /v1/messages, POST
+# /v1/chat/completions and POST /v1/responses billed on 2026-12-25 through Perplexity xai/grok-4.3 and Azure AI Foundry
+# grok-4-1-fast-non-reasoning for these conversations, each with get_weather when it carries tool calls. Perplexity
+# bills about 19 tokens for each user message past the first and Azure about 3 per earlier pair and 22 per tool call,
+# which xAI's own grok-4.3 does not, so one flat framing per request falls further under the bill every turn. Azure's
+# Responses tool requests and Perplexity's tool requests already count over their bill by the growing tool preamble
+# the test above bounds
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "route", "conversation", "tools", "billed_prompt_tokens", "most_over"),
+    [
+        *(
+            pytest.param(_PERPLEXITY_GROK_4_3, route, conversation, False, billed, 4, id=f"perplexity-{route}-{pairs}")
+            for route, (pairs, conversation, billed) in itertools.product(
+                ("messages", "utils"),
+                ((1, _earlier_pairs(1), 270), (3, _earlier_pairs(3), 378), (6, _earlier_pairs(6), 538)),
+            )
+        ),
+        pytest.param(_PERPLEXITY_GROK_4_3, "messages", _earlier_pairs(12), False, 862, 4, id="perplexity-messages-12"),
+        pytest.param(
+            _PERPLEXITY_GROK_4_3, "responses", _as_responses_input(_earlier_pairs(12)), False, 862, 4,
+            id="perplexity-responses-12",
+        ),
+        pytest.param(
+            _PERPLEXITY_GROK_4_3, "messages", _anthropic_tool_round_trips(4), True, 404, 110,
+            id="perplexity-messages-tool-results-are-no-user-turn",
+        ),
+        pytest.param(
+            _PERPLEXITY_GROK_4_3, "messages", _anthropic_tool_round_trips(4, "Keep going."), True, 504, 110,
+            id="perplexity-messages-tool-results-with-text-are-user-turns",
+        ),
+        *(
+            pytest.param(
+                _AZURE_GROK_4_1_NON_REASONING, route, conversation, False, billed, 4, id=f"azure-{route}-{pairs}"
+            )
+            for route, (pairs, conversation, billed) in itertools.product(
+                ("messages", "utils"),
+                ((1, _earlier_pairs(1), 211), (3, _earlier_pairs(3), 287), (12, _earlier_pairs(12), 627)),
+            )
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "responses", _as_responses_input(_earlier_pairs(6)), False, 405, 4,
+            id="azure-responses-6",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "messages", _anthropic_tool_round_trips(1), True, 422, 10,
+            id="azure-messages-1-tool-call",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "messages", _anthropic_tool_round_trips(6), True, 640, 10,
+            id="azure-messages-6-tool-calls",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "messages", _anthropic_parallel_tool_calls(3), True, 495, 10,
+            id="azure-messages-3-parallel-tool-calls",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "messages", _anthropic_tool_round_trips(4, "Keep going."), True, 581, 10,
+            id="azure-messages-tool-results-with-text",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "utils", _openai_tool_round_trips(6), True, 640, 20,
+            id="azure-utils-6-tool-calls",
+        ),
+        pytest.param(
+            _AZURE_GROK_4_1_NON_REASONING, "responses", _responses_tool_round_trips(6), True, 449, 80,
+            id="azure-responses-6-tool-calls",
+        ),
+    ],
+)
+async def test_a_multi_turn_conversation_counts_at_or_just_over_the_bill_on_a_host_that_frames_each_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    route: str,
+    conversation: tuple[dict[str, object], ...],
+    tools: bool,
+    billed_prompt_tokens: int,
+    most_over: int,
+):
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        _single_deployment_router({"model": model, "api_base": _NATIVE_RESPONSES_BASE[model]}, {}),
+    )
+
+    counted: Final = await _route_count(route, conversation, tools)
+
+    assert (
+        billed_prompt_tokens <= counted <= billed_prompt_tokens + most_over
+    ), f"{model} counted {counted} on {route} for a conversation billed {billed_prompt_tokens}"
 
 
 @pytest.mark.usefixtures("checked_in_cost_map")

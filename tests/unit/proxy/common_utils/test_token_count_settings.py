@@ -4,6 +4,7 @@ from typing import Final
 
 import pytest
 
+from litellm.litellm_core_utils.token_counter import TurnFraming
 from litellm.llms.bedrock.common_utils import get_bedrock_base_model
 from litellm.proxy.common_utils.token_count_settings import (
     ProviderCountFailure,
@@ -239,6 +240,33 @@ def test_an_operator_framing_applies_to_every_request_kind_the_cost_map_splits_m
         configured=configured, default=_PER_API_COST_MAP, deployment_region=_in_us_west_2
     )
     assert _hidden_prompts(settings) == expected
+
+
+_TURN_FRAMED_COST_MAP: Final = {
+    "token_count_framing": 161,
+    "token_count_user_turn_framing": 3,
+    "token_count_tool_call_framing": 22,
+}
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ({}, TurnFraming(user_turn=3, tool_call=22)),
+        ({"token_count_user_turn_framing": 5}, TurnFraming(user_turn=5, tool_call=22)),
+        ({"token_count_tool_call_framing": 0}, TurnFraming(user_turn=3, tool_call=0)),
+        ({"token_count_framing": 500}, TurnFraming()),
+        ({"token_count_framing": 500, "token_count_user_turn_framing": 7}, TurnFraming(user_turn=7)),
+        ({"token_count_user_turn_framing": -1, "token_count_tool_call_framing": "22"}, TurnFraming(3, 22)),
+    ],
+)
+def test_an_operator_framing_replaces_the_turn_framing_measured_on_the_cost_map_host(
+    configured: dict[str, object], expected: TurnFraming
+) -> None:
+    settings: Final = resolve_token_count_settings(
+        configured=configured, default=_TURN_FRAMED_COST_MAP, deployment_region=_in_us_west_2
+    )
+    assert settings.turn_framing == expected
 
 
 def test_no_setting_anywhere_means_the_model_counts_itself_without_framing() -> None:

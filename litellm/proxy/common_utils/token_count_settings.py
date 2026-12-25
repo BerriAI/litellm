@@ -1,5 +1,5 @@
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 import litellm
 from litellm.anthropic_interface.exceptions.exception_mapping_utils import AnthropicExceptionMapping
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.token_counter import TurnFraming
 from litellm.proxy._types import ProxyException
 from litellm.types.token_count import TokenCountProvider, TokenCountSourceFields, TokenCountTokenizer
 from litellm.types.utils import LlmProviders, TokenCountResponse
@@ -59,6 +60,7 @@ class TokenCountSettings:
     tool_framing: int | None = None
     responses_framing: int | None = None
     responses_tool_framing: int | None = None
+    turn_framing: TurnFraming = field(default_factory=TurnFraming)
 
     @property
     def frames_counts(self) -> bool:
@@ -222,6 +224,10 @@ def resolve_token_count_settings(
             "token_count_responses_tool_framing",
             "token_count_responses_framing",
             "token_count_tool_framing",
+        ),
+        turn_framing=TurnFraming(
+            user_turn=_configured_framing(configured, default, "token_count_user_turn_framing") or 0,
+            tool_call=_configured_framing(configured, default, "token_count_tool_call_framing") or 0,
         ),
     )
 
