@@ -311,6 +311,28 @@ class McpClient:
             response_type=McpToolsListResponse,
         )
 
+    @step("Wait for /v1/mcp/server/health to report the key's MCP servers healthy")
+    def await_healthy(self, key: str, server_ids: list[str]) -> None:
+        """Poll /v1/mcp/server/health as `key` until every server in `server_ids`
+        is healthy. Fails at poll_timeout.
+
+        Each read opens a new session against the upstream, so one read can report
+        a live server unhealthy when that single handshake fails.
+        """
+        deadline = time.monotonic() + self.proxy.poll_timeout
+        while True:
+            result = self.server_health(key, server_ids)
+            if isinstance(result, Success):
+                statuses = {row.server_id: row.status for row in result.data.root}
+                if all(statuses.get(server_id) == "healthy" for server_id in server_ids):
+                    return
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"servers {server_ids} never all reported healthy within "
+                    f"{self.proxy.poll_timeout}s; last /v1/mcp/server/health: {result}"
+                )
+            time.sleep(self.proxy.poll_interval)
+
     @step("Read the MCP tool search settings from /get/mcp_tool_search_settings")
     def get_mcp_tool_search_settings(self) -> McpToolSearchSettings:
         return unwrap(
