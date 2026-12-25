@@ -399,6 +399,68 @@ def test_create_ends_a_session_the_keys_rate_limit_kept_its_meter_from_joining_w
     assert hangup.call_count == 0, "the session ended over its sideband, which also reports what it billed"
 
 
+@pytest.mark.asyncio
+async def test_create_answers_the_refusal_before_it_finishes_ending_the_session(
+    live_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.proxy import proxy_server
+
+    respx_mock.post("https://api.openai.com/v1/live/sessions").mock(
+        return_value=httpx.Response(
+            201, json={"session": {"id": "live_upstream"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
+        )
+    )
+    ending_may_finish: Final = asyncio.Event()
+    ended: Final[list[str]] = []  # mutable-ok: records each session the proxy finished ending
+
+    async def _meter_refused(_session: _LiveSession, _auth: UserAPIKeyAuth) -> bool:
+        return False
+
+    async def _slow_to_end(session: _LiveSession, *_args: object) -> None:
+        await ending_may_finish.wait()
+        ended.append(session.session_id)
+
+    monkeypatch.setattr(live_endpoints, "_start_live_billing_sideband", _meter_refused)
+    monkeypatch.setattr(live_endpoints, "_end_unmetered_session", _slow_to_end)
+    answered: Final[asyncio.Future[int]] = asyncio.get_running_loop().create_future()
+    statuses: Final[list[int]] = []  # mutable-ok: the status the ASGI app sends
+    request_messages: Final = iter(({"type": "http.request", "body": json.dumps(_CREATE_BODY).encode()},))
+
+    async def _receive() -> dict[str, object]:
+        message: Final = next(request_messages, None)
+        if message is None:
+            await asyncio.Event().wait()
+        return message or {}
+
+    async def _send(message: dict[str, object]) -> None:
+        if message["type"] == "http.response.start" and isinstance(message["status"], int):
+            statuses.append(message["status"])
+        if message["type"] == "http.response.body" and not message.get("more_body"):
+            answered.set_result(statuses[0])
+
+    scope: Final = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/live/sessions",
+        "raw_path": b"/v1/live/sessions",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"testserver"), (b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+    }
+    app_call: Final = asyncio.create_task(proxy_server.app(scope, _receive, _send))
+
+    assert await asyncio.wait_for(answered, 5) == 503
+    assert ended == [], "the caller must not wait for the provider session to be ended"
+    ending_may_finish.set()
+    await asyncio.wait_for(app_call, 5)
+    assert ended == ["live_upstream"], "the refused session must still be ended once the caller has its answer"
+
+
 def test_create_starts_a_session_without_a_sideband_when_webrtc_metering_is_turned_off(
     live_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

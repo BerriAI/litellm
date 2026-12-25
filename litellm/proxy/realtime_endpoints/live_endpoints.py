@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSoc
 from fastapi import status as http_status
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
+from starlette.background import BackgroundTask
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
@@ -31,6 +32,7 @@ from litellm.proxy.realtime_endpoints.live_delegation import (
     live_client_frame,
 )
 from litellm.proxy.realtime_endpoints.sideband import (
+    SIDEBAND_ATTACH_TIMEOUT_SECONDS,
     SidebandClientWebSocket,
     end_call,
     join_sideband,
@@ -211,7 +213,9 @@ async def _hung_up(upstream: LiveUpstream, session_id: str) -> bool:
     http_client: Final = get_async_httpx_client(llm_provider=httpxSpecialProvider.PassThroughEndpoint)
     try:
         response: Final = await http_client.post(  # pyright: ignore[reportUnknownMemberType]  # untyped dict params
-            _http_url(upstream, f"/{quote(session_id, safe='')}/hangup"), headers=dict(upstream.headers)
+            _http_url(upstream, f"/{quote(session_id, safe='')}/hangup"),
+            headers=dict(upstream.headers),
+            timeout=SIDEBAND_ATTACH_TIMEOUT_SECONDS,
         )
     except httpx.HTTPError:
         return False
@@ -232,8 +236,8 @@ async def _end_unmetered_session(
         )
         return
     verbose_proxy_logger.error(
-        "The proxy could neither meter nor end Live session %s on deployment %s, so the provider keeps it running "
-        "and what it bills is on no key",
+        "The proxy could neither meter nor end Live session %s on deployment %s, so it may still be running "
+        "and what the provider bills for it is on no key",
         session.session_id,
         session.deployment_id,
     )
@@ -326,10 +330,10 @@ async def create_live_session(
     )
     metered: Final = webrtc_calls_are_metered(general_settings)  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy settings dict
     if metered and not await _start_live_billing_sideband(live_session, user_api_key_dict):
-        await _end_unmetered_session(live_session, upstream, user_api_key_dict)
-        raise HTTPException(
+        return JSONResponse(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="The proxy could not join this session to meter it, so the session was not started",
+            content={"detail": "The proxy could not join this session to meter it, so the session was not started"},
+            background=BackgroundTask(_end_unmetered_session, live_session, upstream, user_api_key_dict),
         )
     return JSONResponse(
         status_code=upstream_response.status_code,
