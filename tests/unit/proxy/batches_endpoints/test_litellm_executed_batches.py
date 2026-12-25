@@ -1594,38 +1594,44 @@ async def test_a_row_naming_a_managed_file_the_batch_key_may_not_read_fails_with
     }
 
 
-async def test_a_line_a_guardrail_blocks_answers_the_direct_routes_full_error_body() -> None:
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {
+            "error": "Content blocked: keyword 'launch' detected",
+            "keyword": "launch",
+            "guardrail_name": "keyword-filter",
+            "guardrail_mode": "pre_call",
+        },
+        {"error": "blocked", "checked_at": datetime(2026, 12, 25, 9, 30, tzinfo=timezone.utc)},
+    ],
+    ids=["guardrail block", "detail that is not JSON"],
+)
+async def test_an_http_error_from_the_model_call_fails_only_its_line_with_the_usual_error_body(
+    detail: Mapping[str, object],
+) -> None:
     harness: Final = make_runner()
-    detail: Final = {
-        "error": "Content blocked: keyword 'launch' detected",
-        "keyword": "launch",
-        "guardrail_name": "keyword-filter",
-        "guardrail_mode": "pre_call",
-    }
+    blocked: Final = HTTPException(status_code=400, detail=detail)
     reply: Final = chat_response("hi 1")
 
     def dispatch(messages: Sequence[Mapping[str, str]], **_: object) -> ModelResponse:
         if messages[0]["content"] == "hi 1":
             return reply
-        raise HTTPException(status_code=400, detail=detail)
+        raise blocked
 
     harness.router.acompletion.side_effect = dispatch
     _, finished = await harness.create_and_finish()
 
+    assert finished.status == "completed"
     assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    assert set(harness.uploads.calls[0].lines()) == {"row-1"}
     error_lines: Final = harness.uploads.calls[1].lines()
     assert set(error_lines) == {"row-2"}
     response: Final = error_lines["row-2"]["response"]
     assert isinstance(response, dict)
     assert response["status_code"] == 400
     assert response["body"] == {
-        "error": {
-            "message": "Content blocked: keyword 'launch' detected",
-            "type": "invalid_request_error",
-            "param": None,
-            "code": "400",
-            "provider_specific_fields": detail,
-        }
+        "error": {"message": str(blocked), "type": "HTTPException", "param": None, "code": None}
     }
 
 
@@ -1693,3 +1699,33 @@ async def test_a_rewrite_or_answer_from_the_managed_files_hook_never_reaches_the
     kwargs: Final = harness.router.acompletion.await_args.kwargs
     assert set(kwargs) == {"messages", "model", "metadata", "disable_fallbacks"}
     assert kwargs["messages"] == [{"role": "user", "content": "hi 1"}]
+
+
+class UnreachableFileStore(FakeManagedBatchStore):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: CallTypesLiteral,
+    ) -> None:
+        if data["messages"] == [{"role": "user", "content": "hi 2"}]:
+            raise RuntimeError("database is down")
+
+
+async def test_a_file_check_that_cannot_reach_its_store_fails_only_its_line() -> None:
+    harness: Final = make_runner(store_factory=UnreachableFileStore)
+    _, finished = await harness.create_and_finish()
+
+    assert finished.status == "completed"
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    assert harness.router.acompletion.await_count == 1
+    assert set(harness.uploads.calls[0].lines()) == {"row-1"}
+    error_lines: Final = harness.uploads.calls[1].lines()
+    assert set(error_lines) == {"row-2"}
+    response: Final = error_lines["row-2"]["response"]
+    assert isinstance(response, dict)
+    assert response["status_code"] == 500
+    assert response["body"] == {
+        "error": {"message": "database is down", "type": "RuntimeError", "param": None, "code": None}
+    }

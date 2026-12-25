@@ -387,15 +387,6 @@ def _proxy_error_body(error: _SerializedError) -> Mapping[str, object]:
     return body
 
 
-def _failed_row(custom_id: str, error: Exception) -> RowOutcome:
-    match error:
-        case StarletteHTTPException():
-            answered: Final = proxy_exception_from_http_exception(error, {})
-            return RowOutcome(custom_id, int(answered.code), _proxy_error_body(answered), succeeded=False)
-        case _:
-            return RowOutcome(custom_id, _status_code_of(error), _error_body(error), succeeded=False)
-
-
 def _line_response(outcome: RowOutcome | ExpiredRow) -> _ResultResponse | None:
     if isinstance(outcome, ExpiredRow):
         return None
@@ -685,12 +676,23 @@ class LiteLLMExecutedBatchRunner:
 
     async def _row_outcome(self, run: _BatchRun, line: BatchInputLine) -> RowOutcome:
         try:
-            body: Final = await self._dispatch(run, line)
+            answer: Final = await self._dispatch(run, line)
         except Exception as e:  # noqa: BLE001  # a provider error becomes the row's error line, never a crashed batch
-            return _failed_row(line.custom_id, e)
-        return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
+            return RowOutcome(
+                custom_id=line.custom_id, status_code=_status_code_of(e), body=_error_body(e), succeeded=False
+            )
+        match answer:
+            case ProxyException():
+                return RowOutcome(
+                    custom_id=line.custom_id,
+                    status_code=int(answer.code),
+                    body=_proxy_error_body(answer),
+                    succeeded=False,
+                )
+            case _:
+                return RowOutcome(custom_id=line.custom_id, status_code=200, body=answer, succeeded=True)
 
-    async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
+    async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object] | ProxyException:
         params: Final = MappingProxyType(
             {
                 **_without_proxy_owned_metadata(line.body),
@@ -699,16 +701,22 @@ class LiteLLMExecutedBatchRunner:
                 "disable_fallbacks": True,
             }
         )
-        await self._refuse_files_the_key_may_not_read(run, params)
+        refusal: Final = await self._file_access_refusal(run, params)
+        if refusal is not None:
+            return refusal
         return _dump(await self._router_call(run.endpoint)(**params))
 
-    async def _refuse_files_the_key_may_not_read(self, run: _BatchRun, params: Mapping[str, object]) -> None:
-        await self.managed_files.async_pre_call_hook(
-            user_api_key_dict=run.user_api_key_dict,
-            cache=self.proxy_logging_obj.hook_cache,
-            data=copy.deepcopy({**params}),
-            call_type=_CALL_TYPES[run.endpoint],
-        )
+    async def _file_access_refusal(self, run: _BatchRun, params: Mapping[str, object]) -> ProxyException | None:
+        try:
+            await self.managed_files.async_pre_call_hook(
+                user_api_key_dict=run.user_api_key_dict,
+                cache=self.proxy_logging_obj.hook_cache,
+                data=copy.deepcopy({**params}),
+                call_type=_CALL_TYPES[run.endpoint],
+            )
+        except StarletteHTTPException as e:
+            return proxy_exception_from_http_exception(e, {})
+        return None
 
     def _router_call(self, endpoint: BatchEndpoint) -> _RouterCall:
         method: Final[object] = getattr(self.llm_router, _CALL_TYPES[endpoint], None)
