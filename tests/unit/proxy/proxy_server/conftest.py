@@ -663,3 +663,66 @@ def azure_stream_cut(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRout
         ("user_model", None),
     ):
         monkeypatch.setattr(proxy_server, name, value)
+
+
+MISTRAL_STREAM_USAGE: Final = {"prompt_tokens": 22, "completion_tokens": 18, "total_tokens": 40}
+
+
+@pytest.fixture
+def mistral_stream(monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter) -> None:
+    import json
+
+    import httpx
+
+    import litellm
+    from litellm import Router
+    from litellm.proxy import proxy_server
+
+    def _chunk(choice: dict[str, object], **extra: object) -> str:
+        body: Final = {
+            "id": "mistral-stream",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "mistral-large-4-0",
+            "choices": [{"index": 0, **choice}],
+            **extra,
+        }
+        return f"data: {json.dumps(body)}\n\n"
+
+    api_base: Final = "https://mistral.example/v1"
+    respx_mock.post(f"{api_base}/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content="".join(
+                (
+                    _chunk({"delta": {"role": "assistant", "content": "pong"}, "finish_reason": None}),
+                    _chunk({"delta": {"content": ""}, "finish_reason": "stop"}, usage=MISTRAL_STREAM_USAGE),
+                    "data: [DONE]\n\n",
+                )
+            ),
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "mistral-large-4-0",
+                "litellm_params": {
+                    "model": "mistral/mistral-large-4-0",
+                    "api_base": api_base,
+                    "api_key": "mistral-key",
+                    "max_retries": 0,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for name, value in (
+        ("llm_router", router),
+        ("llm_model_list", router.registry().all()),
+        ("prisma_client", None),
+        ("general_settings", {}),
+        ("user_model", None),
+    ):
+        monkeypatch.setattr(proxy_server, name, value)

@@ -121,6 +121,7 @@ from litellm.litellm_core_utils.core_helpers import (
     http_error_status,
     independent_snapshot,
     is_expected_client_error,
+    is_mistral_sdk_user_agent,
     map_finish_reason,
     process_response_headers,
     proxy_request_headers,
@@ -1186,6 +1187,14 @@ def model_deployments_support_stream_options(
 
 _STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECTED_FIELD)
 _STREAM_USAGE_TRACKED_ROUTES: Final = frozenset({"acompletion", "atext_completion"})
+
+
+def stream_usage_settings_for_client(general_settings: Mapping[str, object], user_agent: str) -> Mapping[str, object]:
+    """Mistral's API reports usage on every stream unasked, so its SDKs never send stream_options and Mistral Vibe
+    fails a turn that streams no usage"""
+    if general_settings.get("always_include_stream_usage") is False or not is_mistral_sdk_user_agent(user_agent):
+        return general_settings
+    return {**general_settings, "always_include_stream_usage": True}
 
 
 def stream_usage_tracking_updates(
@@ -4146,7 +4155,9 @@ class ProxyBaseLLMRequestProcessing:
         self.data.update(
             stream_usage_tracking_updates(
                 data=self.data,
-                general_settings=general_settings,
+                general_settings=stream_usage_settings_for_client(
+                    general_settings, request.headers.get("user-agent", "")
+                ),
                 route_type=route_type,
                 supports_stream_options=lambda: model_deployments_support_stream_options(
                     model=self.data.get("model"),

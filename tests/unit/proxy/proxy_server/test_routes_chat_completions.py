@@ -16,7 +16,7 @@ import pytest
 
 from litellm.proxy import common_request_processing, proxy_server
 
-from .conftest import normalize  # type: ignore[import-not-found]
+from .conftest import MISTRAL_STREAM_USAGE, normalize  # type: ignore[import-not-found]
 
 HAPPY_RESPONSE = {
     "id": "chatcmpl-test",
@@ -124,6 +124,33 @@ def test_an_azure_chat_stream_cut_answers_the_client_with_the_error_line_alone(c
         "litellm.APIConnectionError: AzureException APIConnectionError - Response payload is not completed"
     )
     assert done == "data: [DONE]"
+
+
+@pytest.mark.parametrize(
+    ("user_agent", "general_settings", "streams_usage"),
+    [
+        ("mistral-client-python/Mistral-Vibe/3.2.9", {}, True),
+        ("mistral-client-python/3.5.0", {}, True),
+        ("mistral-client-typescript/4.3.0", {}, True),
+        ("mistral-client-python/Mistral-Vibe/3.2.9", {"always_include_stream_usage": False}, False),
+        ("OpenAI/Python 2.8.1", {}, False),
+    ],
+    ids=["vibe", "python-sdk", "typescript-sdk", "vibe-admin-turned-usage-off", "openai-sdk"],
+)
+def test_a_mistral_sdk_client_gets_stream_usage_without_asking_for_it(
+    client, auth_as, mistral_stream, monkeypatch, user_agent, general_settings, streams_usage
+):
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+    payload = {"model": "mistral-large-4-0", "messages": [{"role": "user", "content": "ping"}], "stream": True}
+    with auth_as():
+        response = client.post("/v1/chat/completions", json=payload, headers={"user-agent": user_agent})
+    *chunks, done = response.text.removesuffix("\n\n").split("\n\n")
+    usages = [usage for chunk in chunks if (usage := json.loads(chunk.removeprefix("data: ")).get("usage"))]
+    assert response.status_code == 200
+    assert done == "data: [DONE]"
+    assert [{key: usage[key] for key in MISTRAL_STREAM_USAGE} for usage in usages] == (
+        [MISTRAL_STREAM_USAGE] if streams_usage else []
+    )
 
 
 @pytest.mark.parametrize("path", _CHAT_PATHS)

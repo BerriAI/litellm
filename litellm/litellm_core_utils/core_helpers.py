@@ -76,6 +76,11 @@ def is_opencode_user_agent(user_agent: str) -> bool:
     return user_agent.startswith("opencode/")
 
 
+def is_mistral_sdk_user_agent(user_agent: str) -> bool:
+    """Mistral's SDKs send `mistral-client-<language>/<version>`, and Mistral Vibe `mistral-client-python/Mistral-Vibe/<version>`"""
+    return user_agent.startswith("mistral-client-")
+
+
 def qualify_provider_stripped_model(model: str, custom_llm_provider: str) -> str:
     """Put the provider prefix back on a provider-stripped model."""
     if not custom_llm_provider or model.startswith(f"{custom_llm_provider}/"):
