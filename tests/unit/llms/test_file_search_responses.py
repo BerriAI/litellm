@@ -1152,12 +1152,14 @@ class _RowRecorder(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
         self.logged: tuple[StandardLoggingPayload, ...] = ()
+        self.responses: tuple[object, ...] = ()
         self.first_row: Final = asyncio.Event()
 
     async def async_log_success_event(
         self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
     ) -> None:
         self.logged = (*self.logged, kwargs["standard_logging_object"])
+        self.responses = (*self.responses, response_obj)
         self.first_row.set()
 
     async def rows(self) -> tuple[StandardLoggingPayload, ...]:
@@ -1212,6 +1214,10 @@ def _streamed_text(events: Sequence[Any]) -> str:
 
 
 async def _emulated_file_search_row(stream: bool, call_id: str, **kwargs: Any) -> StandardLoggingPayload:
+    return (await _logged_emulated_file_search(stream, call_id, **kwargs)).logged[0]
+
+
+async def _logged_emulated_file_search(stream: bool, call_id: str, **kwargs: Any) -> _RowRecorder:
     recorder: Final = _RowRecorder()
     response = await litellm.aresponses(
         model=_FS_MODEL,
@@ -1231,11 +1237,14 @@ async def _emulated_file_search_row(stream: bool, call_id: str, **kwargs: Any) -
         ),
         **kwargs,
     )
-    if stream:
-        assert _streamed_text([event async for event in response]) == _FS_ANSWER
-    rows: Final = await recorder.rows()
-    assert len(rows) == 1
-    return rows[0]
+    client_text: Final = (
+        _streamed_text([event async for event in response])
+        if stream
+        else response.model_dump()["output"][1]["content"][0]["text"]
+    )
+    assert client_text == _FS_ANSWER
+    assert len(await recorder.rows()) == 1
+    return recorder
 
 
 @pytest.mark.asyncio
@@ -1321,3 +1330,21 @@ async def test_streamed_emulated_file_search_text_deltas_point_at_the_message_it
     delta_item_ids: Final = {event.item_id for event in events if event.type == "response.output_text.delta"}
     assert message["id"]
     assert delta_item_ids == {message["id"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
+async def test_emulated_file_search_answer_stays_out_of_callbacks_with_message_logging_off(
+    anthropic_rounds, monkeypatch, stream
+):
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    recorder: Final = await _logged_emulated_file_search(stream, f"fs-redacted-{stream}")
+
+    logged_response: Final = recorder.responses[0]
+    assert isinstance(logged_response, litellm.ResponsesAPIResponse)
+    assert _FS_ANSWER not in logged_response.model_dump_json()
+    assert recorder.logged[0]["response_cost"] == pytest.approx(
+        _round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND)
+    )

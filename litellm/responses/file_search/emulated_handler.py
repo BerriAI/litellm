@@ -303,6 +303,7 @@ def _build_message_output(
         "id": f"msg_{uuid.uuid4().hex[:24]}",
         "type": "message",
         "role": "assistant",
+        "status": "completed",
         "content": [
             {
                 "type": "output_text",
