@@ -368,3 +368,11 @@ def test_a_served_chat_stream_overwrites_only_the_server_tool_call_copies_the_lo
             },
         }
     ]
+
+
+def test_an_embedding_response_serves_no_output_text() -> None:
+    from litellm.types.utils import EmbeddingResponse
+
+    response: Final = EmbeddingResponse(model="text-embedding-3-small", data=[{"index": 0, "embedding": [0.5]}])
+
+    assert served_output_texts(response) is None

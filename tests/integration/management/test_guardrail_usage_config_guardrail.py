@@ -1,5 +1,6 @@
 import itertools
 import json
+import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -17,6 +18,7 @@ from tests.integration._support.process import owned_proxy
 from tests.integration._support.wire import Reply, Request, wire_server
 
 WINDOW: Final = {"start_date": "2026-01-01", "end_date": "2026-01-07"}
+VENDOR_DELAY_SECONDS: Final = 0.25
 
 
 def listed_guardrail(gateway: Gateway, guardrail_name: str) -> dict[str, JsonValue]:
@@ -195,6 +197,50 @@ def test_usage_detail_serves_the_stored_runs_of_a_guardrail_removed_from_config(
             assert (outside_window["requestsEvaluated"], outside_window["time_series"]) == (0, []), outside_window
             missing: Final = after.request("GET", f"/guardrails/usage/detail/{uuid.uuid4()}", params=window)
             assert missing.status_code == 404, missing.text
+
+
+def _allows_after_vendor_delay(request: Request) -> Reply:
+    time.sleep(VENDOR_DELAY_SECONDS)
+    return _allows(request)
+
+
+def test_usage_overview_and_detail_report_the_latency_the_guardrail_added(gateway: Gateway, tmp_path: Path) -> None:
+    guardrail_name: Final = "slow-vendor-" + uuid.uuid4().hex
+    today: Final = datetime.now(timezone.utc).date()
+    window: Final = {
+        "start_date": (today - timedelta(days=1)).isoformat(),
+        "end_date": (today + timedelta(days=1)).isoformat(),
+    }
+    runs: Final = 3
+    with wire_server(_allows_after_vendor_delay) as vendor, scratch_database("guardrail_latency") as database_url:
+        config: Final = _config_file(tmp_path / "declared", _generic_api(guardrail_name, vendor.url))
+        with owned_proxy(gateway, config.parent, {"DATABASE_URL": database_url}, config=config) as proxy:
+            guardrail_id: Final = string_value(listed_guardrail(proxy, guardrail_name)["guardrail_id"])
+            with proxy.scenario() as scenario:
+                model: Final = scenario.model()
+                for _ in range(runs):
+                    proxy.chat(model, text="hello")
+                detail: Final = eventually(
+                    lambda: proxy.get(f"/guardrails/usage/detail/{guardrail_id}", window),
+                    lambda body: body["requestsEvaluated"] == runs,
+                    seconds=70,
+                )
+                logs: Final = list_value(proxy.get("/guardrails/usage/logs", {"guardrail_id": guardrail_name})["logs"])
+                rows: Final = list_value(proxy.get("/guardrails/usage/overview", window)["rows"])
+    per_request: Final = tuple(object_value(row)["latency_ms"] for row in logs)
+    assert len(per_request) == runs and all(
+        isinstance(ms, float) and ms >= VENDOR_DELAY_SECONDS * 1000 for ms in per_request
+    ), logs
+    overview_latency: Final = tuple(
+        object_value(row)["avgLatency"] for row in rows if object_value(row)["id"] == guardrail_id
+    )
+    assert overview_latency == (detail["avgLatency"],), rows
+    average: Final = detail["avgLatency"]
+    assert isinstance(average, float), detail
+    assert average == pytest.approx(sum(ms for ms in per_request if isinstance(ms, float)) / runs, abs=1), (
+        detail,
+        logs,
+    )
 
 
 SEEDED_RUNS: Final = 350

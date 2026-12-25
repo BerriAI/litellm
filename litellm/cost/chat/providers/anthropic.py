@@ -15,7 +15,7 @@ from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.shared.uplifts import get_provider_specific_geo_multiplier, get_provider_specific_speed_multiplier
 from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 from litellm.exceptions import ModelNotMappedError
-from litellm.litellm_core_utils.core_helpers import attribute_or_none, claude_subscription_usage
+from litellm.litellm_core_utils.core_helpers import attribute_or_none
 from litellm.types.llms.anthropic import advisor_iteration
 
 if TYPE_CHECKING:
@@ -103,22 +103,6 @@ def advisor_cost(
         request_cost(advisor_usage, None if custom_pricing or not is_priced(advisor, custom_llm_provider) else advisor)
         for advisor, advisor_usage in advisor_iterations(usage)
     )
-
-
-def subscription_cost_per_token(
-    model: str,
-    usage: "Usage",
-    service_tier: str | None,
-    response: object | None,
-    response_headers: Mapping[str, object] | None,
-) -> tuple[float, float]:
-    """Account for paid overage or an operator's API-rate reporting preference."""
-    signals: Final = claude_subscription_usage(
-        {"custom_llm_provider": "claude_subscription", "response_headers": response_headers}, response
-    )
-    if litellm.price_subscriptions_at_api_rates or (signals is not None and signals["is_overage"]):
-        return cost_per_token(model=model, usage=usage, service_tier=service_tier)
-    return 0.0, 0.0
 
 
 def cost_per_token(

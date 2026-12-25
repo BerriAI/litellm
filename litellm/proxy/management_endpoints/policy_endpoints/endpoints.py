@@ -68,20 +68,6 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 
 
-class GuardrailApplyError(Exception):
-    """
-    Raised when a guardrail's apply_guardrail fails during apply_policies.
-
-    Consumers (e.g. Compliance UI) can use guardrail_name and message to show
-    which guardrail triggered and the error reason.
-    """
-
-    def __init__(self, guardrail_name: str, message: str) -> None:
-        self.guardrail_name = guardrail_name
-        self.message = message
-        super().__init__(f"Guardrail '{guardrail_name}' failed: {message}")
-
-
 class GuardrailErrorEntry(TypedDict):
     """One guardrail failure for ApplyPoliciesResult.guardrail_errors."""
 

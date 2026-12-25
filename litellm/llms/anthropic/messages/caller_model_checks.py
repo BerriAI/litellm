@@ -176,7 +176,8 @@ def _sub_call_request_data(
     trace_id: Final = metadata_trace_id if isinstance(metadata_trace_id, str) and metadata_trace_id else parent_trace_id
     return {
         "model": model,
-        **({"user": end_user_id} if isinstance(end_user_id, str) and end_user_id else {}),
+        # An empty user satisfies enforce_user_param without naming a customer whose limits would then apply.
+        **({"user": end_user_id} if isinstance(end_user_id, str) else {}),
         **({"litellm_trace_id": trace_id} if isinstance(trace_id, str) and trace_id else {}),
     }
 

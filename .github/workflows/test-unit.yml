@@ -279,6 +279,7 @@ jobs:
               tests/unit/llms/base_llm
               tests/unit/llms/baseten
               tests/unit/llms/bigmodel
+              tests/unit/llms/bivia
               tests/unit/llms/black_forest_labs
               tests/unit/llms/brave
               tests/unit/llms/bytez
@@ -318,6 +319,7 @@ jobs:
               tests/unit/llms/duckduckgo
               tests/unit/llms/e2b
               tests/unit/llms/edenai
+              tests/unit/llms/eevo
               tests/unit/llms/elevenlabs
               tests/unit/llms/empiriolabs
               tests/unit/llms/exa_ai

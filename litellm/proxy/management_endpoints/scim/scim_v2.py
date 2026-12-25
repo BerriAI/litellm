@@ -137,7 +137,7 @@ class _UserTableClient(Protocol):
         where: Mapping[str, object] | None = None,
         skip: int | None = None,
         take: int | None = None,
-        order: Mapping[str, str] | None = None,
+        order: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
     ) -> Sequence[LiteLLM_UserTable]: ...
 
     async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_UserTable: ...
@@ -155,7 +155,7 @@ class _TeamTableClient(Protocol):
         where: Mapping[str, object] | None = None,
         skip: int | None = None,
         take: int | None = None,
-        order: Mapping[str, str] | None = None,
+        order: Mapping[str, str] | Sequence[Mapping[str, str]] | None = None,
     ) -> Sequence[LiteLLM_TeamTable]: ...
 
     async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> LiteLLM_TeamTable: ...
@@ -1385,14 +1385,6 @@ async def _get_team_member_user_ids_from_team(team: LiteLLM_TeamTable) -> list[s
     return member_user_ids
 
 
-# Dependency to set the correct SCIM Content-Type
-async def set_scim_content_type(response: Response):
-    """Sets the Content-Type header to application/scim+json"""
-    # Check if content type is already application/json, only override in that case
-    # Avoids overriding for non-JSON responses or already correct types if they were set manually
-    response.headers["Content-Type"] = "application/scim+json"
-
-
 def _get_resource_types(base_url: str = "/scim/v2") -> Sequence[SCIMResourceType]:
     """Return the list of SCIM ResourceType definitions per RFC 7643 Section 6."""
     return [
@@ -1632,13 +1624,13 @@ def _get_schemas() -> Sequence[SCIMSchema]:
 @scim_router.get(
     "",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 @scim_router.get(
     "/",
     status_code=200,
     include_in_schema=False,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_scim_base(request: Request):
     """
@@ -1664,7 +1656,7 @@ async def get_scim_base(request: Request):
 @scim_router.get(
     "/ResourceTypes",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_resource_types(request: Request):
     """
@@ -1689,7 +1681,7 @@ async def get_resource_types(request: Request):
 @scim_router.get(
     "/ResourceTypes/{resource_type_id}",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_resource_type(
     request: Request,
@@ -1713,7 +1705,7 @@ async def get_resource_type(
 @scim_router.get(
     "/Schemas",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_schemas(request: Request):
     """
@@ -1737,7 +1729,7 @@ async def get_schemas(request: Request):
 @scim_router.get(
     "/Schemas/{schema_id:path}",
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_schema(
     request: Request,
@@ -1761,7 +1753,7 @@ async def get_schema(
     "/ServiceProviderConfig",
     response_model=SCIMServiceProviderConfig,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_service_provider_config(request: Request):
     """Return SCIM Service Provider Configuration."""
@@ -1813,7 +1805,7 @@ def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, objec
     "/Users",
     response_model=SCIMListResponse,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_users(
     startIndex: int = Query(1, ge=1),
@@ -1839,7 +1831,7 @@ async def get_users(
             where=where_conditions,
             skip=(startIndex - 1),
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"user_id": "asc"}),
         )
 
         # Get total count for pagination
@@ -1869,7 +1861,7 @@ async def get_users(
     "/Users/{user_id}",
     response_model=SCIMUser,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_user(
     user_id: str = Path(..., title="User ID"),
@@ -1893,7 +1885,7 @@ async def get_user(
     "/Users",
     response_model=SCIMUser,
     status_code=201,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def create_user(
     user: SCIMUser = Body(...),
@@ -1971,7 +1963,7 @@ async def create_user(
     "/Users/{user_id}",
     response_model=SCIMUser,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def update_user(
     user_id: str = Path(..., title="User ID"),
@@ -2857,7 +2849,7 @@ async def patch_team_membership(
     "/Users/{user_id}",
     response_model=SCIMUser,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def patch_user(
     user_id: str = Path(..., title="User ID"),
@@ -2939,7 +2931,7 @@ class _TeamWhereConditions(TypedDict, total=False):
     "/Groups",
     response_model=SCIMListResponse,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_groups(
     startIndex: int = Query(1, ge=1),
@@ -2971,7 +2963,7 @@ async def get_groups(
             where=where_conditions,
             skip=(startIndex - 1),
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"team_id": "asc"}),
         )
 
         # Get total count for pagination
@@ -3019,7 +3011,7 @@ async def get_groups(
     "/Groups/{group_id}",
     response_model=SCIMGroup,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def get_group(
     group_id: str = Path(..., title="Group ID"),
@@ -3055,7 +3047,7 @@ def _new_team_request_with_defaults(
     "/Groups",
     response_model=SCIMGroup,
     status_code=201,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def create_group(
     group: SCIMGroup = Body(...),
@@ -3109,7 +3101,7 @@ async def create_group(
     "/Groups/{group_id}",
     response_model=SCIMGroup,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def update_group(
     group_id: str = Path(..., title="Group ID"),
@@ -3529,7 +3521,7 @@ async def _fill_new_group(group_id: str, member_ids: frozenset[str], prisma_clie
     "/Groups/{group_id}",
     response_model=SCIMGroup,
     status_code=200,
-    dependencies=[Depends(user_api_key_auth), Depends(set_scim_content_type)],
+    dependencies=[Depends(user_api_key_auth)],
 )
 async def patch_group(
     group_id: str = Path(..., title="Group ID"),

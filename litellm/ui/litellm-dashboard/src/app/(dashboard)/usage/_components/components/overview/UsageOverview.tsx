@@ -17,6 +17,7 @@ interface UsageOverviewProps {
   totals: OverviewTotals;
   loading: boolean;
   requestCountsPending: boolean;
+  ownBudget?: number | null;
   onOpenModels: () => void;
   onOpenKeys: () => void;
   onOpenUsers: () => void;
@@ -36,6 +37,7 @@ export default function UsageOverview({
   totals,
   loading,
   requestCountsPending,
+  ownBudget,
   promptCachingAlert,
   subscriptionCosts,
   topKeys,
@@ -65,8 +67,8 @@ export default function UsageOverview({
           totals={totals}
           loading={loading}
           requestCountsPending={requestCountsPending}
-          budget={null}
-          showBudgetHint={false}
+          budget={ownBudget ?? null}
+          showBudgetHint={ownBudget !== undefined}
           metric={metric}
           onMetricChange={setMetric}
           onOpenErrors={onOpenErrors}
