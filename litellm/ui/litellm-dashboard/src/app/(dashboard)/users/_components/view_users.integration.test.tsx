@@ -177,6 +177,42 @@ describe("ViewUserDashboard", () => {
     expect(screen.queryByRole("tab", { name: "Roles" })).not.toBeInTheDocument();
   });
 
+  it("hides the budget comparison for users without list access", async () => {
+    renderDashboard({ userRole: "Internal User" });
+    await userEvent.click(await screen.findByTestId("datatable-filters-trigger"));
+    await screen.findByTestId("filter-drawer-body");
+    expect(screen.queryByRole("combobox", { name: "Budget comparison" })).not.toBeInTheDocument();
+  });
+
+  it("discards an operator without an amount for an org admin", async () => {
+    const user = userEvent.setup();
+    renderDashboard({ userRole: "Org Admin" });
+    await screen.findByText("test@example.com");
+    await user.click(screen.getByTestId("datatable-filters-trigger"));
+    await user.click(await screen.findByRole("combobox", { name: "Budget comparison" }));
+    await user.click(await screen.findByRole("option", { name: /Below/ }));
+    await user.click(screen.getByTestId("filter-drawer-apply"));
+    await waitFor(() => expect(screen.queryByTestId("filter-drawer-body")).not.toBeInTheDocument());
+    expect(screen.queryByTestId("filter-chip-max_budget")).not.toBeInTheDocument();
+    expect(userListCall.mock.lastCall?.[12]).toBeUndefined();
+  });
+
+  it("filters by a zero budget and removes the comparison as one chip", async () => {
+    const user = userEvent.setup();
+    renderDashboard();
+    await screen.findByText("test@example.com");
+    await user.click(screen.getByTestId("datatable-filters-trigger"));
+    await user.click(await screen.findByRole("combobox", { name: "Budget comparison" }));
+    await user.click(await screen.findByRole("option", { name: /Equals/ }));
+    await user.type(screen.getByRole("spinbutton", { name: "Budget amount" }), "0");
+    await user.click(screen.getByTestId("filter-drawer-apply"));
+
+    await waitFor(() => expect(userListCall.mock.lastCall?.[12]).toEqual({ op: "eq", value: 0 }));
+    expect(screen.getByTestId("filter-chip-max_budget")).toHaveTextContent("= 0");
+    await user.click(screen.getByTestId("filter-chip-remove-max_budget"));
+    await waitFor(() => expect(userListCall.mock.lastCall?.[12]).toBeUndefined());
+  });
+
   it("should render the ViewUserDashboard component", async () => {
     renderDashboard();
 

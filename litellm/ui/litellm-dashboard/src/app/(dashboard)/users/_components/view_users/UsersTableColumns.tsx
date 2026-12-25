@@ -1,13 +1,13 @@
 "use client";
 
 import { availableRoleDisplayLabel } from "@/utils/roles";
-import { ColumnDef } from "@tanstack/react-table";
+import { ColumnDef, type FilterFn } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
 import { ChartColumn, Copy, Info, KeyRound, MoreHorizontal, Pencil, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useTranslation } from "react-i18next";
 
-import { UserInfo } from "@/components/networking";
+import { type UserBudgetFilter, UserInfo } from "@/components/networking";
 import { createSelectionColumn, DataTableSortHeader } from "@/components/shared/DataTable";
 import { CellTooltip, DateCell, IdentityCell, MoneyCell, StatusBadge } from "@/components/shared/table_cells";
 import { Badge } from "@/components/ui/badge";
@@ -23,6 +23,10 @@ import {
 import { cn } from "@/lib/cva.config";
 import { usageHrefForUser } from "@/app/(dashboard)/usage/_components/usageUrlState";
 import { copyToClipboard } from "@/utils/dataUtils";
+
+// The server compares budgets. Drop an operator-only draft before it becomes an active filter.
+const budgetFilter: FilterFn<UserInfo> = () => true;
+budgetFilter.autoRemove = (filter: Partial<UserBudgetFilter> | undefined) => filter?.value == null;
 
 function isScimInactive(user: UserInfo): boolean {
   return (user.metadata as Record<string, unknown> | null | undefined)?.scim_active === false;
@@ -226,6 +230,7 @@ export const getUsersTableColumns = ({
     {
       id: "max_budget",
       accessorKey: "max_budget",
+      filterFn: budgetFilter,
       meta: { title: t("users.table.columns.budget"), numeric: true },
       header: ({ column }) => <DataTableSortHeader column={column} title={t("users.table.columns.budget")} />,
       sortDescFirst: true,
