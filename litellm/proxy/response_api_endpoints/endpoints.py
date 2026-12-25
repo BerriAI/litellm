@@ -2939,6 +2939,7 @@ async def _responses_websocket_session(
     model: str | None,
     user_api_key_dict: UserAPIKeyAuth,
 ) -> None:
+    from litellm.proxy.auth.user_api_key_auth import claude_listed_request_model
     from litellm.proxy.proxy_server import (
         general_settings,
         llm_router,
@@ -2956,7 +2957,8 @@ async def _responses_websocket_session(
     result: Final = await _read_ws_model_from_first_frame(websocket, query_model=model)
     if result is None:
         return
-    resolved_model, first_message = result
+    sent_model, first_message = result
+    resolved_model: Final = await claude_listed_request_model(sent_model, user_api_key_dict, "/v1/responses")
 
     data: dict[str, object] = {
         "model": resolved_model,
