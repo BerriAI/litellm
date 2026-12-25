@@ -116,6 +116,7 @@ IGNORE_FUNCTIONS = [
     "_with_secrets_replaced",  # DEFAULT_MAX_RECURSE_DEPTH bound, walks a search tool's nested litellm_params for secrets.
     "_with_secret_replaced",  # DEFAULT_MAX_RECURSE_DEPTH bound, the per-value half of _with_secrets_replaced.
     "_with_each_string",  # DEFAULT_MAX_RECURSE_DEPTH bound, encrypts or decrypts a search tool's nested string values.
+    "_encrypted_nested",  # DEFAULT_MAX_RECURSE_DEPTH bound, encrypts a search tool's nested secrets for storage.
     "_restore_redacted_nested_value",  # max depth set (default 10), mirrors _redact_agent_params_tree on the write side.
     "_unqualified",  # bounded by the qualifier depth of a static TypedDict annotation (Annotated, Required/NotRequired, ReadOnly around one type, no cycles possible).
     "_render_json",  # bounded by the nesting depth of a pydantic-validated JsonValue from the operator's config (a finite JSON tree, no cycles possible).

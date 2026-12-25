@@ -1725,6 +1725,13 @@ class _EditOutcome(NamedTuple):
     stored_params: dict[str, object]
 
 
+def decrypt_search_tool_value_at_top_level(value: object) -> object:
+    """How a proxy from before nested values were stored reads a row: only top-level strings are decrypted."""
+    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
+
+    return decrypt_value_helper(value, key="search_tool", return_original_value=True) if isinstance(value, str) else value
+
+
 def _create_then_edit(
     sent_params: dict[str, object], edit: Callable[[dict[str, object]], dict[str, object]]
 ) -> _EditOutcome:
@@ -1908,6 +1915,14 @@ async def test_nested_secrets_are_masked_where_shown_encrypted_at_rest_and_kept_
     }
     secrets_sent: Final = (authorization, client_secret, private_key, *tokens, *listed_secrets)
     assert [secret for secret in secrets_sent if secret in json.dumps(outcome.stored_params)] == []
+    read_by_an_older_proxy: Final = {
+        key: decrypt_search_tool_value_at_top_level(value) for key, value in outcome.stored_params.items()
+    }
+    assert (
+        read_by_an_older_proxy["extra_headers"]["x-search-team"],
+        read_by_an_older_proxy["extra_body"]["auth"]["audience"],
+        read_by_an_older_proxy["extra_headers_list"][1],
+    ) == ("research", "search", {"x-search-team": "research"})
 
 
 def test_test_connection_on_a_proxy_search_tool_calls_the_downstream_tool_it_names(

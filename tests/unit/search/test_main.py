@@ -753,9 +753,10 @@ def test_a_search_tools_aws_keys_sign_the_request_but_never_reach_logging_callba
         aws_access_key_id=access_key_id,
         aws_secret_access_key=secret_access_key,
         api_keys=gateway_keys,
+        max_tokens_per_page=256,
     )
 
     assert f"Credential={access_key_id}/" in route.calls.last.request.headers["authorization"]
     logged: Final = json.dumps(recorder.optional_params, default=str)
-    assert logged.count("us-west-2") == 1
+    assert (logged.count("us-west-2"), recorder.optional_params[0]["max_tokens_per_page"]) == (1, 256)
     assert [secret for secret in (access_key_id, secret_access_key, *gateway_keys) if secret in logged] == []

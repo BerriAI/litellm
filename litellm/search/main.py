@@ -309,7 +309,10 @@ def search(
             model=model_name,
             optional_params=dict(
                 redact_credentials_in_payload(
-                    optional_params, is_credential=lambda key, _value: has_sensitive_keyword(key)
+                    optional_params,
+                    is_credential=lambda key, value: (
+                        has_sensitive_keyword(key) and not isinstance(value, (bool, int, float))
+                    ),
                 )
             ),
             litellm_params={
