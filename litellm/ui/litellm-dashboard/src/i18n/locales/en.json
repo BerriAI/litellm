@@ -20763,7 +20763,7 @@
       "inputCost": "Input Cost (per 1M tokens)",
       "outputCost": "Output Cost (per 1M tokens)",
       "cacheReadCost": "Cache Read Cost (per 1M tokens)",
-      "cacheReadCostHint": "If left blank, known models use their cost map cache read rates, otherwise Input Cost. Leaving it blank with an Input Cost of 0 keeps cache reads free.",
+      "cacheReadCostHint": "If left blank, known models use their cost map cache read rates, otherwise Input Cost.",
       "cacheReadCostPlaceholder": "Defaults to the cost map cache read rate, else Input Cost",
       "cacheWriteCost": "Cache Write Cost (per 1M tokens)",
       "cacheWriteCostHint": "If left blank, known models use their cost map cache write rates, otherwise Input Cost.",
@@ -21933,7 +21933,7 @@
       "cacheReadCost": {
         "label": "Cache Read Cost (per 1M tokens)",
         "placeholder": "Defaults to the cost map cache read rate, else Input Cost",
-        "description": "If left blank on save, known models use their cost map cache read rates, otherwise Input Cost. Leaving it blank with an Input Cost of 0 keeps cache reads free."
+        "description": "If left blank on save, known models use their cost map cache read rates, otherwise Input Cost."
       },
       "cacheWriteCost": {
         "label": "Cache Write Cost (per 1M tokens)",

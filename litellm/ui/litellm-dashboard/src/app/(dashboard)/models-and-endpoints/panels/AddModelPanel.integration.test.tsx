@@ -406,7 +406,7 @@ describe("AddModelPanel submit payload contract", () => {
     });
   });
 
-  it("keeps cache reads free when the Input Cost is 0 and the cache read box is blank", async () => {
+  it("leaves the cache read price unset under an Input Cost of 0 when its box is blank", async () => {
     const { user, openAdvanced, fillRequired, submit } = await setup();
     await fillRequired();
     await openAdvanced();
@@ -420,7 +420,6 @@ describe("AddModelPanel submit payload contract", () => {
         ...alwaysMounted,
         ...advancedOpenExtras,
         input_cost_per_token: 0,
-        cache_read_input_token_cost: 0,
       },
       model_info: { ...baseModelInfo },
     });

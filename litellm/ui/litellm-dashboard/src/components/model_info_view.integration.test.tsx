@@ -2500,7 +2500,7 @@ describe("ModelInfoView", () => {
       expect(mockModelPatchUpdateCall).not.toHaveBeenCalled();
     });
 
-    it("sends a zero price as 0 and keeps a blank cache read cost free", async () => {
+    it("sends a zero price as 0 and leaves a blank cache read cost unset", async () => {
       const user = userEvent.setup();
       await enterEditMode(user);
       setInputCost("0");
@@ -2508,11 +2508,8 @@ describe("ModelInfoView", () => {
 
       const payload = await save(user);
 
-      expect(payload.litellm_params).toMatchObject({
-        input_cost_per_token: 0,
-        output_cost_per_token: 0,
-        cache_read_input_token_cost: 0,
-      });
+      expect(payload.litellm_params).toMatchObject({ input_cost_per_token: 0, output_cost_per_token: 0 });
+      expect(payload.litellm_params).not.toHaveProperty("cache_read_input_token_cost");
     });
 
     it("sends an explicit null for a cleared cache read cost instead of falling back to the input cost", async () => {

@@ -20356,7 +20356,7 @@
       "inputCost": "输入成本（每百万 Token）",
       "outputCost": "输出成本（每百万 Token）",
       "cacheReadCost": "缓存读取成本（每百万 Token）",
-      "cacheReadCostHint": "留空时，已知模型使用定价表中的缓存读取费率，否则使用输入成本。输入成本为 0 且此项留空时，缓存读取也免费。",
+      "cacheReadCostHint": "留空时，已知模型使用定价表中的缓存读取费率，否则使用输入成本。",
       "cacheReadCostPlaceholder": "默认使用定价表中的缓存读取费率，否则使用输入成本",
       "cacheWriteCost": "缓存写入成本（每百万 Token）",
       "cacheWriteCostHint": "留空时，已知模型使用定价表中的缓存写入费率，否则使用输入成本。",
@@ -21521,7 +21521,7 @@
       "cacheReadCost": {
         "label": "缓存读取成本（每百万 Token）",
         "placeholder": "默认使用定价表中的缓存读取费率，否则使用输入成本",
-        "description": "保存时留空，已知模型使用定价表中的缓存读取费率，其他模型使用输入成本。输入成本为 0 且此项留空时，缓存读取也免费。"
+        "description": "保存时留空，已知模型使用定价表中的缓存读取费率，其他模型使用输入成本。"
       },
       "cacheWriteCost": {
         "label": "缓存写入成本（每百万 Token）",

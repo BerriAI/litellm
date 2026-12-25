@@ -176,7 +176,7 @@ describe("buildPricingPatch", () => {
     expect(patch).toEqual({ set: { input_cost_per_token: 0.000003 }, remove: [] });
   });
 
-  it("keeps an untouched blank cache read price free when the input price changes to 0", () => {
+  it("leaves an untouched blank cache read price unset when the input price changes to 0", () => {
     const edit = {
       customPricing: true,
       values: { ...blankValues, input_cost: 0 },
@@ -185,7 +185,7 @@ describe("buildPricingPatch", () => {
     };
     const patch = buildPricingPatch(edit);
 
-    expect(patch).toEqual({ set: { input_cost_per_token: 0, cache_read_input_token_cost: 0 }, remove: [] });
+    expect(patch).toEqual({ set: { input_cost_per_token: 0 }, remove: [] });
   });
 
   it.each([0.00000025, 0])("saves a changed cache read price of %s next to a changed input price", (cacheRead) => {
