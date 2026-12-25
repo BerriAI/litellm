@@ -8214,6 +8214,19 @@ async def test_a_failed_tool_result_reaches_a_context_window_fallback_marked_in_
             id="with_context_window_fallbacks",
         ),
         pytest.param(
+            {
+                "model": "gemini/gemini-3.8-flash",
+                "model_list": [
+                    {
+                        "model_name": "gemini/gemini-3.8-flash",
+                        "litellm_params": {"model": "groq/openai/gpt-oss-120b"},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"},
+            id="with_a_model_list",
+        ),
+        pytest.param(
             {"model": "groq/openai/gpt-oss-120b"},
             {"role": "tool", "tool_call_id": "toolu_deploy", "content": f"[tool error] {_FAILED_DEPLOY}"},
             id="chat_target",

@@ -93,7 +93,11 @@ def uses_fallbacks(request_kwargs: Mapping[str, object]) -> bool:
 
 def hands_request_to_another_model(request_kwargs: Mapping[str, object], model: object) -> bool:
     context_window_fallbacks: Final = as_str_mapping(request_kwargs.get("context_window_fallback_dict")) or {}
-    return uses_fallbacks(request_kwargs) or (isinstance(model, str) and model in context_window_fallbacks)
+    return (
+        uses_fallbacks(request_kwargs)
+        or bool(request_kwargs.get("model_list"))
+        or (isinstance(model, str) and model in context_window_fallbacks)
+    )
 
 
 def resolve_fallbacks(request_kwargs: Mapping[str, object]) -> FallbackChain | None:
