@@ -325,9 +325,11 @@ export default function KeyInfoView({
       }
 
       // Handle object_permission updates
+      // An update refuses the account map a key reads back, and keeps the stored one when it is left out.
+      const { mcp_auth_profiles: _storedAccounts, ...storedPermission } = currentKeyData.object_permission ?? {};
       if (formValues.vector_stores !== undefined) {
         formValues.object_permission = {
-          ...currentKeyData.object_permission,
+          ...storedPermission,
           vector_stores: formValues.vector_stores || [],
         };
         // Remove vector_stores from the top level as it should be in object_permission
@@ -348,7 +350,7 @@ export default function KeyInfoView({
           return;
         }
         formValues.object_permission = {
-          ...(formValues.object_permission ?? currentKeyData.object_permission),
+          ...(formValues.object_permission ?? storedPermission),
           ...mcpEntitlement,
         };
       }
