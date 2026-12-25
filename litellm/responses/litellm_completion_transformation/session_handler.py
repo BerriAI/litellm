@@ -165,6 +165,19 @@ def _offers_remote_mcp(proxy_server_request: Mapping[str, object] | None) -> boo
     return any((as_str_mapping(tool) or {}).get("type") == "mcp" for tool in tools)
 
 
+def _may_hold_an_unreplayed_remote_mcp_step(
+    spend_log: Mapping[str, object], proxy_server_request: Mapping[str, object] | None
+) -> bool:
+    from litellm.responses.litellm_completion_transformation.transformation import target_binds_thinking_blocks
+
+    fields: Final = as_str_mapping(spend_log) or {}
+    model: Final = fields.get("model")
+    provider: Final = fields.get("custom_llm_provider")
+    return _offers_remote_mcp(proxy_server_request) and not target_binds_thinking_blocks(
+        model if isinstance(model, str) else "", provider if isinstance(provider, str) else None
+    )
+
+
 def _with_only_the_newest_thinking_block(message: Message) -> Message:
     """Claude rejects thinking blocks resent side by side once the remote MCP step between them is gone."""
     blocks: Final = as_object_list(getattr(message, "thinking_blocks", None)) or ()
@@ -1021,7 +1034,7 @@ class ResponsesSessionHandler:
             else custom_tool_names,
             replayed_claude_tool_calls=replayed_claude_tool_calls,
             computer_use_requested=requests_openai_computer_use((proxy_server_request_dict or {}).get("tools")),
-            request_has_remote_mcp=_offers_remote_mcp(proxy_server_request_dict),
+            request_has_remote_mcp=_may_hold_an_unreplayed_remote_mcp_step(spend_log, proxy_server_request_dict),
             replays_to_claude=keep_tool_references,
         )
         if response_input_param is not None:
@@ -1036,7 +1049,7 @@ class ResponsesSessionHandler:
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
                 replayed_claude_tool_calls=replayed_claude_tool_calls,
-                request_has_remote_mcp=_offers_remote_mcp(proxy_server_request_dict),
+                request_has_remote_mcp=_may_hold_an_unreplayed_remote_mcp_step(spend_log, proxy_server_request_dict),
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(

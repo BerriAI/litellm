@@ -25888,6 +25888,20 @@
         "get": {
           "description": "List the guardrails that are available in the database using GuardrailRegistry\n\n\ud83d\udc49 [Guardrail docs](https://docs.litellm.ai/docs/proxy/guardrails/quick_start)\n\nExample Request:\n```bash\ncurl -X GET \"http://localhost:4000/v2/guardrails/list\" -H \"Authorization: Bearer <your_api_key>\"\n```\n\nExample Response:\n```json\n{\n    \"guardrails\": [\n        {\n            \"guardrail_id\": \"123e4567-e89b-12d3-a456-426614174000\",\n            \"guardrail_name\": \"my-bedrock-guard\",\n            \"litellm_params\": {\n                \"guardrail\": \"bedrock\",\n                \"mode\": \"pre_call\",\n                \"guardrailIdentifier\": \"ff6ujrregl1q\",\n                \"guardrailVersion\": \"DRAFT\",\n                \"default_on\": true\n            },\n            \"guardrail_info\": {\n                \"description\": \"Bedrock content moderation guardrail\"\n            }\n        }\n    ]\n}\n```",
           "operationId": "list_guardrails_v2_v2_guardrails_list_get",
+          "parameters": [
+            {
+              "description": "List only the guardrails that run for you, leaving out those you can only read",
+              "in": "query",
+              "name": "usable_only",
+              "required": false,
+              "schema": {
+                "default": false,
+                "description": "List only the guardrails that run for you, leaving out those you can only read",
+                "title": "Usable Only",
+                "type": "boolean"
+              }
+            }
+          ],
           "responses": {
             "200": {
               "content": {
@@ -25898,6 +25912,16 @@
                 }
               },
               "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
             }
           },
           "security": [
@@ -41040,6 +41064,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "MCPCredentials": {
           "properties": {
             "audience": {
@@ -41459,6 +41484,9 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -43293,6 +43321,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
@@ -44463,6 +44492,9 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -46669,6 +46701,9 @@
       "schemas": {
         "AdminNewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -47205,6 +47240,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "LiteLLM_MCPServerTable": {
           "description": "Represents a LiteLLM_MCPServerTable record",
           "properties": {
@@ -49251,6 +49287,9 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -49833,6 +49872,9 @@
         },
         "UpdateMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {
@@ -52462,6 +52504,7 @@
           "title": "HTTPValidationError",
           "type": "object"
         },
+        "JsonValue": {},
         "MCPCredentials": {
           "properties": {
             "audience": {
@@ -52881,6 +52924,9 @@
         },
         "NewMCPServerRequest": {
           "properties": {
+            "additional_auth": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
             "alias": {
               "anyOf": [
                 {

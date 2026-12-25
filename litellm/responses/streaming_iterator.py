@@ -2763,6 +2763,17 @@ def _connection_model_group(litellm_metadata: Mapping[str, object]) -> str | Non
     return model_group if isinstance(model_group, str) else None
 
 
+def _files_copied_to(
+    model_file_id_mapping: Mapping[str, Mapping[str, str]], model_info: object
+) -> Mapping[str, Mapping[str, str]]:
+    model_id: Final = (as_str_mapping(model_info) or {}).get("id")
+    return {
+        file_id: dict(provider_file_ids)
+        for file_id, provider_file_ids in model_file_id_mapping.items()
+        if isinstance(model_id, str) and model_id in provider_file_ids
+    }
+
+
 async def _enforce_frame_project_quota(
     quota_callbacks: Sequence[ProjectQuotaCallback],
     user_api_key_dict: UserAPIKeyAuth | None,
@@ -3127,13 +3138,15 @@ def _unmask_responses_event(response_str: str, pii_tokens: Mapping[str, str], un
 class GuardedResponsesWsFrame:
     """A ``response.create`` frame after the proxy's pre_call guardrails ran on it: the frame to forward (guardrails
     may rewrite ``input`` and ``instructions``), the guardrail records that bill against this turn only, the
-    Presidio ``pii_tokens`` the walk masked with, which the handler needs to unmask the provider's reply, and how
-    to bill the turn as its own failed request when the deployment then refuses it."""
+    Presidio ``pii_tokens`` the walk masked with, which the handler needs to unmask the provider's reply, how
+    to bill the turn as its own failed request when the deployment then refuses it, and each managed file the
+    frame names that the key may read, mapped to its provider file id per deployment as on HTTP."""
 
     frame: str
     guardrail_information: tuple[Mapping[str, object], ...] = ()
     pii_tokens: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
     bill_refusal: Callable[[Exception], Awaitable[None]] | None = None
+    model_file_id_mapping: Mapping[str, Mapping[str, str]] = field(default_factory=lambda: MappingProxyType({}))
 
 
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
@@ -4272,6 +4285,7 @@ class ManagedResponsesWebSocketHandler:
         self.on_unfinished_turn: Callable[[], None] | None = on_unfinished_turn
         self.guardrail_callbacks: tuple[PresidioGuardrailCallback, ...] = tuple(guardrail_callbacks or ())
         self._pii_tokens: Mapping[str, str] = {}
+        self._model_file_id_mapping: Mapping[str, Mapping[str, str]] = MappingProxyType({})
         self.logging_obj = logging_obj
         self.user_api_key_dict = user_api_key_dict
         self.litellm_metadata: Mapping[str, object] = litellm_metadata or {}
@@ -4873,6 +4887,10 @@ class ManagedResponsesWebSocketHandler:
         client_input: Final = call_kwargs.get("input")
         self._apply_history(call_kwargs, previous_response_id, current_messages, prior_history)
         self._inject_credentials(call_kwargs, model=model)
+        self._model_file_id_mapping = MappingProxyType({**self._model_file_id_mapping, **guarded.model_file_id_mapping})
+        own_copies: Final = _files_copied_to(self._model_file_id_mapping, self.extra_kwargs.get("model_info"))
+        if own_copies:
+            call_kwargs["model_file_id_mapping"] = own_copies
         if guarded.guardrail_information:
             call_kwargs["litellm_metadata"] = self._metadata_with_turn_guardrails(
                 call_kwargs.get("litellm_metadata"), guarded.guardrail_information

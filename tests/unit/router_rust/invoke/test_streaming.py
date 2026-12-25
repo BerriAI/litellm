@@ -65,6 +65,7 @@ from litellm.llms.custom_httpx.stream_close import (
     SyncStreamThatClosesItsResponse,
     aclose_if_supported,
     close_if_supported,
+    first_output_arrived,
 )
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.gemini.interactions.transformation import GoogleAIStudioInteractionsConfig
@@ -184,6 +185,64 @@ async def test_first_output_disables_deadline_for_remaining_items(stream_clock: 
         "output",
         "later",
     )
+
+
+@pytest.mark.asyncio
+async def test_output_found_by_a_task_from_an_earlier_read_disarms_the_deadline_of_the_read_in_progress(
+    stream_clock: _ManualClock,
+) -> None:
+    async def read_ahead() -> None:
+        await stream_clock.elapse(0.05)
+        first_output_arrived()
+
+    async def source() -> AsyncIterator[str]:
+        reading: Final = asyncio.ensure_future(read_ahead())
+        yield "keepalive"
+        await reading
+        await stream_clock.elapse(0.2)
+        yield "answer"
+
+    assert tuple(
+        [
+            item
+            async for item in _until_first_output(
+                source(), anyio.current_time() + 0.1, lambda item: item == "answer", _expired
+            )
+        ]
+    ) == ("keepalive", "answer")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_after_seconds", "expires"),
+    [(0.05, False), (0.15, True)],
+    ids=["before-the-deadline", "after-the-deadline"],
+)
+async def test_output_found_while_the_client_pauses_between_reads_counts_only_before_the_deadline(
+    stream_clock: _ManualClock, reported_after_seconds: float, expires: bool
+) -> None:
+    report: Final = asyncio.Event()
+
+    async def report_output() -> None:
+        await report.wait()
+        first_output_arrived()
+
+    async def source() -> AsyncIterator[str]:
+        reporting: Final = asyncio.ensure_future(report_output())
+        yield "keepalive"
+        await reporting
+        yield "answer"
+
+    items: Final = _until_first_output(source(), anyio.current_time() + 0.1, lambda item: item == "answer", _expired)
+    assert await anext(items) == "keepalive"
+    await stream_clock.elapse(reported_after_seconds)
+    report.set()
+    await stream_clock.elapse(0.2 - reported_after_seconds)
+    if expires:
+        with pytest.raises(MidStreamFallbackError):
+            _ = await anext(items)
+    else:
+        assert await anext(items) == "answer"
 
 
 @pytest.mark.asyncio
