@@ -6641,6 +6641,53 @@ async def test_sync_callbacks_of_an_async_call_log_what_an_async_logging_only_gu
 
 
 @pytest.mark.asyncio
+async def test_the_s3_callback_of_a_stream_logs_the_served_reply_a_logging_only_guardrail_masked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post_call guardrail rewrote the reply the caller got, so that rewritten reply is what the handler that runs
+    after the logging_only guardrail logs, with the guardrail's masking on top."""
+    import litellm.litellm_core_utils.litellm_logging as logging_module
+    from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
+
+    import boto3
+
+    from litellm.integrations.s3 import S3Logger
+
+    stored_bodies: Final[queue.Queue[str]] = queue.Queue()
+
+    class FakeS3Client:
+        def put_object(self, **put: object) -> Mapping[str, object]:
+            stored_bodies.put_nowait(TypeAdapter(str).validate_python(put["Body"]))
+            return {}
+
+    monkeypatch.setattr(boto3, "client", lambda *_args, **_kwargs: FakeS3Client())
+    monkeypatch.setattr(litellm, "s3_callback_params", {"s3_bucket_name": "logs"})
+    monkeypatch.setattr(logging_module, "s3Logger", S3Logger())
+    served_reply: Final = f"{_REPLY_WITH_PHONE} as served"
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
+        stream=True,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="s3-after-mask-of-served-stream",
+        function_id="s3-after-mask-of-served-stream",
+        dynamic_success_callbacks=["s3"],
+        dynamic_async_success_callbacks=[_phone_masking_guardrail(masks=True)],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    record_served_output_texts(logging_obj.model_call_details, served_output_texts(_chat_reply(served_reply)))
+
+    await logging_obj.dispatch_success_handlers(_chat_reply(_REPLY_WITH_PHONE), start_time=start, end_time=start)
+
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(
+        await asyncio.to_thread(stored_bodies.get, timeout=10)
+    )
+    assert _reply_text(stored["response"]) == _phone_masked(served_reply)
+
+
+@pytest.mark.asyncio
 async def test_a_held_sync_log_logs_what_its_logging_only_guardrail_masked_in_the_standard_logging_payload() -> None:
     sync_logged: Final[queue.Queue[_LoggedSuccess]] = queue.Queue()
 
