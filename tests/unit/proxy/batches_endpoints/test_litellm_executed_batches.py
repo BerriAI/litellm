@@ -1396,6 +1396,16 @@ async def spend_past_the_tag_budget(router: Router, tag: str) -> str:
     raise AssertionError(f"a direct call tagged {tag!r} was never refused for its spent budget")
 
 
+async def budget_refusal(router: Router, tag: str) -> str | None:
+    for _ in range(40):
+        try:
+            await router.select(BATCH_MODEL, {"metadata": {"tags": [tag]}}, messages=[{"role": "user", "content": "hi"}])
+        except Exception as refused:  # noqa: BLE001  # a pick that spends nothing, refused once the tag's budget is spent
+            return str(refused)
+        await asyncio.sleep(0.05)
+    return None
+
+
 ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS: Final = pytest.mark.parametrize(
     "row_metadata",
     [{"tags": ["fast"]}, {"tags": []}, {"tags": "fast"}, {"tags": ["fast"], "inherited_tags": []}, None],
@@ -1428,6 +1438,24 @@ async def test_rows_are_still_refused_for_a_spent_budget_on_their_own_tag(monkey
     responses: Final = await run_rows_through(router, {"tags": ["premium"]}, ["team-budget"])
 
     assert [refusal in str(response["body"]) for response in responses.values()] == [True] * 4
+
+
+async def test_rows_that_set_their_own_tags_count_toward_the_budget_of_each_tag_they_carry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.premium_user", True)
+    monkeypatch.setattr(
+        litellm,
+        "tag_budget_config",
+        {tag: {"max_budget": 1e-9, "budget_duration": "1d"} for tag in ("premium", "team-budget")},
+    )
+    router: Final = Router(model_list=[mocked_deployment(BATCH_MODEL, "served")])
+
+    responses: Final = await run_rows_through(router, {"tags": ["premium"]}, ["team-budget"], rows=1)
+
+    assert [response["status_code"] for response in responses.values()] == [200]
+    assert "Exceeded budget for tag='premium'" in str(await budget_refusal(router, "premium"))
+    assert "Exceeded budget for tag='team-budget'" in str(await budget_refusal(router, "team-budget"))
 
 
 @ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS

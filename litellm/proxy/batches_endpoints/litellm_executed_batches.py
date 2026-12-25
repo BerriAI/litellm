@@ -137,13 +137,12 @@ def _with_batch_request_tags(params: Mapping[str, object], batch_tags: Sequence[
     if own is None or get_tag_metadata_variable_name_from_kwargs(params) != "litellm_metadata":
         return params
     row_tags: Final = get_tags_from_request_kwargs(params, metadata_variable_name="litellm_metadata")
+    request_tags: Final = list(dict.fromkeys((*batch_tags, *row_tags)))
+    proxy_metadata: Final = as_str_mapping(params.get("metadata")) or _NO_FIELDS
     return {
         **params,
-        "litellm_metadata": {
-            **own,
-            "tags": list(dict.fromkeys((*batch_tags, *row_tags))),
-            ROUTING_REQUEST_TAGS_METADATA_KEY: row_tags,
-        },
+        "metadata": {**proxy_metadata, "tags": request_tags},
+        "litellm_metadata": {**own, "tags": request_tags, ROUTING_REQUEST_TAGS_METADATA_KEY: row_tags},
     }
 
 
