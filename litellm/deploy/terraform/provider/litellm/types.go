@@ -371,8 +371,8 @@ type MCPServerResponse struct {
 	SubjectTokenType      string          `json:"subject_token_type,omitempty"`
 	TokenExchangeProfile  string          `json:"token_exchange_profile,omitempty"`
 
-	ForwardClientMeta    *bool                    `json:"forward_client_meta"`
-	OAuthIdentityBinding *mcpOAuthIdentityBinding `json:"oauth_identity_binding"`
+	ForwardClientMeta    *bool                           `json:"forward_client_meta"`
+	OAuthIdentityBinding optionalMCPOAuthIdentityBinding `json:"oauth_identity_binding"`
 }
 
 // CredentialRequest represents a request to create or update a credential.

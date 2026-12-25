@@ -223,8 +223,14 @@ func updateSchemaFromResponse(d *schema.ResourceData, resp *MCPServerResponse) e
 	if resp.ForwardClientMeta != nil {
 		d.Set("forward_client_meta", *resp.ForwardClientMeta)
 	}
-	if err := d.Set("oauth_identity_binding", resp.OAuthIdentityBinding.state()); err != nil {
-		return err
+	if resp.OAuthIdentityBinding.Present {
+		if err := d.Set("oauth_identity_binding", resp.OAuthIdentityBinding.Value.state()); err != nil {
+			return err
+		}
+	} else if len(d.Get("oauth_identity_binding").([]interface{})) == 0 {
+		if err := d.Set("oauth_identity_binding", []interface{}{}); err != nil {
+			return err
+		}
 	}
 
 	// Set access groups

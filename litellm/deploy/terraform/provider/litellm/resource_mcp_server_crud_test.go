@@ -772,9 +772,12 @@ func TestMCPServerPlanPreservesUnconfiguredIdentityAndForwarding(t *testing.T) {
 	if err := updateSchemaFromResponse(d, &MCPServerResponse{
 		ServerID: "example", ServerName: "example", URL: "https://mcp.example.com", Transport: "http",
 		ForwardClientMeta: &forward,
-		OAuthIdentityBinding: &mcpOAuthIdentityBinding{
-			Mode: "enforce", Issuer: "https://id.example.com", Audiences: []string{"example"},
-			PrincipalClaim: "email", CallerField: "user_email", RequireEmailVerified: true,
+		OAuthIdentityBinding: optionalMCPOAuthIdentityBinding{
+			Present: true,
+			Value: &mcpOAuthIdentityBinding{
+				Mode: "enforce", Issuer: "https://id.example.com", Audiences: []string{"example"},
+				PrincipalClaim: "email", CallerField: "user_email", RequireEmailVerified: true,
+			},
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -800,6 +803,46 @@ func TestMCPServerPlanPreservesUnconfiguredIdentityAndForwarding(t *testing.T) {
 	config["oauth_identity_binding"] = []interface{}{}
 	config["forward_client_meta"] = false
 	check(true)
+}
+
+func TestMCPServerOAuthIdentityBindingOmittedVsExplicitNullResponse(t *testing.T) {
+	res := resourceLiteLLMMCPServer()
+	d := schema.TestResourceDataRaw(t, res.Schema, map[string]interface{}{
+		"server_name": "example",
+		"url":         "https://mcp.example.com",
+		"transport":   "http",
+		"oauth_identity_binding": []interface{}{map[string]interface{}{
+			"mode":                   "enforce",
+			"issuer":                 "https://id.example.com",
+			"audiences":              []interface{}{"example"},
+			"principal_claim":        "email",
+			"caller_field":           "user_email",
+			"require_email_verified": true,
+		}},
+	})
+	d.SetId("example")
+
+	var omittedResp MCPServerResponse
+	if err := json.Unmarshal([]byte(`{"server_id":"example","server_name":"example","url":"https://mcp.example.com","transport":"http"}`), &omittedResp); err != nil {
+		t.Fatalf("unmarshal omitted response: %v", err)
+	}
+	if err := updateSchemaFromResponse(d, &omittedResp); err != nil {
+		t.Fatalf("updateSchemaFromResponse (omitted): %v", err)
+	}
+	if got := d.Get("oauth_identity_binding").([]interface{}); len(got) != 1 {
+		t.Fatalf("omitted oauth_identity_binding cleared state: got %#v", got)
+	}
+
+	var nullResp MCPServerResponse
+	if err := json.Unmarshal([]byte(`{"server_id":"example","server_name":"example","url":"https://mcp.example.com","transport":"http","oauth_identity_binding":null}`), &nullResp); err != nil {
+		t.Fatalf("unmarshal null response: %v", err)
+	}
+	if err := updateSchemaFromResponse(d, &nullResp); err != nil {
+		t.Fatalf("updateSchemaFromResponse (explicit null): %v", err)
+	}
+	if got := d.Get("oauth_identity_binding").([]interface{}); len(got) != 0 {
+		t.Fatalf("explicit null oauth_identity_binding did not clear state: got %#v", got)
+	}
 }
 
 func TestMCPServerAWSSigV4AndAllowedToolsCreateAndReadBack(t *testing.T) {

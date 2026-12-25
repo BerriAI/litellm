@@ -1,6 +1,9 @@
 package litellm
 
 import (
+	"bytes"
+	"encoding/json"
+
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 )
@@ -13,6 +16,25 @@ type mcpOAuthIdentityBinding struct {
 	PrincipalClaim       string   `json:"principal_claim"`
 	CallerField          string   `json:"caller_field"`
 	RequireEmailVerified bool     `json:"require_email_verified"`
+}
+
+type optionalMCPOAuthIdentityBinding struct {
+	Present bool
+	Value   *mcpOAuthIdentityBinding
+}
+
+func (o *optionalMCPOAuthIdentityBinding) UnmarshalJSON(data []byte) error {
+	o.Present = true
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		o.Value = nil
+		return nil
+	}
+	var binding mcpOAuthIdentityBinding
+	if err := json.Unmarshal(data, &binding); err != nil {
+		return err
+	}
+	o.Value = &binding
+	return nil
 }
 
 func mcpOAuthIdentityBindingSchema(computed bool) *schema.Schema {
