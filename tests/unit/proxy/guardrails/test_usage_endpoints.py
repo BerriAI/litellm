@@ -67,7 +67,15 @@ def _db_row(guardrail_id: str = "db-1", name: str = "db-guard", provider: str = 
     return row
 
 
-def _metric(guardrail_id: str, date: str = "2026-04-25", requests: int = 10, passed: int = 8, blocked: int = 2) -> Any:
+def _metric(
+    guardrail_id: str,
+    date: str = "2026-04-25",
+    requests: int = 10,
+    passed: int = 8,
+    blocked: int = 2,
+    total_latency_ms: float = 0.0,
+    latency_count: int = 0,
+) -> Any:
     m = MagicMock()
     m.guardrail_id = guardrail_id
     m.date = date
@@ -75,6 +83,8 @@ def _metric(guardrail_id: str, date: str = "2026-04-25", requests: int = 10, pas
     m.passed_count = passed
     m.blocked_count = blocked
     m.flagged_count = 0
+    m.total_latency_ms = total_latency_ms
+    m.latency_count = latency_count
     return m
 
 
@@ -297,6 +307,61 @@ async def test_overview_yaml_metrics_matched_by_logical_name():
     assert rows[0].failRate == 20.0
     # must not also emit an orphan row keyed by the logical name
     assert [r for r in resp.rows if r.id == "yaml-pii"] == []
+
+
+@pytest.mark.asyncio
+async def test_overview_and_detail_report_latency_averaged_over_timed_evaluations() -> None:
+    timed_days: Final = [
+        _metric("yaml-pii", date="2026-04-24", total_latency_ms=300.0, latency_count=3),
+        _metric("yaml-uuid", date="2026-04-25", total_latency_ms=200.0, latency_count=1),
+    ]
+    others: Final = [_metric("orphan-guard", total_latency_ms=90.0, latency_count=3), _metric("untimed-guard")]
+    handler: Final = _config_handler(_yaml_guardrail(guardrail_id="yaml-uuid", name="yaml-pii"))
+    p1, p2 = _patches(_prisma(find_many=[], metrics=[*timed_days, *others]), handler)
+    with p1, p2:
+        overview: Final = await guardrails_usage_overview(start_date=START, end_date=END, user_api_key_dict=ADMIN)
+    p1, p2 = _patches(_prisma(find_many=[], metrics=timed_days), handler)
+    with p1, p2:
+        detail: Final = await guardrails_usage_detail(
+            guardrail_id="yaml-uuid", start_date=START, end_date=END, user_api_key_dict=ADMIN
+        )
+    assert {r.id: r.avgLatency for r in overview.rows} == {
+        "yaml-uuid": 125.0,
+        "orphan-guard": 30.0,
+        "untimed-guard": None,
+    }
+    assert detail.avgLatency == 125.0
+
+
+@pytest.mark.asyncio
+async def test_overview_and_detail_serve_run_counts_when_the_database_has_no_latency_columns_yet() -> None:
+    stored: Final = {
+        "guardrail_id": "yaml-pii",
+        "date": "2026-04-24",
+        "requests_evaluated": 4,
+        "passed_count": 3,
+        "blocked_count": 1,
+        "flagged_count": 0,
+        "created_at": "2026-04-24T00:00:00+00:00",
+        "updated_at": "2026-04-24T00:00:00+00:00",
+    }
+    handler: Final = _config_handler(_yaml_guardrail(guardrail_id="yaml-uuid", name="yaml-pii"))
+    prisma: Final = _prisma(find_many=[])
+    prisma.db.litellm_dailyguardrailmetrics.find_many.side_effect = RuntimeError(
+        "The column `LiteLLM_DailyGuardrailMetrics.total_latency_ms` does not exist in the current database."
+    )
+    prisma.db.query_raw = AsyncMock(side_effect=lambda query, *params: [] if " < ($" in query else [stored])
+    p1, p2 = _patches(prisma, handler)
+    with p1, p2:
+        overview: Final = await guardrails_usage_overview(start_date=START, end_date=END, user_api_key_dict=ADMIN)
+        detail: Final = await guardrails_usage_detail(
+            guardrail_id="yaml-uuid", start_date=START, end_date=END, user_api_key_dict=ADMIN
+        )
+    assert [(r.id, r.requestsEvaluated, r.avgLatency) for r in overview.rows] == [("yaml-uuid", 4, None)]
+    assert (detail.requestsEvaluated, detail.avgLatency) == (4, None)
+    query, *params = prisma.db.query_raw.call_args_list[2].args
+    assert query.endswith('WHERE "guardrail_id" = ANY($1) AND "date" >= ($2) AND "date" <= ($3)')
+    assert params == [["yaml-pii", "yaml-uuid"], START, END]
 
 
 @pytest.mark.asyncio

@@ -71,3 +71,44 @@ def test_default_report_groups_each_days_spend_by_team_with_per_key_breakdown(ga
         assert filtered.status_code == 200, filtered.text
         only: Final = filtered.json()
         assert len(only) == 1 and [object_value(team)["team_name"] for team in only[0]["teams"]] == [quiet_alias], only
+
+
+def test_report_narrows_every_grouping_to_one_customer(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        key: Final = scenario.key(team_id=scenario.team(models=[model]), models=[model])
+        wanted, other = (f"integration-{uuid.uuid4().hex}" for _ in range(2))
+        for customer in (wanted, other, other):
+            gateway.post(
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "user": customer,
+                    "messages": [{"role": "user", "content": f"report {uuid.uuid4().hex}"}],
+                },
+                key=key,
+            )
+        day: Final = string_value(_logged(key, 3)[0]["day"])
+        window: Final = {"start_date": day, "end_date": day}
+        hashed: Final = sha256(key.encode()).hexdigest()
+
+        def report(**params: str) -> list[dict[str, JsonValue]]:
+            response: Final = gateway.request("GET", "/global/spend/report", params={**window, **params})
+            assert response.status_code == 200, response.text
+            rows: Final = response.json()
+            assert isinstance(rows, list), rows
+            return [object_value(row) for row in rows]
+
+        customers: Final = report(group_by="customer", customer_id=wanted)
+        assert len(customers) == 1 and isinstance(customers[0]["customers"], list), customers
+        assert [object_value(row)["customer"] for row in customers[0]["customers"]] == [wanted]
+        for scope in ({"group_by": "api_key"}, {"api_key": hashed}):
+            keys = report(customer_id=wanted, **scope)
+            assert [(row["api_key"], float(str(row["total_cost"]))) for row in keys] == [
+                (hashed, pytest.approx(COST_PER_REQUEST))
+            ]
+        teams: Final = report(customer_id=wanted)
+        assert len(teams) == 1 and isinstance(teams[0]["teams"], list), teams
+        assert [float(str(object_value(row)["total_spend"])) for row in teams[0]["teams"]] == [
+            pytest.approx(COST_PER_REQUEST)
+        ]

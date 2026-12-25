@@ -125,6 +125,10 @@ async def test_observer_records_only_version_supported_by_token_counter(version:
         ({"anthropic-version": "2099-01-01"}, False),
         ({"Anthropic-Beta": ""}, False),
         ({"anthropic-beta": "future-feature"}, False),
+        ({"anthropic-beta": "resumption-2026-10-08"}, True),
+        ({"Anthropic-Beta": " resumption-2026-10-08 "}, True),
+        ({"anthropic-beta": "resumption-2026-10-08,future-feature"}, False),
+        ({"anthropic-beta": "resumption-2026-10-08,"}, False),
     ],
 )
 def test_prediction_header_eligibility(headers: Mapping[str, str], supported: bool) -> None:

@@ -35,7 +35,7 @@ def test_decisions_pricing_fields_maps_suffixed_fields_onto_plain_names() -> Non
         "output_cost_per_token": 0.0,
         "cache_read_input_token_cost": 1e-07,
     }
-    assert decisions_pricing_fields({"input_cost_per_token": 1e-07, "mode": "evaluation"}) == {}
+    assert decisions_pricing_fields({"input_cost_per_token": 1e-07, "mode": "decisions"}) == {}
 
 
 def test_apply_decisions_pricing_overrides_plain_fields_and_keeps_the_rest() -> None:
@@ -56,7 +56,7 @@ def test_apply_decisions_pricing_leaves_rows_without_decisions_fields_unchanged(
     plain_row: Final[dict[str, object]] = {
         "input_cost_per_token": 4e-08,
         "output_cost_per_token": 0.0,
-        "mode": "evaluation",
+        "mode": "decisions",
     }
 
     assert apply_decisions_pricing(plain_row) == plain_row
@@ -87,7 +87,7 @@ def test_query_price_on_a_provider_that_bills_tokens_stays_unbilled(
         litellm.model_cost,
         model,
         {query_field: 0.5, "input_cost_per_token": 0.0, "output_cost_per_token": 0.0}
-        | {"litellm_provider": "fireworks_ai", "mode": "evaluation"},
+        | {"litellm_provider": "fireworks_ai", "mode": "decisions"},
     )
     assert cost_calculator.cost_per_token(model=model, prompt_tokens=100, call_type="decisions") == (0.0, 0.0)
 
@@ -110,7 +110,7 @@ def test_plain_query_price_leaves_a_token_priced_row_billing_tokens(
     monkeypatch.setitem(
         litellm.model_cost,
         model,
-        {"input_cost_per_query": 0.5, **token_rates, "litellm_provider": "fireworks_ai", "mode": "evaluation"},
+        {"input_cost_per_query": 0.5, **token_rates, "litellm_provider": "fireworks_ai", "mode": "decisions"},
     )
 
     assert cost_calculator.cost_per_token(
@@ -167,7 +167,7 @@ def test_cost_per_token_falls_back_to_plain_fields_without_decisions_fields(monk
         "input_cost_per_token": 4e-08,
         "output_cost_per_token": 0.0,
         "litellm_provider": "perplexity",
-        "mode": "evaluation",
+        "mode": "decisions",
     }
     monkeypatch.setitem(litellm.model_cost, "perplexity/pplx-decider-v1-27b", plain_row)
 

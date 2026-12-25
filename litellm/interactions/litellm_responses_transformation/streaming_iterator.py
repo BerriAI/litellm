@@ -6,6 +6,11 @@ from collections import deque
 from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Final, cast
 
+from litellm.litellm_core_utils.hidden_params import (
+    PricedAtStreamEnd,
+    RouterWrappedStream,
+    fireworks_provider_headers_hidden_params,
+)
 from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
@@ -27,7 +32,7 @@ from litellm.types.llms.openai import (
 )
 
 
-class LiteLLMResponsesInteractionsStreamingIterator:
+class LiteLLMResponsesInteractionsStreamingIterator(PricedAtStreamEnd, RouterWrappedStream):
     """
     Iterator that wraps Responses API streaming and transforms chunks to Interactions API format.
 
@@ -54,6 +59,8 @@ class LiteLLMResponsesInteractionsStreamingIterator:
         self.optional_params = optional_params
         self.custom_llm_provider = custom_llm_provider
         self.litellm_metadata = litellm_metadata or {}
+        bridged_hidden_params: Final = fireworks_provider_headers_hidden_params(litellm_custom_stream_wrapper)
+        self._hidden_params: Final[dict[str, object]] = dict(bridged_hidden_params)  # mutable-ok: the proxy tags it
         self.finished = False
         self.collected_text = ""
         self.sent_interaction_start = False
@@ -281,22 +288,3 @@ class LiteLLMResponsesInteractionsStreamingIterator:
     # Backwards-compatible single-chunk transform (used by tests and any
     # external callers that drove the iterator chunk-by-chunk pre-fix).
     # ------------------------------------------------------------------
-
-    def _transform_responses_chunk_to_interactions_chunk(
-        self,
-        responses_chunk: ResponsesAPIStreamingResponse,
-    ) -> InteractionsAPIStreamingResponse | None:
-        """
-        Compatibility shim: returns the *first* event produced for this chunk
-        and queues any remaining events on ``self._pending_events`` so they
-        are surfaced on subsequent calls/iterations.
-
-        Prefer ``_events_for_chunk`` in new code.
-        """
-        events: Final = self._events_for_chunk(responses_chunk)
-        if not events:
-            return None
-        first: Final = events[0]
-        if len(events) > 1:
-            self._pending_events.extend(events[1:])
-        return first
