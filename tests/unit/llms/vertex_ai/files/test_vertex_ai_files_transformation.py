@@ -4336,8 +4336,39 @@ def test_a_responses_row_json_schema_the_batch_merge_breaks_answers_400(config: 
             "properties.tags.items",
             ("an object", "a single value"),
         ),
+        (
+            (
+                _object_schema({"answer": {"type": "object", "default": {"city": "Paris"}}}),
+                _object_schema({"answer": {"type": "object", "default": {"city": {"name": "Paris"}}}}),
+            ),
+            "properties.answer.default.city",
+            ("a single value", "an object"),
+        ),
+        (
+            (
+                _object_schema({"answer": {"type": "string", "examples": ["Paris"]}}),
+                _object_schema({"answer": {"type": "string", "examples": [{"name": "Paris"}]}}),
+            ),
+            "properties.answer.examples[]",
+            ("a single value", "an object"),
+        ),
+        (
+            (
+                _object_schema({"answer": {"type": "string", "not": {"enum": ["x"]}}}),
+                _object_schema({"answer": {"type": "string", "not": {"enum": [{"name": "x"}]}}}),
+            ),
+            "properties.answer.not.enum[]",
+            ("a single value", "an object"),
+        ),
     ],
-    ids=["type_list_beside_type_name", "schema_beside_boolean_additional_properties", "boolean_beside_schema_items"],
+    ids=[
+        "type_list_beside_type_name",
+        "schema_beside_boolean_additional_properties",
+        "boolean_beside_schema_items",
+        "object_beside_text_inside_a_default",
+        "object_beside_text_in_an_examples_list",
+        "object_beside_text_under_not",
+    ],
 )
 def test_json_schemas_giving_one_key_different_kinds_of_value_answer_400(
     config: VertexAIFilesConfig, schemas: Sequence[Mapping[str, object]], path: str, kinds: tuple[str, str]

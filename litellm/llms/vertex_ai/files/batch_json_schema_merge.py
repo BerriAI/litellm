@@ -1,5 +1,5 @@
 import itertools
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
@@ -57,32 +57,60 @@ def _field_kind(value: object) -> _FieldKind | None:
     return "a list" if type(value) is list else "a single value"
 
 
+_Position: TypeAlias = Literal["schema", "properties", "literal"]
+
+
+def _child_position(key: str, kind: _FieldKind | None, position: _Position) -> _Position | None:
+    if kind is None or kind == "a single value":
+        return None
+    if position == "literal" or kind == "a list":
+        return "literal"
+    if position == "properties" or key in SUBSCHEMA_KEYWORDS:
+        return "schema"
+    return "properties" if key == "properties" else "literal"
+
+
 def _schema_shape(schema: object) -> _SchemaShape:
     fields_by_node: Final[dict[_SchemaPath, set[str]]] = {}  # mutable-ok: one pass, frozen on return, 2x faster
     fields: Final[set[_SchemaPath]] = set()  # mutable-ok: same
     null_refusing: Final[set[_SchemaPath]] = set()  # mutable-ok: same
     kinds: Final[dict[_SchemaPath, _FieldKind]] = {}  # mutable-ok: same
     mixed_kinds: Final[set[_SchemaPath]] = set()  # mutable-ok: same
-    pending: Final[list[tuple[_SchemaPath, object, bool]]] = [((), schema, False)]  # mutable-ok: same
+    pending: Final[list[tuple[_SchemaPath, object, _Position]]] = [((), schema, "schema")]  # mutable-ok: same
+
+    def note(field: _SchemaPath, value: object) -> _FieldKind | None:
+        fields.add(field)
+        kind: Final = _field_kind(value)
+        if kind is not None and kinds.setdefault(field, kind) != kind:
+            mixed_kinds.add(field)
+        return kind
+
     while pending:
-        path, value, names_properties = pending.pop()
+        path, value, position = pending.pop()
+        elements = as_object_list(value)
+        if elements is not None:
+            element_path = (*path, _ARRAY_ELEMENT)
+            element_position: _Position = "literal" if position == "literal" else "schema"
+            for element in elements:
+                if note(element_path, element) not in (None, "a single value"):
+                    pending.append((element_path, element, element_position))
+            continue
         entries = as_str_mapping(value)
         if entries is None:
             continue
-        fields_by_node.setdefault(path, set()).update(entries)
+        if position != "literal":
+            fields_by_node.setdefault(path, set()).update(entries)
         for key, child in entries.items():
             field = (*path, key)
-            fields.add(field)
-            kind = _field_kind(child)
-            if kind is not None and kinds.setdefault(field, kind) != kind:
-                mixed_kinds.add(field)
-            if kind != "a list" and (names_properties or key in KEYWORDS_VERTEX_REFUSES_AS_NULL):
+            kind = note(field, child)
+            refusable = position == "properties" or (position == "schema" and key in KEYWORDS_VERTEX_REFUSES_AS_NULL)
+            if refusable and kind != "a list":
                 null_refusing.add(field)
-            elements = as_object_list(child) if key in SUBSCHEMA_LIST_KEYWORDS and not names_properties else None
-            if elements is not None:
-                pending.extend(((*field, _ARRAY_ELEMENT), element, False) for element in elements)
-            elif kind == "an object" and (names_properties or key in _OBJECT_SUBSCHEMA_KEYWORDS):
-                pending.append((field, child, key == "properties" and not names_properties))
+            child_position = _child_position(key, kind, position)
+            if child_position == "literal" and kind == "a list" and key in SUBSCHEMA_LIST_KEYWORDS:
+                pending.append((field, child, "schema" if position == "schema" else "literal"))
+            elif child_position is not None:
+                pending.append((field, child, child_position))
     return _SchemaShape(
         fields_by_node=MappingProxyType({node: frozenset(keys) for node, keys in fields_by_node.items()}),
         fields=frozenset(fields),
@@ -93,16 +121,6 @@ def _schema_shape(schema: object) -> _SchemaShape:
 
 def _shown_path(path: _SchemaPath) -> str:
     return ".".join(path).replace(f".{_ARRAY_ELEMENT}", _ARRAY_ELEMENT)
-
-
-def _clash_order(clash: _MergeClash) -> tuple[int, int, _SchemaPath]:
-    match clash:
-        case _KindClash(earlier_lineno=earlier_lineno, path=path):
-            return (earlier_lineno, 0, path)
-        case _NullClash(earlier_lineno=earlier_lineno, nulls_this_line=nulls_this_line, path=path):
-            return (earlier_lineno, 1 + nulls_this_line, path)
-        case _:
-            assert_never(clash)
 
 
 def _clash_reason(clash: _MergeClash) -> str:
@@ -147,27 +165,37 @@ class _ColumnJsonSchemas:
         self._kinds: dict[_SchemaPath, _RecordedKind] = {}  # mutable-ok: same
         self._null_refusing_linenos: dict[_SchemaPath, dict[str, int]] = {}  # mutable-ok: same
         self._recent_recorded: tuple[Mapping[str, object], ...] = ()
+        self._recent_refused: tuple[tuple[Mapping[str, object], _MergeClash], ...] = ()
 
-    def _kind_clash(self, field: _SchemaPath, kind: _FieldKind) -> _MergeClash | None:
-        earlier: Final = self._kinds.get(field)
-        if earlier is None or earlier.kind == kind:
+    def _kind_changed(self, field: _SchemaPath, kind: _FieldKind) -> bool:
+        recorded: Final = self._kinds.get(field)
+        return recorded is not None and recorded.kind != kind
+
+    def _kind_clash(self, shape: _SchemaShape) -> _MergeClash | None:
+        changed: Final = itertools.compress(shape.kinds, itertools.starmap(self._kind_changed, shape.kinds.items()))
+        path: Final = min(changed, default=None)
+        if path is None:
             return None
-        return _KindClash(earlier.lineno, path=field, earlier_kind=earlier.kind, kind=kind)
+        earlier: Final = self._kinds[path]
+        return _KindClash(earlier.lineno, path=path, earlier_kind=earlier.kind, kind=shape.kinds[path])
 
-    def _kind_clashes(self, shape: _SchemaShape) -> Iterator[_MergeClash]:
-        return (clash for clash in itertools.starmap(self._kind_clash, shape.kinds.items()) if clash is not None)
-
-    def _clashes_nulling_earlier_lines(self, shape: _SchemaShape) -> Iterator[_MergeClash]:
+    def _clash_nulling_an_earlier_line(self, shape: _SchemaShape) -> _MergeClash | None:
         new_fields: Final = (path for path in shape.null_refusing_fields if path not in self._fields)
-        return (
-            _NullClash(self._node_linenos[path[:-1]], nulls_this_line=False, path=path)
-            for path in new_fields
-            if path[:-1] in self._node_linenos
-        )
+        path: Final = min((path for path in new_fields if path[:-1] in self._node_linenos), default=None)
+        return None if path is None else _NullClash(self._node_linenos[path[:-1]], nulls_this_line=False, path=path)
 
-    def _clashes_nulling_this_line_at(self, node: _SchemaPath, keys: frozenset[str]) -> Iterator[_MergeClash]:
-        earlier: Final = self._null_refusing_linenos.get(node, {})
-        return (_NullClash(earlier[key], nulls_this_line=True, path=(*node, key)) for key in earlier.keys() - keys)
+    def _first_key_missing_at(self, node: _SchemaPath, keys: frozenset[str]) -> _SchemaPath | None:
+        earlier: Final = self._null_refusing_linenos.get(node)
+        if earlier is None or earlier.keys() <= keys:
+            return None
+        return (*node, min(earlier.keys() - keys))
+
+    def _clash_nulling_this_line(self, shape: _SchemaShape) -> _MergeClash | None:
+        missing: Final = itertools.starmap(self._first_key_missing_at, shape.fields_by_node.items())
+        path: Final = min((path for path in missing if path is not None), default=None)
+        if path is None:
+            return None
+        return _NullClash(self._null_refusing_linenos[path[:-1]][path[-1]], nulls_this_line=True, path=path)
 
     def _record(self, shape: _SchemaShape, lineno: int) -> bool:
         new_fields: Final = shape.fields - self._fields
@@ -185,16 +213,18 @@ class _ColumnJsonSchemas:
     def clash(self, schema: Mapping[str, object], lineno: int) -> _MergeClash | None:
         if any(schema is recorded for recorded in self._recent_recorded):
             return None
+        refused_before: Final = next((clash for refused, clash in self._recent_refused if refused is schema), None)
+        if refused_before is not None:
+            return refused_before
         shape: Final = _schema_shape(schema)
-        nulling_this_line: Final = itertools.chain.from_iterable(
-            itertools.starmap(self._clashes_nulling_this_line_at, shape.fields_by_node.items())
+        clash: Final = (
+            self._kind_clash(shape)
+            or self._clash_nulling_an_earlier_line(shape)
+            or self._clash_nulling_this_line(shape)
         )
-        clash: Final = min(
-            itertools.chain(self._kind_clashes(shape), self._clashes_nulling_earlier_lines(shape), nulling_this_line),
-            key=_clash_order,
-            default=None,
-        )
-        if clash is None and self._record(shape, lineno):
+        if clash is not None:
+            self._recent_refused = (*self._recent_refused[1 - _RECENT_SCHEMAS_KEPT :], (schema, clash))
+        elif self._record(shape, lineno):
             self._recent_recorded = (*self._recent_recorded[1 - _RECENT_SCHEMAS_KEPT :], schema)
         return clash
 
