@@ -302,6 +302,7 @@ _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH: Final = frozenset(
         LlmProviders.ANTHROPIC.value,
         LlmProviders.ANTHROPIC_GOOGLE_CLOUD.value,
         LlmProviders.AZURE_AI.value,
+        LlmProviders.BEDROCK.value,
         LlmProviders.GEMINI.value,
         LlmProviders.OPENAI.value,
         LlmProviders.VERTEX_AI.value,
@@ -311,6 +312,8 @@ _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH: Final = frozenset(
 _PROVIDERS_VERIFIED_TO_ANSWER_CHAT_WITHOUT_SEARCH: Final = _PROVIDERS_VERIFIED_TO_ANSWER_WITHOUT_SEARCH | frozenset(
     {LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
 )
+
+_PROVIDERS_WITHOUT_TOOL_CHOICE_NONE: Final = frozenset({LlmProviders.BEDROCK.value})
 
 _PROVIDERS_VERIFIED_TO_SEARCH_THROUGH_WEB_SEARCH_OPTIONS: Final = frozenset(
     {LlmProviders.OPENAI.value, LlmProviders.AZURE.value, LlmProviders.CHATGPT.value}
@@ -770,11 +773,19 @@ class WebSearchInterceptionLogger(CustomLogger):
         is_search_tool: Callable[[Mapping[str, object]], bool],
         no_tools_choice: str | Mapping[str, str],
         auto_choice: str | Mapping[str, str],
+        custom_llm_provider: object,
     ) -> Mapping[str, object]:
         remaining_tools: Final = _tools_without_search(tools, is_search_tool)
         remaining_choice: Final = allowed_tools_tool_choice_without(tool_choice, is_search_tool)
         if not remaining_tools or remaining_choice == "none":
-            return MappingProxyType({"tools": None, "tool_choice": no_tools_choice})
+            return MappingProxyType(
+                {
+                    "tools": None,
+                    "tool_choice": None
+                    if custom_llm_provider in _PROVIDERS_WITHOUT_TOOL_CHOICE_NONE
+                    else no_tools_choice,
+                }
+            )
         return MappingProxyType(
             {
                 "tools": [dict(tool) for tool in remaining_tools],
@@ -1788,7 +1799,12 @@ class WebSearchInterceptionLogger(CustomLogger):
                 {
                     **optional_params_clean,
                     **self._final_followup_tool_params(
-                        tools_param, optional_params.get("tool_choice"), is_web_search_tool_responses, "none", "auto"
+                        tools_param,
+                        optional_params.get("tool_choice"),
+                        is_web_search_tool_responses,
+                        "none",
+                        "auto",
+                        call_kwargs.get("custom_llm_provider"),
                     ),
                 }
                 if capped
@@ -1986,6 +2002,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                         is_web_search_tool,
                         {"type": "none"},
                         {"type": "auto"},
+                        call_kwargs.get("custom_llm_provider"),
                     ),
                 }
                 if capped
@@ -2523,6 +2540,7 @@ class WebSearchInterceptionLogger(CustomLogger):
                     is_web_search_tool_chat_completion,
                     "none",
                     "auto",
+                    kwargs.get("custom_llm_provider"),
                 )
             )
             if capped
