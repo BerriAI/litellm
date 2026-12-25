@@ -90,6 +90,7 @@ pub(crate) const FLAT_KEY_PATTERN: &str = concat!(
     r"|cache_creation_input_(audio_|image_|video_)?token_cost(_above_1hr|_above_12hr)?",
     r"|annotation_cost_per_page|citation_cost_per_token|code_interpreter_cost_per_session",
     r"|google_maps_grounding_cost_per_query|ocr_cost_per_credit|ocr_cost_per_page|cost_per_second",
+    r"|ocr_add_on_cost_per_page|ocr_query_fields_cost_per_page",
     r"|browser_open_cost_per_request|cost_per_additional_result",
     r")(_above_\d+k?_tokens)?(_(priority|flex|ultrafast|balanced|batches|decisions))?$",
 );
@@ -308,6 +309,8 @@ mod tests {
     #[case::image_label("output_cost_per_image_0.5K")]
     #[case::resolution_tier("output_cost_per_second_4k_flex")]
     #[case::feature_batch("annotation_cost_per_page_batches")]
+    #[case::ocr_add_on("ocr_add_on_cost_per_page")]
+    #[case::ocr_query_fields("ocr_query_fields_cost_per_page")]
     #[case::video_interval("input_cost_per_video_per_second_above_8s_interval")]
     #[case::explicit_cache_read("explicit_cache_read_input_token_cost")]
     #[case::billable_unit("output_cost_per_billable_unit")]
