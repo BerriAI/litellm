@@ -1,4 +1,5 @@
 import os
+from typing import Final
 
 from fastapi import HTTPException, status
 
@@ -15,15 +16,14 @@ class EnterpriseRouteChecks:
         from litellm.proxy.proxy_server import premium_user
         from litellm.secret_managers.main import get_secret_bool
 
-        ## Check if DISABLE_LLM_API_ENDPOINTS is set
-        if "DISABLE_LLM_API_ENDPOINTS" in os.environ:
-            if not premium_user:
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail=f"🚨🚨🚨 DISABLING LLM API ENDPOINTS is an Enterprise feature\n🚨 {CommonProxyErrors.not_premium_user.value}",
-                )
+        disabled: Final = get_secret_bool("DISABLE_LLM_API_ENDPOINTS") is True
+        if disabled and not premium_user:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"🚨🚨🚨 DISABLING LLM API ENDPOINTS is an Enterprise feature\n🚨 {CommonProxyErrors.not_premium_user.value}",
+            )
 
-        return get_secret_bool("DISABLE_LLM_API_ENDPOINTS") is True
+        return disabled
 
     @staticmethod
     def is_management_routes_disabled() -> bool:
