@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any, Final, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -53,6 +53,32 @@ def _convert_datetime_to_str(value: datetime | str | None) -> str | None:
     if isinstance(value, datetime):
         return value.isoformat()
     return value
+
+
+_NESTED_PARAMS: Final = TypeAdapter(Mapping[str, object])
+
+
+def _nested_params(value: object) -> Mapping[str, object] | None:
+    if not isinstance(value, Mapping):
+        return None
+    try:
+        return _NESTED_PARAMS.validate_python(value)
+    except ValidationError:
+        return None
+
+
+def _shown_litellm_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    from litellm.litellm_core_utils.litellm_logging import get_masked_values, has_sensitive_keyword
+
+    masked: Final = get_masked_values(litellm_params, unmasked_length=4, number_of_asterisks=4)
+    return {
+        key: (
+            get_masked_values(nested, unmasked_length=4, number_of_asterisks=4)
+            if not has_sensitive_keyword(key) and (nested := _nested_params(value)) is not None
+            else value
+        )
+        for key, value in masked.items()
+    }
 
 
 TeamObjectLookup: TypeAlias = Callable[[str, UserAPIKeyAuth], Awaitable[LiteLLM_TeamTable]]
@@ -215,7 +241,6 @@ async def list_search_tools(
     }
     ```
     """
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values
     from litellm.proxy.proxy_server import prisma_client, proxy_config
 
     if prisma_client is None:
@@ -244,11 +269,7 @@ async def list_search_tools(
             tool_name = config_search_tool.get("search_tool_name")
             if tool_name:
                 litellm_params_dict = dict(config_search_tool.get("litellm_params", {}))
-                masked_litellm_params_dict = get_masked_values(
-                    litellm_params_dict,
-                    unmasked_length=4,
-                    number_of_asterisks=4,
-                )
+                masked_litellm_params_dict = dict(_shown_litellm_params(litellm_params_dict))
                 config_tool_info = config_search_tool.get("search_tool_info")
 
                 search_tool_configs.append(
@@ -269,11 +290,7 @@ async def list_search_tools(
 
         for db_search_tool in search_tools_from_db:
             litellm_params_dict = dict(db_search_tool.get("litellm_params", {}))
-            masked_litellm_params_dict = get_masked_values(
-                litellm_params_dict,
-                unmasked_length=4,
-                number_of_asterisks=4,
-            )
+            masked_litellm_params_dict = dict(_shown_litellm_params(litellm_params_dict))
 
             search_tool_configs.append(
                 SearchToolInfoResponse(
@@ -374,23 +391,30 @@ class UpdateSearchToolRequest(LiteLLMBaseModel):
 
 
 _SEARCH_TOOL_LITELLM_PARAMS: Final = TypeAdapter(SearchToolLiteLLMParams)
+_SETTINGS_AN_EDIT_MAY_CHANGE_WHILE_KEEPING_SECRETS: Final = frozenset({"input_cost_per_query"})
+
+
+def _settings_other_than(params: Mapping[str, object], secret_keys: frozenset[str]) -> Mapping[str, object]:
+    return {
+        key: value
+        for key, value in params.items()
+        if key not in secret_keys
+        and key not in _SETTINGS_AN_EDIT_MAY_CHANGE_WHILE_KEEPING_SECRETS
+        and value is not None
+    }
 
 
 def _keep_stored_secrets_sent_back_masked(sent: SearchTool, stored: SearchTool) -> SearchTool:
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values
-
     sent_params: Final = sent["litellm_params"]
     stored_params: Final = stored["litellm_params"]
-    if (sent_params.get("search_provider"), sent_params.get("api_base")) != (
-        stored_params.get("search_provider"),
-        stored_params.get("api_base"),
-    ):
+    shown_params: Final = _shown_litellm_params(stored_params)
+    secret_keys: Final = frozenset(key for key, value in stored_params.items() if shown_params[key] != value)
+    if _settings_other_than(sent_params, secret_keys) != _settings_other_than(stored_params, secret_keys):
         return sent
-    shown_params: Final = get_masked_values(stored_params, unmasked_length=4, number_of_asterisks=4)
     restored_secrets: Final[Mapping[str, object]] = {
-        key: stored_value
-        for key, stored_value in stored_params.items()
-        if shown_params[key] != stored_value and sent_params.get(key) == shown_params[key]
+        key: value
+        for key, value in stored_params.items()
+        if key in secret_keys and sent_params.get(key) == shown_params[key]
     }
     if not restored_secrets:
         return sent
@@ -568,7 +592,6 @@ async def get_search_tool_info(search_tool_id: str):
     }
     ```
     """
-    from litellm.litellm_core_utils.litellm_logging import get_masked_values
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
@@ -588,11 +611,7 @@ async def get_search_tool_info(search_tool_id: str):
 
         # Mask sensitive data
         litellm_params_dict: Final = dict(result.get("litellm_params", {}))
-        masked_litellm_params_dict: Final = get_masked_values(
-            litellm_params_dict,
-            unmasked_length=4,
-            number_of_asterisks=4,
-        )
+        masked_litellm_params_dict: Final = dict(_shown_litellm_params(litellm_params_dict))
 
         return SearchToolInfoResponse(
             search_tool_id=result.get("search_tool_id"),

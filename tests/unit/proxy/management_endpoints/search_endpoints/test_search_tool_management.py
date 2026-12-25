@@ -1700,22 +1700,21 @@ async def test_a_proxy_search_tool_created_through_the_api_keeps_its_downstream_
     ] == [("proxy-alias", "remote-tavily")]
 
 
-@pytest.mark.asyncio
-async def test_provider_params_created_through_the_api_survive_a_dashboard_edit(salt_key):
+def _masked(value: str) -> str:
+    return f"{value[:2]}****{value[-2:]}"
+
+
+def _generated(prefix: str) -> str:
+    return "-".join((prefix, secrets.token_hex(12)))
+
+
+def _create_then_edit(
+    sent_params: dict[str, object], edit: Callable[[dict[str, object]], dict[str, object]]
+) -> tuple[dict[str, object], dict[str, object], Router, _InMemorySearchToolsTable]:
+    """Create a tool through the API, then PUT back what `edit` makes of its listed params, as the dashboard does."""
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
     from litellm.proxy.proxy_server import ProxyConfig
 
-    access_key_id: Final = "-".join(("access", secrets.token_hex(8)))
-    secret_access_key: Final = "-".join(("secret", secrets.token_hex(16)))
-    sent_params: Final = {
-        "search_provider": "agentcore",
-        "api_base": "https://web.gateway.bedrock-agentcore.eu-west-1.amazonaws.com/mcp",
-        "aws_region_name": "eu-west-1",
-        "aws_role_name": "search-gateway-invoker",
-        "aws_access_key_id": access_key_id,
-        "aws_secret_access_key": secret_access_key,
-        "timeout": 30,
-    }
     proxy_config: Final = ProxyConfig()
     proxy_config.update_config_state({})
     router: Final = Router(model_list=[], search_tools=[])
@@ -1731,34 +1730,101 @@ async def test_provider_params_created_through_the_api_survive_a_dashboard_edit(
         ):
             client: Final = TestClient(app)
             created: Final = client.post(
-                "/search_tools",
-                json={"search_tool": {"search_tool_name": "web", "litellm_params": sent_params}},
+                "/search_tools", json={"search_tool": {"search_tool_name": "web", "litellm_params": sent_params}}
             )
+            assert created.status_code == 200, created.text
             identity: Final = created.json()["search_tool_id"]
             shown_params: Final = client.get(f"/search_tools/{identity}").json()["litellm_params"]
+            listed_params: Final = client.get("/search_tools/list").json()["search_tools"][0]["litellm_params"]
             edited: Final = client.put(
                 f"/search_tools/{identity}",
                 json={
                     "search_tool": {
                         "search_tool_name": "web",
-                        "litellm_params": shown_params,
+                        "litellm_params": edit(listed_params),
                         "search_tool_info": {"description": "edited in the dashboard"},
                     }
                 },
             )
+            assert edited.status_code == 200, edited.text
     finally:
         app.dependency_overrides.pop(user_api_key_auth, None)
+    assert listed_params == shown_params
+    return shown_params, router.settings().search_tools[0]["litellm_params"], router, table
 
-    assert (created.status_code, edited.status_code) == (200, 200), created.text + edited.text
+
+def _agentcore_params() -> dict[str, object]:
+    return {
+        "search_provider": "agentcore",
+        "api_base": "https://web.gateway.bedrock-agentcore.eu-west-1.amazonaws.com/mcp",
+        "aws_region_name": "eu-west-1",
+        "aws_role_name": "search-gateway-invoker",
+        "aws_access_key_id": _generated("access"),
+        "aws_secret_access_key": _generated("secret"),
+        "timeout": 30,
+    }
+
+
+@pytest.mark.asyncio
+async def test_provider_params_created_through_the_api_survive_a_dashboard_edit(salt_key):
+    sent_params: Final = _agentcore_params()
+
+    shown_params, loaded_params, _, table = _create_then_edit(sent_params, lambda listed: listed)
+
     assert shown_params == {
         **sent_params,
-        "aws_access_key_id": f"{access_key_id[:2]}****{access_key_id[-2:]}",
-        "aws_secret_access_key": f"{secret_access_key[:2]}****{secret_access_key[-2:]}",
+        "aws_access_key_id": _masked(sent_params["aws_access_key_id"]),
+        "aws_secret_access_key": _masked(sent_params["aws_secret_access_key"]),
     }
-    assert [tool["litellm_params"] for tool in router.settings().search_tools] == [sent_params]
+    assert loaded_params == sent_params
     stored_params: Final = next(iter(table.rows.values())).litellm_params
     assert sorted(stored_params) == sorted(sent_params)
     assert [key for key, value in sent_params.items() if isinstance(value, str) and stored_params[key] == value] == []
+
+
+@pytest.mark.parametrize(
+    "setting_change",
+    [
+        {"aws_sts_endpoint": "https://sts.other-host.example"},
+        {"aws_role_name": "another-role"},
+        {"api_base": "https://web.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"},
+    ],
+    ids=["sts-endpoint-added", "role-changed", "api-base-changed"],
+)
+@pytest.mark.asyncio
+async def test_an_edit_that_changes_where_the_keys_go_never_gets_the_stored_secrets_back(salt_key, setting_change):
+    sent_params: Final = _agentcore_params()
+
+    _, loaded_params, _, _ = _create_then_edit(sent_params, lambda listed: {**listed, **setting_change})
+
+    assert (loaded_params["aws_access_key_id"], loaded_params["aws_secret_access_key"]) == (
+        _masked(sent_params["aws_access_key_id"]),
+        _masked(sent_params["aws_secret_access_key"]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_dashboard_cost_edit_keeps_the_stored_secrets(salt_key):
+    sent_params: Final = _agentcore_params()
+
+    _, loaded_params, _, _ = _create_then_edit(sent_params, lambda listed: {**listed, "input_cost_per_query": 0.02})
+
+    assert loaded_params == {**sent_params, "input_cost_per_query": 0.02}
+
+
+@pytest.mark.asyncio
+async def test_a_secret_header_is_masked_where_shown_and_kept_across_a_dashboard_edit(salt_key):
+    authorization: Final = " ".join(("Bearer", _generated("header")))
+    sent_params: Final = {
+        "search_provider": "tavily",
+        "api_key": _generated("tvly"),
+        "extra_headers": {"Authorization": authorization, "x-search-team": "research"},
+    }
+
+    shown_params, loaded_params, _, _ = _create_then_edit(sent_params, lambda listed: listed)
+
+    assert shown_params["extra_headers"] == {"Authorization": _masked(authorization), "x-search-team": "research"}
+    assert loaded_params == sent_params
 
 
 def test_test_connection_on_a_proxy_search_tool_calls_the_downstream_tool_it_names(
