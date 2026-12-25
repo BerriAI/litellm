@@ -1165,6 +1165,73 @@ async def test_chat_completions_body_field_named_request_headers_stays_in_the_lo
 
 
 @pytest.mark.asyncio
+async def test_logged_body_masks_the_provider_credentials_a_caller_sends_while_the_request_keeps_them() -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    secrets: Final = {
+        name: f"caller-{name}-{uuid.uuid4().hex}" for name in ("deployment", "defaults", "search", "aws", "header")
+    }
+    user_config: Final = {
+        "model_list": [
+            {
+                "model_name": "my-own-openai",
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_key": secrets["deployment"],
+                    "api_base": "https://api.openai.com/v1",
+                },
+            }
+        ],
+        "default_litellm_params": {"api_key": secrets["defaults"]},
+        "search_tools": [
+            {"search_tool_name": "web", "litellm_params": {"search_provider": "tavily", "api_key": secrets["search"]}}
+        ],
+    }
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/chat/completions",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+            "query_string": b"",
+            "headers": [(b"authorization", b"Bearer sk-litellm-key")],
+        }
+    )
+
+    enriched: Final = await add_litellm_data_to_request(
+        data={
+            "model": "my-own-openai",
+            "messages": [{"role": "user", "content": "hello"}],
+            "user_config": user_config,
+            "aws_secret_access_key": secrets["aws"],
+            "extra_headers": {
+                "Authorization": f"Bearer {secrets['header']}",
+                "x-client-trace": "client-supplied",
+            },
+            "prompt_cache_key": "session-1",
+        },
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=ProxyConfig(),
+        general_settings={"allow_client_side_credentials": True},
+    )
+
+    logged: Final = enriched["proxy_server_request"]["body"]
+    logged_text: Final = json.dumps(logged, default=str)
+    assert sorted(name for name, value in secrets.items() if value in logged_text) == []
+    logged_deployment: Final = logged["user_config"]["model_list"][0]["litellm_params"]
+    assert logged_deployment["model"] == "openai/gpt-6-luna"
+    assert logged_deployment["api_base"] == "https://api.openai.com/v1"
+    assert logged_deployment["api_key"], "a masked credential must stay non-blank so logs still show one was sent"
+    assert logged["aws_secret_access_key"]
+    assert logged["extra_headers"]["x-client-trace"] == "client-supplied"
+    assert logged["prompt_cache_key"] == "session-1"
+    assert enriched["user_config"] == user_config
+    assert enriched["aws_secret_access_key"] == secrets["aws"]
+
+
+@pytest.mark.asyncio
 async def test_add_litellm_data_to_request_body_snapshot_excludes_proxy_server_request():
     """Regression: the body snapshot used to include the proxy_server_request
     key itself, producing the path
