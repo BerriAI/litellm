@@ -3775,15 +3775,15 @@ def _echo_tool_served_by(execute: AsyncMock) -> Iterator[None]:
         yield
 
 
-async def _keyed_echo_response(cache_key: str, stream: bool) -> ResponsesAPIResponse:
+async def _keyed_echo_response(cache_key: str | None, stream: bool) -> ResponsesAPIResponse:
     response: Final = await litellm.aresponses(
         model="openai/gpt-5.6",
         input="Call echo with PING",
         tools=[dict(_ECHO_MCP_TOOL)],
         api_key="sk-mcp-rounds",
         api_base="https://mcp-rounds.example.com/v1",
-        cache_key=cache_key,
         stream=stream,
+        **({} if cache_key is None else {"cache_key": cache_key}),
     )
     final: Final = _final_response(await _drain(response)) if stream else response
     assert isinstance(final, ResponsesAPIResponse)
@@ -3819,6 +3819,7 @@ async def test_a_keyed_auto_execute_request_answers_after_running_its_tool_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model_calls_the_tool", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 async def test_keyed_auto_execute_requests_under_different_keys_each_get_their_own_answer(
     respx_mock: respx.MockRouter,
@@ -3827,9 +3828,15 @@ async def test_keyed_auto_execute_requests_under_different_keys_each_get_their_o
     echo_tool_run_after_the_round_is_cached: AsyncMock,
     cache_writes_settled: Callable[[], Awaitable[None]],
     stream: bool,
+    model_calls_the_tool: bool,
 ) -> None:
     respond: Final = _streamed if stream else _ok
-    _serve_responses(respx_mock, monkeypatch, (respond(_answer_round("first caller")), respond(_answer_round("second caller"))))
+    tool_round: Final = (respond(_ROUND_ONE_BODY),) if model_calls_the_tool else ()
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (*tool_round, respond(_answer_round("first caller")), *tool_round, respond(_answer_round("second caller"))),
+    )
 
     with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
         first: Final = await _keyed_echo_response(f"caller-a-{uuid.uuid4().hex}", stream)
@@ -3859,3 +3866,55 @@ async def test_a_keyed_streamed_request_runs_each_of_its_tool_rounds_once(
 
     assert _executed_call_ids(echo_tool_run_after_the_round_is_cached) == ("call_first", "call_second")
     assert final.output_text == "PING"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keyed_first", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_keyed_and_keyless_requests_with_one_prompt_never_share_a_gateway_round(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    response_cache: litellm.Cache,
+    echo_tool_run_after_the_round_is_cached: AsyncMock,
+    cache_writes_settled: Callable[[], Awaitable[None]],
+    stream: bool,
+    keyed_first: bool,
+) -> None:
+    respond: Final = _streamed if stream else _ok
+    _serve_responses(respx_mock, monkeypatch, (respond(_answer_round("first caller")), respond(_answer_round("second caller"))))
+    caller_key: Final = f"caller-{uuid.uuid4().hex}"
+
+    with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
+        first: Final = await _keyed_echo_response(caller_key if keyed_first else None, stream)
+        await cache_writes_settled()
+        second: Final = await _keyed_echo_response(None if keyed_first else caller_key, stream)
+
+    assert (first.output_text, second.output_text) == ("first caller", "second caller"), (
+        "A keyed request's rounds must neither read nor write the shared cache"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_streamed_request_leaves_no_round_behind_its_key(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    response_cache: litellm.Cache,
+    echo_tool_run_after_the_round_is_cached: AsyncMock,
+    cache_writes_settled: Callable[[], Awaitable[None]],
+) -> None:
+    _serve_responses(
+        respx_mock,
+        monkeypatch,
+        (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY), _ok(_ROUND_ONE_BODY), _ok(_answer_round("second caller"))),
+    )
+    caller_key: Final = f"caller-{uuid.uuid4().hex}"
+
+    with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
+        streamed: Final = await _keyed_echo_response(caller_key, stream=True)
+        await cache_writes_settled()
+        unstreamed: Final = await _keyed_echo_response(caller_key, stream=False)
+
+    assert (streamed.output_text, unstreamed.output_text) == ("PING", "second caller"), (
+        "The streamed round's tool call must not sit under the caller's key"
+    )
+

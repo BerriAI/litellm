@@ -8,7 +8,7 @@ from fakeredis import FakeRedis, FakeServer
 from fakeredis.aioredis import FakeRedis as AsyncFakeRedis
 
 import litellm
-from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES, in_memory_cache_obj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 
@@ -21,6 +21,7 @@ def import_mcp_server_before_manager_doubles() -> None:
 @pytest.fixture(params=["local", "redis"])
 def response_cache(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> litellm.Cache:
     if request.param == "redis":
+        in_memory_cache_obj.flush_cache()
         server = FakeServer()
         monkeypatch.setattr("litellm._redis.get_redis_client", lambda **_: FakeRedis(server=server))
         monkeypatch.setattr("litellm._redis.get_redis_async_client", lambda **_: AsyncFakeRedis(server=server))
