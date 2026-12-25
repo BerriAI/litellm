@@ -328,6 +328,29 @@ def test_queued_chat_refuses_a_pricing_currency_the_way_other_non_chat_routes_do
 
 
 @pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+def test_the_logged_copy_of_a_queued_request_drops_proxy_owned_metadata_the_caller_sent(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], patched_queue: MagicMock, bucket: str
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                bucket: {
+                    "user_api_key_alias": "forged-alias",
+                    "applied_guardrails": ["forged-guardrail"],
+                    "standard_logging_object": {"response_cost": 0},
+                    "trace_name": "kept",
+                },
+            },
+        )
+    assert response.status_code == 200, response.text
+    logged: Final = patched_queue.schedule_acompletion.call_args.kwargs["proxy_server_request"]["body"][bucket]
+    assert logged == {"trace_name": "kept"}
+
+
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
 def test_queued_chat_drops_router_and_guardrail_stamps_the_caller_forged(
     client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], patched_queue: MagicMock, bucket: str
 ) -> None:

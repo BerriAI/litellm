@@ -860,6 +860,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_litellm_data_to_request,
     caller_timeout_markers,
     drop_client_set_user_api_key_fields,
+    drop_proxy_owned_metadata_fields,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
@@ -21670,6 +21671,7 @@ async def async_queue_request(
         data.pop(STREAM_USAGE_INJECTED_FIELD, None)
         drop_client_set_user_api_key_fields(data)
         strip_untrusted_root_controls(data, user_api_key_dict)
+        drop_proxy_owned_metadata_fields(data)
         data.update(caller_timeout_markers(data))
         await sanitize_client_billing_fields(data, request, user_api_key_dict)
         await refuse_s3_media_the_key_may_not_read(

@@ -1075,6 +1075,13 @@ def drop_client_set_user_api_key_fields(
         fields.pop(key)
 
 
+def drop_proxy_owned_metadata_fields(data: Mapping[str, object]) -> None:
+    for slot in ("metadata", "litellm_metadata"):
+        if isinstance(bucket := data.get(slot), dict):
+            for key in [key for key in bucket if isinstance(key, str) and _is_proxy_owned_metadata_key(key)]:
+                bucket.pop(key)
+
+
 def drop_client_set_user_api_key_metadata_fields(
     data: MutableMapping[str, object],  # mutable-ok: strips the metadata the request carries on
 ) -> None:
@@ -4089,8 +4096,7 @@ async def add_litellm_data_to_request(
                 _user_meta.get("headers"),
                 allow_client_message_redaction_opt_out=(_allow_client_message_redaction_opt_out),
             )
-            for _k in [k for k in _user_meta if isinstance(k, str) and _is_proxy_owned_metadata_key(k)]:
-                _user_meta.pop(_k, None)
+    drop_proxy_owned_metadata_fields(data)
 
     data[_metadata_variable_name]["used_client_oauth_token"] = used_client_oauth_token
 
