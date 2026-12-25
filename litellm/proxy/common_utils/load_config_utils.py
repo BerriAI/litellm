@@ -91,10 +91,6 @@ def s3_object_reader(bucket_name: str, log_error: BucketReadErrorLog | None = No
     return read
 
 
-def get_file_contents_from_s3(bucket_name: str, object_key: str) -> object | None:
-    return s3_object_reader(bucket_name)(object_key)
-
-
 def gcs_config_bucket(bucket_name: str, log_error: BucketReadErrorLog | None = None) -> "GCSBucketBase | None":
     """
     Build a plain GCS client for reading config objects.

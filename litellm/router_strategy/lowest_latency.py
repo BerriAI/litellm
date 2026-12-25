@@ -1,5 +1,6 @@
 #### What this does ####
 #   picks based on response time (for streaming, this is time to first token)
+import json
 import random
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -8,12 +9,13 @@ from math import ceil, isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
 
-from pydantic import Field
+from pydantic import Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm import ModelResponse, verbose_logger
 from litellm._internal_context import with_service_target
 from litellm.caching.caching import DualCache
+from litellm.caching.redis_cache import RedisCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
 from litellm.litellm_core_utils.core_helpers import (
@@ -97,6 +99,16 @@ def _shared_usage_key(model_group: str, deployment_id: str, minute: str, kind: L
     return f"{_SHARED_USAGE_KEY_PREFIX}:{len(model_group)}:{model_group}:{deployment_id}:{minute}:{kind}"
 
 
+def _configured_limit(deployment: Mapping[str, object], kind: Literal["tpm", "rpm"]) -> float:
+    sections: Final = (
+        deployment,
+        as_str_mapping(deployment.get("litellm_params")) or {},
+        as_str_mapping(deployment.get("model_info")) or {},
+    )
+    limits: Final = (section.get(kind) for section in sections)
+    return next((limit for limit in limits if isinstance(limit, (int, float))), float("inf"))
+
+
 def _limited_deployment_id(deployment: Mapping[str, object]) -> str | None:
     model_info: Final = as_str_mapping(deployment.get("model_info")) or {}
     sections: Final = (deployment, as_str_mapping(deployment.get("litellm_params")) or {}, model_info)
@@ -147,6 +159,97 @@ def _shared_increments(
     )
 
 
+_RECORD_SHARED_SAMPLES_LUA: Final = """
+local function append(deployment, field, sample)
+    if not sample or sample ~= sample or math.abs(sample) == math.huge then return end
+    local samples = deployment[field]
+    if type(samples) ~= 'table' then samples = {} end
+    table.insert(samples, sample)
+    while #samples > tonumber(ARGV[2]) do table.remove(samples, 1) end
+    deployment[field] = samples
+end
+local function merged_with(saved)
+    local latency_map = cjson.decode(saved)
+    local deployment = latency_map[ARGV[1]]
+    if type(deployment) ~= 'table' then deployment = {} end
+    append(deployment, 'latency_normalized', tonumber(ARGV[4]))
+    append(deployment, 'time_to_first_token_seconds', tonumber(ARGV[5]))
+    latency_map[ARGV[1]] = deployment
+    return cjson.encode(latency_map)
+end
+local readable, merged = pcall(merged_with, redis.call('GET', KEYS[1]) or '{}')
+if not readable and ARGV[6] ~= '' then readable, merged = pcall(merged_with, ARGV[6]) end
+if not readable then return redis.error_reply('unreadable latency map') end
+redis.call('SET', KEYS[1], merged, 'PX', ARGV[3])
+local now = redis.call('TIME')
+return {merged, now[1], now[2]}
+"""
+_SAMPLE_FIELDS: Final = ("latency_normalized", "time_to_first_token_seconds")
+_SHARED_LATENCY_MAP: Final = TypeAdapter(Mapping[str, Mapping[str, object]])
+_MERGE_REPLY: Final = TypeAdapter(tuple[str | bytes, int, int])
+_SAMPLES: Final = TypeAdapter(Sequence[float])
+_UNREADABLE_SHARED_MAP: Final = "unreadable latency map"
+_SCRIPT_REFUSALS: Final = ("unknown command", "not supported")
+
+
+def _script_readable(latency_map: Mapping[str, Mapping[str, object]]) -> Mapping[str, Mapping[str, object]]:
+    """Redis's JSON decoder rejects NaN and Infinity, which routing ignores anyway."""
+    return {
+        deployment_id: {
+            field: [sample for sample in _SAMPLES.validate_python(value) if isfinite(sample)]
+            if isinstance(value, list)
+            else value
+            for field, value in recorded.items()
+        }
+        for deployment_id, recorded in latency_map.items()
+    }
+
+
+def _saved_by_an_older_version(shared: object) -> str:
+    """Older versions saved the map as a Python repr, which only the cache's own reader can decode."""
+    try:
+        return json.dumps(_script_readable(_SHARED_LATENCY_MAP.validate_python(shared)))
+    except ValidationError:
+        return "{}"
+
+
+def _refused_the_script(error: Exception) -> bool:
+    """Only a Redis that cannot run scripts gets the whole-map write, since any other failure may follow a merge."""
+    from redis.exceptions import (  # noqa: PLC0415  # redis is installed whenever a RedisCache exists
+        NoPermissionError,
+        ResponseError,
+    )
+
+    return isinstance(error, (NotImplementedError, NoPermissionError)) or (
+        isinstance(error, ResponseError) and any(refusal in f"{error}".lower() for refusal in _SCRIPT_REFUSALS)
+    )
+
+
+def _merged_sample(redis_cache: RedisCache, latency_key: str, sample: tuple[str | int, ...]) -> object:
+    try:
+        return redis_cache.run_sync_script(_RECORD_SHARED_SAMPLES_LUA, (latency_key,), (*sample, ""))
+    except Exception as e:
+        if _UNREADABLE_SHARED_MAP not in f"{e}":
+            raise
+    return redis_cache.run_sync_script(
+        _RECORD_SHARED_SAMPLES_LUA,
+        (latency_key,),
+        (*sample, _saved_by_an_older_version(redis_cache.get_cache(latency_key))),
+    )
+
+
+async def _async_merged_sample(redis_cache: RedisCache, latency_key: str, sample: tuple[str | int, ...]) -> object:
+    merge: Final = redis_cache.async_register_script(_RECORD_SHARED_SAMPLES_LUA)
+    try:
+        return await merge((latency_key,), (*sample, ""))
+    except Exception as e:
+        if _UNREADABLE_SHARED_MAP not in f"{e}":
+            raise
+    return await merge(
+        (latency_key,), (*sample, _saved_by_an_older_version(await redis_cache.async_get_cache(latency_key)))
+    )
+
+
 def _caller_hung_up_on_speech(response_obj: object, metadata: object) -> bool:
     """A streamed clip the caller hung up on lasted as long as they listened, not as long as the deployment took."""
     return (
@@ -169,6 +272,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
         self.router_cache = router_cache
         self.routing_args = RoutingArgs.model_validate(routing_args)
         self.clock: Final = clock
+        self._adopted_at: Final[dict[str, tuple[int, int]]] = {}  # mutable-ok: newest merge adopted per map
 
     def _increment_shared_usage(
         self, model_group: object, deployment_id: object, minute: str, total_tokens: int
@@ -194,6 +298,83 @@ class LowestLatencyLoggingHandler(CustomLogger):
             )
         except Exception as e:  # noqa: BLE001  # see _increment_shared_usage
             verbose_logger.debug("lowest_latency: shared usage was not recorded - %s", e)
+
+    def _shared_sample_args(
+        self, deployment_id: str, latency: str, time_to_first_token: float | None
+    ) -> tuple[str | int, ...]:
+        return (
+            deployment_id,
+            max(1, self.routing_args.max_latency_list_size),
+            max(1, int(self.routing_args.ttl * 1000)),
+            latency,
+            "" if time_to_first_token is None else f"{time_to_first_token}",
+        )
+
+    def _adopt_shared_samples(
+        self,
+        latency_key: str,
+        latency_map: dict[str, dict[str, object]],  # mutable-ok: the map a worker's in-flight requests share
+        reply: object,
+    ) -> None:
+        merged, seconds, microseconds = _MERGE_REPLY.validate_python(reply)
+        merged_at: Final = (seconds, microseconds)
+        if merged_at < self._adopted_at.get(latency_key, merged_at):
+            return
+        self._adopted_at[latency_key] = merged_at
+        for deployment_id, recorded in _SHARED_LATENCY_MAP.validate_json(merged).items():
+            latency_map.setdefault(deployment_id, {}).update(
+                {field: recorded[field] for field in _SAMPLE_FIELDS if isinstance(recorded.get(field), list)}
+            )
+
+    def _record_samples(
+        self,
+        latency_key: str,
+        latency_map: dict[str, dict[str, object]],  # mutable-ok: see _adopt_shared_samples
+        deployment_id: str,
+        latency: str,
+        time_to_first_token: float | None,
+    ) -> None:
+        self.router_cache.set_cache(key=latency_key, value=latency_map, local_only=True, ttl=self.routing_args.ttl)
+        redis_cache: Final = self.router_cache.redis_cache
+        if redis_cache is None:
+            return
+        sample: Final = self._shared_sample_args(deployment_id, latency, time_to_first_token)
+        try:
+            self._adopt_shared_samples(latency_key, latency_map, _merged_sample(redis_cache, latency_key, sample))
+        except Exception as e:  # noqa: BLE001  # a sample that cannot be shared must not fail the request it timed
+            verbose_logger.debug("lowest_latency: shared samples were not merged - %s", e)
+            if not _refused_the_script(e):
+                return
+            redis_cache.set_cache(  # pyright: ignore[reportUnknownMemberType]  # RedisCache.set_cache is untyped
+                latency_key, json.dumps(_script_readable(latency_map)), ttl=self.routing_args.ttl
+            )
+
+    async def _async_record_samples(
+        self,
+        latency_key: str,
+        latency_map: dict[str, dict[str, object]],  # mutable-ok: see _adopt_shared_samples
+        deployment_id: str,
+        latency: str,
+        time_to_first_token: float | None,
+    ) -> None:
+        await self.router_cache.async_set_cache(
+            key=latency_key, value=latency_map, local_only=True, ttl=self.routing_args.ttl
+        )
+        redis_cache: Final = self.router_cache.redis_cache
+        if redis_cache is None:
+            return
+        sample: Final = self._shared_sample_args(deployment_id, latency, time_to_first_token)
+        try:
+            self._adopt_shared_samples(
+                latency_key, latency_map, await _async_merged_sample(redis_cache, latency_key, sample)
+            )
+        except Exception as e:  # noqa: BLE001  # see _record_samples
+            verbose_logger.debug("lowest_latency: shared samples were not merged - %s", e)
+            if not _refused_the_script(e):
+                return
+            await redis_cache.async_set_cache(  # pyright: ignore[reportUnknownMemberType]  # untyped, as above
+                latency_key, _script_readable(latency_map), ttl=self.routing_args.ttl
+            )
 
     def _shared_usage(
         self, model_group: str, deployments: Sequence[Mapping[str, object]], now: datetime
@@ -325,7 +506,10 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     request_count_dict[id] = {}
 
                 ## Latency
-                if not _caller_hung_up_on_speech(response_obj, subscript(litellm_params, metadata_field)):
+                caller_hung_up: Final = _caller_hung_up_on_speech(
+                    response_obj, subscript(litellm_params, metadata_field)
+                )
+                if not caller_hung_up:
                     if (
                         len(request_count_dict[id].get("latency_normalized", []))
                         < self.routing_args.max_latency_list_size
@@ -359,9 +543,13 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 ## RPM
                 request_count_dict[id][precise_minute]["rpm"] = request_count_dict[id][precise_minute].get("rpm", 0) + 1
 
-                self.router_cache.set_cache(
-                    key=latency_key, value=request_count_dict, ttl=self.routing_args.ttl
-                )  # reset map within window
+                self._record_samples(
+                    latency_key,
+                    request_count_dict,
+                    f"{id}",
+                    "" if caller_hung_up else f"{final_value}",
+                    time_to_first_token,
+                )
                 self._increment_shared_usage(model_group, id, _shared_minute(now), total_tokens)
 
                 ### TESTING ###
@@ -429,11 +617,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
                             1:
                         ] + [1000.0]
 
-                    await self.router_cache.async_set_cache(
-                        key=latency_key,
-                        value=request_count_dict,
-                        ttl=self.routing_args.ttl,
-                    )  # reset map within window
+                    await self._async_record_samples(latency_key, request_count_dict, f"{id}", "1000.0", None)
             else:
                 # do nothing if it's not a timeout error
                 return
@@ -536,7 +720,10 @@ class LowestLatencyLoggingHandler(CustomLogger):
                     request_count_dict[id] = {}
 
                 ## Latency
-                if not _caller_hung_up_on_speech(response_obj, subscript(litellm_params, metadata_field)):
+                caller_hung_up: Final = _caller_hung_up_on_speech(
+                    response_obj, subscript(litellm_params, metadata_field)
+                )
+                if not caller_hung_up:
                     if (
                         len(request_count_dict[id].get("latency_normalized", []))
                         < self.routing_args.max_latency_list_size
@@ -570,9 +757,13 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 ## RPM
                 request_count_dict[id][precise_minute]["rpm"] = request_count_dict[id][precise_minute].get("rpm", 0) + 1
 
-                await self.router_cache.async_set_cache(
-                    key=latency_key, value=request_count_dict, ttl=self.routing_args.ttl
-                )  # reset map within window
+                await self._async_record_samples(
+                    latency_key,
+                    request_count_dict,
+                    f"{id}",
+                    "" if caller_hung_up else f"{final_value}",
+                    time_to_first_token,
+                )
                 await self._async_increment_shared_usage(model_group, id, _shared_minute(now), total_tokens)
 
                 ### TESTING ###
@@ -586,7 +777,7 @@ class LowestLatencyLoggingHandler(CustomLogger):
     def _get_available_deployments(
         self,
         model_group: str,
-        healthy_deployments: list,
+        healthy_deployments: Sequence[Mapping[str, Any]],
         input_tokens: Callable[[object], int],
         request_kwargs: dict | None = None,
         request_count_dict: dict | None = None,
@@ -636,19 +827,10 @@ class LowestLatencyLoggingHandler(CustomLogger):
             if _deployment is None:
                 continue  # skip to next one
 
-            _deployment_tpm = (
-                _deployment.get("tpm", None)
-                or _deployment.get("litellm_params", {}).get("tpm", None)
-                or _deployment.get("model_info", {}).get("tpm", None)
-                or float("inf")
-            )
-
-            _deployment_rpm = (
-                _deployment.get("rpm", None)
-                or _deployment.get("litellm_params", {}).get("rpm", None)
-                or _deployment.get("model_info", {}).get("rpm", None)
-                or float("inf")
-            )
+            _deployment_tpm = _configured_limit(_deployment, "tpm")
+            _deployment_rpm = _configured_limit(_deployment, "rpm")
+            if _deployment_tpm <= 0 or _deployment_rpm <= 0:
+                continue
             item_latency = item_map.get("latency_normalized", [])
             item_ttft_latency = item_map.get("time_to_first_token_seconds", [])
             item_rpm = item_map.get(precise_minute, {}).get("rpm", 0)

@@ -841,6 +841,92 @@ def test_stored_custom_tool_call_without_input_is_replayed_with_its_content_wrap
     assert replayed == {"apply_patch": {"content": ""}, "list_files": {}}
 
 
+@pytest.mark.parametrize(
+    ("tool_calls", "provider_specific_fields", "replays_thinking"),
+    [
+        pytest.param(None, None, False, id="text_answer"),
+        pytest.param(
+            [{"id": "toolu_1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}],
+            None,
+            True,
+            id="client_tool_call",
+        ),
+        pytest.param(
+            None,
+            {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_1",
+                        "type": "function",
+                        "function": {"name": "bash_code_execution", "arguments": '{"command": "ls"}'},
+                    }
+                ]
+            },
+            True,
+            id="server_tool_call",
+        ),
+    ],
+)
+def test_stored_multi_block_answer_replays_thinking_only_where_it_can_be_placed(
+    tool_calls: list[dict[str, object]] | None,
+    provider_specific_fields: dict[str, object] | None,
+    replays_thinking: bool,
+) -> None:
+    _assert_stored_answer_replays(
+        [{"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(2)],
+        tool_calls,
+        provider_specific_fields,
+        replays_thinking,
+    )
+
+
+def test_stored_text_answer_keeps_thinking_whose_place_in_the_text_was_recorded() -> None:
+    _assert_stored_answer_replays(
+        [
+            {"type": "thinking", "thinking": "", "signature": "sig-part-0"},
+            {"type": "thinking", "thinking": "", "signature": "sig-part-1", "text_offset": len("Part 1: no. ")},
+        ],
+        None,
+        None,
+        True,
+    )
+
+
+def _assert_stored_answer_replays(
+    blocks: list[dict[str, object]],
+    tool_calls: list[dict[str, object]] | None,
+    provider_specific_fields: dict[str, object] | None,
+    replays_thinking: bool,
+) -> None:
+    history: Final = []
+
+    ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={
+            "response": {
+                "id": "chatcmpl-stored",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls" if tool_calls else "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Part 1: no. Part 2: 97 x 103.",
+                            "thinking_blocks": blocks,
+                            "tool_calls": tool_calls,
+                            "provider_specific_fields": provider_specific_fields,
+                        },
+                    }
+                ],
+            }
+        },
+        proxy_server_request_dict={"input": "Answer in two parts"},
+        chat_completion_message_history=history,
+    )
+
+    assert history[-1].content == "Part 1: no. Part 2: 97 x 103."
+    assert (history[-1].thinking_blocks or []) == (blocks if replays_thinking else [])
+
+
 @pytest.mark.asyncio
 async def test_message_history_normalizes_redacted_tool_call_arguments():
     """Sessions stored with turn_off_message_logging hold the bare sentinel
