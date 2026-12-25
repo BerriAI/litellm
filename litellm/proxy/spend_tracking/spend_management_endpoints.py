@@ -2576,9 +2576,40 @@ def _build_spend_log_search_condition(
 
 
 @dataclass(frozen=True, slots=True)
+class _SpendLogIdMatch:
+    id_column: _SpendLogIdColumn
+    lookup_id: str
+    window: _SpendLogWindow
+
+
+@dataclass(frozen=True, slots=True)
 class _SpendLogIdLookup:
     lookup_id: str
     call_id_window: _SpendLogWindow
+
+    @property
+    def matches(self) -> tuple[_SpendLogIdMatch, ...]:
+        """request_id first, then litellm_call_id inside the window, which the startTime index serves without
+        the call id index, then litellm_call_id across all time, so a call id older than the window resolves."""
+        all_time_call_id: Final = (
+            ()
+            if self.call_id_window == _UNBOUNDED_SPEND_LOG_WINDOW
+            else (_SpendLogIdMatch("litellm_call_id", self.lookup_id, _UNBOUNDED_SPEND_LOG_WINDOW),)
+        )
+        return (
+            _SpendLogIdMatch("request_id", self.lookup_id, _UNBOUNDED_SPEND_LOG_WINDOW),
+            _SpendLogIdMatch("litellm_call_id", self.lookup_id, self.call_id_window),
+            *all_time_call_id,
+        )
+
+
+def _spend_log_ui_date_or_none(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    try:
+        return datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2592,13 +2623,13 @@ def _spend_log_list_filter(
     conditions: Sequence[str],
     params: Sequence[object],
     session_status: str | None,
-    id_match: tuple[_SpendLogIdColumn, _SpendLogIdLookup] | None,
+    id_match: _SpendLogIdMatch | None,
 ) -> _SpendLogListFilter:
-    id_column: Final = None if id_match is None else id_match[0]
+    id_column: Final = None if id_match is None else id_match.id_column
     id_sql, id_params = (
         (None, ())
         if id_match is None
-        else _spend_log_id_filter(id_match[0], id_match[1].lookup_id, id_match[1].call_id_window, len(params) + 1)
+        else _spend_log_id_filter(id_match.id_column, id_match.lookup_id, id_match.window, len(params) + 1)
     )
     matched_conditions: Final = tuple(conditions) if id_sql is None else (*conditions, id_sql)
     matched_params: Final = (*params, *id_params)
@@ -2649,16 +2680,29 @@ async def _count_spend_log_list(
     group_clause: str,
     id_lookup: _SpendLogIdLookup | None,
 ) -> tuple[_SpendLogListFilter, int]:
-    """An id lookup matches request_id, the primary key, first, and litellm_call_id only when no row the
-    other filters keep carries that request_id, so finding a request never depends on the call id index."""
-    first_filter: Final = _spend_log_list_filter(
-        conditions, params, session_status, None if id_lookup is None else ("request_id", id_lookup)
+    """An id lookup lists the first of its matches that keeps a row under the other filters, so finding a
+    request never waits on a read of litellm_call_id, whose index can be missing."""
+    if id_lookup is None:
+        unmatched: Final = _spend_log_list_filter(conditions, params, session_status, None)
+        return unmatched, await _count_spend_log_list_matches(prisma_client, unmatched, group_clause)
+    filters: Final = tuple(
+        _spend_log_list_filter(conditions, params, session_status, id_match) for id_match in id_lookup.matches
     )
-    first_total: Final = await _count_spend_log_list_matches(prisma_client, first_filter, group_clause)
-    if id_lookup is None or first_total > 0:
-        return first_filter, first_total
-    call_id_filter: Final = _spend_log_list_filter(conditions, params, session_status, ("litellm_call_id", id_lookup))
-    return call_id_filter, await _count_spend_log_list_matches(prisma_client, call_id_filter, group_clause)
+    for list_filter in filters[:-1]:
+        if (total := await _count_spend_log_list_matches(prisma_client, list_filter, group_clause)) > 0:
+            return list_filter, total
+    return filters[-1], await _count_spend_log_list_matches(prisma_client, filters[-1], group_clause)
+
+
+async def _assert_user_can_view_id_lookup(
+    prisma_client: PrismaClient, user_api_key_dict: UserAPIKeyAuth, id_lookup: _SpendLogIdLookup
+) -> None:
+    for id_match in id_lookup.matches:
+        if await _user_can_view_spend_log_by_id(
+            prisma_client, user_api_key_dict, id_match.id_column, id_match.lookup_id, id_match.window
+        ):
+            return
+    raise _spend_log_forbidden(id_lookup.lookup_id)
 
 
 @router.get(
@@ -2902,7 +2946,7 @@ async def ui_view_spend_logs(
         call_id_window: Final = (
             _SpendLogWindow(start=start_date_obj, end=end_date_obj)
             if start_date_obj is not None
-            else _SpendLogWindow(start=_parse_spend_log_ui_date(start_date), end=_parse_spend_log_ui_date(end_date))
+            else _SpendLogWindow(start=_spend_log_ui_date_or_none(start_date), end=_spend_log_ui_date_or_none(end_date))
         )
 
         # Build where conditions
@@ -2975,11 +3019,8 @@ async def ui_view_spend_logs(
         # caller their own row. Scoped to the UI route so the public v2 contract is
         # unchanged.
         if request_id is not None and enforce_request_id_ownership:
-            await _assert_user_can_view_request_id(
-                prisma_client=prisma_client,
-                user_api_key_dict=user_api_key_dict,
-                request_id=request_id,
-                window=call_id_window,
+            await _assert_user_can_view_id_lookup(
+                prisma_client, user_api_key_dict, _SpendLogIdLookup(request_id, call_id_window)
             )
         user_scope_applies: Final = (
             not is_admin_view

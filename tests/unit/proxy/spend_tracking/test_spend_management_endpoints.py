@@ -3341,21 +3341,17 @@ def test_ui_view_spend_logs_request_id_lookup_without_call_id_index(client, monk
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
+@pytest.mark.parametrize("user_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
 @pytest.mark.parametrize(
-    ("user_role", "start_date", "expected_status", "expected_request_ids"),
-    [
-        (LitellmUserRoles.PROXY_ADMIN, "2026-11-09 11:59:59", 200, ["chatcmpl-provider-id"]),
-        (LitellmUserRoles.INTERNAL_USER, "2026-11-09 11:59:59", 200, ["chatcmpl-provider-id"]),
-        (LitellmUserRoles.PROXY_ADMIN, "2026-11-09 12:00:01", 200, []),
-        (LitellmUserRoles.INTERNAL_USER, "2026-11-09 12:00:01", 403, None),
-    ],
+    ("start_date", "expected_status"),
+    [("2026-11-09 11:59:59", 200), ("2026-11-09 12:00:01", 503)],
 )
-def test_ui_view_spend_logs_call_id_lookup_reads_only_the_window_without_call_id_index(
-    client, monkeypatch, user_role, start_date, expected_status, expected_request_ids
+def test_ui_view_spend_logs_call_id_lookup_without_call_id_index(
+    client, monkeypatch, user_role, start_date, expected_status
 ):
-    """An id no row has as its request_id is looked up as a litellm_call_id inside the window the page sends,
-    which the startTime index serves, so it answers without the call id index. A row outside the window is not
-    found, so an admin gets no rows and a non-admin's ownership check refuses the id, as the drawer does."""
+    """An id no row has as its request_id is read as a litellm_call_id inside the window the page sends first,
+    which the startTime index serves, so a call inside the window opens without the call id index. One older
+    than the window needs the whole table, which Postgres cancels, so the caller gets a 503 naming the index."""
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client", _call_id_lookup_prisma(_cancel_call_id_reads_without_a_window)
     )
@@ -3367,9 +3363,48 @@ def test_ui_view_spend_logs_call_id_lookup_reads_only_the_window_without_call_id
             headers={"Authorization": "Bearer sk-test"},
         )
         assert response.status_code == expected_status, response.text
-        if expected_request_ids is not None:
-            assert [row["request_id"] for row in response.json()["data"]] == expected_request_ids
-            assert response.json()["total"] == len(expected_request_ids)
+        if expected_status == 200:
+            assert [row["request_id"] for row in response.json()["data"]] == ["chatcmpl-provider-id"]
+        else:
+            assert "LiteLLM_SpendLogs_litellm_call_id_idx" in response.text
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.parametrize("user_role", [LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.INTERNAL_USER])
+def test_ui_view_spend_logs_call_id_link_older_than_the_window_still_opens(client, monkeypatch, user_role):
+    """Regression: the docs tell users to open /ui/logs?log_id=<call id>. With the call id index in place, a
+    call older than the page's window must still open for its owner, as it did before the window was read."""
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _call_id_lookup_prisma(lambda *_: None))
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(user_role=user_role, user_id="user_a")
+    try:
+        response = client.get(
+            "/spend/logs/ui",
+            params={"request_id": "call-1", "start_date": "2026-12-23 00:00:00", "end_date": "2026-12-24 00:00:00"},
+            headers={"Authorization": "Bearer sk-test"},
+        )
+        assert response.status_code == 200, response.text
+        assert [row["request_id"] for row in response.json()["data"]] == ["chatcmpl-provider-id"]
+        assert response.json()["total"] == 1
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
+@pytest.mark.parametrize("start_date", ["2026-12-23", "2026-12-23T00:00:00", "", " 2026-12-23 00:00:00 "])
+def test_ui_view_spend_logs_id_lookup_ignores_dates_it_cannot_read(client, monkeypatch, start_date):
+    """A request_id lookup answers across all time, so a date it cannot read never turns it into a 400."""
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", _call_id_lookup_prisma(lambda *_: None))
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin"
+    )
+    try:
+        response = client.get(
+            "/spend/logs/ui",
+            params={"request_id": "call-1", "start_date": start_date, "end_date": "2026-12-24 00:00:00"},
+            headers={"Authorization": "Bearer sk-test"},
+        )
+        assert response.status_code == 200, response.text
+        assert [row["request_id"] for row in response.json()["data"]] == ["chatcmpl-provider-id"]
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 

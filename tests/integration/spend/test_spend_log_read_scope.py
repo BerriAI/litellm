@@ -286,22 +286,9 @@ class _ReadTarget:
     read_db: PrismaWrapper | Prisma
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("scope", "window", "expected"),
-    [
-        (AllRows(), _SpendLogWindow(), ("foreign",)),
-        (OwnedRows("caller"), _SpendLogWindow(start=SEEDED_AT), ("own",)),
-        (OwnedRows("caller"), _SpendLogWindow(start=SEEDED_AT + timedelta(seconds=1)), ()),
-    ],
-)
-async def test_list_id_lookup_matches_request_id_before_call_id_without_the_call_id_index(
-    spend_database: Prisma, scope: ReadScope, window: _SpendLogWindow, expected: tuple[str, ...]
-) -> None:
-    """"foreign" is one row's request_id and another row's litellm_call_id. The Logs list answers the request it
-    names, falls back to the call id only when the caller's scope keeps no such request, keeps that fallback
-    inside the window, and reads through an index either way."""
-    await _drop_call_id_indexes(spend_database)
+async def _list_id_lookup(
+    spend_database: Prisma, scope: ReadScope, window: _SpendLogWindow
+) -> tuple[str, tuple[object, ...], int]:
     scope_clause, scope_params = read_scope_sql(scope, 1)
     list_filter, total = await _count_spend_log_list(
         _ReadTarget(spend_database),
@@ -311,12 +298,40 @@ async def test_list_id_lookup_matches_request_id_before_call_id_without_the_call
         group_clause="",
         id_lookup=_SpendLogIdLookup("foreign", window),
     )
-    query: Final = f'SELECT request_id FROM "LiteLLM_SpendLogs" WHERE {list_filter.where}'
-    result: Final = await spend_database.query_raw(f"{query} ORDER BY request_id", *list_filter.params)
+    return f'SELECT request_id FROM "LiteLLM_SpendLogs" WHERE {list_filter.where}', list_filter.params, total
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "window", "expected"),
+    [
+        (AllRows(), _SpendLogWindow(), ("foreign",)),
+        (OwnedRows("caller"), _SpendLogWindow(start=SEEDED_AT), ("own",)),
+    ],
+)
+async def test_list_id_lookup_matches_request_id_before_call_id_without_the_call_id_index(
+    spend_database: Prisma, scope: ReadScope, window: _SpendLogWindow, expected: tuple[str, ...]
+) -> None:
+    """"foreign" is one row's request_id and another row's litellm_call_id. The Logs list answers the request it
+    names, falls back to the call id only when the caller's scope keeps no such request, and reads through an
+    index either way while the call id sits inside the window."""
+    await _drop_call_id_indexes(spend_database)
+    query, params, total = await _list_id_lookup(spend_database, scope, window)
+    result: Final = await spend_database.query_raw(f"{query} ORDER BY request_id", *params)
     assert tuple(row.request_id for row in REQUEST_IDS.validate_python(result)) == expected
     assert total == len(expected)
-    plan: Final = await _plan_without_seq_scans(spend_database, query, list_filter.params)
+    plan: Final = await _plan_without_seq_scans(spend_database, query, params)
     assert "Seq Scan" not in plan, plan
+
+
+@pytest.mark.asyncio
+async def test_list_id_lookup_finds_a_call_id_older_than_the_window(spend_database: Prisma) -> None:
+    query, params, total = await _list_id_lookup(
+        spend_database, OwnedRows("caller"), _SpendLogWindow(start=SEEDED_AT + timedelta(seconds=1))
+    )
+    result: Final = await spend_database.query_raw(f"{query} ORDER BY request_id", *params)
+    assert tuple(row.request_id for row in REQUEST_IDS.validate_python(result)) == ("own",)
+    assert total == 1
 
 
 @pytest.mark.asyncio
