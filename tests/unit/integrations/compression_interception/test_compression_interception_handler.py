@@ -874,7 +874,7 @@ _LONG_SESSION: Final = (
 )
 
 
-async def _left_out_weather_result(deployment: Mapping[str, object]) -> tuple[object, bool]:
+async def _left_out_weather_result(deployment: Mapping[str, object]) -> tuple[object, bool, bool]:
     logger: Final = CompressionInterceptionLogger(compression_trigger=1000, compression_target=500)
     sent: Final = await logger.async_pre_call_deployment_hook(
         kwargs={**deployment, "messages": list(_LONG_SESSION)},
@@ -884,9 +884,9 @@ async def _left_out_weather_result(deployment: Mapping[str, object]) -> tuple[ob
     forwarded: Final = _MESSAGES.validate_python(sent["messages"])
     offered_tools: Final = _MESSAGES.validate_python(sent.get("tools", []))
     assert forwarded[1] == _LONG_SESSION[1]
-    assert forwarded[4] != _LONG_SESSION[4]
     sent_result: Final = _MESSAGES.validate_python(forwarded[2]["content"])[0]["content"]
-    return sent_result, any(tool.get("name") == "litellm_content_retrieve" for tool in offered_tools)
+    offers_retrieval: Final = any(tool.get("name") == "litellm_content_retrieve" for tool in offered_tools)
+    return sent_result, offers_retrieval, forwarded == list(_LONG_SESSION)
 
 
 _KNOWN_WINDOW: Final = {"max_input_tokens": 1_000_000}
@@ -937,10 +937,11 @@ _KNOWN_WINDOW: Final = {"max_input_tokens": 1_000_000}
 async def test_a_left_out_tool_result_is_stubbed_only_where_the_proxy_can_safely_read_it_back(
     deployment: dict[str, object], retrieval_offered: bool, results_stubbed: bool
 ) -> None:
-    sent_result, offers_retrieval = await _left_out_weather_result(deployment)
+    sent_result, offers_retrieval, sent_unchanged = await _left_out_weather_result(deployment)
 
     assert offers_retrieval is retrieval_offered
     assert (sent_result != _WEATHER_REPORT) is results_stubbed
+    assert sent_unchanged is not retrieval_offered
 
 
 @pytest.mark.asyncio
@@ -950,7 +951,7 @@ async def test_a_streamed_request_reads_stubs_back_unless_its_model_thinks_by_de
 ) -> None:
     write_cost_map_field(monkeypatch, "claude-haiku-4-5", "thinking_on_by_default", thinks_by_default)
 
-    sent_result, offers_retrieval = await _left_out_weather_result(
+    sent_result, offers_retrieval, _sent_unchanged = await _left_out_weather_result(
         {"model": "anthropic/claude-haiku-4-5", "stream": True}
     )
 
@@ -977,7 +978,7 @@ async def test_a_custom_named_deployment_is_compressed_like_the_base_model_it_na
 
     catalog_outcome: Final = await _left_out_weather_result(catalog_deployment)
 
-    assert catalog_outcome == (_WEATHER_REPORT, False)
+    assert catalog_outcome == (_WEATHER_REPORT, False, True)
     assert await _left_out_weather_result(custom_deployment) == catalog_outcome
 
 
@@ -1004,7 +1005,7 @@ async def test_a_bridged_request_on_an_unmapped_model_drops_results_once_it_coul
 
 @pytest.mark.asyncio
 async def test_a_bridged_request_whole_exchanges_would_overflow_drops_results_without_offering_read_back() -> None:
-    sent_result, offers_retrieval = await _left_out_weather_result(
+    sent_result, offers_retrieval, _sent_unchanged = await _left_out_weather_result(
         {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": 1200}}
     )
 
@@ -1024,7 +1025,7 @@ async def test_a_bridged_request_past_half_its_window_drops_results_without_offe
     )
     window_the_local_count_fills_60_percent_of: Final = int(whole["compressed_tokens"] / 0.6)
 
-    sent_result, offers_retrieval = await _left_out_weather_result(
+    sent_result, offers_retrieval, _sent_unchanged = await _left_out_weather_result(
         {"model": "openai/gpt-5.5", "model_info": {"max_input_tokens": window_the_local_count_fills_60_percent_of}}
     )
 

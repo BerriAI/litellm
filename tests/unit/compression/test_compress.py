@@ -28,7 +28,6 @@ from tests.unit.conftest import write_cost_map_field
 
 _COMPRESSED_STUB_KEY: Final = TypeAdapter(str)
 _TOOL_RESULT_BLOCKS: Final = TypeAdapter(list[dict[str, object]])
-_MAPPING: Final = TypeAdapter(dict[str, object])
 
 
 def _stub_key(tool_result_stub: object) -> str:
@@ -448,7 +447,7 @@ def test_a_web_search_whose_result_comes_after_a_parallel_tool_call_keeps_the_se
     assert (result["messages"][1], result["messages"][3]) == (call_turn, search_result_turn)
 
 
-def test_without_retrieval_a_left_out_message_with_no_text_is_sent_whole() -> None:
+def test_without_retrieval_an_image_only_message_past_the_stub_threshold_becomes_a_note() -> None:
     screenshot: Final = {
         "role": "user",
         "content": [
@@ -470,13 +469,13 @@ def test_without_retrieval_a_left_out_message_with_no_text_is_sent_whole() -> No
         compression_trigger=1000,
         compression_target=300,
         retrieval_available=False,
+        stub_results_past_tokens=1000,
     )
 
-    assert result["messages"][0] == screenshot
-    assert result["messages"][2] != messages[2]
+    assert NON_TEXT_REMOVED_NOTE in _COMPRESSED_STUB_KEY.validate_python(result["messages"][0]["content"])
 
 
-def test_without_retrieval_a_left_out_image_stays_until_the_request_could_overflow() -> None:
+def test_a_left_out_image_stays_until_the_request_could_overflow() -> None:
     floor_plan: Final = {
         "role": "user",
         "content": [
@@ -499,16 +498,13 @@ def test_without_retrieval_a_left_out_image_stays_until_the_request_could_overfl
             call_type=CallTypes.anthropic_messages,
             compression_trigger=1000,
             compression_target=300,
-            retrieval_available=False,
             stub_results_past_tokens=stub_results_past_tokens,
         )
         assert result["messages"][2] != messages[2]
         return result["messages"][0]
 
     assert sent_floor_plan(None) == floor_plan
-    past_threshold: Final = _COMPRESSED_STUB_KEY.validate_python(_MAPPING.validate_python(sent_floor_plan(1000))["content"])
-    assert past_threshold.startswith("Here is the floor plan.")
-    assert NON_TEXT_REMOVED_NOTE in past_threshold
+    assert "iVBORw0KGgo" not in json.dumps(sent_floor_plan(1000))
 
 
 def test_past_the_stub_threshold_without_retrieval_tool_results_become_notes_with_nothing_to_read_back() -> None:
@@ -671,7 +667,7 @@ def test_a_session_of_left_out_tool_calls_stays_within_its_target() -> None:
     assert result["compressed_tokens"] <= 10_000
 
 
-def test_without_retrieval_a_left_out_tool_exchange_goes_whole_and_messages_become_excerpts() -> None:
+def test_without_retrieval_a_request_below_the_stub_threshold_is_sent_unchanged() -> None:
     log: Final = "Disk usage climbed past 90 percent.\n" * 300
     notes: Final = "Here is my packing list:\n" + "socks, shirts, chargers\n" * 300
     tool_call, tool_result = _tool_exchange("toolu_1", "read_log", log)
@@ -685,48 +681,20 @@ def test_without_retrieval_a_left_out_tool_exchange_goes_whole_and_messages_beco
         {"role": "user", "content": "Draft a packing list for a beach holiday in Bali."},
     ]
 
-    result: Final = compress(
-        messages,
-        model="gpt-4o",
-        call_type=CallTypes.anthropic_messages,
-        compression_trigger=1000,
-        compression_target=500,
-        retrieval_available=False,
-    )
+    def sent(stub_results_past_tokens: int | None) -> CompressedResult:
+        return compress(
+            messages,
+            model="gpt-4o",
+            call_type=CallTypes.anthropic_messages,
+            compression_trigger=1000,
+            compression_target=500,
+            retrieval_available=False,
+            stub_results_past_tokens=stub_results_past_tokens,
+        )
 
-    sent_notes: Final = _COMPRESSED_STUB_KEY.validate_python(result["messages"][4]["content"])
-    assert result["messages"][1:3] == [tool_call, tool_result]
-    assert sent_notes.startswith("Here is my packing list:") and len(sent_notes) < len(notes)
-    assert (result["cache"], result["tools"]) == ({}, [])
-
-
-def test_without_retrieval_tool_output_past_the_target_still_leaves_room_for_the_most_relevant_message() -> None:
-    trip_notes: Final = "Trip notes:\n" + "".join(f"Day {day}: dinner at the harbor restaurant {day}\n" for day in range(30))
-    weather_call, weather_result = _tool_exchange("toolu_1", "get_weather", "Humidity 81 percent.\n" * 300)
-    time_call, time_result = _tool_exchange("toolu_2", "get_time", "Moon waxing gibbous.\n" * 300)
-    messages: Final = [
-        {"role": "user", "content": trip_notes},
-        {"role": "assistant", "content": "Noted your trip notes."},
-        {"role": "user", "content": "Check the weather and the time."},
-        weather_call,
-        weather_result,
-        time_call,
-        time_result,
-        {"role": "assistant", "content": "Both reports are in."},
-        {"role": "user", "content": "Which harbor restaurant did my trip notes give for day 7 dinner?"},
-    ]
-
-    result: Final = compress(
-        messages,
-        model="gpt-4o",
-        call_type=CallTypes.anthropic_messages,
-        compression_trigger=1000,
-        compression_target=800,
-        retrieval_available=False,
-    )
-
-    assert result["messages"][0] == messages[0]
-    assert result["messages"][3:7] == messages[3:7]
+    below: Final = sent(None)
+    assert (below["messages"], below["cache"], below["tools"]) == (messages, {}, [])
+    assert sent(1000)["messages"] != messages
 
 
 def test_compression_whose_retrieval_tool_costs_more_than_it_saves_sends_the_session_unchanged() -> None:
@@ -961,7 +929,7 @@ def test_bound_thinking_is_dropped_once_the_history_kept_with_it_is_over_the_tri
     assert result["messages"][-1] == messages[-1]
 
 
-def test_bound_thinking_dropped_without_read_back_still_sends_the_compressed_history(
+def test_bound_thinking_dropped_without_read_back_past_the_stub_threshold_still_sends_the_compressed_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     write_cost_map_field(monkeypatch, "gpt-4o", "supports_thinking_block_binding", True)
@@ -987,6 +955,7 @@ def test_bound_thinking_dropped_without_read_back_still_sends_the_compressed_his
         compression_trigger=1000,
         compression_target=500,
         retrieval_available=False,
+        stub_results_past_tokens=1000,
     )
 
     assert result["replayed_thinking_dropped"] is True

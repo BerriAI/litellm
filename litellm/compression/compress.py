@@ -667,13 +667,10 @@ _StubbedToolResults: TypeAlias = tuple[AbstractSet[str], Mapping[int, tuple[Mapp
 def _stub_every_tool_result(
     messages: Sequence[Mapping[str, object]],
     tool_exchange_spans: Sequence[AbstractSet[int]],
-    stubs_tool_results: bool,
     stubs_unreadable: bool,
     readable_back: bool,
 ) -> Mapping[int, tuple[Mapping[str, object], Mapping[str, str]]]:
     result_indices: Final = sorted(max(span) for span in tool_exchange_spans)
-    if not stubs_tool_results:
-        return {index: (messages[index], {}) for index in result_indices}
 
     def stub_next(done: _StubbedToolResults, index: int) -> _StubbedToolResults:
         claimed, stubbed = done
@@ -706,12 +703,13 @@ def _left_out_message(
     keeps_attachments: bool,
     taken_keys: AbstractSet[str],
 ) -> tuple[Mapping[str, object], Mapping[str, str]]:
-    text: Final = _content_to_text(message.get("content", ""))
+    if keeps_attachments and _has_attachment(message.get("content")):
+        return message, {}
     if not retrieval_available:
-        sent_whole: Final = not text.strip() or (keeps_attachments and _has_attachment(message.get("content")))
-        return (message if sent_whole else _MAPPING.validate_python(truncate_message(dict(message), 0))), {}
+        excerpt: Final = _MAPPING.validate_python(truncate_message(dict(message), 0))
+        return (excerpt if str(excerpt.get("content", "")).strip() else message), {}
     key: Final = extract_key(dict(normalized), fallback_index=index, used_keys=set(taken_keys))
-    return stub_message(dict(message), key), {key: text}
+    return stub_message(dict(message), key), {key: _content_to_text(message.get("content", ""))}
 
 
 def _kept_message(
@@ -783,13 +781,14 @@ def compress(
         thinking_block_binding: The deployment's own
             ``supports_thinking_block_binding`` flag, which wins over the cost map.
         retrieval_available: Whether something will answer ``litellm_content_retrieve``
-            for the stubs. Pass ``False`` when nothing will, so a tool exchange left out of
-            the budget is sent whole, a left-out message is cut to a short excerpt unless it
-            holds an image or document, and no retrieval tool is returned.
-        stub_results_past_tokens: With ``retrieval_available`` off, a request over this many
-            tokens gets its left-out tool results, and the images and documents of its
-            left-out messages, replaced by notes that they are gone, since sending them whole
-            could overflow the model's context window.
+            for the stubs. Pass ``False`` when nothing will, so the request is sent unchanged
+            until it passes ``stub_results_past_tokens``, since nothing it leaves out could be
+            read back.
+        stub_results_past_tokens: Past this many tokens a request could overflow the model's
+            context window, so a left-out message holding an image or document is compressed
+            too, and with ``retrieval_available`` off the request is compressed with no way to
+            read back: left-out messages become short excerpts and left-out tool results become
+            notes that they are gone.
 
     Returns:
         A ``CompressedResult`` dict containing compressed messages, token
@@ -809,7 +808,6 @@ def compress(
         messages=original_messages,
     )
     past_stub_threshold: Final = stub_results_past_tokens is not None and original_tokens > stub_results_past_tokens
-    stubs_tool_results: Final = retrieval_available or past_stub_threshold
 
     # Pass through if below trigger
     if original_tokens <= compression_trigger:
@@ -821,6 +819,17 @@ def compress(
             cache={},
             tools=[],
             compression_skipped_reason="below_trigger",
+        )
+
+    if not retrieval_available and not past_stub_threshold:
+        return CompressedResult(
+            messages=original_messages,
+            original_tokens=original_tokens,
+            compressed_tokens=original_tokens,
+            compression_ratio=0.0,
+            cache={},
+            tools=[],
+            compression_skipped_reason="no_read_back",
         )
 
     replayed_thinking_index: Final = _first_replayed_thinking_index(original_messages)
@@ -909,13 +918,12 @@ def compress(
     stubbed_tool_results: Final = _stub_every_tool_result(
         original_messages,
         tool_exchange_spans,
-        stubs_tool_results,
         stubs_unreadable=past_stub_threshold,
         readable_back=retrieval_available,
     )
     tool_exchange_costs: Final = tuple(
         (0, 0)
-        if span & kept_indices or not stubs_tool_results
+        if span & kept_indices
         else _tool_exchange_costs(original_messages, span, model, stubbed_tool_results[max(span)][0])
         for span in tool_exchange_spans
     )
