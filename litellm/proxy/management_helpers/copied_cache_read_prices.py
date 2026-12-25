@@ -298,5 +298,5 @@ def warn_on_copied_cache_read_prices(
         "If nobody set a listed price on purpose, clear it with PATCH /model/<id>/update and the body "
         f"{CLEAR_COPIED_CACHE_READ_PRICE_BODY}, sent with the master key or a proxy admin key.",
     ):
-        verbose_proxy_logger.warning(f"{COPIED_CACHE_READ_PRICE_LOG_PREFIX} {line}")
+        verbose_proxy_logger.warning("%s %s", COPIED_CACHE_READ_PRICE_LOG_PREFIX, line)
     return flagged
