@@ -1,10 +1,8 @@
 """GPT-Live sessions over WebRTC: the HTTP route that creates one and the sideband that joins it."""
 
-import asyncio
 import json
 import time
 from collections.abc import Mapping
-from contextlib import suppress
 from dataclasses import dataclass
 from typing import Annotated, Final
 from urllib.parse import quote
@@ -16,7 +14,6 @@ from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import OPENAI_LIVE_SESSION_CLOSE_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
@@ -34,8 +31,8 @@ from litellm.proxy.realtime_endpoints.live_delegation import (
     live_client_frame,
 )
 from litellm.proxy.realtime_endpoints.sideband import (
-    SIDEBAND_ATTACH_TIMEOUT_SECONDS,
     SidebandClientWebSocket,
+    end_call,
     join_sideband,
     webrtc_calls_are_metered,
 )
@@ -198,19 +195,16 @@ async def _post_session(upstream: LiveUpstream, body: Mapping[str, object]) -> h
 async def _closed_and_billed(session: _LiveSession, user_api_key_dict: UserAPIKeyAuth) -> bool:
     """End a session the proxy could not meter from a sideband that bills what the provider reports for it.
     The session already runs and bills upstream, so the key's own limits do not turn this sideband away."""
-    closer: Final = SidebandClientWebSocket(_LIVE_SESSIONS_PATH)
-    with suppress(asyncio.TimeoutError):
-        await asyncio.wait_for(
-            _meter(
-                closer,
-                session,
-                user_api_key_dict,
-                LiveAttach(session_id=session.session_id, metered=True, closes_session=True),
-                limits_apply=False,
-            ),
-            SIDEBAND_ATTACH_TIMEOUT_SECONDS + OPENAI_LIVE_SESSION_CLOSE_TIMEOUT_SECONDS,
-        )
-    return closer.session_ended
+    return await end_call(
+        _LIVE_SESSIONS_PATH,
+        lambda client, _metered_seconds: _meter(
+            client,
+            session,
+            user_api_key_dict,
+            LiveAttach(session_id=session.session_id, metered=True, closes_session=True),
+            limits_apply=False,
+        ),
+    )
 
 
 async def _hung_up(upstream: LiveUpstream, session_id: str) -> bool:

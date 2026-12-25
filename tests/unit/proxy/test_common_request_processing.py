@@ -850,7 +850,7 @@ class TestProxyBaseLLMRequestProcessing:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return {}
 
-        async def mock_common_processing_pre_call_logic(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def mock_common_processing_pre_call_logic(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             data_copy = copy.deepcopy(data)
             return data_copy
 
@@ -1453,6 +1453,7 @@ class TestProxyBaseLLMRequestProcessing:
             user_api_key_dict: UserAPIKeyAuth,
             data: dict[str, object],
             call_type: str,
+            guardrails_only: bool = False,
             skip_guardrails: bool = False,
         ) -> dict[str, object]:
             logging_obj: Final = data["litellm_logging_obj"]
@@ -1514,7 +1515,7 @@ class TestProxyBaseLLMRequestProcessing:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return copy.deepcopy(request_body)
 
-        async def mock_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def mock_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             data.setdefault("metadata", {}).setdefault("tags", []).extend(guardrail_tags)
             return data
 
@@ -1690,7 +1691,7 @@ class TestProxyBaseLLMRequestProcessing:
         async def retry_add_litellm_data_to_request(*args, **kwargs):
             return first_pass_data
 
-        async def idempotent_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def idempotent_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return data
 
         monkeypatch.setattr(
@@ -1874,7 +1875,7 @@ class TestProxyBaseLLMRequestProcessing:
 
         seen_metadata: dict = {}
 
-        async def mock_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def mock_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             seen_metadata.update(data.get("metadata") or {})
             return data
 
@@ -1945,7 +1946,7 @@ class TestProxyBaseLLMRequestProcessing:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return {}
 
-        async def mock_common_processing_pre_call_logic(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def mock_common_processing_pre_call_logic(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             data_copy = copy.deepcopy(data)
             return data_copy
 
@@ -2876,7 +2877,7 @@ class TestProxyBaseLLMRequestProcessing:
             data["metadata"] = data.get("metadata", {})
             return data
 
-        async def mock_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def mock_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return copy.deepcopy(data)
 
         mock_proxy_logging_obj = MagicMock(spec=ProxyLogging)
@@ -11998,6 +11999,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             user_api_key_dict: ProxyUserAPIKeyAuth,
             data: dict[str, object],
             call_type: str,
+            guardrails_only: bool = False,
             skip_guardrails: bool = False,
         ) -> dict[str, object]:
             limiter_models.append(str(data["model"]))
@@ -12576,6 +12578,7 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
             user_api_key_dict: ProxyUserAPIKeyAuth,
             data: dict[str, object],
             call_type: str,
+            guardrails_only: bool = False,
             skip_guardrails: bool = False,
         ) -> dict[str, object]:
             limited = await run_limiter(user_api_key_dict=user_api_key_dict, data=data, call_type=call_type)
@@ -15187,7 +15190,7 @@ class TestPerRequestModelGroupAlias:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return kwargs.get("data", {})
 
-        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return copy.deepcopy(data)
 
         mock_proxy_logging_obj = MagicMock(spec=ProxyLogging)
@@ -15236,7 +15239,7 @@ class TestPerRequestModelGroupAlias:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return kwargs.get("data", {})
 
-        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return copy.deepcopy(data)
 
         mock_proxy_logging_obj = MagicMock(spec=ProxyLogging)
@@ -15275,7 +15278,7 @@ class TestPerRequestModelGroupAlias:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return kwargs.get("data", {})
 
-        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def passthrough_pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             return copy.deepcopy(data)
 
         mock_proxy_logging_obj = MagicMock(spec=ProxyLogging)
@@ -15358,7 +15361,7 @@ class TestVideoServedModelPin:
         async def mock_add_litellm_data_to_request(*args, **kwargs):
             return kwargs.get("data", {})
 
-        async def pre_call_hook(user_api_key_dict, data, call_type, skip_guardrails=False):
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only=False, skip_guardrails=False):
             hooked_data = copy.deepcopy(data)
             return hooked_data if hook_rewrite is None else {**hooked_data, "model": hook_rewrite}
 
@@ -18104,6 +18107,7 @@ class TestBackgroundResponseRetrievalGovernance:
             user_api_key_dict: ProxyUserAPIKeyAuth,
             data: dict[str, object],
             call_type: str,
+            guardrails_only: bool = False,
             skip_guardrails: bool = False,
         ) -> dict[str, object]:
             if data.get("response_id") == client_facing_response_id:

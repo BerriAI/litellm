@@ -128,6 +128,9 @@ class SidebandClientWebSocket:
         """Whether the provider said the session is over, so there is nothing left to rejoin."""
         return self._ended.is_set()
 
+    async def session_ends(self) -> None:
+        await self._ended.wait()
+
     def settle(self, joined: bool, reason: str = "") -> None:
         if not self._settled.is_set():
             self._settlement.append(_Settlement(joined=joined, reason=reason))
@@ -339,3 +342,19 @@ async def join_sideband(
     _SIDEBAND_SUPERVISORS.add(supervisor)
     supervisor.add_done_callback(_SIDEBAND_SUPERVISORS.discard)
     return True
+
+
+async def end_call(path: str, end: SidebandSession, timeout: float = SIDEBAND_ATTACH_TIMEOUT_SECONDS) -> bool:
+    """End a call its metering sideband could not join, from a session `end` opens to close it and bill what it cost.
+
+    True once the provider says the call is over. That session goes on in the background, so its billing still lands
+    while the caller is not kept waiting for the provider to close the socket.
+    """
+    client: Final = SidebandClientWebSocket(path)
+    task: Final = asyncio.create_task(end(client, 0.0))
+    _SIDEBAND_TASKS.add(task)
+    task.add_done_callback(_SIDEBAND_TASKS.discard)
+    ended: Final = asyncio.create_task(client.session_ends())
+    _ = await asyncio.wait({task, ended}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    _ = ended.cancel()
+    return client.session_ended
