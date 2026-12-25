@@ -183,6 +183,25 @@ class TestSambanovaContentListHandling:
         assert request["messages"] == [{"role": "user", "content": [_TEXT_PART, _ACCEPTED_IMAGE]}]
         assert [r.getMessage() for r in caplog.records if "Dropping 1 other image part(s)" in r.getMessage()]
 
+    def test_a_conversation_continues_after_an_earlier_turn_with_an_image_sambanova_does_not_accept(self):
+        request: Final = SambanovaConfig().transform_request(
+            model="gemma-4-31B-it",
+            messages=[
+                _mixed_image_message(_UNACCEPTED_IMAGES[0], unaccepted_first=True),
+                {"role": "assistant", "content": "They differ."},
+                {"role": "user", "content": "Thanks."},
+            ],
+            optional_params={},
+            litellm_params={"drop_params": False},
+            headers={},
+        )
+
+        assert request["messages"] == [
+            {"role": "user", "content": [_TEXT_PART, _ACCEPTED_IMAGE]},
+            {"role": "assistant", "content": "They differ."},
+            {"role": "user", "content": "Thanks."},
+        ]
+
     @pytest.mark.parametrize("drop_params", [False, True])
     @pytest.mark.parametrize("unaccepted_image", _UNACCEPTED_IMAGES)
     def test_a_message_whose_only_images_are_not_accepted_is_still_sent_as_a_string(

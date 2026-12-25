@@ -39,6 +39,13 @@ def _is_text_or_accepted_image(part: object) -> bool:
             return False
 
 
+def _latest_turn(messages: Sequence[AllMessageValues]) -> Sequence[AllMessageValues]:
+    assistant_positions: Final = [
+        position for position, message in enumerate(messages) if message["role"] == "assistant"
+    ]
+    return messages[assistant_positions[-1] + 1 :] if assistant_positions else messages
+
+
 class SambanovaConfig(OpenAIGPTConfig):
     """
     Reference: https://docs.sambanova.ai/cloud/api-reference/
@@ -168,7 +175,7 @@ class SambanovaConfig(OpenAIGPTConfig):
         headers: dict[str, object],  # mutable-ok: overrides the parent signature
     ) -> dict[str, object]:  # mutable-ok: overrides the parent signature
         unaccepted_image_count: Final = (
-            sum(len(self._unaccepted_images_next_to_accepted_ones(message)) for message in messages)
+            sum(len(self._unaccepted_images_next_to_accepted_ones(message)) for message in _latest_turn(messages))
             if supports_vision(model=model, custom_llm_provider="sambanova")
             else 0
         )
