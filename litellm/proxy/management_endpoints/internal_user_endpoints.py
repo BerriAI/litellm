@@ -2281,6 +2281,15 @@ def _prepare_bulk_all_users_update_data(
     }
 
 
+def _bulk_all_users_audit_before_value(
+    users: "Sequence[prisma_models.LiteLLM_UserTable]", fields: frozenset[str]
+) -> str:
+    return json.dumps(
+        {user.user_id: {field: attribute_or_none(user, field) for field in sorted(fields)} for user in users},
+        default=str,
+    )
+
+
 @router.post(
     "/user/bulk_update",
     tags=["Internal User management"],
@@ -2517,7 +2526,9 @@ async def bulk_user_update(
                         litellm_changed_by=litellm_changed_by or user_api_key_dict.user_id,
                         user_api_key_dict=user_api_key_dict,
                         litellm_proxy_admin_name=litellm_proxy_admin_name,
-                        before_value=f"Updated {len(results)} users",
+                        before_value=_bulk_all_users_audit_before_value(
+                            locked_users, frozenset(non_default_values.keys() | role_defaults.keys())
+                        ),
                         after_value=json.dumps(
                             {
                                 **non_default_values,
