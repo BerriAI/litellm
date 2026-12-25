@@ -480,8 +480,6 @@ class PassthroughEndpointRouter:
         cached: Final = self.get_vertex_credentials(project_id, location)
         if not project_id or not location:
             return cached
-        if cached is not None and cached.vertex_project == project_id and cached.vertex_location == location:
-            return cached
         router: Final = self.llm_router_getter()
         if router is None:
             return cached

@@ -3656,7 +3656,12 @@ def _extract_model_candidates_from_request(
     )
     selects_by_interaction_id: Final = _route_matches_any_marker(route=route, markers=_INTERACTION_BY_ID_ROUTE_MARKERS)
 
-    body_model: Final = request_data.get("model")
+    vertex_body: Final = (
+        as_str_mapping(request_data.get("custom_body"))
+        if route.startswith(("/vertex_ai/", "/vertex-ai/")) and route.rstrip("/").endswith("/interactions")
+        else None
+    )
+    body_model: Final = (vertex_body or request_data).get("model")
     _append_model_candidates(
         candidates,
         _group_of_deployment_selector(body_model, llm_router)
