@@ -6445,49 +6445,90 @@ class TestNativeWebSocketDeploymentDefaults:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
-    async def test_native_relay_keeps_the_client_s_request_headers_out_of_the_provider_frames(
-        self, monkeypatch: pytest.MonkeyPatch, nested: bool
+    @pytest.mark.parametrize(
+        "lite_key",
+        (
+            "ws_request_header_x_openai_internal_codex_responses_lite",
+            "WS_REQUEST_HEADER_X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE",
+            "ws_request_header_x-openai-internal-codex-responses-lite",
+        ),
+    )
+    async def test_native_relay_drops_codex_s_responses_lite_marker_when_the_turn_goes_to_another_model(
+        self, monkeypatch: pytest.MonkeyPatch, nested: bool, lite_key: str
     ) -> None:
-        from unittest.mock import patch
-
-        from litellm import Router
-
-        monkeypatch.setenv("LITELLM_RUST", "false")
-        provider: Final = _ProviderResponsesSocket()
-        codex_metadata: Final = {"x-codex-turn-metadata": "{}", "session_id": "thread-1"}
-        client_metadata: Final = {
-            **codex_metadata,
-            "ws_request_header_x_openai_internal_codex_responses_lite": "true",
-            "ws_request_header_openai_beta": "responses_websockets=2026-02-06",
+        other_metadata: Final = {
+            "x-codex-turn-metadata": "{}",
+            "ws_request_header_traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
         }
 
-        def frame(word: str) -> str:
-            request = {"model": "gpt-6.1-terra", "input": word, "client_metadata": client_metadata}
-            return json.dumps(
-                {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
-            )
-
-        router: Final = Router(
-            model_list=[
-                {
-                    "model_name": "oa-target",
-                    "litellm_params": {"model": "openai/gpt-5.5", "api_key": "<API_KEY>"},
-                    "model_info": {"id": "ws-dep"},
-                }
-            ]
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_model="gpt-6.1-terra",
+            deployment_model="openai/gpt-5.5",
+            client_metadata={**other_metadata, lite_key: "true"},
+            nested=nested,
         )
 
-        with patch("websockets.connect", provider.connect):
-            await router._aresponses_websocket(
-                model="oa-target", websocket=_ClientSocket(frame("two")), first_message=frame("one")
-            )
+        assert sent == [other_metadata, other_metadata]
 
-        sent_requests: Final = [sent["response"] if nested else sent for sent in provider.sent]
-        assert [(request["input"], request["client_metadata"]) for request in sent_requests] == [
-            ("one", codex_metadata),
-            ("two", codex_metadata),
+    @pytest.mark.asyncio
+    async def test_native_relay_keeps_codex_s_responses_lite_marker_for_the_model_the_frame_named(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client_metadata: Final = {
+            "x-codex-turn-metadata": "{}",
+            "ws_request_header_x_openai_internal_codex_responses_lite": "true",
+        }
+
+        sent: Final = await _native_relay_client_metadata(
+            monkeypatch,
+            frame_model="gpt-6.3-astra",
+            deployment_model="openai/gpt-6.3-astra",
+            client_metadata=client_metadata,
+            nested=False,
+        )
+
+        assert sent == [client_metadata, client_metadata]
+
+
+async def _native_relay_client_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    frame_model: str,
+    deployment_model: str,
+    client_metadata: Mapping[str, str],
+    nested: bool,
+) -> list[object]:
+    from unittest.mock import patch
+
+    from litellm import Router
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    provider: Final = _ProviderResponsesSocket()
+
+    def frame(word: str) -> str:
+        request = {"model": frame_model, "input": word, "client_metadata": dict(client_metadata)}
+        return json.dumps(
+            {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
+        )
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "codex-target",
+                "litellm_params": {"model": deployment_model, "api_key": "<API_KEY>"},
+                "model_info": {"id": "ws-dep"},
+            }
         ]
+    )
 
+    with patch("websockets.connect", provider.connect):
+        await router._aresponses_websocket(
+            model="codex-target", websocket=_ClientSocket(frame("two")), first_message=frame("one")
+        )
+
+    sent_requests: Final = [sent["response"] if nested else sent for sent in provider.sent]
+    return [request["client_metadata"] for request in sent_requests]
 
 class TestNativeWebSocketGuardrails:
     @pytest.mark.asyncio

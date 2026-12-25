@@ -91,6 +91,7 @@ from litellm.litellm_core_utils.socket_logging import (
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.litellm_core_utils.token_counter import offload_token_count, usage_tokenizer_model
 from litellm.llms.azure_ai.common_utils import AZURE_MODEL_ROUTER_SELECTED_MODEL_KEY
+from litellm.llms.base_llm.responses.codex_compat import is_codex_responses_lite_metadata_key
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.llms.custom_httpx.stream_close import AsyncStreamCleanup, SyncStreamCleanup, close_async_stream
 from litellm.llms.vertex_ai.gemini.web_search_calls import is_gemini_web_search_call
@@ -238,7 +239,6 @@ _UNMASK_PII_TEXT_ATTR: Final = "_unmask_pii_text"
 _DECODED_JSON: Final = TypeAdapter(object)
 _HIDDEN_PARAMS: Final = TypeAdapter(dict[str, object])
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
-_WS_REQUEST_HEADER_PREFIX: Final = "ws_request_header_"
 
 
 def _required_attribute(source: object, name: str) -> object:
@@ -3445,7 +3445,7 @@ def _replayable_input_items(items: Sequence[object], model: str, custom_llm_prov
 
 
 def _upstream_container_fields(
-    container: Mapping[str, object], model: str, custom_llm_provider: str | None
+    container: Mapping[str, object], model: str, custom_llm_provider: str | None, keeps_responses_lite: bool
 ) -> Mapping[str, object]:
     input_items: Final = container.get("input")
     previous_response_id: Final = container.get("previous_response_id")
@@ -3462,22 +3462,29 @@ def _upstream_container_fields(
             else previous_response_id
         ),
         "client_metadata": (
-            {key: value for key, value in client_metadata.items() if not key.startswith(_WS_REQUEST_HEADER_PREFIX)}
-            if _is_json_object(client_metadata)
+            {key: value for key, value in client_metadata.items() if not is_codex_responses_lite_metadata_key(key)}
+            if _is_json_object(client_metadata) and not keeps_responses_lite
             else client_metadata
         ),
     }
     return MappingProxyType({key: value for key, value in upstream.items() if value != container.get(key)})
 
 
+def _frame_model(msg_obj: Mapping[str, object]) -> object:
+    nested: Final = msg_obj.get("response")
+    return nested.get("model", msg_obj.get("model")) if _is_json_object(nested) else msg_obj.get("model")
+
+
 def _upstream_response_create(
-    msg_obj: Mapping[str, object], model: str, custom_llm_provider: str | None
+    msg_obj: Mapping[str, object], model: str, custom_llm_provider: str | None, keeps_responses_lite: bool
 ) -> dict[str, object] | None:
     nested: Final = msg_obj.get("response")
     nested_fields: Final = (
-        _upstream_container_fields(nested, model, custom_llm_provider) if _is_json_object(nested) else EMPTY_MAPPING
+        _upstream_container_fields(nested, model, custom_llm_provider, keeps_responses_lite)
+        if _is_json_object(nested)
+        else EMPTY_MAPPING
     )
-    top_fields: Final = _upstream_container_fields(msg_obj, model, custom_llm_provider)
+    top_fields: Final = _upstream_container_fields(msg_obj, model, custom_llm_provider, keeps_responses_lite)
     if not nested_fields and not top_fields:
         return None
     upstream_nested: Final = (
@@ -3896,9 +3903,8 @@ class ResponsesWebSocketStreaming:
           win, ``extra_body`` entries override.
         - Overwrites any ``model`` field with the connection-authorized model
           to prevent deployment-substitution attacks (always applied).
-        - Drops the ``ws_request_header_*`` entries of ``client_metadata``,
-          which OpenAI reads as that turn's request headers, since the HTTP
-          path forwards no client header unless the operator turns it on.
+        - Drops Codex's Responses-Lite marker from ``client_metadata`` when
+          the turn goes to another model than the one the frame named.
         - Walks the ``input`` and ``instructions`` fields, calls ``check_pii``
           on every text block, and stores the resulting ``pii_tokens`` map in
           ``self.request_data["metadata"]`` for later unmasking.
@@ -3913,13 +3919,17 @@ class ResponsesWebSocketStreaming:
         if parsed.get("type") != "response.create":
             return message
 
+        client_model: Final = _frame_model(parsed)
         authorized_obj: Final = self._with_request_defaults(parsed)
         defaults_applied: Final = authorized_obj != parsed
 
         # Always enforce the authorized model, even when PII masking is off.
         model_modified: Final = self._enforce_authorized_model(authorized_obj)
         upstream_obj: Final = _upstream_response_create(
-            authorized_obj, self.authorized_model or "", self.custom_llm_provider
+            authorized_obj,
+            self.authorized_model or "",
+            self.custom_llm_provider,
+            keeps_responses_lite=not self.authorized_model or client_model == self.authorized_model,
         )
         msg_obj: Final = authorized_obj if upstream_obj is None else upstream_obj
         frame_modified: Final = model_modified or upstream_obj is not None or defaults_applied
