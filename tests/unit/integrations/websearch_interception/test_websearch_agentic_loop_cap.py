@@ -1754,16 +1754,17 @@ async def test_bedrock_turn_that_reaches_the_agentic_loop_cap_ends_with_the_mode
     assert perplexity_search.call_count == 1
 
 
+@pytest.mark.parametrize("modify_params", [False, True])
 @pytest.mark.asyncio
-async def test_bedrock_turn_at_the_cap_ends_without_an_error_when_converse_would_reject_the_last_call(
-    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, perplexity_search: respx.Route
+async def test_bedrock_turn_at_the_cap_ends_without_a_last_call_when_converse_cannot_take_it_without_tools(
+    modify_params: bool, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, perplexity_search: respx.Route
 ):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
     monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
     monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
     monkeypatch.setattr(litellm, "bedrock_neutralize_orphaned_tool_blocks", False)
-    monkeypatch.setattr(litellm, "modify_params", False)
+    monkeypatch.setattr(litellm, "modify_params", modify_params)
     litellm.in_memory_llm_clients_cache.flush_cache()
     converse: Final = respx_mock.post(url__regex=BEDROCK_CONVERSE_URL).mock(
         side_effect=_converse_reply_searching_while_search_is_offered

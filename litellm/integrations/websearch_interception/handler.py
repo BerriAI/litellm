@@ -720,9 +720,7 @@ class WebSearchInterceptionLogger(CustomLogger):
 
     def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str, api_surface: str) -> bool:
         return custom_llm_provider in _providers_verified_to_answer_without_search(api_surface) and (
-            custom_llm_provider != LlmProviders.BEDROCK.value
-            or litellm.bedrock_neutralize_orphaned_tool_blocks
-            or litellm.modify_params
+            custom_llm_provider != LlmProviders.BEDROCK.value or litellm.bedrock_neutralize_orphaned_tool_blocks
         )
 
     def _is_capped_call(
