@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import wave
-from collections.abc import Callable, Collection, Iterator, Mapping, Set
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from itertools import chain
@@ -2641,6 +2641,82 @@ def test_refusal_part_stays_uncountable_for_a_model_whose_provider_is_not_sent_t
         messages_reach_token_count(model=model, messages=history, threshold=1_000)
 
 
+def _history_with_assistant_parts(*parts: Mapping[str, object]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Which option is cheaper?"},
+        {"role": "assistant", "content": [*parts, {"type": "text", "text": "The second one."}]},
+        {"role": "user", "content": "Why?"},
+    ]
+
+
+_REASONING_SUMMARY: Final = "Compare both prices first."
+_REASONING_CONTENT: Final = "The second option costs less per unit."
+
+
+@pytest.mark.parametrize("model", ["gpt-4o", "anthropic/claude-sonnet-4-5", "databricks/databricks-claude-sonnet-4", ""])
+@pytest.mark.parametrize(
+    ("reasoning_fields", "carried_texts"),
+    [
+        ({"summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]}, [_REASONING_SUMMARY]),
+        (
+            {
+                "summary": ({"type": "summary_text", "text": _REASONING_SUMMARY},),
+                "content": [{"type": "reasoning_text", "text": _REASONING_CONTENT}],
+                "encrypted_content": None,
+                "status": "completed",
+            },
+            [_REASONING_SUMMARY, _REASONING_CONTENT, "completed"],
+        ),
+        ({"summary": _REASONING_SUMMARY, "content": [_REASONING_CONTENT]}, [_REASONING_SUMMARY, _REASONING_CONTENT]),
+        ({"summary": [], "encrypted_content": _REASONING_CONTENT}, [_REASONING_CONTENT]),
+        ({"summary": [{"type": "summary_text", "text": "", "signature": _REASONING_CONTENT}]}, [_REASONING_CONTENT]),
+        ({"summary": [], "replayed_prompt": {"nested": [_REASONING_SUMMARY]}}, [_REASONING_SUMMARY]),
+        ({}, []),
+    ],
+)
+def test_reasoning_item_counts_at_least_every_text_it_carries(
+    reasoning_fields: Mapping[str, object], carried_texts: Sequence[str], model: str
+) -> None:
+    with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", **reasoning_fields})
+    carried: Final = token_counter_new(
+        model=model,
+        messages=_history_with_assistant_parts(*({"type": "text", "text": text} for text in ("rs_1", *carried_texts))),
+    )
+    counted: Final = token_counter_new(model=model, messages=with_reasoning)
+
+    assert counted >= carried
+    assert messages_reach_token_count(model=model, messages=with_reasoning, threshold=counted)
+    assert not messages_reach_token_count(model=model, messages=with_reasoning, threshold=counted + 1)
+
+
+@pytest.mark.parametrize("model", ["gpt-4o", "anthropic/claude-sonnet-4-5", ""])
+def test_reasoning_item_with_a_text_counts_that_text(model: str) -> None:
+    with_reasoning: Final = _history_with_assistant_parts(
+        {"type": "reasoning", "text": _REASONING_SUMMARY, "summary": [{"type": "summary_text", "text": "Unsent."}]}
+    )
+    as_text: Final = _history_with_assistant_parts({"type": "text", "text": _REASONING_SUMMARY})
+
+    assert token_counter_new(model=model, messages=with_reasoning) == token_counter_new(model=model, messages=as_text)
+
+
+@pytest.mark.parametrize(
+    "padded_fields",
+    [
+        {"id": "padding " * 2_000},
+        {"encrypted_content": "padding " * 2_000},
+        {"summary": [{"type": "summary_text", "text": "", "annotations": "padding " * 2_000}]},
+        {"summary": [{"type": "summary_text", "text": "x"}] * 2_000},
+    ],
+)
+def test_reasoning_item_padding_is_never_counted_as_free(padded_fields: Mapping[str, object]) -> None:
+    plain: Final = token_counter_new(model="gpt-4o", messages=_history_with_assistant_parts({"type": "reasoning"}))
+    padded: Final = token_counter_new(
+        model="gpt-4o", messages=_history_with_assistant_parts({"type": "reasoning", **padded_fields})
+    )
+
+    assert padded - plain >= 2_000
+
+
 def test_count_content_list_rejects_unknown_type():
     """
     An unrecognized content block type must raise, naming the type, so a
@@ -3008,6 +3084,14 @@ def test_anthropic_image_block_with_empty_base64_data():
         ),
         (
             {
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcp_1",
+                "content": {"type": "text", "text": "Streaming added."},
+            },
+            "Streaming added.",
+        ),
+        (
+            {
                 "type": "bash_code_execution_tool_result",
                 "tool_use_id": "srv_1",
                 "content": {
@@ -3091,6 +3175,31 @@ def test_token_counter_counts_server_tool_errors(tool: str) -> None:
         "content": {"type": f"{tool}_tool_result_error", "error_code": "unavailable"},
     }
     assert _count_content_list(len, [block], False, None) == len("unavailable")
+
+
+@pytest.mark.parametrize(
+    ("media", "expected"),
+    (
+        ({"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}}, None),
+        (
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "Streaming added."}},
+            len("Streaming added."),
+        ),
+    ),
+    ids=("image", "document"),
+)
+def test_token_counter_counts_a_single_media_block_in_a_tool_result_like_a_one_item_list(
+    media: Mapping[str, object], expected: int | None
+) -> None:
+    from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    def count(content: object) -> int:
+        return _count_content_list(
+            len, [{"type": "mcp_tool_result", "tool_use_id": "mcp_1", "content": content}], True, None
+        )
+
+    assert count(media) == count([media]) == (DEFAULT_IMAGE_TOKEN_COUNT if expected is None else expected)
 
 
 @pytest.mark.parametrize(
@@ -5174,3 +5283,113 @@ def test_trim_messages_drops_an_older_audio_turn_that_no_longer_fits():
     trimmed: Final = litellm.utils.trim_messages(history, model="gpt-audio-1.5", max_tokens=500)
 
     assert trimmed == history[1:]
+
+
+@pytest.mark.parametrize("as_tuple", [False, True], ids=["list", "tuple"])
+def test_token_counter_counts_top_level_thinking_blocks(as_tuple: bool) -> None:
+    thinking_text: Final = "Let me check every single detail carefully before answering the question."
+    blocks: Final = (
+        ({"type": "thinking", "thinking": thinking_text},)
+        if as_tuple
+        else [{"type": "thinking", "thinking": thinking_text}]
+    )
+    base_message: Final = {"role": "assistant", "content": "Done."}
+    with_thinking: Final = {**base_message, "thinking_blocks": blocks}
+    with_both: Final = {**with_thinking, "reasoning_content": thinking_text}
+
+    base_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[base_message])
+    thinking_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_thinking])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert thinking_count > base_count
+    assert both_count == thinking_count
+
+
+@pytest.mark.parametrize(
+    "thinking_blocks",
+    [
+        [{"type": "thinking", "thinking": "   ", "signature": "sig"}],
+        [{"type": "thinking", "thinking": "Summary.", "signature": "sig"}],
+    ],
+    ids=["whitespace_block", "shorter_block"],
+)
+def test_token_counter_counts_the_echoed_reasoning_content_once_beside_a_shorter_block(
+    thinking_blocks: list[dict[str, str]],
+) -> None:
+    reasoning: Final = "Let me check every single detail carefully before answering the question."
+    with_reasoning: Final = {"role": "assistant", "content": "Done.", "reasoning_content": reasoning}
+    with_both: Final = {**with_reasoning, "thinking_blocks": thinking_blocks}
+
+    reasoning_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_reasoning])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert both_count == reasoning_count
+
+
+def test_token_counter_counts_reasoning_content_once_beside_blocks_with_no_thinking_text() -> None:
+    reasoning: Final = "Let me check every single detail carefully before answering the question."
+    with_reasoning: Final = {"role": "assistant", "content": "Done.", "reasoning_content": reasoning}
+    with_redacted: Final = {
+        **with_reasoning,
+        "thinking_blocks": [{"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIw"}],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_redacted]) == token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_reasoning]
+    )
+
+
+def test_token_counter_never_counts_less_than_the_thinking_blocks() -> None:
+    thinking: Final = "Let me check every single detail carefully before answering the question."
+    with_blocks: Final = {
+        "role": "assistant",
+        "content": "Done.",
+        "thinking_blocks": [{"type": "thinking", "thinking": thinking}],
+    }
+    with_both: Final = {**with_blocks, "reasoning_content": "Checked."}
+
+    blocks_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_blocks])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert both_count >= blocks_count
+
+
+def test_token_counter_counts_reasoning_content_concatenated_from_the_blocks_once() -> None:
+    texts: Final = ("The sum checks out, so I am done", "next I write the answer")
+    with_blocks: Final = {
+        "role": "assistant",
+        "content": "391",
+        "thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "sig"} for text in texts],
+    }
+    with_concatenated_reasoning: Final = {**with_blocks, "reasoning_content": "".join(texts)}
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_concatenated_reasoning]) == token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_blocks]
+    )
+
+
+def test_token_counter_never_counts_less_than_reasoning_content_joined_from_the_blocks_with_newlines() -> None:
+    texts: Final = tuple(f"Step {step}: verify the partial sum" for step in range(1, 9))
+    reasoning: Final = "\n".join(texts)
+    with_reasoning: Final = {"role": "assistant", "content": "391", "reasoning_content": reasoning}
+    with_both: Final = {
+        **with_reasoning,
+        "thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "sig"} for text in texts],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_both]) >= token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_reasoning]
+    )
+
+
+@pytest.mark.parametrize("blank", ["   ", "\n" * 200], ids=["spaces", "newlines"])
+def test_token_counter_counts_whitespace_only_thinking_text(blank: str) -> None:
+    base_message: Final = {"role": "assistant", "content": "Done."}
+    with_blank_block: Final = {
+        **base_message,
+        "thinking_blocks": [{"type": "thinking", "thinking": blank, "signature": "sig"}],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_blank_block]) > token_counter_new(
+        model="anthropic/kimi-k3", messages=[base_message]
+    )

@@ -163,6 +163,15 @@ def test_a_credential_that_is_not_valid_text_is_refused_as_invalid() -> None:
     )
 
 
+@pytest.mark.parametrize("token_url", ["/oauth/token", "https://issuer.test/token#frag"])
+def test_an_invalid_oauth_token_url_is_refused_before_persisting(token_url: str) -> None:
+    submitted: Final = {**_OAUTH, "token_url": token_url}
+    assert encrypt_auth_profiles("tickets", [submitted], None, signing_key=_KEY) == InvalidAuthProfiles(
+        "Profile 'Build' of MCP server 'tickets' has an invalid token_url; "
+        "expected an http:// or https:// URL without embedded credentials or a fragment"
+    )
+
+
 def test_a_signing_key_that_is_not_valid_text_is_a_provider_failure_not_a_bad_credential() -> None:
     assert encrypt_auth_profiles("tickets", [_STATIC], None, signing_key="key\udc80") == ProfileEncryptionFailed()
 

@@ -1445,3 +1445,58 @@ def test_a_sync_fallback_serving_a_refused_image_counts_only_its_own_tokens_towa
             router.image_generation(model="backup", prompt="a single small red dot")
 
     assert serving.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_v2_routes_to_a_deployment_whose_id_contains_a_colon() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "group",
+                "litellm_params": {"model": "openai/m", "api_key": "<API_KEY>", "mock_response": "served"},
+                "model_info": {"id": "azure:eu"},
+            }
+        ],
+        routing_strategy="usage-based-routing-v2",
+        num_retries=0,
+    )
+
+    response: Final = await router.acompletion(model="group", messages=[{"role": "user", "content": "hi"}])
+
+    assert response.choices[0].message.content == "served"
+
+
+@pytest.mark.asyncio
+async def test_v2_one_deployments_traffic_never_counts_toward_another_whose_id_and_model_join_alike() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "limited",
+                "litellm_params": {
+                    "model": "openai/x:openai/y",
+                    "api_key": "<API_KEY>",
+                    "mock_response": "served by limited",
+                    "rpm": 3,
+                },
+                "model_info": {"id": "east"},
+            },
+            {
+                "model_name": "busy",
+                "litellm_params": {"model": "openai/y", "api_key": "<API_KEY>", "mock_response": "served by busy"},
+                "model_info": {"id": "east:openai/x"},
+            },
+        ],
+        routing_strategy="usage-based-routing-v2",
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": "hi"}]
+    with patch(
+        "litellm.router_strategy.lowest_tpm_rpm_v2.get_utc_datetime",
+        return_value=datetime(2026, 12, 21, 12, 34, tzinfo=timezone.utc),
+    ):
+        for _ in range(5):
+            await router.acompletion(model="busy", messages=messages)
+
+        response: Final = await router.acompletion(model="limited", messages=messages)
+
+    assert response.choices[0].message.content == "served by limited"

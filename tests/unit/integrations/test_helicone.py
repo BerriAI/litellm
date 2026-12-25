@@ -1,4 +1,4 @@
-import asyncio, copy, importlib, litellm, logging, os, pytest, sys, time
+import asyncio, datetime, importlib, litellm, logging, os, pytest, sys
 import types
 
 
@@ -292,40 +292,6 @@ def create_async_task(**completion_kwargs):
     return asyncio.create_task(litellm.acompletion(**completion_args))
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown", "helicone_global_state")
-@pytest.mark.asyncio
-@pytest.mark.skipif(
-    condition=not os.environ.get("OPENAI_API_KEY", False),
-    reason="Authentication missing for openai",
-)
-async def test_helicone_logging_metadata():
-    from litellm._uuid import uuid
-
-    litellm.success_callback = ["helicone"]
-
-    request_id = str(uuid.uuid4())
-    trace_common_metadata = {"Helicone-Property-Request-Id": request_id}
-
-    metadata = copy.deepcopy(trace_common_metadata)
-    metadata["Helicone-Property-Conversation"] = "support_issue"
-    metadata["Helicone-Auth"] = os.getenv("HELICONE_API_KEY")
-    response = await create_async_task(
-        model="gpt-3.5-turbo",
-        mock_response="Hey! how's it going?",
-        messages=[
-            {
-                "role": "user",
-                "content": f"{request_id}",
-            }
-        ],
-        max_tokens=100,
-        temperature=0.2,
-        metadata=copy.deepcopy(metadata),
-    )
-    print(response)
-
-    time.sleep(3)
-
-@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown", "helicone_global_state")
 def test_helicone_removes_otel_span_from_metadata():
     """
     Test that HeliconeLogger removes litellm_parent_otel_span from metadata
@@ -362,3 +328,36 @@ def test_helicone_removes_otel_span_from_metadata():
     assert result_metadata["other_metadata"] == "some_value"
 
     print("✅ Test passed: litellm_parent_otel_span was successfully removed from metadata")
+
+
+@pytest.mark.usefixtures("anthropic_prompts")
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize("model", ["gpt-4o", "claude-opus-5-5"])
+def test_helicone_request_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, model: str
+) -> None:
+    question: Final = {"type": "text", "text": "What is in this scan?"}
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    client: Final = MagicMock()
+    monkeypatch.setenv("HELICONE_API_KEY", "sk-helicone")
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    monkeypatch.setattr(litellm, "module_level_client", client)
+    now: Final = datetime.datetime(2026, 1, 1)
+
+    HeliconeLogger().log_success(
+        model=model,
+        messages=[{"role": "user", "content": [image, question]}],
+        response_obj={
+            "id": "chatcmpl-1",
+            "choices": [{"message": {"role": "assistant", "content": "a scan"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        },
+        start_time=now,
+        end_time=now,
+        print_verbose=lambda *_: None,
+        kwargs={},
+    )
+
+    assert client.post.call_args.kwargs["json"]["providerRequest"]["json"]["messages"] == [
+        {"role": "user", "content": [question] if strip else [image, question]}
+    ]

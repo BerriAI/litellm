@@ -4,6 +4,7 @@ import {
   filterServerTools,
   isToolSelected,
   matchesServerName,
+  pickableServers,
   selectTools,
   selectionState,
   toggleTool,
@@ -86,5 +87,17 @@ describe("selectionState", () => {
     expect(selectionState([t("b", "x")], tools)).toBe("none");
     expect(selectionState([t("a", "x"), t("b", "z")], tools)).toBe("some");
     expect(selectionState([t("a", "y"), t("a", "x")], tools)).toBe("all");
+  });
+});
+
+describe("pickableServers", () => {
+  const servers = [{ server_id: "remote" }, { server_id: "artifacts" }];
+
+  it("offers a role only the servers it may add", () => {
+    expect(pickableServers(servers, new Set(["remote", "unlisted"]))).toEqual([{ server_id: "remote" }]);
+  });
+
+  it("offers a caller with no limit every server", () => {
+    expect(pickableServers(servers, null)).toEqual(servers);
   });
 });

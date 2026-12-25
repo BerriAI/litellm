@@ -10,7 +10,7 @@ Tests that:
 import asyncio
 import itertools
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from types import MappingProxyType
@@ -63,7 +63,13 @@ if TYPE_CHECKING:
 
     from litellm.litellm_core_utils.litellm_logging import Logging
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler, ResponsesWsTurnAdmission
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.responses.streaming_iterator import (
+        ManagedResponsesWebSocketHandler,
+        ResponsesWebSocketStreaming,
+        ResponsesWsFrameGuard,
+        ResponsesWsTurnAdmission,
+    )
     from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 
 
@@ -1972,6 +1978,55 @@ class TestWebSocketErrorHandling:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "buffer_event",
+        [
+            {
+                "type": "content_part_buffer.create",
+                "buffer_id": "buf_1",
+                "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+            },
+            {"type": "content_part_buffer.append", "buffer_id": "buf_1", "data": "UklGRg=="},
+            {"type": "content_part_buffer.delete", "buffer_id": "buf_1"},
+        ],
+        ids=lambda event: event["type"],
+    )
+    async def test_managed_handler_answers_an_audio_buffer_first_frame_with_an_error_and_keeps_the_socket_open(
+        self, buffer_event: dict[str, object]
+    ) -> None:
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        websocket.receive_text = AsyncMock(side_effect=RuntimeError("client went away"))
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="test-model",
+            first_message=json.dumps(buffer_event),
+            logging_obj=Logging(
+                model="test-model",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+        )
+
+        assert await handler.run() is None
+
+        websocket.send_text.assert_called_once()
+        error_event: Final = json.loads(websocket.send_text.call_args[0][0])
+        assert error_event["type"] == "error"
+        assert error_event["status"] == 400
+        assert error_event["error"]["type"] == "invalid_request_error"
+        assert buffer_event["type"] in error_event["error"]["message"]
+        websocket.receive_text.assert_awaited_once()
+        websocket.close.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("provider_answer", "expected_status", "expected_type"),
         [
             (
@@ -2274,6 +2329,59 @@ class TestWebSocketProjectQuotaEnforcement:
         ]
 
     @pytest.mark.asyncio
+    async def test_native_handler_relays_an_audio_buffer_first_frame_unguarded_and_opens_no_turn(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame, ResponsesWebSocketStreaming
+
+        guarded_types = []
+
+        async def guard(frame: str) -> GuardedResponsesWsFrame:
+            guarded_types.append(json.loads(frame)["type"])
+            return GuardedResponsesWsFrame(frame=frame)
+
+        create_buffer = json.dumps(
+            {
+                "type": "content_part_buffer.create",
+                "buffer_id": "buf_1",
+                "content": {"type": "input_audio", "format": {"type": "audio/wav"}},
+            }
+        )
+        turn = json.dumps(
+            {
+                "type": "response.create",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "content_part_buffer_reference", "buffer_id": "buf_1"}],
+                    }
+                ],
+            }
+        )
+        mock_backend_ws = MagicMock()
+        mock_backend_ws.send = AsyncMock()
+        mock_websocket = MagicMock()
+        mock_websocket.send_text = AsyncMock()
+        mock_websocket.receive_text = AsyncMock(side_effect=[turn, RuntimeError("client closed")])
+        logging_obj = MagicMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
+
+        handler = ResponsesWebSocketStreaming(
+            websocket=mock_websocket,
+            backend_ws=mock_backend_ws,
+            logging_obj=logging_obj,
+            first_message=create_buffer,
+            frame_guard=guard,
+        )
+        await handler.client_to_backend()
+
+        assert [call.args[0] for call in mock_backend_ws.send.call_args_list] == [create_buffer, turn]
+        assert guarded_types == ["response.create"]
+        assert logging_obj.copy_for_new_call.call_count == 1
+        mock_websocket.send_text.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_native_handler_drops_a_frame_the_guard_rejects_and_keeps_the_socket_open(self):
         from unittest.mock import AsyncMock, MagicMock
 
@@ -2333,6 +2441,203 @@ class TestWebSocketProjectQuotaEnforcement:
 
         assert allowed is not None
         quota_callback.enforce_project_io_token_quota_for_frame.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("litellm_metadata", "limited_model"),
+        [
+            ({"model_group": "codex-model"}, "codex-model"),
+            ({"deployment_model_name": "codex-model"}, "codex-model"),
+            ({}, "gpt-6.1-sol"),
+        ],
+        ids=["model_group", "deployment_model_name", "authorized_model"],
+    )
+    async def test_native_handler_refuses_a_frame_over_the_project_itpm_limit_of_its_model_group(
+        self, litellm_metadata: Mapping[str, str], limited_model: str
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_itpm_limit": {limited_model: 100}}, litellm_metadata
+        )
+
+        quota_settlements: Final = await handler._enforce_or_reject_frame(
+            json.dumps({"type": "response.create", "input": "long " * 400})
+        )
+
+        assert quota_settlements is None
+        error_event: Final = json.loads(websocket.send_text.call_args[0][0])
+        assert (error_event["status"], error_event["error"]["type"]) == (429, "rate_limit_exceeded")
+        assert f"ws-project:{limited_model}" in error_event["error"]["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("frame", "refused"),
+        [
+            ({"type": "response.create", "input": "hi", "generate": False}, False),
+            ({"type": "response.create", "response": {"input": "hi", "generate": False}}, False),
+            ({"type": "response.create", "input": "hi"}, True),
+        ],
+        ids=["flat-warmup", "nested-warmup", "generating-turn"],
+    )
+    async def test_a_native_warmup_frame_holds_none_of_the_project_otpm_limit(
+        self, frame: Mapping[str, object], refused: bool
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_otpm_limit": {"codex-model": 1000}}, {"model_group": "codex-model"}
+        )
+
+        quota_settlements: Final = await handler._enforce_or_reject_frame(json.dumps(frame))
+
+        assert (quota_settlements is None) is refused
+        assert websocket.send_text.await_count == (1 if refused else 0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_output_tokens", [-200000, 0], ids=["negative", "zero"])
+    async def test_a_frame_without_a_positive_max_output_tokens_holds_what_an_uncapped_frame_holds(
+        self, max_output_tokens: int
+    ):
+        handler, websocket = _native_handler_on_a_project_limit(
+            {"model_otpm_limit": {"codex-model": 1000}}, {"model_group": "codex-model"}
+        )
+
+        uncapped: Final = await handler._enforce_or_reject_frame(json.dumps({"type": "response.create", "input": "hi"}))
+        capped: Final = await handler._enforce_or_reject_frame(
+            json.dumps({"type": "response.create", "input": "hi", "max_output_tokens": max_output_tokens})
+        )
+
+        assert (uncapped, capped) == (None, None)
+        assert websocket.send_text.await_count == 2
+
+
+def _native_handler_on_a_project_limit(
+    project_metadata: Mapping[str, Mapping[str, int]], litellm_metadata: Mapping[str, str]
+) -> "tuple[ResponsesWebSocketStreaming, MagicMock]":
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.responses.streaming_iterator import ResponsesWebSocketStreaming
+
+    limiter: Final = _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), model_group_resolver=lambda _: None
+    )
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    websocket: Final = MagicMock()
+    websocket.send_text = AsyncMock()
+    handler: Final = ResponsesWebSocketStreaming(
+        websocket=websocket,
+        backend_ws=backend_ws,
+        logging_obj=MagicMock(),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-ws-project-key",
+            project_id="ws-project",
+            project_metadata={name: dict(limits) for name, limits in project_metadata.items()},
+        ),
+        request_data={"litellm_metadata": dict(litellm_metadata)},
+        authorized_model="gpt-6.1-sol",
+        quota_callbacks=[limiter],
+    )
+    return handler, websocket
+
+
+async def _project_session(
+    monkeypatch: pytest.MonkeyPatch,
+    relay: str,
+    project_metadata: Mapping[str, Mapping[str, int]],
+    client: "_ClientSocket",
+    first_message: str,
+    frame_guard: "ResponsesWsFrameGuard | None" = None,
+) -> None:
+    from unittest.mock import patch
+
+    import litellm
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    if relay == "native":
+        provider: Final = _ProviderResponsesSocket()
+        with patch("websockets.connect", provider.connect):
+            await _routed_project_session(
+                monkeypatch,
+                "openai/gpt-6.3-astra",
+                project_metadata,
+                client,
+                first_message,
+                responses_ws_frame_guard=frame_guard,
+            )
+        return
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "ws-turn-llm", "custom_handler": _TwoOutputTokenTurns()}]
+    )
+    await ManagedResponsesWebSocketHandler(
+        websocket=client,
+        model="ws-turn-llm/turns",
+        logging_obj=Logging(
+            model="ws-turn-llm/turns",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        user_api_key_dict=_project_key(project_metadata),
+        litellm_metadata={"model_group": "codex-model"},
+        first_message=first_message,
+        quota_callbacks=[_project_limiter()],
+        frame_guard=frame_guard,
+    ).run()
+
+
+async def _routed_project_session(
+    monkeypatch: pytest.MonkeyPatch,
+    provider_model: str,
+    project_metadata: Mapping[str, Mapping[str, int]],
+    client: "_ClientSocket",
+    first_message: str,
+    **connection: object,
+) -> None:
+    import litellm
+    from litellm import Router
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    monkeypatch.setattr(litellm, "callbacks", [_project_limiter()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "codex-model",
+                "litellm_params": {"model": provider_model, "api_key": "sk-fake"},
+                "model_info": {"id": "ws-codex-dep"},
+            }
+        ],
+    )
+    await router._aresponses_websocket(
+        model="codex-model",
+        websocket=client,
+        first_message=first_message,
+        user_api_key_dict=_project_key(project_metadata),
+        **connection,
+    )
+
+
+def _project_limiter() -> "_PROXY_MaxParallelRequestsHandler_v3":
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import _PROXY_MaxParallelRequestsHandler_v3
+    from litellm.proxy.utils import InternalUsageCache
+
+    return _PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(DualCache()), model_group_resolver=lambda _: None
+    )
+
+
+def _project_key(project_metadata: Mapping[str, Mapping[str, int]]) -> "UserAPIKeyAuth":
+    from litellm.proxy._types import UserAPIKeyAuth
+
+    return UserAPIKeyAuth(
+        api_key="hashed-ws-project-key",
+        project_id="ws-project",
+        project_metadata={name: dict(limits) for name, limits in project_metadata.items()},
+    )
 
 
 _TURN_USAGE: Final = {"input_tokens": 20, "output_tokens": 15, "total_tokens": 35}
@@ -2807,7 +3112,7 @@ def _refund_noting_errors_heard(
 ) -> tuple[AsyncMock, asyncio.Future[int]]:
     errors_heard: Final[asyncio.Future[int]] = asyncio.get_running_loop().create_future()
 
-    def note_errors_heard() -> None:
+    def note_errors_heard(_input_tokens: int, _output_tokens: int) -> None:
         errors_heard.set_result(len(_errors(websocket)))
         if failure is not None:
             raise failure
@@ -3758,6 +4063,515 @@ class TestWebSocketTurnAdmission:
         assert [frame.get("input") for frame in provider.sent] == ["one"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider_model", ["openai/gpt-6.3-astra", "anthropic/claude-sonnet-5-5"])
+    async def test_routed_relay_checks_frames_against_the_project_cap_of_its_model_group(
+        self, monkeypatch: pytest.MonkeyPatch, provider_model: str
+    ) -> None:
+        from unittest.mock import patch
+
+        provider: Final = _ProviderResponsesSocket()
+        client: Final = _ClientSocket()
+
+        with patch("websockets.connect", provider.connect):
+            await _routed_project_session(
+                monkeypatch,
+                provider_model,
+                {"model_itpm_limit": {"codex-model": 100}},
+                client,
+                json.dumps({"type": "response.create", "input": "long " * 400}),
+            )
+
+        assert provider.sent == []
+        assert [(status, error["type"]) for status, error in _errors(client)] == [(429, "rate_limit_exceeded")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("relay", ["native", "managed"])
+    @pytest.mark.parametrize(
+        ("project_metadata", "answered_turns"),
+        [
+            ({"model_otpm_limit": {"codex-model": 1500}}, 4),
+            ({"model_itpm_limit": {"codex-model": 12}}, 3),
+        ],
+        ids=["output-hold-given-back", "reported-input-charged"],
+    )
+    async def test_relay_settles_each_turns_project_hold_to_the_usage_the_provider_reports(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        relay: str,
+        project_metadata: Mapping[str, Mapping[str, int]],
+        answered_turns: int,
+    ) -> None:
+        later_turn: Final = json.dumps({"type": "response.create", "input": "two"})
+        client: Final = _ClientChainingOnEachReply(*(lambda _answer: later_turn,) * 3)
+
+        await _project_session(
+            monkeypatch, relay, project_metadata, client, json.dumps({"type": "response.create", "input": "one"})
+        )
+
+        assert [frame["type"] for frame in client.sent].count("response.completed") == answered_turns
+        assert [(status, error["type"]) for status, error in _errors(client)] == [(429, "rate_limit_exceeded")] * (
+            4 - answered_turns
+        )
+
+    @staticmethod
+    def _backend_event(kind: str, response_id: str | None, tokens: int = 0, stream_id: str | None = None) -> str:
+        usage: Final = {"input_tokens": tokens, "output_tokens": tokens, "total_tokens": 2 * tokens}
+        return json.dumps(
+            {
+                "type": kind,
+                "response": {"output": [], "usage": usage} | ({} if response_id is None else {"id": response_id}),
+            }
+            | ({} if stream_id is None else {"stream_id": stream_id})
+        )
+
+    @staticmethod
+    async def _settled_turns(client_frames_and_backend_events: Sequence[tuple[str, str]]) -> list[tuple[str, int, int]]:
+        """Replay ``("client", turn name or non-turn frame type)`` and ``("backend", event)`` steps in order and
+        return each quota settlement as ``(turn name, input tokens, output tokens)``. A turn name ending in
+        ``@lane`` is sent with that ``stream_id``, which is empty for a name ending in ``@``."""
+        settled: Final[list[tuple[str, int, int]]] = []
+
+        def settlement(turn: str):
+            async def settle(input_tokens: int, output_tokens: int) -> None:
+                settled.append((turn, input_tokens, output_tokens))
+
+            return settle
+
+        connection_logging: Final = MagicMock()
+        turn_logging: Final = connection_logging.copy_for_new_call.return_value
+        turn_logging.dispatch_success_handlers = AsyncMock()
+        turn_logging.dispatch_failure_handlers = AsyncMock()
+        handler: Final = _make_streaming(
+            websocket=MagicMock(), backend_ws=MagicMock(), logging_obj=connection_logging, request_data={}
+        )
+        for side, value in client_frames_and_backend_events:
+            if side == "backend":
+                await handler._record_backend_event(value)
+            elif value.startswith("turn:"):
+                _, on_a_lane, stream_id = value.partition("@")
+                handler._record_client_frame(
+                    json.dumps(
+                        {"type": "response.create", "input": value} | ({"stream_id": stream_id} if on_a_lane else {})
+                    ),
+                    quota_settlements=(settlement(value),),
+                )
+            else:
+                handler._record_client_frame(json.dumps({"type": value}))
+        return settled
+
+    _SOCKET_ERROR: Final = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}})
+
+    @pytest.mark.asyncio
+    async def test_a_socket_error_or_another_turns_completion_never_settles_a_running_turn(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:large"),
+                ("backend", self._backend_event("response.created", "resp_large")),
+                ("client", "not.a.turn"),
+                ("client", "turn:small"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_small")),
+                ("backend", self._backend_event("response.completed", "resp_small", 1)),
+                ("backend", self._backend_event("response.completed", "resp_large", 90)),
+            )
+        )
+
+        assert settled == [("turn:small", 1, 1), ("turn:large", 90, 90)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_during_a_running_turn_is_still_logged_as_a_failure_after_the_turn_completes(self) -> None:
+        connection_logging: Final = MagicMock()
+        turn_logging: Final = connection_logging.copy_for_new_call.return_value
+        turn_logging.dispatch_success_handlers = AsyncMock()
+        turn_logging.dispatch_failure_handlers = AsyncMock()
+        handler: Final = _make_streaming(
+            websocket=MagicMock(), backend_ws=MagicMock(), logging_obj=connection_logging, request_data={}
+        )
+        handler._record_client_frame(json.dumps({"type": "response.create", "input": "hi"}))
+
+        for event in (
+            self._backend_event("response.created", "resp_running"),
+            self._SOCKET_ERROR,
+            self._backend_event("response.completed", "resp_running", 5),
+        ):
+            await handler._record_backend_event(event)
+        await asyncio.sleep(0)
+
+        assert turn_logging.dispatch_failure_handlers.call_count == 1
+        assert turn_logging.dispatch_success_handlers.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_the_error_for_a_frame_that_is_not_a_turn_never_settles_the_turn_sent_after_it(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:first"),
+                ("backend", self._backend_event("response.created", "resp_first")),
+                ("backend", self._backend_event("response.completed", "resp_first", 2)),
+                ("client", "not.a.turn"),
+                ("client", "turn:large"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_large")),
+                ("backend", self._backend_event("response.completed", "resp_large", 90)),
+            )
+        )
+
+        assert settled == [("turn:first", 2, 2), ("turn:large", 90, 90)]
+
+    @pytest.mark.asyncio
+    async def test_a_turn_rejected_while_another_runs_keeps_its_estimate_and_the_next_turn_settles_on_its_own_usage(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:running"),
+                ("backend", self._backend_event("response.created", "resp_running")),
+                ("client", "turn:rejected"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.completed", "resp_running", 5)),
+                ("client", "turn:later"),
+                ("backend", self._backend_event("response.created", "resp_later")),
+                ("backend", self._backend_event("response.completed", "resp_later", 7)),
+            )
+        )
+
+        assert settled == [("turn:running", 5, 5), ("turn:later", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_a_turn_rejected_after_the_client_sent_a_buffer_frame_keeps_its_estimate(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "content_part_buffer.create"),
+                ("backend", json.dumps({"type": "content_part_buffer.created", "buffer_id": "buf_1"})),
+                ("client", "turn:invalid"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+        assert settled == [("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_a_turn_rejected_after_the_error_for_an_earlier_frame_that_is_not_a_turn_gives_its_estimate_back(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "response.cancel"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:invalid"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+        assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
+
+    async def _settled_after_other_frames_each_answered_by_an_error(
+        self, other_frames: int
+    ) -> list[tuple[str, int, int]]:
+        return await self._settled_turns(
+            (
+                *((("client", "response.cancel"),) * other_frames),
+                *((("backend", self._SOCKET_ERROR),) * other_frames),
+                ("client", "turn:invalid"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_turn_gives_its_estimate_back_after_as_many_other_frames_as_are_remembered(self) -> None:
+        from litellm.responses.streaming_iterator import _MAX_OTHER_WS_FRAMES_UNANSWERED
+
+        settled: Final = await self._settled_after_other_frames_each_answered_by_an_error(
+            _MAX_OTHER_WS_FRAMES_UNANSWERED - 1
+        )
+
+        assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_turn_keeps_its_estimate_after_more_other_frames_than_are_remembered(self) -> None:
+        from litellm.responses.streaming_iterator import _MAX_OTHER_WS_FRAMES_UNANSWERED
+
+        settled: Final = await self._settled_after_other_frames_each_answered_by_an_error(
+            _MAX_OTHER_WS_FRAMES_UNANSWERED + 1
+        )
+
+        assert settled == [("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_on_another_lane_leaves_a_frame_that_is_not_a_turn_still_unanswered(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "input_audio_buffer.append"),
+                ("backend", json.dumps(json.loads(self._SOCKET_ERROR) | {"stream_id": "a"})),
+                ("client", "turn:valid"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+        assert settled == [("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_during_a_turn_running_on_an_unechoed_stream_lane_never_settles_a_queued_turn(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:running@a"),
+                ("backend", self._backend_event("response.created", "resp_running")),
+                ("client", "turn:queued"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.completed", "resp_running", 5)),
+                ("backend", self._backend_event("response.created", "resp_queued")),
+                ("backend", self._backend_event("response.completed", "resp_queued", 9)),
+            )
+        )
+
+        assert settled == [("turn:running@a", 5, 5), ("turn:queued", 9, 9)]
+
+    @pytest.mark.asyncio
+    async def test_turns_on_a_stream_lane_settle_to_their_usage_when_the_provider_never_echoes_the_stream_id(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:first@a"),
+                ("backend", self._backend_event("response.created", "resp_first")),
+                ("backend", json.dumps({"type": "response.output_text.delta", "delta": "hi"})),
+                ("backend", self._backend_event("response.completed", "resp_first", 3)),
+                ("client", "turn:second@a"),
+                ("backend", self._backend_event("response.created", "resp_second")),
+                ("backend", self._backend_event("response.completed", "resp_second", 9)),
+            )
+        )
+
+        assert settled == [("turn:first@a", 3, 3), ("turn:second@a", 9, 9)]
+
+    @pytest.mark.asyncio
+    async def test_a_queued_turn_still_takes_its_own_response_after_an_error_arrived_while_another_turn_ran(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:running"),
+                ("backend", self._backend_event("response.created", "resp_running")),
+                ("client", "turn:queued"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_queued")),
+                ("backend", self._backend_event("response.completed", "resp_queued", 7)),
+            )
+        )
+
+        assert settled == [("turn:queued", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_an_error_on_one_stream_lane_never_settles_a_turn_on_another_lane(self) -> None:
+        lane_c_error: Final = json.dumps(json.loads(self._SOCKET_ERROR) | {"stream_id": "c"})
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:large@a"),
+                ("client", "turn:small@b"),
+                ("client", "turn:invalid@c"),
+                ("backend", lane_c_error),
+                ("backend", self._backend_event("response.created", "resp_large", stream_id="a")),
+                ("backend", self._backend_event("response.created", "resp_small", stream_id="b")),
+                ("backend", self._backend_event("response.completed", "resp_small", 1, stream_id="b")),
+                ("backend", self._backend_event("response.completed", "resp_large", 90, stream_id="a")),
+            )
+        )
+
+        assert settled == [("turn:invalid@c", 0, 0), ("turn:small@b", 1, 1), ("turn:large@a", 90, 90)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "client_frames",
+        [
+            pytest.param(("turn:rejected-for-its-stream-id@", "turn:valid"), id="rejected-turn-sent-first"),
+            pytest.param(("turn:valid", "turn:rejected-for-its-stream-id@"), id="rejected-turn-sent-second"),
+        ],
+    )
+    async def test_an_error_rejecting_a_turn_for_its_stream_id_never_settles_a_turn_on_the_default_lane(
+        self, client_frames: tuple[str, ...]
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                *(("client", frame) for frame in client_frames),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 90)),
+            )
+        )
+
+        assert settled == [("turn:valid", 90, 90)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("client_frames", "settled_turns"),
+        [
+            pytest.param(("turn:large", "content_part_buffer.append"), [("turn:large", 90, 90)], id="one-turn"),
+            pytest.param(
+                ("turn:large", "content_part_buffer.append", "turn:small"),
+                [("turn:large", 90, 90), ("turn:small", 5, 5)],
+                id="a-second-turn-queued",
+            ),
+        ],
+    )
+    async def test_the_error_for_a_buffer_frame_that_arrives_before_the_turn_starts_never_settles_the_turn(
+        self, client_frames: tuple[str, ...], settled_turns: list[tuple[str, int, int]]
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                *(("client", frame) for frame in client_frames),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_large")),
+                ("backend", self._backend_event("response.completed", "resp_large", 90)),
+                ("backend", self._backend_event("response.created", "resp_small")),
+                ("backend", self._backend_event("response.completed", "resp_small", 5)),
+            )
+        )
+
+        assert settled == settled_turns
+
+    @pytest.mark.asyncio
+    async def test_a_second_error_never_settles_a_turn_sent_while_an_earlier_error_was_still_unexplained(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "content_part_buffer.append"),
+                ("client", "turn:rejected-for-its-stream-id@"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 90)),
+            )
+        )
+
+        assert settled == [("turn:valid", 90, 90)]
+
+    @pytest.mark.asyncio
+    async def test_the_late_error_for_a_turn_held_during_a_running_turn_never_settles_the_turn_sent_after_it(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:long"),
+                ("backend", self._backend_event("response.created", "resp_long")),
+                ("client", "turn:rejected-for-its-stream-id@"),
+                ("client", "content_part_buffer.append"),
+                ("backend", self._SOCKET_ERROR),
+                ("client", "turn:valid"),
+                ("backend", self._backend_event("response.incomplete", "resp_long", 136)),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 12)),
+            )
+        )
+
+        assert settled == [("turn:long", 136, 136), ("turn:valid", 12, 12)]
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_turn_gives_its_estimate_back_while_a_turn_waits_on_a_lane_the_provider_answered_on(
+        self,
+    ) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:first@a"),
+                ("backend", self._backend_event("response.created", "resp_first", stream_id="a")),
+                ("backend", self._backend_event("response.completed", "resp_first", 3, stream_id="a")),
+                ("client", "turn:second@a"),
+                ("client", "turn:invalid"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_second", stream_id="a")),
+                ("backend", self._backend_event("response.completed", "resp_second", 9, stream_id="a")),
+            )
+        )
+
+        assert settled == [("turn:first@a", 3, 3), ("turn:invalid", 0, 0), ("turn:second@a", 9, 9)]
+
+    @pytest.mark.asyncio
+    async def test_a_response_event_with_no_id_goes_to_the_turn_and_not_to_a_frame_that_is_not_a_turn(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "not.a.turn"),
+                ("client", "turn:only"),
+                ("backend", self._backend_event("response.failed", None, 3)),
+            )
+        )
+
+        assert settled == [("turn:only", 3, 3)]
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_turn_rejected_between_turns_gives_its_estimate_back(self) -> None:
+        settled: Final = await self._settled_turns(
+            (
+                ("client", "turn:invalid"),
+                ("client", "turn:valid"),
+                ("backend", self._SOCKET_ERROR),
+                ("backend", self._backend_event("response.created", "resp_valid")),
+                ("backend", self._backend_event("response.completed", "resp_valid", 7)),
+            )
+        )
+
+        assert settled == [("turn:invalid", 0, 0), ("turn:valid", 7, 7)]
+
+    @pytest.mark.asyncio
+    async def test_native_relay_leaves_cached_input_out_of_a_turns_project_input_charge(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        later_turn: Final = json.dumps({"type": "response.create", "input": "two"})
+        client: Final = _ClientChainingOnEachReply(*(lambda _answer: later_turn,) * 3)
+        provider: Final = _ProviderResponsesSocket(lambda: _turn_completed(input_tokens=5, cached_tokens=4))
+
+        with patch("websockets.connect", provider.connect):
+            await _routed_project_session(
+                monkeypatch,
+                "openai/gpt-6.3-astra",
+                {"model_itpm_limit": {"codex-model": 12}},
+                client,
+                json.dumps({"type": "response.create", "input": "one"}),
+            )
+
+        assert [frame["type"] for frame in client.sent].count("response.completed") == 4
+        assert _errors(client) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("relay", ["native", "managed"])
+    async def test_relay_gives_back_the_project_hold_of_a_frame_a_guardrail_blocks(
+        self, monkeypatch: pytest.MonkeyPatch, relay: str
+    ) -> None:
+        from litellm.responses.streaming_iterator import GuardedResponsesWsFrame
+
+        async def block_every_frame(_frame: str) -> GuardedResponsesWsFrame:
+            raise ValueError("blocked by a guardrail")
+
+        five_hundred_token_frame: Final = json.dumps({"type": "response.create", "input": "long " * 400})
+        client: Final = _ClientChainingOnEachReply(lambda _answer: five_hundred_token_frame)
+
+        await _project_session(
+            monkeypatch,
+            relay,
+            {"model_itpm_limit": {"codex-model": 600}},
+            client,
+            five_hundred_token_frame,
+            frame_guard=block_every_frame,
+        )
+
+        assert [status for status, _ in _errors(client)] == [400, 400]
+
+    @pytest.mark.asyncio
     @_LATER_TURN_SHAPES
     async def test_native_relay_refuses_a_later_turn_whose_input_would_pass_the_itpm_limit_like_http(
         self, monkeypatch: pytest.MonkeyPatch, later_turn: str
@@ -4547,7 +5361,7 @@ class TestWebSocketTurnAdmission:
 
         await handler.client_to_backend()
 
-        assert refund.await_count == 1
+        refund.assert_awaited_once_with(0, 0)
         assert errors_heard_before_refund.result() == 1
         assert [json.loads(call.args[0])["input"] for call in backend_ws.send.await_args_list] == ["one", "three"]
         assert [status for status, _ in _errors(websocket)] == [429]
@@ -4605,7 +5419,7 @@ class TestWebSocketTurnAdmission:
 
         await handler.run()
 
-        assert refund.await_count == 1
+        refund.assert_awaited_once_with(0, 0)
         assert errors_heard_before_refund.result() == 1
         assert [status for status, _ in _errors(websocket)] == [429]
 
@@ -4883,6 +5697,86 @@ def _deployment_defaults():
     )
 
 
+_ASK_FOR_THE_DATE: Final = {"role": "user", "content": "Run date"}
+_DATE_CALL: Final = {
+    "type": "function_call",
+    "id": "fc_date",
+    "call_id": "call_date",
+    "name": "shell",
+    "arguments": "{}",
+}
+_DATE_CALL_OUTPUT: Final = {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"}
+_OPENAI_DEADLINE: Final = {
+    "type": "reasoning_deadline",
+    "id": "rd_from_openai",
+    "deadline": "2026-12-16T09:22:30Z",
+    "reason": "activated",
+}
+_OPENAI_TIME_REMINDER: Final = {
+    "type": "current_time_reminder",
+    "id": "ctr_from_openai",
+    "current_time": "2026-12-15T09:22:30Z",
+}
+
+
+def _turn_completed_with(output: tuple[Mapping[str, object], ...]) -> str:
+    return json.dumps(
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_turn",
+                "status": "completed",
+                "output": list(output),
+                "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+            },
+        }
+    )
+
+
+def _history_resent(*items: Mapping[str, object]) -> Callable[[str], str]:
+    return lambda _completed_id: json.dumps(
+        {"type": "response.create", "model": "astra-persistent", "input": list(items)}
+    )
+
+
+def _timing_items_sent(frame: Mapping[str, object]) -> list[object]:
+    return [item for item in frame["input"] if item.get("type") in ("reasoning_deadline", "current_time_reminder")]
+
+
+async def _relay_on_a_persistent_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+    first_input: list[Mapping[str, object]],
+    provider_outputs: tuple[tuple[Mapping[str, object], ...], ...],
+    *later_turns: Callable[[str], str],
+) -> list[dict[str, object]]:
+    from unittest.mock import patch
+
+    from litellm import Router
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    provider: Final = _ProviderResponsesSocket(partial(next, iter(tuple(map(_turn_completed_with, provider_outputs)))))
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "astra-persistent",
+                "litellm_params": {
+                    "model": "openai/gpt-6.3-astra",
+                    "api_key": "<API_KEY>",
+                    "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
+                },
+            }
+        ]
+    )
+
+    with patch("websockets.connect", provider.connect):
+        await router._aresponses_websocket(
+            model="astra-persistent",
+            websocket=_ClientChainingOnEachReply(*later_turns),
+            first_message=json.dumps({"type": "response.create", "model": "astra-persistent", "input": first_input}),
+        )
+    return provider.sent
+
+
 class TestNativeWebSocketDeploymentDefaults:
     """The native relay merges deployment litellm_params into every response.create like HTTP does."""
 
@@ -4929,6 +5823,35 @@ class TestNativeWebSocketDeploymentDefaults:
 
         assert dict(defaults.fill_missing) == {"reasoning": {"effort": "xhigh", "summary": "auto"}}
 
+    @pytest.mark.parametrize(
+        ("extra_body", "sends_persistent_setup"),
+        [({}, True), ({"reasoning": {"effort": "low"}}, False)],
+        ids=["persistent-reasoning-effort", "extra-body-reasoning-wins"],
+    )
+    def test_builder_lets_extra_body_reasoning_replace_persistent_reasoning_effort_like_the_http_path(
+        self, extra_body: Mapping[str, object], sends_persistent_setup: bool
+    ):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        defaults = _build_responses_websocket_request_defaults(
+            {"model": "gpt-6.3-astra", "reasoning_effort": persistent, "extra_body": extra_body}
+        )
+        turn = defaults.merged_into(
+            {
+                "type": "response.create",
+                "input": [
+                    {"role": "user", "content": "Run date"},
+                    {"type": "function_call", "call_id": "call_date", "name": "shell", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"},
+                ],
+            }
+        )
+
+        assert turn["reasoning"] == (persistent if sends_persistent_setup else extra_body["reasoning"])
+        assert bool(_timing_items_sent(turn)) is sends_persistent_setup
+        assert ({"type": "clock"} in turn.get("tools", [])) is sends_persistent_setup
+
     @pytest.mark.parametrize("reasoning_effort", [5, ["low"], "hgih"])
     def test_builder_forwards_non_enum_reasoning_effort_like_the_http_path(
         self, reasoning_effort: int | list[str] | str
@@ -4940,6 +5863,259 @@ class TestNativeWebSocketDeploymentDefaults:
         )
 
         assert dict(defaults.fill_missing) == {"reasoning": {"effort": reasoning_effort}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("turn", "expected_input_types"),
+        [
+            (
+                {
+                    "input": [
+                        {"role": "user", "content": "Run date"},
+                        {"type": "function_call", "call_id": "call_date", "name": "shell", "arguments": "{}"},
+                        {"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"},
+                    ]
+                },
+                ["message", "reasoning_deadline", "current_time_reminder", "function_call", "function_call_output"],
+            ),
+            (
+                {
+                    "previous_response_id": "resp_stored",
+                    "input": [{"type": "function_call_output", "call_id": "call_date", "output": "2026-12-15"}],
+                },
+                ["function_call_output"],
+            ),
+        ],
+        ids=["history-sent-back", "stored-continuation"],
+    )
+    async def test_persistent_deployment_turn_gets_persistent_reasoning_and_the_clock_like_http(
+        self, turn: dict[str, object], expected_input_types: list[str]
+    ):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        shell_tool: Final = {"type": "function", "name": "shell", "parameters": {"type": "object"}}
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": persistent}
+            ),
+        )
+
+        forwarded: Final = json.loads(
+            await handler._mask_response_create(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-6.3-astra",
+                        "reasoning": {"effort": "low", "summary": "auto"},
+                        "tools": [shell_tool],
+                        **turn,
+                    }
+                )
+            )
+        )
+
+        assert forwarded["reasoning"] == {**persistent, "summary": "auto"}
+        assert forwarded["tools"] == [shell_tool, {"type": "clock"}]
+        assert [item.get("type", "message") for item in forwarded["input"]] == expected_input_types
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_turn_without_client_reasoning_gets_the_clock(self):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        persistent: Final = {"experimental": {"persistent": {"deadline": "24h"}}}
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": persistent}
+            ),
+        )
+
+        forwarded: Final = json.loads(
+            await handler._mask_response_create(
+                json.dumps({"type": "response.create", "model": "gpt-6.3-astra", "input": "hi"})
+            )
+        )
+
+        assert forwarded == {
+            "type": "response.create",
+            "model": "gpt-6.3-astra",
+            "input": "hi",
+            "reasoning": persistent,
+            "tools": [{"type": "clock"}],
+        }
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_leaves_a_client_persistent_turn_as_sent(self):
+        from litellm.responses.main import _build_responses_websocket_request_defaults
+
+        handler: Final = _make_streaming(
+            authorized_model="gpt-6.3-astra",
+            request_defaults=_build_responses_websocket_request_defaults(
+                {"model": "gpt-6.3-astra", "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}}}
+            ),
+        )
+        frame: Final = json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-6.3-astra",
+                "input": "hi",
+                "reasoning": {"experimental": {"persistent": {"deadline": "2h"}}},
+            }
+        )
+
+        assert await handler._mask_response_create(frame) is frame
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_resends_the_deadline_openai_gave_the_socket(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        sent: Final = await _relay_on_a_persistent_deployment(
+            monkeypatch,
+            [_ASK_FOR_THE_DATE],
+            ((_OPENAI_DEADLINE, _OPENAI_TIME_REMINDER, _DATE_CALL), ()),
+            _history_resent(_ASK_FOR_THE_DATE, _DATE_CALL, _DATE_CALL_OUTPUT),
+        )
+
+        assert [frame["input"] for frame in sent] == [
+            [_ASK_FOR_THE_DATE],
+            [_ASK_FOR_THE_DATE, _OPENAI_DEADLINE, _OPENAI_TIME_REMINDER, _DATE_CALL, _DATE_CALL_OUTPUT],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_persistent_deployment_keeps_the_deadline_it_first_sent_on_the_socket(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        compacted_start: Final = {"role": "user", "content": "Summary of earlier turns: the user asked for the date"}
+
+        first, later = await _relay_on_a_persistent_deployment(
+            monkeypatch,
+            [_ASK_FOR_THE_DATE, _DATE_CALL, _DATE_CALL_OUTPUT],
+            ((_OPENAI_TIME_REMINDER,), ()),
+            _history_resent(compacted_start, _DATE_CALL, _DATE_CALL_OUTPUT),
+        )
+
+        assert [item["type"] for item in _timing_items_sent(first)] == ["reasoning_deadline", "current_time_reminder"]
+        assert _timing_items_sent(later) == _timing_items_sent(first)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("model", "expected_reasoning", "expected_tools"),
+        [
+            ("openai/gpt-6.2-astra", {"effort": "low"}, None),
+            ("openai/gpt-6.3-astra", {"experimental": {"persistent": {"deadline": "24h"}}}, [{"type": "clock"}]),
+        ],
+        ids=["model-without-persistent-reasoning", "model-with-persistent-reasoning"],
+    )
+    async def test_drop_params_persistent_deployment_keeps_the_client_effort_where_the_model_lacks_it(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        model: str,
+        expected_reasoning: dict[str, object],
+        expected_tools: list[dict[str, object]] | None,
+    ):
+        from unittest.mock import patch
+
+        from litellm import Router
+
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        provider: Final = _ProviderResponsesSocket(partial(next, iter((_turn_completed_with(()),))))
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "astra-persistent",
+                    "litellm_params": {
+                        "model": model,
+                        "api_key": "<API_KEY>",
+                        "drop_params": True,
+                        "reasoning_effort": {"experimental": {"persistent": {"deadline": "24h"}}},
+                    },
+                }
+            ]
+        )
+
+        with patch("websockets.connect", provider.connect):
+            await router._aresponses_websocket(
+                model="astra-persistent",
+                websocket=_ClientChainingOnEachReply(),
+                first_message=json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "astra-persistent",
+                        "input": [_ASK_FOR_THE_DATE],
+                        "reasoning": {"effort": "low"},
+                    }
+                ),
+            )
+
+        [sent] = provider.sent
+        assert sent["reasoning"] == expected_reasoning
+        assert sent.get("tools") == expected_tools
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("deployment_effort", "client_fields", "expected_reasoning"),
+        [
+            ({"effort": "high", "mode": "fast"}, {"reasoning": {"effort": "low"}}, {"effort": "low"}),
+            (
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+                {"reasoning": {"effort": "low"}},
+                {"effort": "low"},
+            ),
+            (
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+                {},
+                {"experimental": {"persistent": {"deadline": "24h"}}},
+            ),
+        ],
+        ids=[
+            "reasoning-dict-with-client-effort",
+            "persistent-with-client-effort",
+            "persistent-without-client-reasoning",
+        ],
+    )
+    async def test_managed_relay_sends_a_backend_that_ignores_persistence_no_clock_or_deadline(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        deployment_effort: dict[str, object],
+        client_fields: dict[str, object],
+        expected_reasoning: dict[str, object],
+    ):
+        import litellm
+        from litellm import Router
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.delenv("XAI_API_BASE", raising=False)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        provider: Final = respx_mock.post("https://api.x.ai/v1/responses").mock(side_effect=_provider_turn_stream)
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "grok",
+                    "litellm_params": {
+                        "model": "xai/grok-4.7-latest",
+                        "api_key": "<API_KEY>",
+                        "reasoning_effort": deployment_effort,
+                    },
+                }
+            ]
+        )
+
+        await router._aresponses_websocket(
+            model="grok",
+            websocket=_ClientSocket(),
+            first_message=json.dumps(
+                {"type": "response.create", "model": "grok", "input": [_ASK_FOR_THE_DATE], **client_fields}
+            ),
+        )
+
+        [call] = provider.calls
+        sent: Final = json.loads(call.request.read())
+        assert sent["reasoning"] == expected_reasoning
+        assert sent.get("tools") in (None, [])
+        assert [item.get("type", "message") for item in sent["input"]] == ["message"]
 
     @pytest.mark.asyncio
     async def test_extra_body_type_key_never_replaces_the_frame_type(self):

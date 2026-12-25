@@ -1,5 +1,9 @@
 import asyncio
+import contextvars
+import gc
 import json
+import socket
+import weakref
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
@@ -120,6 +124,31 @@ async def test_tool_list_rechecks_revision_after_ingress_and_reuses_dispatch_sna
     await server.handle_streamable_http_mcp(scope, receive, AsyncMock())
 
     listing.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_context_copied_inside_operation_releases_server_copies_on_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    manager: Final = MCPServerManager()
+    manager.registry["catalog-a"] = MCPServer(
+        server_id="catalog-a", name="catalog-a", url="https://catalog-a.test/mcp", transport=MCPTransport.http
+    )
+    snapshots: Final = manager.catalog
+
+    async with snapshots.operation() as snapshot:
+        copied_server: Final = weakref.ref(snapshot.servers["catalog-a"])
+        session_context: Final = contextvars.copy_context()
+        assert session_context.run(snapshots.current) is snapshot
+
+    del snapshot
+    gc.collect()
+    assert session_context.run(snapshots.current) is None
+    assert copied_server() is None
+    assert set(await snapshots.list()) == {"catalog-a"}
 
 
 @pytest.mark.asyncio
@@ -434,15 +463,19 @@ async def test_listing_continues_on_another_replica_and_cursor_is_reusable(monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "logged"),
     [
-        {"caller_scope": "other-caller"},
-        {"snapshot": "new-registry-generation"},
-        {"servers": ("b",)},
-        {"now": 1000},
+        ({"caller_scope": "other-caller"}, ("failed checks: caller_scope;", "caller_scope caller-a -> other-ca")),
+        ({"snapshot": "new-registry-generation"}, ("failed checks: snapshot;", "snapshot registry -> new-regi")),
+        ({"servers": ("b", "c")}, ("failed checks: server_ids;", "server_ids removed ['a'] added ['c']")),
+        ({"now": 1000}, ("failed checks: expired",)),
+        (
+            {"caller_scope": "other-caller", "snapshot": "new-registry-generation", "servers": ("b",)},
+            ("failed checks: caller_scope, snapshot, server_ids;", "server_ids removed ['a'] added []"),
+        ),
     ],
 )
-async def test_continuation_rejects_changed_binding_before_upstream_dispatch(monkeypatch, changes):
+async def test_continuation_rejects_changed_binding_before_upstream_dispatch(monkeypatch, caplog, changes, logged):
     monkeypatch.setenv("LITELLM_SALT_KEY", "shared-test-key")
 
     async def first_page(server_id: str, cursor: str | None) -> ListToolsResult:
@@ -452,8 +485,15 @@ async def test_continuation_rejects_changed_binding_before_upstream_dispatch(mon
         pytest.fail("Rejected continuation must not contact upstream")
 
     first = await listing(first_page)
-    with pytest.raises(MCPError, match=r"fresh listing|expired"):
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="LiteLLM"), pytest.raises(MCPError, match=r"fresh listing|expired"):
         await listing(forbidden_dispatch, first.next_cursor, **changes)
+    (rejection,) = (record.getMessage() for record in caplog.records if "cursor rejected" in record.getMessage())
+    assert socket.gethostname() in rejection
+    assert "tools/list" in rejection
+    assert all(part in rejection for part in logged)
+    assert first.next_cursor not in rejection
+    assert not any(full in rejection for full in ("caller-and-scope", "registry-generation", "other-caller"))
 
 
 @pytest.mark.asyncio

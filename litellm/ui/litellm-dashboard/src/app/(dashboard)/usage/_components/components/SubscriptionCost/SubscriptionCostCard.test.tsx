@@ -71,19 +71,42 @@ describe("SubscriptionCostCard", () => {
     expect(screen.queryByText("Subscription fixed costs")).not.toBeInTheDocument();
   });
 
-  it("calls out an untracked fixed cost and offers to set the fee only to an editor", () => {
-    const { onSetFee, unmount } = renderCard([account()]);
+  it("shows an editor one line per signed-in account with no fee, in place of the card", () => {
+    const second = account({ account_id: "acct_456" });
+    const { onSetFee } = renderCard([account(), second, account({ account_id: null })]);
+
+    expect(screen.queryByText("Subscription fixed costs")).not.toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+      "No monthly fee is set for chatgpt subscription account acct_123, so its fixed cost is not trackedSet monthly fee",
+      "No monthly fee is set for chatgpt subscription account acct_456, so its fixed cost is not trackedSet monthly fee",
+    ]);
+    fireEvent.click(screen.getAllByRole("button", { name: "Set monthly fee" })[1]);
+    expect(onSetFee).toHaveBeenCalledWith(second);
+  });
+
+  it("renders nothing when no fee is set and the viewer cannot set one", () => {
+    const { container } = renderCard([account()], { canEdit: false });
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("renders nothing for an editor when the only account is not signed in", () => {
+    const { container } = renderCard([account({ account_id: null })]);
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("keeps an account with no fee in the card once another account has one", () => {
+    const tracked = account({ account_id: "acct_456", fee: fee({ account_id: "acct_456" }), fixed_cost: 0 });
+    const { onSetFee, unmount } = renderCard([account(), tracked]);
+    expect(screen.getByText("Subscription fixed costs")).toBeInTheDocument();
     expect(screen.getByText("Fixed cost not tracked")).toBeInTheDocument();
-    expect(screen.getByText("gpt-5.6-terra, gpt-5.6-sol")).toBeInTheDocument();
-    expect(screen.getByText("None in range")).toBeInTheDocument();
-    expect(screen.getByTestId("fixed-cost-total")).toHaveTextContent("Fixed cost in range: none");
     fireEvent.click(screen.getByRole("button", { name: "Set monthly fee" }));
     expect(onSetFee).toHaveBeenCalledWith(account());
     unmount();
 
-    renderCard([account()], { canEdit: false });
+    renderCard([account(), tracked], { canEdit: false });
     expect(screen.getByText("Fixed cost not tracked")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Set monthly fee" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
   it("shows a configured fee once for two deployments sharing the account and the fixed cost in range", () => {
@@ -145,7 +168,8 @@ describe("SubscriptionCostCard", () => {
   });
 
   it("explains an unresolved account and offers no action for it", () => {
-    renderCard([account({ account_id: null })]);
+    const tracked = account({ account_id: "acct_456", fee: fee({ account_id: "acct_456" }), fixed_cost: 0 });
+    renderCard([account({ account_id: null }), tracked], { canEdit: false });
     expect(screen.getByText("Account not signed in on the proxy")).toBeInTheDocument();
     expect(screen.getByText("Fixed cost not tracked")).toBeInTheDocument();
     expect(screen.queryByRole("button")).not.toBeInTheDocument();

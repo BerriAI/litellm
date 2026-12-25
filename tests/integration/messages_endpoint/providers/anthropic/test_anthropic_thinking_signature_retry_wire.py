@@ -40,8 +40,8 @@ def _history_with_foreign_signed_thinking(identity: str) -> tuple[dict[str, obje
     )
 
 
-@pytest.mark.covers("providers.anthropic_messages.missing_thinking_signature_400_retries_without_thinking_blocks")
-def test_invalid_thinking_signature_400_retries_once_without_thinking_blocks_and_returns_200(
+@pytest.mark.covers("providers.anthropic_messages.invalid_thinking_signature_400_retries_without_the_rejected_block")
+def test_invalid_thinking_signature_400_retries_once_without_the_rejected_block_and_keeps_thinking(
     gateway: Gateway,
 ) -> None:
     identity: Final = "thinking-signature-" + uuid.uuid4().hex
@@ -62,7 +62,7 @@ def test_invalid_thinking_signature_400_retries_once_without_thinking_blocks_and
             assert body["thinking"] == {"type": "enabled", "budget_tokens": 1024}, body
             return Reply(status=400, body=SIGNATURE_ERROR)
         assert body["messages"] == [*history[:3], tool_use_only_turn, history[4]], body
-        assert "thinking" not in body, body
+        assert body["thinking"] == {"type": "enabled", "budget_tokens": 1024}, body
         return Reply(
             body=json.dumps(
                 {
