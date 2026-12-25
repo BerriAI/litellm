@@ -1091,10 +1091,11 @@ def test_a_fork_is_ended_when_the_provider_reports_a_delegation_the_caller_may_n
         response: Final = client_for(caller).post(f"/v1/live/sessions/{token}/fork", json=_FORK_BODY)
 
     assert (response.status_code == 201) is forked, response.text
+    assert forked or "This session delegates to gpt-delegated" in response.text
     assert connector.urls == ["wss://api.openai.com/v1/live/sessions/live_forked/attach"]
     assert (connector.upstream.sent == ['{"type": "session.close"}']) is not forked
     assert not hangup.called
-    assert (started_sidebands == []) is not forked
+    assert started_sidebands == [_LiveSession(session_id="live_forked", model="live-group", deployment_id="deployment-1")]
 
 
 def test_a_fork_whose_session_the_proxy_cannot_read_is_ended(
@@ -1110,7 +1111,7 @@ def test_a_fork_whose_session_the_proxy_cannot_read_is_ended(
 
     assert response.status_code == 503, response.text
     assert hangup.called
-    assert started_sidebands == []
+    assert started_sidebands == [_LiveSession(session_id="live_forked", model="live-group", deployment_id="deployment-1")]
 
 
 def test_a_socket_fork_never_passes_on_a_delegation_the_caller_may_not_use(

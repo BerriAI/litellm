@@ -306,7 +306,8 @@ async def _refuse_a_fork_beyond_its_delegation(
 ) -> None:
     """A fork keeps whatever its source delegated, including a later `session.update`, and a fork's own partial
     delegation merges into it. Only the provider knows the result, so the proxy reads it from a sideband on the fork
-    and ends there a fork the caller may not run, before anything bills it."""
+    and ends there a fork the caller may not run. Its billing sideband is already on, so the caller pays for the
+    provider's charge for it."""
     try:
         async with realtime_main.openai_live_sessions.attach_socket(deployment.upstream, forked_id) as sideband:
             started: Final = _started_session(await asyncio.wait_for(sideband.recv(), _FORK_READ_SECONDS))
@@ -647,7 +648,6 @@ async def fork_live_session(
     if created_parts is None:
         return _provider_answer(answer, body)
     created, created_session, forked_id = created_parts
-    await _refuse_a_fork_beyond_its_delegation(target.deployment, forked_id, user_api_key_dict)
     forked: Final = _LiveSession(
         session_id=forked_id, model=target.session.model, deployment_id=target.session.deployment_id
     )
@@ -662,6 +662,7 @@ async def fork_live_session(
     )
     if refusal is not None:
         return refusal
+    await _refuse_a_fork_beyond_its_delegation(target.deployment, forked_id, user_api_key_dict)
     return _tokenized_answer(answer, created, created_session, forked, user_api_key_dict, stored=stored)
 
 

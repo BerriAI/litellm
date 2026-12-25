@@ -1,5 +1,6 @@
 """Access and budget checks for what a GPT-Live session delegates to, and the provider names of its models."""
 
+import asyncio
 import functools
 import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -176,14 +177,22 @@ def _proxy_names_of(provider_model: str, provider: str, team_id: str | None) -> 
 
 
 async def _authorize_reported_model(provider_model: str, provider: str, caller: UserAPIKeyAuth) -> None:
-    candidates: Final = _proxy_names_of(provider_model, provider, caller.team_id)
+    candidates: Final = await asyncio.to_thread(_proxy_names_of, provider_model, provider, caller.team_id)
     for candidate in candidates:
         try:
             await _authorize_delegated_model(candidate, caller)
         except (ProxyException, HTTPException):
             continue
         return
-    await _authorize_delegated_model(candidates[0], caller)
+    raise ProxyException(
+        message=(
+            f"This session delegates to {provider_model}, which this key may not use under any model the proxy "
+            f"routes there ({', '.join(candidates)})"
+        ),
+        type=ProxyErrorTypes.key_model_access_denied,
+        param="session.delegation",
+        code=403,
+    )
 
 
 async def authorize_reported_delegation(session: object, provider: str | None, caller: UserAPIKeyAuth) -> None:
