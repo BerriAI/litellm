@@ -62,14 +62,6 @@ class BaseLLM:
 
         return _client_session
 
-    def create_aclient_session(self):
-        if litellm.aclient_session:
-            _aclient_session = litellm.aclient_session
-        else:
-            _aclient_session = httpx.AsyncClient()
-
-        return _aclient_session
-
     def __exit__(self):
         if hasattr(self, "_client_session") and self._client_session is not None:
             self._client_session.close()

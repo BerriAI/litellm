@@ -433,6 +433,72 @@ def test_retry_without_a_found_model_keeps_the_display_of_the_adaptive_thinking_
     assert bedrock.statuses() == (400, 200, 200)
 
 
+@pytest.mark.parametrize("drop_params", [False, True], ids=["drop_params_off", "drop_params_on"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"budget_tokens": 2048}, id="budget_tokens"),
+        pytest.param({"cadence": "fast"}, id="unknown_key"),
+        pytest.param({"effort": "high"}, id="effort"),
+        pytest.param({"display": "verbose"}, id="invalid_display"),
+        pytest.param({"block_binding": "error"}, id="malformed_block_binding"),
+    ],
+)
+def test_retry_without_a_found_model_sends_only_the_type_and_a_valid_display_of_the_callers_adaptive_thinking(
+    router: respx.MockRouter, extra: Mapping[str, object], drop_params: bool
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+
+    answer: Final = _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        {"thinking": {"type": "adaptive", "display": "summarized", **extra}, "drop_params": drop_params},
+    )
+
+    _, retry = bedrock.bodies()
+    expected_display: Final = {} if "display" in extra else {"display": "summarized"}
+    assert _model_fields(retry) == {"thinking": {"type": "adaptive", **expected_display}}
+    assert (answer, bedrock.statuses()) == ("hi", (400, 200))
+
+
+@pytest.mark.parametrize("behavior", ["error", "drop_block"])
+def test_retry_without_a_found_model_keeps_the_callers_adaptive_block_binding(
+    router: respx.MockRouter, behavior: str
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+    thinking: Final = {
+        "type": "adaptive",
+        "display": "summarized",
+        "block_binding": {"prefix_mismatch_behavior": behavior},
+    }
+
+    _complete(f"bedrock/converse/{HAIKU_PROFILE_ARN}", {"thinking": thinking})
+
+    _, retry = bedrock.bodies()
+    assert _thinking_of(retry) == thinking
+
+
+@pytest.mark.parametrize(
+    "params",
+    [pytest.param({}, id="lookup_denied"), pytest.param(RUNTIME_ENDPOINT, id="lookup_skipped")],
+)
+def test_retry_without_a_found_model_drops_the_display_named_in_additional_drop_params(
+    router: respx.MockRouter, params: Mapping[str, object]
+) -> None:
+    bedrock: Final = _bedrock(router, _deny)
+
+    _complete(
+        f"bedrock/converse/{HAIKU_PROFILE_ARN}",
+        {
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "additional_drop_params": ["thinking.display"],
+            **params,
+        },
+    )
+
+    _, retry = bedrock.bodies()
+    assert _model_fields(retry) == {"thinking": {"type": "adaptive"}}
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_streamed_json_schema_retry_waits_only_the_stream_timeout(router: respx.MockRouter, asynchronous: bool) -> None:
     bedrock: Final = _bedrock(router, _deny)

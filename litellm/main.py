@@ -6955,14 +6955,14 @@ def embedding(
                 aembedding=aembedding,
             )
         elif custom_llm_provider == "nebius":
-            api_key = api_key or litellm.api_key or get_secret_str("NEBIUS_API_KEY")
+            api_key = api_key or litellm.api_key or litellm.NebiusConfig.get_api_key()
             if (
                 no_nebius_key_error := missing_openai_compatible_provider_key_error(
                     custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
                 )
             ) is not None:
                 raise no_nebius_key_error
-            api_base = api_base or litellm.api_base or get_secret_str("NEBIUS_API_BASE") or "api.studio.nebius.ai/v1"
+            api_base = api_base or litellm.api_base or litellm.NebiusConfig.get_api_base()
 
             response = openai_chat_completions.embedding(
                 model=model,
