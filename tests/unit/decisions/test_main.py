@@ -775,38 +775,58 @@ async def test_litellm_proxy_systemone_goes_to_the_proxy_systemone_endpoint_unch
     assert response.answers["sentiment"].confidence == 0.8
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("api", "request_kwargs", "proxy_response"),
-    [
-        (
-            "decisions",
-            {
-                "input": "review",
-                "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
-            },
-            _OPENAI_PREDICATE_RESPONSE,
-        ),
-        ("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE),
-    ],
-    ids=("decisions", "systemone"),
+_HOP_CALLS: Final = (
+    pytest.param(
+        "decisions",
+        {
+            "input": "review",
+            "questions": [{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+        },
+        _OPENAI_PREDICATE_RESPONSE,
+        id="decisions",
+    ),
+    pytest.param("systemone", {"state": "review", "questions": _QUESTIONS}, _RESPONSE, id="systemone"),
 )
-@pytest.mark.parametrize("scope", ("call", "global", "off"))
-async def test_litellm_proxy_calls_pass_on_only_the_callers_own_drop_params(
+_LITELLM_LIVENESS: Final = httpx.Response(200, json="I'm alive!")
+
+
+def _unique_proxy_root() -> str:
+    return f"https://{uuid.uuid4().hex}.proxy.example"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "request_kwargs", "proxy_response"), _HOP_CALLS)
+@pytest.mark.parametrize(
+    ("scope", "liveness", "sent_drop_params", "probes"),
+    [
+        pytest.param("call", httpx.Response(404), True, 0, id="call_to_any_server"),
+        pytest.param("global", _LITELLM_LIVENESS, True, 1, id="global_to_a_litellm_proxy"),
+        pytest.param("global", httpx.Response(404), None, 1, id="global_to_a_server_without_the_route"),
+        pytest.param("global", httpx.Response(200, json={"status": "ok"}), None, 1, id="global_to_another_server"),
+        pytest.param("global", httpx.Response(401), None, 1, id="global_to_a_server_that_refuses_the_probe"),
+        pytest.param("off", _LITELLM_LIVENESS, None, 0, id="off"),
+    ],
+)
+async def test_litellm_proxy_calls_send_drop_params_only_where_the_next_proxy_reads_it(
     api: str,
     request_kwargs: dict[str, object],
     proxy_response: dict[str, object],
     scope: str,
+    liveness: httpx.Response,
+    sent_drop_params: bool | None,
+    probes: int,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", scope == "global")
-    route: Final = respx_mock.post(f"https://proxy.example/v1/{api}").respond(json=proxy_response)
+    root: Final = _unique_proxy_root()
+    probe: Final = respx_mock.get(f"{root}/health/liveliness").mock(return_value=liveness)
+    route: Final = respx_mock.post(f"{root}/v1/{api}").respond(json=proxy_response)
 
     await getattr(litellm, f"a{api}")(
         model="litellm_proxy/gemini/gemini-decision-1",
         safety_identifier="end-user-1",
-        api_base="https://proxy.example/v1",
+        api_base=f"{root}/v1",
         api_key="proxy-key",
         **request_kwargs,
         **({"drop_params": True} if scope == "call" else {}),
@@ -814,7 +834,65 @@ async def test_litellm_proxy_calls_pass_on_only_the_callers_own_drop_params(
 
     sent: Final = json.loads(route.calls.last.request.content)
     assert sent["safety_identifier"] == "end-user-1"
-    assert sent.get("drop_params") is (True if scope == "call" else None)
+    assert sent.get("drop_params") is sent_drop_params
+    assert probe.call_count == probes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("api", "request_kwargs", "proxy_response"), _HOP_CALLS)
+async def test_a_global_drop_params_probes_each_next_proxy_once_with_the_calls_credentials(
+    api: str,
+    request_kwargs: dict[str, object],
+    proxy_response: dict[str, object],
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+    probe: Final = respx_mock.get(f"{root}/health/liveliness").mock(return_value=_LITELLM_LIVENESS)
+    route: Final = respx_mock.post(f"{root}/v1/{api}").respond(json=proxy_response)
+
+    for api_base in (root, f"{root}/v1/"):
+        await getattr(litellm, f"a{api}")(
+            model="litellm_proxy/gemini/gemini-decision-1",
+            api_base=api_base,
+            api_key="proxy-key",
+            **request_kwargs,
+        )
+
+    assert [json.loads(call.request.content)["drop_params"] for call in route.calls] == [True, True]
+    assert probe.call_count == 1
+    assert probe.calls.last.request.headers["authorization"] == "Bearer proxy-key"
+
+
+@pytest.mark.parametrize(
+    "failed_probe",
+    [
+        pytest.param(httpx.ConnectError("refused"), id="connection_refused"),
+        pytest.param(httpx.Response(503, json={"status": "shutting_down"}), id="shutting_down"),
+    ],
+)
+def test_a_next_proxy_that_could_not_answer_the_probe_is_probed_again_on_the_next_call(
+    failed_probe: Exception | httpx.Response,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+    probe: Final = respx_mock.get(f"{root}/health/liveliness").mock(side_effect=[failed_probe, _LITELLM_LIVENESS])
+    route: Final = respx_mock.post(f"{root}/v1/systemone").respond(json=_RESPONSE)
+
+    for _ in range(3):
+        litellm.systemone(
+            model="litellm_proxy/gemini/gemini-decision-1",
+            state="review",
+            questions=_QUESTIONS,
+            api_base=root,
+            api_key="proxy-key",
+        )
+
+    assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [None, True, True]
+    assert probe.call_count == 2
 
 
 @pytest.mark.asyncio

@@ -565,6 +565,20 @@ def _drops_params(kwargs: Mapping[str, object]) -> bool:
     return litellm.drop_params is True or _caller_drops_params(kwargs)
 
 
+def _sends_drop_params(
+    provider_config: BaseDecisionsConfig,
+    model: str,
+    api_base: str,
+    api_key: str | None,
+    headers: Mapping[str, str],
+    kwargs: Mapping[str, object],
+) -> bool:
+    return _caller_drops_params(kwargs) or (
+        litellm.drop_params is True
+        and provider_config.forwards_global_drop_params(model, api_base, api_key, headers, kwargs)
+    )
+
+
 def _request_safety_identifier(
     safety_identifier: object, provider_config: BaseDecisionsConfig, kwargs: Mapping[str, object]
 ) -> str | None:
@@ -1084,7 +1098,9 @@ def prepare_call(
             _ir_request(
                 request,
                 request_safety_identifier,
-                _caller_drops_params(kwargs),
+                _sends_drop_params(
+                    provider_config, canonical_model, resolved_api_base, resolved_api_key, headers, kwargs
+                ),
                 _dropped_request_image_positions(sent_fields, _drops_params(kwargs)),
                 MappingProxyType(
                     {**_sent_provider_fields(kwargs, provider_config.provider_request_fields), **provider_documents}
