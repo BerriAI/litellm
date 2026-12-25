@@ -477,7 +477,7 @@ from litellm.litellm_core_utils.sensitive_data_masker import (
     SensitiveDataMasker,
     mask_sensitive_keys,
 )
-from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact, usage_on_finish_chunk
+from litellm.litellm_core_utils.stream_usage_chunks import is_injected_stream_usage_artifact, mistral_shaped_stream
 from litellm.llms.anthropic.common_utils import system_without_claude_code_billing_header
 from litellm.llms.anthropic.messages.context_management.inference_view import (
     InferenceRequestView,
@@ -12267,8 +12267,11 @@ async def async_data_generator(
         resolve_keepalive_seconds: Final = _make_keepalive_resolver(request_data)
         initial_keepalive_seconds: Final = resolve_keepalive_seconds(response)
         chunk_source: Final = (
-            usage_on_finish_chunk(stream_iterator)
-            if not strip_stream_usage and _sent_by_mistral_sdk(request)
+            mistral_shaped_stream(
+                stream_iterator,
+                adds_unrequested_usage=response_model_settings.get("always_include_stream_usage") is not False,
+            )
+            if _sent_by_mistral_sdk(request)
             else stream_iterator
         )
         stream_source = (

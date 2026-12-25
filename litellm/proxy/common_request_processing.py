@@ -121,7 +121,6 @@ from litellm.litellm_core_utils.core_helpers import (
     http_error_status,
     independent_snapshot,
     is_expected_client_error,
-    is_mistral_sdk_user_agent,
     map_finish_reason,
     process_response_headers,
     proxy_request_headers,
@@ -1189,25 +1188,17 @@ _STREAM_USAGE_FLAGS: Final = ("_litellm_strip_stream_usage", STREAM_USAGE_INJECT
 _STREAM_USAGE_TRACKED_ROUTES: Final = frozenset({"acompletion", "atext_completion"})
 
 
-def _chat_without_stream_options(data: Mapping[str, object], route_type: str) -> bool:
-    return route_type == CallTypes.acompletion.value and "stream_options" not in data
-
-
 def stream_usage_tracking_updates(
     data: Mapping[str, object],
     general_settings: Mapping[str, object],
     route_type: str,
     supports_stream_options: Callable[[], bool],
-    *,
-    client_expects_usage_unasked: bool = False,
 ) -> Mapping[str, object]:
     scrub: Final = {flag: False for flag in _STREAM_USAGE_FLAGS if flag in data}
     if data.get("stream", False) is not True:
         return scrub
     always_include: Final = general_settings.get("always_include_stream_usage")
     stream_options: Final = data.get("stream_options")
-    if client_expects_usage_unasked and always_include is not False and _chat_without_stream_options(data, route_type):
-        return {**scrub, "stream_options": {"include_usage": True}, STREAM_USAGE_INJECTED_FIELD: True}
     if always_include is True:
         if "stream_options" not in data:
             return {**scrub, "stream_options": {"include_usage": True}, STREAM_USAGE_INJECTED_FIELD: True}
@@ -4162,7 +4153,6 @@ class ProxyBaseLLMRequestProcessing:
                     llm_router=llm_router,
                     team_id=user_api_key_dict.team_id,
                 ),
-                client_expects_usage_unasked=is_mistral_sdk_user_agent(request.headers.get("user-agent", "")),
             )
         )
         ### CALL HOOKS ### - modify/reject incoming data before calling the model

@@ -16,7 +16,7 @@ import pytest
 
 from litellm.proxy import common_request_processing, proxy_server
 
-from .conftest import MISTRAL_STREAM_USAGE, normalize  # type: ignore[import-not-found]
+from .conftest import MISTRAL_STREAM_USAGE, normalize
 
 HAPPY_RESPONSE = {
     "id": "chatcmpl-test",
@@ -177,21 +177,23 @@ def test_a_mistral_sdk_client_gets_usage_on_the_finish_chunk_without_asking_for_
     assert _usage_by_finish_reason(chunks) == usage
     assert all(chunk["choices"] for chunk in chunks)
     assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    assert ("prompt_filter_results" in chunks[0]) == (model == "gpt-5.4-mini")
 
 
-def test_a_mistral_sdk_client_turning_usage_off_still_has_the_provider_count_it(
-    client, auth_as, mistral_and_azure_streams
+@pytest.mark.parametrize(
+    "stream_options",
+    [None, {"include_usage": False}, {"include_usage": True}],
+    ids=["no-stream-options", "usage-off", "usage-on"],
+)
+def test_a_mistral_sdk_user_agent_sends_the_provider_the_request_any_client_sends(
+    client, auth_as, mistral_and_azure_streams, stream_options
 ):
-    chunks = _streamed_chunks(
-        client,
-        auth_as,
-        "gpt-5.4-mini",
-        "mistral-client-python/3.5.0",
-        stream_options={"include_usage": False},
-    )
+    request = {} if stream_options is None else {"stream_options": stream_options}
+    for user_agent in ("OpenAI/Python 2.8.1", "mistral-client-python/3.5.0"):
+        _streamed_chunks(client, auth_as, "gpt-5.4-mini", user_agent, **request)
 
-    assert _usage_by_finish_reason(chunks) == []
-    assert [request["stream_options"] for request in mistral_and_azure_streams] == [{"include_usage": True}]
+    openai_request, mistral_request = mistral_and_azure_streams
+    assert mistral_request == openai_request
 
 
 @pytest.mark.parametrize("path", _CHAT_PATHS)

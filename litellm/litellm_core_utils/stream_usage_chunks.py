@@ -1,11 +1,15 @@
 from collections.abc import AsyncIterator, Iterable, Mapping
 from typing import Final
 
+from pydantic import TypeAdapter
+
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS
-from litellm.litellm_core_utils.hidden_params import stored_attribute
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, stored_attribute
 from litellm.types.utils import ModelResponseStream, StreamingChoices
 
 _USAGE_FIELDS: Final = ("usage", STREAM_USAGE_METRICS_FIELD)
+_CHUNK_ENVELOPE: Final = frozenset({"id", "created", "model", "object", "choices", *_USAGE_FIELDS})
+_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 
 def is_empty_streaming_choice(choice: StreamingChoices) -> bool:
@@ -38,32 +42,58 @@ def is_injected_stream_usage_artifact(chunk: object) -> bool:
     return all(is_empty_streaming_choice(choice) for choice in chunk.choices or [])
 
 
-def _finishes_a_choice(chunk: object) -> bool:
-    return isinstance(chunk, ModelResponseStream) and any(choice.finish_reason is not None for choice in chunk.choices)
+def _finishes_a_choice(chunk: ModelResponseStream) -> bool:
+    return any(choice.finish_reason is not None for choice in chunk.choices)
+
+
+def _carries_no_choice(chunk: ModelResponseStream) -> bool:
+    return not chunk.choices or is_injected_stream_usage_artifact(chunk)
 
 
 def _usage_of(chunk: ModelResponseStream) -> Mapping[str, object]:
     return {field: value for field in _USAGE_FIELDS if (value := stored_attribute(chunk, field)) is not None}
 
 
-async def usage_on_finish_chunk(stream: AsyncIterator[object]) -> AsyncIterator[object]:
-    """Streams chat chunks the way Mistral's API does: every chunk carries a choice, and the usage rides the finish
-    chunk instead of a chunk of its own"""
-    finish_chunk: ModelResponseStream | None = None  # rebind-ok: the finish chunk waits for the usage behind it
+def _fields_beside_the_choices(chunk: ModelResponseStream) -> Mapping[str, object]:
+    extras: Final = _FIELDS.validate_python(chunk.model_extra or {})
+    provider_fields: Final = chunk.provider_specific_fields
+    return {
+        **{key: value for key, value in extras.items() if key not in _CHUNK_ENVELOPE and value is not None},
+        **({} if provider_fields is None else {"provider_specific_fields": provider_fields}),
+    }
+
+
+def _with_fields(chunk: ModelResponseStream, fields: Mapping[str, object]) -> ModelResponseStream:
+    missing: Final = {key: value for key, value in fields.items() if stored_attribute(chunk, key) is None}
+    return chunk.model_copy(update=missing) if missing else chunk
+
+
+def _reported_usage(chunk: ModelResponseStream) -> Mapping[str, object]:
+    usage: Final = (get_hidden_params(chunk) or {}).get("usage")
+    return {} if usage is None else {"usage": usage}
+
+
+async def mistral_shaped_stream(stream: AsyncIterator[object], adds_unrequested_usage: bool) -> AsyncIterator[object]:
+    carried: Mapping[str, object] = {}  # rebind-ok: fields a choiceless chunk leaves for the next chunk with a choice
+    usage: Mapping[str, object] = {}  # rebind-ok: the usage the stream has reported so far
+    last_chunk: ModelResponseStream | None = None  # rebind-ok: held from the first finish on, to take the usage
     async for chunk in stream:
-        if isinstance(chunk, ModelResponseStream) and is_injected_stream_usage_artifact(chunk):
-            if (usage := _usage_of(chunk)) and finish_chunk is not None:
-                yield finish_chunk.model_copy(update=usage)
-                finish_chunk = None
-            elif usage:
-                yield chunk
+        if not isinstance(chunk, ModelResponseStream):
+            yield chunk
             continue
-        if finish_chunk is not None:
-            yield finish_chunk
-            finish_chunk = None
-        if isinstance(chunk, ModelResponseStream) and _finishes_a_choice(chunk):
-            finish_chunk = chunk
+        if _carries_no_choice(chunk):
+            usage = {**usage, **_usage_of(chunk)}
+            carried = {**carried, **_fields_beside_the_choices(chunk)}
             continue
-        yield chunk
-    if finish_chunk is not None:
-        yield finish_chunk
+        if last_chunk is not None:
+            yield last_chunk
+            last_chunk = _with_fields(chunk, carried)
+        elif _finishes_a_choice(chunk):
+            last_chunk = _with_fields(chunk, carried)
+        else:
+            yield _with_fields(chunk, carried)
+        carried = {}
+    if last_chunk is None:
+        return
+    final_usage: Final = usage or (_reported_usage(last_chunk) if adds_unrequested_usage else {})
+    yield _with_fields(last_chunk, final_usage)
