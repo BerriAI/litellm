@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, ParamSpec, TypeAlias, TypeVar
 
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
@@ -20,6 +20,7 @@ from litellm.litellm_core_utils.asyncify import run_async_function
 from litellm.litellm_core_utils.clientside_credential_handler import UPSTREAM_BOUND_PARAMS
 from litellm.litellm_core_utils.core_helpers import (
     filter_internal_params,
+    prompt_management_callback_names,
     safe_deep_copy,
 )
 from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD
@@ -104,12 +105,15 @@ class _FallbackAttempt:
 class _FallbackPlan:
     original_model: str
     base_kwargs: Mapping[str, object]
-    fallbacks: FallbackChain
+    nested_fallbacks: FallbackChain | None
+    top_level_fallbacks: object
     logging_obj: object
 
 
 def routes_through_a_prompt_manager(model: str | None) -> bool:
-    return model is not None and model.split("/", 1)[0] in litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the prompt manager lookup reads this same list
+    return model is not None and model.split("/", 1)[0] in prompt_management_callback_names(
+        litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage]  # the prompt manager lookup reads this same list
+    )
 
 
 def _provider_of(model: str, custom_llm_provider: object) -> str | None:
@@ -172,25 +176,54 @@ def _fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object])
 def _fallback_plan(runner_kwargs: Mapping[str, object]) -> _FallbackPlan:
     nested_kwargs: Final = _REQUEST_KWARGS.validate_python(runner_kwargs.get("kwargs") or {})
     merged: Final = {**runner_kwargs, **nested_kwargs}
+    nested_fallbacks: Final = nested_kwargs.get("fallbacks")
     return _FallbackPlan(
         original_model=str(runner_kwargs["model"]),
         base_kwargs={
             **{key: value for key, value in merged.items() if key not in _RUNNER_PARAMS},
             "litellm_call_id": merged.get("litellm_call_id") or str(uuid.uuid4()),
         },
-        fallbacks=_FALLBACK_CHAIN.validate_python(nested_kwargs.get("fallbacks") or ()),
+        nested_fallbacks=None if nested_fallbacks is None else _FALLBACK_CHAIN.validate_python(nested_fallbacks or ()),
+        top_level_fallbacks=runner_kwargs.get("fallbacks"),
         logging_obj=merged.get("litellm_logging_obj"),
     )
-
-
-def _fallback_attempts(plan: _FallbackPlan) -> Iterator[_FallbackAttempt]:
-    return (_fallback_attempt(plan, fallback) for fallback in plan.fallbacks)
 
 
 def _all_attempts_failed(last_error: Exception) -> Exception:
     return Exception(
         f"{last_error}. All fallback attempts failed. Enable verbose logging with `litellm.set_verbose=True` for details."
     )
+
+
+def _top_level_fallbacks(plan: _FallbackPlan) -> FallbackChain:
+    try:
+        return _FALLBACK_CHAIN.validate_python(plan.top_level_fallbacks or ())
+    except ValidationError as malformed_fallbacks:
+        verbose_logger.warning(
+            "Ignoring malformed top-level fallbacks: %s",
+            malformed_fallbacks.errors(include_input=False, include_url=False, include_context=False),
+        )
+        return ()
+
+
+def _fallback_attempts(plan: _FallbackPlan) -> Iterator[_FallbackAttempt]:
+    fallbacks: Final = _top_level_fallbacks(plan) if plan.nested_fallbacks is None else plan.nested_fallbacks
+    return (_fallback_attempt(plan, fallback) for fallback in fallbacks)
+
+
+async def _fallback_response(plan: _FallbackPlan, attempt: _FallbackAttempt) -> object:
+    from litellm.litellm_core_utils.litellm_logging import Logging
+
+    logging_obj: Final = plan.logging_obj
+    if not isinstance(logging_obj, Logging):
+        return await litellm.acompletion(**attempt.kwargs)
+    if attempt.model == plan.original_model:
+        logging_obj.resume_billing_as_a2a_agent()
+        return await litellm.acompletion(**attempt.kwargs)
+    logging_obj.stop_billing_as_a2a_agent()
+    response: Final = await litellm.acompletion(**attempt.kwargs)
+    logging_obj.stop_attributing_to_a2a_agent()
+    return response
 
 
 async def async_completion_with_fallbacks(**kwargs: object) -> object:
@@ -206,7 +239,7 @@ async def async_completion_with_fallbacks(**kwargs: object) -> object:
         for attempted_fallbacks, attempt in enumerate(_fallback_attempts(plan), start=1):
             try:
                 return add_fallback_headers_to_response(
-                    response=await litellm.acompletion(**attempt.kwargs), attempted_fallbacks=attempted_fallbacks
+                    response=await _fallback_response(plan, attempt), attempted_fallbacks=attempted_fallbacks
                 )
             except Exception as fallback_error:  # noqa: BLE001  # any failed attempt moves on to the next fallback
                 verbose_logger.exception("Fallback attempt failed for model %s: %s", attempt.model, fallback_error)

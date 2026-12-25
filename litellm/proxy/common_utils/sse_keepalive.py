@@ -1,7 +1,7 @@
 import asyncio
 import contextlib
 import math
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from typing import Final, TypeVar
 
 import anyio
@@ -43,10 +43,20 @@ def keepalive_ping_has_fired(elapsed_seconds: float, ping_interval_seconds: floa
     return interval is not None and elapsed_seconds >= interval
 
 
+def _never_holds_the_first_ping() -> bool:
+    return False
+
+
+def _reraise_every_failure(_failure: BaseException) -> None:
+    return None
+
+
 def wrap_sse_stream_with_keepalive_pings(
     stream: AsyncGenerator[str, None],
     ping_interval_seconds: float | str | None,
     ping_chunk: str = ANTHROPIC_PING_SSE_CHUNK,
+    error_frame_after_start: Callable[[BaseException], str | None] = _reraise_every_failure,
+    holds_first_ping: Callable[[], bool] = _never_holds_the_first_ping,
 ) -> AsyncGenerator[str, None]:
     """Fill idle gaps in an SSE stream, including the one before its first chunk.
 
@@ -54,19 +64,37 @@ def wrap_sse_stream_with_keepalive_pings(
     own ``ping`` event because that is the protocol the first caller speaks; a
     stream carrying anything else wants ``SSE_COMMENT_PING``, which is a comment
     every conformant SSE client discards rather than a frame it has to understand.
+
+    A ping ahead of the first chunk sends the response headers. ``holds_first_ping``
+    keeps it back while the headers would still describe an attempt that failed.
     """
     interval: Final = coerce_keepalive_interval(ping_interval_seconds)
     if interval is None:
         return stream
-    return _keepalive_ping_stream(stream=stream, ping_interval_seconds=interval, ping_chunk=ping_chunk)
+    return _keepalive_ping_stream(
+        stream=stream,
+        ping_interval_seconds=interval,
+        ping_chunk=ping_chunk,
+        error_frame_after_start=error_frame_after_start,
+        holds_first_ping=holds_first_ping,
+    )
+
+
+def _mark_failure_read(pending: asyncio.Future[_ChunkT]) -> None:
+    """Read a settled read's failure without raising it, so asyncio does not report it as never retrieved."""
+    if pending.done() and not pending.cancelled():
+        pending.exception()
 
 
 async def _keepalive_ping_stream(
     stream: AsyncGenerator[_ChunkT, None],
     ping_interval_seconds: float,
     ping_chunk: _ChunkT,
+    error_frame_after_start: Callable[[BaseException], _ChunkT | None],
+    holds_first_ping: Callable[[], bool],
 ) -> AsyncGenerator[_ChunkT, None]:
     pending = asyncio.ensure_future(stream.__anext__())
+    started = False  # rebind-ok: flips once the first frame has sent the response status
     # The tail of the chunks relayed so far, long enough to hold any delimiter.
     # Seeded as a delimiter because a stream starts at a frame boundary, and kept
     # across chunks because a delimiter can be split between two chunks. A ping
@@ -75,28 +103,47 @@ async def _keepalive_ping_stream(
     recent_tail = SSE_STREAM_START_TAIL  # rebind-ok: rolling window over the relayed chunks
     try:
         while True:
-            await asyncio.wait((pending,), timeout=ping_interval_seconds)
+            await asyncio.wait({pending}, timeout=ping_interval_seconds)
             if not pending.done():
+                if not started and holds_first_ping():
+                    continue
                 if ends_sse_frame(recent_tail):
+                    started = True
                     yield ping_chunk
                 continue
-            try:
-                chunk: _ChunkT = pending.result()
-            except StopAsyncIteration:
+            if isinstance(failure := pending.exception(), StopAsyncIteration):
                 return
-            recent_tail = advance_sse_tail(recent_tail, chunk)
+            if failure is not None:
+                if not started or (late_frame := error_frame_after_start(failure)) is None:
+                    raise failure
+                yield late_frame
+                return
+            started = True
+            recent_tail = advance_sse_tail(recent_tail, chunk := pending.result())
             yield chunk
             pending = asyncio.ensure_future(stream.__anext__())
     finally:
         pending.cancel()
         with anyio.CancelScope(shield=True):
             with contextlib.suppress(BaseException):
-                await pending
+                await asyncio.wait({pending})
+            _mark_failure_read(pending)
             await stream.aclose()
 
 
 def is_sse_content_type(content_type: str | None) -> bool:
     return content_type is not None and content_type.split(";", 1)[0].strip().lower() == _SSE_MEDIA_TYPE
+
+
+def _delimiter_end(buffer: bytes | bytearray, start: int, delimiter: bytes, floor: int) -> int:
+    index: Final = buffer.rfind(delimiter, start)
+    return floor if index < 0 else index + len(delimiter)
+
+
+def last_sse_frame_end(buffer: bytes | bytearray, floor: int, appended: int) -> int:
+    """End of the last frame terminator past ``floor`` that a read of ``appended`` bytes completed, else ``floor``."""
+    start: Final = max(floor, len(buffer) - appended - _SSE_DELIMITER_LOOKBACK + 1)
+    return max(_delimiter_end(buffer, start, delimiter, floor) for delimiter in _SSE_FRAME_DELIMITERS)
 
 
 def split_complete_sse_frames(pending: bytes) -> tuple[bytes, bytes]:
@@ -126,7 +173,13 @@ def wrap_passthrough_sse_bytes_with_keepalive_pings(
     interval: Final = coerce_keepalive_interval(ping_interval_seconds)
     if interval is None or not is_sse_content_type(upstream_headers.get("content-type")):
         return stream
-    return _keepalive_ping_stream(stream=stream, ping_interval_seconds=interval, ping_chunk=SSE_COMMENT_PING_BYTES)
+    return _keepalive_ping_stream(
+        stream=stream,
+        ping_interval_seconds=interval,
+        ping_chunk=SSE_COMMENT_PING_BYTES,
+        error_frame_after_start=_reraise_every_failure,
+        holds_first_ping=_never_holds_the_first_ping,
+    )
 
 
 def advance_sse_tail(recent_tail: bytes, chunk: object) -> bytes:

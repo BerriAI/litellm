@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 import litellm
-from litellm.cost_calculator import get_response_cost_from_hidden_params
+from litellm.cost.entry import get_response_cost_from_hidden_params
 from litellm.llms.edenai.responses.transformation import EdenAIResponsesAPIConfig
 from litellm.types.llms.openai import ResponsesAPIResponse, ResponsesAPIStreamEvents
 from litellm.types.router import GenericLiteLLMParams

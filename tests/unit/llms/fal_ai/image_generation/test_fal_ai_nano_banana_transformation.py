@@ -2,13 +2,12 @@ import os
 
 import pytest
 
-
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
 import litellm
 
 litellm.model_cost = litellm.get_model_cost_map(url="")
-from litellm.llms.fal_ai.cost_calculator import cost_calculator
+from litellm.cost.image.providers.fal_ai import cost_calculator
 from litellm.llms.fal_ai.image_generation import (
     FalAIImagen4Config,
     FalAINanoBananaConfig,

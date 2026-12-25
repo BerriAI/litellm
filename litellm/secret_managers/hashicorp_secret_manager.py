@@ -1,5 +1,5 @@
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, Protocol
 
@@ -15,6 +15,8 @@ from litellm.llms.custom_httpx.http_handler import (
     get_httpx_client,
     httpxSpecialProvider,
 )
+from litellm.secret_managers.cache_write_guard import CacheWriteGuard
+from litellm.secret_managers.main import configured_key_management_settings
 from litellm.types.secret_managers.main import KeyManagementSystem
 
 from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name
@@ -105,6 +107,7 @@ class HashicorpSecretManager(BaseSecretManager):
         self.vault_mount_name = os.getenv("HCP_VAULT_MOUNT_NAME", "secret")
         # Optional path prefix for secrets (e.g., "myapp" -> secret/data/myapp/{secret_name})
         self.vault_path_prefix = os.getenv("HCP_VAULT_PATH_PREFIX", None)
+        self.vault_data_key = self._sanitize_plain_value(os.getenv("HCP_VAULT_DATA_KEY")) or "key"
 
         # Optional config for TLS cert auth
         self.tls_cert_path = os.getenv("HCP_VAULT_CLIENT_CERT", "")
@@ -128,6 +131,7 @@ class HashicorpSecretManager(BaseSecretManager):
         _refresh_interval = os.environ.get("HCP_VAULT_REFRESH_INTERVAL", SECRET_MANAGER_REFRESH_INTERVAL)
         _refresh_interval = int(_refresh_interval) if _refresh_interval else SECRET_MANAGER_REFRESH_INTERVAL
         self.cache = InMemoryCache(default_ttl=_refresh_interval)  # store in memory for 1 day
+        self._cache_guard: Final = CacheWriteGuard()
 
     def _verify_required_credentials_exist(self) -> None:
         """
@@ -269,7 +273,7 @@ class HashicorpSecretManager(BaseSecretManager):
         except Exception as e:
             raise RuntimeError(f"Could not authenticate to Vault via TLS cert: {e}")
 
-    def _get_tls_cert_auth_body(self) -> dict:
+    def _get_tls_cert_auth_body(self) -> dict[str, object]:
         return {"name": self.vault_cert_role}
 
     @property
@@ -342,7 +346,7 @@ class HashicorpSecretManager(BaseSecretManager):
         sanitized_value = sanitized_value.strip("/")
         return sanitized_value or None
 
-    def _extract_secret_manager_settings(self, optional_params: dict | None) -> dict[str, object]:
+    def _extract_secret_manager_settings(self, optional_params: Mapping[str, object] | None) -> dict[str, object]:
         if not isinstance(optional_params, dict):
             return {}
 
@@ -351,7 +355,9 @@ class HashicorpSecretManager(BaseSecretManager):
         allowed_keys: Final = {"namespace", "mount", "path_prefix", "data"}
         return {k: source[k] for k in allowed_keys if k in source}
 
-    def _build_secret_target(self, secret_name: str, optional_params: dict | None) -> _VaultSecretTarget:
+    def _build_secret_target(
+        self, secret_name: str, optional_params: Mapping[str, object] | None
+    ) -> _VaultSecretTarget:
         settings: Final = self._extract_secret_manager_settings(optional_params)
 
         namespace: Final = settings.get("namespace", self.vault_secret_namespace)
@@ -359,7 +365,7 @@ class HashicorpSecretManager(BaseSecretManager):
         path_prefix: Final = settings.get("path_prefix", self.vault_path_prefix)
         data_key_override: Final = settings.get("data")
 
-        data_key: Final = self._sanitize_plain_value(data_key_override) or "key"
+        data_key: Final = self._sanitize_plain_value(data_key_override) or self.vault_data_key
 
         url: Final = self.get_url(
             secret_name=secret_name,
@@ -374,7 +380,18 @@ class HashicorpSecretManager(BaseSecretManager):
             "secret_name": secret_name,
         }
 
-    def _get_request_headers(self) -> dict:
+    def _read_target(
+        self, secret_name: str, optional_params: Mapping[str, object] | None, primary_secret_name: str | None
+    ) -> _VaultSecretTarget:
+        if not primary_secret_name:
+            return self._build_secret_target(secret_name, optional_params)
+        return {
+            "url": self._build_secret_target(primary_secret_name, None)["url"],
+            "data_key": secret_name,
+            "secret_name": primary_secret_name,
+        }
+
+    def _get_request_headers(self) -> dict[str, str]:
         """
         Get the headers for Vault API requests.
 
@@ -397,8 +414,9 @@ class HashicorpSecretManager(BaseSecretManager):
     async def async_read_secret(
         self,
         secret_name: str,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
+        primary_secret_name: str | None = None,
     ) -> str | None:
         """
         Reads a secret from Vault KV v2 using an async HTTPX client.
@@ -409,7 +427,8 @@ class HashicorpSecretManager(BaseSecretManager):
             llm_provider=httpxSpecialProvider.SecretManager,
         )
         try:
-            target: Final = self._build_secret_target(secret_name, optional_params)
+            target: Final = self._read_target(secret_name, optional_params, primary_secret_name)
+            epoch: Final = self._cache_guard.read_started(target["url"])
             cached_body: Final = self.cache.get_cache(target["url"])
             if cached_body is not None:
                 return self._get_secret_value_from_json_response(cached_body, target["data_key"])
@@ -418,18 +437,24 @@ class HashicorpSecretManager(BaseSecretManager):
             response.raise_for_status()
 
             json_resp: Final = _json_object_body(response)
-            self.cache.set_cache(target["url"], json_resp)
+            self._cache_guard.store_if_current(self.cache, target["url"], epoch, json_resp)
             return self._get_secret_value_from_json_response(json_resp, target["data_key"])
 
         except Exception as e:
             verbose_logger.exception("Error reading secret from Hashicorp Vault: %s", e)
             return None
 
+    def forget_cached_secret(self, secret_name: str) -> None:
+        settings: Final = configured_key_management_settings()
+        primary_secret_name: Final = settings.primary_secret_name if settings is not None else None
+        self._cache_guard.forget(self.cache, self._read_target(secret_name, None, primary_secret_name)["url"])
+
     def sync_read_secret(
         self,
         secret_name: str,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
+        primary_secret_name: str | None = None,
     ) -> str | None:
         """
         Reads a secret from Vault KV v2 using a sync HTTPX client.
@@ -438,7 +463,8 @@ class HashicorpSecretManager(BaseSecretManager):
         """
         sync_client: Final = get_httpx_client()
         try:
-            target: Final = self._build_secret_target(secret_name, optional_params)
+            target: Final = self._read_target(secret_name, optional_params, primary_secret_name)
+            epoch: Final = self._cache_guard.read_started(target["url"])
             cached_body: Final = self.cache.get_cache(target["url"])
             if cached_body is not None:
                 return self._get_secret_value_from_json_response(cached_body, target["data_key"])
@@ -447,7 +473,7 @@ class HashicorpSecretManager(BaseSecretManager):
             response.raise_for_status()
 
             json_resp: Final = _json_object_body(response)
-            self.cache.set_cache(target["url"], json_resp)
+            self._cache_guard.store_if_current(self.cache, target["url"], epoch, json_resp)
             return self._get_secret_value_from_json_response(json_resp, target["data_key"])
 
         except Exception as e:
@@ -459,9 +485,9 @@ class HashicorpSecretManager(BaseSecretManager):
         secret_name: str,
         secret_value: str,
         description: str | None = None,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
-        tags: dict | list | None = None,
+        tags: Mapping[str, object] | Sequence[object] | None = None,
     ) -> dict[str, object]:
         """
         Writes a secret to Vault KV v2 using an async HTTPX client.
@@ -487,7 +513,7 @@ class HashicorpSecretManager(BaseSecretManager):
             # Prepare the secret data
             data: Final = {"data": {target["data_key"]: secret_value}}
 
-            if description:
+            if description and target["data_key"] != "description":
                 data["data"]["description"] = description
 
             response: Final = await async_client.post(
@@ -506,9 +532,9 @@ class HashicorpSecretManager(BaseSecretManager):
         current_secret_name: str,
         new_secret_name: str,
         new_secret_value: str,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Rotates a secret by creating a new one and deleting the old one.
         Uses _build_secret_target to handle optional_params for namespace, mount, path_prefix customization.
@@ -655,9 +681,9 @@ class HashicorpSecretManager(BaseSecretManager):
         self,
         secret_name: str,
         recovery_window_in_days: int | None = 7,
-        optional_params: dict | None = None,
+        optional_params: Mapping[str, object] | None = None,
         timeout: float | httpx.Timeout | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """
         Async function to delete a secret from Hashicorp Vault.
         In KV v2, this marks the latest version of the secret as deleted.

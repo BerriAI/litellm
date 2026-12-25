@@ -1,25 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use litellm_core_utils::call_arguments::{CallArguments, parse_options};
+use litellm_core_utils::call_arguments::CallArguments;
 use serde::{Deserialize, Serialize};
 
 use super::common_utils::{
     Block, BlockType, FeatureType, LayoutType, TextractDocument, TextractEnvironment,
-    TextractOperation, TextractResponse, document_bytes, endpoint, environment, error_class,
-    health_check_document, inline_document, lines_by_page, ocr_response,
+    TextractOperation, TextractResponse, document_bytes, endpoint, error_class,
+    health_check_document, inline_document, lines_by_page, ocr_response, resolve_environment,
 };
 use crate::base_llm::ocr::{
     error::Error,
     handler::OcrClient,
     transformation::{
-        BaseOcrConfig, OcrRequestContext, PreparedOcrRequest, decode_and_normalize_response,
+        BaseOcrConfig, DROP_PARAMS_PARAM, OcrRequestContext, PreparedOcrRequest,
+        decode_and_normalize_response, optional_param,
     },
 };
 use litellm_llms_types::formats::ocr::{LiteLLMOcrResponse, OcrDocument, OcrResponseFormat};
 
 const DEFAULT_FEATURE_TYPES: [FeatureType; 2] = [FeatureType::Layout, FeatureType::Tables];
+const FEATURE_TYPES_PARAM: &str = "feature_types";
+const FEATURE_TYPES_REASON: &str =
+    "expected a list of TABLES, FORMS, QUERIES, SIGNATURES or LAYOUT";
 
-#[derive(Default, Deserialize)]
+#[derive(Default)]
 pub struct AnalyzeDocumentOptions {
     pub feature_types: Option<Vec<FeatureType>>,
 }
@@ -45,7 +49,7 @@ impl BaseOcrConfig for TextractAnalyzeDocumentConfig {
     }
 
     fn get_supported_ocr_params(&self, _model: &str) -> &'static [&'static str] {
-        &["feature_types"]
+        &[FEATURE_TYPES_PARAM, DROP_PARAMS_PARAM]
     }
 
     fn get_health_check_document(&self) -> OcrDocument {
@@ -57,7 +61,13 @@ impl BaseOcrConfig for TextractAnalyzeDocumentConfig {
         non_default_params: &CallArguments,
         _model: &str,
     ) -> Result<AnalyzeDocumentOptions, Error> {
-        Ok(parse_options(non_default_params)?)
+        Ok(AnalyzeDocumentOptions {
+            feature_types: optional_param(
+                non_default_params,
+                FEATURE_TYPES_PARAM,
+                FEATURE_TYPES_REASON,
+            )?,
+        })
     }
 
     async fn validate_environment(
@@ -65,7 +75,7 @@ impl BaseOcrConfig for TextractAnalyzeDocumentConfig {
         request: &PreparedOcrRequest,
         client: &OcrClient,
     ) -> Result<TextractEnvironment, Error> {
-        environment(
+        resolve_environment(
             &client.auth().aws,
             request,
             TextractOperation::AnalyzeDocument,
@@ -264,10 +274,12 @@ fn table_markdown(table: &Block, by_id: &HashMap<&str, &Block>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use litellm_core_utils::call_arguments::compose_body;
     use rstest::{fixture, rstest};
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::base_llm::ocr::error::DROP_PARAMS_HINT;
 
     const MODEL: &str = "analyze-document";
 
@@ -473,16 +485,51 @@ mod tests {
     }
 
     #[rstest]
-    #[case::undocumented_feature(json!({"feature_types": ["HANDWRITING"]}))]
-    #[case::lowercase_feature(json!({"feature_types": ["layout"]}))]
-    #[case::not_a_list(json!({"feature_types": "LAYOUT"}))]
-    fn feature_types_outside_the_documented_values_are_refused(#[case] arguments: Value) {
-        let arguments: CallArguments = serde_json::from_value(arguments).unwrap();
+    #[case::undocumented_feature(json!(["HANDWRITING"]))]
+    #[case::lowercase_feature(json!(["layout"]))]
+    #[case::not_a_list(json!("LAYOUT"))]
+    fn feature_types_outside_the_documented_values_are_a_400_naming_drop_params(
+        #[case] feature_types: Value,
+    ) {
+        let arguments: CallArguments =
+            serde_json::from_value(json!({"feature_types": feature_types})).unwrap();
 
-        assert!(
-            TextractAnalyzeDocumentConfig
-                .map_ocr_params(&arguments, MODEL)
-                .is_err()
+        let Err(error) = TextractAnalyzeDocumentConfig.map_ocr_params(&arguments, MODEL) else {
+            panic!("{feature_types} is not a list of Textract feature types");
+        };
+
+        assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
+    }
+
+    #[rstest]
+    #[case::undocumented_feature(json!(["HANDWRITING"]))]
+    #[case::lowercase_feature(json!(["layout"]))]
+    #[case::not_a_list(json!("LAYOUT"))]
+    fn drop_params_sends_the_default_feature_types_instead_of_invalid_ones(
+        document: OcrDocument,
+        #[case] feature_types: Value,
+    ) {
+        let arguments: CallArguments =
+            serde_json::from_value(json!({"feature_types": feature_types, "drop_params": true}))
+                .unwrap();
+        let params = TextractAnalyzeDocumentConfig
+            .map_ocr_params(&arguments, MODEL)
+            .unwrap();
+        let request = TextractAnalyzeDocumentConfig
+            .transform_ocr_request(MODEL, document, &params, &[])
+            .unwrap();
+
+        let body = compose_body(
+            &arguments,
+            &request,
+            TextractAnalyzeDocumentConfig.get_supported_ocr_params(MODEL),
+        )
+        .unwrap();
+
+        assert_eq!(
+            body,
+            json!({"Document": {"Bytes": "aGk="}, "FeatureTypes": ["LAYOUT", "TABLES"]})
         );
     }
 }

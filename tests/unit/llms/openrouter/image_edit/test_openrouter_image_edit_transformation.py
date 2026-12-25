@@ -1,7 +1,7 @@
 import base64
 import json
 from io import BytesIO
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -163,47 +163,32 @@ class TestOpenRouterImageEditTransformation:
 
     # Validate environment tests
 
-    @patch("litellm.llms.openrouter.image_edit.transformation.get_secret_str")
-    def test_validate_environment_with_api_key(self, mock_get_secret):
-        """Test that validate_environment sets authorization header with provided key."""
-        headers = {}
-        result = self.config.validate_environment(
-            headers=headers,
-            model=self.model,
-            api_key="test_api_key",
-        )
+    @pytest.mark.parametrize(
+        ("api_key", "environment", "expected_key"),
+        [
+            ("explicit-key", {"OPENROUTER_API_KEY": "primary-key", "OR_API_KEY": "alternate-key"}, "explicit-key"),
+            (None, {"OPENROUTER_API_KEY": "primary-key", "OR_API_KEY": "alternate-key"}, "primary-key"),
+            (None, {"OR_API_KEY": "alternate-key"}, "alternate-key"),
+        ],
+    )
+    def test_validate_environment_authenticates_with_the_explicit_key_then_either_openrouter_env_var(
+        self, monkeypatch: pytest.MonkeyPatch, api_key: str | None, environment: dict[str, str], expected_key: str
+    ) -> None:
+        for name in ("OPENROUTER_API_KEY", "OR_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in environment.items():
+            monkeypatch.setenv(name, value)
 
-        assert result["Authorization"] == "Bearer test_api_key"
-        mock_get_secret.assert_not_called()
+        result = self.config.validate_environment(headers={}, model=self.model, api_key=api_key)
 
-    @patch("litellm.llms.openrouter.image_edit.transformation.get_secret_str")
-    def test_validate_environment_with_secret_key(self, mock_get_secret):
-        """Test that validate_environment falls back to secret key."""
-        mock_get_secret.return_value = "secret_api_key"
-        headers = {}
-        result = self.config.validate_environment(
-            headers=headers,
-            model=self.model,
-            api_key=None,
-        )
+        assert result["Authorization"] == f"Bearer {expected_key}"
 
-        assert result["Authorization"] == "Bearer secret_api_key"
-
-    @patch("litellm.llms.openrouter.image_edit.transformation.litellm")
-    @patch("litellm.llms.openrouter.image_edit.transformation.get_secret_str")
-    def test_validate_environment_missing_api_key_raises(
-        self, mock_get_secret, mock_litellm
-    ):
-        """Test that validate_environment raises ValueError when no API key is available."""
-        mock_get_secret.return_value = None
-        mock_litellm.api_key = None
+    def test_validate_environment_without_any_openrouter_key_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in ("OPENROUTER_API_KEY", "OR_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
 
         with pytest.raises(ValueError, match="OPENROUTER_API_KEY is not set"):
-            self.config.validate_environment(
-                headers={},
-                model=self.model,
-                api_key=None,
-            )
+            self.config.validate_environment(headers={}, model=self.model, api_key=None)
 
     # Request transformation tests
 

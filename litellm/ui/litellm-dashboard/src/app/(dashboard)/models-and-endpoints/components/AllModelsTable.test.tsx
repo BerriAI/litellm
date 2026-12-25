@@ -22,7 +22,7 @@ const makeModel = (overrides: Partial<ModelData> = {}): ModelData =>
       id: "model-1",
       created_at: "2024-01-02T00:00:00Z",
       updated_at: "2024-03-04T00:00:00Z",
-      created_by: "alice",
+      created_by: "operator",
       team_id: "team-1",
       db_model: true,
       access_groups: null,
@@ -60,6 +60,7 @@ const baseProps = {
   userRole: "Admin",
   userID: "alice",
   isViewOnly: false,
+  premiumUser: true,
   onModelIdClick: vi.fn(),
   onTeamIdClick: vi.fn(),
   onDeleteClick: vi.fn(),
@@ -76,26 +77,17 @@ const row = (modelId: string): HTMLElement => {
 };
 
 describe("AllModelsTable", () => {
-  it("renders the nine design columns and hides Source behind the Columns menu", async () => {
+  it("keeps operational columns visible and makes metadata available through Columns", async () => {
     const user = userEvent.setup();
     render(<AllModelsTable {...baseProps} />);
 
-    for (const header of [
-      "Model ID",
-      "Model Information",
-      "Credentials",
-      "Created By",
-      "Updated At",
-      "Costs",
-      "Team ID",
-      "Model Access Group",
-      "Actions",
-    ]) {
+    for (const header of ["Model Information", "Credentials", "Updated At", "Costs", "Actions"]) {
       expect(screen.getByRole("columnheader", { name: new RegExp(header, "i") })).toBeInTheDocument();
     }
 
     expect(screen.queryByRole("columnheader", { name: /^status$/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("columnheader", { name: /^source$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: /^model id$/i })).not.toBeInTheDocument();
     expect(screen.queryByText("DB Model")).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /columns/i }));
@@ -127,7 +119,20 @@ describe("AllModelsTable", () => {
     const onModelIdClick = vi.fn();
     render(<AllModelsTable {...baseProps} onModelIdClick={onModelIdClick} />);
 
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^model id$/i }));
+    await user.keyboard("{Escape}");
     await user.click(screen.getByTestId("model-id-model-1"));
+
+    expect(onModelIdClick).toHaveBeenCalledWith("model-1");
+  });
+
+  it("opens the model detail from its name without showing the ID column", async () => {
+    const user = userEvent.setup();
+    const onModelIdClick = vi.fn();
+    render(<AllModelsTable {...baseProps} onModelIdClick={onModelIdClick} />);
+
+    await user.click(screen.getByRole("button", { name: "gpt-4-public" }));
 
     expect(onModelIdClick).toHaveBeenCalledWith("model-1");
   });
@@ -153,17 +158,24 @@ describe("AllModelsTable", () => {
     const onTeamIdClick = vi.fn();
     render(<AllModelsTable {...baseProps} onTeamIdClick={onTeamIdClick} />);
 
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^team id$/i }));
+    await user.keyboard("{Escape}");
     await user.click(screen.getByTestId("model-team-id-model-1"));
 
     expect(onTeamIdClick).toHaveBeenCalledWith("team-1");
   });
 
-  it("shows a dash when the model has no team", () => {
+  it("shows a dash when the model has no team", async () => {
+    const user = userEvent.setup();
     render(
       <AllModelsTable {...baseProps} data={[makeModel({ model_info: { team_id: "" } as ModelData["model_info"] })]} />,
     );
 
-    expect(within(row("model-1")).getAllByText("-").length).toBeGreaterThan(0);
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^team id$/i }));
+    await user.keyboard("{Escape}");
+    expect(within(row("model-1")).getByText("-")).toBeInTheDocument();
     expect(screen.queryByTestId("model-team-id-model-1")).not.toBeInTheDocument();
   });
 
@@ -225,9 +237,13 @@ describe("AllModelsTable", () => {
     expect(screen.getByText("openai-prod")).toBeInTheDocument();
   });
 
-  it("shows 'Defined in config' for a config model and the creator for a DB model", () => {
+  it("shows 'Defined in config' for a config model and the creator for a DB model", async () => {
+    const user = userEvent.setup();
     const { rerender } = render(<AllModelsTable {...baseProps} />);
-    expect(screen.getByText("alice")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^created by$/i }));
+    await user.keyboard("{Escape}");
+    expect(screen.getByText("operator")).toBeInTheDocument();
 
     rerender(
       <AllModelsTable
@@ -236,6 +252,48 @@ describe("AllModelsTable", () => {
       />,
     );
     expect(screen.getByText("Defined in config")).toBeInTheDocument();
+  });
+
+  describe("creator of a DB model whose audit fields are absent", () => {
+    const withoutAuditFields = makeModel({
+      model_info: { created_by: undefined, created_at: undefined } as ModelData["model_info"],
+    });
+
+    const showCreatedByColumn = async () => {
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: /columns/i }));
+      await user.click(await screen.findByRole("menuitemcheckbox", { name: /^created by$/i }));
+      await user.keyboard("{Escape}");
+    };
+
+    it("says the creator is an Enterprise feature on an unlicensed proxy", async () => {
+      render(<AllModelsTable {...baseProps} premiumUser={false} data={[withoutAuditFields]} />);
+      await showCreatedByColumn();
+
+      expect(screen.getByText("Enterprise feature")).toBeInTheDocument();
+      expect(screen.queryByText("Unknown")).not.toBeInTheDocument();
+      expect(screen.queryByText("Unknown date")).not.toBeInTheDocument();
+    });
+
+    it("shows the creator the proxy returned even when the session still says unlicensed", async () => {
+      const withCreator = makeModel({
+        model_info: { created_by: "admin@example.com", created_at: undefined } as ModelData["model_info"],
+      });
+      render(<AllModelsTable {...baseProps} premiumUser={false} data={[withCreator]} />);
+      await showCreatedByColumn();
+
+      expect(screen.getByText("admin@example.com")).toBeInTheDocument();
+      expect(screen.queryByText("Enterprise feature")).not.toBeInTheDocument();
+    });
+
+    it("still reads as unknown on a licensed proxy", async () => {
+      render(<AllModelsTable {...baseProps} data={[withoutAuditFields]} />);
+      await showCreatedByColumn();
+
+      expect(screen.getByText("Unknown")).toBeInTheDocument();
+      expect(screen.getByText("Unknown date")).toBeInTheDocument();
+      expect(screen.queryByText("Enterprise feature")).not.toBeInTheDocument();
+    });
   });
 
   it("renders input and output costs and a dash when both are missing", () => {
@@ -282,7 +340,78 @@ describe("AllModelsTable", () => {
     expect(screen.queryByText("$0.00")).not.toBeInTheDocument();
   });
 
-  it("collapses extra access groups behind a +N more badge", () => {
+  it("renders the input per-second rate for an audio model priced only per second of input", () => {
+    const { rerender } = render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: null, output_cost: null, input_cost_per_second: 0.000075 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: "IN$0.000075/s" })).toBeInTheDocument();
+
+    const withZeroOutputRate = {
+      input_cost: "0.00",
+      output_cost: "0.00",
+      input_cost_per_second: 0.0001,
+      output_cost_per_second: 0,
+    };
+    rerender(<AllModelsTable {...baseProps} data={[makeModel(withZeroOutputRate)]} />);
+    expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.00/s" })).toBeInTheDocument();
+  });
+
+  it("renders the row of a model whose input per-second rate has more leading zeros than a number can show", () => {
+    render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: null, output_cost: null, input_cost_per_second: 1e-98 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: `IN$0.${"0".repeat(97)}1/s` })).toBeInTheDocument();
+  });
+
+  it("renders one input price for a model with both a token price and an input per-second rate", () => {
+    render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: "2.50", output_cost: "10.00", input_cost_per_second: 0.0001 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: "IN$2.50OUT$10.00" })).toBeInTheDocument();
+  });
+
+  it("keeps a zero output token price next to an input per-second rate", () => {
+    render(
+      <AllModelsTable
+        {...baseProps}
+        data={[makeModel({ input_cost: "0.00", output_cost: "0.00", input_cost_per_second: 0.0001 })]}
+      />,
+    );
+    expect(screen.getByRole("cell", { name: "OUT$0.00IN$0.0001/s" })).toBeInTheDocument();
+  });
+
+  it("renders only the output per-second rate of a transcription model, the one it is billed", () => {
+    const pricedBothWays = {
+      input_cost: "0.00",
+      output_cost: "0.00",
+      input_cost_per_second: 0.0001,
+      output_cost_per_second: 0.0002,
+    };
+    const transcription = { mode: "audio_transcription" } as ModelData["model_info"];
+    const { rerender } = render(
+      <AllModelsTable {...baseProps} data={[makeModel({ ...pricedBothWays, model_info: transcription })]} />,
+    );
+    expect(screen.getByRole("cell", { name: "OUT$0.0002/s" })).toBeInTheDocument();
+
+    rerender(<AllModelsTable {...baseProps} data={[makeModel(pricedBothWays)]} />);
+    expect(screen.getByRole("cell", { name: "OUT$0.0002/s" })).toBeInTheDocument();
+
+    const realtime = { mode: "realtime" } as ModelData["model_info"];
+    rerender(<AllModelsTable {...baseProps} data={[makeModel({ ...pricedBothWays, model_info: realtime })]} />);
+    expect(screen.getByRole("cell", { name: "IN$0.0001/sOUT$0.0002/s" })).toBeInTheDocument();
+  });
+
+  it("collapses extra access groups behind a +N more badge", async () => {
+    const user = userEvent.setup();
     render(
       <AllModelsTable
         {...baseProps}
@@ -294,6 +423,9 @@ describe("AllModelsTable", () => {
       />,
     );
 
+    await user.click(screen.getByRole("button", { name: /columns/i }));
+    await user.click(await screen.findByRole("menuitemcheckbox", { name: /^model access group$/i }));
+    await user.keyboard("{Escape}");
     expect(screen.getByText("sales-team")).toBeInTheDocument();
     expect(screen.getByText("+2 more")).toBeInTheDocument();
   });
@@ -402,7 +534,9 @@ describe("AllModelsTable", () => {
     it("lets the creator delete their own DB model", async () => {
       const user = userEvent.setup();
       const onDeleteClick = vi.fn();
-      render(<AllModelsTable {...baseProps} userRole="Internal User" userID="alice" onDeleteClick={onDeleteClick} />);
+      render(
+        <AllModelsTable {...baseProps} userRole="Internal User" userID="operator" onDeleteClick={onDeleteClick} />,
+      );
 
       await user.click(screen.getByTestId("model-delete-model-1"));
       expect(onDeleteClick).toHaveBeenCalledWith("model-1");
