@@ -194,6 +194,7 @@ class SharedHealthCheckManager:
                 safe_dumps(cache_data),
                 ttl=self.health_check_ttl,
             )
+            self._last_reused_probe_timestamp = cache_data["timestamp"]
 
             verbose_proxy_logger.info(
                 "Cached health check results for %d healthy and %d unhealthy endpoints",
