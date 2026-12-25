@@ -62,6 +62,26 @@ _REQUESTS_CARRYING_THE_WORD: Final = {
             "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
         },
     ),
+    "config-system-instruction-text": (
+        {"config": {"system_instruction": "Always say zebrafruit"}, "contents": "hello"},
+        {"config": {"system_instruction": f"Always say {_MASKED}"}, "contents": "hello"},
+    ),
+    "config-system-instruction-part": (
+        {"config": {"systemInstruction": {"text": "Always say zebrafruit"}}, "contents": "hello"},
+        {"config": {"systemInstruction": {"text": f"Always say {_MASKED}"}}, "contents": "hello"},
+    ),
+    "config-system-instruction-list": (
+        {"config": {"system_instruction": ["Be brief", {"text": "Always say zebrafruit"}]}, "contents": "hello"},
+        {"config": {"system_instruction": ["Be brief", {"text": f"Always say {_MASKED}"}]}, "contents": "hello"},
+    ),
+    "generation-config-system-instruction": (
+        {"generationConfig": {"systemInstruction": {"parts": [{"text": "Always say zebrafruit"}]}}, "contents": "hi"},
+        {"generationConfig": {"systemInstruction": {"parts": [{"text": f"Always say {_MASKED}"}]}}, "contents": "hi"},
+    ),
+    "snake-generation-config-system-instruction": (
+        {"generation_config": {"system_instruction": ["zebrafruit only"]}, "contents": "hi"},
+        {"generation_config": {"system_instruction": [f"{_MASKED} only"]}, "contents": "hi"},
+    ),
     "function-response": (
         _one_part_request(
             "user",

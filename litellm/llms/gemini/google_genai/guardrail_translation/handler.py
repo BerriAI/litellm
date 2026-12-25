@@ -25,6 +25,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.google_genai.adapters.transformation import GOOGLE_GENAI_CONFIG_FIELDS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.llms.base_llm.guardrail_translation.base_translation import (
     BaseTranslation,
@@ -312,11 +313,20 @@ def _content_part_slots(content: object, scope: _PartScope) -> tuple[_TextSlot, 
     return tuple(chain.from_iterable(_part_slots(parts, index, scope) for index in range(len(parts))))
 
 
-def _request_contents(data: Mapping[str, object]) -> tuple[object, ...]:
-    system_instructions: Final = chain.from_iterable(
-        _present_fields(container, _SYSTEM_INSTRUCTION_KEYS) for container in (data, data.get("config"))
+def _system_instruction_slots(container: object, key: str, scope: _PartScope) -> tuple[_TextSlot, ...]:
+    value: Final = _field(container, key)
+    if isinstance(value, str):
+        return _string_slot(container, key, value)
+    if _field(value, "parts") is not None:
+        return _content_part_slots(value, scope)
+    parts: Final = _as_list_or_tuple(value) or ((value,) if value is not None else ())
+    return tuple(chain.from_iterable(_part_slots(parts, index, scope) for index in range(len(parts))))
+
+
+def _container_system_instruction_slots(container: object, scope: _PartScope) -> tuple[_TextSlot, ...]:
+    return tuple(
+        chain.from_iterable(_system_instruction_slots(container, key, scope) for key in _SYSTEM_INSTRUCTION_KEYS)
     )
-    return (*system_instructions, *_repeated_field(data.get("contents")))
 
 
 def _request_part_scope(guardrail: "CustomGuardrail") -> _PartScope:
@@ -327,7 +337,14 @@ def _request_part_scope(guardrail: "CustomGuardrail") -> _PartScope:
 
 
 def _request_text_slots(data: Mapping[str, object], scope: _PartScope) -> tuple[_TextSlot, ...]:
-    return tuple(chain.from_iterable(_content_part_slots(content, scope) for content in _request_contents(data)))
+    containers: Final = (data, *(data.get(field) for field in GOOGLE_GENAI_CONFIG_FIELDS))
+    system_slots: Final = chain.from_iterable(
+        _container_system_instruction_slots(container, scope) for container in containers
+    )
+    content_slots: Final = chain.from_iterable(
+        _content_part_slots(content, scope) for content in _repeated_field(data.get("contents"))
+    )
+    return (*system_slots, *content_slots)
 
 
 def _candidate_contents(response: object) -> tuple[object, ...]:
