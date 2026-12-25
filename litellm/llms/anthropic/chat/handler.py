@@ -537,7 +537,8 @@ def _repaired_request(
 _MAX_REQUEST_REPAIRS: Final = 2
 
 
-_RESEND_FAILURES_THE_CALLER_KEEPS: Final = _REQUEST_REJECTION_STATUSES | {408}
+_TIMEOUT_STATUSES: Final = frozenset({408, 504})
+_RESEND_FAILURES_THE_CALLER_KEEPS: Final = _REQUEST_REJECTION_STATUSES | _TIMEOUT_STATUSES
 
 
 def _caller_keeps_the_resend_failure(failure: AnthropicError | Timeout) -> bool:
