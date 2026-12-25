@@ -29,12 +29,14 @@ const STORE_MODEL_IN_DB: &str = "store_model_in_db";
 /// The `LiteLLM_UISettings` row, named when it could not be read.
 const UI_SETTINGS: &str = "ui_settings";
 /// The `general_settings` keys the config types do not name that the Rust app honors.
-/// `require_key_mcp_access_defined` only shapes which MCP servers a key reaches, which `admit` never admits.
+/// `require_key_mcp_access_defined` and `mcp_user_permissions_mode` only shape which MCP servers a key
+/// reaches, which `admit` never admits.
 /// The spend log cleanup keys only tune the jobs a `PythonEnforced` setting starts.
-const HONORED_GENERAL_SETTINGS: [&str; 10] = [
+const HONORED_GENERAL_SETTINGS: [&str; 11] = [
     "supported_db_objects",
     "encryption_algorithm",
     "require_key_mcp_access_defined",
+    "mcp_user_permissions_mode",
     "maximum_spend_logs_cleanup_cron",
     "maximum_spend_logs_cleanup_target_size",
     "maximum_spend_logs_size_check_interval",
