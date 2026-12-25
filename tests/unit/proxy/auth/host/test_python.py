@@ -339,12 +339,23 @@ async def _cache_holding(created_at: datetime) -> UserApiKeyCache:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("minted_for", "cached"),
-    [(FIRST_CREATED, CREATED_AGAIN), (CREATED_AGAIN, FIRST_CREATED)],
+    ("minted_for", "cached", "refusal"),
+    [
+        (FIRST_CREATED, CREATED_AGAIN, ("401", RECREATED_USER_REFUSAL)),
+        (
+            CREATED_AGAIN,
+            FIRST_CREATED,
+            ("503", "Authentication Error, the database could not confirm the login for user 'u1'. Try again."),
+        ),
+    ],
     ids=["old-key-cached-row-already-created-again", "new-key-stale-cached-row"],
 )
 async def test_a_session_token_is_refused_when_its_stamp_disagrees_with_the_cached_row_and_the_writer_is_down(
-    rust_auth_stores: RustAuthStores, monkeypatch: pytest.MonkeyPatch, minted_for: datetime, cached: datetime
+    rust_auth_stores: RustAuthStores,
+    monkeypatch: pytest.MonkeyPatch,
+    minted_for: datetime,
+    cached: datetime,
+    refusal: tuple[str, str],
 ) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", "sk-salt-session-writer-down")
     rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": "internal_user", "created_at": CREATED_AGAIN}
@@ -357,7 +368,7 @@ async def test_a_session_token_is_refused_when_its_stamp_disagrees_with_the_cach
     with pytest.raises(ProxyException) as refused:
         await host.ui_key(minted)
 
-    assert (refused.value.code, refused.value.message) == ("401", RECREATED_USER_REFUSAL)
+    assert (refused.value.code, refused.value.message) == refusal
 
 
 @pytest.mark.asyncio

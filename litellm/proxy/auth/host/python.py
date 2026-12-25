@@ -221,13 +221,6 @@ def _minted_after_this_user_row(key: UserAPIKeyAuth, user: LiteLLM_UserTable | N
     return user.created_at is None or _utc(key.user_created_at) > _utc(user.created_at)
 
 
-def _settled_grants(cached: GrantOutcome, reread: GrantOutcome | None) -> GrantOutcome:
-    """The writer's answer, unless it could not read the user row, when the cached row's verdict stands."""
-    if reread is None or (isinstance(reread, LookupDegraded) and reread.user_object is None):
-        return cached
-    return reread
-
-
 def _resolved_user(outcome: GrantOutcome) -> LiteLLM_UserTable | None:
     match outcome:
         case ResolvedGrants(user_object=user) | LookupDegraded(user_object=user):
@@ -261,6 +254,15 @@ async def _user_object_from_database(
         user_email=user_email,
         check_db_only=True,
         email_verified=email_verified,
+    )
+
+
+def _refuse_unconfirmed_login(user_id: str) -> NoReturn:
+    raise ProxyException(
+        message=f"Authentication Error, the database could not confirm the login for user '{user_id}'. Try again.",
+        type=ProxyErrorTypes.no_db_connection,
+        param="user_id",
+        code=status.HTTP_503_SERVICE_UNAVAILABLE,
     )
 
 
@@ -431,14 +433,16 @@ class PythonAuthHost:
         cached: Final = await self._grants(self.prisma_client).resolve(
             UserLookup(user_id=key.user_id), team_id=key.team_id
         )
-        outcome: Final = _settled_grants(
-            cached,
+        reread: Final = (
             await self._grants(self.prisma_client, from_database=True).resolve(
                 UserLookup(user_id=key.user_id), team_id=key.team_id
             )
             if _minted_after_this_user_row(key, _resolved_user(cached))
-            else None,
+            else None
         )
+        if isinstance(reread, LookupDegraded) and reread.user_object is None:
+            _refuse_unconfirmed_login(key.user_id or "")
+        outcome: Final = cached if reread is None else reread
         match outcome:
             case ResolvedGrants(user_object=user) | LookupDegraded(user_object=user) if _minted_for_an_earlier_user_row(
                 key, user
