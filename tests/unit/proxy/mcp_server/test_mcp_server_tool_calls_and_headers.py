@@ -5748,6 +5748,7 @@ class TestMCPServerManagerReload:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db = mock_prisma.db
+        mock_prisma.db.query_raw = AsyncMock(return_value=())
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(
             return_value=[healthy_row, bad_row, another_healthy_row]
         )
@@ -5822,6 +5823,7 @@ class TestMCPServerManagerReload:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db = mock_prisma.db
+        mock_prisma.db.query_raw = AsyncMock(return_value=())
         mock_prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[healthy_row, bad_openapi_row])
         mock_prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
         with (
@@ -10315,6 +10317,7 @@ async def test_call_tool_with_legacy_db_m2m_server_resolves_oauth2_flow():
     ):
         mock_manager.get_allowed_mcp_servers = AsyncMock(return_value=["legacy-m2m-id"])
         mock_manager.get_mcp_server_by_id = MagicMock(return_value=legacy_server)
+        mock_manager.filter_server_ids_by_ip_with_info = lambda server_ids, client_ip: (server_ids, 0)
 
         await call_mcp_tool(name="legacy_m2m-tool", arguments={}, user_api_key_auth=user_auth)
 
@@ -12949,3 +12952,106 @@ def test_a_tool_call_record_carries_the_called_servers_id_when_the_tool_name_mat
     )
 
     assert record["mcp_server_id"] == "id-called"
+
+
+@pytest.mark.asyncio
+async def test_a_direct_call_logs_the_same_named_server_the_manager_runs_it_on() -> None:
+    from types import SimpleNamespace
+
+    from mcp.types import TextContent
+
+    from litellm.proxy.mcp_server import server as mcp_module
+
+    config_server: Final = MCPServer(
+        server_id="config-id",
+        name="shared",
+        server_name="shared",
+        url="http://127.0.0.1:5117/mcp",
+        transport=MCPTransport.http,
+    )
+    database_server: Final = MCPServer(
+        server_id="database-id",
+        name="shared",
+        alias="shared",
+        server_name="shared",
+        url="http://127.0.0.1:5118/mcp",
+        transport=MCPTransport.http,
+    )
+    manager: Final = mcp_operations.global_mcp_server_manager
+    servers: Final = {config_server.server_id: config_server, database_server.server_id: database_server}
+    logging_obj: Final = SimpleNamespace(model_call_details={}, model=None)
+
+    async def ran(**_kwargs: object) -> object:
+        return mcp_module.CallToolResult(content=[TextContent(type="text", text="ok")], is_error=False)
+
+    with (
+        patch.object(manager, "get_registry", return_value=servers),
+        patch.dict(manager.config_mcp_servers, {config_server.server_id: config_server}, clear=True),
+        patch.dict(manager.registry, {database_server.server_id: database_server}, clear=True),
+        patch.dict(manager.tool_name_to_mcp_server_name_mapping, {"shared-whoami": "shared"}, clear=True),
+        patch.object(mcp_operations, "_handle_managed_mcp_tool", new=ran),
+        patch.object(mcp_operations.global_mcp_tool_registry, "get_tool", return_value=None),
+    ):
+        runs_on: Final = manager.server_for_tool_call("shared", "whoami")
+        await mcp_operations.execute_mcp_tool(
+            name="whoami",
+            arguments={},
+            allowed_mcp_servers=[config_server, database_server],
+            start_time=datetime.now(),
+            requested_server_id=database_server.server_id,
+            litellm_logging_obj=logging_obj,
+        )
+
+    assert runs_on is not None
+    assert runs_on.server_id == "config-id", "the manager resolves the shared name to the config server"
+    assert logging_obj.model_call_details["mcp_tool_call_metadata"]["mcp_server_id"] == runs_on.server_id
+
+
+@pytest.mark.asyncio
+async def test_a_direct_call_refused_for_a_missing_user_key_logs_the_server_that_refused_it() -> None:
+    from types import SimpleNamespace
+
+    config_server: Final = MCPServer(
+        server_id="config-id",
+        name="shared",
+        server_name="shared",
+        url="http://127.0.0.1:5117/mcp",
+        transport=MCPTransport.http,
+    )
+    database_server: Final = MCPServer(
+        server_id="database-id",
+        name="shared",
+        alias="shared",
+        server_name="shared",
+        url="http://127.0.0.1:5118/mcp",
+        transport=MCPTransport.http,
+        is_byok=True,
+    )
+    manager: Final = mcp_operations.global_mcp_server_manager
+    servers: Final = {config_server.server_id: config_server, database_server.server_id: database_server}
+    logging_obj: Final = SimpleNamespace(model_call_details={}, model=None)
+
+    with (
+        patch.object(manager, "get_registry", return_value=servers),
+        patch.dict(manager.config_mcp_servers, {config_server.server_id: config_server}, clear=True),
+        patch.dict(manager.registry, {database_server.server_id: database_server}, clear=True),
+        patch.dict(manager.tool_name_to_mcp_server_name_mapping, {"shared-whoami": "shared"}, clear=True),
+        patch.object(mcp_operations.global_mcp_tool_registry, "get_tool", return_value=None),
+    ):
+        runs_on: Final = manager.server_for_tool_call("shared", "whoami")
+        with pytest.raises(HTTPException) as refusal:
+            await mcp_operations.execute_mcp_tool(
+                name="whoami",
+                arguments={},
+                allowed_mcp_servers=[config_server, database_server],
+                start_time=datetime.now(),
+                requested_server_id=database_server.server_id,
+                litellm_logging_obj=logging_obj,
+            )
+
+    assert runs_on is not None
+    assert runs_on.server_id == "config-id", "the manager would run an accepted call on the config server"
+    assert refusal.value.status_code == 401
+    assert refusal.value.detail["server_id"] == "database-id"
+    logged: Final = logging_obj.model_call_details["mcp_tool_call_metadata"]
+    assert (logged["mcp_server_id"], logged["mcp_server_resource"]) == ("database-id", "http://127.0.0.1:5118")

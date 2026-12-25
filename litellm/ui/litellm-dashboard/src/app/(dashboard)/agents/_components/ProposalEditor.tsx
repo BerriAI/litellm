@@ -1,12 +1,14 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { type Control, useController, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Field, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { type ProposalEdits, proposalEditsSchema } from "./change-propose/schema";
-import { ChangeError } from "./ChangeFeedback";
+import { ChangeError, ChangeWarning, Fold } from "./ChangeFeedback";
 import { type ChangeDetail, type Failure, type useChangeAction } from "./changeRequests";
 import { buildProposal, type Draft, type EditableAgent, proposalDraft, typed, withEdits } from "./proposalDraft";
 
@@ -30,6 +32,7 @@ export function ProposalEditor({ team, agent, earlier, action, onSent }: EditorP
   const { control, handleSubmit } = useZodForm(proposalEditsSchema, { defaultValues: {} });
   const edits = useWatch({ control });
   const [base, setBase] = useState<EditableAgent>();
+  const [visited, setVisited] = useState<readonly (keyof Draft)[]>([]);
   const shown = proposalDraft(agent, earlier);
   const draft = withEdits(shown, edits);
   const result = buildProposal(draft, team, agent, earlier);
@@ -49,6 +52,16 @@ export function ProposalEditor({ team, agent, earlier, action, onSent }: EditorP
     }
   });
 
+  const invalid = "invalid" in result ? result.invalid : undefined;
+  const problem = (key: keyof Draft) =>
+    invalid === key && visited.includes(key) ? t("invalid", { field: t(`fields.${key}`) }) : undefined;
+  const inTheWay = () => {
+    if (!team) return t("invalid", { field: t("teamLabel") });
+    if (invalid === "empty") return t("emptyChange");
+    return invalid && t("invalid", { field: t(`fields.${invalid}`) });
+  };
+  const reason = inTheWay();
+
   const field = (key: keyof Draft) => (
     <DraftField
       control={control}
@@ -56,6 +69,8 @@ export function ProposalEditor({ team, agent, earlier, action, onSent }: EditorP
       value={draft[key]}
       disabled={action.busy}
       edited={(value) => edited(key, value)}
+      onBlur={() => setVisited((seen) => [...seen, key])}
+      error={problem(key)}
       underneath={moved && ON_AGENT.includes(key) && draft[key] !== current[key] ? current[key] : undefined}
     />
   );
@@ -63,8 +78,12 @@ export function ProposalEditor({ team, agent, earlier, action, onSent }: EditorP
   const hasCard = takesCard(agent);
   return (
     <form className="grid min-w-0 gap-3" onSubmit={submit}>
-      {earlier?.note && <blockquote className="border-l-2 pl-3 whitespace-pre-wrap">{earlier.note}</blockquote>}
-      {moved && <p role="alert">{t("moved")}</p>}
+      {earlier?.note && (
+        <blockquote className="rounded-r-md border-l-2 bg-muted px-3 py-2 wrap-anywhere whitespace-pre-wrap">
+          {earlier.note}
+        </blockquote>
+      )}
+      {moved && <ChangeWarning>{t("moved")}</ChangeWarning>}
       {!agent && field("name")}
       {hasCard && field("description")}
       {hasCard && field("url")}
@@ -79,23 +98,28 @@ export function ProposalEditor({ team, agent, earlier, action, onSent }: EditorP
       )}
       {field("model")}
       {field("cost")}
-      <details open={Boolean(earlier)}>
-        <summary className="cursor-pointer font-medium">{t("advanced")}</summary>
-        <div className="mt-2 grid gap-3">
+      <Fold title={t("advanced")} defaultOpen={Boolean(earlier)}>
+        <div className="grid gap-3">
           <p className="text-xs text-muted-foreground">{t("advancedHint")}</p>
           {hasCard && field("skills")}
           {field("options")}
           {field("headers")}
           {field("forward")}
         </div>
-      </details>
-      {"invalid" in result && <Problem invalid={result.invalid} />}
+      </Fold>
       {action.failure && (
         <ChangeError failure={action.failure} action={nextStep(action.failure, () => void action.reload())} />
       )}
-      <Button type="submit" className="w-fit" disabled={!team || blocked || !("body" in result)}>
-        {action.busy ? t("sending") : t("submit")}
-      </Button>
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        {reason && (
+          <p role="status" className="text-muted-foreground">
+            {reason}
+          </p>
+        )}
+        <Button type="submit" disabled={!team || blocked || !("body" in result)}>
+          {action.busy ? t("sending") : t("submit")}
+        </Button>
+      </div>
     </form>
   );
 }
@@ -116,49 +140,47 @@ type EditProps = {
 function StreamingField({ control, name, value, disabled, edited }: EditProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const { field } = useController({ control, name });
+  const id = useId();
   return (
-    <label className="flex items-center gap-2">
-      <input
-        type="checkbox"
+    <Field orientation="horizontal">
+      <Checkbox
+        id={id}
         checked={value === "true"}
         disabled={disabled}
-        onChange={(e) => field.onChange(edited(String(e.target.checked)))}
+        onCheckedChange={(checked) => field.onChange(edited(String(checked)))}
       />
-      {t("fields.streaming")}
-    </label>
+      <FieldLabel htmlFor={id}>{t("fields.streaming")}</FieldLabel>
+    </Field>
   );
 }
 
-function DraftField({ control, name, value, underneath, disabled, edited }: EditProps & { underneath?: string }) {
+type DraftFieldProps = EditProps & { underneath?: string; error?: string; onBlur: () => void };
+
+function DraftField({ control, name, value, underneath, error, disabled, edited, onBlur }: DraftFieldProps) {
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const { field } = useController({ control, name });
+  const id = useId();
   const props = {
+    id,
     value,
     disabled,
+    onBlur,
+    "aria-invalid": error !== undefined || undefined,
+    "aria-describedby": error === undefined ? undefined : `${id}-error`,
     onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => field.onChange(edited(e.target.value)),
   };
   return (
-    <div className="grid min-w-0 gap-1">
-      <label className="grid min-w-0 gap-1">
-        {t(`fields.${name}`)}
-        {BOXES.includes(name) ? (
-          <Textarea {...props} className={JSON_BOXES.includes(name) ? "font-mono text-xs" : undefined} />
-        ) : (
-          <Input {...props} inputMode={name === "cost" ? "decimal" : undefined} />
-        )}
-      </label>
+    <Field className="min-w-0 gap-1" data-invalid={error !== undefined || undefined}>
+      <FieldLabel htmlFor={id}>{t(`fields.${name}`)}</FieldLabel>
+      {BOXES.includes(name) ? (
+        <Textarea {...props} className={JSON_BOXES.includes(name) ? "font-mono text-xs" : undefined} />
+      ) : (
+        <Input {...props} inputMode={name === "cost" ? "decimal" : undefined} />
+      )}
+      <FieldError id={`${id}-error`}>{error}</FieldError>
       {underneath !== undefined && (
         <p className="text-xs break-all">{t("nowOnAgent", { value: underneath || t("notSet") })}</p>
       )}
-    </div>
-  );
-}
-
-function Problem({ invalid }: { invalid: keyof Draft | "empty" }) {
-  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
-  return (
-    <p role="status" className="text-muted-foreground">
-      {invalid === "empty" ? t("emptyChange") : t("invalid", { field: t(`fields.${invalid}`) })}
-    </p>
+    </Field>
   );
 }

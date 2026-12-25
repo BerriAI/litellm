@@ -512,6 +512,9 @@ class UISettingsResponse(SettingsResponse):
 
     source: dict[str, FieldSource]
     enable_change_requests: bool = Field(default=False, description="Whether agent change requests are turned on")
+    # A control plane forwards change request calls only to a dataplane that reports this. One that reports it
+    # also refuses such a call itself once the switch is off, where an older one hands it to a pass-through.
+    change_requests_own_route_only: SkipJsonSchema[bool] = Field(default_factory=bool, exclude_if=_disabled)
     enable_roles: SkipJsonSchema[bool] = Field(default_factory=bool, exclude_if=_disabled)
     supports_similarity_threshold: bool = Field(
         default=False, description="Whether the active response cache supports similarity thresholds"
@@ -633,20 +636,6 @@ _EXTRA_UI_SETTINGS_FIELDS: Final[dict[str, tuple[object, FieldInfo]]] = {}
 
 # Memoized effective class; invalidated on registration.
 _EFFECTIVE_UI_SETTINGS_CLASS: type[UISettings] | None = None
-
-
-def register_extra_ui_setting(name: str, annotation: object, field: FieldInfo) -> None:
-    """Register an additional UI settings field contributed by an extension package.
-
-    ``field`` must be a ``FieldInfo`` instance — construct it directly
-    (e.g. ``FieldInfo(default=..., description=...)``) rather than via
-    the ``pydantic.Field`` factory, whose stub reports the default's
-    type instead of ``FieldInfo`` and trips mypy at the call site.
-    """
-    global _EFFECTIVE_UI_SETTINGS_CLASS
-    _EXTRA_UI_SETTINGS_FIELDS[name] = (annotation, field)
-    ALLOWED_UI_SETTINGS_FIELDS.add(name)
-    _EFFECTIVE_UI_SETTINGS_CLASS = None
 
 
 def _get_effective_ui_settings_class() -> type[UISettings]:
@@ -2289,6 +2278,7 @@ async def get_ui_settings(
         field_schema=resolved_settings.field_schema,
         source=source,
         enable_change_requests=change_requests_enabled(),
+        change_requests_own_route_only=change_requests_enabled(),
         enable_roles=roles_enabled(),
         supports_similarity_threshold=response_cache is not None and response_cache.is_semantic_cache(),
         ui_theme_image_uploads_available=(

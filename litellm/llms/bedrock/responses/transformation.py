@@ -12,7 +12,9 @@ OpenAIResponsesAPIConfig and overrides only the endpoint URL, authentication, th
 Codex history-item normalization the endpoint requires, and the tool filter below.
 
 Tools: bedrock-runtime hosts Web Search on the Responses API, so ``web_search``
-is forwarded. Other unsupported server-side tool types (such as ``file_search``
+is forwarded. Only some source Regions run it and every other Region rejects the
+whole request with "The 'web_search' tool is not supported.", so with
+``drop_params`` on the tool is dropped there. Other unsupported server-side tool types (such as ``file_search``
 and ``image_generation``) are still dropped the same way the Converse bridge
 dropped them. The supported set matches what bedrock-runtime accepts.
 
@@ -34,7 +36,7 @@ inference profile, so the model is named ``us.openai.gpt-5.6-sol`` or
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -43,6 +45,7 @@ import httpx
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
+from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     convert_url_to_base64,
@@ -50,7 +53,7 @@ from litellm.litellm_core_utils.prompt_templates.image_handling import (
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.responses.codex_compat import drop_unsupported_tools, normalize_codex_input_items
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, sign_aws_request
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, run_aws_signing, sign_aws_request
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_CHAT_COMPLETIONS_ROUTE_PREFIX,
     BEDROCK_RUNTIME_OPENAI_CHAT_ROUTE_SUFFIXES,
@@ -79,6 +82,8 @@ BEDROCK_RUNTIME_OPENAI_BASE_SUFFIXES: Final = (
 BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES: Final = frozenset(
     {"function", "mcp", "custom", "apply_patch", "namespace", "tool_search", "computer", "web_search"}
 )
+# https://docs.aws.amazon.com/bedrock/latest/userguide/web-search.html#web-search-regions (2026-12-23)
+BEDROCK_RUNTIME_WEB_SEARCH_REGIONS: Final = frozenset({"us-east-1", "us-east-2", "us-west-2", "us-gov-west-1"})
 BEDROCK_RUNTIME_UNSUPPORTED_RESPONSE_PARAMS: Final = frozenset({"background"})
 REMOTE_IMAGE_URL_SCHEMES: Final = ("http://", "https://")
 IMAGE_BLOCK_KEYS: Final = ("content", "output")
@@ -213,6 +218,78 @@ def _without_top_p_kimi_k3_rejects(
     return {key: value for key, value in params.items() if key != "top_p"}
 
 
+def _with_tools_dropped(
+    params: Mapping[str, object], kept: Sequence[object], dropped_types: Sequence[str], supported_types: Collection[str]
+) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
+    verbose_logger.warning(
+        "Bedrock Runtime Responses API: dropping unsupported tool type(s) %s (supported: %s).",
+        list(dropped_types),
+        sorted(supported_types),
+    )
+    without_tools: Final = {key: value for key, value in params.items() if key != "tools"}
+    return {**without_tools, "tools": list(kept)} if kept else without_tools
+
+
+def _without_tool_choice_the_dropped_tools_leave_unusable(
+    params: Mapping[str, object], dropped_types: Sequence[str]
+) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
+    tool_choice: Final = _json_object(params.get("tool_choice"))
+    names_dropped_tool: Final = tool_choice is not None and tool_choice.get("type") in dropped_types
+    if "tools" in params and not names_dropped_tool:
+        return dict(params)
+    return {key: value for key, value in params.items() if key != "tool_choice"}
+
+
+def _as_object_sequence(value: object) -> Sequence[object] | None:
+    return value if isinstance(value, (list, tuple)) else None  # pyright: ignore[reportUnknownVariableType]  # narrowed from object
+
+
+def _without_unsupported_tools(
+    params: Mapping[str, object], supported_types: frozenset[str]
+) -> dict[str, object]:  # mutable-ok: becomes the map_openai_params return value
+    tools: Final = params.get("tools")
+    if not isinstance(tools, (list, tuple)):
+        return dict(params)
+    kept, dropped_types = drop_unsupported_tools(tools, supported_types)
+    if not dropped_types:
+        return dict(params)
+    return _with_tools_dropped(params, kept, dropped_types, supported_types)
+
+
+def _json_object(value: object) -> Mapping[str, object] | None:
+    return value if isinstance(value, dict) else None  # pyright: ignore[reportUnknownVariableType]  # narrowed from object
+
+
+def _web_search_type(tool: object) -> str | None:
+    tool_object: Final = _json_object(tool)
+    tool_type: Final = None if tool_object is None else tool_object.get("type")
+    return tool_type if isinstance(tool_type, str) and tool_type.startswith("web_search") else None
+
+
+def _web_search_types_drop_params_may_drop(params: Mapping[str, object], drop_params: object) -> tuple[str, ...]:
+    tools: Final = _as_object_sequence(params.get("tools"))
+    if tools is None or not drops_unsupported_params(drop_params):
+        return ()
+    return tuple(sorted({dropped for tool in tools if (dropped := _web_search_type(tool)) is not None}))
+
+
+def _without_web_search_the_region_rejects(
+    params: Mapping[str, object], region: str | None, dropped_types: Sequence[str]
+) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
+    tools: Final = _as_object_sequence(params.get("tools")) if dropped_types else None
+    if tools is None or region is None or region in BEDROCK_RUNTIME_WEB_SEARCH_REGIONS:
+        return dict(params)
+    return _without_tool_choice_the_dropped_tools_leave_unusable(
+        _with_tools_dropped(
+            params,
+            [tool for tool in tools if _web_search_type(tool) is None],
+            dropped_types,
+            BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES - {"web_search"},
+        ),
+        dropped_types,
+    )
+
+
 class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     """Responses API config for the OpenAI models on the bedrock-runtime endpoint."""
 
@@ -258,6 +335,12 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
 
     def _region_name(self, params: Mapping[str, object]) -> str:
         return self._get_aws_region_name(optional_params=dict(params), model=None)
+
+    def _source_region(self, litellm_params: GenericLiteLLMParams) -> str:
+        params: Final = dict(litellm_params)
+        return get_bedrock_host_region(self.get_complete_url(litellm_params.api_base, params)) or self._region_name(
+            params
+        )
 
     def get_complete_url(
         self,
@@ -360,21 +443,7 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         params: Final = _without_top_p_kimi_k3_rejects(
             _without_disabled_reasoning_effort(supported, model, drop_params), model, drop_params
         )
-        tools: Final = params.get("tools")
-        if not isinstance(tools, list):
-            return params
-        kept, dropped_types = drop_unsupported_tools(tools, BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES)
-        if not dropped_types:
-            return params
-        verbose_logger.warning(
-            "Bedrock Runtime Responses API: dropping unsupported tool type(s) %s (supported: %s).",
-            list(dropped_types),
-            sorted(BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES),
-        )
-        without_tools: Final = {key: value for key, value in params.items() if key != "tools"}
-        if not kept:
-            return without_tools
-        return {**without_tools, "tools": list(kept)}
+        return _without_unsupported_tools(params, BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES)
 
     def transform_responses_api_request(
         self,
@@ -385,12 +454,17 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         headers: dict,  # mutable-ok: same
     ) -> dict[str, object]:  # mutable-ok: same
         inlined: Final = MappingProxyType({url: self.fetch_image(url) for url in collect_remote_image_urls(input)})
+        droppable_web_search: Final = _web_search_types_drop_params_may_drop(
+            response_api_optional_request_params, litellm_params.drop_params
+        )
         return self._transform_inlined_request(
             model=model,
             input=inline_remote_image_urls(input, inlined),
             response_api_optional_request_params=response_api_optional_request_params,
             litellm_params=litellm_params,
             headers=headers,
+            source_region=self._source_region(litellm_params) if droppable_web_search else None,
+            droppable_web_search=droppable_web_search,
         )
 
     async def async_transform_responses_api_request(
@@ -403,12 +477,17 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     ) -> dict[str, object]:  # mutable-ok: same
         remote_urls: Final = collect_remote_image_urls(input)
         data_uris: Final = await asyncio.gather(*(self.async_fetch_image(url) for url in remote_urls))
+        droppable_web_search: Final = _web_search_types_drop_params_may_drop(
+            response_api_optional_request_params, litellm_params.drop_params
+        )
         return self._transform_inlined_request(
             model=model,
             input=inline_remote_image_urls(input, MappingProxyType(dict(zip(remote_urls, data_uris, strict=True)))),
             response_api_optional_request_params=response_api_optional_request_params,
             litellm_params=litellm_params,
             headers=headers,
+            source_region=await run_aws_signing(self._source_region, litellm_params) if droppable_web_search else None,
+            droppable_web_search=droppable_web_search,
         )
 
     def _transform_inlined_request(
@@ -418,6 +497,8 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         response_api_optional_request_params: dict[str, object],  # mutable-ok: signature fixed by the override contract
         litellm_params: GenericLiteLLMParams,
         headers: dict,  # mutable-ok: same
+        source_region: str | None,
+        droppable_web_search: Sequence[str],
     ) -> dict[str, object]:  # mutable-ok: same
         normalized_input, rewritten_types = normalize_codex_input_items(
             input, keep_encrypted_agent_messages=self.supports_encrypted_agent_messages()
@@ -430,7 +511,9 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
         return super().transform_responses_api_request(
             model=_without_chat_completions_route(model),
             input=normalized_input,
-            response_api_optional_request_params=response_api_optional_request_params,
+            response_api_optional_request_params=_without_web_search_the_region_rejects(
+                response_api_optional_request_params, source_region, droppable_web_search
+            ),
             litellm_params=litellm_params,
             headers=headers,
         )

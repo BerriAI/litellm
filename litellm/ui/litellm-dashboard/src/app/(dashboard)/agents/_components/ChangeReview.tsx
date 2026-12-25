@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useController } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import {
@@ -11,12 +11,13 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { formatFullTimestamp } from "@/components/shared/table_cells";
 import { Button } from "@/components/ui/button";
+import { Field, FieldLabel } from "@/components/ui/field";
 import { Textarea } from "@/components/ui/textarea";
-import { displayTimestamp } from "@/i18n/displayDate";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { changeReviewSchema } from "./change-review/schema";
-import { ChangeError, ChangeValue } from "./ChangeFeedback";
+import { ChangeError, ChangeValue, ChangeWarning, Fold, Loading, StateBadge } from "./ChangeFeedback";
 import {
   type AgentName,
   type ChangeDetail,
@@ -42,9 +43,8 @@ type ReviewProps = {
 };
 
 export function ChangeReview(props: ReviewProps) {
-  const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const change = useChange(props.id);
-  if (change.isPending) return <p role="status">{t("loading")}</p>;
+  if (change.isPending) return <Loading />;
   if (!change.data) {
     return (
       <ChangeError failure={loadFailure(change.error)} action={{ label: "retry", run: () => void change.refetch() }} />
@@ -70,20 +70,29 @@ function Summary({ row, listed: newestListed, admin, userId, agents, teams }: Su
   const people = usePeople({ admin, userId }, [[row.created_by, row.decided_by]]);
   const team = teams?.find((known) => known.team_id === row.team_id)?.team_alias || row.team_id;
   return (
-    <div className="grid gap-1 break-all">
-      <h3 className="font-semibold">
-        {name && `${name} · `}
-        {t(`kind.${row.kind}`)}
-      </h3>
+    <div className="grid gap-1 wrap-anywhere">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="text-base font-semibold">
+          {name && `${name} · `}
+          {t(`kind.${row.kind}`)}
+        </h3>
+        <StateBadge state={stateKey(row, current)} />
+      </div>
       <p className="text-muted-foreground">
-        {t(stateKey(row, current))} ·{" "}
-        {t("author", { author: people.author(row.created_by), time: displayTimestamp(new Date(row.created_at)) })}
+        {t("author", {
+          author: people.author(row.created_by),
+          time: formatFullTimestamp(new Date(row.created_at)),
+        })}
       </p>
       {team && <p className="text-muted-foreground">{t("team", { team })}</p>}
       {row.version !== null && <p>{t("version", { version: row.version })}</p>}
       {row.restored_from !== null && <p>{t("restored", { version: row.restored_from })}</p>}
       {row.decided_by && <p>{people.decision(row.decided_by)}</p>}
-      {row.note && <blockquote className="border-l-2 pl-3 whitespace-pre-wrap">{row.note}</blockquote>}
+      {row.note && (
+        <blockquote className="mt-1 rounded-r-md border-l-2 bg-muted px-3 py-2 whitespace-pre-wrap">
+          {row.note}
+        </blockquote>
+      )}
     </div>
   );
 }
@@ -94,12 +103,11 @@ function Comparison({ row, admin }: { row: ChangeDetail; admin: boolean }) {
   return (
     <>
       {diff.success && <ReviewDiff diff={diff.data} />}
-      {!diff.success && row.actions.includes("reject") && <p role="alert">{t("noDiff")}</p>}
+      {!diff.success && row.actions.includes("reject") && <ChangeWarning>{t("noDiff")}</ChangeWarning>}
       {row.config && (
-        <details open={!diff.success}>
-          <summary className="cursor-pointer font-medium">{admin ? t("snapshot") : t("yours")}</summary>
+        <Fold title={admin ? t("snapshot") : t("yours")} defaultOpen={!diff.success}>
           <ChangeValue value={row.config} />
-        </details>
+        </Fold>
       )}
     </>
   );
@@ -117,6 +125,7 @@ function ReviewBody({ row, admin, userId, agents, teams, onAgentChanged, onOpen,
   const { t } = useTranslation("translation", { keyPrefix: "agents.changes" });
   const { control, handleSubmit } = useZodForm(changeReviewSchema, { defaultValues: { note: "" } });
   const { field: note } = useController({ control, name: "note" });
+  const noteId = useId();
   const action = useChangeAction(() => onAgentChanged(row.resource_id));
   const blocked = action.busy || Boolean(action.failure?.reloadFirst);
   const restorable = admin && row.status === "deployed" && row.config ? row.version : null;
@@ -134,18 +143,18 @@ function ReviewBody({ row, admin, userId, agents, teams, onAgentChanged, onOpen,
   return (
     <div className="grid min-w-0 gap-4 break-words">
       <Summary row={row} listed={listed} admin={admin} userId={userId} agents={agents} teams={teams} />
-      {stale && <p role="alert">{row.current_version === null ? t("gone") : t("stale")}</p>}
+      {stale && <ChangeWarning>{row.current_version === null ? t("gone") : t("stale")}</ChangeWarning>}
       <Comparison row={row} admin={admin} />
-      {admin && row.actions.includes("withdraw") && <p>{t("selfReview")}</p>}
+      {admin && row.actions.includes("withdraw") && <p className="text-muted-foreground">{t("selfReview")}</p>}
       {action.failure && (
         <ChangeError failure={action.failure} action={{ label: "reload", run: () => void action.reload() }} />
       )}
       {row.actions.includes("reject") && (
         <>
-          <label className="grid gap-2">
-            {t("note")}
-            <Textarea value={note.value} maxLength={2000} disabled={blocked} onChange={note.onChange} />
-          </label>
+          <Field className="gap-1">
+            <FieldLabel htmlFor={noteId}>{t("note")}</FieldLabel>
+            <Textarea id={noteId} value={note.value} maxLength={2000} disabled={blocked} onChange={note.onChange} />
+          </Field>
           <div className="flex flex-wrap justify-end gap-2">
             <Button variant="outline" disabled={blocked || !note.value.trim()} onClick={decide(false)}>
               {t("reject")}
@@ -161,7 +170,7 @@ function ReviewBody({ row, admin, userId, agents, teams, onAgentChanged, onOpen,
       {row.actions.includes("withdraw") && (
         <Button
           variant="outline"
-          className="w-fit"
+          className="justify-self-end"
           disabled={blocked}
           onClick={() => action.send({ type: "withdraw", id: row.id })}
         >
@@ -182,7 +191,7 @@ function SendAgain({ row, blocked, onEdit }: { row: ChangeDetail; blocked: boole
   const deleted = row.made_from !== null && row.current_version === null;
   if (row.suggested_change === null || deleted) return null;
   return (
-    <Button className="w-fit" disabled={blocked} onClick={() => onEdit(row)}>
+    <Button className="justify-self-end" disabled={blocked} onClick={() => onEdit(row)}>
       {t("revise")}
     </Button>
   );
@@ -210,7 +219,9 @@ function Restore({ versions, current, version, blocked, onRestore }: RestoreProp
   };
   return (
     <AlertDialog open={confirming} onOpenChange={setConfirming}>
-      <AlertDialogTrigger render={<Button className="w-fit" disabled={blocked} />}>{t("restore")}</AlertDialogTrigger>
+      <AlertDialogTrigger render={<Button className="justify-self-end" disabled={blocked} />}>
+        {t("restore")}
+      </AlertDialogTrigger>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{t("restore")}</AlertDialogTitle>
