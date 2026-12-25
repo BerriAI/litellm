@@ -259,6 +259,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._sent_refusal_events: bool = False
         self._annotation_index: int = 0
         self._annotations_awaiting_message: tuple[ChatCompletionAnnotation, ...] = ()
+        self._open_message_annotations: tuple[GenericResponseOutputItemContentAnnotation, ...] = ()
         self.litellm_model_response: ModelResponse | TextCompletionResponse | None = None
         self.completed_response = None
         self.final_text: str = ""
@@ -1195,6 +1196,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         item_id: Final = self._message_item_id()
         output_index: Final = self._message_index()
         text: Final = "".join(self._open_message_text_parts)
+        annotations: Final = annotations_within_text(self._open_message_annotations, 0, len(text))
         self._pending_response_events.extend(
             (
                 OutputTextDoneEvent(
@@ -1209,7 +1211,9 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                     item_id=item_id,
                     output_index=output_index,
                     content_index=0,
-                    part=ContentPartDonePartOutputText(type="output_text", text=text, annotations=[], logprobs=None),
+                    part=ContentPartDonePartOutputText(
+                        type="output_text", text=text, annotations=[*annotations], logprobs=None
+                    ),
                 ),
                 OutputItemDoneEvent(
                     type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
@@ -1220,7 +1224,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                             "status": "completed",
                             "type": "message",
                             "role": "assistant",
-                            "content": [{"type": "output_text", "text": text, "annotations": []}],
+                            "content": [{"type": "output_text", "text": text, "annotations": [*annotations]}],
                         }
                     ),
                 ),
@@ -1239,6 +1243,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._closed_message_text_length += len(text)
         self._closed_message_text_lengths.append(self._closed_message_text_length)
         self._open_message_text_parts = []
+        self._open_message_annotations = ()
         self._cached_item_id = None
         self._message_output_index = None
         self.sent_message_item_added_event = False
@@ -1851,6 +1856,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             self._closed_message_text_length,
             None,
         )
+        self._open_message_annotations = (*self._open_message_annotations, *response_annotations)
         self._pending_response_events.extend(
             self._annotation_added_event(item_id, annotation) for annotation in response_annotations
         )

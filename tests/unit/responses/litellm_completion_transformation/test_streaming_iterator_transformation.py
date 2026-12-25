@@ -3161,6 +3161,44 @@ def test_a_citation_sent_after_reasoning_split_the_text_sits_on_the_message_it_c
     ] == ["Danube"]
 
 
+def test_a_citation_streamed_on_a_message_that_later_reasoning_closes_is_in_that_message_done_events() -> None:
+    first: Final = "Linz is in Austria. "
+    cited_early: Final = _chunk("")
+    cited_early.choices[0].delta.annotations = [
+        {
+            "type": "url_citation",
+            "url_citation": {"start_index": 0, "end_index": 4, "url": "https://example.com/linz", "title": "Linz"},
+        }
+    ]
+
+    events: Final = list(
+        _build_iterator(
+            [
+                _chunk(first),
+                cited_early,
+                _unsigned_reasoning_chunk("Which river?"),
+                _chunk("It is on the Danube.", finish_reason="stop"),
+            ]
+        )
+    )
+
+    announced: Final = next(event for event in events if event.type == "response.output_text.annotation.added")
+    part_done: Final = next(
+        event
+        for event in events
+        if event.type == "response.content_part.done" and event.output_index == announced.output_index
+    )
+    item_done: Final = next(
+        event
+        for event in events
+        if event.type == "response.output_item.done" and event.output_index == announced.output_index
+    )
+    assert [first[cite.start_index : cite.end_index] for cite in part_done.part.annotations] == ["Linz"]
+    assert [first[cite["start_index"] : cite["end_index"]] for cite in item_done.item.content[0]["annotations"]] == [
+        "Linz"
+    ]
+
+
 def test_a_disconnect_during_unsigned_reasoning_after_text_keeps_that_reasoning_in_the_partial_response() -> None:
     plan: Final = "I will check Linz first. "
     iterator: Final = _build_iterator(
