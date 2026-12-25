@@ -138,7 +138,10 @@ def _streamed_chunks(client, auth_as, model: str, user_agent: str, **request: ob
 
 def _usage_by_finish_reason(chunks: list[dict[str, object]]) -> list[tuple[object, dict[str, object]]]:
     return [
-        (chunk["choices"][0]["finish_reason"] if chunk["choices"] else None, {key: usage[key] for key in MISTRAL_STREAM_USAGE})
+        (
+            chunk["choices"][0]["finish_reason"] if chunk["choices"] else None,
+            {key: usage[key] for key in MISTRAL_STREAM_USAGE},
+        )
         for chunk in chunks
         if (usage := chunk.get("usage"))
     ]
@@ -178,6 +181,31 @@ def test_a_mistral_sdk_client_gets_usage_on_the_finish_chunk_without_asking_for_
     assert all(chunk["choices"] for chunk in chunks)
     assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
     assert ("prompt_filter_results" in chunks[0]) == (model == "gpt-5.4-mini")
+
+
+def _without_ids(chunks: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [{key: value for key, value in chunk.items() if key not in ("id", "created")} for chunk in chunks]
+
+
+@pytest.mark.parametrize("model", ["mistral-large-4-0", "gpt-5.4-mini"])
+@pytest.mark.parametrize(
+    ("general_settings", "request_fields"),
+    [
+        ({"always_include_stream_usage": True}, {}),
+        ({}, {"stream_options": {"include_usage": True}}),
+    ],
+    ids=["admin-turned-usage-on", "client-asked-for-usage"],
+)
+def test_a_mistral_sdk_client_that_asked_for_usage_gets_the_stream_any_client_gets(
+    client, auth_as, mistral_and_azure_streams, monkeypatch, model, general_settings, request_fields
+):
+    monkeypatch.setattr(proxy_server, "general_settings", general_settings)
+
+    openai_chunks = _streamed_chunks(client, auth_as, model, "OpenAI/Python 2.8.1", **request_fields)
+    mistral_chunks = _streamed_chunks(client, auth_as, model, "mistral-client-python/3.5.0", **request_fields)
+
+    assert _without_ids(mistral_chunks) == _without_ids(openai_chunks)
+    assert any(chunk.get("usage") for chunk in mistral_chunks)
 
 
 @pytest.mark.parametrize(

@@ -11979,6 +11979,14 @@ def _sent_by_mistral_sdk(request: Request | None) -> bool:
     return request is not None and is_mistral_sdk_user_agent(request.headers.get("user-agent", ""))
 
 
+def _usage_left_to_the_proxy(
+    request_data: Mapping[str, object], settings: Mapping[str, object], strip_stream_usage: bool
+) -> bool:
+    if isinstance(settings.get("always_include_stream_usage"), bool):
+        return False
+    return strip_stream_usage or "stream_options" not in request_data
+
+
 async def _iter_with_keepalive(
     aiter: AsyncIterator[object],
     resolve_keepalive_seconds: Callable[[object], float],
@@ -12267,11 +12275,9 @@ async def async_data_generator(
         resolve_keepalive_seconds: Final = _make_keepalive_resolver(request_data)
         initial_keepalive_seconds: Final = resolve_keepalive_seconds(response)
         chunk_source: Final = (
-            mistral_shaped_stream(
-                stream_iterator,
-                adds_unrequested_usage=response_model_settings.get("always_include_stream_usage") is not False,
-            )
+            mistral_shaped_stream(stream_iterator)
             if _sent_by_mistral_sdk(request)
+            and _usage_left_to_the_proxy(request_data, response_model_settings, strip_stream_usage)
             else stream_iterator
         )
         stream_source = (
