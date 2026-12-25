@@ -772,6 +772,12 @@ class _StreamedMcpScan:
         )
 
 
+def _is_guardrail_block(failure: BaseException) -> bool:
+    from litellm.integrations.custom_guardrail import is_guardrail_intervention
+
+    return isinstance(failure, Exception) and is_guardrail_intervention(failure)
+
+
 async def _guardrailed_with_texts_alone(
     batched_scan: Awaitable[GenericGuardrailAPIInputs],
     texts_alone: Sequence[str],
@@ -782,9 +788,9 @@ async def _guardrailed_with_texts_alone(
     outcomes: Final = await asyncio.gather(
         batched_scan, *(scan(GenericGuardrailAPIInputs(texts=[text])) for text in texts_alone), return_exceptions=True
     )
-    failure: Final = next((outcome for outcome in outcomes if isinstance(outcome, BaseException)), None)
-    if failure is not None:
-        raise failure
+    failures: Final = tuple(outcome for outcome in outcomes if isinstance(outcome, BaseException))
+    if failures:
+        raise next(filter(_is_guardrail_block, failures), failures[0])
     guardrailed: Final = tuple(outcome for outcome in outcomes if not isinstance(outcome, BaseException))
     return guardrailed[0], tuple(
         _only_text(inputs.get("texts"), text) for inputs, text in zip(guardrailed[1:], texts_alone, strict=True)

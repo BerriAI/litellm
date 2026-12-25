@@ -5023,6 +5023,26 @@ class _ReplyAfterMcpBlockGuardrail(CustomGuardrail):
         return inputs
 
 
+class _ReplyErrorsMcpBlockGuardrail(CustomGuardrail):
+    def __init__(self, blocked_text: str) -> None:
+        super().__init__(guardrail_name="erroring-reply-scan")
+        self.blocked_text: Final = blocked_text
+
+    def scans_each_text_separately(self) -> bool:
+        return False
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        if list(inputs.get("texts") or []) == [self.blocked_text]:
+            raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message="blocked MCP result")
+        raise RuntimeError("the guardrail vendor timed out")
+
+
 _SET_BY_GUARDRAIL: Final[ContextVar[str]] = ContextVar("set_by_guardrail", default="unset")
 
 
@@ -5483,6 +5503,16 @@ class TestOutputMcpConnectorBlocks:
             )
 
         assert guardrail.finished_scans == [["Calling tools"]]
+
+    @pytest.mark.asyncio
+    @_STREAMED
+    async def test_a_blocked_mcp_result_wins_over_a_reply_scan_that_errors(self, streamed: bool) -> None:
+        with pytest.raises(GuardrailRaisedException):
+            await _scan_output(
+                _mixed_hand_back_response_with_mcp_result("Calling tools", "owner is POISON"),
+                _ReplyErrorsMcpBlockGuardrail(blocked_text="owner is POISON"),
+                streamed,
+            )
 
     @pytest.mark.asyncio
     async def test_every_scan_of_a_streamed_mixed_hand_back_without_a_reply_carries_texts(self) -> None:
