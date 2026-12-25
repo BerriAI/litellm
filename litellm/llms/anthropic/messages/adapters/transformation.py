@@ -1905,8 +1905,10 @@ class LiteLLMAnthropicMessagesAdapter:
             new_kwargs=new_kwargs,
         )
         ## CONVERT TOOLS
-        typed_tools_as_functions: Final = custom_llm_provider in TYPED_TOOL_FUNCTION_PROVIDERS and not (
-            self._is_claude_target(anthropic_message_request["model"], custom_llm_provider)
+        typed_tools_as_functions: Final = custom_llm_provider in TYPED_TOOL_FUNCTION_PROVIDERS and not any(
+            self._is_claude_target(name, custom_llm_provider)
+            for name in (anthropic_message_request["model"], deployment_base_model(deployment_model_info))
+            if isinstance(name, str)
         )
         request_tools: Final = _request_tools(anthropic_message_request)
         unsupported_tools: Final = unsupported_typed_tools(request_tools) if typed_tools_as_functions else ()

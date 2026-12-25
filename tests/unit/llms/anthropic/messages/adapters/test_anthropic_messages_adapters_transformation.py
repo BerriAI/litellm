@@ -7973,3 +7973,13 @@ def test_drop_params_on_the_chat_route_sends_no_tool_choice_once_every_tool_was_
     request: Final = _chat_request("gpt-6.1-sol", "azure", True, tools=[_CHAT_WEB_FETCH], tool_choice=tool_choice)
     assert "tools" not in request
     assert "tool_choice" not in request
+
+
+def test_the_chat_route_keeps_a_typed_tool_native_for_a_deployment_whose_base_model_is_claude():
+    translated, _ = LiteLLMAnthropicMessagesAdapter().translate_anthropic_to_openai(
+        {"model": "gateway-model", "max_tokens": 64, "messages": [{"role": "user", "content": "List /tmp."}], "tools": [_CHAT_WEB_FETCH]},
+        custom_llm_provider="openai",
+        deployment_model_info={"base_model": "anthropic/claude-opus-5-5"},
+        drop_params=False,
+    )
+    assert translated["tools"] == [_CHAT_WEB_FETCH]

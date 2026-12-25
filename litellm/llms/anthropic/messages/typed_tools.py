@@ -160,7 +160,13 @@ def _computer_properties(version: str, zoom: bool) -> Mapping[str, object]:
         "start_coordinate": _integers(2, "[x, y] pixel position where left_click_drag starts."),
     }
     if version < _COMPUTER_MODIFIERS_SINCE:
-        return {"action": _enum(_COMPUTER_ACTIONS_20241022), **pointer}
+        return {
+            "action": _enum(_COMPUTER_ACTIONS_20241022),
+            **pointer,
+            "coordinate": _integers(
+                2, "[x, y] pixel position for mouse_move or the end of left_click_drag. Clicks act where the cursor is."
+            ),
+        }
     modifiers: Final[Mapping[str, object]] = {
         **pointer,
         "text": _string(
