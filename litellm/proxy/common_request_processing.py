@@ -2212,7 +2212,11 @@ def _anthropic_late_error_frame(status_code: int, body: bytes) -> AnthropicError
         error_object: Final = sse_error_object(payload)
         message: Final = None if error_object is None else error_object.get("message")
         return anthropic_error_sse_frame(
-            status_code=status_code, raw_message=message if isinstance(message, str) else payload
+            status_code=status_code,
+            raw_message=message if isinstance(message, str) else payload,
+            provider_specific_fields=None
+            if error_object is None
+            else object_mapping(error_object.get("provider_specific_fields")),
         )
 
 

@@ -16159,7 +16159,7 @@ def test_ttft_keepalive_ends_a_late_responses_failure_with_an_error_event_and_no
 
 
 @pytest.mark.parametrize(
-    "error_response,expected_type,expected_message",
+    "error_response,expected_type,expected_message,expected_fields",
     [
         (
             JSONResponse(
@@ -16168,18 +16168,20 @@ def test_ttft_keepalive_ends_a_late_responses_failure_with_an_error_event_and_no
             ),
             "overloaded_error",
             "upstream is busy",
+            None,
         ),
         (
             Response(status_code=500, content="upstream hung up before its first byte", media_type="text/plain"),
             "api_error",
             "upstream hung up before its first byte",
+            None,
         ),
         (
             StreamingResponse(
                 iter(
                     [
                         b'data: {"error": {"message": "Violated content policy", "type": "invalid_request_error",'
-                        b' "code": "400"}}\n\n',
+                        b' "code": "400", "provider_specific_fields": {"guardrail_name": "fruit-filter"}}}\n\n',
                         b"data: [DONE]\n\n",
                     ]
                 ),
@@ -16188,12 +16190,13 @@ def test_ttft_keepalive_ends_a_late_responses_failure_with_an_error_event_and_no
             ),
             "invalid_request_error",
             "Violated content policy",
+            {"guardrail_name": "fruit-filter"},
         ),
     ],
     ids=["anthropic_error_body", "plain_text_body", "guardrail_refusal_error_stream"],
 )
 def test_ttft_keepalive_ends_a_late_anthropic_error_body_with_an_error_event_and_no_done(
-    error_response: Response, expected_type: str, expected_message: str
+    error_response: Response, expected_type: str, expected_message: str, expected_fields: Mapping[str, str] | None
 ) -> None:
     async def slow_error_body() -> Response:
         await asyncio.sleep(0.2)
@@ -16212,6 +16215,7 @@ def test_ttft_keepalive_ends_a_late_anthropic_error_body_with_an_error_event_and
         assert event_line == "event: error"
         assert event["type"] == "error"
         assert (event["error"]["type"], event["error"]["message"]) == (expected_type, expected_message)
+        assert event["error"].get("provider_specific_fields") == expected_fields
 
     loop: Final = AutojumpClockLoop()
     try:
