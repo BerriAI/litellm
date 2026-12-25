@@ -1654,7 +1654,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
         )
         layer_keys: Final = tuple(key for key, _ in keyed_layers)
         top_level_fields: Final = next(
-            (fields for key, fields in zip(layer_keys, rewritten, strict=True) if key is None), {}
+            (fields for key, fields in zip(layer_keys, rewritten, strict=True) if key is None), dict[str, object]()
         )
         nested_layers: Final = {
             key: {**kept.fields, **fields}

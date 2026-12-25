@@ -266,10 +266,14 @@ class GenerateContentHelper:
         system_instruction: Final = kwargs.get("systemInstruction") or kwargs.get("system_instruction")
         # Native top-level REST fields arrive as loose kwargs and are otherwise dropped.
         loose_request_fields: Final = {field: kwargs[field] for field in top_level_fields if field in kwargs}
-        sent_at_top_level: Final = {**loose_request_fields, "systemInstruction": system_instruction, "tools": tools}
+        empty_at_top_level: Final = {
+            **{field: not value for field, value in loose_request_fields.items()},
+            "systemInstruction": not system_instruction,
+            "tools": not tools,
+        }
         native_request_fields: Final[dict[str, object]] = {
             **loose_request_fields,
-            **{field: value for field, value in config_request_fields.items() if not sent_at_top_level.get(field)},
+            **{field: value for field, value in config_request_fields.items() if empty_at_top_level.get(field, True)},
         }
         request_body: Final = generate_content_provider_config.transform_generate_content_request(
             model=model,

@@ -158,6 +158,7 @@ _CONFIG_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _JSON_OBJECT_SCHEMA: Final = TypeAdapter(dict[str, JsonValue])
 _Validated = TypeVar("_Validated")
 _GENAI_CONTENT_PARTS: Final = TypeAdapter(Sequence[object])
+_GENAI_TOOL_CONFIG: Final = TypeAdapter(_GenAIToolConfig)
 _GENAI_INLINE_DATA: Final = TypeAdapter(_GenAIInlineData)
 _GENAI_FILE_DATA: Final = TypeAdapter(_GenAIFileData)
 _GENAI_FUNCTION_RESPONSE: Final = TypeAdapter(_GenAIFunctionResponse)
@@ -682,7 +683,9 @@ class GoogleGenAIAdapter:
         )
         tools: Final = kwargs.get("tools") or config_fields.get("tools")
         tool_config: Final = (
-            kwargs.get("toolConfig") or kwargs.get("tool_config") or _first_present(config_fields, _TOOL_CONFIG_KEYS)
+            kwargs.get("toolConfig")
+            or kwargs.get("tool_config")
+            or _validated(_GENAI_TOOL_CONFIG, _first_present(config_fields, _TOOL_CONFIG_KEYS))
         )
 
         # Normalize contents to list format
