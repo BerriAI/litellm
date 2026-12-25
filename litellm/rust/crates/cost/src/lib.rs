@@ -16,6 +16,7 @@ pub mod ocr;
 mod per_second;
 pub mod price;
 pub mod priced;
+pub mod provider_tool_fees;
 pub mod query;
 pub mod quote;
 pub mod rates;

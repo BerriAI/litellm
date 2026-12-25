@@ -1,7 +1,9 @@
 //! The prices a caller or a row states outright: `custom_cost_per_token`, `custom_cost_per_second` and a row's
 //! per-second rate, and the Azure Prompt Shield price a guardrail is configured with
 
+use litellm_cost::provider_tool_fees::ProviderToolFee;
 use litellm_cost::{CallLength, FlatAmounts, FlatCounts, LengthRates};
+use litellm_host_python::from_py_argument;
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
 
@@ -97,4 +99,12 @@ pub(crate) fn azure_prompt_shield_cost(
         cost_tier == Some("free"),
         price_per_1000_text_records,
     )
+}
+
+/// What a provider charges for a tool it ran beside the tokens. `fee` names the fee and carries the counts the host
+/// read off the usage and the rates it read off the row
+#[pyfunction]
+pub(crate) fn provider_tool_fee(fee: &Bound<'_, PyAny>) -> PyResult<f64> {
+    let fee: ProviderToolFee = from_py_argument(fee)?;
+    Ok(fee.cost())
 }

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from litellm.cost.shared.web_search_requests import google_maps_grounding_requests
+from litellm.rust_bridge._rust import provider_tool_fee
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
@@ -21,10 +22,14 @@ def cost_per_generated_song(songs: int, model_info: "ModelInfo") -> float:
     song is read off the response. The row carries the price in ``output_cost_per_image``.
     """
     output_modalities: Final = model_info.get("supported_output_modalities") or ()
-    per_song: Final = model_info.get("output_cost_per_image")
-    if not per_song or "audio" not in output_modalities or "image" in output_modalities:
-        return 0.0
-    return per_song * songs
+    return provider_tool_fee(
+        {
+            "fee": "generated_song",
+            "songs": songs,
+            "per_song": model_info.get("output_cost_per_image"),
+            "audio_only": "audio" in output_modalities and "image" not in output_modalities,
+        }
+    )
 
 
 def generated_songs(response: object | None) -> int:
@@ -83,9 +88,7 @@ def cost_per_web_search_request(usage: "Usage", model_info: "ModelInfo") -> floa
     from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
     from litellm.types.utils import PromptTokensDetailsWrapper
 
-    _DEFAULT_COST: Final = 35e-3
     search_costs: Final = model_info.get("search_context_cost_per_query") or {}
-    _cost: Final = search_costs.get("search_context_size_medium", _DEFAULT_COST)
 
     requests_from_prompt_details: Final = (
         usage.prompt_tokens_details.web_search_requests
@@ -101,16 +104,14 @@ def cost_per_web_search_request(usage: "Usage", model_info: "ModelInfo") -> floa
     requests_from_server_tool_use: Final = get_web_search_requests_from_usage(usage)
     number_of_web_search_requests: Final = requests_from_prompt_details or requests_from_server_tool_use or 0
 
-    billing_mode: Final = model_info.get("web_search_billing_unit") or "per_prompt"
-    billable_requests: Final = (
-        1 if (number_of_web_search_requests > 0 and billing_mode == "per_prompt") else number_of_web_search_requests
+    return provider_tool_fee(
+        {
+            "fee": "google_search_grounding",
+            "requests": number_of_web_search_requests,
+            "listed": search_costs.get("search_context_size_medium"),
+            "billing_unit": model_info.get("web_search_billing_unit"),
+        }
     )
-
-    return _cost * billable_requests
-
-
-GOOGLE_MAPS_GROUNDING_DEFAULT_COST_PER_QUERY: Final = 14e-3
-GOOGLE_MAPS_GROUNDING_DEFAULT_COST_PER_PROMPT: Final = 25e-3
 
 
 def cost_per_google_maps_grounding_request(usage: "Usage", model_info: "ModelInfo") -> float:
@@ -124,16 +125,11 @@ def cost_per_google_maps_grounding_request(usage: "Usage", model_info: "ModelInf
     The rate comes from ``google_maps_grounding_cost_per_query`` in ``model_info``, falling back
     to Google's list price for that billing unit when the pricing JSON has no entry yet.
     """
-    requests: Final = google_maps_grounding_requests(usage)
-    if not requests or requests <= 0:
-        return 0.0
-    billing_mode: Final = model_info.get("web_search_billing_unit") or "per_prompt"
-    default_cost: Final = (
-        GOOGLE_MAPS_GROUNDING_DEFAULT_COST_PER_QUERY
-        if billing_mode == "per_query"
-        else GOOGLE_MAPS_GROUNDING_DEFAULT_COST_PER_PROMPT
+    return provider_tool_fee(
+        {
+            "fee": "google_maps_grounding",
+            "requests": google_maps_grounding_requests(usage) or 0,
+            "listed": model_info.get("google_maps_grounding_cost_per_query"),
+            "billing_unit": model_info.get("web_search_billing_unit"),
+        }
     )
-    configured_cost: Final = model_info.get("google_maps_grounding_cost_per_query")
-    cost: Final = default_cost if configured_cost is None else configured_cost
-    billed_requests: Final = requests if billing_mode == "per_query" else 1
-    return cost * billed_requests

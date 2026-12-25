@@ -9,13 +9,13 @@ import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
+from pydantic import TypeAdapter
+
+from litellm.rust_bridge._rust import provider_tool_fee
 from litellm.types.utils import PromptTokensDetailsWrapper, Usage
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo
-
-# https://docs.x.ai/developers/pricing#tools-pricing — default when unset in model map
-_DEFAULT_WEB_SEARCH_COST_PER_CALL: Final = 5.0 / 1000.0
 
 
 def apply_server_side_tool_usage_details_to_usage(usage: Usage, details: Mapping[str, object] | None) -> None:
@@ -48,30 +48,14 @@ def reported_cost(usage: "Usage") -> float | None:
     return float(reported_cost)
 
 
-def _web_search_cost_per_call_from_model_info(model_info: "ModelInfo") -> float:
-    """
-    Per-invocation web_search price from model_info when configured.
-
-    Prefer ``search_context_cost_per_query`` (same shape as Gemini/Anthropic web
-    search pricing in the model cost map). Fall back to current xAI list pricing.
-    """
-    search_costs: Final = model_info.get("search_context_cost_per_query")
-    if not isinstance(search_costs, Mapping):
-        return _DEFAULT_WEB_SEARCH_COST_PER_CALL
-    for value in (
-        search_costs.get("search_context_size_medium"),
-        search_costs.get("search_context_size_low"),
-        search_costs.get("search_context_size_high"),
-    ):
-        if value is None:
-            continue
-        try:
-            cost = float(value)
-        except (TypeError, ValueError):
-            continue
-        if cost > 0:
-            return cost
-    return _DEFAULT_WEB_SEARCH_COST_PER_CALL
+def _listed_price(search_costs: Mapping[str, object], size: str) -> float | None:
+    value: Final = search_costs.get(size)
+    if value is None:
+        return None
+    try:
+        return float(value)  # pyright: ignore[reportArgumentType]  # a row may hold the price as text
+    except (TypeError, ValueError):
+        return None
 
 
 def cost_per_web_search_request(usage: "Usage", model_info: "ModelInfo") -> float:
@@ -94,4 +78,18 @@ def cost_per_web_search_request(usage: "Usage", model_info: "ModelInfo") -> floa
         return 0.0
     if web_search_calls <= 0:
         return 0.0
-    return _web_search_cost_per_call_from_model_info(model_info) * web_search_calls
+    listed: Final[object] = model_info.get("search_context_cost_per_query")
+    search_costs: Final[Mapping[str, object]] = (
+        TypeAdapter(Mapping[str, object]).validate_python(listed) if isinstance(listed, Mapping) else {}
+    )
+    return provider_tool_fee(
+        {
+            "fee": "xai_web_search",
+            "calls": web_search_calls,
+            "listed": [
+                _listed_price(search_costs, "search_context_size_medium"),
+                _listed_price(search_costs, "search_context_size_low"),
+                _listed_price(search_costs, "search_context_size_high"),
+            ],
+        }
+    )

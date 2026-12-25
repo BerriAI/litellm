@@ -10,7 +10,7 @@ pub(crate) use query::{
 };
 pub(crate) use shared::{
     azure_prompt_shield_cost, cost_per_second, cost_per_token_custom_pricing_helper,
-    per_second_pricing_cost_from_info,
+    per_second_pricing_cost_from_info, provider_tool_fee,
 };
 
 use std::time::Duration;

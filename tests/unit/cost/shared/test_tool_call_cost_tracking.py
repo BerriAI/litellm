@@ -509,7 +509,8 @@ def test_web_search_gate_reads_server_side_tool_usage_details_without_citations(
     usage.server_side_tool_usage_details; a searched answer with no url_citation
     annotations must still be billed for its web search calls.
     """
-    from litellm.cost.chat.providers.xai import _DEFAULT_WEB_SEARCH_COST_PER_CALL
+    # xAI list price per web search call, https://docs.x.ai/developers/pricing#tools-pricing (2026-12)
+    _DEFAULT_WEB_SEARCH_COST_PER_CALL = 5.0 / 1000.0
     from litellm.types.utils import Usage
 
     usage = Usage(

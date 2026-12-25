@@ -15,6 +15,7 @@ from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
 from litellm.exceptions import ModelNotMappedError
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
+from litellm.rust_bridge._rust import provider_tool_fee
 from litellm.types.llms.anthropic import advisor_iteration
 
 if TYPE_CHECKING:
@@ -167,14 +168,13 @@ def get_cost_for_anthropic_web_search(
     if web_search_requests is None:
         return 0.0
 
-    ## Get the cost per web search request
     search_context_pricing: Final[SearchContextCostPerQuery] = (
         model_info.get("search_context_cost_per_query") or SearchContextCostPerQuery()
     )
-    cost_per_web_search_request: Final = search_context_pricing.get("search_context_size_medium", 0.0)
-    if cost_per_web_search_request is None or cost_per_web_search_request == 0.0:
-        return 0.0
-
-    ## Calculate the total cost
-    total_cost: Final = cost_per_web_search_request * web_search_requests
-    return total_cost
+    return provider_tool_fee(
+        {
+            "fee": "anthropic_web_search",
+            "requests": web_search_requests,
+            "listed": search_context_pricing.get("search_context_size_medium", 0.0),
+        }
+    )

@@ -2294,6 +2294,7 @@ class Budgets:
 def azure_prompt_shield_cost(
     text_records: float, cost_tier: str | None, price_per_1000_text_records: float | None
 ) -> float | None: ...
+def provider_tool_fee(fee: Mapping[str, object]) -> float: ...
 def billable_service_tier(requested: str | None, served: str | None) -> str | None: ...
 def cost_per_second(
     model: str, custom_llm_provider: str | None, duration: float = 0.0, row: Mapping[str, object] | None = None
@@ -2980,6 +2981,7 @@ __all__ = [
     "auth_route_matches_prefix",
     "auth_route_matches_wildcard",
     "azure_prompt_shield_cost",
+    "provider_tool_fee",
     "billable_route_passthrough_prefixes",
     "billable_service_tier",
     "budget_check_decision",
