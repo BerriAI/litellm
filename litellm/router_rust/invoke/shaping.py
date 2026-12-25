@@ -782,6 +782,7 @@ def update_kwargs_with_deployment(
     splits_stream_timeout: bool = False,
     opens_responses_socket: bool = False,
     caller_only_keys: frozenset[str] = frozenset(),
+    resolves_timeouts_like_chat: bool = False,
 ) -> None:
     """``_update_kwargs_with_deployment``, in place on the attempt's kwargs."""
     deployment_params: Final = as_dict(deployment.get("litellm_params"))
@@ -920,7 +921,7 @@ def update_kwargs_with_deployment(
     kwargs["model_info"] = (  # rebind-ok: the request kwargs are shaped in place, as the Python router shapes them
         call_model_info
     )
-    _set_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout)
+    _set_timeouts(shaping, deployment_params, kwargs, function_name, splits_stream_timeout, resolves_timeouts_like_chat)
     ttft_timeout: Final = stream_ttft_timeout(kwargs, deployment_params)
     if kwargs.get("stream") and ttft_timeout is not None:
         kwargs["stream_ttft_timeout"] = ttft_timeout  # rebind-ok: the attempt's kwargs are shaped in place
@@ -943,8 +944,9 @@ def _set_timeouts(
     kwargs: MutableMapping[str, object],  # mutable-ok: the request kwargs the Python router mutates in place
     function_name: str | None,
     splits_stream_timeout: bool,
+    resolves_timeouts_like_chat: bool,
 ) -> None:
-    if function_name == "_ageneric_api_call_with_fallbacks":
+    if function_name == "_ageneric_api_call_with_fallbacks" and not resolves_timeouts_like_chat:
         from litellm.passthrough.timeout_utils import resolve_llm_passthrough_timeout
 
         router_timeout: Final = (

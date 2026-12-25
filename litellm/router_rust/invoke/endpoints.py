@@ -1246,6 +1246,14 @@ def _bedrock_model_id(model_name: str) -> str:
     return CommonUtils.encode_bedrock_runtime_modelid_arn(arn) if arn.startswith("arn:") else aws_model_id
 
 
+def _generate_content_takes_chat_bridge(handler: str | None, deployment_params: Mapping[str, object]) -> bool:
+    if handler not in ("agenerate_content", "agenerate_content_stream"):
+        return False
+    from litellm.google_genai.main import takes_chat_completions_bridge
+
+    return takes_chat_completions_bridge(deployment_params, stream=handler == "agenerate_content_stream")
+
+
 def _generic_attempt(
     core: EndpointCore,
     plan: Plan,
@@ -1302,6 +1310,7 @@ def _generic_attempt(
         splits_stream_timeout=handler in STREAM_TIMEOUT_AWARE_GENERIC_HANDLERS,
         opens_responses_socket=socket,
         caller_only_keys=_caller_only_keys(plan.endpoint),
+        resolves_timeouts_like_chat=_generate_content_takes_chat_bridge(handler, data),
     )
     model_name: Final = str(data.get("model"))
     provider: Final = _generic_provider(data)

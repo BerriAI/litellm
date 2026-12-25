@@ -514,6 +514,8 @@ _FAKED_STREAM_DEPLOYMENT: Final = MappingProxyType(
     }
 )
 _TIMEOUT_CELLS: Final = (
+    pytest.param({}, {}, {}, id="no_limits"),
+    pytest.param({"stream_timeout": 2.5}, {}, {}, id="deployment_stream_timeout_only"),
     pytest.param({"timeout": 30.0}, {}, {}, id="deployment_timeout"),
     pytest.param({"timeout": 30.0, "stream_timeout": 2.5}, {}, {}, id="deployment_timeout_and_stream_timeout"),
     pytest.param({"timeout": 30.0}, {"stream_timeout": 5.0}, {}, id="router_stream_timeout"),
@@ -581,6 +583,41 @@ async def test_router_gives_an_adapter_call_the_timeout_chat_completions_gets(
     chat: Final = await _upstream_read_timeout(router, "chat", stream, request_fields)
 
     assert generate_content == chat
+
+
+@pytest.fixture
+def pass_through_request_timeout(monkeypatch: pytest.MonkeyPatch) -> float:
+    import litellm.proxy.proxy_server as proxy_server
+
+    monkeypatch.setitem(proxy_server.general_settings, "pass_through_request_timeout", 4.0)
+    return 4.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["generateContent", "streamGenerateContent"])
+async def test_pass_through_request_timeout_leaves_an_adapter_call_on_the_chat_completions_limit(
+    _httpx_transport: None, pass_through_request_timeout: float, stream: bool
+) -> None:
+    router: Final = _limits_router(_LIVE_STREAM_DEPLOYMENT, {})
+
+    generate_content: Final = await _upstream_read_timeout(router, "generate_content", stream, {})
+    chat: Final = await _upstream_read_timeout(router, "chat", stream, {})
+
+    assert generate_content == chat != pass_through_request_timeout
+
+
+@pytest.mark.asyncio
+async def test_pass_through_request_timeout_still_bounds_native_gemini_generate_content(
+    _httpx_transport: None, pass_through_request_timeout: float
+) -> None:
+    router: Final = _limits_router({"model": "gemini/gemini-2.0-flash", "api_key": "test-key"}, {})
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(200, json=_GEMINI_REPLY)
+        )
+        await router.agenerate_content(model="chat-group", contents=[{"role": "user", "parts": [{"text": "ping"}]}])
+
+    assert _read_timeout(route) == pass_through_request_timeout
 
 
 @pytest.mark.asyncio

@@ -90,6 +90,35 @@ def _custom_generate_content_handler(provider: str) -> CustomLLM | None:
     return ProviderConfigManager.get_custom_llm_handler(provider)
 
 
+def _native_generate_content_config(
+    model: str, custom_llm_provider: str, litellm_params: Mapping[str, object]
+) -> BaseGoogleGenAIGenerateContentConfig | None:
+    return ProviderConfigManager.get_provider_google_genai_generate_content_config(
+        model=model,
+        provider=litellm.LlmProviders(custom_llm_provider),
+        litellm_params={key: litellm_params.get(key) for key in ("base_model", "api_base")},
+    )
+
+
+def takes_chat_completions_bridge(deployment_params: Mapping[str, object], stream: bool) -> bool:
+    try:
+        model, custom_llm_provider, _, _ = litellm.get_llm_provider(
+            model=str(deployment_params.get("model") or ""),
+            custom_llm_provider=optional_str(deployment_params.get("custom_llm_provider")),
+            api_base=optional_str(deployment_params.get("api_base")),
+        )
+        custom_handler: Final = _custom_generate_content_handler(custom_llm_provider)
+        if custom_handler is not None:
+            return not (
+                _overrides_native_stream_hook(custom_handler, is_async=True)
+                if stream
+                else type(custom_handler).agenerate_content is not CustomLLM.agenerate_content
+            )
+        return _native_generate_content_config(model, custom_llm_provider, deployment_params) is None
+    except (litellm.BadRequestError, ValueError):
+        return False
+
+
 def _mark_async_entrypoint(raw_logging_obj: object, marker: str, is_async: object) -> None:
     if raw_logging_obj is not None:
         logging_obj_of(raw_logging_obj).model_call_details.setdefault("litellm_params", {})[marker] = is_async
@@ -205,10 +234,8 @@ class GenerateContentHelper:
         custom_handler: Final = _custom_generate_content_handler(custom_llm_provider)
         # get provider config
         generate_content_provider_config: Final[BaseGoogleGenAIGenerateContentConfig | None] = (
-            ProviderConfigManager.get_provider_google_genai_generate_content_config(
-                model=model,
-                provider=litellm.LlmProviders(custom_llm_provider),
-                litellm_params=litellm_params.model_dump(include={"base_model", "api_base"}),
+            _native_generate_content_config(
+                model, custom_llm_provider, litellm_params.model_dump(include={"base_model", "api_base"})
             )
             if custom_handler is None
             else None
