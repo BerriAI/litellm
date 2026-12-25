@@ -1302,7 +1302,7 @@ class BaseAzureLLM(BaseOpenAILLM):
 
     @classmethod
     def client_api_version(cls, api_base: str | None, api_version: str | None) -> str | None:
-        if cls.is_foundry_project_v1_base(api_base) or (api_version is None and is_azure_openai_v1_base(api_base)):
+        if cls.is_foundry_project_v1_base(api_base):
             return AZURE_V1_API_VERSION
         return cls.opt_out_client_api_version(api_version)
 
@@ -1335,7 +1335,11 @@ def get_azure_credentials(
 ) -> AzureCredentials:
     """Resolve Azure credentials from params, litellm globals, and env vars."""
     resolved_api_base: Final = api_base or litellm.api_base or get_secret_str("AZURE_API_BASE")
-    resolved_api_version: Final = api_version or litellm.api_version or get_secret_str("AZURE_API_VERSION")
+    resolved_api_version: Final = (
+        api_version
+        or litellm.api_version
+        or default_azure_api_version(resolved_api_base, get_secret_str("AZURE_API_VERSION"))
+    )
     resolved_api_key: Final = resolve_azure_api_key(api_key=api_key, litellm_params=litellm_params)
     return AzureCredentials(
         api_base=resolved_api_base,

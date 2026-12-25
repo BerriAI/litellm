@@ -3314,16 +3314,18 @@ def _v1_files_reply(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.mark.parametrize(
-    ("api_base", "api_version", "files_url"),
+    ("api_base", "api_version", "env_api_version", "files_url"),
     [
         pytest.param(
             f"{_FOUNDRY_PROJECT_ROOT}/openai/v1",
             "2025-04-01-preview",
+            None,
             f"{_FOUNDRY_PROJECT_ROOT}/openai/v1/files",
             id="project-v1-dated",
         ),
         pytest.param(
             f"{_FOUNDRY_PROJECT_ROOT}/openai/v1/?tenant=example",
+            None,
             None,
             f"{_FOUNDRY_PROJECT_ROOT}/openai/v1/files?tenant=example",
             id="project-v1-default-with-query",
@@ -3331,28 +3333,41 @@ def _v1_files_reply(request: httpx.Request) -> httpx.Response:
         pytest.param(
             "https://apim.example.com/my-foundry",
             "none",
+            None,
             "https://apim.example.com/my-foundry/openai/v1/files",
             id="gateway-opt-out",
         ),
         pytest.param(
             "https://r.openai.azure.com/openai/v1",
             None,
+            None,
             "https://r.openai.azure.com/openai/v1/files",
             id="resource-v1-default",
         ),
         pytest.param(
+            "https://r.openai.azure.com/openai/v1",
+            None,
+            "2024-10-21",
+            "https://r.openai.azure.com/openai/v1/files",
+            id="resource-v1-default-with-dated-env-as-the-proxy-sets",
+        ),
+        pytest.param(
             "https://r.openai.azure.com",
             "2025-04-01-preview",
+            None,
             "https://r.openai.azure.com/openai/files?api-version=2025-04-01-preview",
             id="resource-root-dated",
         ),
     ],
 )
 async def test_azure_file_calls_reach_the_v1_files_route_on_v1_bases(
-    respx_mock, monkeypatch, api_base: str, api_version: str | None, files_url: str
+    respx_mock, monkeypatch, api_base: str, api_version: str | None, env_api_version: str | None, files_url: str
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+    if env_api_version is None:
+        monkeypatch.delenv("AZURE_API_VERSION", raising=False)
+    else:
+        monkeypatch.setenv("AZURE_API_VERSION", env_api_version)
     route: Final = respx_mock.route().mock(side_effect=_v1_files_reply)
     call: Final = MappingProxyType(
         {"custom_llm_provider": "azure", "api_base": api_base, "api_key": "files-key", "api_version": api_version}
