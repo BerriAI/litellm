@@ -34,6 +34,7 @@ from litellm_proxy_extras.replica_identity import (
 from litellm_proxy_extras.request_log_indexes import (
     ensure_request_log_indexes,
     filter_request_log_index_diff,
+    lifted_time_limits,
 )
 
 if TYPE_CHECKING:
@@ -942,9 +943,7 @@ class ProxyExtrasDBManager:
                     found: Final = ProxyExtrasDBManager._invalid_litellm_indexes(conn, schema)
                 if not found:
                     return True
-                stack.callback(ProxyExtrasDBManager._reset_session_timeouts, conn)
-                conn.execute("SET statement_timeout = 0")
-                conn.execute(sql.SQL("SET lock_timeout = {}").format(sql.Literal(lock_timeout)))
+                stack.enter_context(lifted_time_limits(conn, lock_timeout))
                 logger.warning(
                     "Found %d invalid index(es) left by an interrupted CREATE INDEX CONCURRENTLY, rebuilding: %s",
                     len(found),
@@ -971,19 +970,6 @@ class ProxyExtrasDBManager:
             )
             return False
         return not remaining
-
-    @staticmethod
-    def _reset_session_timeouts(conn: "psycopg.Connection[tuple[str, str, str]]") -> None:
-        import psycopg
-
-        try:
-            conn.execute("RESET statement_timeout; RESET lock_timeout")
-        except psycopg.Error as e:
-            logger.warning(
-                "Could not reset the session timeouts the invalid index repair set. Behind a transaction "
-                "pooler they stay on the pooled server connection until it is recycled. Error: %s",
-                e,
-            )
 
     @staticmethod
     def _release_index_repair_lock(conn: "psycopg.Connection[tuple[str, str, str]]") -> None:

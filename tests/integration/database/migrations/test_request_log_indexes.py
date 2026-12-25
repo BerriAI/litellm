@@ -963,6 +963,97 @@ def test_an_invalid_index_of_the_managed_name_on_a_plain_table_is_rebuilt(scratc
     assert _index_validity(scratch_database, "litellm_call_id_idx") == {CALL_ID_INDEX: True}
 
 
+def _a_build_waits_on_an_old_snapshot(database_url: str) -> bool:
+    with psycopg.connect(database_url, autocommit=True) as watcher:
+        return (
+            watcher.execute(
+                "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'virtualxid'"
+            ).fetchone()
+            is not None
+        )
+
+
+def _close_after_a_build_waited_past(
+    database_url: str, pin: "psycopg.Connection[tuple[object, ...]]", timeout_seconds: float
+) -> None:
+    try:
+        _wait_until(lambda: _a_build_waits_on_an_old_snapshot(database_url), "the build waits on the snapshot", 60)
+        time.sleep(timeout_seconds * 5)
+    finally:
+        pin.close()
+
+
+def _skip_below(database_url: str, first_server_version: int, setting: str) -> None:
+    with psycopg.connect(database_url) as conn:
+        if conn.info.server_version < first_server_version:
+            pytest.skip(f"{setting} needs server version {first_server_version} or later")
+
+
+URL_TIMEOUTS: Final = pytest.mark.parametrize(
+    ("setting", "first_server_version"), (("lock_timeout", 0), ("transaction_timeout", 170000))
+)
+
+
+@requires_db
+@URL_TIMEOUTS
+def test_a_timeout_the_database_url_sets_does_not_cancel_the_online_build(
+    scratch_database: str, setting: str, first_server_version: int
+) -> None:
+    _skip_below(scratch_database, first_server_version, setting)
+    with_timeout: Final = make_conninfo(scratch_database, options=f"-c {setting}=200")
+    pin: Final = _pin_a_snapshot_on(scratch_database, "LiteLLM_SpendLogs")
+    release_the_pin: Final = threading.Thread(
+        target=_close_after_a_build_waited_past, args=(scratch_database, pin, 0.2)
+    )
+    release_the_pin.start()
+    try:
+        assert ensure_request_log_indexes(with_timeout, "public") is True
+    finally:
+        release_the_pin.join()
+
+    assert _index_validity(scratch_database, "litellm_call_id_idx") == {CALL_ID_INDEX: True}
+
+
+class _PooledServerSession(psycopg.Connection[tuple[object, ...]]):
+    """A server session that outlives its client, as behind a transaction pooler."""
+
+    def close(self) -> None:
+        return None
+
+
+@requires_db
+@pytest.mark.parametrize(
+    ("setting", "first_server_version"),
+    (("statement_timeout", 0), ("lock_timeout", 0), ("transaction_timeout", 170000)),
+)
+def test_a_pooled_server_session_gets_its_timeout_back_after_the_build(
+    scratch_database: str, setting: str, first_server_version: int
+) -> None:
+    _skip_below(scratch_database, first_server_version, setting)
+    with_timeout: Final = make_conninfo(scratch_database, options=f"-c {setting}=4000")
+    session: Final = _PooledServerSession.connect(with_timeout, autocommit=True)
+    try:
+        assert ensure_request_log_indexes(with_timeout, "public", connect=lambda _: session) is True
+        shown: Final = session.execute(sql.SQL("SHOW {}").format(sql.Identifier(setting))).fetchone()
+    finally:
+        psycopg.Connection.close(session)
+
+    assert shown == ("4s",)
+
+
+@requires_db
+def test_a_pooled_server_session_keeps_the_search_path_another_client_set(scratch_database: str) -> None:
+    session: Final = _PooledServerSession.connect(scratch_database, autocommit=True)
+    try:
+        session.execute("SET search_path = public, pg_catalog")
+        assert ensure_request_log_indexes(scratch_database, "public", connect=lambda _: session) is True
+        shown: Final = session.execute("SHOW search_path").fetchone()
+    finally:
+        psycopg.Connection.close(session)
+
+    assert shown == ("public, pg_catalog",)
+
+
 def _rebuild_as_another_replica(database_url: str, name: str, table: str, column: str) -> int:
     """Drop and rebuild the index from a second connection, as a replica that won the
     race would, and return the oid of the index it built."""
