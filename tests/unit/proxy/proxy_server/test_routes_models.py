@@ -413,6 +413,11 @@ def router_for_model_retrieval(monkeypatch: pytest.MonkeyPatch) -> Router:
             },
             {"model_name": "plain", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-provider-key"}},
             {
+                "model_name": "claude-big",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "test-provider-key"},
+                "model_info": {"max_input_tokens": 1000000},
+            },
+            {
                 "model_name": "shared",
                 "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-provider-key"},
                 "model_info": {"team_id": "team-2", "description": "Another team's description"},
@@ -453,6 +458,7 @@ def router_for_model_retrieval(monkeypatch: pytest.MonkeyPatch) -> Router:
         ("team-sonnet", {"team_id": "team-1", "team_models": ["model_name_team-1_sonnet"]}),
         ("shared", {}),
         ("shared", {"role": LitellmUserRoles.INTERNAL_USER, "team_id": "team-1", "team_models": ["shared"]}),
+        ("fast", {"models": ["fast", "named"], "aliases": {"fast": "named"}}),
     ],
     ids=[
         "display-name-and-description",
@@ -461,6 +467,7 @@ def router_for_model_retrieval(monkeypatch: pytest.MonkeyPatch) -> Router:
         "team-public-name",
         "admin-sees-every-teams-description",
         "team-member-sees-its-teams-description",
+        "key-alias-the-key-also-holds-by-name",
     ],
 )
 def test_an_anthropic_client_retrieves_the_model_entry_the_listing_shows(
@@ -468,7 +475,7 @@ def test_an_anthropic_client_retrieves_the_model_entry_the_listing_shows(
     auth_as: _AuthAs,
     prefix: str,
     model_id: str,
-    caller: Mapping[str, str | list[str] | LitellmUserRoles],
+    caller: Mapping[str, str | list[str] | Mapping[str, str] | LitellmUserRoles],
 ) -> None:
     with auth_as(**caller):
         listing: Final = client.get(prefix, headers=_ANTHROPIC_HEADERS)
@@ -478,6 +485,24 @@ def test_an_anthropic_client_retrieves_the_model_entry_the_listing_shows(
     assert retrieved.status_code == 200, retrieved.text
     listed: Final = {row["id"]: row for row in listing.json()["data"]}
     assert retrieved.json() == listed[model_id]
+
+
+@pytest.mark.usefixtures("router_for_model_retrieval")
+@pytest.mark.parametrize("prefix", ["/v1/models", "/models"])
+@pytest.mark.parametrize("model_id", ["named", "plain", "claude-big"])
+def test_claude_code_retrieves_each_model_under_the_id_its_listing_shows(
+    client: TestClient, auth_as: _AuthAs, prefix: str, model_id: str
+) -> None:
+    headers: Final = {**_ANTHROPIC_HEADERS, "user-agent": "claude-cli/2.1.299 (external, cli)"}
+    with auth_as():
+        listing: Final = client.get(prefix, headers=headers)
+        listed: Final = next(row for row in listing.json()["data"] if row["source_model"] == model_id)
+        by_served_name: Final = client.get(f"{prefix}/{model_id}", headers=headers)
+        by_listed_id: Final = client.get(f"{prefix}/{listed['id']}", headers=headers)
+
+    assert listed["id"] != model_id, listed
+    assert by_served_name.json() == listed, by_served_name.text
+    assert by_listed_id.json() == listed, by_listed_id.text
 
 
 @pytest.mark.usefixtures("router_for_model_retrieval")
