@@ -510,7 +510,6 @@ class LakeraAIGuardrail(CustomGuardrail):
                 headers={"retry-after": retry_after} if retry_after else None,
                 request=httpx.Request("POST", e.request.url),
             )
-            # httpx adds content-length for the body, and response headers are passed on to the caller
             del error_response.headers["content-length"]
             raise BaseLLMException(
                 status_code=status_code,
