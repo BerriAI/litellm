@@ -1886,7 +1886,9 @@ async def test_split_id_after_a_long_run_of_one_repeated_id_finishes_on_an_item_
 
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
-async def test_client_tool_search_with_a_split_id_finishes_an_item_it_announced(sync_mode: bool) -> None:
+async def test_client_tool_search_with_a_split_id_finishes_on_the_item_opened_for_its_last_piece(
+    sync_mode: bool,
+) -> None:
     iterator: Final = LiteLLMCompletionStreamingIterator(
         model="claude-haiku-5-5",
         litellm_custom_stream_wrapper=_FakeStreamWrapper(
@@ -1904,7 +1906,7 @@ async def test_client_tool_search_with_a_split_id_finishes_an_item_it_announced(
     events: Final = await _collect_events(iterator, sync_mode)
 
     announced: Final = {
-        event.item.id
+        event.item.call_id: event.item.id
         for event in events
         if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
         and getattr(event.item, "type", None) == "tool_search_call"
@@ -1918,10 +1920,46 @@ async def test_client_tool_search_with_a_split_id_finishes_an_item_it_announced(
     completed: Final = next(
         event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
     )
-    assert [(item_id in announced, call_id) for item_id, call_id in finished] == [(True, "call_9f2c")]
+    assert list(announced) == ["call_", "9f2c"]
+    assert finished == [(announced["9f2c"], "call_9f2c")]
     assert [item.id for item in completed.response.output if getattr(item, "type", None) == "tool_search_call"] == [
-        item_id for item_id, _ in finished
+        announced["9f2c"]
     ]
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_split_tool_search_call_whose_pieces_streamed_as_function_calls_finishes_on_a_tool_search_item(
+    sync_mode: bool,
+) -> None:
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [
+                _tool_call_piece_chunk("call_", "tool_", ""),
+                _tool_call_piece_chunk("9f2c", "search", '{"query": "weather"}'),
+                _chunk("", finish_reason="tool_calls"),
+            ]
+        ),
+        request_input="What is the weather in Paris?",
+        responses_api_request={"tools": [{"type": "tool_search", "execution": "client"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    announced: Final = {
+        (event.item.id, event.item.type)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+    }
+    finished: Final = [
+        (event.item.id, event.item.type, getattr(event.item, "call_id", None))
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+    ]
+    assert [(item_type, call_id) for _, item_type, call_id in finished] == [("tool_search_call", "call_9f2c")]
+    assert {(item_id, item_type) for item_id, item_type, _ in finished} <= announced
 
 
 @pytest.mark.parametrize("sync_mode", [True, False])
