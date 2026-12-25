@@ -6303,6 +6303,9 @@ def test_streamed_prose_released_before_a_caller_tool_keeps_its_place_without_pr
         {"type": "thinking", "thinking": "Paris.", "signature": "sig-two"},
     ]
     assert [part["type"] for part in replayed[3:]] == ["tool_use"]
+    assert chunks[-1].choices[0].delta.thinking_blocks == [
+        {"type": "thinking", "thinking": "", "index": 1, "text_offset": 12}
+    ]
 
 
 def test_prose_released_by_a_cut_stream_keeps_the_place_of_the_thinking_after_it() -> None:
@@ -6325,6 +6328,10 @@ def test_prose_released_by_a_cut_stream_keeps_the_place_of_the_thinking_after_it
         {"type": "content_block_stop", "index": 2},
     )
     chunks: Final = [*(iterator.chunk_parser(event) for event in events), iterator.cut_stream_chunk()]
+
+    assert chunks[-1].choices[0].delta.thinking_blocks == [
+        {"type": "thinking", "thinking": "", "index": 1, "text_offset": 12}
+    ]
 
     assert _replayed_without_provider_specific_fields([chunk for chunk in chunks if chunk is not None]) == [
         {"type": "thinking", "thinking": "", "signature": "sig-one"},

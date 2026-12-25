@@ -10,7 +10,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Protocol, Union, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, Union, cast
 from urllib.parse import urlparse
 
 import httpx
@@ -1078,13 +1078,6 @@ class _TextOffset(TypedDict, total=False):
     text_offset: ReadOnly[int]
 
 
-class _HeldProseOffsets(NamedTuple):
-    """Where a thinking block written after held prose sits once that prose is released or dropped."""
-
-    released: int
-    dropped: int
-
-
 class ModelResponseIterator:
     def __init__(
         self,
@@ -1130,8 +1123,9 @@ class ModelResponseIterator:
         self._held_prose: str = ""
         self._streamed_text_length: int = 0
         self._text_offset_sent_for_block: int | None = None
-        self._offsets_after_held_prose: Mapping[int, _HeldProseOffsets] = MappingProxyType({})
-        self._offsets_after_settled_prose: Mapping[int, int] = MappingProxyType({})
+        self._offsets_after_held_prose: Mapping[int, int] = MappingProxyType({})
+        self._offsets_after_released_prose: Mapping[int, int] = MappingProxyType({})
+        self._redacted_thinking_block_indexes: frozenset[int] = frozenset()
         self._schemaless_input_started: bool = False
 
         # For handling partial JSON chunks from fragmentation
@@ -1316,19 +1310,16 @@ class ModelResponseIterator:
         that follows text carries the length of that text as ``text_offset``.
         Only its first streamed fragment does, since a client that adds up the
         deltas of a stream adds up their numbers too. Prose held back in JSON
-        mode counts, so a client that sends back only the blocks keeps the place
-        of thinking written after prose that is released. If a JSON answer
-        replaces the prose instead, ``_settled_text_offsets`` sends the length
-        without it.
+        mode does not count, since a JSON answer replaces it. If it is released
+        instead, ``_released_text_offsets`` and ``_released_offset_fragments``
+        send the lengths that include it.
         """
-        text_before: Final = self._streamed_text_length + len(self._held_prose)
         if self._held_prose:
             self._offsets_after_held_prose = {
                 **self._offsets_after_held_prose,
-                self.thinking_block_index: _HeldProseOffsets(
-                    released=text_before, dropped=self._streamed_text_length
-                ),
+                self.thinking_block_index: self._streamed_text_length + len(self._held_prose),
             }
+        text_before: Final = self._streamed_text_length
         if not text_before or self._text_offset_sent_for_block == self.thinking_block_index:
             return _TextOffset()
         self._text_offset_sent_for_block = self.thinking_block_index
@@ -1342,6 +1333,7 @@ class ModelResponseIterator:
         """
         Handle the redacted thinking content
         """
+        self._redacted_thinking_block_indexes |= {self.thinking_block_index}
         thinking_blocks: Final = [
             ChatCompletionRedactedThinkingBlock(
                 type="redacted_thinking",
@@ -1628,7 +1620,8 @@ class ModelResponseIterator:
                 finish_reason, usage, container, stop_reason_fields = self._handle_message_delta(chunk)
                 provider_specific_fields.update(stop_reason_fields)
                 text = self._release_answer_close() + self._drain_split_answer_blocks() + self._release_held_prose()
-                provider_specific_fields.update(self._settled_text_offsets())
+                provider_specific_fields.update(self._released_text_offsets())
+                thinking_blocks = self._released_offset_fragments()
                 if container:
                     provider_specific_fields["container"] = container
                     # Store container_id and re-emit code_interpreter_results
@@ -1801,25 +1794,35 @@ class ModelResponseIterator:
 
     def _take_held_prose(self, *, dropped: bool) -> str:
         held: Final = self._held_prose
-        self._offsets_after_settled_prose = {
-            **self._offsets_after_settled_prose,
-            **{
-                index: offsets.dropped if dropped else offsets.released
-                for index, offsets in self._offsets_after_held_prose.items()
-            },
-        }
+        if not dropped:
+            self._offsets_after_released_prose = {
+                **self._offsets_after_released_prose,
+                **self._offsets_after_held_prose,
+            }
         self._held_prose = ""
         self._offsets_after_held_prose = MappingProxyType({})
         return "" if dropped else held
 
-    def _settled_text_offsets(self) -> Mapping[str, object]:
-        if not self._offsets_after_settled_prose:
+    def _released_text_offsets(self) -> Mapping[str, object]:
+        if not self._offsets_after_released_prose:
             return {}
         return {
             FORWARDED_TEXT_OFFSETS_KEY: [
-                self._offsets_after_settled_prose.get(index) for index in range(self.thinking_block_index + 1)
+                self._offsets_after_released_prose.get(index) for index in range(self.thinking_block_index + 1)
             ]
         }
+
+    def _released_offset_fragments(self) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
+        """
+        The same lengths as one more fragment of each thinking block, for a client
+        that puts blocks together by ``index`` and sends back only the blocks.
+        """
+        return [
+            ChatCompletionRedactedThinkingBlock(type="redacted_thinking", index=index, text_offset=offset)
+            if index in self._redacted_thinking_block_indexes
+            else ChatCompletionThinkingBlock(type="thinking", thinking="", index=index, text_offset=offset)
+            for index, offset in sorted(self._offsets_after_released_prose.items())
+        ]
 
     def _withhold_answer_close(self, text: str) -> str:
         pending: Final = self._withheld_answer_close + text
@@ -1883,7 +1886,11 @@ class ModelResponseIterator:
             choices=[
                 StreamingChoices(
                     index=0,
-                    delta=Delta(content=text, provider_specific_fields=dict(self._settled_text_offsets()) or None),
+                    delta=Delta(
+                        content=text,
+                        provider_specific_fields=dict(self._released_text_offsets()) or None,
+                        thinking_blocks=self._released_offset_fragments() or None,
+                    ),
                 )
             ],
             id=self.response_id,
