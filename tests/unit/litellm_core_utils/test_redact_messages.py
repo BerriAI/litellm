@@ -4338,7 +4338,7 @@ def test_one_callback_opting_out_redacts_a_query_image_only_for_itself() -> None
     assert SECRET in json.dumps(details, default=str)
 
 
-def _vector_store_search_query_details(call_type: str, query: str | list[str]) -> dict[str, object]:
+def _search_query_details(call_type: str, query: str | list[str]) -> dict[str, object]:
     return {
         "call_type": call_type,
         "optional_params": {"vector_store_id": "vs_1", "query": query, "max_num_results": 2},
@@ -4353,15 +4353,16 @@ def _vector_store_search_query_details(call_type: str, query: str | list[str]) -
     }
 
 
-_VECTOR_STORE_SEARCH_QUERIES: Final = pytest.mark.parametrize("query", [SECRET, [SECRET, SECRET]], ids=["text", "list"])
+_SEARCH_QUERIES: Final = pytest.mark.parametrize("query", [SECRET, [SECRET, SECRET]], ids=["text", "list"])
+_SEARCH_CALL_TYPES: Final = pytest.mark.parametrize(
+    "call_type", ["vector_store_search", "avector_store_search", "search", "asearch"]
+)
 
 
-@pytest.mark.parametrize("call_type", ["vector_store_search", "avector_store_search"])
-@_VECTOR_STORE_SEARCH_QUERIES
-def test_redaction_removes_a_vector_store_search_query_from_every_logged_copy(
-    call_type: str, query: str | list[str]
-) -> None:
-    details: Final = _vector_store_search_query_details(call_type, query)
+@_SEARCH_CALL_TYPES
+@_SEARCH_QUERIES
+def test_redaction_removes_a_search_query_from_every_logged_copy(call_type: str, query: str | list[str]) -> None:
+    details: Final = _search_query_details(call_type, query)
 
     perform_redaction(details, result=None)
 
@@ -4377,26 +4378,28 @@ def test_redaction_removes_a_vector_store_search_query_from_every_logged_copy(
     )
 
 
-@_VECTOR_STORE_SEARCH_QUERIES
-def test_one_callback_opting_out_redacts_a_vector_store_search_query_only_for_itself(query: str | list[str]) -> None:
-    details: Final = _vector_store_search_query_details("avector_store_search", query)
+@_SEARCH_CALL_TYPES
+@_SEARCH_QUERIES
+def test_one_callback_opting_out_redacts_a_search_query_only_for_itself(call_type: str, query: str | list[str]) -> None:
+    details: Final = _search_query_details(call_type, query)
 
     redacted: Final = redacted_model_call_details_for_custom_logger(details, TestCustomLogger(message_logging=False))
 
     assert SECRET not in json.dumps(redacted, default=str)
-    assert details == _vector_store_search_query_details("avector_store_search", query)
+    assert details == _search_query_details(call_type, query)
 
 
-@_VECTOR_STORE_SEARCH_QUERIES
-def test_logger_that_turned_off_message_logging_receives_no_vector_store_search_query(query: str | list[str]) -> None:
-    details: Final = _vector_store_search_query_details("avector_store_search", query)
+@_SEARCH_CALL_TYPES
+@_SEARCH_QUERIES
+def test_logger_that_turned_off_message_logging_receives_no_search_query(call_type: str, query: str | list[str]) -> None:
+    details: Final = _search_query_details(call_type, query)
 
     redacted: Final = CustomLogger(
         turn_off_message_logging=True
     ).redact_standard_logging_payload_from_model_call_details(details)
 
     assert SECRET not in json.dumps(redacted, default=str)
-    assert details == _vector_store_search_query_details("avector_store_search", query)
+    assert details == _search_query_details(call_type, query)
 
 
 def _rerank_request() -> dict[str, object]:
@@ -4529,9 +4532,8 @@ def test_redaction_reads_the_payload_call_type_when_the_request_one_is_unusable(
     }
 
 
-@pytest.mark.parametrize("call_type", ["asearch", "aocr"])
-def test_redaction_keeps_query_and_documents_on_calls_that_are_not_rerank(call_type: str) -> None:
-    details: Final = _logged_request_details(call_type, _rerank_request())
+def test_redaction_keeps_query_and_documents_on_calls_that_are_not_rerank() -> None:
+    details: Final = _logged_request_details("aocr", _rerank_request())
 
     perform_redaction(details, result=None)
 
@@ -4570,10 +4572,10 @@ def test_one_callback_opting_out_redacts_a_rerank_request_only_for_itself(
     "call_type,logged_request",
     [
         pytest.param("arerank", dict.fromkeys(("query", "documents", "instruction"), REDACTED_BY_LITELLM), id="rerank"),
-        pytest.param("asearch", _rerank_request(), id="search"),
+        pytest.param("asearch", {**_rerank_request(), "query": REDACTED_BY_LITELLM}, id="search"),
     ],
 )
-def test_logger_level_redaction_redacts_query_and_documents_only_on_rerank_calls(
+def test_logger_level_redaction_redacts_documents_only_on_rerank_calls(
     call_type: str, logged_request: Mapping[str, object]
 ) -> None:
     details: Final = _logged_request_details(call_type, _rerank_request())

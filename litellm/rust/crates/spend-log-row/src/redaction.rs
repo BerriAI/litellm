@@ -14,7 +14,7 @@ use crate::consts::{
     BEDROCK_GUARDRAIL_TRACE_FIELDS, CLASSIFIER_AUDIT_FIELDS, MATCHED_TEXT_KEYS,
     MESSAGE_REDACTION_ENABLE_HEADERS, NESTED_REQUEST_FIELDS, NUMERIC_COMPRESSION_STAT_KEYS,
     PROMPT_CARRYING_GUARDRAIL_FIELDS, REDACTED_REQUEST_FIELDS, REDACTED_RERANK_REQUEST_FIELDS,
-    REDACTED_VECTOR_STORE_SEARCH_REQUEST_FIELDS, RERANK_CALL_TYPES, VECTOR_STORE_SEARCH_CALL_TYPES,
+    REDACTED_SEARCH_REQUEST_FIELDS, RERANK_CALL_TYPES, SEARCH_CALL_TYPES,
     VERTEX_AI_PROVIDER_METADATA_FIELDS, WEB_ACTION_LIST_FIELDS, WEB_ACTION_TEXT_FIELDS,
 };
 use crate::input::{RequestMetadata, RowInput};
@@ -360,8 +360,8 @@ fn is_rerank(call_type: &Value) -> bool {
 fn call_type_request_fields(call_type: &Value) -> &'static [&'static str] {
     match call_type {
         _ if is_rerank(call_type) => &REDACTED_RERANK_REQUEST_FIELDS,
-        Value::Str(kind) if VECTOR_STORE_SEARCH_CALL_TYPES.contains(&kind.as_str()) => {
-            &REDACTED_VECTOR_STORE_SEARCH_REQUEST_FIELDS
+        Value::Str(kind) if SEARCH_CALL_TYPES.contains(&kind.as_str()) => {
+            &REDACTED_SEARCH_REQUEST_FIELDS
         }
         _ => &[],
     }
@@ -780,9 +780,9 @@ mod tests {
     #[case::search_call(
         "asearch",
         r#"{"model":"m","query":"q","documents":["d"],"instruction":"i","extra_body":{"query":"q"}}"#,
-        r#"{"model":"m","query":"q","documents":["d"],"instruction":"i","extra_body":{"query":"q"},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
+        r#"{"model":"m","query":"redacted-by-litellm","documents":["d"],"instruction":"i","extra_body":{"query":"redacted-by-litellm"},"messages":[{"role":"user","content":"redacted-by-litellm"}],"prompt":"","input":""}"#
     )]
-    fn query_and_documents_are_redacted_only_on_rerank_calls(
+    fn documents_are_redacted_only_on_rerank_calls(
         #[case] call_type: &str,
         #[case] body: &str,
         #[case] expected: &str,

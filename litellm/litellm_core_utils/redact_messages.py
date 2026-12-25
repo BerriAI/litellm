@@ -1076,10 +1076,15 @@ _REDACTED_RERANK_REQUEST_FIELDS: Final = (
     "instruction",
     "task",
 )
-_VECTOR_STORE_SEARCH_CALL_TYPES: Final = frozenset(
-    {CallTypes.vector_store_search.value, CallTypes.avector_store_search.value}
+_SEARCH_CALL_TYPES: Final = frozenset(
+    {
+        CallTypes.search.value,
+        CallTypes.asearch.value,
+        CallTypes.vector_store_search.value,
+        CallTypes.avector_store_search.value,
+    }
 )
-_REDACTED_VECTOR_STORE_SEARCH_REQUEST_FIELDS: Final = ("query",)
+_REDACTED_SEARCH_REQUEST_FIELDS: Final = ("query",)
 _SYSTEMONE_CALL_TYPES: Final = frozenset({CallTypes.systemone.value, CallTypes.asystemone.value})
 _REDACTED_SYSTEMONE_REQUEST_FIELDS: Final = ("state", "input", "assets", "audio", "videos", "documents")
 _NESTED_REQUEST_FIELDS: Final = ("extra_body", "additional_args", "complete_input_dict")
@@ -1163,15 +1168,15 @@ def _is_rerank(call_type: object) -> bool:
     return isinstance(call_type, str) and call_type in _RERANK_CALL_TYPES
 
 
-def _is_vector_store_search(call_type: object) -> bool:
-    return isinstance(call_type, str) and call_type in _VECTOR_STORE_SEARCH_CALL_TYPES
+def _is_search(call_type: object) -> bool:
+    return isinstance(call_type, str) and call_type in _SEARCH_CALL_TYPES
 
 
 def _call_type_request_fields(call_type: object) -> tuple[str, ...]:
     if _is_rerank(call_type):
         return _REDACTED_RERANK_REQUEST_FIELDS
-    if _is_vector_store_search(call_type):
-        return _REDACTED_VECTOR_STORE_SEARCH_REQUEST_FIELDS
+    if _is_search(call_type):
+        return _REDACTED_SEARCH_REQUEST_FIELDS
     if isinstance(call_type, str) and call_type in _SYSTEMONE_CALL_TYPES:
         return _REDACTED_SYSTEMONE_REQUEST_FIELDS
     return ()
@@ -1218,10 +1223,9 @@ def _raw_rerank_response_redaction(model_call_details: Mapping[str, object], cal
 
 
 def redacted_request_text_entries(model_call_details: Mapping[str, object]) -> Mapping[str, object]:
-    """The entries of a rerank or vector store search call's model_call_details that carry its request text,
-    redacted."""
+    """The entries of a rerank or search call's model_call_details that carry its request text, redacted."""
     call_type: Final = model_call_details.get("call_type")
-    if not (_is_rerank(call_type) or _is_vector_store_search(call_type)):
+    if not (_is_rerank(call_type) or _is_search(call_type)):
         return {}
     optional_params: Final = _as_mapping(model_call_details.get("optional_params"))
     return {
