@@ -344,6 +344,12 @@ async def join_sideband(
     return True
 
 
+def run_detached(work: Coroutine[object, object, None]) -> None:
+    task: Final = asyncio.create_task(work)
+    _SIDEBAND_TASKS.add(task)
+    task.add_done_callback(_SIDEBAND_TASKS.discard)
+
+
 async def end_call(path: str, end: SidebandSession, timeout: float = SIDEBAND_ATTACH_TIMEOUT_SECONDS) -> bool:
     """End a call its metering sideband could not join, from a session `end` opens to close it and bill what it cost.
 

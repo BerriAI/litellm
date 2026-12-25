@@ -281,6 +281,31 @@ def test_create_refuses_a_transport_other_than_webrtc_without_calling_the_provid
     assert started_sidebands == []
 
 
+@pytest.fixture
+def session_ended(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    ended: Final = asyncio.Event()
+    end_session: Final = live_endpoints._end_unmetered_session
+
+    async def _ending(*args: object) -> None:
+        try:
+            await end_session(*args)  # pyright: ignore[reportArgumentType]  # the route's own arguments, passed through
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(live_endpoints, "_end_unmetered_session", _ending)
+    return ended
+
+
+async def _create(body: dict[str, object]) -> httpx.Response:
+    from litellm.proxy import proxy_server
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=proxy_server.app), base_url="http://testserver"
+    ) as client:
+        return await client.post("/v1/live/sessions", json=body)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("hangup_status", "outcome"),
     [
@@ -289,11 +314,12 @@ def test_create_refuses_a_transport_other_than_webrtc_without_calling_the_provid
     ],
     ids=["hung-up", "could-not-end"],
 )
-def test_create_refuses_a_session_the_proxy_could_not_join_to_meter_and_hangs_it_up(
+async def test_create_refuses_a_session_the_proxy_could_not_join_to_meter_and_hangs_it_up(
     live_client: TestClient,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    session_ended: asyncio.Event,
     hangup_status: int,
     outcome: tuple[int, str],
 ) -> None:
@@ -315,7 +341,8 @@ def test_create_refuses_a_session_the_proxy_could_not_join_to_meter_and_hangs_it
     monkeypatch.setattr(verbose_proxy_logger, "propagate", True)
 
     with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
-        response: Final = live_client.post("/v1/live/sessions", json=_CREATE_BODY)
+        response: Final = await _create(_CREATE_BODY)
+        await asyncio.wait_for(session_ended.wait(), 5)
 
     assert response.status_code == 503, response.text
     assert "v=0 answer" not in response.text, "without the SDP answer the browser cannot start an unmetered session"
@@ -370,8 +397,9 @@ class _ProviderSession:
         return closed
 
 
-def test_create_ends_a_session_the_keys_rate_limit_kept_its_meter_from_joining_without_a_hangup(
-    live_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+async def test_create_ends_a_session_the_keys_rate_limit_kept_its_meter_from_joining_without_a_hangup(
+    live_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, session_ended: asyncio.Event
 ) -> None:
     from litellm.proxy import proxy_server
 
@@ -389,7 +417,8 @@ def test_create_ends_a_session_the_keys_rate_limit_kept_its_meter_from_joining_w
     monkeypatch.setattr(proxy_server, "general_settings", {})
     monkeypatch.setattr(proxy_server, "master_key", None)
 
-    response: Final = live_client.post("/v1/live/sessions", json=_CREATE_BODY)
+    response: Final = await _create(_CREATE_BODY)
+    await asyncio.wait_for(session_ended.wait(), 5)
 
     assert response.status_code == 503, response.text
     assert provider.attached_urls == ["wss://api.openai.com/v1/live/sessions/live_upstream/attach"], (
@@ -400,7 +429,7 @@ def test_create_ends_a_session_the_keys_rate_limit_kept_its_meter_from_joining_w
 
 
 @pytest.mark.asyncio
-async def test_create_answers_the_refusal_before_it_finishes_ending_the_session(
+async def test_a_refused_create_is_answered_and_done_before_the_proxy_has_ended_its_session(
     live_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy import proxy_server
@@ -455,9 +484,13 @@ async def test_create_answers_the_refusal_before_it_finishes_ending_the_session(
     app_call: Final = asyncio.create_task(proxy_server.app(scope, _receive, _send))
 
     assert await asyncio.wait_for(answered, 5) == 503
-    assert ended == [], "the caller must not wait for the provider session to be ended"
-    ending_may_finish.set()
     await asyncio.wait_for(app_call, 5)
+    assert ended == [], "the request must not stay in flight while the provider session is ended"
+    ending_may_finish.set()
+    for _ in range(100):
+        if ended:
+            break
+        await asyncio.sleep(0.01)
     assert ended == ["live_upstream"], "the refused session must still be ended once the caller has its answer"
 
 

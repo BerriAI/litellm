@@ -12,7 +12,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSoc
 from fastapi import status as http_status
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
-from starlette.background import BackgroundTask
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
@@ -36,6 +35,7 @@ from litellm.proxy.realtime_endpoints.sideband import (
     SidebandClientWebSocket,
     end_call,
     join_sideband,
+    run_detached,
     webrtc_calls_are_metered,
 )
 from litellm.realtime_api.main import live_guardrails_configured, live_session_upstream
@@ -330,10 +330,10 @@ async def create_live_session(
     )
     metered: Final = webrtc_calls_are_metered(general_settings)  # pyright: ignore[reportUnknownArgumentType]  # untyped proxy settings dict
     if metered and not await _start_live_billing_sideband(live_session, user_api_key_dict):
-        return JSONResponse(
+        run_detached(_end_unmetered_session(live_session, upstream, user_api_key_dict))
+        raise HTTPException(
             status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE,
-            content={"detail": "The proxy could not join this session to meter it, so the session was not started"},
-            background=BackgroundTask(_end_unmetered_session, live_session, upstream, user_api_key_dict),
+            detail="The proxy could not join this session to meter it, so the session was not started",
         )
     return JSONResponse(
         status_code=upstream_response.status_code,
