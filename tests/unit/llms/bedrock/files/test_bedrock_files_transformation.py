@@ -1266,6 +1266,44 @@ class TestBedrockBatchApplicationInferenceProfileRecords:
 
         assert record["modelInput"] == native_line
 
+    def test_profile_line_that_cannot_be_converted_goes_as_written_beside_the_lines_that_can(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        native_line: Final = {
+            "anthropic_version": "bedrock-2023-05-31",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+        }
+        system_only_line: Final = {"messages": [{"role": "system", "content": "Be brief."}], "max_tokens": 16}
+        rows: Final = "\n".join(
+            json.dumps(
+                {"custom_id": custom_id, "method": "POST", "url": "/v1/chat/completions", "body": body}
+            )
+            for custom_id, body in (
+                ("native", {"model": "batch-profile", **native_line}),
+                ("system-only", {"model": "batch-profile", **system_only_line}),
+            )
+        )
+        with respx.mock(assert_all_called=False) as aws, caplog.at_level(logging.WARNING, logger="LiteLLM"):
+            aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))
+            request: Final = BedrockFilesConfig().transform_create_file_request(
+                model="",
+                create_file_data={"file": ("batch.jsonl", rows.encode(), "application/jsonl"), "purpose": "batch"},
+                optional_params={},
+                litellm_params={
+                    **self.AWS_KEYS,
+                    "s3_bucket_name": "litellm-batch-bucket",
+                    "model": f"bedrock/{self.PROFILE_ARN}",
+                },
+            )
+
+        assert isinstance(request, dict)
+        assert [json.loads(line) for line in request["data"].splitlines()] == [
+            {"recordId": "native", "modelInput": native_line},
+            {"recordId": "system-only", "modelInput": system_only_line},
+        ]
+        assert any("line 2" in message and "as written" in message for message in caplog.messages)
+
     def test_bedrock_format_line_naming_a_model_is_translated_for_that_model_as_before(self):
         with respx.mock(assert_all_called=False) as aws:
             aws.get(self.PROFILE_URL).mock(return_value=self._profile("anthropic.claude-opus-5"))

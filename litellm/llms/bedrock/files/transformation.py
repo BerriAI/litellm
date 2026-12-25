@@ -103,6 +103,9 @@ _S3_SIGNED_REQUEST_HEADERS_ADAPTER: Final = TypeAdapter(
 LIST_FILES_PURPOSE_PARAM: Final = "_s3_list_files_purpose"
 
 LIST_FILES_LOCATION_PARAM: Final = "_s3_list_files_location"
+PROFILE_LINE_KEPT_AS_WRITTEN_WARNING: Final = (
+    "Bedrock batch input file line %s for application inference profile %s goes to Bedrock as written, since it %s"
+)
 PROFILE_RECORD_SHAPE_UNKNOWN_WARNING: Final = (
     "Bedrock batch file for application inference profile %s keeps the OpenAI record shape, since LiteLLM could not "
     "look up the model behind the profile, so every record fails if the profile runs a Claude, Nova, or Titan model. "
@@ -441,6 +444,7 @@ _BATCH_RECORD_CONVERSION_ERRORS: Final = (
     httpx.HTTPError,
     httpx.InvalidURL,
 )
+_LINE_CONVERSION_FAILURES: Final = (BadRequestError, *_BATCH_RECORD_CONVERSION_ERRORS)
 
 
 def _batch_line_message(line_number: int, problem: str) -> str:
@@ -1380,13 +1384,8 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         keep_native_lines: bool,
     ) -> _BedrockBatchRecord:
         try:
-            return self._transform_openai_batch_record(
-                idx,
-                batch_input_line.record,
-                target_model,
-                model_info,
-                deployment_drop_params=deployment_drop_params,
-                keep_native_lines=keep_native_lines,
+            return self._transform_openai_batch_record_or_keep_it(
+                idx, batch_input_line, target_model, model_info, deployment_drop_params, keep_native_lines
             )
         except _S3MediaInBatchRecord as e:
             raise _batch_line_error(batch_input_line.line_number, str(e), target_model) from e
@@ -1396,6 +1395,41 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         except _BATCH_RECORD_CONVERSION_ERRORS as e:
             raise _batch_line_error(batch_input_line.line_number, _conversion_problem(e), target_model) from e
 
+    def _transform_openai_batch_record_or_keep_it(
+        self,
+        idx: int,
+        batch_input_line: _BatchInputLine,
+        target_model: str,
+        model_info: Mapping[str, object] | None,
+        deployment_drop_params: object,
+        keep_native_lines: bool,
+    ) -> _BedrockBatchRecord:
+        try:
+            return self._transform_openai_batch_record(
+                idx,
+                batch_input_line.record,
+                target_model,
+                model_info,
+                deployment_drop_params=deployment_drop_params,
+                keep_native_lines=keep_native_lines,
+            )
+        except _LINE_CONVERSION_FAILURES as e:
+            if not keep_native_lines:
+                raise
+            kept: Final = self._transform_openai_batch_record(
+                idx,
+                batch_input_line.record,
+                target_model,
+                model_info,
+                deployment_drop_params=deployment_drop_params,
+                keep_native_lines=keep_native_lines,
+                as_written=True,
+            )
+            verbose_logger.warning(
+                PROFILE_LINE_KEPT_AS_WRITTEN_WARNING, batch_input_line.line_number, target_model, _conversion_problem(e)
+            )
+            return kept
+
     def _transform_openai_batch_record(
         self,
         idx: int,
@@ -1404,6 +1438,7 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         model_info: Mapping[str, object] | None = None,
         deployment_drop_params: object = None,
         keep_native_lines: bool = False,
+        as_written: bool = False,
     ) -> _BedrockBatchRecord:
         import litellm
 
@@ -1414,10 +1449,9 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
         record_provider: Final = self.get_bedrock_invoke_provider(_strip_llm_routing_prefix(resolved_model))
         model_for_transform, provider = (
             (resolved_model, None)
-            if keep_native_lines
-            and record_provider is None
+            if record_provider is None
             and record_kind is BedrockBatchRecordKind.CHAT
-            and _is_bedrock_native_chat_body(openai_body)
+            and (as_written or (keep_native_lines and _is_bedrock_native_chat_body(openai_body)))
             else self._resolve_batch_record_model_and_provider(
                 record_model=resolved_model, target_model=target_model, record_provider=record_provider
             )
