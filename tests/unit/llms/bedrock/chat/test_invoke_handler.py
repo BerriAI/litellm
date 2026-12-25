@@ -1289,6 +1289,48 @@ def test_moonshot_invoke_stream_reports_the_token_counts_bedrock_returns(
     assert [(usage.prompt_tokens, usage.completion_tokens) for usage in usages] == expected_counts
 
 
+def test_moonshot_invoke_stream_counts_bedrock_cache_reads_and_writes_in_the_prompt(
+    _aws_test_credentials: None,
+) -> None:
+    raw_stream: Final = b"".join(
+        _bedrock_event_stream_frame(chunk)
+        for chunk in (
+            _openai_stream_chunk({"role": "assistant", "content": "1, 2, 3"}),
+            {
+                **_openai_stream_chunk({}, "stop"),
+                "amazon-bedrock-invocationMetrics": {
+                    "inputTokenCount": 7,
+                    "outputTokenCount": 57,
+                    "cacheReadInputTokenCount": 7810,
+                    "cacheWriteInputTokenCount": 46,
+                },
+            },
+        )
+    )
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=raw_stream, headers=_event_stream_headers())
+
+    stream: Final = litellm.completion(
+        model="bedrock/invoke/moonshotai.kimi-k3",
+        messages=[{"role": "user", "content": "count to 3"}],
+        stream=True,
+        stream_options={"include_usage": True},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle_request))),
+    )
+
+    usages: Final = [chunk.usage for chunk in stream if getattr(chunk, "usage", None) is not None]
+    assert [
+        (
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.prompt_tokens_details.cached_tokens,
+            usage.prompt_tokens_details.cache_creation_tokens,
+        )
+        for usage in usages
+    ] == [(7 + 7810 + 46, 57, 7810, 46)]
+
+
 def test_moonshot_invoke_stream_finishes_when_the_trailer_has_no_token_counts(_aws_test_credentials: None) -> None:
     raw_stream: Final = b"".join(
         _bedrock_event_stream_frame(chunk)

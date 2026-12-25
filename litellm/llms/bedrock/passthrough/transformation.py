@@ -10,7 +10,7 @@ import httpx
 from httpx import Response
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from litellm.constants import AWS_ERROR_TYPE_HEADER, BEDROCK_INVOKE_PROVIDERS_LITERAL
+from litellm.constants import AWS_ERROR_TYPE_HEADER
 from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.aws_partition import contains_bedrock_arn
 from litellm.litellm_core_utils.litellm_logging import Logging
@@ -323,7 +323,7 @@ def _with_invoke_trace(chunk: ModelResponseStream, trace: Mapping[str, object] |
 @dataclass(frozen=True, slots=True)
 class _TranslatedEvent:
     chunk: ModelResponseStream
-    llama_usage: ChatCompletionUsageBlock | None = None
+    llama_usage: Usage | None = None
 
 
 def _with_choice_finish_reason(chunk: ModelResponseStream, finish_reason: str) -> ModelResponseStream:
@@ -334,7 +334,7 @@ def _llama_event(
     chunk: ModelResponseStream,
     generic_chunk: GenericStreamingChunk,
     trace: Mapping[str, object] | None,
-    usage: ChatCompletionUsageBlock | None,
+    usage: Usage | None,
 ) -> _TranslatedEvent:
     usage_free: Final = chunk.model_copy(update={"usage": None})
     finished: Final = (
@@ -345,46 +345,35 @@ def _llama_event(
     return _TranslatedEvent(_with_invoke_trace(finished, trace), llama_usage=usage)
 
 
-def _with_llama_usage(
-    chunks: Sequence[ModelResponseStream], usage: ChatCompletionUsageBlock | None
-) -> Sequence[ModelResponseStream]:
+def _with_llama_usage(chunks: Sequence[ModelResponseStream], usage: Usage | None) -> Sequence[ModelResponseStream]:
     if usage is None or len(chunks) == 0:
         return chunks
-    reported: Final = Usage(
+    return (*chunks[:-1], chunks[-1].model_copy(update={"usage": usage}))
+
+
+def _usage_from_block(usage: ChatCompletionUsageBlock) -> Usage:
+    return Usage(
         prompt_tokens=usage["prompt_tokens"],
         completion_tokens=usage["completion_tokens"],
         total_tokens=usage["total_tokens"],
     )
-    return (*chunks[:-1], chunks[-1].model_copy(update={"usage": reported}))
 
 
-def _invocation_metrics_usage(event: Mapping[str, object]) -> ChatCompletionUsageBlock | None:
+def _failed_event_usage(event: Mapping[str, object], trace: Mapping[str, object] | None) -> _TranslatedEvent | None:
     from litellm.llms.bedrock.chat.invoke_handler import invocation_metrics_usage
 
     usage: Final = invocation_metrics_usage(event)
     if usage is None:
         return None
-    return ChatCompletionUsageBlock(
-        prompt_tokens=usage.prompt_tokens,
-        completion_tokens=usage.completion_tokens,
-        total_tokens=usage.total_tokens,
-    )
-
-
-def _failed_event_usage(event: Mapping[str, object], trace: Mapping[str, object] | None) -> _TranslatedEvent | None:
-    usage: Final = _invocation_metrics_usage(event)
-    if usage is None:
-        return None
     return _TranslatedEvent(_with_invoke_trace(ModelResponseStream(choices=[], usage=usage), trace))
 
 
-def _translate_message(
-    decoder: "AWSEventStreamDecoder", message: str, bills_invocation_metrics: bool
-) -> _TranslatedEvent | None:
+def _translate_message(decoder: "AWSEventStreamDecoder", message: str) -> _TranslatedEvent | None:
     from litellm.litellm_core_utils.streaming_handler import (
         convert_generic_chunk_to_model_response_stream,
         generic_chunk_has_all_required_fields,
     )
+    from litellm.llms.bedrock.chat.invoke_handler import invocation_metrics_usage
     from litellm.llms.openai.common_utils import OpenAIError
 
     event: Final = _BEDROCK_EVENT.validate_json(message)
@@ -398,11 +387,17 @@ def _translate_message(
     if not generic_chunk_has_all_required_fields(cast(dict, translated_chunk)):
         return None
     generic_chunk: Final = cast(GenericStreamingChunk, translated_chunk)
-    usage: Final = generic_chunk["usage"] or (_invocation_metrics_usage(event) if bills_invocation_metrics else None)
+    decoded_usage: Final = generic_chunk["usage"]
+    bedrock_usage: Final = invocation_metrics_usage(event) if decoded_usage is None else None
     converted: Final = convert_generic_chunk_to_model_response_stream(generic_chunk)
     if "generation" in event:
-        return _llama_event(converted, generic_chunk, trace, usage)
-    billed: Final = converted if usage is generic_chunk["usage"] else converted.model_copy(update={"usage": usage})
+        return _llama_event(
+            converted,
+            generic_chunk,
+            trace,
+            bedrock_usage if decoded_usage is None else _usage_from_block(decoded_usage),
+        )
+    billed: Final = converted if bedrock_usage is None else converted.model_copy(update={"usage": bedrock_usage})
     return _TranslatedEvent(_with_invoke_trace(billed, trace))
 
 
@@ -602,17 +597,15 @@ class BedrockEventStreamCollector:
         parse_event: Callable[["EventStreamMessage"], str | None],
         decoder: Optional["AWSEventStreamDecoder"],
         service_tier: str | None = None,
-        bills_invocation_metrics: bool = False,
     ) -> None:
         from botocore.eventstream import EventStreamBuffer
 
         self._parse_event = parse_event
         self._decoder = decoder
-        self._bills_invocation_metrics: Final = bills_invocation_metrics
         self._service_tier: Final = service_tier
         self._event_stream_buffer: Final[EventStreamBuffer] = EventStreamBuffer()
         self._chunks: Final = _CoalescedChunks()
-        self._llama_usage: ChatCompletionUsageBlock | None = None
+        self._llama_usage: Usage | None = None
 
     def add(self, chunk: bytes) -> None:
         if self._decoder is None:
@@ -623,9 +616,7 @@ class BedrockEventStreamCollector:
 
     def _add_event(self, decoder: "AWSEventStreamDecoder", event: "EventStreamMessage") -> None:
         message: Final = self._parse_event(event)
-        translated: Final = (
-            _translate_message(decoder, message, self._bills_invocation_metrics) if message is not None else None
-        )
+        translated: Final = _translate_message(decoder, message) if message is not None else None
         if translated is None:
             return
         if translated.llama_usage is not None:
@@ -843,36 +834,26 @@ class BedrockPassthroughConfig(BaseAWSLLM, BedrockModelInfo, BedrockEventStreamD
         response_headers: Mapping[str, str] = _NO_RESPONSE_HEADERS,
         base_model: str | None = None,
     ) -> PassthroughStreamCollector:
+        return BedrockEventStreamCollector(
+            parse_event=self._parse_message_from_event,
+            decoder=self._get_event_stream_decoder(model=model, endpoint=endpoint, base_model=base_model),
+            service_tier=served_service_tier(response_headers),
+        )
+
+    def _get_event_stream_decoder(
+        self, model: str, endpoint: str, base_model: str | None
+    ) -> Optional["AWSEventStreamDecoder"]:
+        from litellm.llms.bedrock.chat import get_bedrock_event_stream_decoder
+        from litellm.llms.bedrock.chat.invoke_handler import AmazonUnmappedInvokeStreamDecoder
         from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
             AmazonInvokeConfig,
         )
 
-        invoke_model: Final = bedrock_capability_model(model, base_model)
-        invoke_provider: Final = (
-            AmazonInvokeConfig.get_bedrock_invoke_provider(invoke_model) if "invoke" in endpoint else None
-        )
-        return BedrockEventStreamCollector(
-            parse_event=self._parse_message_from_event,
-            decoder=self._get_event_stream_decoder(
-                model=model, endpoint=endpoint, invoke_model=invoke_model, invoke_provider=invoke_provider
-            ),
-            service_tier=served_service_tier(response_headers),
-            bills_invocation_metrics="invoke" in endpoint and invoke_provider is None,
-        )
-
-    def _get_event_stream_decoder(
-        self,
-        model: str,
-        endpoint: str,
-        invoke_model: str,
-        invoke_provider: BEDROCK_INVOKE_PROVIDERS_LITERAL | None,
-    ) -> Optional["AWSEventStreamDecoder"]:
-        from litellm.llms.bedrock.chat import get_bedrock_event_stream_decoder
-        from litellm.llms.bedrock.chat.invoke_handler import AmazonUnmappedInvokeStreamDecoder
-
-        if "invoke" in endpoint and invoke_provider is None:
-            return AmazonUnmappedInvokeStreamDecoder(model=invoke_model)
         if "invoke" in endpoint:
+            invoke_model: Final = bedrock_capability_model(model, base_model)
+            invoke_provider: Final = AmazonInvokeConfig.get_bedrock_invoke_provider(invoke_model)
+            if invoke_provider is None:
+                return AmazonUnmappedInvokeStreamDecoder(model=invoke_model)
             return get_bedrock_event_stream_decoder(
                 invoke_provider=invoke_provider, model=invoke_model, sync_stream=True, json_mode=False
             )

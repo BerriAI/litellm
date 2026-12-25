@@ -174,6 +174,8 @@ class _InvocationTokenCounts(BaseModel):
 
     input_tokens: int = Field(alias="inputTokenCount")
     output_tokens: int = Field(alias="outputTokenCount")
+    cache_read_tokens: int = Field(default=0, alias="cacheReadInputTokenCount")
+    cache_write_tokens: int = Field(default=0, alias="cacheWriteInputTokenCount")
 
 
 _INVOCATION_TOKEN_COUNTS_OR_OTHER: Final[TypeAdapter[_InvocationTokenCounts | object]] = TypeAdapter(
@@ -183,12 +185,17 @@ _INVOCATION_TOKEN_COUNTS_OR_OTHER: Final[TypeAdapter[_InvocationTokenCounts | ob
 
 def invocation_metrics_usage(event: Mapping[str, object]) -> Usage | None:
     counts: Final = _INVOCATION_TOKEN_COUNTS_OR_OTHER.validate_python(event.get("amazon-bedrock-invocationMetrics"))
-    if not isinstance(counts, _InvocationTokenCounts) or counts.input_tokens == counts.output_tokens == 0:
+    if not isinstance(counts, _InvocationTokenCounts) or not any(
+        (counts.input_tokens, counts.output_tokens, counts.cache_read_tokens, counts.cache_write_tokens)
+    ):
         return None
-    return Usage(
-        prompt_tokens=counts.input_tokens,
-        completion_tokens=counts.output_tokens,
-        total_tokens=counts.input_tokens + counts.output_tokens,
+    return converse_config.transform_usage(
+        ConverseTokenUsageBlock(
+            inputTokens=counts.input_tokens,
+            outputTokens=counts.output_tokens,
+            cacheReadInputTokenCount=counts.cache_read_tokens,
+            cacheWriteInputTokenCount=counts.cache_write_tokens,
+        )
     )
 
 
@@ -1260,7 +1267,9 @@ def _as_delta_choice(choice: Mapping[str, object]) -> Mapping[str, object]:
 def _with_delta_choices(chunk_data: Mapping[str, object]) -> Mapping[str, object]:
     return {
         **chunk_data,
-        "choices": [_as_delta_choice(choice) for choice in _STREAM_CHOICES.validate_python(chunk_data["choices"])],
+        "choices": [
+            _as_delta_choice(choice) for choice in _STREAM_CHOICES.validate_python(chunk_data["choices"] or ())
+        ],
     }
 
 

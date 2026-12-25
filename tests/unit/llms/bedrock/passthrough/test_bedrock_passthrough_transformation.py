@@ -1236,7 +1236,9 @@ def _openai_shaped_invoke_stream(model: str, include_usage: bool) -> bytes:
             model, [{"index": 0, "delta": {"content": OPENAI_SHAPED_TEXTS[0]}, "finish_reason": None}], {}
         )
         + _openai_shaped_invoke_chunk(
-            model, [{"index": 0, "delta": {"content": OPENAI_SHAPED_TEXTS[1]}, "finish_reason": "stop"}], last_text_extra
+            model,
+            [{"index": 0, "delta": {"content": OPENAI_SHAPED_TEXTS[1]}, "finish_reason": "stop"}],
+            last_text_extra,
         )
         + (_openai_shaped_invoke_chunk(model, [], {"usage": usage, **INVOCATION_METRICS}) if include_usage else b"")
     )
@@ -1263,7 +1265,9 @@ async def test_openai_shaped_invoke_stream_passthrough_bills_the_tokens_bedrock_
     assert response.choices[0].message.content == "".join(OPENAI_SHAPED_TEXTS)
     assert response.choices[0].finish_reason == "stop"
     assert callback.kwargs is not None
-    standard_logging_object: Final = _STANDARD_LOGGING_OBJECT.validate_python(callback.kwargs["standard_logging_object"])
+    standard_logging_object: Final = _STANDARD_LOGGING_OBJECT.validate_python(
+        callback.kwargs["standard_logging_object"]
+    )
     assert (standard_logging_object["prompt_tokens"], standard_logging_object["completion_tokens"]) == (
         OPENAI_SHAPED_PROMPT_TOKENS,
         OPENAI_SHAPED_COMPLETION_TOKENS,
@@ -1305,7 +1309,9 @@ async def test_openai_shaped_invoke_stream_passthrough_bills_a_stream_that_ends_
     assert isinstance(response, ModelResponse)
     assert response.choices[0].message.content == OPENAI_SHAPED_TEXTS[0]
     assert callback.kwargs is not None
-    standard_logging_object: Final = _STANDARD_LOGGING_OBJECT.validate_python(callback.kwargs["standard_logging_object"])
+    standard_logging_object: Final = _STANDARD_LOGGING_OBJECT.validate_python(
+        callback.kwargs["standard_logging_object"]
+    )
     assert (standard_logging_object["prompt_tokens"], standard_logging_object["completion_tokens"]) == (
         OPENAI_SHAPED_PROMPT_TOKENS,
         OPENAI_SHAPED_COMPLETION_TOKENS,
@@ -1319,7 +1325,9 @@ async def test_openai_shaped_invoke_stream_passthrough_bills_a_stream_that_ends_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", OPENAI_SHAPED_INVOKE_MODELS)
-async def test_openai_shaped_invoke_stream_passthrough_counts_tokens_itself_when_bedrock_reports_zero(model: str) -> None:
+async def test_openai_shaped_invoke_stream_passthrough_counts_tokens_itself_when_bedrock_reports_zero(
+    model: str,
+) -> None:
     async def logged_tokens(trailer: Mapping[str, object]) -> tuple[int, int]:
         endpoint: Final = f"/model/{model}/invoke-with-response-stream"
         callback: Final = _CaptureAsyncSuccessCallback()
@@ -1346,6 +1354,95 @@ async def test_openai_shaped_invoke_stream_passthrough_counts_tokens_itself_when
     counted_by_litellm: Final = await logged_tokens(no_counts)
     assert counted_by_litellm[1] > 0
     assert await logged_tokens(zero_counts) == counted_by_litellm
+
+
+CACHED_TRAILER_COUNTS: Final = {
+    "inputTokenCount": 7,
+    "outputTokenCount": 57,
+    "cacheReadInputTokenCount": 7810,
+    "cacheWriteInputTokenCount": 46,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["moonshotai.kimi-k3", "openai.gpt-6-sol"])
+async def test_openai_shaped_invoke_stream_passthrough_bills_bedrock_cache_reads_and_writes(model: str) -> None:
+    endpoint: Final = f"/model/{model}/invoke-with-response-stream"
+    callback: Final = _CaptureAsyncSuccessCallback()
+    logging_obj: Final = _stream_logging_obj(endpoint, [callback], model=model)
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=model, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    _feed(
+        collector,
+        _openai_shaped_invoke_chunk(
+            model,
+            [{"index": 0, "delta": {"content": OPENAI_SHAPED_TEXTS[0]}, "finish_reason": "stop"}],
+            {"amazon-bedrock-invocationMetrics": CACHED_TRAILER_COUNTS},
+        ),
+        chunk_size=7,
+    )
+
+    response: Final = collector.build_logged_response(logging_obj)
+    await logging_obj.async_flush_passthrough_collected_chunks(collector=collector)
+
+    assert isinstance(response, ModelResponse)
+    assert (
+        response.usage.prompt_tokens,
+        response.usage.completion_tokens,
+        response.usage.prompt_tokens_details.cached_tokens,
+        response.usage.prompt_tokens_details.cache_creation_tokens,
+    ) == (7 + 7810 + 46, 57, 7810, 46)
+    assert callback.kwargs is not None
+    prices: Final = litellm.model_cost[model]
+    assert callback.kwargs["response_cost"] == pytest.approx(
+        7 * prices["input_cost_per_token"]
+        + 7810 * prices["cache_read_input_token_cost"]
+        + 46 * prices["cache_creation_input_token_cost"]
+        + 57 * prices["output_cost_per_token"]
+    )
+
+
+PROMPT_BODY_INVOKE_STREAMS: Final = (
+    pytest.param(
+        "mistral.mistral-7b-instruct-v0:2",
+        _invoke_chunk({"outputs": [{"text": "Hi", "stop_reason": None}]})
+        + _invoke_chunk({"outputs": [{"text": " there", "stop_reason": "stop"}], **INVOCATION_METRICS}),
+        id="mistral-7b",
+    ),
+    pytest.param(
+        "amazon.titan-text-express-v1",
+        _invoke_chunk({"outputText": "Hi", "index": 0})
+        + _invoke_chunk({"outputText": " there", "index": 0, "completionReason": "FINISH", **INVOCATION_METRICS}),
+        id="titan-text",
+    ),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("model", "stream"), PROMPT_BODY_INVOKE_STREAMS)
+async def test_prompt_body_invoke_stream_passthrough_bills_the_tokens_bedrock_reports(
+    model: str, stream: bytes
+) -> None:
+    endpoint: Final = f"/model/{model}/invoke-with-response-stream"
+    callback: Final = _CaptureAsyncSuccessCallback()
+    logging_obj: Final = _stream_logging_obj(endpoint, [callback], model=model)
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=model, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    _feed(collector, stream, chunk_size=7)
+
+    response: Final = collector.build_logged_response(logging_obj)
+    await logging_obj.async_flush_passthrough_collected_chunks(collector=collector)
+
+    assert isinstance(response, ModelResponse)
+    assert response.choices[0].message.content == "Hi there"
+    assert callback.kwargs is not None
+    logged: Final = _STANDARD_LOGGING_OBJECT.validate_python(callback.kwargs["standard_logging_object"])
+    assert (logged["prompt_tokens"], logged["completion_tokens"]) == (
+        OPENAI_SHAPED_PROMPT_TOKENS,
+        OPENAI_SHAPED_COMPLETION_TOKENS,
+    )
 
 
 UNMAPPED_INVOKE_MODEL: Final = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6"
@@ -1398,6 +1495,14 @@ UNMAPPED_INVOKE_STREAMS: Final = (
         id="completion-choices-shaped",
     ),
     pytest.param(
+        _invoke_chunk({"choices": [{"text": "Hi", "stop_reason": None}]})
+        + _invoke_chunk({"choices": None})
+        + _invoke_chunk({"choices": [{"text": " there", "stop_reason": "stop"}], **INVOCATION_METRICS}),
+        "Hi there",
+        (OPENAI_SHAPED_PROMPT_TOKENS, OPENAI_SHAPED_COMPLETION_TOKENS, 0),
+        id="null-choices-event",
+    ),
+    pytest.param(
         _invoke_chunk(
             {"choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi"}, "stop_reason": None}]}
         )
@@ -1443,8 +1548,12 @@ async def test_unmapped_invoke_stream_passthrough_logs_the_reply_and_bills_the_t
     assert isinstance(response, ModelResponse)
     assert response.choices[0].message.content == logged_text
     assert callback.kwargs is not None
-    standard_logging_object: Final = _STANDARD_LOGGING_OBJECT.validate_python(callback.kwargs["standard_logging_object"])
-    cached_tokens: Final = (response.usage.prompt_tokens_details.cached_tokens or 0) if response.usage.prompt_tokens_details else 0
+    standard_logging_object: Final = _STANDARD_LOGGING_OBJECT.validate_python(
+        callback.kwargs["standard_logging_object"]
+    )
+    cached_tokens: Final = (
+        (response.usage.prompt_tokens_details.cached_tokens or 0) if response.usage.prompt_tokens_details else 0
+    )
     assert (
         standard_logging_object["prompt_tokens"],
         standard_logging_object["completion_tokens"],
