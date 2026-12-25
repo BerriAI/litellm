@@ -10,13 +10,6 @@ from typing_extensions import ReadOnly
 from .base import GuardrailConfigModel
 
 
-class DynamoAIMessage(TypedDict):
-    """Message structure for DynamoAI API"""
-
-    role: str
-    content: str
-
-
 class DynamoRequestMetadata(TypedDict):
     endUserId: str | None
 
@@ -64,13 +57,6 @@ class PolicyInfo(TypedDict, total=False):
     applicableTo: PolicyApplicableTo
     created_at: str
     creatorId: str
-
-
-class PolicyOutputs(TypedDict, total=False):
-    """Outputs from the policy"""
-
-    action: Literal["BLOCK", "WARN", "REDACT", "SANITIZE", "NONE"]
-    message: str | None
 
 
 class AppliedPolicyDto(TypedDict, total=False):

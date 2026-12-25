@@ -39,7 +39,7 @@ vi.mock("../networking", async () => {
       tag1: { name: "tag1", description: "Test tag 1" },
       tag2: { name: "tag2", description: "Test tag 2" },
     }),
-    getGuardrailsList: vi.fn().mockResolvedValue({
+    getUsableGuardrailsList: vi.fn().mockResolvedValue({
       guardrails: [{ guardrail_name: "guardrail-1" }],
     }),
     getPoliciesList: vi.fn().mockResolvedValue({

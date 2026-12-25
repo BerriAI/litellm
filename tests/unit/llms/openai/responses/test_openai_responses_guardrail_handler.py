@@ -71,6 +71,8 @@ from litellm.types.llms.openai import (
     ReasoningSummaryTextDoneEvent,
     RefusalDeltaEvent,
     RefusalDoneEvent,
+    ResponseCompletedEvent,
+    ResponseFailedEvent,
     ResponseIncompleteEvent,
     ResponsePartAddedEvent,
     ResponsesAPIStreamEvents,
@@ -1854,6 +1856,42 @@ class TestOpenAIResponsesHandlerOutputProcessing:
 
         # Should return unchanged response
         assert result == response
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event_class, event_type",
+        [
+            (ResponseCompletedEvent, "response.completed"),
+            (ResponseIncompleteEvent, "response.incomplete"),
+            (ResponseFailedEvent, "response.failed"),
+        ],
+    )
+    async def test_process_output_response_masks_the_reply_a_terminal_stream_event_carries_and_returns_the_event(
+        self,
+        event_class: type[ResponseCompletedEvent | ResponseIncompleteEvent | ResponseFailedEvent],
+        event_type: str,
+    ) -> None:
+        reply: Final = ResponsesAPIResponse(
+            id="resp_terminal",
+            created_at=1234567890,
+            output=[
+                ResponseOutputMessage(
+                    id="msg_terminal",
+                    type="message",
+                    role="assistant",
+                    status="completed",
+                    content=[ResponseOutputText(annotations=[], text="Call 212-555-0187", type="output_text")],
+                )
+            ],
+        )
+        event: Final = event_class.model_validate({"type": event_type, "response": reply})
+
+        result: Final = await OpenAIResponsesHandler().process_output_response(
+            event, TextsReplacingGuardrail(guardrail_name="mask", texts=("Call <PHONE_NUMBER>",))
+        )
+
+        assert type(result) is event_class
+        assert result.response.output_text == "Call <PHONE_NUMBER>"
 
 
 class TestOpenAIResponsesHandlerHelperMethods:

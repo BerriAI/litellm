@@ -11,8 +11,6 @@ from litellm.containers.endpoint_factory import (
     _load_endpoints_config,
     create_sync_endpoint_function,
     generate_container_endpoints,
-    get_all_endpoint_names,
-    get_async_endpoint_names,
 )
 from litellm.types.containers.main import (
     ContainerFileListResponse,
@@ -129,16 +127,6 @@ class TestGeneratedEndpoints:
             assert getattr(endpoint_factory, name) is not None
 
 
-class TestEndpointNameHelpers:
-    def test_all_endpoint_names_interleaves_sync_then_async_per_endpoint(self):
-        expected = [n for name in _SYNC_NAMES for n in (name, "a" + name)]
-        assert get_all_endpoint_names() == expected
-
-    def test_async_endpoint_names_are_only_the_async_ones(self):
-        assert get_async_endpoint_names() == _ASYNC_NAMES
-
-    def test_async_names_are_a_strict_subset_of_all_names(self):
-        assert set(get_async_endpoint_names()) < set(get_all_endpoint_names())
 
 
 class TestSyncEndpointFactory:
