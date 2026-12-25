@@ -38,7 +38,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
+from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, TypeVar, Union, cast, get_args
 
 from litellm._internal_context import is_resent_failure
 from litellm._logging import redact_string
@@ -224,6 +224,7 @@ from litellm.types.completion import (
 )
 from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
+    PROMPT_TEMPLATE_APPLIED,
     ControlOptions,
     RetryStrategy,
     params_the_prompt_hook_changed,
@@ -305,7 +306,6 @@ from .litellm_core_utils.core_helpers import (
     without,
 )
 from .litellm_core_utils.fallback_utils import (
-    NO_PROMPT_TEMPLATE_APPLIED,
     AppliedPromptTemplate,
     async_completion_with_fallbacks,
     completion_with_fallbacks,
@@ -969,15 +969,16 @@ async def acompletion(
     request_kwargs: Final = cast("Mapping[str, object]", kwargs)  # cast-ok: untyped request kwargs
     prompt_params: Final[Mapping[str, object]] = prompt_hook_result[2] if prompt_hook_result is not None else {}
     prompt_overrides: Final = params_the_prompt_hook_changed(request_kwargs, prompt_params)
+    prompt_template_rendered: Final = prompt_hook_result is not None and (
+        tuple(prompt_hook_result[1]) != messages_before_the_prompt_hook or len(prompt_overrides) > 0
+    )
     prompt_management_marker: Final[Mapping[str, object]] = (
         PROMPT_MANAGEMENT_APPLIED
         if prompt_hook_result is not None
         and not model_routes_through_a_prompt_manager
-        and (
-            prompt_hook_result[0] != model
-            or tuple(prompt_hook_result[1]) != messages_before_the_prompt_hook
-            or len(prompt_overrides) > 0
-        )
+        and (prompt_hook_result[0] != model or prompt_template_rendered)
+        else PROMPT_TEMPLATE_APPLIED
+        if prompt_template_rendered
         else MappingProxyType({})
     )
     if prompt_hook_result is not None:
@@ -1074,9 +1075,11 @@ async def acompletion(
         response = await async_completion_with_fallbacks(
             **completion_kwargs,
             kwargs={**caller_kwargs, "fallbacks": fallbacks},
-            applied_prompt_template=NO_PROMPT_TEMPLATE_APPLIED
-            if prompt_hook_result is None
-            else AppliedPromptTemplate(caller_messages=messages_before_the_prompt_hook, settings=prompt_overrides),
+            applied_prompt_template=AppliedPromptTemplate(
+                caller_messages=messages_before_the_prompt_hook, settings=prompt_overrides
+            )
+            if prompt_template_rendered
+            else None,
         )
         if response is None:
             raise Exception(
@@ -1825,6 +1828,19 @@ def _proxy_auth_headers(proxy_auth: _ProxyAuthHeadersProvider) -> Mapping[str, s
 
 def _provider_config_items(config: Mapping[str, object]) -> Iterable[tuple[str, object]]:
     return config.items()
+
+
+_RenderedPrompt = TypeVar("_RenderedPrompt")
+
+
+def _prompt_rendered_before_fallbacks(render: Callable[[], _RenderedPrompt]) -> _RenderedPrompt | None:
+    try:
+        return render()
+    except Exception as render_error:  # noqa: BLE001  # each fallback attempt then renders the prompt itself, so a failure still reaches the fallbacks
+        verbose_logger.warning(
+            "The prompt failed to render before the fallbacks, so each attempt renders it: %s", render_error
+        )
+        return None
 
 
 def _completion_arguments(values: Mapping[str, object]) -> Mapping[str, object]:
@@ -5191,12 +5207,11 @@ def completion(
         else None
     )
     messages_before_the_prompt_hook: Final = tuple(messages) if prompt_hook_logging_obj is not None else ()
-    if prompt_hook_logging_obj is not None:
-        (
-            model,
-            messages,
-            optional_params,
-        ) = prompt_hook_logging_obj.get_chat_completion_prompt(
+    render_prompt: Final = (
+        None
+        if prompt_hook_logging_obj is None
+        else partial(
+            prompt_hook_logging_obj.get_chat_completion_prompt,
             model=model,
             messages=messages,
             non_default_params=non_default_params,
@@ -5207,13 +5222,27 @@ def completion(
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
+    )
+    prompt_hook_result: Final = (
+        None
+        if render_prompt is None
+        else render_prompt()
+        if fallbacks is None
+        else _prompt_rendered_before_fallbacks(render_prompt)
+    )
+    if prompt_hook_result is not None:
+        model, messages, optional_params = prompt_hook_result
     fallback_args: Final[Mapping[str, object]] = (
-        args if prompt_hook_logging_obj is None else {**args, "model": model, "messages": messages}
+        args if prompt_hook_result is None else {**args, "model": model, "messages": messages}
     )
     applied_prompt_template: Final = (
-        NO_PROMPT_TEMPLATE_APPLIED
-        if prompt_hook_logging_obj is None
-        else AppliedPromptTemplate(caller_messages=messages_before_the_prompt_hook)
+        AppliedPromptTemplate(caller_messages=messages_before_the_prompt_hook)
+        if prompt_hook_result is not None
+        and (
+            tuple(messages) != messages_before_the_prompt_hook
+            or len(params_the_prompt_hook_changed(non_default_params, prompt_hook_result[2])) > 0
+        )
+        else None
     )
 
     ### LITELLM SYSTEM PROMPT ###
