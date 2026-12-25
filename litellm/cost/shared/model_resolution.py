@@ -273,6 +273,12 @@ def _azure_deployment_name(requested_model: str) -> str:
     return _AZURE_DEPLOYMENT_ROUTES.sub("", requested_model.removeprefix("azure/"), count=1)
 
 
+def _azure_twin_name(model: str | None, custom_llm_provider: str | None) -> str | None:
+    if custom_llm_provider != "azure" or model is None or not model.startswith("azure_ai/"):
+        return model
+    return f"azure/{model.removeprefix('azure_ai/')}"
+
+
 def _azure_served_model(
     completion_response: object, requested_model: str | None, custom_llm_provider: str | None
 ) -> str | None:
@@ -337,7 +343,9 @@ def select_model_name_for_cost_calc(
 
     completion_response_model: Final = _get_response_model(completion_response)
     hidden_params: Final[dict | None] = getattr(completion_response, "_hidden_params", None)
-    requested_model: Final = model or get_hidden_str_for_cost_calc(hidden_params, "litellm_model_name")
+    requested_model: Final = _azure_twin_name(
+        model or get_hidden_str_for_cost_calc(hidden_params, "litellm_model_name"), custom_llm_provider
+    )
     provider_response_model: Final = get_hidden_str_for_cost_calc(
         hidden_params, "provider_response_model"
     ) or _azure_served_model(completion_response, requested_model, custom_llm_provider)
@@ -583,21 +591,6 @@ def ai21_catalog_candidates(
         return ()
     ai21_models: Final = (model.removeprefix("ai21_chat/") for model, _ in candidates if model is not None)
     return tuple((model, "ai21") for model in ai21_models if _resolves_to_numeric_rates(model, "ai21"))
-
-
-def azure_openai_catalog_candidates(
-    candidates: tuple[_CostCandidate, ...], request_provider: str | None, completion_response: object | None
-) -> tuple[_CostCandidate, ...]:
-    """An ``azure_ai`` deployment on an Azure OpenAI host is answered by Azure OpenAI, so its response states ``azure``
-    while the model keeps its ``azure_ai/`` name, which no ``azure`` catalog row carries. These candidates are tried
-    only after every other candidate missed, so a priced response model still wins."""
-    hidden_params: Final[object] = getattr(completion_response, "_hidden_params", None)
-    if "azure" not in (request_provider, get_hidden_str_for_cost_calc(hidden_params, "custom_llm_provider")):
-        return ()
-    azure_models: Final = (
-        f"azure/{model.removeprefix('azure_ai/')}" for model, _ in candidates if model and model.startswith("azure_ai/")
-    )
-    return tuple(dict.fromkeys((model, "azure") for model in azure_models if _resolves_to_rates(model, "azure")))
 
 
 def _resolves_to_numeric_rates(model: str, custom_llm_provider: str) -> bool:

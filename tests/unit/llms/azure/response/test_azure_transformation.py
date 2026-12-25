@@ -1252,26 +1252,29 @@ def test_a_responses_call_names_the_deployment_its_base_names(
     assert json.loads(sent.content)["model"] == sent_model
 
 
+@pytest.mark.parametrize(
+    ("configured_model", "deployment"), [("gpt-6.1-sol", "prod-sol"), ("gpt-5.4-nano", "gpt-5.4-nano-demo1")]
+)
 @pytest.mark.parametrize("operation", ["create", "compact"])
 def test_an_azure_ai_model_on_a_base_naming_another_deployment_bills_the_configured_model(
-    respx_mock: respx.MockRouter, operation: str
+    respx_mock: respx.MockRouter, operation: str, configured_model: str, deployment: str
 ) -> None:
     usage: Final = {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500}
     answered: Final = (
-        {**_COMPLETED_RESPONSE, "model": "prod-sol", "usage": usage}
+        {**_COMPLETED_RESPONSE, "model": deployment, "usage": usage}
         if operation == "create"
         else {"id": "resp_c", "object": "response.compaction", "created_at": 1, "output": [], "usage": usage}
     )
     respx_mock.post(host="example-resource.openai.azure.com").mock(return_value=httpx.Response(200, json=answered))
     call: Final = litellm.responses if operation == "create" else litellm.compact_responses
     response: Final = call(
-        model="azure_ai/gpt-6.1-sol",
+        model=f"azure_ai/{configured_model}",
         input="hi",
         api_key="azure-test-key",
-        api_base="https://example-resource.openai.azure.com/openai/deployments/prod-sol",
+        api_base=f"https://example-resource.openai.azure.com/openai/deployments/{deployment}",
     )
 
-    configured: Final = litellm.model_cost["azure/gpt-6.1-sol"]
+    configured: Final = litellm.model_cost[f"azure/{configured_model}"]
     assert response._hidden_params["response_cost"] == pytest.approx(
         usage["input_tokens"] * configured["input_cost_per_token"]
         + usage["output_tokens"] * configured["output_cost_per_token"]

@@ -6,14 +6,12 @@ from typing import Final
 from litellm import verbose_logger
 from litellm.cost.shared.constants import ATTRIBUTE_VALUE, NO_HIDDEN_VALUE, SupportsGetWithDefault
 from litellm.cost.shared.cost_request import Candidate, CostRequest, ResolvedCandidate
-from litellm.cost.shared.model_resolution import ai21_catalog_candidates, azure_openai_catalog_candidates
+from litellm.cost.shared.model_resolution import ai21_catalog_candidates
 from litellm.cost.shared.response_costs import model_is_none_error
 from litellm.cost.shared.response_usage import ResponseTokenCounts, response_token_counts
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.utils import token_counter
-
-_PROVIDERS_WITH_CATALOG_FALLBACKS: Final = frozenset({"ai21_chat", "azure"})
 
 
 def cost_candidates(
@@ -21,9 +19,8 @@ def cost_candidates(
     request_pricing_provider: str | None,
     completion_response: object | None,
 ) -> tuple[Candidate, ...]:
-    catalog_fallbacks: Final = (
-        *ai21_catalog_candidates(potential_model_names, request_pricing_provider, completion_response),
-        *azure_openai_catalog_candidates(potential_model_names, request_pricing_provider, completion_response),
+    catalog_fallbacks: Final = ai21_catalog_candidates(
+        potential_model_names, request_pricing_provider, completion_response
     )
     total: Final = len(potential_model_names) + len(catalog_fallbacks)
     return (
@@ -159,8 +156,6 @@ def first_priced_candidate_cost(
             )
         except Exception as e:  # noqa: BLE001  # any pricing failure moves on to the next candidate
             verbose_logger.debug("completion_cost() - Error calculating cost for model=%s - %s", candidate.model, e)
-            if candidate.is_last or (
-                candidate.is_last_primary and custom_llm_provider not in _PROVIDERS_WITH_CATALOG_FALLBACKS
-            ):
+            if candidate.is_last or (candidate.is_last_primary and custom_llm_provider != "ai21_chat"):
                 raise
     raise _no_candidate_priced_error(request)
