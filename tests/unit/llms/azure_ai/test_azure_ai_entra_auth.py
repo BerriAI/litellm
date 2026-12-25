@@ -667,7 +667,24 @@ def test_azure_ai_rerank_prefers_deployment_entra_over_ambient_azure_ai_api_key(
 
 
 @pytest.mark.respx(assert_all_called=True)
-def test_a_foundry_agent_on_responses_prefers_its_service_principal_over_an_ambient_azure_ai_api_key(
+@pytest.mark.parametrize(
+    ("credentials", "token_fetch"),
+    [
+        pytest.param(
+            {"tenant_id": "tenant", "client_id": "client", "client_secret": "secret"},
+            "get_azure_ad_token_from_entra_id",
+            id="service-principal",
+        ),
+        pytest.param(
+            {"client_id": "client", "azure_username": "user", "azure_password": "password"},
+            "get_azure_ad_token_from_username_password",
+            id="username-password",
+        ),
+    ],
+)
+def test_a_foundry_agent_on_responses_prefers_its_own_entra_credentials_over_an_ambient_azure_ai_api_key(
+    credentials: Mapping[str, str],
+    token_fetch: str,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
 ) -> None:
@@ -697,21 +714,12 @@ def test_a_foundry_agent_on_responses_prefers_its_service_principal_over_an_ambi
     )
 
     with patch(
-        "litellm.llms.azure.common_utils.get_azure_ad_token_from_entra_id"
+        f"litellm.llms.azure.common_utils.{token_fetch}"
     ) as mint:  # test-quality-ok: azure-identity fetches the token over its own transport, so the stub stands in for Entra
-        mint.return_value = lambda: "sp-token"
-        litellm.responses(
-            model="azure_ai/agents/example-agent",
-            input="hi",
-            api_base=project_base,
-            tenant_id="tenant",
-            client_id="client",
-            client_secret="secret",
-        )
+        mint.return_value = lambda: "entra-token"
+        litellm.responses(model="azure_ai/agents/example-agent", input="hi", api_base=project_base, **credentials)
 
     request: Final = route.calls.last.request
-    assert request.headers["Authorization"] == "Bearer sp-token"
+    assert request.headers["Authorization"] == "Bearer entra-token"
     assert "api-key" not in request.headers
-    mint.assert_called_once_with(
-        tenant_id="tenant", client_id="client", client_secret="secret", scope="https://ai.azure.com/.default"
-    )
+    mint.assert_called_once_with(**credentials, scope="https://ai.azure.com/.default")

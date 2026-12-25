@@ -93,24 +93,6 @@ class AzureAIAgentsConfig(BaseConfig):
                 return parts[1]
         return model
 
-    def _get_openai_compatible_provider_info(
-        self,
-        api_base: str | None,
-        api_key: str | None,
-    ) -> tuple[str | None, str | None]:
-        """
-        Get Azure AI Agent Service API base and key from params or environment.
-
-        Returns:
-            Tuple of (api_base, api_key)
-        """
-        from litellm.secret_managers.main import get_secret_str
-
-        api_base = api_base or get_secret_str("AZURE_AI_API_BASE")
-        api_key = api_key or get_secret_str("AZURE_AI_API_KEY")
-
-        return api_base, api_key
-
     def get_supported_openai_params(self, model: str) -> list[str]:
         """
         Azure Agents supports minimal OpenAI params since it's an agent runtime.
@@ -335,8 +317,10 @@ class AzureAIAgentsConfig(BaseConfig):
 
         See: https://learn.microsoft.com/en-us/azure/ai-foundry/agents/quickstart
         """
+        import litellm
         from litellm.llms.azure.common_utils import get_azure_ad_token
         from litellm.llms.azure_ai.agents.handler import azure_ai_agents_handler
+        from litellm.llms.azure_ai.common_utils import AZURE_ENTRA_CREDENTIAL_HELP
         from litellm.types.router import GenericLiteLLMParams
 
         # If no api_key is provided, try to get Azure AD token
@@ -349,11 +333,13 @@ class AzureAIAgentsConfig(BaseConfig):
             api_key = get_azure_ad_token(GenericLiteLLMParams(**azure_auth_params))
 
         if not api_key:
-            raise ValueError(
-                "api_key (Azure AD token) is required for Azure Foundry Agents. "
-                "Either pass api_key directly, or set AZURE_TENANT_ID, AZURE_CLIENT_ID, "
-                "and AZURE_CLIENT_SECRET environment variables for Service Principal auth. "
-                "Manual token: az account get-access-token --resource 'https://ai.azure.com'"
+            raise litellm.AuthenticationError(
+                message=(
+                    "Azure Foundry Agents need an Entra ID token or `api_key`. "
+                    f"{AZURE_ENTRA_CREDENTIAL_HELP}, or the matching `AZURE_*` env vars"
+                ),
+                llm_provider="azure_ai",
+                model=model,
             )
         if acompletion:
             if stream:
