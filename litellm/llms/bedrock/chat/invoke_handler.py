@@ -196,7 +196,7 @@ def invocation_metrics_usage(event: Mapping[str, object]) -> Usage | None:
             cacheReadInputTokenCount=counts.cache_read_tokens,
             cacheWriteInputTokenCount=counts.cache_write_tokens,
         )
-    )
+    ).model_copy(update={"completion_tokens_details": None})
 
 
 def _with_invocation_metrics_usage(

@@ -1403,6 +1403,36 @@ async def test_openai_shaped_invoke_stream_passthrough_bills_bedrock_cache_reads
     )
 
 
+@pytest.mark.asyncio
+async def test_openai_shaped_invoke_stream_passthrough_logs_reasoning_tokens_when_bedrock_reports_no_split() -> None:
+    model: Final = "moonshotai.kimi-k3"
+    endpoint: Final = f"/model/{model}/invoke-with-response-stream"
+    logging_obj: Final = _stream_logging_obj(endpoint, model=model)
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=model, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    reasoning: Final = "The user wants three colors, so I will list red, green and blue on separate lines."
+    _feed(
+        collector,
+        _openai_shaped_invoke_chunk(
+            model, [{"index": 0, "delta": {"reasoning_content": reasoning}, "finish_reason": None}], {}
+        )
+        + _openai_shaped_invoke_chunk(
+            model,
+            [{"index": 0, "delta": {"content": "Red"}, "finish_reason": "stop"}],
+            {"amazon-bedrock-invocationMetrics": {"inputTokenCount": 11, "outputTokenCount": 40}},
+        ),
+        chunk_size=7,
+    )
+
+    response: Final = collector.build_logged_response(logging_obj)
+
+    assert isinstance(response, ModelResponse)
+    assert response.usage.completion_tokens == 40
+    assert response.usage.completion_tokens_details is not None
+    assert 0 < (response.usage.completion_tokens_details.reasoning_tokens or 0) < 40
+
+
 PROMPT_BODY_INVOKE_STREAMS: Final = (
     pytest.param(
         "mistral.mistral-7b-instruct-v0:2",
