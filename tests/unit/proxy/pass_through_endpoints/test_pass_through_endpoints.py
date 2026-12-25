@@ -76,6 +76,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     WebsocketFrameModelGate,
     WebsocketFrameModelRefused,
     WebsocketFrameModelVerdict,
+    WebsocketTurnRefusal,
     _build_passthrough_failure_request_payload,
     _parse_request_data_by_content_type,
     _registered_pass_through_routes,
@@ -93,6 +94,10 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
 )
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_websocket_passthrough_logging_handler import (
     openai_websocket_frame_kind,
+)
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_ai_live_passthrough_logging_handler import (
+    SESSION_FIXED_MARGIN_BILLED_KWARG,
+    vertex_ai_live_frame_kind,
 )
 from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
@@ -10092,7 +10097,9 @@ class ScriptedUpstreamWebSocket:
         return frame
 
 
-def _turn_taking_client(frames: Sequence[str], answered_by: str, answers_due: Sequence[int] | None = None) -> MagicMock:
+def _turn_taking_client(
+    frames: Sequence[str | bytes], answered_by: str, answers_due: Sequence[int] | None = None
+) -> MagicMock:
     """A client that sends each frame, and then leaves, once the answers due by then reached it (by default the
     answer to every earlier frame), and that Starlette refuses to send to once it is closed"""
     from starlette.websockets import WebSocketState
@@ -11784,6 +11791,7 @@ async def test_websocket_passthrough_vertex_live_setup_ack_names_the_model_but_i
             forward_headers=False,
             endpoint="/vertex_ai/live",
             accept_websocket=False,
+            upstream_frame_kind=vertex_ai_live_frame_kind,
         )
 
     assert [call.args[0] for call in websocket.send_text.await_args_list] == [setup_ack, server_content]
@@ -11791,6 +11799,170 @@ async def test_websocket_passthrough_vertex_live_setup_ack_names_the_model_but_i
     assert success_call["response_body"] == [json.loads(server_content)]
     assert success_call["logging_obj"].model == "gemini-live-2.5-flash"
     assert success_call["logging_obj"].model_call_details["custom_llm_provider"] == "vertex_ai_language_models"
+
+
+_LIVE_MODEL: Final = "gemini-live-2.5-flash"
+_LIVE_KEY: Final = "hashed-live-key"
+
+
+def _live_setup_frame() -> str:
+    return json.dumps({"setup": {"model": _LIVE_MODEL, "generationConfig": {"responseModalities": ["TEXT"]}}})
+
+
+def _live_text_turn(text: str) -> str:
+    return json.dumps({"clientContent": {"turns": [{"role": "user", "parts": [{"text": text}]}], "turnComplete": True}})
+
+
+def _live_realtime_text(text: str) -> str:
+    return json.dumps({"realtimeInput": {"text": text}})
+
+
+def _live_answer(total_tokens: int) -> list[str]:
+    return [
+        json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "one two three"}]}}}),
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {
+                    "promptTokenCount": total_tokens - 4,
+                    "candidatesTokenCount": 4,
+                    "totalTokenCount": total_tokens,
+                },
+            }
+        ),
+    ]
+
+
+class _RecordingTurnTokenCheck:
+    def __init__(self, refusal: WebsocketTurnRefusal | None) -> None:
+        self._refusal: Final = refusal
+        self.checked_keys: tuple[str | None, ...] = ()
+        self.rows_logged_at_check: tuple[int, ...] = ()
+        self.rows_logged: Callable[[], int] = lambda: 0
+
+    async def __call__(self, user_api_key_dict: UserAPIKeyAuth, /) -> WebsocketTurnRefusal | None:
+        self.checked_keys = (*self.checked_keys, user_api_key_dict.api_key)
+        self.rows_logged_at_check = (*self.rows_logged_at_check, self.rows_logged())
+        return self._refusal
+
+
+async def _relay_live_session(
+    monkeypatch: pytest.MonkeyPatch,
+    client: MagicMock,
+    upstream_ws: "ScriptedUpstreamWebSocket",
+    turn_token_check: _RecordingTurnTokenCheck,
+) -> list[Mapping[str, object]]:
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints as passthrough_module
+    from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    monkeypatch.setattr(
+        passthrough_module.passthrough_endpoint_router,
+        "default_vertex_config",
+        VertexPassThroughCredentials(
+            vertex_project="proj-live", vertex_location="us-central1", vertex_credentials='{"type": "account"}'
+        ),
+    )
+    logged_rows: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects each row once its logging finished
+
+    async def log_row(**row: object) -> None:
+        await asyncio.sleep(0.05)
+        logged_rows.append(row)
+
+    turn_token_check.rows_logged = lambda: len(logged_rows)
+    with (
+        _patched_websocket_passthrough_environment(upstream_ws),
+        patch(SUCCESS_HANDLER, new=AsyncMock(side_effect=log_row)) as success_handler,
+        patch.object(
+            passthrough_module.vertex_llm_base,
+            "ensure_access_token_async",
+            AsyncMock(return_value=("token-live", "proj-live")),
+        ),
+        patch("litellm.proxy.pass_through_endpoints.pass_through_endpoints.GLOBAL_LOGGING_WORKER") as logging_worker,
+    ):
+        logging_worker.ensure_initialized_and_enqueue = MagicMock(
+            side_effect=lambda async_coroutine: asyncio.ensure_future(async_coroutine)
+        )
+        await asyncio.wait_for(
+            passthrough_module.vertex_ai_live_websocket_passthrough(
+                websocket=client,
+                user_api_key_dict=UserAPIKeyAuth(api_key=_LIVE_KEY),
+                turn_token_check=turn_token_check,
+            ),
+            timeout=10,
+        )
+    return [logged.kwargs for logged in success_handler.call_args_list]
+
+
+def _billed_totals(row: Mapping[str, object]) -> list[int]:
+    frames: Final = cast(list[Mapping[str, Mapping[str, int]]], row["response_body"])
+    return [frame["usageMetadata"]["totalTokenCount"] for frame in frames if "usageMetadata" in frame]
+
+
+@pytest.mark.asyncio
+async def test_vertex_live_logs_each_turn_under_the_setup_model_as_its_usage_arrives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Key and tag TPM limits only see a Live session's tokens once they reach spend, so a session that logged
+    one row at close ran past its limit unseen. Each turn now logs as its usageMetadata arrives, priced as the
+    session's model, and the session's flat fixed margin rides only its first row."""
+    check: Final = _RecordingTurnTokenCheck(refusal=None)
+    client: Final = _turn_taking_client(
+        [
+            _live_setup_frame(),
+            _live_text_turn("count to three"),
+            _live_realtime_text("and now"),
+            _live_text_turn("count on"),
+        ],
+        answered_by='"turnComplete"',
+        answers_due=[0, 0, 1, 1, 2],
+    )
+    upstream_ws: Final = ScriptedUpstreamWebSocket(
+        replies=[[json.dumps({"setupComplete": {}})], _live_answer(500), [], _live_answer(700)]
+    )
+
+    rows: Final = await _relay_live_session(monkeypatch, client, upstream_ws, check)
+
+    assert [_billed_totals(row) for row in rows] == [[500], [700]]
+    assert [row["model"] for row in rows] == [_LIVE_MODEL, _LIVE_MODEL]
+    assert [cast(LiteLLMLoggingObj, row["logging_obj"]).model for row in rows] == [_LIVE_MODEL, _LIVE_MODEL]
+    assert {row["custom_llm_provider"] for row in rows} == {"vertex_ai-language-models"}
+    assert [row[SESSION_FIXED_MARGIN_BILLED_KWARG] for row in rows] == [False, True]
+    assert rows[0]["litellm_call_id"] != rows[1]["litellm_call_id"]
+    assert check.checked_keys == (_LIVE_KEY,)
+    assert check.rows_logged_at_check == (1,)
+    assert upstream_ws.send.await_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "next_turn", [_live_text_turn("count on"), _live_text_turn("count on").encode()], ids=["text", "binary"]
+)
+async def test_vertex_live_session_over_its_token_limit_is_closed_before_its_next_turn_reaches_vertex(
+    monkeypatch: pytest.MonkeyPatch, next_turn: str | bytes
+) -> None:
+    """The session's opening was already admitted against its limits, so its first turn runs. Once that turn's
+    usage is logged, the next client frame is checked first, and a refusal closes the session in band with the
+    refusal's code and reason instead of letting Vertex answer a turn the key has no tokens left for."""
+    refusal: Final = WebsocketTurnRefusal(close_code=1013, reason="session ended at its token rate limit")
+    check: Final = _RecordingTurnTokenCheck(refusal=refusal)
+    client: Final = _turn_taking_client(
+        [_live_setup_frame(), _live_text_turn("count to three"), next_turn],
+        answered_by='"turnComplete"',
+        answers_due=[0, 0, 1, 2],
+    )
+    upstream_ws: Final = ScriptedUpstreamWebSocket(
+        replies=[[json.dumps({"setupComplete": {}})], _live_answer(500), _live_answer(700)]
+    )
+
+    rows: Final = await _relay_live_session(monkeypatch, client, upstream_ws, check)
+
+    forwarded: Final = [json.loads(sent.args[0]) for sent in upstream_ws.send.await_args_list]
+    assert [next(iter(frame)) for frame in forwarded] == ["setup", "clientContent"]
+    assert forwarded[1]["clientContent"]["turns"][0]["parts"][0]["text"] == "count to three"
+    client.close.assert_awaited_once_with(code=1013, reason="session ended at its token rate limit")
+    assert [_billed_totals(row) for row in rows] == [[500]]
+    assert check.checked_keys == (_LIVE_KEY,)
 
 
 def _vertex_live_audio_frame(mime_type: str, byte_count: int) -> str:
@@ -11882,6 +12054,7 @@ async def _vertex_live_transcription_session(
             forward_headers=False,
             endpoint="/vertex_ai/live",
             accept_websocket=False,
+            upstream_frame_kind=vertex_ai_live_frame_kind,
         )
         assert len(queued) == 1
         await queued[0]

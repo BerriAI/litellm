@@ -243,6 +243,7 @@ from .llm_provider_handlers.tinyfish_passthrough_logging_handler import (
 from .llm_provider_handlers.vertex_ai_live_passthrough_logging_handler import (
     FORWARDED_LIVE_AUDIO_KWARG,
     NO_FORWARDED_LIVE_AUDIO,
+    SESSION_FIXED_MARGIN_BILLED_KWARG,
     ForwardedLiveAudio,
     combined_live_audio,
     live_audio_of_client_frame,
@@ -3478,6 +3479,16 @@ class WebsocketFrameModelGate(Protocol):
     async def __call__(self, websocket: WebSocket, model: str, /) -> WebsocketFrameModelVerdict: ...
 
 
+@dataclass(frozen=True, slots=True)
+class WebsocketTurnRefusal:
+    close_code: int
+    reason: str
+
+
+class WebsocketTurnTokenCheck(Protocol):
+    async def __call__(self, user_api_key_dict: UserAPIKeyAuth, /) -> WebsocketTurnRefusal | None: ...
+
+
 WebsocketUpstreamFrameClassifier: TypeAlias = Callable[[Mapping[str, object]], WebsocketUpstreamFrameKind]
 _SESSION_FRAMES_EVERY_ROW_CARRIES: Final[frozenset[WebsocketUpstreamFrameKind]] = frozenset(
     {"opens_session", "updates_session"}
@@ -3843,6 +3854,16 @@ def _metered_client_text(meter: WebSocketSessionMeter | None, client_text: str) 
     return 0 if meter is None else meter.measure(client_text)
 
 
+_VERTEX_LIVE_SESSION_KWARGS: Final = ("model", "custom_llm_provider", FORWARDED_LIVE_AUDIO_KWARG)
+
+
+def _log_as_session_model(session_logging: LiteLLMLoggingObj, turn_logging: LiteLLMLoggingObj) -> None:
+    turn_logging.model = session_logging.model  # rebind-ok: the spend logger reads the model off each row's logging
+    for key in ("model", "custom_llm_provider"):
+        if key in session_logging.model_call_details:
+            turn_logging.model_call_details[key] = session_logging.model_call_details[key]  # rebind-ok: same object
+
+
 def _log_session_usage(logging_obj: LiteLLMLoggingObj, usage: WebSocketSessionUsage) -> None:
     logging_obj.model = usage.model  # rebind-ok: the spend logger reads model and cost off the shared logging object
     logging_obj.model_call_details["model"] = usage.model  # rebind-ok: same shared logging object
@@ -3862,6 +3883,7 @@ async def websocket_passthrough_request(
     setup_model_rewriter: Callable[[str], str] | None = None,
     client_frame_model_gate: WebsocketFrameModelGate | None = None,
     upstream_frame_kind: WebsocketUpstreamFrameClassifier | None = None,
+    turn_token_check: WebsocketTurnTokenCheck | None = None,
     walkout_turn_drain_seconds: float = WALKOUT_TURN_DRAIN_SECONDS,
     builtin_provider_route: bool = False,
     model: str | None = None,
@@ -3882,6 +3904,8 @@ async def websocket_passthrough_request(
         client_frame_model_gate: Optional per-frame check of every model a client frame names
         upstream_frame_kind: Optional sort of upstream frames into the one that ends a billable turn and the ones
             that open the session, so each turn logs its own spend and keeps the session's provider-named model
+        turn_token_check: Optional check of the token rate limits, run before the first client frame that follows
+            a logged turn, whose refusal closes the session instead of forwarding that frame
         walkout_turn_drain_seconds: How long to keep reading a turn the provider is still running after the client
             left or was refused, so the provider's usage for it still reaches spend
         builtin_provider_route: Whether a built-in provider route serves the connection, so its URL names the provider
@@ -4095,6 +4119,16 @@ async def websocket_passthrough_request(
         )
         bind_budget_reservation_to_callbacks(call_logging.litellm_params)
 
+    def live_session_kwargs() -> Mapping[str, object]:
+        if not is_vertex_live:
+            return {}
+        return {
+            **{key: kwargs[key] for key in _VERTEX_LIVE_SESSION_KWARGS if key in kwargs},
+            SESSION_FIXED_MARGIN_BILLED_KWARG: ledger.logged_turns > 0,
+        }
+
+    turn_usage_unchecked: Final = asyncio.Event()
+
     def log_turn(lane: str | None, in_row: Callable[[Mapping[str, object]], bool]) -> None:
         end_time: Final = datetime.now()
         if upstream_frame_kind is None:
@@ -4103,17 +4137,34 @@ async def websocket_passthrough_request(
             turn_call_id: Final = str(uuid.uuid4())
             turn_logging: Final = new_call_logging(ledger.started, turn_call_id)
             turn_payload: Final = new_call_payload()
-            turn_kwargs: Final = init_call_kwargs(
-                user_api_key_dict
-                if ledger.logged_turns == 0
-                else user_api_key_dict.model_copy(update={"budget_reservation": None}),
-                turn_payload,
-                turn_call_id,
-                turn_logging,
-            )
+            turn_kwargs: Final = {
+                **init_call_kwargs(
+                    user_api_key_dict
+                    if ledger.logged_turns == 0
+                    else user_api_key_dict.model_copy(update={"budget_reservation": None}),
+                    turn_payload,
+                    turn_call_id,
+                    turn_logging,
+                ),
+                **live_session_kwargs(),
+            }
             start_call_logging(turn_logging, turn_kwargs)
+            if is_vertex_live:
+                _log_as_session_model(logging_obj, turn_logging)
             log_frames(turn_logging, turn_payload, turn_kwargs, end_time, lane, in_row)
         ledger.close_turn(lane, end_time)
+        turn_usage_unchecked.set()
+
+    async def refused_over_token_limit() -> bool:
+        if turn_token_check is None or not turn_usage_unchecked.is_set():
+            return False
+        turn_usage_unchecked.clear()
+        _ = await socket_logging.finished()
+        refusal: Final = await turn_token_check(user_api_key_dict)
+        if refusal is None:
+            return False
+        await websocket.close(code=refusal.close_code, reason=truncated_close_reason(refusal.reason))
+        return True
 
     ### CALL HOOKS ### - modify incoming data / reject request before calling the model
     websocket_request_context: Final = _guardrail_request_context(websocket, user_api_key_dict)
@@ -4154,7 +4205,7 @@ async def websocket_passthrough_request(
                     while True:
                         message = await websocket.receive()
                         message_type = message.get("type")
-                        if message_type == "websocket.disconnect":
+                        if message_type == "websocket.disconnect" or await refused_over_token_limit():
                             break
 
                         text_data: str | None = message.get("text")
@@ -4379,7 +4430,9 @@ async def websocket_passthrough_request(
             if is_vertex_live:
                 kwargs[FORWARDED_LIVE_AUDIO_KWARG] = forwarded_live_audio
 
-            if _session_end_needs_a_row(upstream_frame_kind, websocket_messages, ledger):
+            if _session_end_needs_a_row(upstream_frame_kind, websocket_messages, ledger) or (
+                is_vertex_live and ledger.logged_turns == 0
+            ):
                 lanes_in_flight: Final = (
                     () if upstream_frame_kind is None else _lanes_in_flight(upstream_frame_kind, websocket_messages)
                 )

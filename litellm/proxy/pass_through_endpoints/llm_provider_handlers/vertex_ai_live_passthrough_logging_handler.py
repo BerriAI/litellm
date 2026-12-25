@@ -25,6 +25,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.base_passthrough
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_passthrough_logging_handler import (
     PassThroughEndpointLoggingTypedDict,
 )
+from litellm.types.passthrough_endpoints.pass_through_endpoints import WebsocketUpstreamFrameKind
 from litellm.types.utils import (
     CompletionTokensDetailsWrapper,
     CostBreakdown,
@@ -82,6 +83,10 @@ def _turns(websocket_messages: Sequence[object]) -> tuple[tuple[object, ...], ..
     return tuple(tuple(websocket_messages[start:end]) for start, end in pairwise((0, *closes)))
 
 
+def vertex_ai_live_frame_kind(frame: Mapping[str, object]) -> WebsocketUpstreamFrameKind:
+    return "ends_turn" if isinstance(frame.get("usageMetadata"), dict) else "relayed"
+
+
 def _session_grounding_requests(websocket_messages: Sequence[object]) -> GroundingRequests:
     per_turn: Final = tuple(
         calculate_grounding_requests(_grounding_metadata(turn)) for turn in _turns(websocket_messages)
@@ -95,6 +100,7 @@ def _session_grounding_requests(websocket_messages: Sequence[object]) -> Groundi
 
 
 FORWARDED_LIVE_AUDIO_KWARG: Final = "vertex_ai_live_forwarded_audio"
+SESSION_FIXED_MARGIN_BILLED_KWARG: Final = "vertex_ai_live_session_fixed_margin_billed"
 LIVE_TRANSCRIPTION_USAGE_STATUS_KEY: Final = "vertex_ai_live_transcription_usage_status"
 LIVE_TRANSCRIPTION_UNAVAILABLE_REASON_KEY: Final = "vertex_ai_live_transcription_usage_unavailable_reason"
 LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY: Final = "vertex_ai_live_transcription_forwarded_audio_seconds"
@@ -466,10 +472,11 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
         websocket_messages: Sequence[object],
         model: str,
         logging_obj: LiteLLMLoggingObj,
+        fixed_margin_billed: bool,
     ) -> float | None:
         """Price each turn on its own tokens and grounding, so two grounded turns pay the query fee twice.
 
-        The fixed cost margin is a flat per-request fee, so the session's single spend row carries it once
+        The fixed cost margin is a flat per-request fee, so a session carries it once, on its first spend row,
         rather than once per turn.
         """
         turn_costs: Final = tuple(self._turn_cost(turn, model, logging_obj) for turn in _turns(websocket_messages))
@@ -479,7 +486,8 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
         breakdowns: Final = tuple(breakdown for _, breakdown in priced)
         first: Final = breakdowns[0]
         fixed_margin: Final = first.get("margin_fixed_amount") or 0.0
-        duplicated_fixed_margin: Final = fixed_margin * (len(priced) - 1)
+        charged_fixed_margin: Final = 0.0 if fixed_margin_billed else fixed_margin
+        duplicated_fixed_margin: Final = fixed_margin * len(priced) - charged_fixed_margin
         total_cost: Final = sum(cost for cost, _ in priced) - duplicated_fixed_margin
         summed_margin_total: Final = _summed(breakdowns, "margin_total_amount")
         margin_total_amount: Final = (
@@ -494,7 +502,7 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
             discount_percent=first.get("discount_percent"),
             discount_amount=_summed(breakdowns, "discount_amount"),
             margin_percent=first.get("margin_percent"),
-            margin_fixed_amount=first.get("margin_fixed_amount"),
+            margin_fixed_amount=None if first.get("margin_fixed_amount") is None else charged_fixed_margin,
             margin_total_amount=margin_total_amount,
             cache_read_cost=_summed(breakdowns, "cache_read_cost"),
             cache_creation_cost=_summed(breakdowns, "cache_creation_cost"),
@@ -576,7 +584,12 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
             Dictionary containing the result and kwargs for logging
         """
         forwarded_audio: Final = kwargs.get(FORWARDED_LIVE_AUDIO_KWARG)
-        logged_kwargs: Final = {key: value for key, value in kwargs.items() if key != FORWARDED_LIVE_AUDIO_KWARG}
+        fixed_margin_billed: Final = kwargs.get(SESSION_FIXED_MARGIN_BILLED_KWARG) is True
+        logged_kwargs: Final = {
+            key: value
+            for key, value in kwargs.items()
+            if key not in (FORWARDED_LIVE_AUDIO_KWARG, SESSION_FIXED_MARGIN_BILLED_KWARG)
+        }
         try:
             # Extract model from request body or kwargs
             requested_model: Final = logged_kwargs.get("model")
@@ -598,7 +611,7 @@ class VertexAILivePassthroughLoggingHandler(BasePassthroughLoggingHandler):
                     "kwargs": logged_kwargs,
                 }
 
-            response_cost: Final = self._session_cost(websocket_messages, model, logging_obj)
+            response_cost: Final = self._session_cost(websocket_messages, model, logging_obj, fixed_margin_billed)
 
             # Create a mock ModelResponse for standard logging
             litellm_model_response: Final = ModelResponse(

@@ -53,6 +53,7 @@ from litellm.constants import (
     AZURE_SPEECH_SUBSCRIPTION_KEY_HEADER,
     BEDROCK_AGENT_RUNTIME_PASS_THROUGH_ROUTES,
     PASS_THROUGH_HEADER_PREFIX,
+    REALTIME_OVER_TOKEN_LIMIT_CLOSE_CODE,
     REDACTED_HEADER_VALUE,
 )
 from litellm.cost.image.providers.fal_ai import (
@@ -185,6 +186,9 @@ from litellm.proxy.pass_through_endpoints.injected_stream_usage import (
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_websocket_passthrough_logging_handler import (
     openai_websocket_frame_kind,
 )
+from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_ai_live_passthrough_logging_handler import (
+    vertex_ai_live_frame_kind,
+)
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     ANTHROPIC_CLIENT_OAUTH_STATE_KEY,
     STORED_PROMPT_PROBE_MODEL,
@@ -194,6 +198,8 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     WebsocketFrameModelGate,
     WebsocketFrameModelRefused,
     WebsocketFrameModelVerdict,
+    WebsocketTurnRefusal,
+    WebsocketTurnTokenCheck,
     WebsocketUpstreamFrameClassifier,
     YieldsToConfiguredPassThroughRoute,
     create_pass_through_route,
@@ -5246,12 +5252,39 @@ def _resolve_alias_to_upstream_model(setup_model: str, llm_router: Router | None
     return upstream.removeprefix(f"{provider}/")
 
 
+_VERTEX_LIVE_OVER_TOKEN_LIMIT_REFUSAL: Final = WebsocketTurnRefusal(
+    close_code=REALTIME_OVER_TOKEN_LIMIT_CLOSE_CODE, reason="session ended at its token rate limit"
+)
+_VERTEX_LIVE_UNCHECKED_TOKEN_LIMIT_REFUSAL: Final = WebsocketTurnRefusal(
+    close_code=1011, reason="The proxy could not check this session against its token rate limits"
+)
+
+
+async def vertex_live_turn_token_check(user_api_key_dict: UserAPIKeyAuth) -> WebsocketTurnRefusal | None:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    limiter: Final = proxy_logging_obj.get_proxy_hook("parallel_request_limiter")
+    if not isinstance(limiter, ParallelRequestLimiterHook):
+        return None
+    try:
+        await limiter.enforce_token_limits_for_frame(user_api_key_dict, None, call_type=CallTypes.pass_through.value)
+    except litellm.RateLimitError as over_limit:
+        verbose_proxy_logger.info("Vertex AI Live passthrough: ending a session over its token limit: %s", over_limit)
+        return _VERTEX_LIVE_OVER_TOKEN_LIMIT_REFUSAL
+    except Exception:  # noqa: BLE001  # a turn the limits could not check must not reach the provider
+        verbose_proxy_logger.exception("Vertex AI Live passthrough: the turn token limit check failed")
+        return _VERTEX_LIVE_UNCHECKED_TOKEN_LIMIT_REFUSAL
+    return None
+
+
 async def vertex_ai_live_websocket_passthrough(
     websocket: WebSocket,
     model: str | None = None,
     vertex_project: str | None = None,
     vertex_location: str | None = None,
     user_api_key_dict: UserAPIKeyAuth | None = None,
+    turn_token_check: WebsocketTurnTokenCheck = vertex_live_turn_token_check,
 ):
     """
     Vertex AI Live API WebSocket Pass-through Function
@@ -5370,6 +5403,8 @@ async def vertex_ai_live_websocket_passthrough(
         accept_websocket=False,
         builtin_provider_route=True,
         model=model,
+        upstream_frame_kind=vertex_ai_live_frame_kind,
+        turn_token_check=turn_token_check,
         setup_model_rewriter=_build_vertex_live_setup_model_rewriter(
             vertex_project=resolved_project,
             vertex_location=resolved_location,

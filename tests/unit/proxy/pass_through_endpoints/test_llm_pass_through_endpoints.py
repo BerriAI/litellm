@@ -7959,6 +7959,96 @@ class TestVertexAILiveWebsocketPassthrough:
         ] == [(expected_model, "vertex_ai", True)]
 
 
+_LIVE_OVER_LIMIT: Final = "session ended at its token rate limit"
+
+
+def _proxy_with_limiter(monkeypatch: pytest.MonkeyPatch, limiter: object) -> None:
+    proxy_logging: Final = MagicMock()
+    proxy_logging.get_proxy_hook = MagicMock(
+        side_effect=lambda name: limiter if name == "parallel_request_limiter" else None
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
+
+
+@pytest.mark.asyncio
+async def test_vertex_live_turn_check_refuses_once_logged_live_turns_fill_the_keys_tpm_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import vertex_live_turn_token_check
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import WebsocketTurnRefusal
+    from litellm.proxy.utils import InternalUsageCache
+    from litellm.types.utils import ModelResponse, Usage
+
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
+    api_key: Final = hash_token(f"sk-live-{uuid.uuid4().hex}")
+    local_cache: Final = DualCache()
+    limiter: Final = ParallelRequestLimiterHook(internal_usage_cache=InternalUsageCache(local_cache))
+    auth: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=1000)
+    _proxy_with_limiter(monkeypatch, limiter)
+    await limiter.async_pre_call_hook(
+        user_api_key_dict=auth,
+        cache=local_cache,
+        data={"litellm_call_id": "live-session-open"},
+        call_type=CallTypes.pass_through.value,
+    )
+
+    async def log_live_turn(total_tokens: int) -> None:
+        await limiter.async_log_success_event(
+            kwargs={
+                "litellm_call_id": f"live-turn-{uuid.uuid4().hex}",
+                "call_type": CallTypes.pass_through.value,
+                "standard_logging_object": {"metadata": {"user_api_key_hash": api_key}},
+            },
+            response_obj=ModelResponse(
+                usage=Usage(prompt_tokens=total_tokens - 10, completion_tokens=10, total_tokens=total_tokens)
+            ),
+            start_time=None,
+            end_time=None,
+        )
+
+    await log_live_turn(600)
+    under_limit: Final = await vertex_live_turn_token_check(auth)
+    await log_live_turn(600)
+    over_limit: Final = await vertex_live_turn_token_check(auth)
+
+    assert under_limit is None
+    assert over_limit == WebsocketTurnRefusal(close_code=1013, reason=_LIVE_OVER_LIMIT)
+
+
+@pytest.mark.asyncio
+async def test_vertex_live_turn_check_ends_the_session_when_the_limits_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.exceptions import ServiceUnavailableError
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import ParallelRequestLimiterHook
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import vertex_live_turn_token_check
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import WebsocketTurnRefusal
+
+    limiter: Final = MagicMock(spec=ParallelRequestLimiterHook)
+    limiter.enforce_token_limits_for_frame = AsyncMock(
+        side_effect=ServiceUnavailableError(message="limits unreadable", llm_provider="litellm_proxy", model="")
+    )
+    _proxy_with_limiter(monkeypatch, limiter)
+
+    refusal: Final = await vertex_live_turn_token_check(UserAPIKeyAuth(api_key="hashed-key"))
+
+    assert refusal == WebsocketTurnRefusal(
+        close_code=1011, reason="The proxy could not check this session against its token rate limits"
+    )
+
+
+@pytest.mark.asyncio
+async def test_vertex_live_turn_check_lets_every_turn_through_without_the_token_limiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import vertex_live_turn_token_check
+
+    _proxy_with_limiter(monkeypatch, None)
+
+    assert await vertex_live_turn_token_check(UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1)) is None
+
+
 class TestAnthropicProxyRoute:
     """The /anthropic passthrough route: custom auth headers must not clobber the
     client's anthropic-beta, and the WIF tier must mint through the async facade."""

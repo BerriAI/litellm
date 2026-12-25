@@ -21,6 +21,7 @@ from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import vertex_proxy_route
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.vertex_ai_live_passthrough_logging_handler import (
     FORWARDED_LIVE_AUDIO_KWARG,
+    SESSION_FIXED_MARGIN_BILLED_KWARG,
     LIVE_TRANSCRIPTION_AUDIO_SECONDS_KEY,
     LIVE_TRANSCRIPTION_UNAVAILABLE_REASON_KEY,
     LIVE_TRANSCRIPTION_USAGE_STATUS_KEY,
@@ -499,7 +500,10 @@ class TestVertexAILivePassthroughLoggingHandler:
         return logging_obj
 
     def _billed_session(
-        self, handler: VertexAILivePassthroughLoggingHandler, messages: list[dict[str, object]]
+        self,
+        handler: VertexAILivePassthroughLoggingHandler,
+        messages: list[dict[str, object]],
+        fixed_margin_billed: bool = False,
     ) -> tuple[float, CostBreakdown]:
         logging_obj = self._priced_logging_obj()
         result = handler.vertex_ai_live_passthrough_handler(
@@ -511,6 +515,7 @@ class TestVertexAILivePassthroughLoggingHandler:
             request_body={},
             model=self.NATIVE_AUDIO_MODEL,
             custom_llm_provider="vertex_ai",
+            **{SESSION_FIXED_MARGIN_BILLED_KWARG: fixed_margin_billed},
         )
         assert result["result"] is not None, "the handler must produce a usage-bearing response to bill"
         assert logging_obj.cost_breakdown is not None, "the session's price must reach the logging object"
@@ -586,6 +591,26 @@ class TestVertexAILivePassthroughLoggingHandler:
         )
         assert breakdown["margin_fixed_amount"] == pytest.approx(fixed_amount)
         assert breakdown["margin_total_amount"] == pytest.approx(fixed_amount)
+
+    def test_a_session_billed_one_row_per_turn_still_pays_the_fixed_margin_once(self, handler):
+        """Each Live turn now reaches spend on its own row as its usage arrives, so the session's rows have to add
+        up to the bill its single row used to carry. The first row pays the flat fixed margin and the later rows
+        of the same session do not.
+        """
+        head, turn = self._live_messages(self.AUDIO_SESSION[:1])
+        grounding = self._grounding_frame({"webSearchQueries": ["q"]})
+
+        fixed_amount = 0.01
+        with patch.object(litellm, "cost_margin_config", {"vertex_ai": {"fixed_amount": fixed_amount}}):
+            session_cost, _ = self._billed_session(handler, [head, grounding, turn, grounding, turn])
+            first_cost, _ = self._billed_session(handler, [head, grounding, turn])
+            later_cost, later_breakdown = self._billed_session(handler, [grounding, turn], fixed_margin_billed=True)
+        plain_later_cost, _ = self._billed_session(handler, [grounding, turn], fixed_margin_billed=True)
+
+        assert first_cost + later_cost == pytest.approx(session_cost)
+        assert later_cost == pytest.approx(plain_later_cost)
+        assert later_breakdown["margin_fixed_amount"] == 0.0
+        assert later_breakdown["total_cost"] == pytest.approx(later_cost)
 
     def test_reporting_tool_use_tokens_does_not_move_the_bill(self, handler, mock_logging_obj):
         """Deliberate boundary: these tokens are reported here, and priced nowhere.
