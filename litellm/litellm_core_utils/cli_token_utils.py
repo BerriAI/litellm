@@ -578,7 +578,8 @@ def _apply_vault_secret(
     token live with nothing on this machine able to revoke it.
 
     A secret read from a renewal's staged copy goes back into the live entry, since a `lite logout` from a
-    version before staging deletes only that entry.
+    version before staging deletes only that entry. That write pre-flights the keychain again, since a
+    pre-flight left by a refresh the proxy refused vouches for nothing now.
     """
     if _holds_a_secret(record) and _holds_the_noted_login(blob):
         return record
@@ -598,6 +599,7 @@ def _apply_vault_secret(
         )
     )
     if staged:
+        vault.prepare_write()
         vault.write(blob, renewal=True)
     if secret.timestamp > record.timestamp:
         _stamp_the_token_file(resolved)

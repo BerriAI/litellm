@@ -1758,6 +1758,21 @@ class TestARenewalStoppedMidSave:
 
         assert (left.key, left.refresh_token) == ("sk-renewed", "rt-renewed")
 
+    def test_a_recovery_after_a_refused_refresh_still_preflights_a_keychain_that_stopped_answering(
+        self, renewal_stopped_at, install_fake_keyring
+    ):
+        """A renewal pre-flights before it spends its refresh token, so a refresh the proxy refuses leaves that
+        pre-flight unused, and the read that follows it can still find a staged copy to put back."""
+        fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
+        vault = KeyringVault(preflight_timeout_seconds=0.2)
+        vault.prepare_write()
+        blocking = install_fake_keyring(_NeverAnsweringKeyringModule())
+        blocking.entries = fake.entries
+
+        record = _answered_within(5, lambda: load_cli_token(vault=vault))
+
+        assert (record.key, record.refresh_token) == ("sk-renewed", "rt-renewed")
+
     def test_a_logout_afterwards_leaves_no_credential_behind(self, isolated_home, renewal_stopped_at):
         fake = renewal_stopped_at(("deleted", KEYRING_ACCOUNT))
 

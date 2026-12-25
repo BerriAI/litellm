@@ -305,8 +305,9 @@ class KeyringVault:
         The probe and its cleanup are two keychain commits, and a process stopped after the proxy rotated
         the refresh token but before the new secret lands in the keychain is signed out once the old key
         expires. Running them first leaves the staged write as the first commit after the proxy answers.
-        Only a renewal's write may skip its pre-flight on the strength of this one, and every renewal runs
-        this again first, so a refresh that fails leaves no stale pre-flight for a later write to trust.
+        Only a renewal's write may skip its pre-flight on the strength of this one, and every renewal and
+        every recovery of a staged copy runs this again first, so a refresh that fails leaves no stale
+        pre-flight for a later write to trust.
         """
         if self.stopped_answering.is_set():
             return
