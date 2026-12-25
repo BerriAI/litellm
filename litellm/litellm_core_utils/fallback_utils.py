@@ -27,6 +27,7 @@ from litellm.types.litellm_params import PROMPT_MANAGEMENT_APPLIED_FIELD
 from litellm.types.utils import CallTypes, CustomPricingLiteLLMParams
 
 FALLBACK_ATTEMPT_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_attempt"
+KEEPS_ITS_MODEL_KWARG: Final = f"{INTERNAL_KWARG_PREFIX}fallback_keeps_its_model"
 
 FallbackChain: TypeAlias = tuple[str | dict[str, object], ...]
 _FALLBACK_CHAIN: Final = TypeAdapter(FallbackChain)
@@ -43,6 +44,8 @@ _MODEL_BOUND_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields) 
 _GLOBAL_FALLBACKS_OFF: Final[ContextVar[bool]] = ContextVar("litellm_global_model_fallbacks_off", default=False)
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+_Messages = TypeVar("_Messages")
+_Params = TypeVar("_Params")
 
 
 @contextmanager
@@ -150,10 +153,14 @@ def _inherited_kwargs(
     return {key: value for key, value in base_kwargs.items() if key not in dropped}
 
 
+def _inherits_the_requests_prompt(model: str, overrides: Mapping[str, object]) -> bool:
+    return "prompt_id" not in overrides and not routes_through_a_prompt_manager(model)
+
+
 def _without_the_applied_prompt_when_the_fallback_renders_its_own(
     inherited: Mapping[str, object], model: str, overrides: Mapping[str, object]
 ) -> Mapping[str, object]:
-    if "prompt_id" not in overrides and not routes_through_a_prompt_manager(model):
+    if _inherits_the_requests_prompt(model, overrides):
         return inherited
     return {key: value for key, value in inherited.items() if key != PROMPT_MANAGEMENT_APPLIED_FIELD}
 
@@ -206,9 +213,25 @@ def _top_level_fallbacks(plan: _FallbackPlan) -> FallbackChain:
         return ()
 
 
+def _listed_fallback_attempt(plan: _FallbackPlan, fallback: str | Mapping[str, object]) -> _FallbackAttempt:
+    attempt: Final = _fallback_attempt(plan, fallback)
+    if not _inherits_the_requests_prompt(attempt.model, _NO_OVERRIDES if isinstance(fallback, str) else fallback):
+        return attempt
+    return _FallbackAttempt(model=attempt.model, kwargs={**attempt.kwargs, KEEPS_ITS_MODEL_KWARG: True})
+
+
 def _fallback_attempts(plan: _FallbackPlan) -> Iterator[_FallbackAttempt]:
     fallbacks: Final = _top_level_fallbacks(plan) if plan.nested_fallbacks is None else plan.nested_fallbacks
-    return (_fallback_attempt(plan, fallback) for fallback in fallbacks)
+    return (_listed_fallback_attempt(plan, fallback) for fallback in fallbacks)
+
+
+def with_the_attempts_own_model(
+    request_kwargs: Mapping[str, object], requested_model: str, prompt: tuple[str, _Messages, _Params]
+) -> tuple[str, _Messages, _Params]:
+    if request_kwargs.get(KEEPS_ITS_MODEL_KWARG) is not True:
+        return prompt
+    _, messages, params = prompt
+    return requested_model, messages, params
 
 
 async def _fallback_response(plan: _FallbackPlan, attempt: _FallbackAttempt) -> object:

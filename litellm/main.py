@@ -309,6 +309,7 @@ from .litellm_core_utils.fallback_utils import (
     completion_with_fallbacks,
     resolve_fallbacks,
     routes_through_a_prompt_manager,
+    with_the_attempts_own_model,
     without_global_fallbacks,
 )
 from .litellm_core_utils.prompt_templates.common_utils import (
@@ -979,7 +980,7 @@ async def acompletion(
         else MappingProxyType({})
     )
     if prompt_hook_result is not None:
-        model, messages, _ = prompt_hook_result
+        model, messages, _ = with_the_attempts_own_model(caller_kwargs, model, prompt_hook_result)
         #########################################################
         # if the chat completion logging hook removed all tools,
         # set tools to None
@@ -5181,11 +5182,7 @@ def completion(
             prompt_id=prompt_id, non_default_params=non_default_params
         )
     ):
-        (
-            model,
-            messages,
-            optional_params,
-        ) = litellm_logging_obj.get_chat_completion_prompt(
+        rendered_prompt: Final = litellm_logging_obj.get_chat_completion_prompt(
             model=model,
             messages=messages,
             non_default_params=non_default_params,
@@ -5196,6 +5193,7 @@ def completion(
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
         )
+        model, messages, optional_params = with_the_attempts_own_model(routing_kwargs, model, rendered_prompt)
 
     ### LITELLM SYSTEM PROMPT ###
     if litellm_system_prompt:
