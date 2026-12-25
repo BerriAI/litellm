@@ -91,7 +91,12 @@ from litellm.types.utils import (
 )
 from litellm.utils import convert_to_model_response_object, declares_system_first
 
-from ..common_utils import OpenAIError, RelayOnlyBodyOpenAIError, without_cache_control
+from ..common_utils import (
+    OpenAIError,
+    RelayOnlyBodyOpenAIError,
+    openai_api_base_from_secrets,
+    without_cache_control,
+)
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
 
 if TYPE_CHECKING:
@@ -125,9 +130,7 @@ def _pdf_data_url(url: str) -> str:
 def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
     if custom_llm_provider != "openai":
         return False
-    resolved_api_base: Final = (
-        api_base or litellm.api_base or get_secret_str("OPENAI_BASE_URL") or get_secret_str("OPENAI_API_BASE")
-    )
+    resolved_api_base: Final = api_base or litellm.api_base or openai_api_base_from_secrets()
     if not resolved_api_base:
         return True
     hostname: Final = urlparse(resolved_api_base).hostname

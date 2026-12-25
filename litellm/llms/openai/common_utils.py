@@ -13,6 +13,8 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import suppress
+from dataclasses import dataclass
+from functools import lru_cache
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Optional, Protocol, TypeAlias, TypeVar
 from urllib.parse import urlsplit
@@ -50,7 +52,7 @@ from litellm.llms.custom_httpx.http_handler import (
     normalize_keepalive_timeout,
 )
 from litellm.llms.openai_like.common_utils import accepts_openai_key
-from litellm.secret_managers.main import get_secret_str
+from litellm.secret_managers.main import get_secret_str, secret_manager_would_be_consulted
 from litellm.types.llms.openai import CreateBatchRequest, CreateFileRequest
 
 
@@ -773,6 +775,43 @@ class OpenAICredentials(NamedTuple):
     api_base: str
     api_key: str | None
     organization: str | None
+
+
+OPENAI_API_BASE_SECRET_NAMES: Final = ("OPENAI_BASE_URL", "OPENAI_API_BASE")
+_SECRET_MANAGER_REFRESH_SECONDS: Final = 60
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _SecretManagerWindow:
+    window: int
+    manager: object
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _SecretManagerWindow) and other.window == self.window and other.manager is self.manager
+
+    def __hash__(self) -> int:
+        return hash((self.window, id(self.manager)))
+
+
+def openai_api_base_from_secrets(clock: Callable[[], float] = time.monotonic) -> str | None:
+    """
+    The OPENAI_BASE_URL, else OPENAI_API_BASE, that requests read. Several host checks run per request, so a read
+    that reaches a secret manager is reused for up to a minute instead of costing each check a manager call.
+    """
+    if not any(map(secret_manager_would_be_consulted, OPENAI_API_BASE_SECRET_NAMES)):
+        return _first_openai_api_base_secret()
+    return _openai_api_base_in_window(
+        _SecretManagerWindow(int(clock() // _SECRET_MANAGER_REFRESH_SECONDS), litellm.secret_manager_client)
+    )
+
+
+@lru_cache(maxsize=1)
+def _openai_api_base_in_window(key: _SecretManagerWindow) -> str | None:
+    return _first_openai_api_base_secret()
+
+
+def _first_openai_api_base_secret() -> str | None:
+    return next((value for value in map(get_secret_str, OPENAI_API_BASE_SECRET_NAMES) if value), None)
 
 
 def resolve_openai_compatible_api_base(api_base: str | None) -> str:
