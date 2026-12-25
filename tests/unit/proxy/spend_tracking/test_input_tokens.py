@@ -878,9 +878,19 @@ def _mp4_box(box_type: bytes, payload: bytes) -> bytes:
     return struct.pack(">I4s", 8 + len(payload), box_type) + payload
 
 
-def _mp4_base64(seconds: int) -> str:
+def _mp4_base64(seconds: int, track_seconds: int | None = None, fragmented: bool = False) -> str:
     times: Final = struct.pack(">IIIII", 0, 0, 0, 1000, seconds * 1000)
-    movie: Final = _mp4_box(b"moov", _mp4_box(b"mvhd", times + b"\x00" * 80))
+    track: Final = (
+        b""
+        if track_seconds is None
+        else _mp4_box(
+            b"trak",
+            _mp4_box(b"tkhd", struct.pack(">IIIIII", 0, 0, 0, 1, 0, track_seconds * 1000) + b"\x00" * 60)
+            + _mp4_box(b"mdia", _mp4_box(b"mdhd", struct.pack(">IIIII", 0, 0, 0, 1000, track_seconds * 1000) + b"\x00" * 4)),
+        )
+    )
+    extends: Final = _mp4_box(b"mvex", _mp4_box(b"trex", b"\x00" * 24)) if fragmented else b""
+    movie: Final = _mp4_box(b"moov", _mp4_box(b"mvhd", times + b"\x00" * 80) + track + extends)
     return base64.b64encode(_mp4_box(b"ftyp", b"isom\x00\x00\x02\x00") + movie).decode()
 
 
@@ -935,6 +945,19 @@ def test_a_gemini_video_soundtrack_counts_as_the_text_tokens_its_audio_price_buy
     dear: Final = _gemini_media_tokens(_video(20), served="gemini/gemini-dear-audio")
 
     assert dear - flat == 20 * audio_token_rate(("gemini/gemini-dear-audio",), None)
+
+
+def test_a_gemini_video_counts_the_longest_length_its_movie_track_and_media_headers_record() -> None:
+    plain: Final = _gemini_media_tokens(_video(20))
+    short_movie_header: Final = {"inlineData": {"mimeType": "video/mp4", "data": _mp4_base64(1, track_seconds=20)}}
+
+    assert _gemini_media_tokens(short_movie_header) == plain
+
+
+def test_a_fragmented_gemini_video_is_unsized_since_its_headers_record_only_the_first_fragment() -> None:
+    fragmented: Final = {"inlineData": {"mimeType": "video/mp4", "data": _mp4_base64(2, track_seconds=2, fragmented=True)}}
+
+    assert _gemini_tokens(_user({"text": "Describe it."}, fragmented)) is None
 
 
 def test_a_longer_gemini_video_counts_more() -> None:

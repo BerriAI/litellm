@@ -48,7 +48,7 @@ from litellm.litellm_core_utils.token_counter import (
     reads_pdf_pages,
     unresolved_tokenizer_model,
 )
-from litellm.litellm_core_utils.video_utils import mp4_duration_seconds
+from litellm.litellm_core_utils.video_utils import mp4_playback_seconds
 from litellm.llms.vertex_ai.common_utils import gemini_supports_part_media_resolution
 from litellm.responses.litellm_completion_transformation.compaction_items import (
     billable_input_since_newest_compaction,
@@ -711,7 +711,7 @@ def _mp4_seconds(data: str) -> float | None:
         content: Final = base64.b64decode(data, validate=True)
     except (ValueError, binascii.Error):
         return None
-    return mp4_duration_seconds(content)
+    return mp4_playback_seconds(content)
 
 
 def _video_fps(metadata: object) -> float | None:
