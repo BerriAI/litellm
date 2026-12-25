@@ -1028,11 +1028,32 @@ _DELEGATING_STARTED: Final = json.dumps(
         "session": {
             "id": "live_forked",
             "model": "gpt-live-1",
-            "delegation": {"type": "responses", "responses": {"model": "delegated-model"}},
+            "delegation": {"type": "responses", "responses": {"model": "gpt-delegated"}},
         },
     }
 )
 _LOST_DELEGATED_ACCESS: Final = _OWNER.model_copy(update={"models": ["live-group"]})
+_DELEGATED_ACCESS: Final = _OWNER.model_copy(update={"models": ["live-group", "delegated-group"]})
+
+
+@pytest.fixture
+def delegation_router(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy import proxy_server
+
+    deployments: Final = [  # mutable-ok: Router takes a list of deployments
+        {
+            "model_name": "live-group",
+            "litellm_params": {"model": "openai/gpt-live-1", "api_key": "sk-upstream"},
+            "model_info": {"id": "deployment-1"},
+        },
+        {
+            "model_name": "delegated-group",
+            "litellm_params": {"model": "openai/gpt-delegated", "api_key": "sk-upstream"},
+            "model_info": {"id": "deployment-delegated"},
+        },
+    ]
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=deployments))
+    monkeypatch.setattr(proxy_server, "llm_model_list", deployments)
 _FORKED_ANSWER: Final = {"session": {"id": "live_forked"}, "transport": {"type": "webrtc", "sdp": "v=0 answer"}}
 
 
@@ -1050,9 +1071,12 @@ def test_a_fork_refuses_a_model_query_naming_another_model(
     assert started_sidebands == []
 
 
-@pytest.mark.parametrize(("caller", "forked"), [(_OWNER, True), (_LOST_DELEGATED_ACCESS, False)], ids=["allowed", "lost-access"])
+@pytest.mark.parametrize(
+    ("caller", "forked"), [(_DELEGATED_ACCESS, True), (_LOST_DELEGATED_ACCESS, False)], ids=["allowed", "lost-access"]
+)
 def test_a_fork_is_ended_when_the_provider_reports_a_delegation_the_caller_may_not_use(
     client_for: _ClientFor,
+    delegation_router: None,
     monkeypatch: pytest.MonkeyPatch,
     started_sidebands: list[_LiveSession],
     caller: UserAPIKeyAuth,
@@ -1068,7 +1092,8 @@ def test_a_fork_is_ended_when_the_provider_reports_a_delegation_the_caller_may_n
 
     assert (response.status_code == 201) is forked, response.text
     assert connector.urls == ["wss://api.openai.com/v1/live/sessions/live_forked/attach"]
-    assert hangup.called is not forked
+    assert (connector.upstream.sent == ['{"type": "session.close"}']) is not forked
+    assert not hangup.called
     assert (started_sidebands == []) is not forked
 
 
@@ -1089,7 +1114,7 @@ def test_a_fork_whose_session_the_proxy_cannot_read_is_ended(
 
 
 def test_a_socket_fork_never_passes_on_a_delegation_the_caller_may_not_use(
-    client_for: _ClientFor, monkeypatch: pytest.MonkeyPatch
+    client_for: _ClientFor, delegation_router: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _relay_through(monkeypatch, (_DELEGATING_STARTED,))
     token: Final = _session_token(_SESSION, _LOST_DELEGATED_ACCESS, stored=True)
@@ -1100,3 +1125,16 @@ def test_a_socket_fork_never_passes_on_a_delegation_the_caller_may_not_use(
 
     assert code == 1008
     assert all("session.started" not in frame for frame in received)
+
+
+def test_a_socket_fork_passes_on_a_delegation_the_caller_may_use_under_its_proxy_name(
+    client_for: _ClientFor, delegation_router: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _relay_through(monkeypatch, (_DELEGATING_STARTED,))
+    token: Final = _session_token(_SESSION, _DELEGATED_ACCESS, stored=True)
+
+    with client_for(_DELEGATED_ACCESS).websocket_connect(f"/v1/live/sessions/{token}/fork") as socket:
+        socket.send_json({"type": "session.start", "session": {"instructions": "Continue"}})
+        started: Final = socket.receive_json()
+
+    assert started["session"]["delegation"]["responses"]["model"] == "gpt-delegated"

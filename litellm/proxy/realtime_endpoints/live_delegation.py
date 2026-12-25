@@ -154,15 +154,64 @@ async def refuse_model_over_budget(model: str, caller: UserAPIKeyAuth, *, refusa
             )
 
 
-async def authorize_live_delegation(session: object, caller: UserAPIKeyAuth) -> None:
+async def _authorize_delegated_model(model: str, caller: UserAPIKeyAuth) -> None:
     from litellm.proxy import proxy_server
 
+    await can_key_call_resolved_model(
+        model=model, valid_token=caller, llm_model_list=_proxy_model_list(), llm_router=proxy_server.llm_router
+    )
+    await refuse_model_over_budget(model, caller, refusal=f"this session cannot delegate to {model}")
+
+
+def _proxy_names_of(provider_model: str, provider: str, team_id: str | None) -> tuple[str, ...]:
+    """Every proxy model the caller's team routes to `provider_model` at `provider`, then the name itself."""
+    from litellm.proxy import proxy_server
+
+    router: Final = proxy_server.llm_router
+    names: Final = () if router is None else router.registry().names(team_id=team_id)
+    routed: Final = (
+        name for name in names if live_delegated_model_name(name, provider, router, team_id) == provider_model
+    )
+    return tuple(dict.fromkeys((*routed, provider_model)))
+
+
+async def _authorize_reported_model(provider_model: str, provider: str, caller: UserAPIKeyAuth) -> None:
+    candidates: Final = _proxy_names_of(provider_model, provider, caller.team_id)
+    for candidate in candidates:
+        try:
+            await _authorize_delegated_model(candidate, caller)
+        except (ProxyException, HTTPException):
+            continue
+        return
+    await _authorize_delegated_model(candidates[0], caller)
+
+
+async def authorize_reported_delegation(session: object, provider: str | None, caller: UserAPIKeyAuth) -> None:
+    """A session's delegation as the provider reports it, its models named as `provider` knows them."""
+    if provider is None:
+        await authorize_live_delegation(session, caller)
+        return
+    delegation: Final = live_delegation(session)
+    for provider_model in delegation.models:
+        await _authorize_reported_model(provider_model, provider, caller)
+    await _authorize_delegated_stores_and_tools(delegation, session, caller)
+
+
+def delegation_provider(litellm_params: Mapping[str, object] | None) -> str | None:
+    resolved: Final = _model_and_provider(litellm_params)
+    return None if resolved is None else resolved[1]
+
+
+async def authorize_live_delegation(session: object, caller: UserAPIKeyAuth) -> None:
     delegation: Final = live_delegation(session)
     for model in delegation.models:
-        await can_key_call_resolved_model(
-            model=model, valid_token=caller, llm_model_list=_proxy_model_list(), llm_router=proxy_server.llm_router
-        )
-        await refuse_model_over_budget(model, caller, refusal=f"this session cannot delegate to {model}")
+        await _authorize_delegated_model(model, caller)
+    await _authorize_delegated_stores_and_tools(delegation, session, caller)
+
+
+async def _authorize_delegated_stores_and_tools(
+    delegation: LiveDelegation, session: object, caller: UserAPIKeyAuth
+) -> None:
     if delegation.vector_store_ids:
         await vector_store_access_check_for_caller(delegation.vector_store_ids, caller)
     for tool_request in _delegated_tool_requests(session):

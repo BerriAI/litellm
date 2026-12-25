@@ -1,8 +1,10 @@
 """Controls on one GPT-Live session: inbound accept and reject, call control, fork, recording, and sideband attach."""
 
+import asyncio
 import json
 import re
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Annotated, Final
 
@@ -18,12 +20,14 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
 )
-from litellm.llms.openai.live.handler import LiveAttach, LiveUpstream
+from litellm.llms.openai.live.handler import LiveAttach, LiveBackendWebSocket
 from litellm.proxy._types import LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth, user_api_key_auth_live_websocket
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
 from litellm.proxy.realtime_endpoints.live_delegation import (
     authorize_live_delegation,
+    authorize_reported_delegation,
+    delegation_provider,
     deployment_delegation,
     live_client_frame,
     refuse_model_over_budget,
@@ -71,6 +75,8 @@ _FORK_MODEL_QUERY_MISMATCH: Final = (
     "A fork runs on its source session's model, so the model query parameter must name that model or be left out"
 )
 _FORK_UNREADABLE: Final = "The proxy could not read the forked session's delegation, so it ended the fork"
+_FORK_READ_SECONDS: Final = 10.0
+_SESSION_CLOSE_FRAME: Final = '{"type": "session.close"}'
 _RAW_ID_NEEDS_MODEL: Final = "A raw session id needs the model query parameter"
 _INBOUND_CONTROL_GRANTS: Final = frozenset({"/live/sessions/*", "/v1/live/sessions/*"})
 _INBOUND_GRANT_NEEDED: Final = (
@@ -295,22 +301,58 @@ def _with_session_token(frame: str, mint_token: Callable[[str], str]) -> str | N
     return json.dumps({**event, "session": {**session, LIVE_SESSION_ID_FIELD: mint_token(session_id)}})
 
 
-async def _refuse_a_fork_beyond_its_delegation(upstream: LiveUpstream, forked_id: str, caller: UserAPIKeyAuth) -> None:
+async def _refuse_a_fork_beyond_its_delegation(
+    deployment: _ResolvedDeployment, forked_id: str, caller: UserAPIKeyAuth
+) -> None:
     """A fork keeps whatever its source delegated, including a later `session.update`, and a fork's own partial
-    delegation merges into it. Only the provider knows the result, so the proxy reads it and ends a fork the caller
-    may not run."""
-    started: Final = await realtime_main.openai_live_sessions.started_session(upstream, forked_id)
+    delegation merges into it. Only the provider knows the result, so the proxy reads it from a sideband on the fork
+    and ends there a fork the caller may not run, before anything bills it."""
+    try:
+        async with realtime_main.openai_live_sessions.attach_socket(deployment.upstream, forked_id) as sideband:
+            started: Final = _started_session(await asyncio.wait_for(sideband.recv(), _FORK_READ_SECONDS))
+            await _admitted_or_closed(sideband, started, delegation_provider(deployment.litellm_params), caller)
+    except (ProxyException, HTTPException):
+        raise
+    except Exception as unreadable:  # noqa: BLE001  # no sideband on the fork, so it is ended by hangup and refused
+        await _ended_call(deployment.upstream, forked_id)
+        raise HTTPException(
+            status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_FORK_UNREADABLE
+        ) from unreadable
+
+
+async def _admitted_or_closed(
+    sideband: LiveBackendWebSocket,
+    started: Mapping[str, object] | None,
+    provider: str | None,
+    caller: UserAPIKeyAuth,
+) -> None:
     try:
         if started is None:
             raise HTTPException(status_code=http_status.HTTP_503_SERVICE_UNAVAILABLE, detail=_FORK_UNREADABLE)
-        await authorize_live_delegation(started, caller)
+        await authorize_reported_delegation(started, provider, caller)
     except (ProxyException, HTTPException):
-        await _ended_call(upstream, forked_id)
+        await _closed(sideband)
         raise
 
 
-def _started_session(frame: str) -> Mapping[str, object] | None:
-    event: Final = loads_json_object(frame)
+async def _closed(sideband: LiveBackendWebSocket) -> None:
+    with suppress(Exception):
+        await sideband.send(_SESSION_CLOSE_FRAME)
+        await asyncio.wait_for(_until_session_closed(sideband), _FORK_READ_SECONDS)
+
+
+async def _until_session_closed(sideband: LiveBackendWebSocket) -> None:
+    while _event_type(await sideband.recv()) != "session.closed":
+        pass
+
+
+def _event_type(frame: str | bytes) -> object:
+    event: Final = loads_json_object(frame) if isinstance(frame, str) else None
+    return None if event is None else event.get("type")
+
+
+def _started_session(frame: str | bytes) -> Mapping[str, object] | None:
+    event: Final = loads_json_object(frame) if isinstance(frame, str) else None
     if event is None or event.get("type") != "session.started":
         return None
     return as_str_mapping(event.get("session")) or {}
@@ -320,9 +362,12 @@ class _DelegationCheckedFork:
     """A WebSocket fork's client, held back from the provider's `session.started` until the caller may run what
     the fork delegates to."""
 
-    def __init__(self, client: "WebSocket | _StoredSessionSocket", caller: UserAPIKeyAuth) -> None:
+    def __init__(
+        self, client: "WebSocket | _StoredSessionSocket", caller: UserAPIKeyAuth, provider: str | None
+    ) -> None:
         self._client: Final = client
         self._caller: Final = caller
+        self._provider: Final = provider
         self._checked = False
 
     @property
@@ -345,7 +390,7 @@ class _DelegationCheckedFork:
         if started is not None:
             self._checked = True
             try:
-                await authorize_live_delegation(started, self._caller)
+                await authorize_reported_delegation(started, self._provider, self._caller)
             except (ProxyException, HTTPException) as refused:
                 await self._client.close(code=1008, reason="Session not allowed")
                 raise WebSocketDisconnect(code=1008, reason="Session not allowed") from refused
@@ -602,7 +647,7 @@ async def fork_live_session(
     if created_parts is None:
         return _provider_answer(answer, body)
     created, created_session, forked_id = created_parts
-    await _refuse_a_fork_beyond_its_delegation(target.deployment.upstream, forked_id, user_api_key_dict)
+    await _refuse_a_fork_beyond_its_delegation(target.deployment, forked_id, user_api_key_dict)
     forked: Final = _LiveSession(
         session_id=forked_id, model=target.session.model, deployment_id=target.session.deployment_id
     )
@@ -714,6 +759,7 @@ async def fork_live_session_socket(
         _DelegationCheckedFork(  # pyright: ignore[reportArgumentType]  # only the socket surface the session route reads
             _stored_session_socket(websocket, model, source.deployment_id, session_auth) if stored else websocket,
             session_auth,
+            delegation_provider(as_str_mapping(serving.get("litellm_params")) if serving is not None else None),
         ),
         session_auth,
         route_model=model,
