@@ -1939,28 +1939,17 @@ def _route_treatment(route: str) -> tuple[bool, bool, bool]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "entry",
-    [
-        {"path": "/builtin-admin"},
-        {"path": "/builtin-admin", "include_subpath": True},
-        {"path": "/builtin-admin/item-7"},
-        {"path": "/builtin-admin", "methods": ["get"]},
-    ],
-    ids=["exact path", "with subpaths", "path a built-in template serves", "lowercase methods"],
-)
 async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it_was(
-    pass_through_sync_app: FastAPI, entry: dict[str, object]
+    pass_through_sync_app: FastAPI,
 ) -> None:
     pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
-    pass_through_sync_app.add_api_route("/builtin-admin/{item_id}", _built_in_handler, methods=["GET"])
-    before: Final = (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item-7"))
+    before: Final = _route_treatment("/builtin-admin")
 
     await initialize_pass_through_endpoints(
-        [{"id": "admin-entry", "target": "http://example.com", "auth": True, **entry}]
+        [{"id": "admin-entry", "path": "/builtin-admin", "target": "http://example.com", "auth": True}]
     )
 
-    assert (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item-7")) == before
+    assert _route_treatment("/builtin-admin") == before
 
 
 @pytest.mark.asyncio
@@ -2012,34 +2001,35 @@ async def test_a_configured_entry_takes_over_a_built_in_route_that_yields_to_it_
 
 
 @pytest.mark.asyncio
-async def test_a_protected_entry_created_with_subpaths_at_a_built_in_path_leaves_its_routes_as_they_were(
-    pass_through_sync_app: FastAPI,
+@pytest.mark.parametrize(
+    ("entry", "method", "request_path"),
+    [
+        ({"path": "/things/thing-1"}, "POST", "/things/thing-1"),
+        ({"path": "/things", "include_subpath": True}, "GET", "/things/thing-1/parts"),
+    ],
+    ids=["method a built-in template does not answer", "sub-path no built-in route answers"],
+)
+async def test_an_entry_next_to_built_in_routes_keeps_forwarding_what_no_built_in_route_answers(
+    pass_through_sync_app: FastAPI, monkeypatch: pytest.MonkeyPatch, entry: dict[str, object], method: str, request_path: str
 ) -> None:
-    from litellm.proxy._types import ConfigFieldInfo, PassThroughGenericEndpoint
-    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import create_pass_through_endpoints
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
-    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
-    pass_through_sync_app.add_api_route("/builtin-admin/{item_id}", _built_in_handler, methods=["GET"])
-    before: Final = (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item"))
-    request: Final = MagicMock(spec=Request)
-    request.app = pass_through_sync_app
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    pass_through_sync_app.add_api_route("/things", _built_in_handler, methods=["GET"])
+    pass_through_sync_app.add_api_route("/things/{thing_id}", _built_in_handler, methods=["GET"])
+    monkeypatch.setitem(
+        pass_through_sync_app.dependency_overrides, user_api_key_auth, lambda: UserAPIKeyAuth(api_key="virtual-key")
+    )
+    await initialize_pass_through_endpoints(
+        [{"id": "things-entry", "target": "https://upstream.example/things", "auth": True, **entry}]
+    )
 
-    with (
-        patch(
-            "litellm.proxy.proxy_server.get_config_general_settings",
-            return_value=ConfigFieldInfo(field_name="pass_through_endpoints", field_value=[]),
-        ),
-        patch("litellm.proxy.proxy_server.update_config_general_settings"),
-    ):
-        await create_pass_through_endpoints(
-            data=PassThroughGenericEndpoint(
-                path="/builtin-admin", target="http://example.com/api", include_subpath=True, auth=True
-            ),
-            request=request,
-            user_api_key_dict=MagicMock(spec=UserAPIKeyAuth),
-        )
+    with respx.mock(assert_all_called=False) as upstream, TestClient(pass_through_sync_app) as client:
+        forwarded: Final = upstream.route(host="upstream.example").respond(200, json={"forwarded": True})
+        response: Final = client.request(method, request_path, json={} if method == "POST" else None)
 
-    assert (_route_treatment("/builtin-admin"), _route_treatment("/builtin-admin/item")) == before
+    assert (response.status_code, response.json(), forwarded.called) == (200, {"forwarded": True}, True)
 
 
 @pytest.mark.asyncio

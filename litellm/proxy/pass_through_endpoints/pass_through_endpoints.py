@@ -4654,37 +4654,17 @@ class SafeRouteAdder:
 
     @staticmethod
     def builtin_route_serves(app: FastAPI, path: str, methods: Sequence[str]) -> bool:
-        wanted: Final = frozenset(method.upper() for method in methods)
         lazy_owned: Final = lazy_owned_routes(app)
-        builtin_routes: Final = (
-            route
-            for route in app.routes
-            if isinstance(route, Route) and id(route) not in lazy_owned and SafeRouteAdder._is_builtin_route(route)
+        return any(
+            id(route) not in lazy_owned and SafeRouteAdder._is_builtin_route(route)
+            for route in SafeRouteAdder._colliding_routes(app, path, methods)
         )
-        return any(SafeRouteAdder._takes_request(app, route, path, wanted) for route in builtin_routes)
 
     @staticmethod
     def _is_builtin_route(route: Route) -> bool:
         return getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True and not isinstance(
             route, YieldsToConfiguredPassThroughRoute
         )
-
-    @staticmethod
-    def _takes_request(app: FastAPI, route: Route, path: str, methods: frozenset[str]) -> bool:
-        if isinstance(route, SwitchedRoute) and route.switched_off:
-            return False
-        if route.path == path:
-            return not methods.isdisjoint(route.methods or ())
-        if "{" in path:
-            return False
-        return any(
-            route.matches(dict(SafeRouteAdder._request_scope(app, path, method)))[0] is Match.FULL for method in methods
-        )
-
-    @staticmethod
-    def _request_scope(app: FastAPI, path: str, method: str) -> Mapping[str, object]:
-        headers: Final = list[tuple[bytes, bytes]]()
-        return {"type": "http", "path": path, "root_path": "", "method": method, "headers": headers, "app": app}
 
     @staticmethod
     def remove_unregistered_routes(app: FastAPI) -> None:
@@ -4895,7 +4875,7 @@ class InitPassThroughEndpointHelpers:
         preserve_trace_context: bool = False,
         strip_litellm_params: bool = True,
     ) -> bool:
-        """Add wildcard route for sub-paths. False when a built-in route serves the path or its sub-path template."""
+        """Add wildcard route for sub-paths. False when a built-in route serves them instead."""
         # Default to all methods if none specified (backward compatibility)
         if methods is None or len(methods) == 0:
             methods = ["GET", "POST", "PUT", "DELETE", "PATCH"]
@@ -4904,9 +4884,9 @@ class InitPassThroughEndpointHelpers:
         methods_str: Final = ",".join(sorted(methods))
         route_key: Final = f"{endpoint_id}:subpath:{path}:{methods_str}"
 
-        if any(SafeRouteAdder.builtin_route_serves(app, served, methods) for served in (path, wildcard_path)):
+        if SafeRouteAdder.builtin_route_serves(app, wildcard_path, methods):
             verbose_proxy_logger.debug(
-                "Not registering pass through endpoint %s with methods %s: a built-in route serves its path",
+                "Not registering pass through endpoint %s with methods %s: a built-in route serves it",
                 wildcard_path,
                 methods,
             )
