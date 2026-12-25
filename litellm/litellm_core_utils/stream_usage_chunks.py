@@ -91,6 +91,10 @@ async def mistral_shaped_stream(stream: AsyncIterator[object]) -> AsyncIterator[
     try:
         async for chunk in stream:
             if not isinstance(chunk, ModelResponseStream):
+                if last_chunk is not None:
+                    yield _with_fields(last_chunk, carried)
+                    last_chunk = None
+                    carried = {}
                 yield chunk
                 continue
             if _carries_no_choice(chunk):
@@ -107,7 +111,7 @@ async def mistral_shaped_stream(stream: AsyncIterator[object]) -> AsyncIterator[
             carried = {}
     except Exception:
         if last_chunk is not None:
-            yield _with_fields(last_chunk, {**carried, **usage})
+            yield _with_fields(last_chunk, {**carried, **(usage or _reported_usage(last_chunk))})
         raise
     if last_chunk is None:
         return

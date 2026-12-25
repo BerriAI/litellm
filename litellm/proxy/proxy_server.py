@@ -529,7 +529,6 @@ from litellm.proxy.auth.auth_object_prefetch import AUTH_OBJECTS_TARGET
 from litellm.proxy.auth.auth_utils import (
     MAX_REQUEST_SIZE_MB_SETTING,
     check_response_size_is_safe,
-    get_request_route_template,
     is_request_body_safe,
     log_model_access_denial,
     log_once_if_budget_reservation_disabled,
@@ -11977,20 +11976,10 @@ def _object_stream(stream: AsyncIterator[object]) -> AsyncIterator[object]:
     return stream
 
 
-_CHAT_COMPLETION_ROUTES: Final = frozenset(
-    {
-        "/v1/chat/completions",
-        "/chat/completions",
-        "/engines/{model:path}/chat/completions",
-        "/openai/deployments/{model:path}/chat/completions",
-    }
-)
-
-
 def _sent_by_mistral_sdk(request: Request | None) -> bool:
     return (
         request is not None
-        and get_request_route_template(request) in _CHAT_COMPLETION_ROUTES
+        and request.scope.get("endpoint") is chat_completion
         and is_mistral_sdk_user_agent(request.headers.get("user-agent", ""))
     )
 

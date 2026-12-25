@@ -106,6 +106,14 @@ async def _sent(items: Sequence[object]) -> list[tuple[object, ...]]:
             (b"data: raw\n\n", _finish()),
             [("raw", b"data: raw\n\n"), (((0, None, "stop"),), None, False, None, None)],
         ),
+        (
+            (_text("pong"), _finish(reported_usage=_USAGE), b"data: blocked\n\n"),
+            [
+                (((0, "pong", None),), None, False, None, None),
+                (((0, None, "stop"),), None, False, None, None),
+                ("raw", b"data: blocked\n\n"),
+            ],
+        ),
     ],
     ids=[
         "filter-results-ride-the-first-choice-and-usage-the-finish",
@@ -115,6 +123,7 @@ async def _sent(items: Sequence[object]) -> list[tuple[object, ...]]:
         "fields-beside-the-usage-join-the-finish-chunk",
         "provider-fields-merge-into-the-next-chunk",
         "raw-frames-pass",
+        "a-raw-frame-after-the-finish-chunk-keeps-its-place",
     ],
 )
 async def test_mistral_shaped_stream_puts_every_field_on_a_chunk_with_a_choice(
@@ -127,7 +136,7 @@ async def test_mistral_shaped_stream_puts_every_field_on_a_chunk_with_a_choice(
 async def test_mistral_shaped_stream_sends_the_held_finish_chunk_before_a_late_error() -> None:
     async def upstream() -> AsyncIterator[object]:
         yield _text("pong")
-        yield _finish()
+        yield _finish(reported_usage=_USAGE)
         raise RuntimeError("callback failed after the reply")
 
     sent: Final[list[tuple[object, ...]]] = []
@@ -135,9 +144,15 @@ async def test_mistral_shaped_stream_sends_the_held_finish_chunk_before_a_late_e
     async def consume() -> None:
         async for item in mistral_shaped_stream(upstream()):
             assert isinstance(item, ModelResponseStream)
-            sent.append(tuple((choice.delta.content, choice.finish_reason) for choice in item.choices))
+            usage = getattr(item, "usage", None)
+            sent.append(
+                (
+                    tuple((choice.delta.content, choice.finish_reason) for choice in item.choices),
+                    None if usage is None else usage.total_tokens,
+                )
+            )
 
     with pytest.raises(RuntimeError, match="callback failed after the reply"):
         await consume()
 
-    assert sent == [(("pong", None),), ((None, "stop"),)]
+    assert sent == [((("pong", None),), None), (((None, "stop"),), 40)]
