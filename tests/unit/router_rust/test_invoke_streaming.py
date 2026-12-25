@@ -13,10 +13,16 @@ from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
+    keep_responses_stream_open_for_disconnect_drain,
     partial_responses_incomplete_event_on_disconnect,
     provider_request_id_headers_of_responses_stream,
+    settle_responses_stream_after_consumer_left,
 )
-from litellm.router_rust.invoke.streaming import FallbackResponsesStreamWrapper, _extract_partial_responses_usage
+from litellm.router_rust.invoke.streaming import (
+    FallbackAwareAnthropicMessagesStream,
+    FallbackResponsesStreamWrapper,
+    _extract_partial_responses_usage,
+)
 from litellm.types.llms.openai import ResponseIncompleteEvent, ResponsesAPIResponse, ResponsesAPIStreamEvents
 from litellm.types.utils import ModelResponseStream, Usage
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment, rate_limit, rust_core
@@ -433,13 +439,13 @@ async def test_a_cut_responses_stream_builds_its_partial_only_when_a_fallback_ca
 class _StreamThatOutlivesItsConsumer:
     def __init__(self) -> None:
         self.kept_open = False
-        self.settled_with_drain: tuple[bool, ...] = ()
+        self.settled_with: tuple[tuple[bool, float | None], ...] = ()
 
     def outlive_consumer_until_settled(self) -> None:
         self.kept_open = True
 
-    async def settle_after_consumer_left(self, *, drain: bool) -> bool:
-        self.settled_with_drain = (*self.settled_with_drain, drain)
+    async def settle_after_consumer_left(self, *, drain: bool, drain_timeout_seconds: float | None = None) -> bool:
+        self.settled_with = (*self.settled_with, (drain, drain_timeout_seconds))
         return drain
 
 
@@ -449,10 +455,10 @@ async def test_a_cut_stream_served_by_its_primary_deployment_is_drained_to_the_p
     wrapper: Final = FallbackResponsesStreamWrapper(async_generator=Mock(), attempt=Mock(), source_iterator=source)
 
     wrapper.outlive_consumer_until_settled()
-    drained: Final = await wrapper.settle_after_consumer_left(drain=True)
+    drained: Final = await wrapper.settle_after_consumer_left(drain=True, drain_timeout_seconds=2.5)
 
     assert source.kept_open is True
-    assert (drained, source.settled_with_drain) == (True, (True,))
+    assert (drained, source.settled_with) == (True, ((True, 2.5),))
 
 
 @pytest.mark.asyncio
@@ -463,4 +469,31 @@ async def test_a_cut_stream_that_fell_back_is_closed_so_both_deployments_keep_th
 
     drained: Final = await wrapper.settle_after_consumer_left(drain=True)
 
-    assert (drained, source.settled_with_drain) == (False, (False,))
+    assert (drained, source.settled_with) == (False, ((False, None),))
+
+
+@pytest.mark.asyncio
+async def test_a_cut_messages_stream_served_by_its_primary_deployment_is_drained_to_the_provider_usage():
+    source: Final = _StreamThatOutlivesItsConsumer()
+    wrapper: Final = FallbackAwareAnthropicMessagesStream(
+        async_generator=Mock(), source_iterator=source, attempt=Mock()
+    )
+
+    keep_responses_stream_open_for_disconnect_drain(wrapper)
+    drained: Final = await settle_responses_stream_after_consumer_left(wrapper, drain=True, drain_timeout_seconds=2.5)
+
+    assert source.kept_open is True
+    assert (drained, source.settled_with) == (True, ((True, 2.5),))
+
+
+@pytest.mark.asyncio
+async def test_a_cut_messages_stream_that_fell_back_is_closed_so_both_deployments_keep_their_partial_bill():
+    fallback: Final = _StreamThatOutlivesItsConsumer()
+    wrapper: Final = FallbackAwareAnthropicMessagesStream(
+        async_generator=Mock(), source_iterator=_StreamThatOutlivesItsConsumer(), attempt=Mock()
+    )
+    wrapper.adopt_fallback_source(fallback)
+
+    drained: Final = await settle_responses_stream_after_consumer_left(wrapper, drain=True)
+
+    assert (drained, fallback.settled_with) == (False, ((False, None),))

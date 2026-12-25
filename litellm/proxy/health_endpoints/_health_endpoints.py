@@ -103,6 +103,7 @@ from litellm.proxy.middleware.in_flight_requests_middleware import (
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 from litellm.repositories.database import Database
+from litellm.responses.streaming_iterator import stop_reading_on_after_consumer_left
 from litellm.router import Router
 from litellm.router_api import deployment_usable_by_team
 from litellm.secret_managers.main import get_secret_bool
@@ -265,7 +266,7 @@ def _string_mode_or_bad_request(params_mode: object) -> str | None:
     )
 
 
-def get_callback_identifier(callback):
+def get_callback_identifier(callback: object):
     """
     Get the callback identifier string, handling both strings and objects.
 
@@ -283,14 +284,12 @@ def get_callback_identifier(callback):
     """
     if isinstance(callback, str):
         return callback
-    if hasattr(callback, "callback_name") and callback.callback_name:
-        return callback.callback_name
-    if hasattr(callback, "__class__"):
-        callback_strs: Final = CustomLoggerRegistry.get_all_callback_strs_from_class_type(callback.__class__)
-        if hasattr(callback, "callback_name") and callback.callback_name in callback_strs:
-            return callback.callback_name
-        if callback_strs:
-            return callback_strs[0]
+    named: Final[object] = getattr(callback, "callback_name", None)
+    if named:
+        return named
+    callback_strs: Final = CustomLoggerRegistry.get_all_callback_strs_from_class_type(callback.__class__)
+    if callback_strs:
+        return callback_strs[0]
     return callback_name(callback)
 
 
@@ -2494,7 +2493,9 @@ async def health_drain(request: Request):
     and /health/liveliness immediately start returning 503, removing the pod
     from service) and blocks until the in-flight request counter drains to
     zero or ``GRACEFUL_SHUTDOWN_TIMEOUT`` elapses. Unlike a fixed ``sleep``,
-    this returns as soon as real in-flight work is done.
+    this returns as soon as real in-flight work is done. A stream still being
+    read after its client hung up keeps reading until just before
+    ``GRACEFUL_SHUTDOWN_TIMEOUT`` runs out, then stops and bills what arrived.
 
     Wire it up as:
 
@@ -2513,6 +2514,7 @@ async def health_drain(request: Request):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
     _authorize_drain_request(request)
     GracefulShutdownManager.start_shutdown()
+    _ = stop_reading_on_after_consumer_left(GracefulShutdownManager.read_on_seconds_left())
     drained: Final = await GracefulShutdownManager.wait_for_drain(exclude_self=True)
     return {"status": "drained", "drained_requests": drained}
 

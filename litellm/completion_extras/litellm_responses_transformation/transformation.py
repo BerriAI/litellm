@@ -2668,6 +2668,16 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         finally:
             super().close()
 
+    def relays_native_responses_stream(self) -> bool:
+        from litellm.responses.litellm_completion_transformation.streaming_iterator import (
+            LiteLLMCompletionStreamingIterator,
+        )
+        from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
+
+        return isinstance(self._relayed_stream, ResponsesAPIStreamingIterator) and not isinstance(
+            self._relayed_stream, LiteLLMCompletionStreamingIterator
+        )
+
     def _handle_string_chunk(
         self, str_line: Union[str, "BaseModel"]
     ) -> Union["GenericStreamingChunk", "ModelResponseStream"]:

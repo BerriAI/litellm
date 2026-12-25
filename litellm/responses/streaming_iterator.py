@@ -9,7 +9,17 @@ import time
 import traceback
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterable, Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterable,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
@@ -308,6 +318,30 @@ def _spawn_rooted(coroutine: Coroutine[object, object, None]) -> asyncio.Task[No
     _UNCLAIMED_STREAM_CLOSES.add(task)
     task.add_done_callback(_UNCLAIMED_STREAM_CLOSES.discard)
     return task
+
+
+_READS_ON: Final[set[tuple[asyncio.AbstractEventLoop, anyio.CancelScope]]] = set()  # mutable-ok: shutdown cuts these
+
+
+def stop_reading_on_after_consumer_left(within_seconds: float = 0.0) -> int:
+    """Have every read-on still running stop within the given seconds, so it closes its stream and its caller bills
+    what arrived; returns how many."""
+    running_loop: Final = asyncio.get_running_loop()
+    stop_by: Final = running_loop.time() + within_seconds
+    deadlines: Final = tuple(deadline for loop, deadline in _READS_ON if loop is running_loop)
+    for deadline in deadlines:
+        deadline.deadline = min(deadline.deadline, stop_by)
+    return len(deadlines)
+
+
+@contextlib.contextmanager
+def _cut_short_at_shutdown(deadline: anyio.CancelScope) -> Generator[None, None, None]:
+    read_on: Final = (asyncio.get_running_loop(), deadline)
+    _READS_ON.add(read_on)
+    try:
+        yield
+    finally:
+        _READS_ON.discard(read_on)
 
 
 async def drain_logging_tasks(timeout: float = 5.0) -> None:
@@ -1377,9 +1411,10 @@ class BaseResponsesAPIStreamingIterator:
         the same shape the success handler assembles for a natural end of stream.
         Its response is the response.created payload (it carries the served
         service_tier) plus the text, tool arguments and web searches relayed so far, with counted
-        usage since the provider never sent any. None when nothing was relayed yet,
-        the stream already reached its terminal event and billed itself, or its failure
-        log already billed the relayed output. A response the provider failed while the
+        usage since the provider never sent any. A read-on cut short, at shutdown or by its time limit,
+        bills the counted prompt even when nothing was relayed. None when nothing was relayed
+        and the stream was not read on, the stream already reached its terminal event and billed itself,
+        or its failure log already billed the relayed output. A response the provider failed while the
         stream was read on has no failure log, so it is billed here, with the usage the
         provider reported on that event when it reported one.
         """
@@ -1387,7 +1422,9 @@ class BaseResponsesAPIStreamingIterator:
         if self._replays_stored_stream or created is None or self._billed_without_disconnect():
             return None
         reported: Final = self._usage_of_the_response_failed_while_read_on()
-        if reported is None and not (self._relayed_billable_output or self._relayed_web_search_calls):
+        if reported is None and not (
+            self._relayed_billable_output or self._relayed_web_search_calls or self._reading_on_after_consumer_left
+        ):
             return None
         usage: Final = reported or _estimate_usage_safely(
             self.model or "",
@@ -1586,7 +1623,7 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
         """
         self._outlives_its_consumer = True
 
-    async def settle_after_consumer_left(self, *, drain: bool) -> bool:
+    async def settle_after_consumer_left(self, *, drain: bool, drain_timeout_seconds: float | None = None) -> bool:
         """
         With drain, keep reading the provider's stream so its terminal event bills the usage the provider
         reports (reasoning tokens and the cached split included) instead of a local count; True when that
@@ -1601,9 +1638,14 @@ class ResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             await self._close_upstream()
             return drain and self._success_handed_to_logging
         self._reading_on_after_consumer_left = True
-        with anyio.move_on_after(RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS):
+        time_limit: Final = (
+            RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS
+            if drain_timeout_seconds is None
+            else min(RESPONSES_API_DISCONNECT_DRAIN_TIMEOUT_SECONDS, drain_timeout_seconds)
+        )
+        with anyio.move_on_after(time_limit) as deadline, _cut_short_at_shutdown(deadline):
             try:
-                while self.completed_response is None:
+                while self.completed_response is None and not deadline.cancel_called:
                     await self.__anext__()
             except (StopAsyncIteration, Exception) as e:  # noqa: BLE001  # the cleanup bills what was relayed, as for any cut stream
                 verbose_logger.debug("Responses API stream ended while draining after a client disconnect: %r", e)
@@ -2168,17 +2210,20 @@ def _add_text_like_part_events(
         )
 
 
-@runtime_checkable
-class _BillsPartialStreamOnDisconnect(Protocol):
-    def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None: ...
+def _stream_method(stream: object, name: str) -> Callable[..., object] | None:
+    """Look the method up the way attribute access does, so a wrapper forwarding attributes through __getattr__
+    exposes the stream's own, which a runtime protocol check (getattr_static since Python 3.12) does not see."""
+    method: Final[object] = getattr(stream, name, None)
+    return method if callable(method) else None
 
 
 def partial_responses_incomplete_event_on_disconnect(stream: object) -> ResponseIncompleteEvent | None:
     """Ask the stream behind a proxy or router wrapper for the partial response to bill, if it can build one."""
-    if not isinstance(stream, _BillsPartialStreamOnDisconnect):
+    build_partial: Final = _stream_method(stream, "partial_response_on_disconnect")
+    if build_partial is None:
         return None
     try:
-        partial: Final = stream.partial_response_on_disconnect()
+        partial: Final = build_partial()
     except Exception as e:  # noqa: BLE001  # disconnect billing is best-effort; never break stream teardown
         verbose_logger.debug("Failed to build partial Responses API response for disconnect billing: %s", e)
         return None
@@ -2189,24 +2234,34 @@ def provider_request_id_headers_of_responses_stream(stream: object) -> httpx.Hea
     return stream.provider_request_ids() if isinstance(stream, BaseResponsesAPIStreamingIterator) else None
 
 
-@runtime_checkable
-class OutlivesItsConsumer(Protocol):
-    def outlive_consumer_until_settled(self) -> None: ...
+@dataclass(frozen=True, slots=True)
+class _OutlivingStream:
+    outlive_consumer_until_settled: Callable[..., object]
+    settle_after_consumer_left: Callable[..., object]
 
-    def settle_after_consumer_left(self, *, drain: bool) -> Awaitable[bool]: ...
+
+def _outliving_stream(stream: object) -> _OutlivingStream | None:
+    outlive: Final = _stream_method(stream, "outlive_consumer_until_settled")
+    settle: Final = _stream_method(stream, "settle_after_consumer_left")
+    return None if outlive is None or settle is None else _OutlivingStream(outlive, settle)
 
 
 def keep_responses_stream_open_for_disconnect_drain(stream: object) -> None:
     """Have the Responses API stream behind a proxy or router wrapper stay open when its consumer is cancelled."""
-    if isinstance(stream, OutlivesItsConsumer):
-        stream.outlive_consumer_until_settled()
+    outliving: Final = _outliving_stream(stream)
+    if outliving is not None:
+        _ = outliving.outlive_consumer_until_settled()
 
 
-async def settle_responses_stream_after_consumer_left(stream: object, *, drain: bool) -> bool:
+async def settle_responses_stream_after_consumer_left(
+    stream: object, *, drain: bool, drain_timeout_seconds: float | None = None
+) -> bool:
     """Read the stream kept open above on to the provider's terminal usage (drain), or close it. True when drained."""
-    if not isinstance(stream, OutlivesItsConsumer):
+    outliving: Final = _outliving_stream(stream)
+    if outliving is None:
         return False
-    return await stream.settle_after_consumer_left(drain=drain)
+    settled: Final = outliving.settle_after_consumer_left(drain=drain, drain_timeout_seconds=drain_timeout_seconds)
+    return inspect.isawaitable(settled) and (await settled) is True
 
 
 def _partial_output_items(generated_text: str) -> Sequence[GenericResponseOutputItem]:

@@ -60,6 +60,7 @@ from litellm.constants import (
     CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS,
     DD_TRACER_STREAMING_CHUNK_YIELD_RESOURCE,
     DEFAULT_MAX_RECURSE_DEPTH,
+    DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS,
     IMAGE_CALL_TYPES,
     LITELLM_CLIENT_DISCONNECT_DETAIL,
     LITELLM_DETAILED_TIMING,
@@ -265,6 +266,7 @@ from litellm.proxy.route_llm_request import (
     raise_if_body_param_mistyped,
     route_request,
 )
+from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 from litellm.proxy.spend_tracking.budget_reservation import release_budget_reservation_on_cancel
 from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_response_cost, prepare_response_cost
 from litellm.proxy.telemetry.request_context import bind_call_id as bind_telemetry_call_id
@@ -280,11 +282,12 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
 )
 from litellm.responses.mcp.parked_stream_dispatch import ParkedSuccess, in_flight_round_biller, parked_success
 from litellm.responses.streaming_iterator import (
-    OutlivesItsConsumer,
+    keep_responses_stream_open_for_disconnect_drain,
     partial_responses_incomplete_event_on_disconnect,
     provider_request_id_headers_of_responses_stream,
     settle_responses_stream_after_consumer_left,
     spawn_logging_task,
+    stop_reading_on_after_consumer_left,
 )
 from litellm.router import Router
 from litellm.router_api import RoutingContext, fallback_target_name
@@ -887,9 +890,15 @@ def arm_disconnect_drain(response: object) -> None:
     if (
         CHAT_COMPLETIONS_MAX_DETACHED_STREAM_DRAINS > 0
         and isinstance(stream, CustomStreamWrapper)
-        and stream.custom_llm_provider in CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS
+        and _keeps_generating_after_disconnect(stream)
     ):
         stream.arm_disconnect_drain()
+
+
+def _keeps_generating_after_disconnect(stream: CustomStreamWrapper) -> bool:
+    if stream.custom_llm_provider in CHAT_COMPLETIONS_DISCONNECT_DRAIN_PROVIDERS:
+        return True
+    return stream.relays_native_responses_stream() and _general_settings().get("cancel_on_disconnect") is not True
 
 
 def _disconnect_drain_target(response: object) -> CustomStreamWrapper | None:
@@ -970,15 +979,28 @@ async def _bill_drained_stream_after_disconnect(stream: CustomStreamWrapper, dis
         await _settle_detached_stream(disconnected, drained=drained)
 
 
-async def bill_detached_stream_drains_on_shutdown(timeout: float) -> None:
-    """Stop the drains still running at shutdown, so each bills the chunks it has read before the spend flush."""
+def _stop_reading_on_before_the_shutdown_window_ends() -> int:
+    return stop_reading_on_after_consumer_left(GracefulShutdownManager.read_on_seconds_left())
+
+
+def stop_reading_on_at_sigterm(loop: asyncio.AbstractEventLoop) -> Callable[[], object]:
+    """A SIGTERM hook that bounds the read-ons on the event loop, since a signal handler may only schedule loop work."""
+    return partial(loop.call_soon_threadsafe, _stop_reading_on_before_the_shutdown_window_ends)
+
+
+async def bill_detached_stream_drains_on_shutdown() -> None:
+    """Let the drains still running at shutdown read on until just before the shutdown window ends, then stop the
+    rest, so each bills the provider's usage or the chunks it has read before the spend flush."""
     drains: Final = tuple(_DETACHED_STREAM_DRAINS)
     if not drains:
         return
-    await asyncio.sleep(0)  # a drain cancelled before its first step would never bill
-    for drain in drains:
+    still_reading: Final = (await asyncio.wait(drains, timeout=GracefulShutdownManager.read_on_seconds_left()))[1]
+    if not still_reading:
+        return
+    for drain in still_reading:
         drain.cancel()
-    unfinished: Final = (await asyncio.wait(drains, timeout=timeout))[1]
+    timeout: Final = max(DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS, GracefulShutdownManager.remaining(5.0))
+    unfinished: Final = (await asyncio.wait(still_reading, timeout=timeout))[1]
     if unfinished:
         verbose_proxy_logger.warning(
             "%d detached stream drains did not bill within %.3fs of shutdown; their spend may be lost",
@@ -4898,8 +4920,8 @@ class ProxyBaseLLMRequestProcessing:
 
         response = responses[1]
         reads_on: Final = read_stream_on_after_disconnect and general_settings.get("cancel_on_disconnect") is not True
-        if reads_on and isinstance(responses[1], OutlivesItsConsumer):
-            responses[1].outlive_consumer_until_settled()
+        if reads_on:
+            keep_responses_stream_open_for_disconnect_drain(responses[1])
 
         _exception_raised = False
         try:
@@ -6404,7 +6426,13 @@ class ProxyBaseLLMRequestProcessing:
             request_logging_obj: Final = request_data.get("litellm_logging_obj")
             logging_obj: Final = request_logging_obj if isinstance(request_logging_obj, LiteLLMLoggingObj) else None
             drained_to_provider_usage: Final = await settle_responses_stream_after_consumer_left(
-                response, drain=recorded_client_disconnect
+                response,
+                drain=recorded_client_disconnect,
+                drain_timeout_seconds=(
+                    GracefulShutdownManager.read_on_seconds_left()
+                    if GracefulShutdownManager.is_shutting_down()
+                    else None
+                ),
             )
             if recorded_client_disconnect:
                 await _bill_in_flight_round_on_disconnect(_REQUEST_FIELDS.validate_python(request_data))

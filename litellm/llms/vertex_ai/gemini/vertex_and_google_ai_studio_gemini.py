@@ -83,6 +83,7 @@ from litellm.types.llms.openai import (
     OpenAIChatCompletionFinishReason,
 )
 from litellm.types.llms.vertex_ai import (
+    USAGE_METADATA_TOKEN_COUNT_KEYS,
     VERTEX_AI_PROVIDER_METADATA_FIELDS,
     VERTEX_CREDENTIALS_TYPES,
     Candidates,
@@ -5237,8 +5238,9 @@ class ModelResponseIterator:
     ) -> Usage | None:
         if "usageMetadata" not in processed_chunk:
             return None
-
         usage_metadata: Final = processed_chunk["usageMetadata"]
+        grounding_through_this_hop: Final = self._grounding_through_this_hop(grounding_metadata)
+
         traffic_type: Final = usage_metadata.get("trafficType")
         if traffic_type:
             model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
@@ -5247,18 +5249,15 @@ class ModelResponseIterator:
         if service_tier:
             setattr(model_response, "service_tier", service_tier)
 
-        if usage_metadata.keys().isdisjoint(UsageMetadata.__optional_keys__):
+        if USAGE_METADATA_TOKEN_COUNT_KEYS.isdisjoint(usage_metadata):
             return None
-
         usage: Final = VertexGeminiConfig.calculate_usage(
             completion_response=processed_chunk,
             cache_creation_tokens=_cache_creation_tokens(self.logging_obj),
         )
-
         VertexGeminiConfig.set_grounding_usage_counters(
-            usage, self._grounding_through_this_hop(grounding_metadata), self._search_tool_call_queries
+            usage, grounding_through_this_hop, self._search_tool_call_queries
         )
-
         return usage
 
     def chunk_parser(self, chunk: dict) -> Optional["ModelResponseStream"]:

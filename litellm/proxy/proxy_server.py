@@ -88,7 +88,6 @@ from litellm.constants import (
     DEFAULT_SHARED_HEALTH_CHECK_LOCK_TTL,
     DEFAULT_SHARED_HEALTH_CHECK_TTL,
     DEFAULT_SLACK_ALERTING_THRESHOLD,
-    DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS,
     GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS,
     INTERNAL_CALLBACK_NAMES,
     LANGFUSE_SHUTDOWN_FLUSH_TIMEOUT_MILLIS,
@@ -621,6 +620,7 @@ from litellm.proxy.common_request_processing import (  # noqa: F401, RUF100  # l
     saved_router_weights,
     should_return_raw_model_name,
     sse_error_payload,
+    stop_reading_on_at_sigterm,
     ttft_keepalive_interval,
     withheld_provider_output,
 )
@@ -1852,7 +1852,7 @@ def _forget_prisma_client() -> None:
 
 @asynccontextmanager
 async def proxy_startup_event(app: FastAPI) -> AsyncGenerator[ProxyLifespanState, None]:
-    with GracefulShutdownManager.capture_sigterm():
+    with GracefulShutdownManager.capture_sigterm(on_sigterm=stop_reading_on_at_sigterm(asyncio.get_running_loop())):
         async with AsyncExitStack() as resources:
             try:
                 state: Final = await resources.enter_async_context(_proxy_lifespan(app, resources))
@@ -2421,9 +2421,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
                     GracefulShutdownManager.start_shutdown()
                     await GracefulShutdownManager.wait_for_drain()
         finally:
-            await bill_detached_stream_drains_on_shutdown(
-                max(DETACHED_STREAM_DRAIN_SHUTDOWN_BILLING_MIN_SECONDS, GracefulShutdownManager.remaining(5.0))
-            )
+            await bill_detached_stream_drains_on_shutdown()
             await close_shared_aiohttp_sessions()
 
             await _drain_spend_event_producer_on_shutdown()

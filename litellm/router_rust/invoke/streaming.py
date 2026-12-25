@@ -1533,6 +1533,9 @@ class _AsyncChatStream(FallbackAwareStreamWrapper):
         super().arm_disconnect_drain()
         self._source_stream.arm_disconnect_drain()
 
+    def relays_native_responses_stream(self) -> bool:
+        return self._source_stream.relays_native_responses_stream()
+
     def disconnect_drain_target(self) -> CustomStreamWrapper | None:
         return None if self.fallback_headers_adopted else self._source_stream.disconnect_drain_target()
 
@@ -1886,6 +1889,20 @@ class FallbackAwareAnthropicMessagesStream:
     def adopt_fallback_source(self, fallback_response: object) -> None:
         self._source_iterator = fallback_response
         self.fallback_headers_adopted = True
+
+    def outlive_consumer_until_settled(self) -> None:
+        from litellm.responses.streaming_iterator import keep_responses_stream_open_for_disconnect_drain
+
+        keep_responses_stream_open_for_disconnect_drain(self._source_iterator)
+
+    async def settle_after_consumer_left(self, *, drain: bool, drain_timeout_seconds: float | None = None) -> bool:
+        from litellm.responses.streaming_iterator import settle_responses_stream_after_consumer_left
+
+        return await settle_responses_stream_after_consumer_left(
+            self._source_iterator,
+            drain=drain and not self.fallback_headers_adopted,
+            drain_timeout_seconds=drain_timeout_seconds,
+        )
 
     def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
         from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
@@ -2833,11 +2850,13 @@ class FallbackResponsesStreamWrapper(BaseResponsesAPIStreamingIterator):
 
         keep_responses_stream_open_for_disconnect_drain(self._source_iterator)
 
-    async def settle_after_consumer_left(self, *, drain: bool) -> bool:
+    async def settle_after_consumer_left(self, *, drain: bool, drain_timeout_seconds: float | None = None) -> bool:
         from litellm.responses.streaming_iterator import settle_responses_stream_after_consumer_left
 
         primary_alone: Final = self._billing_source is self._source_iterator and self._primary_partial is None
-        return await settle_responses_stream_after_consumer_left(self._source_iterator, drain=drain and primary_alone)
+        return await settle_responses_stream_after_consumer_left(
+            self._source_iterator, drain=drain and primary_alone, drain_timeout_seconds=drain_timeout_seconds
+        )
 
     def partial_response_on_disconnect(self) -> "ResponseIncompleteEvent | None":
         from litellm.responses.streaming_iterator import partial_responses_incomplete_event_on_disconnect
