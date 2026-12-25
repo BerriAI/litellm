@@ -111,8 +111,11 @@ def _named_assets(
     )
 
 
+_NOT_INSIDE_A_LONGER_NAME: Final = r"(?<!(?<!\\)[\w./-]){name}(?!\w|[.-]\w)"
+
+
 def _json_text(value: str) -> str:
-    return json.dumps(value)[1:-1]
+    return json.dumps(value, ensure_ascii=False)[1:-1]
 
 
 def _named_questions(
@@ -128,13 +131,21 @@ def _named_questions(
     if not new_name_of:
         return request.questions
     caller_names: Final = sorted(map(_json_text, request.assets), key=len, reverse=True)
-    names: Final = re.compile("|".join((*map(re.escape, caller_names), *(rf"{name}(?!\d)" for name in new_name_of))))
+    names: Final = re.compile(
+        "|".join(
+            (
+                *map(re.escape, caller_names),
+                *(_NOT_INSIDE_A_LONGER_NAME.format(name=re.escape(name)) for name in new_name_of),
+            )
+        )
+    )
     return tuple(
         replace(
             question,
             instructions=json.loads(
                 names.sub(
-                    lambda match: new_name_of.get(match[0], match[0]), json.dumps(question.instructions, default=str)
+                    lambda match: new_name_of.get(match[0], match[0]),
+                    json.dumps(question.instructions, default=str, ensure_ascii=False),
                 )
             ),
         )

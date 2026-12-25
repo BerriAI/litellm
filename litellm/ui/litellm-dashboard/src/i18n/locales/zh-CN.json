@@ -376,6 +376,7 @@
     "changes": {
       "differences": "变更内容",
       "previous": "变更前",
+      "noValue": "无值",
       "notSet": "未设置",
       "proposedValue": "提案值",
       "destination": "目标地址",
@@ -391,6 +392,14 @@
       "loading": "加载中…",
       "emptyQueue": "这里没有变更。",
       "emptyHistory": "此智能体没有已保存的版本。",
+      "emptyHint": "提议的变更会显示在这里。",
+      "emptyHistoryHint": "此智能体的已保存版本会显示在这里。",
+      "columns": {
+        "change": "变更",
+        "state": "状态",
+        "by": "提交人",
+        "date": "日期"
+      },
       "deletedAgent": "已删除的智能体",
       "version": "版本 {{version}}",
       "author": "{{author}}，{{time}}",
@@ -499,7 +508,8 @@
         "skills": "技能",
         "options": "其他模型设置",
         "headers": "要发送的请求头",
-        "forward": "要转发的请求头"
+        "forward": "要转发的请求头",
+        "temperature": "温度"
       },
       "submit": "提交审核",
       "propose": "提议修改",
@@ -20353,8 +20363,8 @@
       "cacheWriteCost": "缓存写入成本（每百万 Token）",
       "cacheWriteCostHint": "留空时使用输入成本，未设置缓存写入费率时，后端回退到 input_cost_per_token。",
       "cacheWriteCost1h": "缓存写入成本（1 小时，每百万 Token）",
-      "cacheWriteCost1hHint": "TTL 为 1 小时的提示词缓存写入费率，即 Anthropic 的 cache_control ttl 1h。留空时，已知模型使用定价表中的 1 小时费率，否则使用缓存写入成本。",
-      "cacheWriteCost1hPlaceholder": "默认使用定价表中的 1 小时费率，否则使用缓存写入成本",
+      "cacheWriteCost1hHint": "TTL 为 1 小时的提示词缓存写入费率，即 Anthropic 的 cache_control ttl 1h。留空时，已知模型使用定价表中的 1 小时费率，否则取输入成本的两倍与缓存写入成本的 1.6 倍中较高的一个，缓存写入成本为 0 时则为 0。",
+      "cacheWriteCost1hPlaceholder": "默认使用定价表中的 1 小时费率，否则根据输入成本和缓存写入成本计算",
       "costPerSecond": "每秒成本",
       "useInPassThrough": "用于透传路由",
       "useInPassThroughHint": "允许在透传路由中使用这些凭据。<docs>了解更多</docs>",
@@ -21521,8 +21531,8 @@
       },
       "cacheWriteCost1h": {
         "label": "缓存写入成本（1 小时，每百万 Token）",
-        "placeholder": "默认使用定价表中的 1 小时费率，否则使用缓存写入成本",
-        "description": "TTL 为 1 小时的提示词缓存写入单价。保存时留空，已知模型使用成本表中的 1 小时单价，其他模型使用缓存写入成本。"
+        "placeholder": "默认使用定价表中的 1 小时费率，否则根据输入成本和缓存写入成本计算",
+        "description": "TTL 为 1 小时的提示词缓存写入单价。保存时留空，已知模型使用成本表中的 1 小时单价，其他模型取输入成本的两倍与缓存写入成本的 1.6 倍中较高的一个，缓存写入成本为 0 时则为 0。"
       },
       "apiBase": {
         "label": "API 基础地址",

@@ -92,6 +92,49 @@ def test_a_reviewer_approves_a_plain_submission_they_were_shown(
     assert "zq-" not in str(waiting) + str(decided)
 
 
+def _other_row(scenario: Scenario, server_id: str, name: str, approval_status: str | None) -> None:
+    """A row of the server table written as the gateway would not: a sign-in draft left behind, or an empty id."""
+    write_rows(
+        'INSERT INTO "LiteLLM_MCPServerTable" (server_id, server_name, alias, transport, url, approval_status) '
+        "VALUES (%s, %s, %s, 'http', %s, %s)",
+        (server_id, name, name, URL, approval_status),
+    )
+    scenario.cleanups.callback(
+        write_rows, 'DELETE FROM "LiteLLM_MCPServerTable" WHERE server_id = %s AND server_name = %s', (server_id, name)
+    )
+
+
+def test_a_sign_in_draft_left_with_the_same_name_does_not_stop_a_reviewer(
+    scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _submitted(first, scenario)
+    (row,) = stored_rows(server_id)
+    _other_row(scenario, f"draft-{uuid.uuid4().hex}", str(row["server_name"]), "draft")
+    reviewer: Final = holder(scenario, READ, DECIDE)
+
+    waiting: Final = _listed(second, reviewer, server_id)
+    status, decided = _decide(second, reviewer, server_id, "approve", waiting["updated_at"])
+
+    assert status == 200, decided
+    assert _state(server_id) == "active"
+
+
+def test_a_saved_server_with_an_empty_id_does_not_stop_a_reviewer(
+    scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _submitted(first, scenario)
+    _other_row(scenario, "", f"unnamed_{uuid.uuid4().hex[:12]}", "rejected")
+    reviewer: Final = holder(scenario, READ, DECIDE)
+
+    waiting: Final = _listed(second, reviewer, server_id)
+    status, decided = _decide(second, reviewer, server_id, "approve", waiting["updated_at"])
+
+    assert status == 200, decided
+    assert _state(server_id) == "active"
+
+
 @pytest.mark.parametrize(
     "fields",
     [{"static_headers": {"X-Station": "zq-header"}}, {"url": "https://example.com/mcp?key=zq-query"}],

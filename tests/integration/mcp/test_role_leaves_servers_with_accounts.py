@@ -1,5 +1,6 @@
 """A server with accounts stays a proxy admin's: no role changes its connection, shares its tools, deletes or
-approves it."""
+approves it, and none
+adds a server with accounts."""
 
 import json
 import os
@@ -26,6 +27,7 @@ from integration._support.mcp_roles import (
 )
 from integration._support.process import OwnedState, owned_proxy
 
+CREATE: Final = "mcp.server.create"
 CONNECTION: Final = "mcp.server.connection.update"
 LIMITS: Final = "mcp.server.limits.update"
 DELETE: Final = "mcp.server.delete"
@@ -35,6 +37,15 @@ CHANGED_MEANWHILE: Final = "This server changed while you were editing it. Reloa
 CHANGED_SUBMISSION: Final = "This submission was changed or decided already. Reload it and try again."
 STATIC: Final = {"id": "build", "auth_type": "bearer_token"}
 MACHINE: Final = {"id": "robot", "auth_type": "oauth2", "oauth2_flow": "client_credentials", "client_id": "stub"}
+ADMINS_SET_ACCOUNTS: Final = {"detail": {"error": "Only a proxy admin can set additional_auth."}}
+ADMINS_CHANGE_ACCOUNTS: Final = {
+    "detail": {"error": "Only a proxy admin can change additional_auth. No role includes it."}
+}
+SENT_SETS: Final = {
+    "static": [{**STATIC, "authentication_token": "stub"}],
+    "machine": [{**MACHINE, "client_secret": "stub", "token_url": "https://example.com/token"}],
+    "emptied": [],
+}
 WAITING_FOR_A_SERVER_ROW: Final = """
 SELECT pid FROM pg_stat_activity
 WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%%LiteLLM_MCPServerTable%%'
@@ -270,3 +281,53 @@ def test_a_role_adds_no_tool_of_a_config_server_with_accounts(
 
     assert refused == (403, _closed("with-account"))
     assert allowed == (201, None)
+
+
+def _new_server() -> dict[str, object]:
+    name: Final = f"adds_{uuid.uuid4().hex[:12]}"
+    return {"server_name": name, "alias": name, "url": "https://example.com/mcp", "transport": "http"}
+
+
+def _remove_named(proxy: Gateway, scenario: Scenario, name: object) -> list[str]:
+    rows: Final = read_rows('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_name = %s', (name,))
+    server_ids: Final = [str(row["server_id"]) for row in rows]
+    for server_id in server_ids:
+        scenario.cleanups.callback(proxy.request, "DELETE", f"/v1/mcp/server/{server_id}")
+    return server_ids
+
+
+@pytest.mark.parametrize("sent", SENT_SETS)
+def test_a_role_adds_a_server_only_without_accounts(
+    sent: str, scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+) -> None:
+    first, _ = two_proxies
+    key: Final = holder(scenario, CREATE, CONNECTION)
+    body: Final = _new_server()
+
+    refused: Final = first.request("POST", "/v1/mcp/server", {**body, "additional_auth": SENT_SETS[sent]}, key=key)
+    saved: Final = _remove_named(first, scenario, body["server_name"])
+    added: Final = first.request("POST", "/v1/mcp/server", body, key=key)
+    (server_id,) = _remove_named(first, scenario, body["server_name"])
+    edited: Final = first.request(
+        "PUT", "/v1/mcp/server", {"server_id": server_id, "additional_auth": SENT_SETS[sent]}, key=key
+    )
+
+    assert (refused.status_code, refused.json()) == (403, ADMINS_SET_ACCOUNTS), refused.text
+    assert saved == []
+    assert added.status_code == 201, added.text
+    assert (edited.status_code, edited.json()) == (403, ADMINS_CHANGE_ACCOUNTS), edited.text
+
+
+@pytest.mark.parametrize("path", ("/v1/mcp/server/import", "/mcp-rest/test/connection", "/mcp-rest/test/tools/list"))
+def test_a_role_sends_no_accounts_to_an_import_or_a_test(
+    path: str, scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+) -> None:
+    first, _ = two_proxies
+    server: Final = {**_new_server(), "additional_auth": SENT_SETS["static"]}
+    body: Final = {"mcpServers": {server["server_name"]: server}} if path.endswith("import") else server
+
+    refused: Final = first.request("POST", path, body, key=holder(scenario, CREATE))
+
+    assert refused.status_code == 400, refused.text
+    assert "POST or PUT /v1/mcp/server" in refused.text
+    assert _remove_named(first, scenario, server["server_name"]) == []

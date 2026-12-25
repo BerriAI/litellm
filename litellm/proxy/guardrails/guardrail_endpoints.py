@@ -458,11 +458,6 @@ async def _let_in_by_role(request: Request) -> bool:
 _LetInByRole: TypeAlias = Annotated[bool, Depends(_let_in_by_role)]
 
 
-async def _asks_usable_only(request: Request) -> bool:
-    """Read from the request, as a declared parameter would change the public API schema."""
-    return request.query_params.get("usable_only") == "true"
-
-
 def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) -> GuardrailInfoResponse:
     seen: Final = guardrail_for_role(_as_str_object_mapping(guardrail))
     return GuardrailInfoResponse(**seen, guardrail_definition_location=location)
@@ -477,7 +472,9 @@ def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) ->
 async def list_guardrails_v2(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     let_in_by_role: _LetInByRole = False,
-    usable_only: Annotated[bool, Depends(_asks_usable_only)] = False,
+    usable_only: Annotated[
+        bool, Query(description="List only the guardrails that run for you, leaving out those you can only read")
+    ] = False,
 ):
     """
     List the guardrails that are available in the database using GuardrailRegistry

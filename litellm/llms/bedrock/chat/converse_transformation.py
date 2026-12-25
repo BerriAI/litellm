@@ -1584,9 +1584,6 @@ class AmazonConverseConfig(BaseConfig):
     def get_supported_video_types(self) -> list[str]:
         return ["mp4", "mov", "mkv", "webm", "flv", "mpeg", "mpg", "wmv", "3gp"]
 
-    def get_all_supported_content_types(self) -> list[str]:
-        return self.get_supported_image_types() + self.get_supported_document_types() + self.get_supported_video_types()
-
     def is_computer_use_tool_used(self, tools: list[OpenAIChatCompletionToolParam] | None, model: str) -> bool:
         """Check if computer use tools are being used in the request."""
         if tools is None:
