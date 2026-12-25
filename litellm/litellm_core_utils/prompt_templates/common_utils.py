@@ -13,6 +13,7 @@ from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 
 from pydantic import TypeAdapter
+from rpds import HashTrieMap, HashTrieSet
 
 from litellm.constants import GEMINI_FILE_INSPECTION_KEYS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
@@ -1061,7 +1062,6 @@ def _estimate_json_bytes(obj: object) -> int:
     return total
 
 
-_DefsScope: TypeAlias = tuple[Mapping[str, object], ...]
 _DEFS_KEYS: Final = ("$defs", "definitions")
 _NON_BODY_KEYS: Final = frozenset({"$defs", "definitions", "components"})
 
@@ -1081,13 +1081,24 @@ def _local_defs(node: Mapping[str, object]) -> Mapping[str, object]:
     return dict(chain.from_iterable(_mapping_or_empty(node.get(key)).items() for key in _DEFS_KEYS))
 
 
+@dataclass(frozen=True, slots=True)
+class _DefsScope:
+    root: Mapping[str, object]
+    nested: "HashTrieMap[str, Mapping[str, object]]"
+
+
 def _scope_with_local_defs(scope: _DefsScope, local_defs: Mapping[str, object]) -> _DefsScope:
-    return (local_defs, *scope) if local_defs else scope
+    if not local_defs:
+        return scope
+    return _DefsScope(scope.root, scope.nested.update({name: local_defs for name in local_defs}))
 
 
 def _resolve_in_scope(scope: _DefsScope, ref: str) -> tuple[str, object] | None:
     name: Final = ref.split("/")[-1]
-    return next(((ref, defs[ref]) if ref in defs else (name, defs[name]) for defs in scope if name in defs), None)
+    defs: Final = scope.nested.get(name, scope.root if name in scope.root else None)
+    if defs is None:
+        return None
+    return (ref, defs[ref]) if ref in defs else (name, defs[name])
 
 
 class DefsRefTargetNotASchemaError(AttributeError):
@@ -1165,8 +1176,8 @@ def unpack_defs(
     ``description``, say) over the inlined target's and adds a sibling
     ``required`` to the target's, since both apply to the value.
 
-    ``keeps_ref`` names the refs to leave as they are, given the definition
-    layers in scope, nearest first, for a provider that resolves those itself.
+    ``keeps_ref`` names the refs to leave as they are, given the definitions
+    in scope, for a provider that resolves those itself.
     """
 
     import copy
@@ -1175,12 +1186,12 @@ def unpack_defs(
     # Combine the defs handed down by the caller with defs/definitions found on
     # the current node.  Local keys shadow parent keys to match JSON-schema
     # scoping rules.
-    root_defs: Final[_DefsScope] = ({**defs, **_local_defs(schema)},)
+    root_defs: Final = _DefsScope({**defs, **_local_defs(schema)}, HashTrieMap())
 
     # Use iterative approach with queue to avoid recursion
     # Each item in queue is (node, parent_container, key/index, active_defs, ref_chain)
-    queue: Final[deque[tuple[object, dict | list | None, str | int | None, _DefsScope, set[str]]]] = deque(
-        [(schema, None, None, root_defs, set())]
+    queue: Final[deque[tuple[object, dict | list | None, str | int | None, _DefsScope, HashTrieSet[str]]]] = deque(
+        [(schema, None, None, root_defs, HashTrieSet())]
     )
     inlined_bytes = 0
 
@@ -1240,8 +1251,7 @@ def unpack_defs(
                     resolved = schema
 
                 # Add to ref chain to track circular references
-                new_ref_chain = ref_chain.copy()
-                new_ref_chain.add(ref_key)
+                new_ref_chain = ref_chain.insert(ref_key)
 
                 # Add resolved node to queue for further processing
                 queue.append((resolved, parent, key, child_defs, new_ref_chain))
@@ -1281,7 +1291,7 @@ def _legacy_blocks_are_well_formed(schema: Mapping[str, object]) -> bool:
     return (
         isinstance(schema.get("definitions") or {}, dict)
         and isinstance(components, dict)
-        and isinstance(_mapping_or_empty(components).get("schemas") or {}, dict)
+        and isinstance(_mapping_or_empty(schema.get("components")).get("schemas") or {}, dict)
     )
 
 
@@ -1381,7 +1391,7 @@ def inline_refs_outside_root_defs(
         {**root_defs, **(_legacy_defs(schema) or {})},
         max_inlined_bytes=max_inlined_bytes,
         keeps_ref=lambda ref, scope: (
-            ref_points_into_defs(ref, root_defs) and not any(ref_points_into_defs(ref, layer) for layer in scope[:-1])
+            ref_points_into_defs(ref, root_defs) and not ref_points_into_defs(ref, scope.nested)
         ),
     )
     inlined: Final = document["body"]

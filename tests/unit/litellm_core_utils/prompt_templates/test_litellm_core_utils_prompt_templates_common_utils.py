@@ -2,6 +2,7 @@ import contextlib
 import copy
 import importlib
 import json
+import time
 import tracemalloc
 import warnings
 from collections.abc import Callable
@@ -1537,6 +1538,54 @@ def test_defs_unpacked_counts_the_annotations_next_to_a_ref_against_the_inlining
     }
     with pytest.raises(ValueError, match="byte budget"):
         defs_unpacked(schema, keep_ref_siblings=True)
+
+
+_LINK_DEFS: Final = {"plain": None, "with-own-defs": {"Local": {"type": "string"}}}
+
+
+def _link(ref: str | None, own_defs: dict[str, object] | None) -> dict[str, object]:
+    return {
+        **({"$ref": ref} if ref is not None else {"type": "string"}),
+        **({"$defs": own_defs} if own_defs is not None else {}),
+    }
+
+
+def _defs_unpacked_cpu_seconds(schema: dict[str, object]) -> float:
+    return min(_one_defs_unpacked_cpu_seconds(schema) for _ in range(3))
+
+
+def _one_defs_unpacked_cpu_seconds(schema: dict[str, object]) -> float:
+    started: Final = time.process_time()
+    defs_unpacked(schema)
+    return time.process_time() - started
+
+
+@pytest.mark.parametrize("own_defs", list(_LINK_DEFS.values()), ids=list(_LINK_DEFS))
+def test_defs_unpacked_spends_about_as_long_on_a_long_ref_chain_as_on_as_many_separate_refs(
+    own_defs: dict[str, object] | None,
+) -> None:
+    links: Final = 15_000
+    chained: Final = {
+        "type": "object",
+        "properties": {"x": {"$ref": "#/$defs/T0"}},
+        "$defs": {
+            **{f"T{i}": _link(f"#/$defs/T{i + 1}", own_defs) for i in range(links)},
+            f"T{links}": _link(None, own_defs),
+        },
+    }
+    fanned_out: Final = {
+        "type": "object",
+        "properties": {f"p{i}": {"$ref": "#/$defs/S"} for i in range(links)},
+        "$defs": {"S": _link(None, own_defs)},
+    }
+
+    assert defs_unpacked(chained)["properties"] == {"x": _link(None, own_defs)}
+    chain_seconds: Final = _defs_unpacked_cpu_seconds(chained)
+    fan_out_seconds: Final = _defs_unpacked_cpu_seconds(fanned_out)
+    assert chain_seconds < 4 * fan_out_seconds, (
+        f"inlining a {links}-link ref chain took {chain_seconds:.2f}s of CPU, "
+        f"while inlining {links} separate refs took {fan_out_seconds:.2f}s"
+    )
 
 
 
