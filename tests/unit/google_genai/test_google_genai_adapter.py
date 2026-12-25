@@ -1517,40 +1517,84 @@ def test_tools_transformation_reads_function_declarations_in_either_case(declara
     assert completion_request["tools"][0]["function"]["parameters"] == schema
 
 
+_WEATHER_TOOL: Final = {
+    "function_declarations": [
+        {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}
+    ]
+}
+
+
 @pytest.mark.parametrize(
-    "unreadable_tool",
+    "skipped_tool",
     [
         {"function_declarations": None, "google_search": {}},
         {"functionDeclarations": None},
-        {"function_declarations": "get_weather"},
-        {"functionDeclarations": ["get_weather"]},
+        {"google_search": {}},
         "get_weather",
         None,
     ],
 )
-def test_tools_transformation_skips_a_tool_list_it_cannot_read_instead_of_raising(unreadable_tool: object):
-    schema: Final = {"type": "object", "properties": {"city": {"type": "string"}}}
-    tools: Final = [unreadable_tool, {"function_declarations": [{"name": "get_weather", "parameters": schema}]}]
-
+def test_tools_transformation_skips_a_tool_with_no_function_declarations(skipped_tool: object):
     completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
-        model="gpt-4.1", contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]}, tools=tools
+        model="gpt-4.1",
+        contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+        tools=[skipped_tool, _WEATHER_TOOL],
     )
 
     assert [tool["function"]["name"] for tool in completion_request["tools"]] == ["get_weather"]
 
 
+@pytest.mark.parametrize(
+    "malformed_tool",
+    [
+        {"function_declarations": "get_weather"},
+        {"functionDeclarations": ["get_weather"]},
+        {"function_declarations": [{"name": 7}]},
+        {"function_declarations": {"name": "get_weather"}},
+    ],
+)
+def test_tools_transformation_answers_400_for_function_declarations_google_rejects(malformed_tool: object):
+    with pytest.raises(litellm.BadRequestError, match=r"tools\[\]\.functionDeclarations"):
+        GoogleGenAIAdapter().translate_generate_content_to_completion(
+            model="gpt-4.1",
+            contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+            tools=[malformed_tool, _WEATHER_TOOL],
+        )
+
+
 @pytest.mark.parametrize("config_key", ["functionCallingConfig", "function_calling_config"])
-@pytest.mark.parametrize(("mode", "expected_choice"), [("NONE", "none"), ("ANY", "required"), (["ANY"], "auto")])
+@pytest.mark.parametrize(
+    ("calling_config", "expected_choice"),
+    [({"mode": "NONE"}, "none"), ({"mode": "ANY"}, "required"), ({"mode": 2}, "auto"), (None, "auto")],
+)
 def test_tool_config_reads_function_calling_config_in_either_case(
-    config_key: str, mode: object, expected_choice: str
+    config_key: str, calling_config: object, expected_choice: str
 ):
     completion_request: Final = GoogleGenAIAdapter().translate_generate_content_to_completion(
         model="gpt-4.1",
         contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]},
-        tool_config={config_key: {"mode": mode}},
+        tool_config={config_key: calling_config},
     )
 
     assert completion_request["tool_choice"] == expected_choice
+
+
+@pytest.mark.parametrize(
+    "tool_config",
+    [
+        {"function_calling_config": {"mode": ["ANY"]}},
+        {"functionCallingConfig": {"mode": {"value": "ANY"}}},
+        {"function_calling_config": "NONE"},
+        "auto",
+    ],
+)
+def test_tool_config_answers_400_for_a_function_calling_config_google_rejects(tool_config: object):
+    with pytest.raises(litellm.BadRequestError, match=r"toolConfig"):
+        GoogleGenAIAdapter().translate_generate_content_to_completion(
+            model="gpt-4.1",
+            contents={"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+            tool_config=tool_config,
+        )
 
 
 def test_tools_transformation_prefers_parameters_json_schema_over_parameters():

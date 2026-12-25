@@ -1,9 +1,10 @@
 import json
 import re
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType, TracebackType
-from typing import Annotated, Final, TypeAlias, TypeVar, cast
+from typing import Annotated, Final, NoReturn, TypeAlias, TypeVar, cast
 
 from pydantic import (
     AllowInfNan,
@@ -173,11 +174,42 @@ def _first_present(config: Mapping[str, object], keys: Sequence[str]) -> object 
     return next((config[key] for key in keys if config.get(key) is not None), None)
 
 
-def _function_declarations(tool: object) -> Sequence[_GenAIFunctionDeclaration]:
+@dataclass(frozen=True, slots=True)
+class _InvalidGenAIField:
+    field: str
+
+
+def _raise_invalid_field(invalid: _InvalidGenAIField, model: str, llm_provider: str | None) -> NoReturn:
+    raise BadRequestError(
+        message=f"generateContent {invalid.field} is not valid", model=model, llm_provider=llm_provider
+    )
+
+
+def _function_declarations(tool: object) -> Sequence[_GenAIFunctionDeclaration] | _InvalidGenAIField:
     fields: Final = as_str_mapping(tool)
     if fields is None:
         return ()
-    return _validated(_GENAI_FUNCTION_DECLARATIONS, _first_present(fields, _FUNCTION_DECLARATIONS_KEYS)) or ()
+    declarations: Final = _first_present(fields, _FUNCTION_DECLARATIONS_KEYS)
+    if declarations is None:
+        return ()
+    validated: Final = _validated(_GENAI_FUNCTION_DECLARATIONS, declarations)
+    return _InvalidGenAIField("tools[].functionDeclarations") if validated is None else validated
+
+
+def _tool_choice(tool_config: object) -> ChatCompletionToolChoiceValues | _InvalidGenAIField:
+    fields: Final = as_str_mapping(tool_config)
+    if fields is None:
+        return _InvalidGenAIField("toolConfig")
+    calling_config: Final = _first_present(fields, _FUNCTION_CALLING_CONFIG_KEYS)
+    if calling_config is None:
+        return "auto"
+    calling_fields: Final = as_str_mapping(calling_config)
+    if calling_fields is None:
+        return _InvalidGenAIField("toolConfig.functionCallingConfig")
+    mode: Final = calling_fields.get("mode")
+    if isinstance(mode, (list, dict)):
+        return _InvalidGenAIField("toolConfig.functionCallingConfig.mode")
+    return _TOOL_CHOICE_BY_MODE.get(mode, "auto") if isinstance(mode, str) else "auto"
 
 
 GOOGLE_GENAI_CONFIG_FIELDS: Final = ("config", "generationConfig", "generation_config")
@@ -694,15 +726,20 @@ class GoogleGenAIAdapter:
             if isinstance(tools, list) and len(tools) > 0:
                 # Tools are in Google GenAI format, transform them
                 openai_tools: Final = self._transform_google_genai_tools_to_openai(tools)
+                if isinstance(openai_tools, _InvalidGenAIField):
+                    _raise_invalid_field(
+                        openai_tools, model, litellm_params.custom_llm_provider if litellm_params else None
+                    )
 
                 if openai_tools:
                     completion_request["tools"] = openai_tools
 
         # Handle tool_config (tool choice)
         if tool_config:
-            tool_choice: Final = self._transform_google_genai_tool_config_to_openai(tool_config)
-            if tool_choice:
-                completion_request["tool_choice"] = tool_choice
+            tool_choice: Final = _tool_choice(tool_config)
+            if isinstance(tool_choice, _InvalidGenAIField):
+                _raise_invalid_field(tool_choice, model, litellm_params.custom_llm_provider if litellm_params else None)
+            completion_request["tool_choice"] = tool_choice
 
         #########################################################
         # forward any litellm specific params
@@ -750,12 +787,14 @@ class GoogleGenAIAdapter:
     def _transform_google_genai_tools_to_openai(
         self,
         tools: Sequence[object],
-    ) -> list[ChatCompletionToolParam]:
+    ) -> list[ChatCompletionToolParam] | _InvalidGenAIField:
         """Transform Google GenAI tools to OpenAI tools format"""
         openai_tools: Final = list[_JsonDict]()
 
         for tool in tools:
-            for func_decl in _function_declarations(tool):
+            if isinstance(declarations := _function_declarations(tool), _InvalidGenAIField):
+                return declarations
+            for func_decl in declarations:
                 function_chunk: _JsonDict = {"name": func_decl.get("name", "")}
 
                 if "description" in func_decl:
@@ -775,13 +814,9 @@ class GoogleGenAIAdapter:
     def _transform_google_genai_tool_config_to_openai(
         self,
         tool_config: object,
-    ) -> ChatCompletionToolChoiceValues | None:
+    ) -> ChatCompletionToolChoiceValues | _InvalidGenAIField:
         """Transform Google GenAI tool_config to OpenAI tool_choice"""
-        calling_config: Final = as_str_mapping(
-            _first_present(as_str_mapping(tool_config) or _EMPTY_STR_MAPPING, _FUNCTION_CALLING_CONFIG_KEYS)
-        )
-        mode: Final = calling_config.get("mode") if calling_config is not None else None
-        return _TOOL_CHOICE_BY_MODE.get(mode, "auto") if isinstance(mode, str) else "auto"
+        return _tool_choice(tool_config)
 
     def _transform_contents_to_messages(
         self,
