@@ -3,8 +3,12 @@ from typing import Final
 
 import httpx
 import pytest
+import respx
+from requests_mock import Mocker
 
+import litellm
 from litellm.llms.azure_ai.agents.transformation import AzureAIAgentsConfig
+from litellm.models.credentials import CredentialItem
 
 MESSAGES: Final = [
     {"role": "system", "content": "be brief"},
@@ -335,8 +339,6 @@ def test_azure_ai_agents_handler_url_builders():
     assert status_url == f"{api_base}/threads/{thread_id}/runs/{run_id}?api-version={api_version}"
 
 
-
-
 def test_azure_ai_agents_provider_detection():
     """
     Test that the azure_ai provider is correctly detected from model name.
@@ -536,3 +538,96 @@ def test_azure_ai_get_azure_ai_route():
     assert AzureFoundryModelInfo.get_azure_ai_route("gpt-4") == "default"
     assert AzureFoundryModelInfo.get_azure_ai_route("claude-3-sonnet") == "default"
     assert AzureFoundryModelInfo.get_azure_ai_route("azure_ai/gpt-4o") == "default"
+
+
+_PROJECT_BASE: Final = "https://example-resource.services.ai.azure.com/api/projects/example"
+_AGENT_TENANT: Final = "0f6d2c3b-8a41-4d7e-9b52-1c3e5a7f9d24"
+_RESPONSE: Final = {
+    "id": "resp_1",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "triage",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "done", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+}
+
+
+def _foundry_reply(request: httpx.Request) -> httpx.Response:
+    """A named agent answers on the Responses API, a classic assistant on threads and runs."""
+    path: Final = request.url.path
+    if path.endswith("/openai/v1/responses"):
+        return httpx.Response(200, json=_RESPONSE)
+    if path.endswith("/runs/run_1"):
+        return httpx.Response(200, json={"id": "run_1", "status": "completed"})
+    if path.endswith("/runs"):
+        return httpx.Response(200, json={"id": "run_1"})
+    if path.endswith("/messages") and request.method == "GET":
+        content: Final = [{"type": "text", "text": {"value": "done", "annotations": []}}]
+        return httpx.Response(200, json={"data": [{"role": "assistant", "content": content}]})
+    return httpx.Response(200, json={"id": "thread_1"})
+
+
+@pytest.mark.parametrize("model", ("azure_ai/agents/triage", "azure_ai/agents/asst_triage"))
+@pytest.mark.parametrize(
+    ("holds", "server_key", "expected"),
+    (
+        ("entra", "server-key", "Bearer sp-token"),
+        ("credential", "server-key", "Bearer sp-token"),
+        ("entra_and_key", "server-key", "Bearer own-key"),
+        ("credential_and_key", "server-key", "Bearer own-key"),
+        ("nothing", "server-key", "Bearer server-key"),
+        ("part_of_entra", "server-key", "Bearer server-key"),
+        ("entra", None, "Bearer sp-token"),
+    ),
+)
+def test_agent_uses_the_key_it_was_given_before_the_server_key(
+    model: str,
+    holds: str,
+    server_key: str | None,
+    expected: str,
+    respx_mock: respx.MockRouter,
+    requests_mock: Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("AZURE_AI_API_KEY", "AZURE_AD_TOKEN", "AZURE_AUTHORITY_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    if server_key:
+        monkeypatch.setenv("AZURE_AI_API_KEY", server_key)
+    authority: Final = f"https://login.microsoftonline.com/{_AGENT_TENANT}"
+    requests_mock.get(
+        f"{authority}/v2.0/.well-known/openid-configuration",
+        json={
+            "token_endpoint": f"{authority}/oauth2/v2.0/token",
+            "authorization_endpoint": f"{authority}/oauth2/v2.0/authorize",
+            "issuer": f"{authority}/v2.0",
+        },
+    )
+    requests_mock.post(
+        f"{authority}/oauth2/v2.0/token",
+        json={"access_token": "sp-token", "expires_in": 3600, "token_type": "Bearer"},
+    )
+    route: Final = respx_mock.route(host="example-resource.services.ai.azure.com").mock(side_effect=_foundry_reply)
+    entra: Final = {"tenant_id": _AGENT_TENANT, "client_id": f"{model}-{holds}-{server_key}", "client_secret": "secret"}
+    saved: Final = CredentialItem(credential_name="saved", credential_values=entra, credential_info={})
+    monkeypatch.setattr(litellm, "credential_list", [saved])
+    params: Final = {
+        "entra": entra,
+        "entra_and_key": {**entra, "api_key": "own-key"},
+        "credential": {"litellm_credential_name": "saved"},
+        "credential_and_key": {"litellm_credential_name": "saved", "api_key": "own-key"},
+        "part_of_entra": {"tenant_id": _AGENT_TENANT},
+        "nothing": {},
+    }[holds]
+
+    litellm.completion(model=model, api_base=_PROJECT_BASE, messages=[{"role": "user", "content": "hello"}], **params)
+
+    assert {call.request.headers.get("Authorization") for call in route.calls} == {expected}
