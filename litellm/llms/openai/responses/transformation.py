@@ -111,6 +111,18 @@ def _nested_error_object(
     return _ERROR_BODY.validate_python(nested) if isinstance(nested, dict) else None
 
 
+def _unsupported_format_detail(error: Mapping[str, object]) -> str | None:
+    message: Final = error.get("message")
+    if error.get("type") != "ModelError" or not isinstance(message, str):
+        return None
+    if not (message.startswith("Model ") and message.endswith(" is not supported for format openai")):
+        return None
+    return (
+        f"ModelError: {message}. This deployment rejected the Responses API format. "
+        "For a Chat Completions deployment, set use_chat_completions_api: true."
+    )
+
+
 _NO_TOOL_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
 _MODEL_FAMILIES_REJECTING_TOP_LEVEL_SCHEMA_COMBINATORS: Final = ("gpt-4", "gpt-3.5", "chatgpt-4o", "o1", "o3", "o4")
 _PROVIDERS_WITH_OPENAI_SCHEMA_VALIDATOR: Final = frozenset({LlmProviders.AZURE, LlmProviders.OPENAI})
@@ -1523,6 +1535,17 @@ class OpenAIResponsesAPIConfig(BaseResponsesAPIConfig):
     ) -> BaseLLMException:
         decoded: Final = _decoded_error_body(error_message)
         nested: Final = _nested_error_object(decoded)
+        # Some chat-only deployments return 401 for an unsupported Responses format.
+        # Treating that as bad credentials would cool down working chat requests too.
+        if status_code == 401 and self.custom_llm_provider == LlmProviders.OPENAI and nested is not None:
+            detail: Final = _unsupported_format_detail(nested)
+            if detail is not None:
+                raise self.error_exception_class(
+                    status_code=400,
+                    message=detail,
+                    headers=headers,
+                    body={**nested, "message": detail},
+                )
         exception_class: Final = (
             RelayOnlyBodyLLMException if decoded is not None and nested is None else self.error_exception_class
         )
