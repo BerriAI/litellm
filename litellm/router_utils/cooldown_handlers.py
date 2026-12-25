@@ -122,18 +122,29 @@ _CALLER_FIELDS_BY_PROVIDER: Final[Mapping[str, tuple[_CallerField, ...]]] = Mapp
         "text-completion-openai": _OPENAI_FIELDS,
     }
 )
-_PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(
+_OPENAI_CREDENTIAL_HEADERS: Final = frozenset({"authorization", "openai-organization", "openai-project"})
+_AZURE_CREDENTIAL_HEADERS: Final = frozenset({"authorization", "api-key", "ocp-apim-subscription-key"})
+_AWS_CREDENTIAL_HEADERS: Final = frozenset({"authorization", "x-amz-security-token"})
+_CREDENTIAL_HEADERS_BY_PROVIDER: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     {
-        "authorization",
-        "api-key",
-        "x-api-key",
-        "x-goog-api-key",
-        "ocp-apim-subscription-key",
-        "openai-organization",
-        "openai-project",
-        "chatgpt-account-id",
+        "openai": _OPENAI_CREDENTIAL_HEADERS,
+        "text-completion-openai": _OPENAI_CREDENTIAL_HEADERS,
+        "azure": _AZURE_CREDENTIAL_HEADERS,
+        "azure_text": _AZURE_CREDENTIAL_HEADERS,
+        "azure_ai": _AZURE_CREDENTIAL_HEADERS,
+        "anthropic": frozenset({"authorization", "x-api-key"}),
+        "gemini": frozenset({"authorization", "x-goog-api-key"}),
+        "chatgpt": frozenset({"authorization", "chatgpt-account-id"}),
+        "bedrock": _AWS_CREDENTIAL_HEADERS,
+        "bedrock_mantle": _AWS_CREDENTIAL_HEADERS | {"openai-project"},
+        "sagemaker": _AWS_CREDENTIAL_HEADERS,
+        "sagemaker_chat": _AWS_CREDENTIAL_HEADERS,
+        "sagemaker_nova": _AWS_CREDENTIAL_HEADERS,
     }
 )
+_DEFAULT_CREDENTIAL_HEADERS: Final = frozenset({"authorization"})
+_PROVIDER_CREDENTIAL_HEADERS: Final = frozenset(itertools.chain.from_iterable(_CREDENTIAL_HEADERS_BY_PROVIDER.values()))
+_API_KEY_HEADERS: Final = ("x-api-key", "api-key", "x-goog-api-key")
 _HEADER_FIELDS: Final = ("extra_headers", "headers")
 _HEADERS_ADAPTER: Final = TypeAdapter(Mapping[object, object])
 _SCOPED_HEADER_ENTRIES_ADAPTER: Final = TypeAdapter(tuple[object, ...])
@@ -1031,23 +1042,45 @@ def is_caller_credential_failure(
     if not sent and not sent_headers:
         return False
     configured_by_precedence: Final = _configured_by_precedence(deployment, router_defaults)
-    configured_headers: Final = _credential_header_mappings(configured_by_precedence)
     return any(
         call_params.get(field.name) != _configured_value(configured_by_precedence, field) for field in sent
-    ) or any(value != _first_header(configured_headers, name) for name, value in sent_headers)
+    ) or not _configured_credential_headers(configured_by_precedence).issuperset(sent_headers)
 
 
 def _caller_credential_headers(call_params: Mapping[str, object], provider: str | None) -> tuple[tuple[str, str], ...]:
+    read_by_provider: Final = _CREDENTIAL_HEADERS_BY_PROVIDER.get(provider or "", _DEFAULT_CREDENTIAL_HEADERS)
     scoped: Final = tuple(
         _credential_headers(entry.get("extra_headers"))
         for entry in _provider_specific_entries(call_params.get("provider_specific_header"))
         if provider is not None and provider in _entry_providers(entry)
     )
-    return tuple(
-        itertools.chain.from_iterable(
-            headers.items() for headers in (*_credential_header_mappings((call_params,)), *scoped)
-        )
+    sent: Final = itertools.chain.from_iterable(
+        headers.items() for headers in (*_credential_header_mappings((call_params,)), *scoped)
     )
+    return tuple(header for header in sent if header[0] in read_by_provider)
+
+
+def _configured_credential_headers(sources: Sequence[Mapping[str, object]]) -> frozenset[tuple[str, str]]:
+    explicit: Final = itertools.chain.from_iterable(headers.items() for headers in _credential_header_mappings(sources))
+    from_params: Final = itertools.chain.from_iterable(map(_credential_params_as_headers, sources))
+    return frozenset(itertools.chain(explicit, from_params))
+
+
+def _credential_params_as_headers(source: Mapping[str, object]) -> tuple[tuple[str, str], ...]:
+    api_key: Final = _non_blank_text(source.get("api_key"))
+    organization: Final = _non_blank_text(source.get("organization"))
+    bearer_tokens: Final = tuple(
+        token for token in (api_key, _non_blank_text(source.get("azure_ad_token"))) if token is not None
+    )
+    return (
+        *(((name, api_key) for name in _API_KEY_HEADERS) if api_key is not None else ()),
+        *(("authorization", f"Bearer {token}") for token in bearer_tokens),
+        *((("openai-organization", organization),) if organization is not None else ()),
+    )
+
+
+def _non_blank_text(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def _provider_specific_entries(value: object) -> tuple[Mapping[str, object], ...]:
@@ -1083,10 +1116,6 @@ def _credential_headers(headers: object) -> Mapping[str, str]:
             and value.strip()
         }
     )
-
-
-def _first_header(mappings: Sequence[Mapping[str, str]], name: str) -> str | None:
-    return next((headers[name] for headers in mappings if name in headers), None)
 
 
 def _blamed(blamed_for: _AnyFailure | _OnlyStatuses, status: int) -> bool:

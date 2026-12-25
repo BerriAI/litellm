@@ -16689,6 +16689,7 @@ _AZURE_DEPLOYMENT: Final = MappingProxyType(
 )
 _OPENAI_DEPLOYMENT: Final = MappingProxyType({"api_key": "configured-key", "organization": "org-configured"})
 _CALLER_BEARER: Final = " ".join(("Bearer", "caller-token"))
+_CONFIGURED_BEARER: Final = " ".join(("Bearer", "configured-key"))
 _CALLER_ORGANIZATION_HEADER: Final = MappingProxyType({"OpenAI-Organization": "org-caller"})
 
 _CallerFailure: TypeAlias = type[litellm.AuthenticationError | litellm.NotFoundError | litellm.RateLimitError]
@@ -16874,6 +16875,12 @@ async def _shared_deployments_cooled_after(
             litellm.AuthenticationError,
             id="gemini_x_goog_api_key_in_extra_headers",
         ),
+        pytest.param(
+            {"model": "openrouter/openai/gpt-6.2-sol", "api_key": "configured-key"},
+            {"extra_headers": {"Authorization": _CALLER_BEARER}},
+            litellm.AuthenticationError,
+            id="authorization_on_a_provider_without_its_own_header_list",
+        ),
     ],
 )
 async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deployment_routable(
@@ -17004,7 +17011,7 @@ async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deploym
             {
                 "provider_specific_header": {
                     "custom_llm_provider": "anthropic",
-                    "extra_headers": {"x-api-key": "caller-key"},
+                    "extra_headers": {**_CALLER_ORGANIZATION_HEADER},
                 }
             },
             litellm.AuthenticationError,
@@ -17017,6 +17024,41 @@ async def test_router_failure_a_caller_field_can_cause_leaves_the_shared_deploym
             litellm.AuthenticationError,
             None,
             id="credential_header_without_a_string_name_or_value",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"x-api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="credential_header_the_provider_does_not_read",
+        ),
+        pytest.param(
+            {"model": "vertex_ai/gemini-4-neon", **_VERTEX_DEPLOYMENT},
+            {"extra_headers": {"x-goog-api-key": "caller-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="credential_header_a_provider_without_its_own_header_list_does_not_read",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"OpenAI-Organization": "org-configured"}},
+            litellm.AuthenticationError,
+            None,
+            id="echoed_deployment_organization_param_as_a_header",
+        ),
+        pytest.param(
+            {"model": "openai/gpt-6.2-sol", **_OPENAI_DEPLOYMENT},
+            {"extra_headers": {"Authorization": _CONFIGURED_BEARER}},
+            litellm.AuthenticationError,
+            None,
+            id="echoed_deployment_api_key_as_a_bearer_header",
+        ),
+        pytest.param(
+            {"model": "anthropic/claude-opus-5-5", "api_key": "configured-key"},
+            {"headers": {"X-Api-Key": "configured-key"}},
+            litellm.AuthenticationError,
+            None,
+            id="echoed_deployment_api_key_as_a_key_header",
         ),
     ],
 )
