@@ -5564,6 +5564,8 @@ class TestModelInfoForceStoreFalse:
             pytest.param(None, id="no-model-info"),
             pytest.param({}, id="empty-model-info"),
             pytest.param({"force_store_false": False}, id="flag-false"),
+            pytest.param({"force_store_false": "false"}, id="flag-string-false"),
+            pytest.param({"force_store_false": 1}, id="flag-int-one"),
         ],
     )
     def test_leaves_store_untouched_when_not_enabled(self, model_info: dict[str, object] | None) -> None:
