@@ -500,20 +500,29 @@ def requester_metadata_for_hooks(data: Mapping[str, object], metadata_variable_n
     caller_metadata: Final = as_str_mapping(data.get("metadata"))
     if metadata_variable_name != "litellm_metadata" or (caller_metadata is None and "metadata" in data):
         return _NO_HOOK_REQUESTER_METADATA
+    if caller_metadata is None:
+        return HookRequesterMetadata(applies=True, for_hooks={}, seeded={}, caller_sent_metadata=False, sent=())
     route_bucket: Final = as_str_mapping(data.get("litellm_metadata")) or {}
     snapshot: Final = dict(as_str_mapping(route_bucket.get("requester_metadata")) or {})
     sent: Final = (
-        (copy.deepcopy(caller_metadata["requester_metadata"]),)
-        if caller_metadata is not None and "requester_metadata" in caller_metadata
-        else ()
+        (copy.deepcopy(caller_metadata["requester_metadata"]),) if "requester_metadata" in caller_metadata else ()
     )
     return HookRequesterMetadata(
         applies=True,
-        for_hooks={"metadata": {**(caller_metadata or {}), "requester_metadata": copy.deepcopy(snapshot)}},
+        for_hooks={"metadata": {**caller_metadata, "requester_metadata": copy.deepcopy(snapshot)}},
         seeded=copy.deepcopy(snapshot),
-        caller_sent_metadata=caller_metadata is not None,
+        caller_sent_metadata=True,
         sent=sent,
     )
+
+
+def _requester_metadata_hooks_left(
+    caller_metadata: Mapping[str, object] | None, before: HookRequesterMetadata
+) -> Mapping[str, object]:
+    if caller_metadata is not None and "requester_metadata" in caller_metadata:
+        return as_str_mapping(caller_metadata["requester_metadata"]) or {}
+    kept_seeded_metadata: Final = caller_metadata is not None and caller_metadata is before.for_hooks.get("metadata")
+    return {} if kept_seeded_metadata else before.seeded
 
 
 def requester_metadata_after_hooks(
@@ -522,7 +531,7 @@ def requester_metadata_after_hooks(
     if not before.applies:
         return _NOTHING_TO_SETTLE
     caller_metadata: Final = as_str_mapping(data.get("metadata"))
-    hooked: Final = (as_str_mapping(caller_metadata.get("requester_metadata")) if caller_metadata else None) or {}
+    hooked: Final = _requester_metadata_hooks_left(caller_metadata, before)
     changed: Final = {
         key: value for key, value in hooked.items() if key not in before.seeded or before.seeded[key] != value
     }
@@ -535,9 +544,10 @@ def requester_metadata_after_hooks(
     )
     if caller_metadata is None:
         return SettledRequesterMetadata(fields=route_fields, removed=())
+    restores_sent: Final = bool(before.sent) and caller_metadata is before.for_hooks.get("metadata")
     provider_metadata: Final = {
         **{key: value for key, value in caller_metadata.items() if key != "requester_metadata"},
-        **({"requester_metadata": before.sent[0]} if before.sent else {}),
+        **({"requester_metadata": before.sent[0]} if restores_sent else {}),
     }
     if not provider_metadata and not before.caller_sent_metadata:
         return SettledRequesterMetadata(fields=route_fields, removed=("metadata",))
