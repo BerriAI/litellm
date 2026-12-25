@@ -20,9 +20,16 @@ from typing import Final
 import psycopg
 import pytest
 from litellm_proxy_extras import migration_data_checks, migration_dry_run, request_log_indexes
-from litellm_proxy_extras.migration_lock import MIGRATION_LOCK_KEY, migration_lock
+from litellm_proxy_extras.migration_lock import (
+    MIGRATION_LOCK_KEY,
+    MIGRATION_SESSION_PREFIX,
+    migration_environment,
+    migration_lock,
+    tagged_environment,
+)
 from litellm_proxy_extras.migration_recovery import (
     recover_completed_migration,
+    roll_back_interrupted_additive_migration,
     roll_back_killed_migration,
     roll_back_replayable_failed_migration,
 )
@@ -41,6 +48,7 @@ from psycopg.rows import class_row
 
 from litellm.constants import SPEND_LOG_PARTITION_PRECREATE_AHEAD
 from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import upcoming_partitions
+from tests.integration._support.process import kill_process_group
 
 pytestmark = pytest.mark.timeout(900)
 
@@ -60,6 +68,10 @@ CALL_ID_INDEX_MIGRATION: Final = "20260831120001_spend_logs_litellm_call_id_inde
 TOOL_INDEX_MIGRATION: Final = "20260226120000_add_spend_log_tool_index"
 AGENT_IDENTITY_MIGRATION: Final = "20260921190000_agent_identity"
 KILLED_MIGRATION: Final = "20991231000000_killed_at_the_deploy_time_limit"
+ROLES_MIGRATION: Final = "20261218120000_roles"
+ROLES_SCRIPT: Final = PACKAGE / "migrations" / ROLES_MIGRATION / "migration.sql"
+ROLES_CHECKSUM: Final = hashlib.sha256(ROLES_SCRIPT.read_bytes()).hexdigest()
+MEMORY_OWNER_DELETION_MIGRATION: Final = "20261221010000_memory_owner_deletion"
 API_KEY_INDEX: Final = "LiteLLM_SpendLogs_api_key_startTime_idx"
 CALL_ID_INDEX: Final = "LiteLLM_SpendLogs_litellm_call_id_idx"
 PARTITIONED_PARENT_ERROR: Final = 'cannot create index on partitioned table "LiteLLM_SpendLogs" concurrently'
@@ -723,6 +735,197 @@ def test_an_unfinished_row_the_killed_deploy_did_not_leave_is_kept_for_the_opera
 
     assert rolled_back == ()
     assert _ledger_rows(scratch_database, KILLED_MIGRATION) == [(False, False)]
+
+
+def _role_tables_exist(database_url: str) -> bool:
+    with psycopg.connect(database_url) as conn:
+        row: Final = conn.execute(
+            "SELECT to_regclass('\"LiteLLM_Role\"') IS NOT NULL AND to_regclass('\"LiteLLM_RoleAssignment\"') IS NOT NULL"
+        ).fetchone()
+    return row == (True,)
+
+
+def _hold_a_users_write(database_url: str) -> "psycopg.Connection[tuple[object, ...]]":
+    writer: Final = psycopg.connect(database_url)
+    writer.execute('UPDATE "LiteLLM_UserTable" SET user_alias = user_alias')
+    return writer
+
+
+def _kill_a_boot_whose_roles_migration_waits_on_the_users_table(database_url: str) -> str:
+    """SIGKILL `prisma migrate deploy`, run with the environment a booting proxy gives it, while the roles migration
+    waits on the users table lock, the way a probe or a rollout kills a migrating proxy. Returns its session name."""
+    session_name: Final = f"{MIGRATION_SESSION_PREFIX}{secrets.token_hex(8)}"
+    environment: Final = tagged_environment(
+        migration_environment({**os.environ, "DATABASE_URL": database_url}), session_name
+    )
+    deploy: Final = subprocess.Popen(
+        [sys.executable, "-I", "-m", "prisma", "migrate", "deploy", "--schema", str(PACKAGE / "schema.prisma")],
+        env=dict(environment),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        _wait_until(
+            lambda: (session_name, "Lock") in _sessions_named(database_url, session_name),
+            "the roles migration waits on the users table lock",
+        )
+    finally:
+        kill_process_group(deploy)
+    assert _ledger_rows(database_url, ROLES_MIGRATION) == [(False, False)]
+    return session_name
+
+
+@requires_db
+@pytest.mark.parametrize("release", (ROLES_MIGRATION,))
+def test_a_boot_killed_while_the_roles_migration_waits_on_the_users_table_is_applied_by_the_next_boot(
+    scratch_database: str,
+) -> None:
+    writer: Final = _hold_a_users_write(scratch_database)
+    _kill_a_boot_whose_roles_migration_waits_on_the_users_table(scratch_database)
+
+    def release_the_users_table_once_the_killed_row_is_rolled_back() -> None:
+        try:
+            _wait_until(
+                lambda: _ledger_rows(scratch_database, ROLES_MIGRATION)[:1] == [(False, True)],
+                "the killed run's history row is marked rolled back",
+            )
+        finally:
+            writer.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        released: Final = pool.submit(release_the_users_table_once_the_killed_row_is_rolled_back)
+        finished: Final = _migration_job(True)
+        released.result()
+
+    assert finished is True
+    assert _ledger_rows(scratch_database, ROLES_MIGRATION) == [(False, True), (True, False)]
+    assert _role_tables_exist(scratch_database)
+    _assert_no_pending_migrations(scratch_database)
+
+
+@requires_db
+@pytest.mark.parametrize("release", (ROLES_MIGRATION,))
+def test_a_roles_migration_the_killed_boot_left_behind_committed_is_finished_by_the_next_boot(
+    scratch_database: str,
+) -> None:
+    writer: Final = _hold_a_users_write(scratch_database)
+    left_behind: Final = _kill_a_boot_whose_roles_migration_waits_on_the_users_table(scratch_database)
+    writer.close()
+    _wait_until(
+        lambda: _sessions_named(scratch_database, left_behind) == [],
+        "the session the killed boot left behind commits the migration",
+    )
+    assert _role_tables_exist(scratch_database)
+
+    assert _migration_job(True) is True
+
+    assert _ledger_rows(scratch_database, ROLES_MIGRATION) == [(False, True), (True, False)]
+    assert _role_tables_exist(scratch_database)
+    _assert_no_pending_migrations(scratch_database)
+
+
+def _start_an_interrupted_row(
+    connection: "psycopg.Connection[tuple[object, ...]]",
+    migration: str,
+    logs: str | None,
+    applied_steps: int,
+    checksum: str,
+) -> None:
+    connection.execute(
+        "INSERT INTO _prisma_migrations (id, checksum, migration_name, logs, started_at, applied_steps_count) "
+        "VALUES (%s, %s, %s, %s, current_timestamp, %s)",
+        (str(uuid.uuid4()), checksum, migration, logs, applied_steps),
+    )
+
+
+@requires_db
+@pytest.mark.parametrize("release", (ROLES_MIGRATION,))
+def test_the_session_a_killed_boot_left_waiting_on_a_lock_is_ended_before_the_roles_row_is_rolled_back(
+    scratch_database: str,
+) -> None:
+    session_name: Final = f"{MIGRATION_SESSION_PREFIX}{secrets.token_hex(8)}"
+    writer: Final = _hold_a_users_write(scratch_database)
+    left_behind: Final = psycopg.connect(scratch_database, autocommit=True, application_name=session_name)
+    _start_an_interrupted_row(left_behind, ROLES_MIGRATION, None, 0, ROLES_CHECKSUM)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        migration: Final = pool.submit(
+            left_behind.execute, 'ALTER TABLE "LiteLLM_UserTable" ADD COLUMN "left_behind" TEXT'
+        )
+        _wait_until(
+            lambda: _sessions_named(scratch_database, session_name) == [(session_name, "Lock")],
+            "the left-behind migration waits on the users table lock",
+        )
+
+        with migration_lock(scratch_database) as coordinator:
+            rolled_back: Final = roll_back_interrupted_additive_migration(
+                coordinator, scratch_database, "public", ROLES_SCRIPT
+            )
+
+        writer.close()
+        with pytest.raises(psycopg.OperationalError):
+            migration.result()
+
+    assert rolled_back is True
+    assert _sessions_named(scratch_database, session_name) == []
+    with psycopg.connect(scratch_database) as conn:
+        columns: Final = conn.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'LiteLLM_UserTable'"
+        ).fetchall()
+    assert ("left_behind",) not in columns
+    assert _ledger_rows(scratch_database, ROLES_MIGRATION) == [(False, True)]
+
+
+@requires_db
+@pytest.mark.parametrize("release", (ROLES_MIGRATION,))
+@pytest.mark.parametrize(
+    ("migration", "logs", "applied_steps", "checksum"),
+    (
+        (ROLES_MIGRATION, "ERROR: boom", 0, ROLES_CHECKSUM),
+        (ROLES_MIGRATION, None, 1, ROLES_CHECKSUM),
+        (ROLES_MIGRATION, None, 0, hashlib.sha256(b"another file").hexdigest()),
+        (
+            MEMORY_OWNER_DELETION_MIGRATION,
+            None,
+            0,
+            hashlib.sha256(
+                (PACKAGE / "migrations" / MEMORY_OWNER_DELETION_MIGRATION / "migration.sql").read_bytes()
+            ).hexdigest(),
+        ),
+    ),
+    ids=("failed-with-logs", "applied-a-step", "another-files-run", "not-additive"),
+)
+def test_an_interrupted_row_this_build_cannot_safely_replay_is_kept_for_the_operator(
+    scratch_database: str, migration: str, logs: str | None, applied_steps: int, checksum: str
+) -> None:
+    session_name: Final = f"{MIGRATION_SESSION_PREFIX}{secrets.token_hex(8)}"
+    writer: Final = _hold_a_users_write(scratch_database)
+    left_behind: Final = psycopg.connect(scratch_database, autocommit=True, application_name=session_name)
+    _start_an_interrupted_row(left_behind, migration, logs, applied_steps, checksum)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiting: Final = pool.submit(
+            left_behind.execute, 'ALTER TABLE "LiteLLM_UserTable" ADD COLUMN "left_behind" TEXT'
+        )
+        _wait_until(
+            lambda: _sessions_named(scratch_database, session_name) == [(session_name, "Lock")],
+            "the left-behind migration waits on the users table lock",
+        )
+
+        with migration_lock(scratch_database) as coordinator:
+            rolled_back: Final = roll_back_interrupted_additive_migration(
+                coordinator, scratch_database, "public", PACKAGE / "migrations" / migration / "migration.sql"
+            )
+        still_waiting: Final = _sessions_named(scratch_database, session_name)
+
+        writer.close()
+        waiting.result()
+    left_behind.close()
+
+    assert rolled_back is False
+    assert still_waiting == [(session_name, "Lock")]
+    assert _ledger_rows(scratch_database, migration) == [(False, False)]
 
 
 def _backend_pid(connection: "psycopg.Connection[tuple[object, ...]]") -> int:
