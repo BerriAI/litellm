@@ -11,7 +11,7 @@ use litellm_callbacks::{
 };
 use litellm_redis_store::{
     RequestRedis,
-    rate_limits::{Entry, Increment, Scope},
+    rate_limits::{Entry, Scope},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -1317,12 +1317,11 @@ impl ParallelRequestLimiter {
     ) -> Vec<Settlement> {
         let combined = if reserved > 0 {
             let (with_cached, targets) = Self::tpm_settlement_targets(stash);
-            self.engine
-                .reservation_ops(&targets, &stash.reserved_scopes, tpm_actual, reserved)
+            self.tpm_ops(stash, &targets, tpm_actual, reserved)
                 .into_iter()
-                .chain(self.engine.reservation_ops(
+                .chain(self.tpm_ops(
+                    stash,
                     &with_cached,
-                    &stash.reserved_scopes,
                     tpm_actual.saturating_add(cached_tokens_left_out.max(0)),
                     reserved,
                 ))
@@ -1336,7 +1335,7 @@ impl ParallelRequestLimiter {
             Vec::new()
         };
         vec![
-            Settlement::Plain(combined),
+            Settlement::Project(combined),
             self.io_failure_settlement(
                 &stash.itpm,
                 partial_usage.map_or(0, Usage::billable_input_tokens),
@@ -1512,13 +1511,18 @@ impl ParallelRequestLimiter {
 
     fn tpm_ops(
         &self,
+        stash: &Stash,
         targets: &[(String, String)],
-        reserved_scopes: &BTreeSet<(String, String)>,
         actual: i64,
         reserved: i64,
-    ) -> Vec<Increment> {
-        self.engine
-            .reservation_ops(targets, reserved_scopes, actual, reserved)
+    ) -> Vec<Op> {
+        self.engine.refund_guarded_ops(
+            targets,
+            &stash.reserved_scopes,
+            actual,
+            reserved,
+            &stash.reserved_windows,
+        )
     }
 
     pub async fn settle_success(
@@ -1847,21 +1851,15 @@ impl ParallelRequestLimiter {
             settled_tokens.saturating_add(facts.cached_tokens_left_out.max(0))
         };
         let mut operations: Vec<Op> = self
-            .tpm_ops(
-                &charged,
-                &stash.reserved_scopes,
-                settled_tokens,
-                reserved_tokens,
-            )
+            .tpm_ops(stash, &charged, settled_tokens, reserved_tokens)
             .into_iter()
             .chain(self.tpm_ops(
+                stash,
                 &charged_with_cached,
-                &stash.reserved_scopes,
                 settled_with_cached,
                 reserved_tokens,
             ))
-            .chain(self.tpm_ops(&abandoned, &stash.reserved_scopes, 0, reserved_tokens))
-            .map(Op::Plain)
+            .chain(self.tpm_ops(stash, &abandoned, 0, reserved_tokens))
             .collect();
         let reserved_ptu: Vec<(String, String)> = stash
             .reserved_scopes

@@ -1604,6 +1604,38 @@ impl Engine {
         reserved: i64,
         windows: &[WindowIdentity],
     ) -> Vec<Op> {
+        self.window_ops(targets, reserved_scopes, actual, reserved, windows, |_| {
+            true
+        })
+    }
+
+    pub fn refund_guarded_ops(
+        &self,
+        targets: &[(String, String)],
+        reserved_scopes: &BTreeSet<(String, String)>,
+        actual: i64,
+        reserved: i64,
+        windows: &[WindowIdentity],
+    ) -> Vec<Op> {
+        self.window_ops(
+            targets,
+            reserved_scopes,
+            actual,
+            reserved,
+            windows,
+            |amount| amount < 0,
+        )
+    }
+
+    fn window_ops(
+        &self,
+        targets: &[(String, String)],
+        reserved_scopes: &BTreeSet<(String, String)>,
+        actual: i64,
+        reserved: i64,
+        windows: &[WindowIdentity],
+        guards: impl Fn(i64) -> bool,
+    ) -> Vec<Op> {
         targets
             .iter()
             .filter_map(|target| {
@@ -1621,7 +1653,7 @@ impl Engine {
                     .iter()
                     .find(|identity| identity.counter == increment.counter);
                 Some(match identity {
-                    Some(identity) if is_reserved => Op::Guarded(GuardedOp {
+                    Some(identity) if is_reserved && guards(amount) => Op::Guarded(GuardedOp {
                         expected_window_start: identity.window_start.clone(),
                         backend: identity.backend,
                         increment,
@@ -1747,7 +1779,7 @@ impl Engine {
             .collect();
         self.increment_with_ttl_preservation(&plain, ctx).await;
         if !guarded.is_empty() {
-            self.settle_guarded(&guarded).await;
+            self.settle_guarded(&guarded, self.batch(ctx)).await;
         }
     }
 
@@ -1766,10 +1798,10 @@ impl Engine {
                 Op::Plain(_) => None,
             })
             .collect();
-        self.settle_guarded(&guarded).await;
+        self.settle_guarded(&guarded, None).await;
     }
 
-    async fn settle_guarded(&self, guarded: &[&GuardedOp]) {
+    async fn settle_guarded(&self, guarded: &[&GuardedOp], request: Option<&RequestRedis>) {
         let local: Vec<&GuardedOp> = guarded
             .iter()
             .copied()
@@ -1805,36 +1837,55 @@ impl Engine {
                 );
             }
         }
-        for operation in remote {
-            let increment = &operation.increment;
-            if self.store.has_redis() {
-                let guarded = GuardedIncrement {
-                    counter: increment.counter.clone(),
-                    expected_window_start: operation.expected_window_start.clone(),
-                    amount: increment.amount,
-                    ttl: increment.ttl,
-                };
-                let outcome = match self.store.guarded_increment(RedisSend::Now, &guarded) {
-                    Some(pending) => self
-                        .run_with_call_tag("window_guarded_token_increment_script", pending)
-                        .await
-                        .map(|_| ())
-                        .map_err(Failure::from),
-                    None => Err(Failure::no_redis()),
-                };
-                match outcome {
-                    Ok(()) => continue,
-                    Err(error) => tracing::warn!(
-                        "Window-guarded token adjustment failed for {}: {error}",
+        join_all(
+            remote
+                .into_iter()
+                .map(|operation| self.settle_remote_guarded(operation, request)),
+        )
+        .await;
+    }
+
+    async fn settle_remote_guarded(&self, operation: &GuardedOp, request: Option<&RequestRedis>) {
+        let increment = &operation.increment;
+        if self.store.has_redis() {
+            let guarded = GuardedIncrement {
+                counter: increment.counter.clone(),
+                expected_window_start: operation.expected_window_start.clone(),
+                amount: increment.amount,
+                ttl: increment.ttl,
+            };
+            if let Some(request) = request
+                && self.store.guarded_increment_post_call(
+                    request,
+                    guarded.clone(),
+                    format!(
+                        "Window-guarded token adjustment failed for {}",
                         python_counter(&increment.counter)
                     ),
-                }
+                )
+            {
+                return;
             }
-            if increment.amount.as_f64() > 0.0 {
-                let _ = self
-                    .run_with_call_tag("async_increment", self.store.increment(increment))
-                    .await;
+            let outcome = match self.store.guarded_increment(RedisSend::Now, &guarded) {
+                Some(pending) => self
+                    .run_with_call_tag("window_guarded_token_increment_script", pending)
+                    .await
+                    .map(|_| ())
+                    .map_err(Failure::from),
+                None => Err(Failure::no_redis()),
+            };
+            match outcome {
+                Ok(()) => return,
+                Err(error) => tracing::warn!(
+                    "Window-guarded token adjustment failed for {}: {error}",
+                    python_counter(&increment.counter)
+                ),
             }
+        }
+        if increment.amount.as_f64() > 0.0 {
+            let _ = self
+                .run_with_call_tag("async_increment", self.store.increment(increment))
+                .await;
         }
     }
 }
