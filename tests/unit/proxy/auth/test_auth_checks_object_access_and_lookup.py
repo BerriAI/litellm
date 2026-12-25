@@ -75,8 +75,8 @@ from litellm.proxy.auth.auth_checks import (
     ExperimentalUIJWTToken,
     _cache_management_object,
     _can_object_call_vector_stores,
-    _check_agent_access_group_model_access,
-    _check_agent_caller_model_access,
+    _agent_access_group_model_scopes,
+    _agent_caller_model_scopes,
     _check_team_member_budget,
     _get_team_db_check,
     _log_budget_lookup_failure,
@@ -12620,10 +12620,10 @@ async def test_agent_access_groups_cap_models_even_when_key_allows_them():
     agent_key: Final = UserAPIKeyAuth(token="agent-token", agent_id="agent-1", models=["gpt-5", "claude-sonnet"])
     resolve, asked = _agent_model_ceiling_resolver(frozenset({"gpt-5"}))
 
-    assert await _check_agent_access_group_model_access("gpt-5", agent_key, None, resolve) is True
+    assert await _agent_access_group_model_scopes("gpt-5", agent_key, None, resolve) == (("gpt-5",),)
 
     with pytest.raises(ProxyException) as exc_info:
-        await _check_agent_access_group_model_access("claude-sonnet", agent_key, None, resolve)
+        await _agent_access_group_model_scopes("claude-sonnet", agent_key, None, resolve)
 
     assert exc_info.value.type == ProxyErrorTypes.agent_model_access_denied
     assert exc_info.value.code == str(status.HTTP_403_FORBIDDEN)
@@ -12636,7 +12636,7 @@ async def test_agent_access_group_ceiling_admits_the_key_alias_target():
     agent_key.aliases = {"fast": "gpt-5"}
     resolve, asked = _agent_model_ceiling_resolver(frozenset({"gpt-5"}))
 
-    assert await _check_agent_access_group_model_access("fast", agent_key, None, resolve) is True
+    assert await _agent_access_group_model_scopes("fast", agent_key, None, resolve) == (("gpt-5",),)
     assert asked == ["agent-1"]
 
 
@@ -12646,7 +12646,7 @@ async def test_agent_access_group_ceiling_checks_the_team_alias_target():
     agent_key.team_model_aliases = {"foo": "gpt-5"}
     resolve, asked = _agent_model_ceiling_resolver(frozenset({"gpt-5"}))
 
-    assert await _check_agent_access_group_model_access("foo", agent_key, None, resolve) is True
+    assert await _agent_access_group_model_scopes("foo", agent_key, None, resolve) == (("gpt-5",),)
     assert asked == ["agent-1"]
 
 
@@ -12657,7 +12657,7 @@ async def test_agent_access_group_ceiling_denies_a_team_alias_outside_the_ceilin
     resolve, _ = _agent_model_ceiling_resolver(frozenset({"gpt-5"}))
 
     with pytest.raises(ModelAccessDeniedProxyException) as exc:
-        await _check_agent_access_group_model_access("foo", agent_key, None, resolve)
+        await _agent_access_group_model_scopes("foo", agent_key, None, resolve)
     assert exc.value.type == ProxyErrorTypes.agent_model_access_denied
 
 
@@ -12670,7 +12670,7 @@ async def test_agent_access_group_ceiling_keeps_the_name_for_a_deleted_team_depl
     router: Final = Router(model_list=[])
     resolve, asked = _agent_model_ceiling_resolver(frozenset({"foo"}))
 
-    assert await _check_agent_access_group_model_access("foo", agent_key, router, resolve) is True
+    assert await _agent_access_group_model_scopes("foo", agent_key, router, resolve) == (("foo",),)
     assert asked == ["agent-1"]
 
 
@@ -12680,7 +12680,7 @@ async def test_agent_access_groups_naming_no_model_deny_every_model():
     resolve, _ = _agent_model_ceiling_resolver(frozenset())
 
     with pytest.raises(ProxyException) as exc_info:
-        await _check_agent_access_group_model_access("gpt-5", agent_key, None, resolve)
+        await _agent_access_group_model_scopes("gpt-5", agent_key, None, resolve)
 
     assert exc_info.value.type == ProxyErrorTypes.agent_model_access_denied
 
@@ -12699,8 +12699,8 @@ async def test_agent_without_access_groups_adds_no_model_ceiling():
     agent_key: Final = UserAPIKeyAuth(token="agent-token", agent_id="agent-1", models=["gpt-5", "claude-sonnet"])
     resolve, asked = _agent_model_ceiling_resolver(None)
 
-    assert await _check_agent_access_group_model_access("gpt-5", agent_key, None, resolve) is True
-    assert await _check_agent_access_group_model_access("claude-sonnet", agent_key, None, resolve) is True
+    assert await _agent_access_group_model_scopes("gpt-5", agent_key, None, resolve) == ()
+    assert await _agent_access_group_model_scopes("claude-sonnet", agent_key, None, resolve) == ()
     assert asked == ["agent-1", "agent-1"]
 
 
@@ -12709,7 +12709,7 @@ async def test_key_without_agent_never_consults_agent_access_groups():
     plain_key: Final = UserAPIKeyAuth(token="plain-token", models=["gpt-5"])
     resolve, asked = _agent_model_ceiling_resolver(frozenset())
 
-    assert await _check_agent_access_group_model_access("gpt-5", plain_key, None, resolve) is True
+    assert await _agent_access_group_model_scopes("gpt-5", plain_key, None, resolve) == ()
     assert asked == []
 
 
@@ -12925,7 +12925,7 @@ async def _check_caller_models(
     load_user: CallerUserLoader,
     cache: UserApiKeyCache | None = None,
 ) -> None:
-    await _check_agent_caller_model_access(
+    _ = await _agent_caller_model_scopes(
         model=model,
         valid_token=agent_key,
         llm_router=None,
@@ -12951,6 +12951,48 @@ async def test_agent_key_acting_for_a_team_is_capped_at_that_teams_models():
     assert exc_info.value.type == ProxyErrorTypes.team_model_access_denied
     assert exc_info.value.code == str(status.HTTP_403_FORBIDDEN)
     assert asked == ["team:team-a", "team:team-a"]
+
+
+@pytest.mark.asyncio
+async def test_an_agents_access_group_ceilings_are_handed_back_for_routing() -> None:
+    agent_key: Final = UserAPIKeyAuth(token="agent-token", agent_id="agent-1", models=["gpt-5"])
+    resolve, _ = _agent_model_ceiling_resolver(frozenset({"ceiling-group", "gpt-5"}))
+
+    scopes: Final = await _agent_access_group_model_scopes("gpt-5", agent_key, None, resolve)
+
+    assert {frozenset(scope) for scope in scopes} == {frozenset({"ceiling-group", "gpt-5"})}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team", "user", "expected"),
+    [
+        pytest.param(
+            LiteLLM_TeamTable(team_id="team-a", models=["gpt-5", "team-group"]),
+            None,
+            {frozenset({"gpt-5", "team-group"}), frozenset({"gpt-5", "member-group"})},
+            id="invoking-team-member",
+        ),
+        pytest.param(
+            None,
+            LiteLLM_UserTable(user_id="alice", models=["gpt-5", "user-group"]),
+            {frozenset({"gpt-5", "user-group"})},
+            id="invoking-user",
+        ),
+    ],
+)
+async def test_an_agent_acting_for_a_caller_hands_back_the_callers_model_lists_for_routing(
+    team: LiteLLM_TeamTable | None, user: LiteLLM_UserTable | None, expected: set[frozenset[str]]
+) -> None:
+    agent_key: Final = _agent_key_acting_for(user_id="alice", team_id="team-a" if team is not None else None)
+    load_team, load_user, _ = _caller_loaders(team, user)
+    cache: Final = await _cache_with_membership("alice", "team-a", allowed_models=["gpt-5", "member-group"])
+
+    scopes: Final = await _agent_caller_model_scopes(
+        "gpt-5", agent_key, None, None, cache, MagicMock(), load_team, load_user
+    )
+
+    assert {frozenset(scope) for scope in scopes if scope} == expected
 
 
 @pytest.mark.asyncio

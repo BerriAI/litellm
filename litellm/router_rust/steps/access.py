@@ -76,14 +76,27 @@ def pinned_deployment_wildcard_grant(
     return (*granted, name) if model_matches_any_wildcard_pattern_in_list(deployment.model_name, patterns) else None
 
 
-def pinned_deployment_scope_grants(
+def _reached_by_pattern(name: str, scope: tuple[str, ...], team_id: str | None, registry: RouterRegistry) -> bool:
+    from litellm.proxy.auth.auth_checks import model_matches_any_wildcard_pattern_in_list
+
+    deployment: Final = None if name in registry.index("model_name") else registry.deployment(name)
+    model_name: Final = deployment.model_name if deployment is not None else name
+    access_groups: Final = registry.access_groups(model_name=model_name, team_id=team_id)
+    patterns: Final = tuple(model for model in scope if model not in access_groups)
+    return model_matches_any_wildcard_pattern_in_list(model_name, patterns)
+
+
+def wildcard_scope_grants(
     name: object, scope_models: object, team_id: str | None, registry: RouterRegistry
 ) -> tuple[tuple[str, ...], ...] | None:
-    """Each scope a pinned deployment's model is reached through by a wildcard pattern, with the deployment's id added
-    as ``pinned_deployment_wildcard_grant`` adds it to ``allowed_models``. None when no scope changes."""
+    """Each scope whose wildcard pattern reaches the requested model (or a pinned deployment's model) grants
+    every deployment of it, as auth grants it, so the name is added to it. None when no scope changes."""
     scopes: Final = _SCOPES.validate_python(scope_models) if scope_models else ()
+    if not isinstance(name, str) or not scopes:
+        return None
     granted: Final = tuple(
-        pinned_deployment_wildcard_grant(name, scope, team_id, registry) or scope for scope in scopes
+        (*scope, name) if name not in scope and _reached_by_pattern(name, scope, team_id, registry) else scope
+        for scope in scopes
     )
     return granted if granted != scopes else None
 
@@ -103,8 +116,9 @@ def _router_weights_error(raw: object) -> BaseException:
 
 def selection_refusal(step: Mapping[str, object], model: str, request: Mapping[str, object]) -> BaseException | None:
     """The error for a pick the Rust core refused over who the caller is or what it asked for:
-    a public name several teams share, deployments reserved for other teams, invalid request
-    router weights or a non-numeric deployment weight. None for any other failure."""
+    a public name several teams share, model limits that allow none of the model's deployments,
+    deployments reserved for other teams, invalid request router weights or a non-numeric
+    deployment weight. None for any other failure."""
     import litellm.exceptions as litellm_exceptions
 
     kind: Final = step.get("error_kind")
@@ -126,6 +140,15 @@ def selection_refusal(step: Mapping[str, object], model: str, request: Mapping[s
             ),
             model=named,
             llm_provider="",
+        )
+    if kind == "no_permitted_deployments":
+        import httpx
+
+        return litellm_exceptions.PermissionDeniedError(
+            message=f"The model limits on this request allow none of the deployments of model '{named}'.",
+            model=named,
+            llm_provider="",
+            response=httpx.Response(status_code=403, request=httpx.Request("POST", "https://litellm.invalid")),
         )
     if kind == "reserved":
         return litellm_exceptions.BadRequestError(

@@ -79,6 +79,8 @@ enum ErrorKind {
     MultipleTeams,
     #[strum(serialize = "multiple_model_groups")]
     MultipleModelGroups,
+    #[strum(serialize = "no_permitted_deployments")]
+    NoPermittedDeployments,
     #[strum(serialize = "reserved")]
     Reserved,
     #[strum(serialize = "invalid_router_weights")]
@@ -116,6 +118,7 @@ impl From<&Error> for ErrorKind {
             Error::RoutingPluginsNeedAsync => Self::RoutingPluginsNeedAsync,
             Error::MultipleTeams { .. } => Self::MultipleTeams,
             Error::MultipleModelGroups { .. } => Self::MultipleModelGroups,
+            Error::NoPermittedDeployments { .. } => Self::NoPermittedDeployments,
             Error::Reserved { .. } => Self::Reserved,
             Error::InvalidRouterWeights => Self::InvalidRouterWeights,
             Error::NonNumericWeight { .. } => Self::NonNumericWeight,
@@ -1482,6 +1485,7 @@ fn error_items(dict: &Bound<'_, PyDict>, error: &Error) -> PyResult<()> {
         | Error::PtuReserved { model }
         | Error::MultipleTeams { model }
         | Error::MultipleModelGroups { model }
+        | Error::NoPermittedDeployments { model }
         | Error::DefaultDeploymentRaises { model }
         | Error::IndexOutOfRange { model } => dict.set_item("error_model", model),
         Error::ContextWindowExceeded { model, detail, .. } => {

@@ -78,6 +78,10 @@ pub enum Error {
     MultipleTeams { model: String },
     #[error("model `{model}` matches deployments from multiple model groups")]
     MultipleModelGroups { model: String },
+    /// The caller's model limits besides its key and team (an end user's, a project's, ...) allow
+    /// none of `model`'s deployments.
+    #[error("the caller's model limits allow none of the deployments of `{model}`")]
+    NoPermittedDeployments { model: String },
     /// Every deployment `model` resolved to is reserved for other teams by an active access
     /// window, the first of which ends at `until` (`HH:MM`) in `timezone`.
     #[error("deployment `{model}` is reserved for another team until {until} {timezone}")]
@@ -175,6 +179,7 @@ impl Error {
             | Self::PtuReserved { .. }
             | Self::MultipleTeams { .. }
             | Self::MultipleModelGroups { .. }
+            | Self::NoPermittedDeployments { .. }
             | Self::Reserved { .. }
             | Self::ContextWindowExceeded { .. }
             | Self::UnsupportedParams { .. }
@@ -207,6 +212,7 @@ impl Error {
             | Self::PtuReserved { .. }
             | Self::MultipleTeams { .. }
             | Self::MultipleModelGroups { .. }
+            | Self::NoPermittedDeployments { .. }
             | Self::Reserved { .. }
             | Self::ContextWindowExceeded { .. }
             | Self::UnsupportedParams { .. }
@@ -245,6 +251,9 @@ impl Error {
             ),
             Self::UnsupportedParams { .. } => {
                 (&["UnsupportedParamsError", "BadRequestError"], Some(400))
+            }
+            Self::NoPermittedDeployments { .. } => {
+                (&["PermissionDeniedError", "APIError"], Some(403))
             }
             Self::Paused { .. } => (&["ServiceUnavailableError"], Some(503)),
             Self::NoHealthyDeployments { .. } => (&["RouterRateLimitError", "ValueError"], None),
@@ -299,6 +308,9 @@ impl Error {
                 model: model.clone(),
             },
             Self::MultipleModelGroups { model } => Self::MultipleModelGroups {
+                model: model.clone(),
+            },
+            Self::NoPermittedDeployments { model } => Self::NoPermittedDeployments {
                 model: model.clone(),
             },
             Self::Reserved {

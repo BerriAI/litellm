@@ -1344,27 +1344,39 @@ def user_model_limit_applies(valid_token: UserAPIKeyAuth | None, team_object: Li
     )
 
 
-def object_model_scopes(
-    valid_token: UserAPIKeyAuth,
-    team_object: LiteLLM_TeamTable | None,
-    user_object: LiteLLM_UserTable | None,
-    project_object: LiteLLM_ProjectTableCachedObj | None,
-    end_user_object: LiteLLM_EndUserTable | None,
-) -> tuple[tuple[str, ...], ...]:
-    """The model lists of the objects ``common_checks`` reads that hold the request besides the key's and team's."""
-    from litellm.proxy.auth.resolvers.grants import user_models
-
-    scopes: Final = (
-        tuple(end_user_object.models) if end_user_object is not None else (),
-        tuple(project_object.models) if project_object is not None else (),
-        (
-            user_models(user_object)
-            if user_object is not None and user_model_limit_applies(valid_token, team_object)
-            else ()
-        ),
-        tuple(sorted(_managed_agent_model_grants(valid_token))),
-    )
+def _non_empty_scopes(*scopes: tuple[str, ...]) -> tuple[tuple[str, ...], ...]:
     return tuple(scope for scope in scopes if scope)
+
+
+async def _team_model_scope(
+    model: str | list[str],  # mutable-ok: can_team_access_model and key_access_group_grants_model take list[str]
+    team_object: LiteLLM_TeamTable,
+    valid_token: UserAPIKeyAuth | None,
+    llm_router: Router | None,
+) -> tuple[str, ...]:
+    """The team model check; the team's list as a routing scope, or none when the key's access groups admit the
+    model the team's list does not."""
+    try:
+        await can_team_access_model(
+            model=model,
+            team_object=team_object,
+            llm_router=llm_router,
+            team_model_aliases=(valid_token.team_model_aliases if valid_token else None),
+            key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+        )
+    except ProxyException as team_denial:
+        if team_denial.type != ProxyErrorTypes.team_model_access_denied:
+            raise
+        if not await key_access_group_grants_model(
+            model=model,
+            valid_token=valid_token,
+            team_object=team_object,
+            llm_router=llm_router,
+            key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+        ):
+            raise
+        return ()
+    return team_list_scope(team_object)
 
 
 async def common_checks(
@@ -1527,32 +1539,15 @@ async def common_checks(
         raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
 
     # 2. If team can call model (or key's access_group_ids grant it)
-    if _model and team_object:
-        with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):
-            try:
-                await can_team_access_model(
-                    model=_model,
-                    team_object=team_object,
-                    llm_router=llm_router,
-                    team_model_aliases=(valid_token.team_model_aliases if valid_token else None),
-                    key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-                )
-            except ProxyException as team_denial:
-                if team_denial.type != ProxyErrorTypes.team_model_access_denied:
-                    raise
-                if not await key_access_group_grants_model(
-                    model=_model,
-                    valid_token=valid_token,
-                    team_object=team_object,
-                    llm_router=llm_router,
-                    key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-                ):
-                    raise
+    with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):
+        team_scope: Final = (
+            await _team_model_scope(_model, team_object, valid_token, llm_router) if _model and team_object else ()
+        )
 
     # 2.2. If team member has per-member model scope, enforce it
-    if _model and team_object and valid_token and valid_token.user_id:
-        with tracer.trace("litellm.proxy.auth.common_checks.check_team_member_model_access"):
-            await check_team_member_model_access(
+    with tracer.trace("litellm.proxy.auth.common_checks.check_team_member_model_access"):
+        member_scope: Final = (
+            await team_member_model_scope(
                 model=_model,
                 team_object=team_object,
                 valid_token=valid_token,
@@ -1564,6 +1559,9 @@ async def common_checks(
                 team_membership_loaded=team_membership_loaded,
                 key_model_aliases=key_model_aliases_for_auth_check(valid_token),
             )
+            if _model and team_object and valid_token and valid_token.user_id
+            else ()
+        )
 
     # Require trace id for agent keys when agent has require_trace_id_on_calls_by_agent
     if valid_token is not None and valid_token.agent_id:
@@ -1661,17 +1659,15 @@ async def common_checks(
             code=status.HTTP_403_FORBIDDEN,
         )
 
-    await can_agent_call_model(
-        model=_model,
-        valid_token=valid_token,
-        llm_router=llm_router,
-        prisma_client=prisma_client,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
+    agent_scopes: Final = await agent_model_scopes(
+        _model, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
     )
 
     ## 2.1 If user can call model (if personal key)
-    if _model and user_object is not None and user_model_limit_applies(valid_token, team_object):
+    user_limit_applies: Final = (
+        bool(_model) and user_object is not None and user_model_limit_applies(valid_token, team_object)
+    )
+    if _model and user_limit_applies:
         with tracer.trace("litellm.proxy.auth.common_checks.can_user_call_model"):
             await can_user_call_model(
                 model=_model,
@@ -1720,6 +1716,20 @@ async def common_checks(
             skip_budget_checks=skip_all_budget_checks,
             valid_token=valid_token,
             proxy_logging_obj=proxy_logging_obj,
+        )
+
+    if valid_token is not None:
+        from litellm.proxy.auth.resolvers.grants import user_models
+
+        valid_token.apply_object_model_scopes(
+            _non_empty_scopes(
+                team_scope,
+                member_scope,
+                *agent_scopes,
+                tuple(end_user_object.models) if end_user_object is not None else (),
+                tuple(project_object.models) if project_object is not None else (),
+                user_models(user_object) if user_limit_applies and user_object is not None else (),
+            )
         )
 
     # 2.3 Which model access groups authorized this request
@@ -5463,29 +5473,23 @@ async def can_agent_call_model(
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
 ) -> None:
-    managed_policy: Final = managed_agent_policy(valid_token)
-    if model and valid_token is not None and managed_policy is not None:
-        managed_models: Final = (managed_policy.object_permission or {}).get("models", ())
-        if not isinstance(managed_models, (list, tuple)) or not managed_models:
-            raise ModelAccessDeniedProxyException(
-                message="This agent has no model grants",
-                internal_message=f"agent {valid_token.agent_id} has no model grants",
-                type=ProxyErrorTypes.agent_model_access_denied,
-                param="model",
-                code=status.HTTP_403_FORBIDDEN,
-            )
-        can_object_call_model(
-            model=_resolve_team_alias(
-                model, team_model_aliases_for_auth_check(valid_token), valid_token.team_id, llm_router
-            ),
-            llm_router=llm_router,
-            models=list(managed_models),
-            team_id=valid_token.team_id,
-            object_type="agent",
-            key_model_aliases=key_model_aliases_for_auth_check(valid_token),
-        )
-    await _check_agent_access_group_model_access(model=model, valid_token=valid_token, llm_router=llm_router)
-    await _check_agent_caller_model_access(
+    _ = await agent_model_scopes(model, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj)
+
+
+async def agent_model_scopes(
+    model: str | list[str] | None,  # mutable-ok: the model checks it delegates to take list[str]
+    valid_token: UserAPIKeyAuth | None,
+    llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> tuple[tuple[str, ...], ...]:
+    """``can_agent_call_model``, returning the model lists it held the request to."""
+    managed_scope: Final = _managed_agent_model_scope(model, valid_token, llm_router)
+    ceilings: Final = await _agent_access_group_model_scopes(
+        model=model, valid_token=valid_token, llm_router=llm_router
+    )
+    caller: Final = await _agent_caller_model_scopes(
         model=model,
         valid_token=valid_token,
         llm_router=llm_router,
@@ -5493,6 +5497,37 @@ async def can_agent_call_model(
         user_api_key_cache=user_api_key_cache,
         proxy_logging_obj=proxy_logging_obj,
     )
+    return (managed_scope, *ceilings, *caller)
+
+
+def _managed_agent_model_scope(
+    model: str | list[str] | None,  # mutable-ok: the model checks it delegates to take list[str]
+    valid_token: UserAPIKeyAuth | None,
+    llm_router: Router | None,
+) -> tuple[str, ...]:
+    managed_policy: Final = managed_agent_policy(valid_token)
+    if not model or valid_token is None or managed_policy is None:
+        return ()
+    managed_models: Final = (managed_policy.object_permission or {}).get("models", ())
+    if not isinstance(managed_models, (list, tuple)) or not managed_models:
+        raise ModelAccessDeniedProxyException(
+            message="This agent has no model grants",
+            internal_message=f"agent {valid_token.agent_id} has no model grants",
+            type=ProxyErrorTypes.agent_model_access_denied,
+            param="model",
+            code=status.HTTP_403_FORBIDDEN,
+        )
+    can_object_call_model(
+        model=_resolve_team_alias(
+            model, team_model_aliases_for_auth_check(valid_token), valid_token.team_id, llm_router
+        ),
+        llm_router=llm_router,
+        models=list(managed_models),
+        team_id=valid_token.team_id,
+        object_type="agent",
+        key_model_aliases=key_model_aliases_for_auth_check(valid_token),
+    )
+    return tuple(name for name in _OBJECTS_ADAPTER.validate_python(managed_models) if isinstance(name, str))
 
 
 async def _agent_access_group_ceilings(
@@ -5525,15 +5560,16 @@ async def agent_model_grants(
     return _managed_agent_model_grants(valid_token).union(*(ceiling.models for ceiling in ceilings))
 
 
-async def _check_agent_access_group_model_access(
+async def _agent_access_group_model_scopes(
     model: str | list[str] | None,  # mutable-ok: _can_object_call_model and the client message helper take list[str]
     valid_token: UserAPIKeyAuth | None,
     llm_router: Router | None,
     resolve_ceiling: CeilingResolver = resolve_agent_access_group_ceiling,
-) -> Literal[True]:
-    """Attached groups naming no model deny every model; the empty allowlist in ``_can_object_call_model`` allows."""
+) -> tuple[tuple[str, ...], ...]:
+    """Attached groups naming no model deny every model; the empty allowlist in ``_can_object_call_model`` allows.
+    Returns each ceiling's model list."""
     if not model or valid_token is None:
-        return True
+        return ()
     ceilings: Final = await _agent_access_group_ceilings(valid_token, resolve_ceiling)
     dispatched: Final = _resolve_team_alias(
         model, team_model_aliases_for_auth_check(valid_token), valid_token.team_id, llm_router
@@ -5555,7 +5591,7 @@ async def _check_agent_access_group_model_access(
             object_type="agent",
             key_model_aliases=key_model_aliases_for_auth_check(valid_token),
         )
-    return True
+    return tuple(tuple(sorted(ceiling.models)) for ceiling in ceilings)
 
 
 LoadedCallerTeam: TypeAlias = LiteLLM_TeamTable | None
@@ -5564,7 +5600,7 @@ CallerTeamLoader: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[LoadedCallerT
 CallerUserLoader: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[LoadedCallerUser]]
 
 
-async def _check_agent_caller_model_access(
+async def _agent_caller_model_scopes(
     model: str | list[str] | None,  # mutable-ok: the model checks it delegates to take list[str]
     valid_token: UserAPIKeyAuth | None,
     llm_router: Router | None,
@@ -5573,14 +5609,17 @@ async def _check_agent_caller_model_access(
     proxy_logging_obj: ProxyLogging,
     load_team: CallerTeamLoader = load_agent_caller_team,
     load_user: CallerUserLoader = load_agent_caller_user,
-) -> None:
+) -> tuple[tuple[str, ...], ...]:
     """An agent key acting for an invoking user may call only what that user's own key could: the
-    invoking team's models (and per-member scope) when a team was echoed, else the user's models."""
+    invoking team's models (and per-member scope) when a team was echoed, else the user's models.
+    Returns the lists it held the request to."""
+    from litellm.proxy.auth.resolvers.grants import user_models
+
     if not model or valid_token is None:
-        return
+        return ()
     caller_auth: Final = agent_caller_auth(valid_token)
     if caller_auth is None:
-        return
+        return ()
     caller_team: Final = await load_team(valid_token)
     caller_key_model_aliases: Final = key_model_aliases_for_auth_check(valid_token)
     if caller_team is not None:
@@ -5591,7 +5630,7 @@ async def _check_agent_caller_model_access(
             prisma_client=prisma_client,
             key_model_aliases=caller_key_model_aliases,
         )
-        await check_team_member_model_access(
+        member_scope: Final = await team_member_model_scope(
             model=model,
             team_object=caller_team,
             valid_token=caller_auth,
@@ -5601,16 +5640,23 @@ async def _check_agent_caller_model_access(
             proxy_logging_obj=proxy_logging_obj,
             key_model_aliases=caller_key_model_aliases,
         )
-        return
+        return (team_list_scope(caller_team), member_scope)
     caller_user: Final = await load_user(valid_token)
     if caller_user is None:
-        return
+        return ()
     await can_user_call_model(
         model=model,
         llm_router=llm_router,
         user_object=caller_user,
         key_model_aliases=caller_key_model_aliases,
     )
+    return (user_models(caller_user),)
+
+
+def team_list_scope(team_object: LiteLLM_TeamTable) -> tuple[str, ...]:
+    """The team's ``models`` as a routing scope. A team with access groups may reach a model through them instead,
+    which its list does not show, so it adds none."""
+    return () if team_object.access_group_ids else tuple(team_object.models)
 
 
 def _model_in_team_aliases(model: str, team_model_aliases: dict[str, str] | None = None) -> bool:
@@ -7903,14 +7949,41 @@ async def check_team_member_model_access(
     team_membership_loaded: bool = False,
     key_model_aliases: Mapping[str, str] | None = None,
 ) -> None:
+    _ = await team_member_model_scope(
+        model=model,
+        team_object=team_object,
+        valid_token=valid_token,
+        llm_router=llm_router,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+        team_membership=team_membership,
+        team_membership_loaded=team_membership_loaded,
+        key_model_aliases=key_model_aliases,
+    )
+
+
+async def team_member_model_scope(
+    model: str | list[str],  # mutable-ok: can_object_call_model takes list[str]
+    team_object: LiteLLM_TeamTable,
+    valid_token: UserAPIKeyAuth,
+    llm_router: RegistryReader | None,
+    prisma_client: Optional["PrismaClient"],
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+    team_membership: LiteLLM_TeamMembership | None = None,
+    team_membership_loaded: bool = False,
+    key_model_aliases: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
     """
     Check if a team member's per-member model scope allows access to the requested model.
 
     Only enforced when the member's budget table has a non-empty allowed_models list.
     If allowed_models is empty or absent, the team-level models list applies (no extra restriction).
+    Returns the member's allowed_models it enforced.
     """
     if valid_token.user_id is None or team_object.team_id is None:
-        return
+        return ()
 
     if not team_membership_loaded:
         team_membership = await get_team_membership(
@@ -7927,7 +8000,7 @@ async def check_team_member_model_access(
         or loaded_membership.litellm_budget_table is None
         or not loaded_membership.litellm_budget_table.allowed_models
     ):
-        return  # no per-member restriction — inherit team-level check
+        return ()
 
     member_allowed_models: Final[list[str]] = loaded_membership.litellm_budget_table.allowed_models
     try:
@@ -7951,6 +8024,7 @@ async def check_team_member_model_access(
             param="model",
             code=status.HTTP_403_FORBIDDEN,
         )
+    return tuple(member_allowed_models)
 
 
 _check_team_member_model_access: Final = check_team_member_model_access

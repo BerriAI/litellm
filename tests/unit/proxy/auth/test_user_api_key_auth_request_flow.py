@@ -4871,15 +4871,18 @@ async def test_centralized_common_checks_applies_an_end_user_cap_on_the_tokens_t
 @pytest.mark.parametrize(
     ("team_id", "agent_models", "expected"),
     [
-        pytest.param(None, None, (("end-user-group",), ("project-group",), ("user-group",)), id="personal-key"),
-        pytest.param("t1", None, (("end-user-group",), ("project-group",)), id="team-key"),
+        pytest.param(None, None, ("end-user-group", "project-group", "user-group"), id="personal-key"),
+        pytest.param("t1", None, ("end-user-group", "project-group", "team-group", "member-group"), id="team-key"),
         pytest.param(
-            "t1", ["agent-group"], (("end-user-group",), ("project-group",), ("agent-group",)), id="managed-agent"
+            "t1",
+            ["agent-group"],
+            ("end-user-group", "project-group", "team-group", "member-group", "agent-group"),
+            id="managed-agent",
         ),
     ],
 )
 async def test_centralized_common_checks_carry_the_model_lists_routing_narrows_by_to_request_metadata(
-    team_id: str | None, agent_models: list[str] | None, expected: tuple[tuple[str, ...], ...]
+    team_id: str | None, agent_models: list[str] | None, expected: tuple[str, ...]
 ) -> None:
     from starlette.datastructures import URL
 
@@ -4890,12 +4893,14 @@ async def test_centralized_common_checks_carry_the_model_lists_routing_narrows_b
     user_api_key_cache: Final = UserApiKeyCache()
     await user_api_key_cache.async_set_cache(
         key=AuthObject.team("t1"),
-        value=LiteLLM_TeamTableCachedObj(team_id="t1"),
+        value=LiteLLM_TeamTableCachedObj(team_id="t1", models=["team-group"]),
         model_type=LiteLLM_TeamTableCachedObj,
     )
     await user_api_key_cache.async_set_cache(
         key=AuthObject.team_membership_reservation(user_id="u1", team_id="t1"),
-        value=LiteLLM_TeamMembership(user_id="u1", team_id="t1"),
+        value=LiteLLM_TeamMembership(
+            user_id="u1", team_id="t1", litellm_budget_table=LiteLLM_BudgetTable(allowed_models=["member-group"])
+        ),
         model_type=LiteLLM_TeamMembership,
     )
     await user_api_key_cache.async_set_cache(
@@ -4921,7 +4926,14 @@ async def test_centralized_common_checks_carry_the_model_lists_routing_narrows_b
                 "litellm_params": {"model": "openai/gpt-6.3-astra"},
                 "model_info": {
                     "id": "grouped",
-                    "access_groups": ["end-user-group", "project-group", "user-group", "agent-group"],
+                    "access_groups": [
+                        "end-user-group",
+                        "project-group",
+                        "user-group",
+                        "team-group",
+                        "member-group",
+                        "agent-group",
+                    ],
                 },
             },
         ]
@@ -4940,7 +4952,13 @@ async def test_centralized_common_checks_carry_the_model_lists_routing_narrows_b
     request: Final = Request(scope={"type": "http", "path_params": {}, "headers": []})
     request._url = URL(url="/v1/chat/completions")
     token: Final = UserAPIKeyAuth(
-        api_key="sk-test", token="hashed", team_id=team_id, user_id="u1", project_id="p1", end_user_id="eu-1"
+        api_key="sk-test",
+        token="hashed",
+        models=["gpub"],
+        team_id=team_id,
+        user_id="u1",
+        project_id="p1",
+        end_user_id="eu-1",
     )
     if agent_models is not None:
         token.managed_agent_policy = AgentResponse(
@@ -4962,7 +4980,9 @@ async def test_centralized_common_checks_carry_the_model_lists_routing_narrows_b
     request_auth: Final = LiteLLMProxyRequestSetup.auth_for_request_metadata(
         token.with_customer_model_scopes((("customer-group",),))
     )
-    assert request_auth.model_scopes == (*expected, ("customer-group",))
+    assert {frozenset(scope) for scope in request_auth.model_scopes} == {
+        frozenset((group,)) for group in (*expected, "customer-group")
+    }
 
 
 @pytest.mark.asyncio

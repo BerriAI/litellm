@@ -479,7 +479,7 @@ pub fn resolve_request(
             allowed_models,
             &scopes,
             || model_access_groups(registry, &group, team_id),
-        );
+        )?;
         if accessible.is_empty() {
             return Ok(None);
         }
@@ -500,7 +500,7 @@ pub fn resolve_request(
             caller.allowed_models,
             caller.scope_models,
             || model_access_groups(registry, model, team_id),
-        );
+        )?;
         filter_reserved_deployments(model, allowed, caller, now)
     };
     if routing_group.is_none() && !registry.has_name(model) {
@@ -522,7 +522,7 @@ pub fn resolve_request(
                 caller.allowed_models,
                 caller.scope_models,
                 || groups,
-            );
+            )?;
             let kept = filter_reserved_deployments(model, allowed, caller, now)?;
             let served = filled_from_own_patterns(kept, name, caller.wildcard_request);
             return resolved(ResolveKind::Group, model, served);
@@ -866,9 +866,7 @@ mod tests {
     #[case::a_scope_granting_none_of_the_models_groups_keeps_every_deployment(&[], vec![vec!["C", "sha*"]], "shared", &["a", "ab", "open"])]
     #[case::two_scopes_keep_what_both_grant(&[], vec![vec!["A"], vec!["B"]], "shared", &["ab"])]
     #[case::a_scope_and_the_keys_group_keep_what_both_grant(&["A"], vec![vec!["B"]], "shared", &["ab"])]
-    #[case::a_scope_cannot_pin_a_deployment_outside_its_group(&[], vec![vec!["A"]], "open", &[])]
     #[case::a_scope_pins_a_deployment_in_its_group(&[], vec![vec!["B"]], "ab", &["ab"])]
-    #[case::a_key_naming_the_deployment_id_stays_kept_to_the_scopes_group(&["open"], vec![vec!["A"]], "open", &[])]
     #[case::a_scope_naming_the_deployment_id_pins_it(&[], vec![vec!["A", "open"]], "open", &["open"])]
     fn a_callers_scopes_each_narrow_to_their_access_groups(
         scoped_group: Registry,
@@ -895,6 +893,35 @@ mod tests {
             Timestamp::now(),
         );
         assert_eq!(ids(resolved.unwrap()), expected);
+    }
+
+    #[rstest]
+    #[case::a_key_and_a_scope_sharing_no_deployment(&["H"], vec![vec!["G"]], "inter")]
+    #[case::two_scopes_sharing_no_deployment(&[], vec![vec!["G"], vec!["H"]], "inter")]
+    #[case::a_scope_pinning_a_deployment_outside_its_group(&[], vec![vec!["H"]], "g-only")]
+    #[case::a_key_naming_the_deployment_id_pinning_outside_a_scopes_group(&["g-only"], vec![vec!["H"]], "g-only")]
+    fn limits_that_leave_none_of_a_models_deployments_refuse_the_caller(
+        #[case] key: &[&str],
+        #[case] scopes: Vec<Vec<&str>>,
+        #[case] name: &str,
+    ) {
+        let registry = registry(json!([
+            {"model_name": "inter", "litellm_params": {"model": "openai/g"}, "model_info": {"id": "g-only", "access_groups": ["G"]}},
+            {"model_name": "inter", "litellm_params": {"model": "openai/h"}, "model_info": {"id": "h-only", "access_groups": ["H"]}},
+        ]));
+        let key_models = owned(key);
+        let scope_models: Vec<Vec<String>> = scopes.iter().map(|scope| owned(scope)).collect();
+        let caller = Caller {
+            key_models: &key_models,
+            allowed_models: &key_models,
+            scope_models: &scope_models,
+            ..Caller::default()
+        };
+        let refused = resolve_request(&registry, name, false, caller, None, None, Timestamp::now());
+        assert!(
+            matches!(&refused, Err(Error::NoPermittedDeployments { model }) if model == "inter"),
+            "{refused:?}"
+        );
     }
 
     #[rstest]

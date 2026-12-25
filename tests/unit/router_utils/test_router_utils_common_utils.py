@@ -1,5 +1,6 @@
 import logging
 from itertools import chain
+from types import SimpleNamespace
 from typing import Dict, Final, List, Optional, Union
 from unittest.mock import Mock
 
@@ -464,9 +465,9 @@ def _shared_name_router() -> Router:
     )
 
 
-def _auth_held_to_an_end_user_or_project_list() -> UserAPIKeyAuth:
-    auth: Final = UserAPIKeyAuth(api_key="hashed-key")
-    auth.apply_object_model_scopes((("G",),))
+def _auth_held_to(scope: tuple[str, ...], key_models: list[str] | None = None) -> UserAPIKeyAuth:
+    auth: Final = UserAPIKeyAuth(api_key="hashed-key", models=key_models or [])
+    auth.apply_object_model_scopes((scope,))
     return auth
 
 
@@ -475,7 +476,9 @@ def _auth_held_to_an_end_user_or_project_list() -> UserAPIKeyAuth:
     ("auth", "expected"),
     [
         pytest.param(UserAPIKeyAuth(api_key="hashed-key"), {"open", "grouped"}, id="unrestricted"),
-        pytest.param(_auth_held_to_an_end_user_or_project_list(), {"grouped"}, id="end-user-or-project"),
+        pytest.param(_auth_held_to(("G",)), {"grouped"}, id="end-user-or-project"),
+        pytest.param(_auth_held_to(("G",), key_models=["gpub"]), {"grouped"}, id="team-under-a-key-naming-the-model"),
+        pytest.param(_auth_held_to(("G", "gp*")), {"open", "grouped"}, id="a-pattern-reaching-the-model"),
         pytest.param(
             UserAPIKeyAuth(api_key="hashed-key").with_customer_model_scopes((("G",),)),
             {"grouped"},
@@ -499,7 +502,7 @@ async def test_a_callers_other_model_lists_keep_a_shared_name_to_their_access_gr
     router: Final = _shared_name_router()
     metadata: Final = {"user_api_key_auth": auth}
 
-    healthy: Final = await router.select("gpub", {"metadata": metadata}, kind="healthy")
+    healthy: Final = await router.select("gpub", {"model": "gpub", "metadata": metadata}, kind="healthy")
     served: Final = {
         (
             await router.acompletion(
@@ -522,6 +525,67 @@ async def test_a_model_list_reaching_a_pinned_deployment_through_a_pattern_keeps
     )
 
     assert response._hidden_params["model_id"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_an_auth_object_carrying_only_key_models_still_routes_by_them() -> None:
+    auth: Final = SimpleNamespace(models=["G"], team_models=[])
+
+    healthy: Final = await _shared_name_router().select(
+        "gpub", {"model": "gpub", "metadata": {"user_api_key_auth": auth}}, kind="healthy"
+    )
+
+    assert [deployment["model_info"]["id"] for deployment in healthy] == ["grouped"]
+
+
+def _disjoint_groups_router() -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "inter",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-1", "mock_response": "g"},
+                "model_info": {"id": "g-only", "access_groups": ["G"]},
+            },
+            {
+                "model_name": "inter",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-2", "mock_response": "h"},
+                "model_info": {"id": "h-only", "access_groups": ["H"]},
+            },
+            {
+                "model_name": "solo",
+                "litellm_params": {"model": "openai/gpt-6.3-astra", "api_key": "key-3", "mock_response": "solo"},
+                "model_info": {"id": "solo"},
+            },
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_model_limits_sharing_no_deployment_of_the_model_refuse_with_a_model_access_error() -> None:
+    auth: Final = _auth_held_to(("G",), key_models=["H"])
+
+    with pytest.raises(litellm.PermissionDeniedError) as refused:
+        await _disjoint_groups_router().acompletion(
+            model="inter", messages=[{"role": "user", "content": "hi"}], metadata={"user_api_key_auth": auth}
+        )
+
+    assert refused.value.status_code == 403
+    assert "model limits" in refused.value.message
+    assert "'inter'" in refused.value.message
+
+
+@pytest.mark.asyncio
+async def test_a_model_refused_by_model_limits_still_falls_back() -> None:
+    auth: Final = _auth_held_to(("G",), key_models=["H"])
+
+    response: Final = await _disjoint_groups_router().acompletion(
+        model="inter",
+        messages=[{"role": "user", "content": "hi"}],
+        metadata={"user_api_key_auth": auth},
+        fallbacks=["solo"],
+    )
+
+    assert response._hidden_params["model_id"] == "solo"
 
 
 class TestAddModelFileIdMappings:

@@ -9,7 +9,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use litellm_router_types::{ModelEntry, SpecialModel};
 use serde_json::Value;
 
-use crate::registry::Deployment;
+use crate::{error::Error, registry::Deployment};
 
 /// One `model_info.access_windows` entry (`ModelAccessWindow`), validated when the deployment
 /// was added.
@@ -161,7 +161,8 @@ pub fn filter_reserved(
 /// restrict the key and reach `model`; otherwise its `allowed_models` (`models` plus
 /// `team_models`) do. Each of `scope_models` then narrows the same way on its own, so a deployment
 /// stays only when every list that grants groups grants one of its own. `model_groups` are the
-/// access groups the rows listed for `model` carry.
+/// access groups the rows listed for `model` carry. When the scopes leave none of `model`'s
+/// deployments the caller is refused with [`Error::NoPermittedDeployments`].
 pub fn filter_by_access_groups(
     model: &str,
     deployments: Vec<Arc<Deployment>>,
@@ -169,7 +170,7 @@ pub fn filter_by_access_groups(
     allowed_models: &[String],
     scope_models: &[Vec<String>],
     model_groups: impl FnOnce() -> BTreeSet<String>,
-) -> Vec<Arc<Deployment>> {
+) -> Result<Vec<Arc<Deployment>>, Error> {
     let special = |list: &[String], kind| {
         list.iter()
             .any(|m| ModelEntry::of(m) == ModelEntry::Special(kind))
@@ -182,7 +183,7 @@ pub fn filter_by_access_groups(
     let caller_narrows = !allowed_models.is_empty() && !whole(key.unwrap_or(allowed_models));
     let scopes: Vec<&Vec<String>> = scope_models.iter().filter(|s| !whole(s)).collect();
     if deployments.is_empty() || (!caller_narrows && scopes.is_empty()) {
-        return deployments;
+        return Ok(deployments);
     }
     let model_groups = model_groups();
     let granted = |list: &[String]| -> BTreeSet<&String> {
@@ -201,14 +202,19 @@ pub fn filter_by_access_groups(
     } else {
         granted(allowed_models)
     };
-    let narrowing: Vec<BTreeSet<&String>> = std::iter::once(caller_groups)
-        .chain(scopes.into_iter().map(|scope| granted(scope)))
+    let scope_groups: Vec<BTreeSet<&String>> = scopes
+        .into_iter()
+        .map(|scope| granted(scope))
+        .filter(|groups| !groups.is_empty())
+        .collect();
+    let narrowing: Vec<&BTreeSet<&String>> = std::iter::once(&caller_groups)
+        .chain(&scope_groups)
         .filter(|groups| !groups.is_empty())
         .collect();
     if narrowing.is_empty() {
-        return deployments;
+        return Ok(deployments);
     }
-    deployments
+    let kept: Vec<Arc<Deployment>> = deployments
         .into_iter()
         .filter(|d| {
             narrowing.iter().all(|groups| {
@@ -218,7 +224,13 @@ pub fn filter_by_access_groups(
                     .any(|g| groups.contains(g))
             })
         })
-        .collect()
+        .collect();
+    if kept.is_empty() && !scope_groups.is_empty() {
+        return Err(Error::NoPermittedDeployments {
+            model: model.to_owned(),
+        });
+    }
+    Ok(kept)
 }
 
 #[cfg(test)]

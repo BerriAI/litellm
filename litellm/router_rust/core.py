@@ -185,9 +185,9 @@ from litellm.router_rust.routing_stores import (
 )
 from litellm.router_rust.steps.access import (
     caller_fields,
-    pinned_deployment_scope_grants,
     pinned_deployment_wildcard_grant,
     selection_refusal,
+    wildcard_scope_grants,
 )
 from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks, narrowed_for_custom_pick
 from litellm.router_rust.steps.plugins import SYNC_PATH_MESSAGE, candidate_models, run_plugins
@@ -3125,11 +3125,11 @@ class RustCore(
         )
         if pinned_grant is not None:
             fields["allowed_models"] = list(pinned_grant)
-        pinned_scopes: Final = pinned_deployment_scope_grants(
+        pattern_scopes: Final = wildcard_scope_grants(
             request.get("model"), fields.get("scope_models"), team_id, self.registry()
         )
-        if pinned_scopes is not None:
-            fields["scope_models"] = pinned_scopes
+        if pattern_scopes is not None:
+            fields["scope_models"] = pattern_scopes
         if filter_tags:
             fields["filter_tags"] = True
         if request_carries_image(messages, request):
