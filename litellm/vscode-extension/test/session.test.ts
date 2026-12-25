@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   RENEW_BEFORE_EXPIRY_MS,
   ROTATION_GRACE_MS,
@@ -14,7 +14,7 @@ import {
   type SessionDeps,
   type TokenClient,
 } from "../src/session";
-import type { RefreshResult, SsoSession } from "../src/sso";
+import type { RefreshResult, SettledRefresh, SsoSession } from "../src/sso";
 
 const ROOT = "https://litellm.example.com";
 const NOW = 10_000_000;
@@ -57,6 +57,7 @@ interface Harness {
   readonly refreshed: SsoSession[];
   readonly revoked: SsoSession[];
   readonly warnings: string[];
+  readonly infos: string[];
   readonly changes: { count: number };
   readonly changeKinds: SessionChange[];
 }
@@ -72,6 +73,7 @@ const harness = (
   const refreshed: SsoSession[] = [];
   const revoked: SsoSession[] = [];
   const warnings: string[] = [];
+  const infos: string[] = [];
   const changes = { count: 0 };
   const changeKinds: SessionChange[] = [];
   const tokens: TokenClient = {
@@ -90,19 +92,19 @@ const harness = (
     sleep: async (milliseconds) => {
       clock.now += milliseconds;
     },
-    log: { info: () => undefined, warn: (message) => warnings.push(message), error: () => undefined },
+    log: { info: (message) => infos.push(message), warn: (message) => warnings.push(message), error: () => undefined },
     onDidChange: (change) => {
       changes.count += 1;
       changeKinds.push(change);
     },
     signInRefusal,
   });
-  return { manager, secrets, refreshed, revoked, warnings, changes, changeKinds };
+  return { manager, secrets, refreshed, revoked, warnings, infos, changes, changeKinds };
 };
 
 const stored = (secrets: MemorySecrets): unknown => JSON.parse(secrets.values.get(sessionKey(ROOT)) ?? "null");
 
-const rotated = (session: SsoSession): RefreshResult => ({
+const rotated = (session: SsoSession): SettledRefresh => ({
   kind: "ok",
   session: { ...session, accessToken: "access-2", refreshToken: "refresh-2", expiresAt: NOW + 3_600_000 },
 });
@@ -383,6 +385,44 @@ describe("two VS Code windows renewing one SSO session", () => {
     expect(clock.now - NOW).toBeGreaterThanOrEqual(ROTATION_GRACE_MS);
     expect(secrets.values.has(sessionKey(ROOT))).toBe(false);
     expect(lonely.changes).toEqual(["session_ended"]);
+  });
+});
+
+describe("a renewal the gateway answers after the extension stopped waiting", () => {
+  const expired = ssoSession({ expiresAt: NOW - 1 });
+  const lateRenewal = (): { readonly refresh: () => Promise<RefreshResult>; readonly settle: (answer: SettledRefresh) => void } => {
+    const gate = { settle: (_answer: SettledRefresh): void => undefined };
+    const answer = new Promise<SettledRefresh>((resolve) => {
+      gate.settle = resolve;
+    });
+    return { refresh: async () => ({ kind: "still_waiting", reason: "no answer within 15 seconds", answer }), settle: (late) => gate.settle(late) };
+  };
+
+  it.each<readonly [string, SettledRefresh, string, readonly SessionChange[]]>([
+    [
+      "saves a renewed sign-in and says the sign-in changed",
+      rotated(expired),
+      `The gateway at ${ROOT} answered the LiteLLM sign-in renewal late, and the renewed sign-in was saved`,
+      ["renewed_late"],
+    ],
+    ["logs a rejection", { kind: "invalid_grant" }, `The gateway at ${ROOT} rejected the late LiteLLM sign-in renewal (invalid_grant)`, []],
+    [
+      "logs a gateway that never answered",
+      { kind: "failed", reason: "token refresh could not reach the gateway: no answer within 120 seconds" },
+      `The late LiteLLM sign-in renewal for ${ROOT} did not succeed: token refresh could not reach the gateway: no answer within 120 seconds`,
+      [],
+    ],
+  ])("%s", async (_, answer, settledLine, changes) => {
+    const late = lateRenewal();
+    const { manager, warnings, infos, changeKinds } = harness(late.refresh);
+    await manager.save(ROOT, expired);
+    expect(await manager.credential(ROOT)).toEqual({ kind: "renewal_unavailable", reason: "no answer within 15 seconds" });
+    expect(warnings).toEqual([
+      `The gateway at ${ROOT} has not answered the LiteLLM sign-in renewal yet (no answer within 15 seconds). The current sign-in is kept, and the renewed one is saved if the gateway still answers`,
+    ]);
+    late.settle(answer);
+    await vi.waitFor(() => expect([...warnings, ...infos]).toContain(settledLine));
+    expect(changeKinds.slice(1)).toEqual(changes);
   });
 });
 

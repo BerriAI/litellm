@@ -33,7 +33,7 @@ export interface SessionAccess {
   endSession(root: string, rejectedApiKey: string): Promise<void>;
 }
 
-export type SessionChange = "signed_in" | "signed_out" | "session_ended";
+export type SessionChange = "signed_in" | "signed_out" | "session_ended" | "renewed_late";
 
 export interface SessionDeps {
   readonly secrets: SecretStore;
@@ -260,7 +260,9 @@ export class SessionManager implements SessionAccess {
         this.deps.log.warn(`Could not renew the LiteLLM sign-in for ${root}, keeping it: ${result.reason}`);
         return { kind: "failed", reason: result.reason };
       case "still_waiting":
-        this.deps.log.warn(`The gateway at ${root} has not answered the LiteLLM sign-in renewal (${result.reason}). The sign-in is kept, and a late answer is saved`);
+        this.deps.log.warn(
+          `The gateway at ${root} has not answered the LiteLLM sign-in renewal yet (${result.reason}). The current sign-in is kept, and the renewed one is saved if the gateway still answers`,
+        );
         this.keepLateAnswer(root, session, result.answer);
         return { kind: "failed", reason: result.reason };
     }
@@ -269,16 +271,33 @@ export class SessionManager implements SessionAccess {
   private keepLateAnswer(root: string, spent: SsoSession, answer: Promise<SettledRefresh>): void {
     this.lateRenewals.set(root, spent.refreshToken);
     void answer
-      .then(async (late) => {
-        if (late.kind === "ok") {
-          await this.storeRenewal(root, spent, late.session);
-        }
-      })
+      .then((late) => this.settleLateAnswer(root, spent, late))
       .finally(() => {
         if (this.lateRenewals.get(root) === spent.refreshToken) {
           this.lateRenewals.delete(root);
         }
       });
+  }
+
+  private async settleLateAnswer(root: string, spent: SsoSession, late: SettledRefresh): Promise<void> {
+    switch (late.kind) {
+      case "ok": {
+        const lookup = await this.storeRenewal(root, spent, late.session);
+        if (lookup.kind === "ok" && lookup.apiKey === late.session.accessToken) {
+          this.deps.log.info(`The gateway at ${root} answered the LiteLLM sign-in renewal late, and the renewed sign-in was saved`);
+          this.deps.onDidChange("renewed_late");
+          return;
+        }
+        this.deps.log.info(`The gateway at ${root} answered the LiteLLM sign-in renewal late, but the sign-in had changed by then, so the answer was not used`);
+        return;
+      }
+      case "invalid_grant":
+        this.deps.log.warn(`The gateway at ${root} rejected the late LiteLLM sign-in renewal (invalid_grant)`);
+        return;
+      case "failed":
+        this.deps.log.warn(`The late LiteLLM sign-in renewal for ${root} did not succeed: ${late.reason}`);
+        return;
+    }
   }
 
   private async storeRenewal(root: string, renewed: SsoSession, refreshed: SsoSession): Promise<CredentialLookup> {

@@ -1,6 +1,6 @@
 import { APIConnectionError, APIError } from "openai";
 import type { ChatCompletionChunk, ChatCompletionCreateParamsStreaming } from "openai/resources/chat/completions";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type * as vscode from "vscode";
 import type { ApiResult } from "../src/api";
 import type { CopilotApi, CopilotConnection } from "../src/copilot";
@@ -20,6 +20,7 @@ import {
 } from "../src/provider";
 import { effectiveSettings, loadPolicy, parsePowerShellPolicy, signInModeRefusal } from "../src/policy";
 import { SessionManager, type CredentialLookup, type SecretStore, type SessionAccess, type StoredSession } from "../src/session";
+import type { SettledRefresh } from "../src/sso";
 import { StatusController } from "../src/status";
 import { CancellationTokenSource, LanguageModelTextPart, LanguageModelToolCallPart } from "./vscode-mock";
 
@@ -1518,5 +1519,50 @@ describe("a GitHub account with no Copilot seat", () => {
     expect(reloaded.accountContext().noCopilotSeat).toBe(false);
     status.dispose();
     reloaded.dispose();
+  });
+});
+
+describe("a sign-in renewal the gateway answers late", () => {
+  it("lists the models again on its own once the late answer for an expired sign-in is saved", async () => {
+    const expired: StoredSession = {
+      kind: "sso",
+      accessToken: "expired-access",
+      refreshToken: "refresh-1",
+      expiresAt: 1_000,
+      clientId: "client",
+      tokenEndpoint: `${SESSION_ROOT}/token`,
+      revocationEndpoint: `${SESSION_ROOT}/revoke`,
+      resource: SESSION_ROOT,
+      userId: "u-1",
+      teamId: undefined,
+      userEmail: undefined,
+      userAlias: undefined,
+    };
+    const gate = { settle: (_answer: SettledRefresh): void => undefined };
+    const answer = new Promise<SettledRefresh>((resolve) => {
+      gate.settle = resolve;
+    });
+    const inputs = new FakeInputs();
+    const sessions = new SessionManager({
+      secrets: new MemorySecrets(),
+      tokens: { refresh: async () => ({ kind: "still_waiting", reason: "no answer within 15 seconds", answer }), revoke: async () => undefined },
+      now: () => 5_000,
+      sleep: async () => undefined,
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined },
+      onDidChange: (change) => inputs.fire(change),
+      signInRefusal: () => undefined,
+    });
+    await sessions.save(SESSION_ROOT, expired);
+    const client = fakeGateway();
+    const { provider } = harness({ gateway: client, sessions, onDidChangeInputs: inputs.subscribe });
+    const modelListChanges: number[] = [];
+    provider.onDidChangeLanguageModelChatInformation(() => modelListChanges.push(1));
+    await expect(provider.provideLanguageModelChatInformation(prepare(undefined), token())).rejects.toThrow(/Could not renew your LiteLLM sign-in/);
+    expect(client.listCalls).toEqual([]);
+    gate.settle({ kind: "ok", session: { ...expired, accessToken: "renewed-access", refreshToken: "refresh-2", expiresAt: 3_600_000 } });
+    await vi.waitFor(() => expect(modelListChanges).toHaveLength(1));
+    const listed = await provider.provideLanguageModelChatInformation(prepare(undefined), token());
+    expect(listed.map((entry) => entry.id)).toEqual(["gpt-5.6"]);
+    expect(client.listCalls.map((call) => call.apiKey)).toEqual(["renewed-access"]);
   });
 });
