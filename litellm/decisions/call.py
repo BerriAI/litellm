@@ -19,6 +19,7 @@ from litellm.decisions.google_format import GOOGLE_REQUEST_KEY, GoogleDecisionsC
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER, normalize_drop_params
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info, request_set_prices
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     async_convert_urls_to_base64,
@@ -1154,6 +1155,9 @@ def prepare_call(
                 **({"vertex_location": served_location} if served_location is not None else {}),
             },
             custom_llm_provider=provider,
+        )
+        logging_obj.set_per_call_pricing(
+            per_call_model_info(canonical_model, provider, kwargs, "decisions"), request_set_prices(kwargs)
         )
     return DecisionsCall(
         model=canonical_model,

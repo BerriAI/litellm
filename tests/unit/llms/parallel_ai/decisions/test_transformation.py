@@ -266,6 +266,29 @@ async def test_deployment_query_price_replaces_the_catalog_price(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [True, False])
+async def test_a_per_call_query_price_replaces_the_catalog_price(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, use_async: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.parallel.ai/v1/decisions").respond(json=PAYLOAD)
+    price: Final = 25 * litellm.model_cost["parallel_ai/decision"]["input_cost_per_query"]
+    request: Final = {
+        "model": "parallel_ai/decision",
+        "input": "Example",
+        "questions": [{"type": "predicate", "name": "available", "instructions": "Available?"}],
+        "api_key": "test-key",
+        "input_cost_per_query": price,
+    }
+
+    response: Final = await litellm.adecisions(**request) if use_async else litellm.decisions(**request)
+
+    assert response._hidden_params["response_cost"] == pytest.approx(price)
+    await GLOBAL_LOGGING_WORKER.clear_queue()
+
+
+@pytest.mark.asyncio
 async def test_query_price_on_another_provider_leaves_its_token_billing_alone(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

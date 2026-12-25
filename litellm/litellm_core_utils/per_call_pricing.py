@@ -6,6 +6,7 @@ from typing import Final, Literal
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.cost.shared.decisions_pricing import decisions_pricing_fields
 from litellm.cost.shared.rate_keys import without_cache_thresholds_the_entry_replaces
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo
@@ -81,7 +82,7 @@ def _router_deployment_model_info(kwargs: Mapping[str, object]) -> Mapping[str, 
 
 
 def per_call_model_info(
-    model: str, custom_llm_provider: str, kwargs: Mapping[str, object], mode: Literal["chat", "embedding"]
+    model: str, custom_llm_provider: str, kwargs: Mapping[str, object], mode: Literal["chat", "embedding", "decisions"]
 ) -> ModelInfo | None:
     """The full price entry for one call, or None when the cost map (or the Router's registered deployment entry)
     already prices it. The cost map row for the model is overlaid with the registered deployment entry and then with
@@ -89,9 +90,7 @@ def per_call_model_info(
     The entry travels on the logging object and is never written into ``litellm.model_cost``, so the next call for the
     same model name is priced from the cost map again."""
     deployment: Final = _router_deployment_model_info(kwargs)
-    registered: Final = (
-        as_str_mapping(litellm.model_cost.get(str(deployment["id"]))) if deployment is not None else None
-    )
+    registered: Final = _cost_map_entry(str(deployment["id"])) if deployment is not None else None
     custom: Final = {
         field: kwargs[field]
         for field in CustomPricingLiteLLMParams.model_fields
@@ -110,7 +109,7 @@ def per_call_model_info(
         "mode": mode,
         "supported_openai_params": None,
     }
-    row: Final = _catalog_row(model, custom_llm_provider) or unmapped
+    row: Final = _priced_for_mode(_catalog_row(model, custom_llm_provider) or unmapped, mode)
     catalog: Final = (
         {
             **without_cache_thresholds_the_entry_replaces(row, registered),
@@ -154,6 +153,18 @@ def _tiers_with_flat_overrides(catalog: Mapping[str, object], custom: Mapping[st
     if not overrides or not isinstance(tiers, (list, tuple)) or not tiers:
         return {}
     return {"tiered_pricing": [{**tier, **overrides} for tier in _TIERS.validate_python(tiers)]}
+
+
+def _priced_for_mode(
+    row: Mapping[str, object], mode: Literal["chat", "embedding", "decisions"]
+) -> Mapping[str, object]:
+    if mode != "decisions":
+        return row
+    return {**row, **decisions_pricing_fields(_cost_map_entry(str(row.get("key"))) or {})}
+
+
+def _cost_map_entry(key: str) -> Mapping[str, object] | None:
+    return as_str_mapping(litellm.model_cost.get(key))
 
 
 def _catalog_row(model: str, custom_llm_provider: str) -> ModelInfo | None:
