@@ -4976,17 +4976,27 @@ async def test_a_turn_sent_without_tools_takes_only_the_retrieve_tool_headroom_a
 
 
 @pytest.mark.asyncio
-async def test_redrive_rounds_stop_at_max_agentic_loops(
+async def test_redrive_rounds_stop_at_max_agentic_loops_with_an_answer_that_calls_no_tool(
     openai_upstream: respx.Route, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    openai_upstream.mock(side_effect=lambda request: httpx.Response(200, json=_openai_tool_call_payload()))
+    openai_upstream.mock(
+        side_effect=[
+            *(httpx.Response(200, json=_openai_tool_call_payload()) for _ in range(3)),
+            httpx.Response(200, json=_openai_text_payload("row 37: NEEDLE-4417")),
+        ]
+    )
     redrive: Final = _redrive(_chat_redrive_rows(), [_retrieve_tool_definition()])
-    guardrail, _ = _redriving_headroom(*[redrive] * 5)
+    guardrail, received = _redriving_headroom(*[redrive] * 5)
 
     response: Final = await _ask_chat(guardrail, monkeypatch, max_agentic_loops=2)
 
-    assert len(openai_upstream.calls) == 3
+    assert response.choices[0].message.content == "row 37: NEEDLE-4417"
     assert not response.choices[0].message.tool_calls
+    assert len(openai_upstream.calls) == 4
+    last: Final = json.loads(openai_upstream.calls[-1].request.content)
+    assert last["tool_choice"] == "none"
+    assert last["messages"][-1]["role"] == "tool"
+    assert len(received) == 2
 
 
 def _anthropic_retrieve_tool() -> dict[str, object]:
@@ -5367,3 +5377,27 @@ def test_a_translated_redrive_replaces_the_calls_tools_only_when_they_changed(
     translated: Final = redrive_in_answer_shape(request, sent, litellm.ModelResponse(), [], "gpt-4o", "openai")
 
     assert (None if translated.tools is None else [tool["function"]["name"] for tool in translated.tools]) == names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "stream"])
+async def test_a_fourth_fetch_in_one_messages_turn_gets_the_client_an_answer(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "<API_KEY>")
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "use_chat_completions_url_for_anthropic_messages", True)
+    upstream: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            *(httpx.Response(200, json=_openai_tool_call_payload()) for _ in range(4)),
+            httpx.Response(200, json=_openai_text_payload("row 37: NEEDLE-4417")),
+        ]
+    )
+    redrive: Final = _redrive(_messages_redrive_rows(), [_anthropic_retrieve_tool()])
+    guardrail, _ = _redriving_headroom(*[redrive] * 5)
+
+    answer: Final = await _ask_messages(guardrail, monkeypatch, stream)
+
+    assert answer == ("row 37: NEEDLE-4417", [])
+    assert len(upstream.calls) == 5
+    assert json.loads(upstream.calls[-1].request.content)["tool_choice"] == "none"

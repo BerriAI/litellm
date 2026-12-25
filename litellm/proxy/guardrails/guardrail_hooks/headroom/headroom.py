@@ -23,7 +23,8 @@ from litellm.integrations.custom_guardrail import (
     log_guardrail_information,
 )
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
-from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
+from litellm.litellm_core_utils.agentic_loop_settings import DEFAULT_MAX_AGENTIC_LOOPS, validated_max_agentic_loops
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, has_attributes, require_attributes
 from litellm.litellm_core_utils.prompt_templates.factory import (
     get_attribute_or_key,
     get_tool_calls_from_response,
@@ -538,6 +539,18 @@ def _store_request_contexts(
         request_data[HEADROOM_REQUEST_CONTEXT_KEY] = contexts
         return
     request_data.pop(HEADROOM_REQUEST_CONTEXT_KEY, None)
+
+
+def _at_agentic_loop_cap(kwargs: object) -> bool:
+    """Whether this call is the last one the agentic loop may follow up (``max_agentic_loops``, default 3)."""
+    settings: Final = as_str_mapping(kwargs) or {}
+    depth: Final = settings.get("_agentic_loop_depth")
+    configured: Final = validated_max_agentic_loops(
+        settings.get("max_agentic_loops"), field="litellm_params.max_agentic_loops"
+    )
+    return (int(depth) if isinstance(depth, (int, str)) else 0) >= (
+        DEFAULT_MAX_AGENTIC_LOOPS if configured is None else configured
+    )
 
 
 def _retrieve_hash(tool_call: Mapping[str, object]) -> str:
@@ -1366,6 +1379,10 @@ class HeadroomGuardrail(CustomGuardrail):
             return False
         return not any(c.issued_hashes & called_hashes and self._issuer_of(c) is not None for c in contexts)
 
+    def answers_tool_calls_at_agentic_loop_cap(self, custom_llm_provider: str, api_surface: str) -> bool:
+        """At the cap LiteLLM answers the retrieve calls itself and asks the model once more, with no tool calls."""
+        return True
+
     async def async_should_run_agentic_loop(
         self,
         response: object,
@@ -1381,7 +1398,7 @@ class HeadroomGuardrail(CustomGuardrail):
         turn: Final = None if own is None else own.gateway_turn
         if turn is not None and _is_responses_api_response(response) and _bridged_from_chat(kwargs):
             return False, {}
-        if own is not None and turn is not None:
+        if own is not None and turn is not None and not _at_agentic_loop_cap(kwargs):
             redrive: Final = await self._answer_gateway_turn(
                 response, messages, tools, stream, model, custom_llm_provider, turn, own.affinity
             )
@@ -1441,7 +1458,12 @@ class HeadroomGuardrail(CustomGuardrail):
             "max_tokens"
         )
         optional_params_without_max_tokens: Final = {
-            k: v for k, v in anthropic_messages_optional_request_params.items() if k != "max_tokens"
+            **{k: v for k, v in anthropic_messages_optional_request_params.items() if k != "max_tokens"},
+            **(
+                {"tool_choice": {"type": "none"} if _is_anthropic_messages_response(response) else "none"}
+                if _at_agentic_loop_cap(kwargs)
+                else {}
+            ),
         }
 
         return AgenticLoopPlan(
