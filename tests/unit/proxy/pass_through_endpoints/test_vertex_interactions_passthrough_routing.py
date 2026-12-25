@@ -169,6 +169,46 @@ def test_alias_is_charged_to_the_requested_group(
     assert recorder.groups.get(timeout=5) == "named-model"
 
 
+class _ChangeModel(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: Mapping[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "model": "unrelated"}
+
+
+@pytest.mark.parametrize(
+    ("allowed", "change_model", "expected"),
+    [("named-model", False, 200), (_MODEL, False, 403), ("named-model", True, 403)],
+)
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_customer_access_uses_the_requested_group_and_rechecks_hook_changes(
+    proxy: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: str,
+    change_model: bool,
+    expected: int,
+    wrapped: bool,
+) -> None:
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, models=["named-model"]).with_customer_model_scopes(((allowed,),))
+
+    monkeypatch.setattr(proxy_server, "master_key", uuid4().hex)
+    monkeypatch.setattr(proxy_server, "user_custom_auth", authenticate)
+    if change_model:
+        monkeypatch.setattr(litellm, "callbacks", [_ChangeModel()])
+    upstream: Final = respx_mock.post(_UPSTREAM).respond(json={"id": _RAW})
+    body: Final = {"model": "named-model", "input": "hello"}
+    response: Final = proxy.post(
+        _SHORT, json={"custom_body": body} if wrapped else body, headers={"x-litellm-api-key": uuid4().hex}
+    )
+    assert response.status_code == expected, response.text
+    if expected == 200:
+        assert json.loads(upstream.calls.last.request.content)["model"] == _MODEL
+    else:
+        assert not upstream.called
+
+
 def test_poll_uses_rotated_credentials_for_the_same_project(proxy: TestClient, respx_mock: respx.MockRouter) -> None:
     credentials: Final = CredentialAccessor.get_credential_values("named")
     renewed: Final = CredentialItem(
