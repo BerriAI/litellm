@@ -753,20 +753,41 @@ async def test_non_stream_tgi_prompt_echo_is_left_out_of_the_answer_and_its_usag
 
 @pytest.mark.usefixtures("httpx_transport")
 @pytest.mark.usefixtures("fake_provider_credentials")
-def test_non_stream_keeps_an_answer_that_starts_with_the_prompt_when_the_echo_is_off(
+@pytest.mark.parametrize("return_full_text", [True, False])
+def test_non_stream_returns_the_endpoint_text_untouched_when_the_caller_sets_return_full_text(
     respx_mock: respx.MockRouter,
+    return_full_text: bool,
 ) -> None:
-    route: Final = respx_mock.post(_TGI_URL).mock(
-        return_value=httpx.Response(200, json=[{"generated_text": "hi there, how are you?"}])
-    )
+    route: Final = respx_mock.post(_TGI_URL).mock(side_effect=_tgi_generate(echo_prompt=True))
 
     response: Final = litellm.completion(
         model="sagemaker/tgi-endpoint",
         messages=[{"role": "user", "content": "hi"}],
-        return_full_text=False,
+        return_full_text=return_full_text,
         aws_region_name="us-east-1",
         num_retries=0,
     )
 
-    assert json.loads(route.calls[0].request.content)["parameters"]["return_full_text"] is False
-    assert response.choices[0].message.content == "hi there, how are you?"
+    assert json.loads(route.calls[0].request.content)["parameters"]["return_full_text"] is return_full_text
+    assert response.choices[0].message.content == "hi" + _TGI_ANSWER
+
+
+@pytest.mark.usefixtures("httpx_transport")
+@pytest.mark.usefixtures("fake_provider_credentials")
+@pytest.mark.parametrize(("echo", "expected_text"), [(True, "Say hi." + _TGI_ANSWER), (False, _TGI_ANSWER)])
+def test_text_completion_keeps_the_tgi_prompt_echo_only_when_the_caller_asks_for_echo(
+    respx_mock: respx.MockRouter,
+    echo: bool,
+    expected_text: str,
+) -> None:
+    respx_mock.post(_TGI_URL).mock(side_effect=_tgi_generate(echo_prompt=True))
+
+    response: Final = litellm.text_completion(
+        model="sagemaker/tgi-endpoint",
+        prompt="Say hi.",
+        echo=echo,
+        aws_region_name="us-east-1",
+        num_retries=0,
+    )
+
+    assert response.choices[0].text == expected_text

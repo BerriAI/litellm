@@ -236,7 +236,7 @@ class SagemakerConfig(BaseConfig):
                     completion_output, subscript(completion_response_choices, "generated_text")
                 )
 
-            if optional_params.get("return_full_text") is not False:
+            if optional_params.get("return_full_text") is None and optional_params.get("echo") is not True:
                 completion_output = completion_output.removeprefix(prompt)
 
             model_response.choices[0].message.content = completion_output
