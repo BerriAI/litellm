@@ -56,10 +56,10 @@ from litellm.litellm_core_utils.token_counter import (
     deployment_input_tokens,
     estimate_image_tokens,
     estimate_media_block_tokens,
-    forget_failed_image_sizes,
     get_image_dimensions,
     has_only_text_content,
     high_detail_image_token_upper_bound,
+    image_download_failures_shared,
     image_urls_sized_once_per_call,
     inline_pdf_token_delta,
     inline_pdf_token_deltas,
@@ -4605,7 +4605,7 @@ def test_an_image_url_is_downloaded_once_per_call_however_often_the_call_sizes_i
     assert downloads.urls == [url, url]
 
 
-def test_an_image_url_whose_download_failed_is_downloaded_again_once_its_failure_is_forgotten(
+def test_an_image_url_whose_download_failed_is_downloaded_again_by_the_next_sizing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     downloads: Final = _ImageDownloads(ConnectionError("unreachable"), _png_bytes(512, 384))
@@ -4615,12 +4615,26 @@ def test_an_image_url_whose_download_failed_is_downloaded_again_once_its_failure
     with image_urls_sized_once_per_call():
         with pytest.raises(ValueError, match="Could not fetch the image URL"):
             get_image_dimensions(url)
-        with pytest.raises(ValueError, match="Could not fetch the image URL"):
-            get_image_dimensions(url)
-        forget_failed_image_sizes()
         retried: Final = get_image_dimensions(url)
 
     assert retried == (512, 384)
+    assert downloads.urls == [url, url]
+
+
+def test_a_failed_image_download_is_shared_only_while_failures_are_shared(monkeypatch: pytest.MonkeyPatch) -> None:
+    downloads: Final = _ImageDownloads(ConnectionError("unreachable"), _png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        with image_download_failures_shared():
+            with pytest.raises(ValueError, match="Could not fetch the image URL"):
+                get_image_dimensions(url)
+            with pytest.raises(ValueError, match="Could not fetch the image URL"):
+                get_image_dimensions(url)
+        after_sharing: Final = get_image_dimensions(url)
+
+    assert after_sharing == (512, 384)
     assert downloads.urls == [url, url]
 
 

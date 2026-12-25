@@ -310,7 +310,22 @@ def image_urls_sized_once_per_call() -> Generator[None]:
         _image_sizes_this_call.reset(token)
 
 
-def forget_failed_image_sizes() -> None:
+_unread_image_sizes_shared: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "unread_image_sizes_shared", default=False
+)
+
+
+@contextlib.contextmanager
+def image_download_failures_shared() -> Generator[None]:
+    token: Final = _unread_image_sizes_shared.set(True)
+    try:
+        yield
+    finally:
+        _unread_image_sizes_shared.reset(token)
+        _forget_unread_image_sizes()
+
+
+def _forget_unread_image_sizes() -> None:
     sizes: Final = _image_sizes_this_call.get()
     if sizes is None:
         return
@@ -322,11 +337,20 @@ def _not_read_from_an_image(sizing: Future[_ImageSize]) -> bool:
     return sizing.done() and (sizing.exception() is not None or not sizing.result().read_from_image)
 
 
+def _reusable(sizing: Future[_ImageSize]) -> bool:
+    return _unread_image_sizes_shared.get() or not _not_read_from_an_image(sizing)
+
+
 def _url_image_dimensions(url: str) -> tuple[int, int]:
     sizes: Final = _image_sizes_this_call.get()
     if sizes is None:
         return _downloaded_image_size(url).dimensions
+    known: Final = sizes.get(url)
+    if known is not None and _reusable(known):
+        return known.result().dimensions
     claim: Final[Future[_ImageSize]] = Future()
+    if known is not None:
+        sizes[url] = claim
     sizing: Final = sizes.setdefault(url, claim)
     if sizing is not claim:
         return sizing.result().dimensions

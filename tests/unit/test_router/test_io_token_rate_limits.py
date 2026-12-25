@@ -3062,11 +3062,7 @@ async def test_a_chat_whose_image_cannot_be_downloaded_still_counts_its_text_tow
 
 
 
-@pytest.mark.asyncio
-async def test_an_image_that_cannot_be_downloaded_is_fetched_once_however_many_models_size_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(litellm, "user_url_validation", False)
+async def _fetches_of_an_unreachable_image_for(model_count: int) -> int:
     url: Final = f"https://images.example.com/{uuid4().hex}.png"
     router: Final = Router(
         model_list=[
@@ -3080,10 +3076,9 @@ async def test_an_image_that_cannot_be_downloaded_is_fetched_once_however_many_m
                 },
                 "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
             }
-            for index in range(3)
+            for index in range(model_count)
         ],
         optional_pre_call_checks=["enforce_model_rate_limits"],
-        enable_pre_call_checks=True,
     )
     messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
 
@@ -3091,7 +3086,60 @@ async def test_an_image_that_cannot_be_downloaded_is_fetched_once_however_many_m
         image: Final = mock.get(url).mock(side_effect=httpx.ConnectError("unreachable"))
         await router.acompletion(model="limited", messages=messages)
 
-    assert image.call_count == 1
+    return image.call_count
+
+
+@pytest.mark.asyncio
+async def test_an_image_that_cannot_be_downloaded_is_fetched_as_often_however_many_models_size_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+
+    fetches: Final = (await _fetches_of_an_unreachable_image_for(2), await _fetches_of_an_unreachable_image_for(4))
+
+    assert fetches[0] == fetches[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "router_settings",
+    [{"enable_pre_call_checks": True}, {"routing_strategy": "usage-based-routing-v2"}],
+    ids=["context_window_check", "usage_based_routing"],
+)
+async def test_the_itpm_check_sizes_an_image_again_after_an_earlier_check_could_not_download_it(
+    router_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "tight",
+                "litellm_params": {
+                    "model": UNMAPPED_MODEL,
+                    "api_key": "<API_KEY>",
+                    "itpm": 600,
+                    "tpm": 1_000_000,
+                    "mock_response": "hi",
+                },
+                "model_info": {"id": uuid4().hex, "max_input_tokens": 1_000_000},
+            }
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+        **router_settings,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        image: Final = mock.get(url).mock(
+            side_effect=[httpx.ConnectError("first fetch dropped"), httpx.Response(200, content=image_bytes)]
+        )
+        with pytest.raises(litellm.RateLimitError, match="ITPM limit=600"):
+            await router.acompletion(model="tight", messages=messages)
+
+    assert image.call_count == 2
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

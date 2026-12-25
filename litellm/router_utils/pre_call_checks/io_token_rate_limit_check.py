@@ -56,6 +56,7 @@ from litellm.litellm_core_utils.token_counter import (
     count_pretokenized_input,
     deployment_openai_model,
     embedding_input_type,
+    image_download_failures_shared,
     offload_token_count,
     split_embedding_input_tokens,
 )
@@ -1074,9 +1075,13 @@ _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
 def _estimates_by_key(
     request_kwargs: Mapping[str, object], limited: Mapping[_EstimateKey, _DeploymentT]
 ) -> Mapping[_EstimateKey, int]:
-    return MappingProxyType(
-        {key: _estimate_input_tokens(request_kwargs, deployment, model=key[0]) for key, deployment in limited.items()}
-    )
+    with image_download_failures_shared():
+        return MappingProxyType(
+            {
+                key: _estimate_input_tokens(request_kwargs, deployment, model=key[0])
+                for key, deployment in limited.items()
+            }
+        )
 
 
 async def async_deployments_the_request_fits(
