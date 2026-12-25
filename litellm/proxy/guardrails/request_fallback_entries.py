@@ -250,50 +250,34 @@ def _log_records_with_scan(
     }
 
 
-def _added_by_scan(request_bucket: Mapping[str, object], key: str) -> bool:
-    return key not in _GUARDRAIL_LOG_KEYS and key not in request_bucket
-
-
-def _adopted_bucket(
-    request_bucket: Mapping[str, object], scanned_bucket: Mapping[str, object], with_log_records: bool
-) -> Mapping[str, object]:
-    state: Final = {key: value for key, value in scanned_bucket.items() if _added_by_scan(request_bucket, key)}
-    return {**state, **(_log_records_with_scan(request_bucket, scanned_bucket) if with_log_records else {})}
-
-
-def _adopt_scan_bucket(
-    request: dict[str, object],  # mutable-ok: the proxy request payload guardrails keep their state in
+def _adopt_log_records_into(
+    request: dict[str, object],  # mutable-ok: the proxy request payload guardrails log their runs in
     field: str,
     scanned_bucket: Mapping[str, object],
-    with_log_records: bool,
 ) -> None:
     request_bucket: Final = request.get(field)
+    records: Final = _log_records_with_scan(as_str_mapping(request_bucket) or {}, scanned_bucket)
     if isinstance(request_bucket, dict):
-        request_bucket.update(_adopted_bucket(request_bucket, scanned_bucket, with_log_records))
+        request_bucket.update(records)
         return
-    adopted: Final = dict(_adopted_bucket({}, scanned_bucket, with_log_records))
-    request[field] = adopted  # rebind-ok: the request keeps the scan's guardrail state
+    adopted: Final = dict(records)
+    request[field] = adopted  # rebind-ok: the request keeps the blocking scan's guardrail records
 
 
-def _adopt_scan_metadata(
-    request: dict[str, object],  # mutable-ok: the proxy request payload guardrails keep their state in
+def _adopt_scan_log_records(
+    request: dict[str, object],  # mutable-ok: the proxy request payload guardrails log their runs in
     scanned: Mapping[str, object],
-    *,
-    with_log_records: bool,
 ) -> None:
     for field in _METADATA_FIELDS:
         if (scanned_bucket := as_str_mapping(scanned.get(field))) is not None:
-            _adopt_scan_bucket(request, field, scanned_bucket, with_log_records)
+            _adopt_log_records_into(request, field, scanned_bucket)
 
 
 def _scan_bucket(bucket: object) -> object:
     fields: Final = as_str_mapping(bucket)
     if fields is None:
         return bucket
-    logs: Final = {
-        key: list(log) for key in _GUARDRAIL_LOG_KEYS if (log := as_object_list(fields.get(key))) is not None
-    }
-    return {**fields, **logs}
+    return _SNAPSHOT.validate_python(independent_snapshot(dict(fields)))
 
 
 def _detached_params(params: object) -> object:
@@ -369,11 +353,10 @@ async def _scan_once(
         with fallback_entry_scan():
             result: Final = await scanner(scan_input)
     except Exception:
-        _adopt_scan_metadata(request, scan_input, with_log_records=True)
+        _adopt_scan_log_records(request, scan_input)
         _sync_guardrail_info_to_logging_obj(request, request.get("litellm_logging_obj"))
         raise
     scanned: Final = scan_input if result is None else result
-    _adopt_scan_metadata(request, scanned, with_log_records=False)
     for run in guardrail_log_entries(scanned)[len(guardrail_log_entries(request)) :]:
         add_guardrail_run_to_request_log(request, run)
     rerouted: Final = {"model": scanned["model"]} if scanned.get("model", sent_model) != sent_model else {}

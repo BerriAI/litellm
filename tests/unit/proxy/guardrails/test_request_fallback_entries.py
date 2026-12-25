@@ -312,7 +312,7 @@ class _TokenMintingScanner:
 
 
 @pytest.mark.asyncio
-async def test_guardrail_metadata_from_each_entry_scan_reaches_the_next_scan_and_the_request() -> None:
+async def test_an_entry_scan_masks_the_entry_but_leaves_the_requests_token_map_as_it_was() -> None:
     request_metadata: Final = {"pii_tokens": {"<FRUIT_1>": "from the request"}}
     first: Final = _entry("backup-a", [{"role": "user", "content": "first entry"}])
     second: Final = _entry("backup-b", [{"role": "user", "content": "second entry"}])
@@ -320,10 +320,9 @@ async def test_guardrail_metadata_from_each_entry_scan_reaches_the_next_scan_and
     rebuilt: Final = await scan_request_fallback_entries(request, _TokenMintingScanner())
     assert [entry["messages"] for entry in rebuilt["fallbacks"]] == [
         [{"role": "user", "content": "<FRUIT_2>"}],
-        [{"role": "user", "content": "<FRUIT_3>"}],
+        [{"role": "user", "content": "<FRUIT_2>"}],
     ]
-    assert sorted(rebuilt["metadata"]["pii_tokens"]) == ["<FRUIT_1>", "<FRUIT_2>", "<FRUIT_3>"]
-    assert request["metadata"] == rebuilt["metadata"]
+    assert rebuilt["metadata"] == request_metadata
 
 
 @pytest.mark.asyncio
@@ -513,7 +512,7 @@ async def test_an_entry_scans_guardrail_runs_are_billed_in_the_requests_records_
     assert {key: filter_record[key] for key in _filter_run(0, 0, 0, 0)} == _filter_run(0.75, 3, 0.75, 3)
     assert entry_only == {"guardrail_name": "entry-only", "guardrail_mode": "pre_call"}
     assert rebuilt["metadata"]["_pre_call_executed_guardrails"] == ["f"]
-    assert rebuilt["metadata"]["pii_tokens"] == {"<PERSON_9>": "Margaret"}
+    assert "pii_tokens" not in rebuilt["metadata"]
     assert logging_obj.litellm_params["metadata"]["standard_logging_guardrail_information"] == [
         filter_record,
         entry_only,
@@ -561,7 +560,7 @@ async def test_an_entry_scan_leaves_the_requests_own_metadata_objects_in_place()
     )
     rebuilt: Final = await scan_request_fallback_entries(request, _RecordingScanner())
     assert rebuilt["metadata"]["user_api_key_budget_reservation"] is reservation
-    assert rebuilt["metadata"]["applied_guardrails"] == ["fake"]
+    assert "applied_guardrails" not in rebuilt["metadata"]
 
 
 @pytest.mark.asyncio
@@ -626,7 +625,7 @@ class _VaultScanner:
 
 
 @pytest.mark.asyncio
-async def test_an_entry_scan_keeps_the_state_a_guardrail_saved_for_the_primary() -> None:
+async def test_an_entry_scan_leaves_the_guardrail_state_saved_for_the_primary_as_it_was() -> None:
     scanner: Final = _VaultScanner()
     request: Final = _request(
         metadata={"vault_id": "vault-primary"},
@@ -634,8 +633,7 @@ async def test_an_entry_scan_keeps_the_state_a_guardrail_saved_for_the_primary()
     )
     rebuilt: Final = await scan_request_fallback_entries(request, scanner)
     assert scanner.minted == ["vault-1", "vault-2"]
-    assert rebuilt["metadata"]["vault_id"] == "vault-primary"
-    assert rebuilt["metadata"]["first_seen_by_entry"] == "vault-1"
+    assert rebuilt["metadata"] == {"vault_id": "vault-primary"}
 
 
 @pytest.mark.asyncio

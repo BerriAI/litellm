@@ -1177,7 +1177,7 @@ class _NameTokenGuardrail(CustomGuardrail):
 
 
 @pytest.mark.asyncio
-async def test_a_token_a_guardrail_mints_for_a_fallbacks_entry_stays_in_the_request_metadata(
+async def test_a_token_a_guardrail_mints_for_a_fallbacks_entry_stays_out_of_the_request_metadata(
     proxy_logging, make_user_api_key_auth, monkeypatch
 ):
     monkeypatch.setattr(litellm, "callbacks", [_NameTokenGuardrail()])
@@ -1190,7 +1190,7 @@ async def test_a_token_a_guardrail_mints_for_a_fallbacks_entry_stays_in_the_requ
     )
     (entry,) = out["fallbacks"]
     assert entry["messages"] == [{"role": "user", "content": "My colleague <PERSON_1> will join"}]
-    assert out["metadata"]["pii_tokens"] == {"<PERSON_1>": "Margaret"}
+    assert out["metadata"]["pii_tokens"] == {}
 
 
 class _SensitiveRouteGuardrail(CustomGuardrail):
