@@ -483,27 +483,6 @@ def drop_params_env_flag(environ: Mapping[str, str], logger: logging.Logger) -> 
     return env_flag(environ, name, logger)
 
 
-def safe_divide(
-    numerator: float,
-    denominator: float,
-    default: float = 0,
-) -> int | float:
-    """
-    Safely divide two numbers, returning a default value if denominator is zero.
-
-    Args:
-        numerator: The number to divide
-        denominator: The number to divide by
-        default: Value to return if denominator is zero (defaults to 0)
-
-    Returns:
-        The result of numerator/denominator, or default if denominator is zero
-    """
-    if denominator == 0:
-        return default
-    return numerator / denominator
-
-
 def _is_litellm_limit_rejection(exception: BaseException) -> bool:
     from litellm.exceptions import RateLimitErrorCategory
 

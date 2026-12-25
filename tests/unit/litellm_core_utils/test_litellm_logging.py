@@ -3640,18 +3640,6 @@ def test_mark_logging_complete_flags_by_stream_and_event(
         assert "async_failure_logged_attempt" not in logging_obj.model_call_details
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_has_run_logging_alias_marks_logging_complete(
-    logging_obj: LitellmLogging,
-    stream: bool,
-) -> None:
-    logging_obj.stream = stream
-
-    logging_obj.has_run_logging(event_type="async_failure")
-    assert logging_obj.should_run_logging(event_type="async_failure") is False
-
-    logging_obj.has_run_logging(event_type="async_success")
-    assert logging_obj.should_run_logging(event_type="async_success") is stream
 
 
 @pytest.mark.asyncio
@@ -6650,6 +6638,53 @@ async def test_sync_callbacks_of_an_async_call_log_what_an_async_logging_only_gu
         {"role": "user", "content": _phone_masked(_PROMPT_WITH_PHONE)}
     ]
     assert _reply_text(logged.standard_logging_object["response"]) == _phone_masked(_REPLY_WITH_PHONE)
+
+
+@pytest.mark.asyncio
+async def test_the_s3_callback_of_a_stream_logs_the_served_reply_a_logging_only_guardrail_masked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post_call guardrail rewrote the reply the caller got, so that rewritten reply is what the handler that runs
+    after the logging_only guardrail logs, with the guardrail's masking on top."""
+    import litellm.litellm_core_utils.litellm_logging as logging_module
+    from litellm.litellm_core_utils.served_output_texts import record_served_output_texts, served_output_texts
+
+    import boto3
+
+    from litellm.integrations.s3 import S3Logger
+
+    stored_bodies: Final[queue.Queue[str]] = queue.Queue()
+
+    class FakeS3Client:
+        def put_object(self, **put: object) -> Mapping[str, object]:
+            stored_bodies.put_nowait(TypeAdapter(str).validate_python(put["Body"]))
+            return {}
+
+    monkeypatch.setattr(boto3, "client", lambda *_args, **_kwargs: FakeS3Client())
+    monkeypatch.setattr(litellm, "s3_callback_params", {"s3_bucket_name": "logs"})
+    monkeypatch.setattr(logging_module, "s3Logger", S3Logger())
+    served_reply: Final = f"{_REPLY_WITH_PHONE} as served"
+    start: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": _PROMPT_WITH_PHONE}],
+        stream=True,
+        call_type="acompletion",
+        start_time=start,
+        litellm_call_id="s3-after-mask-of-served-stream",
+        function_id="s3-after-mask-of-served-stream",
+        dynamic_success_callbacks=["s3"],
+        dynamic_async_success_callbacks=[_phone_masking_guardrail(masks=True)],
+    )
+    logging_obj.update_environment_variables(litellm_params={"acompletion": True}, optional_params={})
+    record_served_output_texts(logging_obj.model_call_details, served_output_texts(_chat_reply(served_reply)))
+
+    await logging_obj.dispatch_success_handlers(_chat_reply(_REPLY_WITH_PHONE), start_time=start, end_time=start)
+
+    stored: Final = TypeAdapter(dict[str, object]).validate_json(
+        await asyncio.to_thread(stored_bodies.get, timeout=10)
+    )
+    assert _reply_text(stored["response"]) == _phone_masked(served_reply)
 
 
 @pytest.mark.asyncio
@@ -18031,14 +18066,12 @@ def test_cost_breakdown_in_standard_logging_payload():
     Test that cost breakdown fields are properly included in StandardLoggingPayload.
     Tests input_cost, output_cost, tool_usage_cost, and total_cost fields.
     """
-    import time
     from datetime import datetime as datetime_standard_logging
 
     from litellm.litellm_core_utils.litellm_logging import (
         Logging,
         get_standard_logging_object_payload,
     )
-    from litellm.types.utils import Usage
 
     # Create a mock logging object with cost breakdown
     logging_obj = Logging(

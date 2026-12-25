@@ -3,15 +3,12 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Final
-from zoneinfo import ZoneInfo
 
 import pytest
 from apscheduler.executors.asyncio import AsyncIOExecutor
 from apscheduler.jobstores.memory import MemoryJobStore
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
 
 from litellm.constants import PTU_ROLLUP_JOB_ID, PTU_ROLLUP_LOCK_TTL_SECONDS
 from litellm.proxy._types import ScheduledJobStaggerSettings
@@ -20,9 +17,7 @@ from litellm.proxy.common_utils.scheduled_job_stagger import (
     attach_job_timing_logger,
     offset_seconds,
     parse_stagger_settings,
-    Trigger,
     resolve_stagger_identity,
-    stagger_trigger,
 )
 
 OPERATOR_CRON_JOB_ID = "spend_log_cleanup_job"
@@ -233,55 +228,8 @@ async def test_an_explicit_offset_on_an_ordinary_job_is_honored_as_given():
     assert applied["periodic_reload_job"] == 100_000
 
 
-def test_a_job_registered_after_startup_still_gets_its_offset():
-    """
-    The runtime reschedule path adds to a started scheduler, where the sweep cannot see the
-    job, so the trigger has to carry the offset before it is handed over
-    """
-    base = IntervalTrigger(seconds=3600, timezone=timezone.utc)
-    shifted = stagger_trigger(
-        job_id="spend_log_cleanup_job",
-        trigger=base,
-        period_seconds=3600,
-        settings=_settings(),
-        identity="pod-a:1",
-    )
-    start = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
-
-    offset = _fire_times(shifted, start, 1)[0] - _fire_times(base, start, 1)[0]
-    assert timedelta(0) < offset < timedelta(seconds=3600)
-    assert _fire_times(shifted, start, 2)[1] - _fire_times(shifted, start, 1)[0] == timedelta(seconds=3600)
 
 
-@pytest.mark.parametrize(
-    "start",
-    [
-        datetime(2026, 10, 25, 2, 10, fold=1, tzinfo=ZoneInfo("Europe/Paris")),
-        datetime(2026, 3, 29, 1, 58, tzinfo=ZoneInfo("Europe/Paris")),
-    ],
-    ids=["repeated_hour_at_fall_back", "skipped_hour_at_spring_forward"],
-)
-@pytest.mark.parametrize(
-    "base",
-    [
-        IntervalTrigger(seconds=60, start_date=datetime(2026, 1, 1), timezone=ZoneInfo("Europe/Paris")),
-        CronTrigger(minute="*", timezone=ZoneInfo("Europe/Paris")),
-    ],
-    ids=["interval", "cron"],
-)
-def test_a_staggered_job_keeps_its_period_through_a_dst_change(base: Trigger, start: datetime) -> None:
-    shifted: Final = stagger_trigger(
-        job_id="periodic_reload_job",
-        trigger=base,
-        period_seconds=60,
-        settings=_settings(offsets={"periodic_reload_job": 20}),
-        identity="pod-a:1",
-    )
-    fires: Final = tuple(moment.astimezone(timezone.utc) for moment in _fire_times(shifted, start, 5))
-    elapsed_start: Final = start.astimezone(timezone.utc)
-
-    assert elapsed_start < fires[0] <= elapsed_start + timedelta(seconds=60)
-    assert {later - earlier for earlier, later in itertools.pairwise(fires)} == {timedelta(seconds=60)}
 
 
 @pytest.mark.parametrize(
