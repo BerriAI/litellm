@@ -1304,10 +1304,43 @@ def _build_drops_enum(node: Mapping[str, JsonValue], types_keeping_enums: Abstra
     return isinstance(node_type, str) and node_type.lower() not in types_keeping_enums and "anyOf" not in node
 
 
+_KEYWORDS_BESIDE_AN_ENUM_THE_BUILD_MAY_KEEP: Final = frozenset({"anyOf", "oneOf", "allOf", "const"})
+_ENUM_VALUE_TYPES: Final = ("boolean", "integer", "number", "string")
+
+
+def _build_drops_listed_enum(node: Mapping[str, JsonValue], types_keeping_enums: AbstractSet[str]) -> bool:
+    match node.get("type"):
+        case list() as types if _KEYWORDS_BESIDE_AN_ENUM_THE_BUILD_MAY_KEEP.isdisjoint(node):
+            return all(isinstance(t, str) and t.lower() not in types_keeping_enums for t in types)
+        case _:
+            return False
+
+
+def _build_drops_untyped_enum(node: Mapping[str, JsonValue]) -> bool:
+    return (
+        "type" not in node
+        and _KEYWORDS_BESIDE_AN_ENUM_THE_BUILD_MAY_KEEP.isdisjoint(node)
+        and not _is_untyped_string_enum(node)
+    )
+
+
+def _types_holding(value: JsonValue) -> tuple[str, ...]:
+    return ("null",) if value is None else tuple(t for t in _ENUM_VALUE_TYPES if _json_type_holds(t, value))
+
+
+def _enum_holding_the_same_types(values: JsonValue) -> JsonValue:
+    if not isinstance(values, list):
+        return values
+    earliest: Final = dict(zip(map(_types_holding, reversed(values)), reversed(tuple(enumerate(values)))))
+    return [value for _, value in sorted(earliest.values(), key=lambda indexed: indexed[0])]
+
+
 def _gemini_receives(keyword: object, node: Mapping[str, JsonValue], types_keeping_enums: AbstractSet[str]) -> bool:
     match keyword:
         case "enum":
-            return not _build_drops_enum(node, types_keeping_enums)
+            return not (
+                _build_drops_enum(node, types_keeping_enums) or _build_drops_listed_enum(node, types_keeping_enums)
+            )
         case str() if keyword in _KEYWORDS_AN_ENUM_NODE_READS:
             return "enum" in node
         case str():
@@ -1327,7 +1360,7 @@ def _subschemas_gemini_receives(
             }
         case "items", dict() as items:
             return _schema_gemini_receives(items, types_keeping_enums, depth + 1)
-        case "anyOf", list() as branches:
+        case "anyOf" | "oneOf" | "allOf", list() as branches:
             return [_schema_gemini_receives(branch, types_keeping_enums, depth + 1) for branch in branches]
         case _:
             return value
@@ -1345,7 +1378,9 @@ def _node_gemini_receives(
         else received
     )
     return {
-        keyword: _subschemas_gemini_receives(keyword, value, types_keeping_enums, depth)
+        keyword: _enum_holding_the_same_types(value)
+        if keyword == "enum" and _build_drops_untyped_enum(node)
+        else _subschemas_gemini_receives(keyword, value, types_keeping_enums, depth)
         for keyword, value in kept.items()
     }
 

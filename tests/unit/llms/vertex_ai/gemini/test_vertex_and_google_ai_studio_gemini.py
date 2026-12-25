@@ -832,6 +832,37 @@ def test_a_shared_def_holding_only_keywords_gemini_drops_maps_like_one_holding_a
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    ("field", "code"),
+    [
+        ({"$ref": "#/$defs/Code"}, lambda size: {"type": ["integer", "null"], "enum": list(range(size))}),
+        ({"$ref": "#/$defs/Code"}, lambda size: {"type": ["number"], "enum": list(range(size))}),
+        ({"$ref": "#/$defs/Code"}, lambda size: {"description": "A product code.", "enum": list(range(size))}),
+        (
+            {"$ref": "#/$defs/Code"},
+            lambda size: {"oneOf": [{**_PRODUCT_CODE, "x-codes": list(range(size))}, {"type": "string"}]},
+        ),
+        ({"allOf": [{"$ref": "#/$defs/Code"}]}, lambda size: {"type": ["integer", "null"], "enum": list(range(size))}),
+    ],
+    ids=["nullable-integer-enum", "number-list-enum", "untyped-enum", "extension-in-one-of", "enum-in-all-of"],
+)
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.8-flash"])
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_tool_whose_shared_enum_the_build_drops_maps_the_same_when_its_copy_passes_the_limit(
+    config: VertexGeminiConfig, model: str, field: dict[str, object], code: Callable[[int], dict[str, object]]
+) -> None:
+    def mapped_tools(size: int) -> object:
+        return config.map_openai_params(
+            non_default_params={"tools": [_codes_tool("codes", 150, field, code(size))]},
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )["tools"]
+
+    assert mapped_tools(20_000) == mapped_tools(600)
+
+
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
 def test_an_untyped_enum_beside_prefix_items_maps_the_same_when_an_extension_takes_its_copy_past_the_limit(
     config: VertexGeminiConfig,
