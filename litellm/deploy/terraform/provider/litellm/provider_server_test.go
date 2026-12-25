@@ -85,14 +85,14 @@ func TestModelAccessGroupsWithoutRefreshAfterUpgrade(t *testing.T) {
 		wantReads   int
 		wantPatch   []string
 	}{
-		"omitted keeps the model's groups":         {status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g1, wantPlanned: g1, wantReads: 1},
-		"omitted on a model without groups":        {status: 200, reply: found(""), config: omitted, wantState: none, wantPlanned: none, wantReads: 1},
-		"empty list removes the model's groups":    {status: 200, reply: found(`, "access_groups": ["g1"]`), config: none, wantState: g1, wantPlanned: none, wantReads: 1, wantPatch: []string{}},
-		"new list replaces the model's groups":     {status: 200, reply: found(`, "access_groups": ["g1"]`), config: g2, wantState: g1, wantPlanned: g2, wantReads: 1, wantPatch: []string{"g2"}},
-		"saved null is read again":                 {savedGroups: `, "access_groups": null`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g1, wantPlanned: g1, wantReads: 1},
-		"saved groups are not read again":          {savedGroups: `, "access_groups": ["g2"]`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g2, wantPlanned: g2},
-		"saved empty list is not read again":       {savedGroups: `, "access_groups": []`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: none, wantPlanned: none},
-		"missing model is planned as unknown":      {status: 200, reply: `{"data": []}`, config: omitted, wantState: omitted, wantPlanned: cty.UnknownVal(groupsType), wantReads: 1},
+		"omitted keeps the model's groups":      {status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g1, wantPlanned: g1, wantReads: 1},
+		"omitted on a model without groups":     {status: 200, reply: found(""), config: omitted, wantState: none, wantPlanned: none, wantReads: 1},
+		"empty list removes the model's groups": {status: 200, reply: found(`, "access_groups": ["g1"]`), config: none, wantState: g1, wantPlanned: none, wantReads: 1, wantPatch: []string{}},
+		"new list replaces the model's groups":  {status: 200, reply: found(`, "access_groups": ["g1"]`), config: g2, wantState: g1, wantPlanned: g2, wantReads: 1, wantPatch: []string{"g2"}},
+		"saved null is read again":              {savedGroups: `, "access_groups": null`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g1, wantPlanned: g1, wantReads: 1},
+		"saved groups are not read again":       {savedGroups: `, "access_groups": ["g2"]`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: g2, wantPlanned: g2},
+		"saved empty list is not read again":    {savedGroups: `, "access_groups": []`, status: 200, reply: found(`, "access_groups": ["g1"]`), config: omitted, wantState: none, wantPlanned: none},
+		"missing model is planned as unknown":   {status: 200, reply: `{"data": []}`, config: omitted, wantState: omitted, wantPlanned: cty.UnknownVal(groupsType), wantReads: 1},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
