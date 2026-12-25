@@ -2958,7 +2958,11 @@ class LiteLLMProxyRequestSetup:
         user_api_key_dict: UserAPIKeyAuth,
         principal: Principal | None = None,
     ) -> StandardLoggingUserAPIKeyMetadata:
-        first_team: Final = principal.teams[0] if principal is not None and principal.teams else None
+        principal_teams: Final = principal.teams if principal is not None else []
+        first_team: Final = next(
+            (team for team in principal_teams if team.id == user_api_key_dict.team_id),
+            principal_teams[0] if principal_teams else None,
+        )
         user_was_remapped: Final = user_api_key_dict.user_id != user_api_key_dict.authenticated_user_id
         user: Final = principal.user if principal is not None and not user_was_remapped else None
         organization: Final = principal.organization if principal is not None else None

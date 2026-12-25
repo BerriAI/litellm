@@ -4281,6 +4281,19 @@ def test_logged_identity_falls_back_to_the_key_for_each_part_the_principal_lacks
     }
 
 
+def test_logged_team_is_the_principal_team_the_key_is_scoped_to_wherever_it_is_listed():
+    key_team_listed_last: Final = _principal(
+        teams=[
+            TeamIdentity(id="principal-team", name="principal-team-alias"),
+            TeamIdentity(id="key-team", name="key-team-as-the-principal-names-it"),
+        ]
+    )
+
+    assert _logged_identity(key_team_listed_last) == _KEY_IDENTITY | {
+        "user_api_key_team_alias": "key-team-as-the-principal-names-it",
+    }
+
+
 @pytest.mark.parametrize(
     ("principal", "identity"),
     [(_full_principal(), _PRINCIPAL_IDENTITY), (None, _KEY_IDENTITY)],
