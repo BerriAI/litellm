@@ -131,7 +131,12 @@ class VertexAIResponsesAPIConfig(OpenAIResponsesAPIConfig):
         env_location: Final = (
             None if explicit_location is not None else VertexBase.safe_get_vertex_ai_location(MappingProxyType({}))
         )
-        if env_location is not None and self._publisher.serving_location(env_location) is None:
+        names_its_location: Final = api_base_vertex_location(api_base) is not None
+        if (
+            env_location is not None
+            and not names_its_location
+            and self._publisher.serving_location(env_location) is None
+        ):
             verbose_logger.warning(
                 "Vertex AI serves %s publisher models from %s only, so VERTEXAI_LOCATION=%s is served from %s",
                 self._publisher.name,

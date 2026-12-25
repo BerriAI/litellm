@@ -785,14 +785,18 @@ def resolve_vertex_location_for_cost(
     """
     if custom_llm_provider is None or not custom_llm_provider.startswith("vertex_ai"):
         return None
-    from litellm.llms.vertex_ai.responses.transformation import served_vertex_responses_location
+    from litellm.llms.vertex_ai.responses.transformation import (
+        api_base_vertex_location,
+        served_vertex_responses_location,
+    )
     from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 
     empty: Final[Mapping[str, object]] = MappingProxyType({})
     explicit_location: Final = VertexBase.explicit_vertex_ai_location(
         optional_params or empty
     ) or VertexBase.explicit_vertex_ai_location(litellm_params or empty)
-    responses_location: Final = served_vertex_responses_location(model, explicit_location)
+    api_base_location: Final = api_base_vertex_location((litellm_params or empty).get("api_base"))
+    responses_location: Final = served_vertex_responses_location(model, api_base_location or explicit_location)
     if responses_location is not None:
         return responses_location
     configured_location: Final = explicit_location or VertexBase.safe_get_vertex_ai_location(empty)

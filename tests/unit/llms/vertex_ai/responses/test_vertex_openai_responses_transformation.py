@@ -453,8 +453,10 @@ def test_store_stays_unset_when_the_caller_leaves_it_out(respx_mock: respx.MockR
         {"type": "web_search_preview_2025_03_11"},
         {"type": "code_interpreter", "container": {"type": "auto"}},
         {"type": "mcp", "server_label": "docs", "server_url": "https://mcp.example", "require_approval": "never"},
+        {"type": "image_generation"},
+        {"type": "computer_use_preview", "display_width": 1024, "display_height": 768, "environment": "browser"},
     ),
-    ids=("web_search", "dated_web_search_preview", "code_interpreter", "remote_mcp"),
+    ids=("web_search", "dated_web_search_preview", "code_interpreter", "remote_mcp", "image_generation", "computer_use"),
 )
 def test_drop_params_omits_hosted_tools_and_background_and_keeps_the_rest(
     hosted_tool: dict[str, object], respx_mock: respx.MockRouter
@@ -803,6 +805,54 @@ def test_an_env_location_outside_the_publisher_regions_logs_that_global_serves_i
         )
     logged: Final = any(f"VERTEXAI_LOCATION={env_location} is served from global" in r.getMessage() for r in caplog.records)
     assert logged is warns
+
+
+@pytest.mark.parametrize(
+    ("api_base_location", "env_location", "uplifted"),
+    (("global", "us", False), ("us", None, True)),
+    ids=("global-api-base-under-us-env", "us-api-base"),
+)
+def test_the_model_group_price_follows_the_location_api_base_names(
+    api_base_location: str, env_location: str | None, uplifted: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if env_location is not None:
+        monkeypatch.setenv("VERTEXAI_LOCATION", env_location)
+    host: Final = "aiplatform.us.rep.googleapis.com" if api_base_location == "us" else "aiplatform.googleapis.com"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "sol",
+                "litellm_params": {
+                    "model": "vertex_ai/openai/gpt-6.2-sol",
+                    "vertex_project": "unit-project",
+                    "api_base": f"https://{host}/v1/projects/unit-project/locations/{api_base_location}/publishers/openai/v1",
+                },
+            }
+        ]
+    )
+    info: Final = router.get_model_group_info(model_group="sol")
+    assert info is not None and info.deployment_pricing
+    row: Final = _row("gpt-6.2-sol")
+    multiplier: Final = RATE.validate_python(row["regional_endpoint_uplift_multiplier"]) if uplifted else 1.0
+    assert info.deployment_pricing[0].costs["input_cost_per_token"] == pytest.approx(
+        multiplier * RATE.validate_python(row["input_cost_per_token"])
+    )
+
+
+def test_no_location_warning_when_api_base_names_where_the_call_goes(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("VERTEXAI_LOCATION", "europe-west4")
+    respx_mock.post(US_ENDPOINT).mock(return_value=httpx.Response(200, json=_response("gpt-6-luna")))
+    with caplog.at_level("WARNING", logger="LiteLLM"):
+        _ = litellm.responses(
+            model="vertex_ai/openai/gpt-6-luna",
+            input="Say hello",
+            vertex_project="unit-project",
+            api_base="https://aiplatform.us.rep.googleapis.com/v1/projects/unit-project/locations/us",
+            num_retries=0,
+        )
+    assert not any("VERTEXAI_LOCATION=europe-west4" in record.getMessage() for record in caplog.records)
 
 
 async def _proxy_style_cost(endpoint: str, location: str) -> float:

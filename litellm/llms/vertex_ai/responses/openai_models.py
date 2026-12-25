@@ -8,7 +8,9 @@ from litellm.llms.vertex_ai.responses.publisher import FIELDS, OBJECTS, VertexRe
 from litellm.types.router import GenericLiteLLMParams
 
 _PUBLISHER_PREFIX: Final = "openai/"
-_HOSTED_TOOL_TYPES: Final = frozenset({"file_search", "code_interpreter", "mcp"})
+_HOSTED_TOOL_TYPES: Final = frozenset(
+    {"file_search", "code_interpreter", "mcp", "image_generation", "computer_use_preview"}
+)
 _WEB_SEARCH_TOOL_PREFIX: Final = "web_search"
 _CHAT_PARAMS: Final = (
     "max_tokens",
