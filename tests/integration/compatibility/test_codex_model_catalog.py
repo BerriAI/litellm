@@ -18,6 +18,7 @@ import pytest
 import yaml
 from pydantic import JsonValue
 
+from litellm import get_model_info
 from litellm.constants import PROXY_CONFIG_RELOAD_INTERVAL_SECONDS
 from tests.integration._support.client import (
     JSON_OBJECT,
@@ -477,10 +478,10 @@ def test_models_whose_model_info_the_group_cannot_read_keep_listing(gateway: Gat
         rate_limited: Final = _model_name("codex-unreadable-tpm")
         unreadable_context: Final = _model_name("codex-unreadable-context")
         control: Final = _model_name("codex-readable-control")
-        _new_model(scenario, numbered, model_info={"description": 12345})
-        _new_model(scenario, rate_limited, model_info={"tpm": "many"})
-        _new_model(scenario, unreadable_context, model_info={"max_input_tokens": "lots"})
-        _new_model(scenario, control)
+        _new_model(scenario, numbered, model=f"openai/custom-{uuid.uuid4().hex}", model_info={"description": 12345})
+        _new_model(scenario, rate_limited, model=f"openai/custom-{uuid.uuid4().hex}", model_info={"tpm": "many"})
+        _new_model(scenario, unreadable_context, model="openai/gpt-4.1-mini", model_info={"max_input_tokens": "lots"})
+        _new_model(scenario, control, model="openai/gpt-4.1-nano")
         written_at: Final = time.monotonic()
         names: Final = frozenset({numbered, rate_limited, unreadable_context, control})
 
@@ -493,8 +494,9 @@ def test_models_whose_model_info_the_group_cannot_read_keep_listing(gateway: Gat
 
         assert names <= set(listed), sorted(listed)
         assert (groups[numbered]["description"], groups[rate_limited]["tpm"]) == (None, None), groups
-        assert groups[control]["max_input_tokens"] is not None, groups[control]
-        assert groups[unreadable_context]["max_input_tokens"] == groups[control]["max_input_tokens"], groups
+        catalog_context: Final = get_model_info("openai/gpt-4.1-mini")["max_input_tokens"]
+        assert groups[unreadable_context]["max_input_tokens"] == catalog_context, groups[unreadable_context]
+        assert groups[control]["max_input_tokens"] == get_model_info("openai/gpt-4.1-nano")["max_input_tokens"]
 
 
 def test_blocked_deployment_tiers_are_ignored(gateway: Gateway) -> None:

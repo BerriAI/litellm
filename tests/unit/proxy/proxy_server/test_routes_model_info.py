@@ -2209,6 +2209,42 @@ def test_model_group_info_reports_no_description_for_a_configured_description_th
     assert descriptions == {"numbered": None, "described": "A local coder"}
 
 
+def test_model_group_info_answers_when_a_deployment_has_a_non_finite_token_limit(
+    client: TestClient,
+    auth_as: Callable[[], AbstractContextManager[object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "nan-limited",
+                "litellm_params": {"model": "hosted_vllm/qa-nan-coder", "api_base": "https://vllm-nan.example/v1"},
+                "model_info": {"max_input_tokens": "nan"},
+            },
+            {
+                "model_name": "inf-limited",
+                "litellm_params": {"model": "hosted_vllm/qa-inf-coder", "api_base": "https://vllm-inf.example/v1"},
+                "model_info": {"max_output_tokens": float("inf")},
+            },
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", router.model_list)
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+
+    with auth_as():
+        response: Final = client.get("/model_group/info")
+
+    assert response.status_code == 200, response.text
+    limits: Final = {
+        group["model_group"]: (group["max_input_tokens"], group["max_output_tokens"])
+        for group in response.json()["data"]
+    }
+    assert limits == {"nan-limited": (None, None), "inf-limited": (None, None)}
+
+
 @pytest.mark.parametrize(("team_id", "efforts"), [(_BYOK_TEAM_ID, ["low", "high", "max"]), ("team-other", None)])
 def test_model_group_info_describes_a_team_model_under_the_public_name_its_team_calls(
     client, auth_as, monkeypatch, team_id: str, efforts: list[str] | None

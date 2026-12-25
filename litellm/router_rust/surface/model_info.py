@@ -159,7 +159,10 @@ def _without_unpriced_bedrock_base_model(entry: object) -> object:
     return without(mapping, "base_model")
 
 
-_GROUP_FIELDS: Final = tuple(ModelGroupInfo.model_fields)
+_FIELDS_ROUTER_CORE_SETS_IN_THE_SEED: Final = frozenset(
+    {"supported_endpoints", "supported_reasoning_efforts", "supports_fast_mode", "supports_continuation"}
+)
+_NORMALIZED_FIELDS: Final = frozenset(ModelGroupInfo.model_fields) - _FIELDS_ROUTER_CORE_SETS_IN_THE_SEED
 
 
 @cache
@@ -171,17 +174,22 @@ def _wire_form(value: object) -> object:
     return list(value) if isinstance(value, tuple) else value
 
 
+def _finite(value: object) -> bool:
+    return not isinstance(value, float) or math.isfinite(value)
+
+
 def _already_readable(model_info: Mapping[str, object]) -> bool:
     """Whether every ``ModelGroupInfo`` field of ``model_info`` already holds the value its validation gives,
     checked in one validator call so a clean deployment costs no per-field work."""
-    given: Final = {field: model_info[field] for field in _GROUP_FIELDS if model_info.get(field) is not None}
+    given: Final = {field: model_info[field] for field in _NORMALIZED_FIELDS if model_info.get(field) is not None}
     if not given:
         return True
     try:
         validated: Final = ModelGroupInfo.model_validate({"model_group": "", "providers": [], **given})
     except ValidationError:
         return False
-    return {field: _wire_form(getattr(validated, field)) for field in given} == given
+    readable: Final = {field: _wire_form(getattr(validated, field)) for field in given}
+    return readable == given and all(_finite(value) for value in readable.values())
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -190,12 +198,14 @@ class _Readable:
 
 
 def _as_group_field(field: str, value: object) -> _Readable | None:
-    """``value`` as ``ModelGroupInfo`` validates ``field``, or ``None`` when it cannot. A boolean the validation
-    accepts, and any value it leaves equal, is kept as given, so a value that was already valid reaches
-    router-core as it does without this step."""
+    """``value`` as ``ModelGroupInfo`` validates ``field``, or ``None`` when it cannot or the number it gives is
+    not finite, which JSON cannot carry. A boolean the validation accepts, and any value it leaves equal, is kept
+    as given, so a value that was already valid reaches router-core as it does without this step."""
     try:
         validated: Final = _group_field_adapter(field).validate_python(value)
     except ValidationError:
+        return None
+    if not _finite(validated):
         return None
     readable: Final = _wire_form(validated)
     as_given: Final = readable == value or ModelGroupInfo.model_fields[field].annotation is bool
@@ -215,7 +225,7 @@ def _warn_ignored_model_info(model_group: str, field: str, value_type: str, outc
 
 
 def _configured_field(field: str, value: object) -> tuple[str, object] | None:
-    if value is None or field not in ModelGroupInfo.model_fields:
+    if value is None or field not in _NORMALIZED_FIELDS:
         return field, value
     readable: Final = _as_group_field(field, value)
     return None if readable is None else (field, readable.value)
@@ -234,7 +244,7 @@ def _with_model_info_the_group_reads(deployment: Mapping[str, object]) -> Mappin
 def _merged_field(
     model_group: str, field: str, value: object, unset: Callable[[str], tuple[_Readable | None, str]]
 ) -> tuple[str, object] | None:
-    if value is None or field not in ModelGroupInfo.model_fields:
+    if value is None or field not in _NORMALIZED_FIELDS:
         return field, value
     readable: Final = _as_group_field(field, value)
     if readable is not None:

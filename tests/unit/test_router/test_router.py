@@ -2524,6 +2524,67 @@ def test_model_group_info_reads_a_boolean_field_as_model_group_info_validates_it
     )
 
 
+def _endpoint_catalog_model() -> str:
+    rows: Final = GetModelCostMap.loaded_model_cost_map()
+    return next(
+        name
+        for name, row in rows.items()
+        if row.get("litellm_provider") == "openai"
+        and row.get("mode") == "chat"
+        and row.get("supported_endpoints")
+        and "deprecation_date" not in row
+    )
+
+
+def test_model_group_info_leaves_a_first_deployment_endpoint_string_unread_as_main_does() -> None:
+    model_group: Final = _named_group("endpoint-coder")
+    catalog_model: Final = _endpoint_catalog_model()
+    router: Final = Router(
+        model_list=[
+            _group_deployment(model_group, f"openai/{catalog_model}", {"supported_endpoints": "/v1/chat/completions"})
+        ]
+    )
+
+    info: Final = _built_group(router, model_group)
+
+    assert GetModelCostMap.loaded_model_cost_map()[catalog_model]["supported_endpoints"]
+    assert info.supported_endpoints is None
+
+
+@pytest.mark.parametrize(
+    "non_finite", ["nan", "inf", float("nan"), float("inf")], ids=["nan-text", "inf-text", "nan", "inf"]
+)
+@pytest.mark.parametrize("catalog_model", ["gpt-4o-2024-11-20", None], ids=["catalog-model", "no-catalog-row"])
+def test_model_group_info_reads_a_non_finite_limit_as_unset_or_the_catalog_value(
+    caplog: pytest.LogCaptureFixture, catalog_model: str | None, non_finite: object
+) -> None:
+    model_group: Final = _named_group("limit-coder")
+    router: Final = Router(
+        model_list=[
+            _group_deployment(
+                model_group,
+                f"openai/{catalog_model}" if catalog_model else f"hosted_vllm/{model_group}",
+                {"max_input_tokens": non_finite},
+            )
+        ]
+    )
+    catalog_value: Final = (
+        GetModelCostMap.loaded_model_cost_map()[catalog_model]["max_input_tokens"] if catalog_model else None
+    )
+    outcome: Final = "uses the catalog's value" if catalog_model else "leaves it unset"
+    value_type: Final = "a string" if isinstance(non_finite, str) else "a decimal"
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        info: Final = _built_group(router, model_group)
+
+    assert info.max_input_tokens == catalog_value
+    assert json.loads(json.dumps(info.model_dump(mode="json"), allow_nan=False))["max_input_tokens"] == catalog_value
+    assert _model_info_warnings(caplog) == [
+        f"A deployment of {model_group} reads {value_type} for model_info.max_input_tokens from its model_info "
+        f"or its cost map row, which the model group cannot read, so it {outcome}"
+    ]
+
+
 def test_model_group_info_warns_once_per_unreadable_field_naming_what_it_reads_instead(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

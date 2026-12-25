@@ -44,20 +44,6 @@ NUMERIC_EDGE_EXPECTED: Final = {
     "huge": 10**12,
 }
 
-MODEL_GROUP_INFO_500: Final = (
-    "BUG: /model_group/info returns 500 for every caller when one deployment's token limit is non-numeric"
-)
-CHAT_500: Final = (
-    "BUG: chat completions return 500 from ModelGroupInfo validation when the deployment's token limit is non-numeric"
-)
-MODEL_GROUP_INFO_500_IDS: Final = frozenset(
-    {"empty-string", "blank-string", "thousands-separator", "word", "nan-string", "inf-string"}
-    | {"empty-list", "list", "empty-object", "object"}
-)
-CHAT_500_IDS: Final = frozenset(
-    {"empty-string", "blank-string", "thousands-separator", "word", "empty-list", "list", "empty-object", "object"}
-)
-
 
 def _listed(gateway: Gateway, path: str) -> dict[str, dict[str, JsonValue]]:
     entries: Final = gateway.get(path)["data"]
@@ -152,11 +138,7 @@ def test_non_numeric_token_limit_is_listed_as_absent_without_breaking_the_listin
 
 
 @pytest.mark.parametrize("value", NON_NUMERIC_LIMITS)
-def test_non_numeric_token_limit_still_serves_chat(
-    gateway: Gateway, value: JsonValue, request: pytest.FixtureRequest
-) -> None:
-    if request.node.callspec.id in CHAT_500_IDS:
-        pytest.skip(CHAT_500)
+def test_non_numeric_token_limit_still_serves_chat(gateway: Gateway, value: JsonValue) -> None:
     with gateway.scenario() as scenario:
         sibling: Final = scenario.model(model=f"openai/custom-{uuid.uuid4().hex}", model_info=SIBLING_LIMITS)
         broken: Final = scenario.model(
@@ -194,11 +176,7 @@ def test_one_malformed_limit_does_not_disturb_the_other(gateway: Gateway, field:
 
 
 @pytest.mark.parametrize("value", NON_NUMERIC_LIMITS + NUMERIC_EDGE_LIMITS)
-def test_malformed_token_limit_keeps_model_group_info_serving(
-    gateway: Gateway, value: JsonValue, request: pytest.FixtureRequest
-) -> None:
-    if request.node.callspec.id in MODEL_GROUP_INFO_500_IDS:
-        pytest.skip(MODEL_GROUP_INFO_500)
+def test_malformed_token_limit_keeps_model_group_info_serving(gateway: Gateway, value: JsonValue) -> None:
     with gateway.scenario() as scenario:
         sibling: Final = scenario.model(model=f"openai/custom-{uuid.uuid4().hex}", model_info=SIBLING_LIMITS)
         broken: Final = scenario.model(
@@ -229,9 +207,6 @@ def test_non_numeric_token_limits_in_config_yaml_are_listed_as_absent(gateway: G
     run: Final = uuid.uuid4().hex
     sibling: Final = f"integration-yaml-sibling-{run}"
     broken: Final = {f"integration-yaml-{parameter.id}-{run}": parameter.values[0] for parameter in NON_NUMERIC_LIMITS}
-    serving: Final = tuple(
-        f"integration-yaml-{parameter.id}-{run}" for parameter in NON_NUMERIC_LIMITS if parameter.id not in CHAT_500_IDS
-    )
     config: Final = tmp_path / "malformed_token_limits.yaml"
     config.write_text(
         json.dumps(
@@ -257,4 +232,4 @@ def test_non_numeric_token_limits_in_config_yaml_are_listed_as_absent(gateway: G
     with owned_proxy(gateway, tmp_path, {}, config=config) as candidate:
         for name in broken:
             _assert_listing_spares_the_sibling(candidate, name, sibling, (None, None))
-        _assert_serves_chat(candidate, sibling, *serving)
+        _assert_serves_chat(candidate, sibling, *broken)
