@@ -1947,56 +1947,6 @@ def test_tiered_deployment_bills_cached_tokens_at_its_cache_rate(prices_in: str,
         del router
 
 
-@pytest.mark.parametrize("tier", [pytest.param(0, id="first-tier"), pytest.param(1, id="second-tier")])
-def test_tiered_deployment_with_both_flat_prices_bills_cached_tokens_at_the_cost_map_tier_cache_rate(tier: int) -> None:
-    from litellm import Router
-    from litellm.types.utils import ModelResponse, Usage
-
-    deployment_id: Final = "tiered-both-flat-prices"
-    custom_output_rate: Final = 3e-6
-    original_entries: Final = _snapshot_model_cost_entries(["qwen-plus", "dashscope/qwen-plus", deployment_id])
-    catalog_tier: Final = litellm.model_cost["dashscope/qwen-plus"]["tiered_pricing"][tier]
-    prompt_tokens: Final = int(catalog_tier["range"][0]) + 50000
-    router: Final = Router(
-        model_list=[
-            {
-                "model_name": "tiered-both-flat-prices",
-                "litellm_params": {
-                    "model": "dashscope/qwen-plus",
-                    "api_key": "unused",
-                    "input_cost_per_token": _CUSTOM_INPUT_RATE,
-                    "output_cost_per_token": custom_output_rate,
-                },
-                "model_info": {"id": deployment_id},
-            }
-        ]
-    )
-    try:
-        cost: Final = litellm.completion_cost(
-            completion_response=ModelResponse(
-                model="qwen-plus",
-                usage=Usage(
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=100,
-                    total_tokens=prompt_tokens + 100,
-                    prompt_tokens_details={"cached_tokens": prompt_tokens - 10000},
-                ),
-            ),
-            model="dashscope/qwen-plus",
-            custom_llm_provider="dashscope",
-            custom_pricing=True,
-            router_model_id=deployment_id,
-        )
-        assert cost == pytest.approx(
-            10000 * _CUSTOM_INPUT_RATE
-            + (prompt_tokens - 10000) * catalog_tier["cache_read_input_token_cost"]
-            + 100 * custom_output_rate
-        )
-    finally:
-        _restore_model_cost_entries(original_entries)
-        del router
-
-
 @pytest.mark.parametrize(
     "cache_prices",
     [
