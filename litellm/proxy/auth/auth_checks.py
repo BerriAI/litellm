@@ -51,7 +51,7 @@ from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
 from litellm.litellm_core_utils.resource_ownership import is_proxy_admin
-from litellm.litellm_core_utils.routing_common_utils import deployments_the_caller_may_use
+from litellm.litellm_core_utils.routing_common_utils import team_may_use_deployment
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.tool_fields import DropPolicy
 from litellm.llms.base_llm.managed_resources.utils import (
@@ -5195,13 +5195,17 @@ def teamless_caller_auth(valid_token: UserAPIKeyAuth | None) -> UserAPIKeyAuth |
     return valid_token
 
 
+def _serves_callers_without_a_team(deployment: Mapping[str, object]) -> bool:
+    return team_may_use_deployment((as_str_mapping(deployment.get("model_info")) or {}).get("team_id"), None)
+
+
 def _routing_serves_teamless_caller(registry: RouterRegistry, model: str, caller: UserAPIKeyAuth) -> bool:
     request: Final = MappingProxyType({"model": model, "metadata": MappingProxyType({"user_api_key_auth": caller})})
     try:
         routable: Final = registry.deployments(model, source="routable", request=request)
     except litellm.BadRequestError:
         return True
-    return not routable or bool(deployments_the_caller_may_use(routable, request))
+    return not routable or any(map(_serves_callers_without_a_team, routable))
 
 
 def _model_access_groups(

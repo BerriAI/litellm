@@ -1995,6 +1995,60 @@ async def test_a_managed_agents_access_group_grants_another_teams_deployment_onl
     assert exc_info.value.code == "403"
 
 
+def _router_where_a_team_and_a_global_deployment_share_generated_ids() -> litellm.Router:
+    params: Final = {"model": "openai/gpt-5.4-nano", "api_key": "k"}
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "twin",
+                "litellm_params": dict(params),
+                "model_info": {"team_id": "team-b", "access_groups": ["twin-team"]},
+            },
+            {"model_name": "twin", "litellm_params": dict(params), "model_info": {"access_groups": ["twin-global"]}},
+        ]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_key_keeps_a_global_deployment_that_shares_a_team_deployments_generated_id():
+    key: Final = UserAPIKeyAuth(api_key="hashed-key", models=["twin-team", "twin-global"])
+
+    assert (
+        await can_key_call_model(
+            model="twin",
+            llm_model_list=None,
+            valid_token=key,
+            llm_router=_router_where_a_team_and_a_global_deployment_share_generated_ids(),
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_teamless_users_group_keeps_a_global_deployment_that_shares_a_team_deployments_generated_id():
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": [], "query_string": b""}
+    )
+
+    assert (
+        await common_checks(
+            request_body={"model": "twin"},
+            team_object=None,
+            user_object=LiteLLM_UserTable(user_id="key-owner", models=["twin-team"]),
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/chat/completions",
+            llm_router=_router_where_a_team_and_a_global_deployment_share_generated_ids(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", user_id="key-owner", models=[]),
+            request=request,
+            skip_budget_checks=True,
+        )
+        is True
+    )
+
+
 # ---------------------------------------------------------------------------
 # Access group cache helpers (_cache_access_object, _delete_cache_access_object)
 # ---------------------------------------------------------------------------
