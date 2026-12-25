@@ -1,8 +1,12 @@
-from collections.abc import Iterable
+import hashlib
+import json
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
+from urllib.parse import urlsplit
 
-from pydantic import TypeAdapter, ValidationError
+import httpx
+from pydantic import SecretStr, TypeAdapter, ValidationError
 from typing_extensions import assert_never
 
 from litellm.types.mcp_server.auth_profile import (
@@ -65,9 +69,61 @@ def _missing_credentials(profile: MCPAuthProfile) -> tuple[str, ...]:
             assert_never(profile)  # pragma: no cover
 
 
+def _is_valid_token_url(value: str) -> bool:
+    if any(ch.isspace() or ch in "#\\" for ch in value):
+        return False
+    try:
+        parts: Final = urlsplit(value)
+        port: Final = parts.port
+        parsed: Final = httpx.URL(value)
+        host: Final = parsed.host
+    except (httpx.InvalidURL, ValueError):
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and port != 0
+        and parts.username is None
+        and parts.password is None
+        and parsed.scheme in ("http", "https")
+        and bool(host)
+        and not parsed.userinfo
+    )
+
+
 def profile_credentials_error(server: str, profiles: Iterable[MCPAuthProfile]) -> InvalidAuthProfiles | None:
     for profile in profiles:
         missing = _missing_credentials(profile)
         if missing:
             return InvalidAuthProfiles(f"Profile '{profile.id}' of MCP server '{server}' requires {', '.join(missing)}")
+        if (
+            isinstance(profile, ClientCredentialsAuthProfile)
+            and profile.token_url is not None
+            and not _is_valid_token_url(profile.token_url)
+        ):
+            return InvalidAuthProfiles(
+                f"Profile '{profile.id}' of MCP server '{server}' has an invalid token_url; "
+                "expected an http:// or https:// URL without embedded credentials or a fragment"
+            )
     return None
+
+
+def profile_secrets(profile: MCPAuthProfile) -> Mapping[str, SecretStr | None]:
+    match profile:
+        case ClientCredentialsAuthProfile():
+            return {"client_id": profile.client_id, "client_secret": profile.client_secret}
+        case StaticAuthProfile():
+            return {"authentication_token": profile.authentication_token}
+        case _:  # pragma: no cover - exhaustiveness guard, unreachable while the union holds
+            assert_never(profile)  # pragma: no cover
+
+
+def _revealed_secrets(profile: MCPAuthProfile) -> tuple[str, Mapping[str, str | None]]:
+    return profile.id, {
+        field: secret.get_secret_value() if secret else None for field, secret in profile_secrets(profile).items()
+    }
+
+
+def profile_secrets_digest(profiles: Iterable[MCPAuthProfile]) -> str:
+    material: Final = json.dumps([_revealed_secrets(profile) for profile in profiles], sort_keys=True)
+    return hashlib.sha256(material.encode()).hexdigest()

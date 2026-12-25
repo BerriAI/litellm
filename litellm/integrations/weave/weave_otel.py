@@ -21,6 +21,7 @@ from litellm.integrations.opentelemetry_utils.base_otel_llm_obs_attributes impor
     safe_set_attribute,
 )
 from litellm.litellm_core_utils.core_helpers import has_attributes, require_attributes
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.safe_json_dumps import jsonable_or_str, safe_dumps
 from litellm.types.integrations.weave_otel import WeaveOtelConfig, WeaveSpanAttributes
 from litellm.types.utils import StandardCallbackDynamicParams
@@ -67,7 +68,7 @@ class WeaveLLMObsOTELAttributes(BaseLLMObsOTELAttributes):
     def set_messages(span: Span, kwargs: Mapping[str, object]):
         """Set input messages as span attributes using OpenInference conventions."""
 
-        messages: Final[object] = kwargs.get("messages") or []
+        messages: Final[object] = logged_request_messages(kwargs.get("messages") or [])
         optional_params: Final = kwargs.get("optional_params") or _NO_FIELDS
 
         prompt: Final = {"messages": messages}

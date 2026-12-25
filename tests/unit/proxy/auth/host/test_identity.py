@@ -171,7 +171,7 @@ async def test_cached_admin_takes_the_end_users_limits_without_touching_the_cach
         token.end_user_rpm_limit,
         token.end_user_max_budget,
         token.end_user_object_permission,
-    ) == (LitellmUserRoles.PROXY_ADMIN, "eu", 7, 3, None, permission)
+    ) == (LitellmUserRoles.PROXY_ADMIN, "eu", 7, 3, 1.5, permission)
     assert (cached.end_user_id, cached.end_user_tpm_limit, cached.end_user_object_permission) == (None, None, None)
 
 
@@ -254,7 +254,7 @@ async def test_master_key_cached_by_one_end_user_carries_none_of_their_limits_to
     )
 
     assert (second.end_user_id, second.end_user_rpm_limit, second.end_user_max_budget) == ("large", None, None)
-    assert (first.end_user_id, first.end_user_rpm_limit, first.end_user_max_budget) == ("small", 3, None)
+    assert (first.end_user_id, first.end_user_rpm_limit, first.end_user_max_budget) == ("small", 3, 2.0)
 
 
 @pytest.mark.asyncio
@@ -301,6 +301,26 @@ async def test_a_key_auto_registered_without_the_key_checks_carries_the_jwt_and_
         token.project_alias,
         token.project_metadata,
     ) == ("hashed", "owner", {"sub": "u"}, "eu", "u@example.com", "jwt-org", {"gpt-a": 2.0}, "alias", {"tier": "gold"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("key_owner", "expected"), [("u", 2), ("someone-else", None), (None, None)])
+async def test_a_key_auto_registered_without_the_key_checks_carries_only_its_own_owners_parallel_request_cap(
+    project_outcome: Callable[[RustIdentity], Awaitable[UserAPIKeyAuth]], key_owner: str | None, expected: int | None
+) -> None:
+    token: Final = await project_outcome(
+        RustIdentity.AutoRegisteredJwt(
+            claims={"sub": "u"},
+            end_user_id=None,
+            user_email=None,
+            org_id=None,
+            user=LiteLLM_UserTable(user_id="u", max_parallel_requests=2),
+            key=UserAPIKeyAuth(token="hashed", user_id=key_owner, max_parallel_requests=7),
+            project=None,
+        )
+    )
+
+    assert (token.user_id, token.user_max_parallel_requests, token.max_parallel_requests) == (key_owner, expected, 7)
 
 
 @pytest.mark.asyncio

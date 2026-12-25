@@ -9,6 +9,9 @@ from typing import Final, Literal
 
 import pytest
 from _pytest.mark.structures import ParameterSet
+from cli_harness.expected_failures import MissingFeature as MissingFeature
+from cli_harness.expected_failures import require_feature as _require_feature
+from cli_harness.expected_failures import with_expected_failures as _with_expected_failures
 from cli_harness.rate_limiter import RateBucket
 from codex.harness import CodexCatalog
 from codex.run import CodexRun
@@ -155,25 +158,12 @@ SETUPS: Final = (
 )
 
 
-class MissingFeature(AssertionError):
-    pass
-
-
 def require_feature(present: bool, run: CodexRun) -> None:
-    if not present:
-        raise MissingFeature(run)
+    _require_feature(present, run)
 
 
 def with_expected_failures(reasons: Mapping[SetupId, str]) -> tuple[ParameterSet, ...]:
-    return tuple(_expected_to_fail(setup, reasons) for setup in SETUPS)
-
-
-def _expected_to_fail(setup: ParameterSet, reasons: Mapping[SetupId, str]) -> ParameterSet:
-    reason: Final = next((reason for setup_id, reason in reasons.items() if setup_id == setup.id), None)
-    if reason is None:
-        return setup
-    expected_failure: Final = pytest.mark.xfail(strict=True, raises=MissingFeature, reason=reason)
-    return pytest.param(*setup.values, id=setup.id, marks=(*setup.marks, expected_failure))
+    return _with_expected_failures(SETUPS, reasons)
 
 
 def with_fallbacks() -> tuple[ParameterSet, ...]:
@@ -182,17 +172,40 @@ def with_fallbacks() -> tuple[ParameterSet, ...]:
 
 
 def _with_fallback(setup: ParameterSet, fallback: ParameterSet) -> ParameterSet:
+    added: Final = next((found for mark in fallback.marks if (found := _subject(mark)) is not None), None)
     return pytest.param(
         *setup.values,
         *fallback.values,
         id=setup.id,
-        marks=tuple(_widened(mark, fallback) for mark in setup.marks),
+        marks=tuple(_widened(mark, added) for mark in setup.marks),
     )
 
 
-def _widened(mark: pytest.MarkDecorator | pytest.Mark, fallback: ParameterSet) -> pytest.MarkDecorator | pytest.Mark:
+@dataclass(frozen=True, slots=True)
+class SecondModel:
+    litellm_params: LiteLLMParamsBody
+    rate_bucket: RateBucket
+    provider: Provider
+
+
+def switching_to(targets: Mapping[SetupId, SecondModel]) -> tuple[ParameterSet, ...]:
+    return tuple(_switching(setup, targets) for setup in SETUPS)
+
+
+def _switching(setup: ParameterSet, targets: Mapping[SetupId, SecondModel]) -> ParameterSet:
+    second: Final = next(target for setup_id, target in targets.items() if setup_id == setup.id)
+    added: Final = Subject(
+        domain=Domain.LLM_TRANSLATION,
+        route=Route.RESPONSES,
+        providers=(second.provider,),
+        models=(second.litellm_params.model,),
+        mode=Mode.STREAM,
+    )
+    return pytest.param(*setup.values, second, id=setup.id, marks=tuple(_widened(mark, added) for mark in setup.marks))
+
+
+def _widened(mark: pytest.MarkDecorator | pytest.Mark, added: Subject | None) -> pytest.MarkDecorator | pytest.Mark:
     subject: Final = _subject(mark)
-    added: Final = next((found for other in fallback.marks if (found := _subject(other)) is not None), None)
     if subject is None or added is None:
         return mark
     return meta(

@@ -2,7 +2,9 @@
 Unit tests for prometheus queue time and guardrail metrics
 """
 
-from datetime import datetime
+import time
+from collections.abc import Iterator, Mapping, Sequence
+from datetime import datetime, timezone
 from unittest.mock import MagicMock
 
 import pytest
@@ -24,6 +26,15 @@ def cleanup_prometheus_registry():
     collectors = list(REGISTRY._collector_to_names.keys())
     for collector in collectors:
         REGISTRY.unregister(collector)
+
+
+@pytest.fixture
+def los_angeles_host(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
 
 
 class TestPrometheusQueueTimeMetric:
@@ -98,6 +109,37 @@ class TestPrometheusQueueTimeMetric:
         assert observed_value == queue_time_seconds
         assert observed_value >= 0
 
+    @pytest.mark.usefixtures("los_angeles_host")
+    def test_total_latency_recorded_when_only_one_request_time_has_a_timezone(self):
+        prometheus_logger = PrometheusLogger()
+        started_at_epoch_seconds = 1_700_000_000
+        kwargs = {
+            "litellm_params": {"metadata": {}},
+            "model": "gpt-3.5-turbo",
+            "start_time": datetime.fromtimestamp(started_at_epoch_seconds),
+            "end_time": datetime.fromtimestamp(started_at_epoch_seconds + 2, tz=timezone.utc),
+        }
+        enum_values = UserAPIKeyLabelValues(
+            hashed_api_key="test-key",
+            requested_model="gpt-3.5-turbo",
+            model="gpt-3.5-turbo",
+            status_code="200",
+        )
+
+        prometheus_logger._set_latency_metrics(
+            kwargs=kwargs,
+            model="gpt-3.5-turbo",
+            user_api_key="test-key",
+            user_api_key_alias=None,
+            user_api_team=None,
+            user_api_team_alias=None,
+            enum_values=enum_values,
+        )
+
+        (total_latency,) = prometheus_logger.litellm_request_total_latency_metric.collect()
+        observed_totals = [sample.value for sample in total_latency.samples if sample.name.endswith("_sum")]
+        assert observed_totals == [pytest.approx(2.0)]
+
     def test_queue_time_metric_not_recorded_when_missing(self):
         """Test that queue time metric is not recorded when queue_time_seconds is missing"""
         # Arrange
@@ -158,9 +200,7 @@ class TestPrometheusQueueTimeMetric:
             if len(call[0]) > 0 and call[0][0] == 0.5:  # Our test queue time value
                 queue_time_called = True
                 break
-        assert (
-            not queue_time_called
-        ), "Queue time metric should not be recorded when queue_time_seconds is missing"
+        assert not queue_time_called, "Queue time metric should not be recorded when queue_time_seconds is missing"
 
     def test_queue_time_metric_not_recorded_when_negative(self):
         """Test that queue time metric is not recorded when queue_time_seconds is negative"""
@@ -224,9 +264,7 @@ class TestPrometheusQueueTimeMetric:
             if len(call[0]) > 0 and call[0][0] == -0.1:
                 negative_value_called = True
                 break
-        assert (
-            not negative_value_called
-        ), "Queue time metric should not be recorded for negative values"
+        assert not negative_value_called, "Queue time metric should not be recorded for negative values"
 
 
 class TestPrometheusTotalLatencyMetric:
@@ -399,9 +437,7 @@ class TestPrometheusGuardrailMetrics:
             error_type="none",
             hook_type=hook_type,
         )
-        mock_latency_metric.labels.return_value.observe.assert_called_once_with(
-            latency_seconds
-        )
+        mock_latency_metric.labels.return_value.observe.assert_called_once_with(latency_seconds)
 
         # Assert - requests metric should be incremented
         mock_requests_metric.labels.assert_called_once_with(
@@ -450,9 +486,7 @@ class TestPrometheusGuardrailMetrics:
             error_type=error_type,
             hook_type=hook_type,
         )
-        mock_latency_metric.labels.return_value.observe.assert_called_once_with(
-            latency_seconds
-        )
+        mock_latency_metric.labels.return_value.observe.assert_called_once_with(latency_seconds)
 
         # Assert - requests metric should be incremented
         mock_requests_metric.labels.assert_called_once_with(
@@ -554,3 +588,102 @@ class TestPrometheusGuardrailMetrics:
         mock_latency_metric.labels.assert_called_once()
         call_kwargs = mock_latency_metric.labels.call_args[1]
         assert call_kwargs["guardrail_name"] == guardrail_name
+
+    def test_record_guardrail_action_metrics_defaults_to_low_cardinality_labels(self):
+        """By default, litellm_guardrail_actions_total omits pattern_name and api_key_alias and counts once per run."""
+        from prometheus_client import REGISTRY
+
+        prometheus_logger = PrometheusLogger()
+        prometheus_logger.record_guardrail_action_metrics(
+            guardrail_name="secret-redaction",
+            action="masked",
+            patterns=("aws_access_key", "github_token"),
+            team_alias="platform-eng",
+            api_key_alias="prod-key",
+            hook_type="pre_call",
+        )
+
+        sample = REGISTRY.get_sample_value(
+            "litellm_guardrail_actions_total",
+            {
+                "guardrail_name": "secret-redaction",
+                "action": "masked",
+                "team_alias": "platform-eng",
+                "hook_type": "pre_call",
+            },
+        )
+        assert sample == 1.0
+
+    @pytest.mark.parametrize(
+        ("configured", "expected_labels"),
+        [
+            (
+                ["pattern_name", "api_key_alias"],
+                {"pattern_name": "aws_access_key,github_token", "api_key_alias": "prod-key"},
+            ),
+            (["not_a_label", "pattern_name"], {"pattern_name": "aws_access_key,github_token"}),
+            ("api_key_alias", {"api_key_alias": "prod-key"}),
+        ],
+    )
+    def test_record_guardrail_action_metrics_opt_in_labels_and_validation(
+        self, monkeypatch: pytest.MonkeyPatch, configured: Sequence[str] | str, expected_labels: Mapping[str, str]
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "prometheus_guardrail_action_include_labels", configured)
+        prometheus_logger = PrometheusLogger()
+        prometheus_logger.record_guardrail_action_metrics(
+            guardrail_name="secret-redaction",
+            action="masked",
+            patterns=("github_token", "aws_access_key"),
+            team_alias="platform-eng",
+            api_key_alias="prod-key",
+            hook_type="pre_call",
+        )
+
+        sample = REGISTRY.get_sample_value(
+            "litellm_guardrail_actions_total",
+            {
+                "guardrail_name": "secret-redaction",
+                "action": "masked",
+                "team_alias": "platform-eng",
+                **expected_labels,
+                "hook_type": "pre_call",
+            },
+        )
+        assert sample == 1.0
+        total_across_patterns = sum(
+            s.value
+            for metric in REGISTRY.collect()
+            if metric.name == "litellm_guardrail_actions"
+            for s in metric.samples
+            if s.name == "litellm_guardrail_actions_total"
+        )
+        assert total_across_patterns == 1.0
+
+    def test_record_guardrail_action_metrics_respects_exclude_labels(self, monkeypatch):
+        """Test prometheus_exclude_labels drops configured labels from litellm_guardrail_actions_total."""
+        from prometheus_client import REGISTRY
+
+        import litellm
+
+        monkeypatch.setattr(litellm, "prometheus_exclude_labels", ["team_alias"])
+        prometheus_logger = PrometheusLogger()
+        prometheus_logger.record_guardrail_action_metrics(
+            guardrail_name="secret-redaction",
+            action="masked",
+            patterns=("aws_access_key",),
+            team_alias="platform-eng",
+            api_key_alias="prod-key",
+            hook_type="pre_call",
+        )
+
+        sample = REGISTRY.get_sample_value(
+            "litellm_guardrail_actions_total",
+            {
+                "guardrail_name": "secret-redaction",
+                "action": "masked",
+                "hook_type": "pre_call",
+            },
+        )
+        assert sample == 1.0

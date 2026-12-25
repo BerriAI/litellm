@@ -208,6 +208,13 @@ def test_pod_pgbouncer_database_url_goes_direct_under_token_auth():
     assert pod_pgbouncer_database_url(PgBouncerSettings(enabled=True), {}, token_auth=True) is None
 
 
+@pytest.mark.parametrize("credentials", ["u:", "u"])
+def test_pod_pgbouncer_database_url_goes_direct_for_a_passwordless_user(credentials: str):
+    """PgBouncer refuses an empty-password client login, so the sidecar of a passwordless user must skip the pooler."""
+    upstream: Final = f"postgresql://{credentials}@db.internal:5432/litellm?schema=public"
+    assert pod_pgbouncer_database_url(PgBouncerSettings(enabled=True), {"DATABASE_URL": upstream}, token_auth=False) is None
+
+
 @pytest.fixture
 def restore_log_levels() -> Iterator[None]:
     loggers: Final = (verbose_logger, verbose_router_logger, verbose_proxy_logger)

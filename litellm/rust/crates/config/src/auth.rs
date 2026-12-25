@@ -1,4 +1,7 @@
-use serde::Deserialize;
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Deserializer, de::Error as _};
+use spiffe::TrustDomain;
 
 use crate::AdditionalFields;
 
@@ -207,6 +210,70 @@ pub struct JwtIssuerConfig {
     pub customer_team_id_jwt_field: Option<ClaimPath>,
     pub virtual_key_claim_field: Option<ClaimPath>,
     pub unregistered_jwt_client_behavior: Option<UnregisteredJwtClientBehavior>,
+    pub agent_identity_provider: Option<AgentIdentityProvider>,
+    pub okta_org: Option<String>,
+    /// Makes the issuer a SPIFFE trust domain, whose tokens must be JWT-SVIDs for workloads in it.
+    #[serde(deserialize_with = "trust_domain_name")]
+    pub spiffe_trust_domain: Option<TrustDomain>,
+}
+
+/// A trust domain spelled as its bare, lowercase name, so `spiffe://td/path` or `TD` is refused
+/// at load instead of being read as some other trust domain. An explicit null is refused too, since an
+/// `os.environ/` reference to an unset variable resolves to one and would turn the issuer's SPIFFE checks off.
+fn trust_domain_name<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TrustDomain>, D::Error> {
+    let Some(name) = Option::<String>::deserialize(deserializer)? else {
+        return Err(D::Error::custom(
+            "spiffe_trust_domain must not be null. An os.environ/ reference to an unset variable resolves to null, \
+             so set that variable or remove the key",
+        ));
+    };
+    match TrustDomain::new(&name) {
+        Ok(trust_domain) if trust_domain.as_str() == name => Ok(Some(trust_domain)),
+        _ => Err(D::Error::custom(format!(
+            "spiffe_trust_domain must be a lowercase SPIFFE trust domain name, got {name:?}"
+        ))),
+    }
+}
+
+/// `JWTIssuerConfig.validate_spiffe_issuer` and `LiteLLM_JWTAuth.refuse_a_spiffe_issuer_listed_twice`. Without an
+/// audience check, a JWT-SVID minted for any other service would be accepted here. The first entry for an issuer wins,
+/// so a plain duplicate above the SPIFFE one would drop its checks.
+fn trustworthy_issuers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<[JwtIssuerConfig]>>, D::Error> {
+    let issuers = Option::<Box<[JwtIssuerConfig]>>::deserialize(deserializer)?;
+    if issuers
+        .iter()
+        .flatten()
+        .any(|issuer| issuer.spiffe_trust_domain.is_some() && issuer.disable_audience_validation)
+    {
+        return Err(D::Error::custom(
+            "spiffe_trust_domain needs audience validation",
+        ));
+    }
+    let entries = issuers.as_deref().unwrap_or_default();
+    if let Some(repeated) = entries.iter().find(|spiffe| {
+        spiffe.spiffe_trust_domain.is_some()
+            && entries
+                .iter()
+                .filter(|entry| entry.issuer == spiffe.issuer)
+                .count()
+                > 1
+    }) {
+        return Err(D::Error::custom(format!(
+            "JWT issuer {} sets spiffe_trust_domain and is listed more than once",
+            repeated.issuer
+        )));
+    }
+    Ok(issuers)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentIdentityProvider {
+    Okta,
 }
 
 /// `general_settings.litellm_jwtauth`, with `LiteLLM_JWTAuth`'s defaults. `custom_validate` is
@@ -263,6 +330,7 @@ pub struct JwtAuthSettings {
     pub routing_overrides: Option<Box<[JwtRoutingOverride]>>,
     pub team_claim_fallback: bool,
     pub fallback_to_db_teams: bool,
+    #[serde(deserialize_with = "trustworthy_issuers")]
     pub issuers: Option<Box<[JwtIssuerConfig]>>,
     #[serde(flatten)]
     #[redact(with = "[REDACTED]")]
@@ -345,6 +413,28 @@ impl Default for JwtAuthSettings {
     }
 }
 
+static SPIFFE_KEY_CLAIM: LazyLock<ClaimPath> = LazyLock::new(|| "sub".into());
+
+/// A SPIFFE issuer admits only workloads whose SPIFFE ID maps to a key unless its own entry says otherwise. It never
+/// inherits the global values, whose defaults admit every workload in the trust domain.
+impl JwtIssuerConfig {
+    fn own_virtual_key_claim_field(&self) -> Option<&ClaimPath> {
+        self.virtual_key_claim_field.as_ref().or_else(|| {
+            self.spiffe_trust_domain
+                .is_some()
+                .then(|| &*SPIFFE_KEY_CLAIM)
+        })
+    }
+
+    fn own_unregistered_jwt_client_behavior(&self) -> Option<UnregisteredJwtClientBehavior> {
+        self.unregistered_jwt_client_behavior.or_else(|| {
+            self.spiffe_trust_domain
+                .is_some()
+                .then_some(UnregisteredJwtClientBehavior::Reject)
+        })
+    }
+}
+
 impl JwtAuthSettings {
     pub fn issuer(&self, issuer: Option<&str>) -> Option<&JwtIssuerConfig> {
         let issuer = issuer?;
@@ -361,12 +451,12 @@ impl JwtAuthSettings {
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .any(|config| config.virtual_key_claim_field.is_some())
+                .any(|config| config.own_virtual_key_claim_field().is_some())
     }
 
     pub fn virtual_key_claim_field(&self, issuer: Option<&str>) -> Option<&ClaimPath> {
         self.issuer(issuer)
-            .and_then(|config| config.virtual_key_claim_field.as_ref())
+            .and_then(JwtIssuerConfig::own_virtual_key_claim_field)
             .or(self.virtual_key_claim_field.as_ref())
     }
 
@@ -397,7 +487,173 @@ impl JwtAuthSettings {
         issuer: Option<&str>,
     ) -> UnregisteredJwtClientBehavior {
         self.issuer(issuer)
-            .and_then(|config| config.unregistered_jwt_client_behavior)
+            .and_then(JwtIssuerConfig::own_unregistered_jwt_client_behavior)
             .unwrap_or(self.unregistered_jwt_client_behavior)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use serde_json::json;
+
+    use super::{JwtAuthSettings, JwtIssuerConfig, UnregisteredJwtClientBehavior};
+
+    fn trust_domain(value: serde_json::Value) -> Result<Option<String>, String> {
+        serde_json::from_value::<JwtIssuerConfig>(
+            json!({"issuer": "https://spire.example", "spiffe_trust_domain": value}),
+        )
+        .map(|config| config.spiffe_trust_domain.map(|td| td.as_str().to_owned()))
+        .map_err(|error| error.to_string())
+    }
+
+    #[rstest]
+    #[case::name("example.org")]
+    #[case::every_allowed_character("a-b_c.0-9")]
+    fn a_bare_lowercase_trust_domain_loads(#[case] name: &str) {
+        assert_eq!(trust_domain(json!(name)), Ok(Some(name.to_owned())));
+    }
+
+    #[rstest]
+    fn an_unset_trust_domain_leaves_the_issuer_outside_spiffe() {
+        let config: JwtIssuerConfig =
+            serde_json::from_value(json!({"issuer": "https://idp.example"})).unwrap();
+        assert_eq!(config.spiffe_trust_domain, None);
+    }
+
+    #[rstest]
+    fn a_null_trust_domain_fails_to_load_instead_of_turning_the_checks_off() {
+        let error = trust_domain(json!(null)).unwrap_err();
+        assert!(error.contains("must not be null"), "{error}");
+    }
+
+    #[rstest]
+    #[case::spiffe_id("spiffe://example.org")]
+    #[case::spiffe_id_with_path("spiffe://example.org/workload")]
+    #[case::uppercase("Example.org")]
+    #[case::empty("")]
+    #[case::port("example.org:8443")]
+    #[case::percent_encoded("example%2eorg")]
+    #[case::space("example org")]
+    #[case::unresolved_env_reference("os.environ/SPIFFE_TRUST_DOMAIN")]
+    fn a_trust_domain_that_is_not_a_bare_lowercase_name_fails_to_load(#[case] name: &str) {
+        let error = trust_domain(json!(name)).unwrap_err();
+        assert!(
+            error.contains("spiffe_trust_domain must be a lowercase SPIFFE trust domain name"),
+            "{error}"
+        );
+    }
+
+    fn load_issuers(issuer: serde_json::Value) -> Result<usize, String> {
+        serde_json::from_value::<JwtAuthSettings>(json!({"issuers": [issuer]}))
+            .map(|settings| settings.issuers.map_or(0, |issuers| issuers.len()))
+            .map_err(|error| error.to_string())
+    }
+
+    #[rstest]
+    #[case::spiffe_with_audience(json!({"issuer": "i", "spiffe_trust_domain": "example.org", "audience": "litellm"}))]
+    #[case::plain_jwt_without_audience_validation(json!({"issuer": "i", "disable_audience_validation": true}))]
+    fn an_issuer_that_validates_what_it_must_loads(#[case] issuer: serde_json::Value) {
+        assert_eq!(load_issuers(issuer), Ok(1));
+    }
+
+    #[rstest]
+    fn a_spiffe_issuer_with_audience_validation_off_fails_to_load() {
+        let error = load_issuers(json!({
+            "issuer": "i",
+            "spiffe_trust_domain": "example.org",
+            "disable_audience_validation": true,
+        }))
+        .unwrap_err();
+        assert!(
+            error.contains("spiffe_trust_domain needs audience validation"),
+            "{error}"
+        );
+    }
+
+    fn issuer_settings(global: serde_json::Value, issuer: serde_json::Value) -> JwtAuthSettings {
+        let merge = |base: serde_json::Value, extra: serde_json::Value| {
+            let (serde_json::Value::Object(base), serde_json::Value::Object(extra)) = (base, extra)
+            else {
+                unreachable!()
+            };
+            base.into_iter()
+                .chain(extra)
+                .collect::<serde_json::Map<_, _>>()
+        };
+        let issuer = merge(json!({"issuer": "i", "audience": "litellm"}), issuer);
+        serde_json::from_value(merge(global, json!({"issuers": [issuer]})).into()).unwrap()
+    }
+
+    #[rstest]
+    #[case::nothing_set(json!({}), json!({"spiffe_trust_domain": "example.org"}), Some("sub"), UnregisteredJwtClientBehavior::Reject)]
+    #[case::global_values_are_not_inherited(
+        json!({"virtual_key_claim_field": "client_id", "unregistered_jwt_client_behavior": "auto_register"}),
+        json!({"spiffe_trust_domain": "example.org"}),
+        Some("sub"),
+        UnregisteredJwtClientBehavior::Reject
+    )]
+    #[case::explicit_issuer_values_win(
+        json!({}),
+        json!({
+            "spiffe_trust_domain": "example.org",
+            "virtual_key_claim_field": "team",
+            "unregistered_jwt_client_behavior": "fallback_team_mapping",
+        }),
+        Some("team"),
+        UnregisteredJwtClientBehavior::FallbackTeamMapping
+    )]
+    #[case::plain_issuer_keeps_the_defaults(json!({}), json!({}), None, UnregisteredJwtClientBehavior::FallbackTeamMapping)]
+    #[case::plain_issuer_inherits_global_values(
+        json!({"virtual_key_claim_field": "client_id", "unregistered_jwt_client_behavior": "auto_register"}),
+        json!({}),
+        Some("client_id"),
+        UnregisteredJwtClientBehavior::AutoRegister
+    )]
+    fn a_spiffe_issuer_maps_sub_and_rejects_unmapped_workloads_unless_it_says_otherwise(
+        #[case] global: serde_json::Value,
+        #[case] issuer: serde_json::Value,
+        #[case] claim_field: Option<&str>,
+        #[case] behavior: UnregisteredJwtClientBehavior,
+    ) {
+        let settings = issuer_settings(global, issuer);
+        assert_eq!(
+            settings
+                .virtual_key_claim_field(Some("i"))
+                .map(|field| field.as_str()),
+            claim_field
+        );
+        assert_eq!(
+            settings.unregistered_jwt_client_behavior(Some("i")),
+            behavior
+        );
+        assert_eq!(
+            settings.is_virtual_key_mapping_configured(),
+            claim_field.is_some()
+        );
+    }
+
+    #[rstest]
+    #[case::spiffe_entry_first(json!([{"issuer": "i", "spiffe_trust_domain": "example.org"}, {"issuer": "i"}]), true)]
+    #[case::spiffe_entry_last(json!([{"issuer": "i"}, {"issuer": "i", "spiffe_trust_domain": "example.org"}]), true)]
+    #[case::spiffe_entry_beside_a_plain_duplicate(
+        json!([{"issuer": "i"}, {"issuer": "i"}, {"issuer": "j", "spiffe_trust_domain": "example.org"}]),
+        false
+    )]
+    #[case::two_trust_domains(
+        json!([{"issuer": "i", "spiffe_trust_domain": "a.example"}, {"issuer": "j", "spiffe_trust_domain": "b.example"}]),
+        false
+    )]
+    fn a_spiffe_issuer_listed_twice_fails_to_load(
+        #[case] issuers: serde_json::Value,
+        #[case] refused: bool,
+    ) {
+        let loaded = serde_json::from_value::<JwtAuthSettings>(json!({"issuers": issuers}));
+        assert_eq!(
+            loaded
+                .err()
+                .is_some_and(|error| error.to_string().contains("listed more than once")),
+            refused
+        );
     }
 }

@@ -19,6 +19,12 @@ config:
         model: anthropic/claude-haiku-5-5
         api_key: provider-key
         tag_regex: ['^paid']
+    - model_name: claude-uncounted-cache-reads
+      litellm_params:
+        model: anthropic/claude-haiku-5-5
+        api_key: provider-key
+        tpm: 1000
+        tpm_counts_cached_tokens: false
     - model_name: claude-backed
       litellm_params:
         model: anthropic/claude-haiku-5-5
@@ -125,6 +131,13 @@ requests:
     body: {model: claude-tag-routed, max_tokens: 16, messages: []}
     expect: python
     reason: model
+
+  - name: group whose deployment leaves cache reads out of its tpm
+    headers: {authorization: Bearer gateway-key}
+    body: {model: claude-uncounted-cache-reads, max_tokens: 16, messages: []}
+    expect: python
+    reason: model
+    over: model_list.litellm_params.tpm_counts_cached_tokens
 
   - name: group that falls back to the tag routed one
     headers: {authorization: Bearer gateway-key}

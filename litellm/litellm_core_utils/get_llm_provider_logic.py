@@ -69,6 +69,16 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
     return url_path == endpoint_path or url_path.startswith(endpoint_path + "/")
 
 
+def _is_default_https_origin(api_base: str) -> bool:
+    """True when ``api_base`` is HTTPS on the default port, the only origin a provider is inferred for."""
+    parsed: Final = urlparse(api_base if "://" in api_base else f"https://{api_base}")
+    try:
+        port: Final = parsed.port
+    except ValueError:
+        return False
+    return parsed.scheme.lower() == "https" and port in (None, 443)
+
+
 def is_openai_compatible_endpoint(api_base: str) -> bool:
     return any(_endpoint_matches_api_base(endpoint, api_base) for endpoint in litellm.openai_compatible_endpoints)
 
@@ -84,18 +94,6 @@ def is_non_openai_azure_model(model: str) -> bool:
 
 
 _is_non_openai_azure_model = is_non_openai_azure_model
-
-
-def _is_azure_claude_model(model: str) -> bool:
-    """
-    Check if a model name contains 'claude' (case-insensitive).
-    Used to detect Claude models that need Anthropic-specific handling.
-    """
-    try:
-        model_lower: Final = model.lower()
-        return "claude" in model_lower or model_lower.startswith("claude")
-    except Exception:
-        return False
 
 
 def handle_cohere_chat_model_custom_llm_provider(
@@ -392,6 +390,12 @@ def _get_llm_provider(
                     elif endpoint == "https://api.featherless.ai/v1":
                         custom_llm_provider = "featherless_ai"
                         dynamic_api_key = get_secret_str("FEATHERLESS_AI_API_KEY")
+                    elif endpoint in (
+                        "api.tokenfactory.nebius.com/v1",
+                        "api.studio.nebius.ai/v1",
+                    ) and _is_default_https_origin(api_base):
+                        custom_llm_provider = "nebius"  # rebind-ok: endpoint inference, like every branch
+                        dynamic_api_key = litellm.NebiusConfig.get_api_key(api_key)
                     elif endpoint == litellm.NscaleConfig.API_BASE_URL:
                         custom_llm_provider = "nscale"
                         dynamic_api_key = litellm.NscaleConfig.get_api_key()
@@ -439,9 +443,12 @@ def _get_llm_provider(
                     elif endpoint == "https://api.inceptionlabs.ai/v1":
                         custom_llm_provider = "inception"
                         dynamic_api_key = get_secret_str("INCEPTION_API_KEY")
-                    elif endpoint == "https://api.hyperbolic.xyz/v1":
+                    elif endpoint in (
+                        "https://api.hyperbolic.ai/inference/v1",
+                        "https://api.hyperbolic.xyz/v1",
+                    ) and _is_default_https_origin(api_base):
                         custom_llm_provider = "hyperbolic"
-                        dynamic_api_key = get_secret_str("HYPERBOLIC_API_KEY")
+                        dynamic_api_key = api_key or get_secret_str("HYPERBOLIC_API_KEY")
                     elif endpoint == "https://ai-gateway.vercel.sh/v1":
                         custom_llm_provider = "vercel_ai_gateway"
                         dynamic_api_key = get_secret_str("VERCEL_AI_GATEWAY_API_KEY")
@@ -575,8 +582,6 @@ def _get_llm_provider(
             custom_llm_provider = "compactifai"
         elif model.startswith("ovhcloud/"):
             custom_llm_provider = "ovhcloud"
-        elif model.startswith("lemonade/"):
-            custom_llm_provider = "lemonade"
         elif model.startswith("clarifai/"):
             custom_llm_provider = "clarifai"
         elif model.startswith("amazon_nova"):
@@ -752,8 +757,8 @@ def _get_openai_compatible_provider_info(
         api_base = api_base or get_secret("LLAMA_API_BASE") or "https://api.llama.com/compat/v1"
         dynamic_api_key = api_key or get_secret_str("LLAMA_API_KEY")
     elif custom_llm_provider == "nebius":
-        api_base = api_base or get_secret("NEBIUS_API_BASE") or "https://api.studio.nebius.ai/v1"
-        dynamic_api_key = api_key or get_secret_str("NEBIUS_API_KEY")
+        api_base = litellm.NebiusConfig.get_api_base(api_base)
+        dynamic_api_key = litellm.NebiusConfig.get_api_key(api_key)
     elif custom_llm_provider == "ollama":
         api_base = api_base or get_secret("OLLAMA_API_BASE") or "http://localhost:11434"
         dynamic_api_key = api_key or get_secret_str("OLLAMA_API_KEY")
@@ -809,6 +814,8 @@ def _get_openai_compatible_provider_info(
             dynamic_api_key,
         ) = litellm.FireworksAIConfig().get_openai_compatible_provider_info(api_base=api_base, api_key=api_key)
     elif custom_llm_provider == "azure_ai":
+        from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
+
         (
             api_base,
             dynamic_api_key,
@@ -818,7 +825,8 @@ def _get_openai_compatible_provider_info(
             api_base,
             api_key,
             custom_llm_provider,
-            chat_has_explicit_entra=azure_chat_has_explicit_entra,
+            chat_has_explicit_entra=azure_chat_has_explicit_entra
+            or has_explicit_azure_entra_credentials(litellm_params),
         )
     elif custom_llm_provider == "github":
         api_base = (

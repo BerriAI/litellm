@@ -17,6 +17,7 @@ from litellm.anthropic_interface.exceptions import (
 )
 from litellm.integrations.custom_guardrail import ModifyResponseException
 from litellm.litellm_core_utils.agentic_followup_failure import is_agentic_followup_failure
+from litellm.litellm_core_utils.core_helpers import apply_best_effort_alias
 from litellm.litellm_core_utils.tool_fields import first_validation_error
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.anthropic.count_tokens.transformation import COUNT_TOKEN_OPTION_NAMES, without_dropped_paths
@@ -55,7 +56,7 @@ from litellm.proxy.common_utils.token_count_log import answered_with_litellm_cal
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
 from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
 from litellm.proxy.litellm_pre_call_utils import (
-    forwarded_anthropic_oauth_token,
+    forwarded_request_anthropic_oauth_token,
     request_routing_metadata,
     should_auto_drop_params_for_agentic_cli,
 )
@@ -186,7 +187,7 @@ async def anthropic_response(
     )
 
     data: Final = await read_request_body(request=request)
-    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data, route_type="anthropic_messages")
     try:
         result: Final = await base_llm_response_processor.base_process_llm_request(
             request=request,
@@ -250,6 +251,7 @@ async def anthropic_response(
             user_api_key_dict=user_api_key_dict,
             original_exception=answered,
             request_data=base_llm_response_processor.data,
+            dispatched_call_type=base_llm_response_processor.route_type,
         )
         log_llm_api_exception(answered, base_llm_response_processor.litellm_call_id)
 
@@ -307,12 +309,18 @@ def _requested_output_format(data: Mapping[str, JsonValue]) -> JsonValue:
 
 _COUNTED_LITELLM_PARAMS: Final = (
     "additional_drop_params",
+    "allowed_openai_params",
     "drop_params",
     "store",
     "extra_body",
     "previous_response_id",
     "conversation",
     "truncation",
+    "instructions",
+    "stop_sequences",
+    "reasoning_effort",
+    "reasoning_summary",
+    "reasoningSummary",
 )
 
 
@@ -389,11 +397,12 @@ async def count_tokens(
 async def _count_tokens(
     request: Request, user_api_key_dict: UserAPIKeyAuth, litellm_call_id: str
 ) -> JSONResponse | Mapping[str, object]:
-    from litellm.proxy.proxy_server import count_request_tokens, llm_router, proxy_config
+    from litellm.proxy.proxy_server import count_request_tokens, general_settings_view, llm_router, proxy_config
 
     try:
         request_data: Final = await read_request_body(request=request)
-        data: Final[dict] = {**request_data}
+        data: Final = dict[str, JsonValue](request_data)
+        apply_best_effort_alias(data)
 
         # Extract required fields
         model_name: Final = data.get("model")
@@ -429,7 +438,7 @@ async def _count_tokens(
             call_endpoint=True,
             messages_format="anthropic",
             litellm_call_id=litellm_call_id,
-            client_oauth_token=forwarded_anthropic_oauth_token(request.headers),
+            client_oauth_token=await forwarded_request_anthropic_oauth_token(request, general_settings_view()),
             caller=user_api_key_dict,
             request_routing=request_routing_metadata(
                 request, _COUNT_REQUEST_FIELDS.validate_python(data), user_api_key_dict
@@ -438,7 +447,7 @@ async def _count_tokens(
         )
     except HTTPException as e:
         return _anthropic_error_json_response(
-            with_litellm_call_id(proxy_exception_from_http_exception(e, {}), litellm_call_id), request
+            proxy_exception_from_http_exception(e, litellm_call_id_headers(litellm_call_id) or {}), request
         )
     except ProxyException as e:
         return _anthropic_error_json_response(with_litellm_call_id(e, litellm_call_id), request)

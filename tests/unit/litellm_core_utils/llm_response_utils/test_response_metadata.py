@@ -18,15 +18,15 @@ import pytest
 import litellm
 import litellm.litellm_core_utils.llm_response_utils.response_metadata as response_metadata_mod
 import litellm.proxy.common_request_processing as common_request_processing_mod
-from litellm.cost_calculator import select_model_name_for_cost_calc
+from litellm.cost.shared.model_resolution import select_model_name_for_cost_calc
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     ResponseMetadata,
     _union_duration_ms,
     response_timing_metrics,
     update_response_metadata,
 )
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.types.llms.openai import ResponsesAPIResponse

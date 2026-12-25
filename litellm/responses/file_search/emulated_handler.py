@@ -15,19 +15,15 @@ import json
 import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
+from typing import Final, TypeAlias, cast  # noqa: TID251  # see cast-ok markers
 
 from pydantic import TypeAdapter
-from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._internal_context import is_internal_call
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.types.llms.openai import ResponseOutputItem, ResponsesAPIResponse
 from litellm.types.vector_stores import VectorStoreSearchResult
-
-if TYPE_CHECKING:
-    from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 
 # Keep ToolParam broad so we stay compatible with both dict and Pydantic forms
 ToolParam: TypeAlias = object
@@ -37,28 +33,9 @@ FILE_SEARCH_FUNCTION_NAME: Final = "litellm_file_search"
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-class FileSearchToolCallArgs(TypedDict):
-    queries: ReadOnly[NotRequired[object]]
-    query: ReadOnly[NotRequired[object]]
-    vector_store_id: ReadOnly[NotRequired[object]]
-
-
 # ---------------------------------------------------------------------------
 # Detection
 # ---------------------------------------------------------------------------
-
-
-def should_use_emulated_file_search(
-    tools: Iterable[object] | None,
-    provider_config: "BaseResponsesAPIConfig | None",
-) -> bool:
-    """Return True when there is a file_search tool and the provider can't handle it natively."""
-    if not tools:
-        return False
-    has_fs: Final = any(isinstance(t, dict) and t.get("type") == "file_search" for t in tools)
-    if not has_fs:
-        return False
-    return provider_config is None or not provider_config.supports_native_file_search()
 
 
 # ---------------------------------------------------------------------------
