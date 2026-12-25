@@ -1,6 +1,7 @@
 """Tests for the Block Code Execution guardrail."""
 
 import json
+from typing import Final, Literal
 
 import pytest
 from fastapi import HTTPException
@@ -375,9 +376,11 @@ print(factorial(5))  # Output: 120
             r"```text\nplain output\n```",
         ],
     )
-    async def test_allowed_single_line_text_is_returned_unchanged(self, text, input_type):
-        guardrail = BlockCodeExecutionGuardrail(guardrail_name="test", blocked_languages=["python"])
-        result = await guardrail.apply_guardrail(
+    async def test_allowed_single_line_text_is_returned_unchanged(
+        self, text: str, input_type: Literal["request", "response"]
+    ) -> None:
+        guardrail: Final = BlockCodeExecutionGuardrail(guardrail_name="test", blocked_languages=["python"])
+        result: Final = await guardrail.apply_guardrail(
             inputs={"texts": [text]},
             request_data={"model": "gpt-4", "metadata": {}},
             input_type=input_type,
@@ -386,11 +389,13 @@ print(factorial(5))  # Output: 120
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("newline", [r"\n", r"\r\n", r"\r"])
-    async def test_mask_keeps_escaped_newlines_outside_the_masked_block(self, newline):
-        guardrail = BlockCodeExecutionGuardrail(guardrail_name="test", blocked_languages=["python"], action="mask")
-        blocked = f"```python{newline}print(1){newline}```"
-        allowed = f"```text{newline}hello{newline}```"
-        result = await guardrail.apply_guardrail(
+    async def test_mask_keeps_escaped_newlines_outside_the_masked_block(self, newline: str) -> None:
+        guardrail: Final = BlockCodeExecutionGuardrail(
+            guardrail_name="test", blocked_languages=["python"], action="mask"
+        )
+        blocked: Final = f"```python{newline}print(1){newline}```"
+        allowed: Final = f"```text{newline}hello{newline}```"
+        result: Final = await guardrail.apply_guardrail(
             inputs={"texts": [f"before{newline}{blocked}{newline}between{newline}{allowed}{newline}after"]},
             request_data={"model": "gpt-4", "metadata": {}},
             input_type="response",
@@ -401,8 +406,10 @@ print(factorial(5))  # Output: 120
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("newline", [r"\n", r"\r\n", r"\r"])
-    async def test_untagged_block_with_escaped_newlines_is_blocked_when_all_languages_are_blocked(self, newline):
-        guardrail = BlockCodeExecutionGuardrail(guardrail_name="test", blocked_languages=[])
+    async def test_untagged_block_with_escaped_newlines_is_blocked_when_all_languages_are_blocked(
+        self, newline: str
+    ) -> None:
+        guardrail: Final = BlockCodeExecutionGuardrail(guardrail_name="test", blocked_languages=[])
         with pytest.raises(HTTPException):
             await guardrail.apply_guardrail(
                 inputs={"texts": [f"```{newline}rm -rf /{newline}```"]},
