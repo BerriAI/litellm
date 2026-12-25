@@ -4403,6 +4403,19 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_scheduled = False
         return True
 
+    def bill_parked_success_on_failure(self) -> None:
+        parked: Final = self.deferred_success_result
+        if parked is None or self.prepared_cost is not None:
+            return
+        if self.async_success_log_enqueued or self.success_logged_by_inner_completion:
+            return
+        served: Final = self.served_round(parked[0])
+        if served is None:
+            return
+        self.deferred_success_result = None
+        self.enqueue_deferred_logging = None
+        self.record_partial_usage_for_failure(*served)
+
     def mark_stash_billed_by_continuation(self) -> None:
         self._stash_billed_by_continuation = True
 

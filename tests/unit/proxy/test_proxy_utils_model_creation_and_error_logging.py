@@ -3,20 +3,28 @@ import datetime as real_datetime
 import json
 import smtplib
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 
 import httpx
 import pytest
+import respx
 from fastapi import HTTPException
 
 from litellm.caching.caching import DualCache
-from litellm.exceptions import InternalServerError
+from litellm.constants import LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED
+from litellm.exceptions import ContentPolicyViolationError, InternalServerError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.bug_report import ISSUE_URL_BASE
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import ProxyErrorTypes, UserAPIKeyAuth
+from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
+from litellm.proxy.spend_tracking.cost_finalization import prepare_response_cost
+from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.utils import Rules, _schedule_async_success_logging, function_setup
 from litellm.proxy.utils import (
     PrismaClient,
     ProxyLogging,
@@ -6655,3 +6663,231 @@ def test_create_model_info_response_reads_supported_endpoints_per_model_when_dep
     }
 
     assert listed == {"shared-id-first": ("/v1/first",), "shared-id-second": ("/v1/second",)}
+
+
+PARKED_INPUT_COST_PER_TOKEN: Final = 1e-06
+PARKED_OUTPUT_COST_PER_TOKEN: Final = 4e-06
+PARKED_PROMPT: Final = ({"role": "user", "content": "hi"},)
+PARKED_START: Final = real_datetime.datetime(2026, 1, 1, 12, 0, 0)
+
+
+def _gemini_body(finish_reason: str, prompt_tokens: int, output_tokens: int) -> dict[str, object]:
+    return {
+        "candidates": [
+            {
+                "finishReason": finish_reason,
+                "content": {"role": "model", "parts": [{"text": "ok"}]} if output_tokens else {"role": "model"},
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": prompt_tokens,
+            "candidatesTokenCount": output_tokens,
+            "totalTokenCount": prompt_tokens + output_tokens,
+        },
+    }
+
+
+def _parking_logging_obj(monkeypatch: pytest.MonkeyPatch) -> Logging:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    logging_obj, _ = function_setup(
+        original_function="acompletion",
+        rules_obj=Rules(),
+        start_time=PARKED_START,
+        model="primary",
+        messages=list(PARKED_PROMPT),
+        litellm_call_id="parked-reply",
+    )
+    logging_obj.defer_async_logging = True
+    return logging_obj
+
+
+async def _route_to_gemini(logging_obj: Logging, primary_body: dict[str, object], max_fallbacks: int = 1) -> object:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": "gemini/gemini-3.8-flash",
+                    "api_key": "test-key",
+                    "api_base": f"https://{group}.invalid/v1",
+                    "input_cost_per_token": PARKED_INPUT_COST_PER_TOKEN,
+                    "output_cost_per_token": PARKED_OUTPUT_COST_PER_TOKEN,
+                },
+            }
+            for group in ("primary", "backup")
+        ],
+        content_policy_fallbacks=[{"primary": ["backup"]}],
+        max_fallbacks=max_fallbacks,
+        num_retries=0,
+    )
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post(url__startswith="https://primary.invalid/").respond(200, json=primary_body)
+        upstream.post(url__startswith="https://backup.invalid/").respond(200, json=_gemini_body("STOP", 23, 12))
+        return await router.acompletion(
+            model="primary",
+            messages=list(PARKED_PROMPT),
+            litellm_logging_obj=logging_obj,
+            litellm_call_id=logging_obj.litellm_call_id,
+        )
+
+
+async def _fail(logging_obj: Logging, error: Exception) -> dict[str, object]:
+    request_data: Final[dict[str, object]] = {
+        "litellm_logging_obj": logging_obj,
+        "model": "primary",
+        "messages": list(PARKED_PROMPT),
+        "metadata": {},
+    }
+    await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
+        request_data=request_data,
+        original_exception=error,
+        user_api_key_dict=UserAPIKeyAuth(request_route="/chat/completions"),
+    )
+    return request_data
+
+
+def _billed_tokens(request_data: Mapping[str, object]) -> tuple[int, int]:
+    usage: Final = request_data["combined_usage_object"]
+    assert isinstance(usage, Usage), request_data
+    return usage.prompt_tokens, usage.completion_tokens
+
+
+def _failure_payload_cost(logging_obj: Logging) -> object:
+    return logging_obj.model_call_details["standard_logging_object"]["response_cost"]
+
+
+def _flush_after_the_llm_call_raised(logging_obj: Logging) -> None:
+    ProxyBaseLLMRequestProcessing._flush_deferred_async_logging(logging_obj, exception_raised=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before_the_failure",
+    [
+        pytest.param(lambda logging_obj: None, id="success_log_still_parked"),
+        pytest.param(_flush_after_the_llm_call_raised, id="success_log_dropped_by_the_flush"),
+    ],
+)
+async def test_a_reply_parked_when_a_during_call_guardrail_fails_is_billed_once_on_the_failure_row(
+    monkeypatch: pytest.MonkeyPatch, before_the_failure: Callable[[Logging], None]
+) -> None:
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    await _route_to_gemini(logging_obj, _gemini_body("STOP", 23, 12))
+    before_the_failure(logging_obj)
+
+    request_data: Final = await _fail(
+        logging_obj, HTTPException(status_code=400, detail="during_call guardrail blocked the request")
+    )
+    ProxyBaseLLMRequestProcessing._flush_deferred_async_logging(logging_obj, exception_raised=False)
+
+    reply_cost: Final = 23 * PARKED_INPUT_COST_PER_TOKEN + 12 * PARKED_OUTPUT_COST_PER_TOKEN
+    assert _billed_tokens(request_data) == (23, 12)
+    assert failure_row_response_cost(request_data) == pytest.approx(reply_cost)
+    assert _failure_payload_cost(logging_obj) == pytest.approx(reply_cost)
+    assert not logging_obj.async_success_log_enqueued, "a reply billed on the failure row must not also log a success"
+
+
+@pytest.mark.asyncio
+async def test_a_content_policy_refusal_raised_without_a_fallback_hop_bills_the_refused_reply_on_the_failure_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    with pytest.raises(ContentPolicyViolationError) as refused:
+        await _route_to_gemini(logging_obj, _gemini_body("SAFETY", 29, 0), max_fallbacks=0)
+
+    request_data: Final = await _fail(logging_obj, refused.value)
+
+    assert _billed_tokens(request_data) == (29, 0)
+    assert failure_row_response_cost(request_data) == pytest.approx(29 * PARKED_INPUT_COST_PER_TOKEN)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_served_after_a_refused_fallback_hop_bills_both_attempts_when_the_request_then_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    await _route_to_gemini(logging_obj, _gemini_body("SAFETY", 29, 0))
+
+    request_data: Final = await _fail(
+        logging_obj, HTTPException(status_code=400, detail="during_call guardrail blocked the request")
+    )
+
+    assert _billed_tokens(request_data) == (29 + 23, 12)
+    assert failure_row_response_cost(request_data) == pytest.approx(
+        (29 + 23) * PARKED_INPUT_COST_PER_TOKEN + 12 * PARKED_OUTPUT_COST_PER_TOKEN
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_post_call_guardrail_block_after_a_refused_fallback_hop_still_bills_both_attempts_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    served: Final = await _route_to_gemini(logging_obj, _gemini_body("SAFETY", 29, 0))
+    prepare_response_cost(logging_obj, served, real_datetime.datetime(2026, 1, 1, 12, 0, 2, tzinfo=real_datetime.UTC))
+    _flush_after_the_llm_call_raised(logging_obj)
+
+    request_data: Final = await _fail(
+        logging_obj, HTTPException(status_code=400, detail="post_call guardrail blocked the response")
+    )
+
+    assert _billed_tokens(request_data) == (29 + 23, 12)
+    assert failure_row_response_cost(request_data) == pytest.approx(
+        (29 + 23) * PARKED_INPUT_COST_PER_TOKEN + 12 * PARKED_OUTPUT_COST_PER_TOKEN
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_the_parked_reply_logged_its_success_does_not_bill_the_reply_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    await _route_to_gemini(logging_obj, _gemini_body("STOP", 23, 12))
+    ProxyBaseLLMRequestProcessing._flush_deferred_async_logging(logging_obj, exception_raised=False)
+    await drain_logging_tasks()
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    request_data: Final = await _fail(
+        logging_obj,
+        HTTPException(status_code=LITELLM_HTTP_STATUS_CLIENT_DISCONNECTED, detail="Client disconnected the request"),
+    )
+
+    assert failure_row_response_cost(request_data) == 0.0
+    assert _failure_payload_cost(logging_obj) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_parked_reply_without_usage_leaves_the_failure_rows_unpriced_prompt_estimate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    logging_obj.pre_call(input=list(PARKED_PROMPT), api_key="")
+    _schedule_async_success_logging(
+        logging_obj, ModelResponse(model="gemini-3.8-flash"), PARKED_START, PARKED_START, False
+    )
+
+    request_data: Final = await _fail(
+        logging_obj, ContentPolicyViolationError(message="Response output was blocked.", model="primary", llm_provider="")
+    )
+
+    prompt_tokens, completion_tokens = _billed_tokens(request_data)
+    assert prompt_tokens > 0 and completion_tokens == 0
+    assert request_data["response_cost"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_an_inner_completion_logged_the_parked_reply_does_not_bill_it_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    await _route_to_gemini(logging_obj, _gemini_body("STOP", 23, 12))
+    logging_obj.record_success_logged_by_inner_completion(
+        23 * PARKED_INPUT_COST_PER_TOKEN + 12 * PARKED_OUTPUT_COST_PER_TOKEN
+    )
+
+    request_data: Final = await _fail(
+        logging_obj, HTTPException(status_code=400, detail="during_call guardrail blocked the request")
+    )
+
+    assert failure_row_response_cost(request_data) == 0.0
