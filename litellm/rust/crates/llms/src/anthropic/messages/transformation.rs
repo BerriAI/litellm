@@ -284,6 +284,42 @@ pub fn is_claude_model(model: &str) -> bool {
     model.to_lowercase().contains("claude")
 }
 
+/// Python's `verifies_claude_thinking_signatures` for the request's model or its `base_model`, on a
+/// host the route says checks Claude signatures.
+pub(crate) fn verifies_claude_thinking_signatures(
+    model: &str,
+    context: &MessagesTransformContext,
+) -> bool {
+    (context.claude_base_model || is_claude_model(model)) && !context.keeps_unverifiable_thinking
+}
+
+/// Python's `strip_unsignable_thinking_blocks_for_claude` for a route that forwards the caller's
+/// Messages payload untranslated: a Claude model gets no thinking block it cannot verify, another
+/// provider's encrypted reasoning included, and a redacted block's Converse-wrapped `data` back as
+/// Claude's own, as [`transform_messages_request`] sends it. Any other model gets every block as it
+/// came.
+pub(crate) fn strip_unverifiable_thinking_for_claude(
+    request: MessagesRequest,
+    context: &MessagesTransformContext,
+) -> MessagesRequest {
+    if !verifies_claude_thinking_signatures(&request.model, context) {
+        return request;
+    }
+    let messages = map_messages(
+        request.messages,
+        strip_encrypted_reasoning_blocks_restoring_redacted_data,
+        strip_raw_encrypted_reasoning_blocks,
+    );
+    MessagesRequest {
+        messages: map_messages(
+            messages,
+            strip_unverifiable_thinking_blocks,
+            strip_raw_unverifiable_thinking_blocks,
+        ),
+        ..request
+    }
+}
+
 pub fn should_retry_anthropic_messages_on_http_error(
     status: u16,
     error_text: &str,
@@ -488,9 +524,7 @@ pub(crate) fn transform_messages_request(
         strip_encrypted_reasoning_blocks_restoring_redacted_data,
         strip_raw_encrypted_reasoning_blocks,
     );
-    let messages = if (context.claude_base_model || is_claude_model(&request.model))
-        && !context.keeps_unverifiable_thinking
-    {
+    let messages = if verifies_claude_thinking_signatures(&request.model, context) {
         map_messages(
             messages,
             strip_unverifiable_thinking_blocks,

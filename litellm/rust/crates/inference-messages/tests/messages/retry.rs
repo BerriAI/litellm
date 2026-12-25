@@ -306,6 +306,20 @@ fn on_bedrock_invoke(call: MessagesCall) -> MessagesCall {
     }
 }
 
+fn on_openrouter(call: MessagesCall) -> MessagesCall {
+    MessagesCall {
+        custom_llm_provider: Some("openrouter".into()),
+        ..call
+    }
+}
+
+fn on_edenai(call: MessagesCall) -> MessagesCall {
+    MessagesCall {
+        custom_llm_provider: Some("edenai".into()),
+        ..call
+    }
+}
+
 fn ends_on_the_tool_result(round: Value) -> Value {
     round
 }
@@ -328,11 +342,14 @@ fn prefilled(round: Value) -> Value {
     json!({"type": "thinking", "thinking": "Look up Paris.", "signature": MISTRAL_THINKING_SIGNATURE})
 )]
 #[tokio::test]
-async fn a_tool_turn_left_without_thinking_by_the_unsigned_strip_is_sent_once_more_without_thinking(
+async fn a_tool_turn_left_without_thinking_by_the_claude_target_strip_is_sent_once_more_without_thinking(
     call: MessagesCall,
     #[case] unsigned: Value,
     #[values(ends_on_the_tool_result, prefilled)] ending: fn(Value) -> Value,
-    #[values(on_anthropic, on_bedrock_invoke)] route: fn(MessagesCall) -> MessagesCall,
+    #[values(on_anthropic, on_bedrock_invoke, on_openrouter, on_edenai)] route: fn(
+        MessagesCall,
+    )
+        -> MessagesCall,
 ) {
     let upstream = upstream([rejection(400, MUST_START_WITH_THINKING), message_response()]).await;
     let host = RecordingCall::<Messages>::new(route(thinking_on(

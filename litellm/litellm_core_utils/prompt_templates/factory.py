@@ -104,6 +104,7 @@ from .common_utils import (
 )
 from .image_handling import convert_url_to_base64, is_pdf_media_type
 from .json_schema_utils import schema_with_root_ref_resolved, schema_without_unreferenced_defs
+from .reasoning_utils import has_other_provider_signature
 from .tool_call_json_repair import parse_tool_call_arguments_object
 
 if TYPE_CHECKING:
@@ -3208,19 +3209,24 @@ def _with_placeholder_text(block: object) -> object:
     return {**fields, "text": EMPTY_TEXT_PLACEHOLDER}
 
 
-def _survives_assistant_conversion(block: object) -> bool:
+def _survives_assistant_conversion(block: object, *, verifies_claude_signatures: bool) -> bool:
     """Whether ``anthropic_messages_pt`` keeps this list-content block of an assistant turn.
 
     Mirrors the assistant converter: a ``thinking`` / ``redacted_thinking`` block is kept
-    unless it is unsignable (a signed block is kept even with empty text), and
-    ``server_tool_use`` and ``*_tool_result`` blocks pass through. A redacted block with
-    blank data is dropped under ``drop_params``, which is not known here, so it never counts.
+    unless it is unsignable, or another provider signed it and the target verifies Claude
+    signatures (a signed block is kept even with empty text), and ``server_tool_use`` and
+    ``*_tool_result`` blocks pass through. A redacted block with blank data is dropped under
+    ``drop_params``, which is not known here, so it never counts.
     """
     fields: Final = _dict_block(block)
     if fields is None:
         return False
     if (thinking_block := _as_thinking_block(fields)) is not None:
-        return not (is_unsignable_thinking_block(thinking_block) or has_blank_redacted_data(thinking_block))
+        return not (
+            is_unsignable_thinking_block(thinking_block)
+            or has_blank_redacted_data(thinking_block)
+            or (verifies_claude_signatures and has_other_provider_signature(thinking_block))
+        )
     match fields:
         case {"type": "server_tool_use"}:
             return True
@@ -3245,12 +3251,14 @@ def _tool_call_survives_conversion(tool_call: object) -> bool:
             return True
 
 
-def _carries_non_text_content(message: AllMessageValues) -> bool:
+def _carries_non_text_content(message: AllMessageValues, *, verifies_claude_signatures: bool) -> bool:
     if any(_tool_call_survives_conversion(tool_call) for tool_call in parts_of(message_field(message, "tool_calls"))):
         return True
     content: Final = message_field(message, "content")
     blocks: Final = parts_of(content)
-    return isinstance(content, list) and any(_survives_assistant_conversion(block) for block in blocks)
+    return isinstance(content, list) and any(
+        _survives_assistant_conversion(block, verifies_claude_signatures=verifies_claude_signatures) for block in blocks
+    )
 
 
 def _with_content(message: AllMessageValues, content: object, action: str) -> AllMessageValues:
@@ -3261,6 +3269,8 @@ def _with_content(message: AllMessageValues, content: object, action: str) -> Al
 
 def _sanitize_empty_text_content(
     message: AllMessageValues,
+    *,
+    verifies_claude_signatures: bool = False,
 ) -> AllMessageValues:
     """
     Case C: Sanitize empty text content
@@ -3284,7 +3294,9 @@ def _sanitize_empty_text_content(
         return message
 
     content: Final = message_field(message, "content")
-    drop_empty_text: Final = message_field(message, "role") == "assistant" and _carries_non_text_content(message)
+    drop_empty_text: Final = message_field(message, "role") == "assistant" and _carries_non_text_content(
+        message, verifies_claude_signatures=verifies_claude_signatures
+    )
 
     if isinstance(content, str):
         if drop_empty_text:
@@ -3490,6 +3502,8 @@ def _iter_tool_exchange_groups(messages: Sequence[Mapping[str, object]]) -> Iter
 
 def sanitize_messages_for_tool_calling(
     messages: list[AllMessageValues],
+    *,
+    verifies_claude_signatures: bool = False,
 ) -> list[AllMessageValues]:
     """
     Sanitize messages for tool calling to handle common issues when modify_params=True:
@@ -3515,7 +3529,9 @@ def sanitize_messages_for_tool_calling(
     """
     if not litellm.modify_params:
         return messages
-    sanitized_messages: Final = _pair_tool_calls_with_results(messages)
+    sanitized_messages: Final = _pair_tool_calls_with_results(
+        messages, verifies_claude_signatures=verifies_claude_signatures
+    )
 
     # Case D: Deduplicate tool results with the same tool_call_id.
     # Anthropic requires exactly one tool_result per tool_use. Session history
@@ -3556,7 +3572,9 @@ def sanitize_messages_for_tool_calling(
     return [msg for idx, msg in enumerate(sanitized_messages) if idx not in duplicates_to_remove]
 
 
-def _pair_tool_calls_with_results(messages: Sequence[AllMessageValues]) -> tuple[AllMessageValues, ...]:
+def _pair_tool_calls_with_results(
+    messages: Sequence[AllMessageValues], *, verifies_claude_signatures: bool = False
+) -> tuple[AllMessageValues, ...]:
     latest_assistant_tool_call_ids: Final = tuple(
         itertools.accumulate(messages, _tool_call_ids_of_the_latest_assistant, initial=frozenset[object]())
     )
@@ -3567,7 +3585,9 @@ def _pair_tool_calls_with_results(messages: Sequence[AllMessageValues]) -> tuple
         current_message = messages[i]
 
         # Case C: Sanitize empty text content
-        current_message = _sanitize_empty_text_content(current_message)
+        current_message = _sanitize_empty_text_content(
+            current_message, verifies_claude_signatures=verifies_claude_signatures
+        )
 
         # Case A: Check if assistant message has tool_calls without following tool results
         if current_message.get("role") == "assistant":
@@ -3597,12 +3617,16 @@ def _replayable_thinking_blocks(
     *,
     drop_params: bool = False,
     keeps_unsigned_thinking: bool = False,
+    verifies_claude_signatures: bool = False,
 ) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]:
     return [
         _without_keys(_with_native_redacted_data(block), _keys_to_drop_on_replay(block, drop_params=drop_params))
         for block in thinking_blocks
         if _is_replayable_thinking_block(
-            block, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking
+            block,
+            drop_params=drop_params,
+            keeps_unsigned_thinking=keeps_unsigned_thinking,
+            verifies_claude_signatures=verifies_claude_signatures,
         )
     ]
 
@@ -3619,8 +3643,11 @@ def _is_replayable_thinking_block(
     *,
     drop_params: bool,
     keeps_unsigned_thinking: bool,
+    verifies_claude_signatures: bool,
 ) -> bool:
     if drop_params and has_blank_redacted_data(block):
+        return False
+    if verifies_claude_signatures and has_other_provider_signature(block):
         return False
     if not is_unsignable_thinking_block(block):
         return True
@@ -3644,14 +3671,23 @@ def _sequence_items(value: object) -> tuple[object, ...]:
 
 
 def has_replayable_thinking_block(
-    message: AllMessageValues, *, drop_params: bool = False, keeps_unsigned_thinking: bool = True
+    message: AllMessageValues,
+    *,
+    drop_params: bool = False,
+    keeps_unsigned_thinking: bool = True,
+    verifies_claude_signatures: bool = False,
 ) -> bool:
     candidates: Final = (
         *_sequence_items(message_field(message, "thinking_blocks")),
         *_sequence_items(message_field(message, "content")),
     )
     return any(
-        _is_replayable_thinking_block(block, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking)
+        _is_replayable_thinking_block(
+            block,
+            drop_params=drop_params,
+            keeps_unsigned_thinking=keeps_unsigned_thinking,
+            verifies_claude_signatures=verifies_claude_signatures,
+        )
         for item in candidates
         if (block := _as_thinking_block(item)) is not None
     )
@@ -3980,6 +4016,7 @@ def anthropic_messages_pt(
     rewrites_tool_use_ids: bool = True,
     *,
     keeps_unsigned_thinking: bool = False,
+    verifies_claude_signatures: bool = False,
 ) -> _AnthropicMessageList:
     """
     format messages for anthropic
@@ -3993,7 +4030,7 @@ def anthropic_messages_pt(
     6. Ensure we only accept role, content. (message.name is not supported)
     """
     # Sanitize messages for tool calling issues when modify_params=True
-    messages = sanitize_messages_for_tool_calling(messages)
+    messages = sanitize_messages_for_tool_calling(messages, verifies_claude_signatures=verifies_claude_signatures)
 
     # Anthropic rejects empty text content blocks with:
     #   "messages: text content blocks must be non-empty"
@@ -4005,7 +4042,9 @@ def anthropic_messages_pt(
     # request will always 400 otherwise. The richer tool-call sanitization
     # (Cases A/B/D in `sanitize_messages_for_tool_calling`) remains gated on
     # `modify_params` because it actually mutates conversation structure.
-    messages = [_sanitize_empty_text_content(m) for m in messages]
+    messages = [
+        _sanitize_empty_text_content(m, verifies_claude_signatures=verifies_claude_signatures) for m in messages
+    ]
     replaced_server_tool_answers: Final = server_tool_answers_replaced_by_their_result(messages)
     client_answered_tool_ids: Final = _tool_call_ids_in_tool_messages(messages) - replaced_server_tool_answers
     rename_tool_use_id: Final = sanitize_anthropic_tool_use_id if rewrites_tool_use_ids else _callers_tool_use_id
@@ -4186,7 +4225,10 @@ def anthropic_messages_pt(
             _raw_thinking_blocks = assistant_content_block.get("thinking_blocks", None)
             thinking_blocks = (
                 _replayable_thinking_blocks(
-                    _raw_thinking_blocks, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking
+                    _raw_thinking_blocks,
+                    drop_params=drop_params,
+                    keeps_unsigned_thinking=keeps_unsigned_thinking,
+                    verifies_claude_signatures=verifies_claude_signatures,
                 )
                 if _raw_thinking_blocks is not None
                 else None
@@ -4381,6 +4423,7 @@ def anthropic_messages_pt(
                                     [thinking_block],
                                     drop_params=drop_params,
                                     keeps_unsigned_thinking=keeps_unsigned_thinking,
+                                    verifies_claude_signatures=verifies_claude_signatures,
                                 )
                             )
                             continue

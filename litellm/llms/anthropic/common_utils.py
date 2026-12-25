@@ -55,7 +55,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     string_field,
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
-    MISTRAL_THINKING_SIGNATURE,
+    has_other_provider_signature,
     is_encrypted_reasoning_block,
     is_unsignable_thinking_block,
     native_redacted_thinking_data,
@@ -269,22 +269,6 @@ def verifies_claude_thinking_signatures(custom_llm_provider: str | None, model: 
         AnthropicModelInfo.resolve_anthropic_api_base(api_base) if custom_llm_provider == "anthropic" else api_base
     )
     return upstream is None or not replays_unsigned_thinking(upstream)
-
-
-_OTHER_PROVIDER_SIGNATURE: Final = re.compile(r"[0-9a-fA-F-]+")
-
-
-def has_other_provider_signature(block: object) -> bool:
-    """
-    A thinking block whose signature another provider minted: MiniMax signs with a hex digest, DeepSeek with a
-    UUID, and LiteLLM's Mistral route with a placeholder. Claude's base64 signatures are never hex digits and
-    dashes alone, so Claude's own blocks never match.
-    """
-    match block:
-        case {"type": "thinking", "signature": str() as signature}:
-            return signature == MISTRAL_THINKING_SIGNATURE or _OTHER_PROVIDER_SIGNATURE.fullmatch(signature) is not None
-        case _:
-            return False
 
 
 def _is_unverifiable_thinking_block(block: object) -> bool:

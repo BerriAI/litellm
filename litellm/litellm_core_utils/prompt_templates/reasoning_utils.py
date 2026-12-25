@@ -315,6 +315,22 @@ def is_unsignable_thinking_block(block: object) -> bool:
     return not (isinstance(signature, str) and len(signature) > 0)
 
 
+_OTHER_PROVIDER_SIGNATURE: Final = re.compile(r"[0-9a-fA-F-]+")
+
+
+def has_other_provider_signature(block: object) -> bool:
+    """
+    A thinking block whose signature another provider minted: MiniMax signs with a hex digest, DeepSeek with a
+    UUID, and LiteLLM's Mistral route with a placeholder. Claude's base64 signatures are never hex digits and
+    dashes alone, so Claude's own blocks never match.
+    """
+    match block:
+        case {"type": "thinking", "signature": str() as signature}:
+            return signature == MISTRAL_THINKING_SIGNATURE or _OTHER_PROVIDER_SIGNATURE.fullmatch(signature) is not None
+        case _:
+            return False
+
+
 def has_blank_redacted_data(block: object) -> bool:
     match block:
         case {"type": "redacted_thinking", "data": str() as data}:

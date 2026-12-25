@@ -523,6 +523,7 @@ def _thinking_param_lacks_replayed_blocks(
     *,
     drop_params: bool = False,
     keeps_unsigned_thinking: bool = False,
+    verifies_claude_signatures: bool = False,
 ) -> bool:
     if not _may_drop_thinking_param(thinking):
         return False
@@ -532,7 +533,10 @@ def _thinking_param_lacks_replayed_blocks(
     if any(
         turn["role"] == "assistant"
         and has_replayable_thinking_block(
-            turn, drop_params=drop_params, keeps_unsigned_thinking=keeps_unsigned_thinking
+            turn,
+            drop_params=drop_params,
+            keeps_unsigned_thinking=keeps_unsigned_thinking,
+            verifies_claude_signatures=verifies_claude_signatures,
         )
         for turn in turns
     ):
@@ -3006,6 +3010,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             optional_str(deployment_params.get("base_model")),
             api_base,
         )
+        verifies_claude_signatures: Final = not keeps_unsigned_thinking
         rewrites_tool_use_ids: Final = renames_tool_use_ids_up_front(model, self._resolved_provider, api_base)
         translated_messages: Final = (
             list(
@@ -3051,6 +3056,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 turns,
                 drop_params=drop_params,
                 keeps_unsigned_thinking=keeps_unsigned_thinking,
+                verifies_claude_signatures=verifies_claude_signatures,
             ):
                 mapped_params: Final = cast(  # cast-ok: optional_params is the untyped dict of the shared signature
                     MutableMapping[str, object], optional_params
@@ -3144,6 +3150,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                     drop_params=drop_params,
                     rewrites_tool_use_ids=rewrites_tool_use_ids,
                     keeps_unsigned_thinking=keeps_unsigned_thinking,
+                    verifies_claude_signatures=verifies_claude_signatures,
                 ),
                 conversation,
                 messages,
