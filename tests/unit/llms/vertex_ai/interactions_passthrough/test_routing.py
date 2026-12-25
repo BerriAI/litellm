@@ -14,6 +14,32 @@ _CODEC: Final = InteractionIdCodec(uuid4().bytes)
 _PATH: Final = "v1beta1/projects/placeholder/locations/global/interactions"
 
 
+def test_proxy_output_cap_keeps_a_lower_vertex_limit_and_other_hook_edits() -> None:
+    body: Final = {"model": "alias", "generation_config": {"max_output_tokens": 8, "temperature": 0.2}}
+    route: Final = InteractionRoute(_PATH, "p", "global", body, upstream_model="gemini-3.8-flash")
+    hooked: Final = {**body, "input": "revised", "max_tokens": 32}
+    assert route.upstream_body(hooked) == {**body, "model": "gemini-3.8-flash", "input": "revised"}
+    assert hooked["max_tokens"] == 32
+
+
+@pytest.mark.parametrize(
+    ("original", "hooked"),
+    [
+        ({"max_tokens": 8}, {"max_tokens": 8}),
+        ({"generation_config": []}, {"generation_config": [], "max_tokens": 8}),
+        (
+            {"generation_config": {"max_output_tokens": "bad"}},
+            {"generation_config": {"max_output_tokens": "bad"}, "max_tokens": 8},
+        ),
+    ],
+)
+def test_proxy_does_not_reinterpret_client_caps_or_repair_invalid_configs(
+    original: dict[str, object], hooked: dict[str, object]
+) -> None:
+    route: Final = InteractionRoute(_PATH, "p", "global", original)
+    assert route.upstream_body(hooked) == hooked
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "pinned"),

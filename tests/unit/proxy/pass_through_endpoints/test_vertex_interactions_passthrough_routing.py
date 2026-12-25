@@ -194,13 +194,20 @@ def test_alias_limit_applies_before_translating_the_vertex_model(
     monkeypatch.setattr(proxy_server, "user_custom_auth", authenticate)
     upstream: Final = respx_mock.post(_UPSTREAM).respond(json={"id": _RAW, "status": "completed"})
     headers: Final = {"x-litellm-api-key": uuid4().hex}
-    body: Final = {"model": "named-model", "input": "a red balloon"}
+    config: Final = {} if wrapped else {"generation_config": {"temperature": 0.2, "max_output_tokens": 128}}
+    body: Final = {"model": "named-model", "input": "a red balloon", **config}
     first: Final = proxy.post(_SHORT, json={"custom_body": body} if wrapped else body, headers=headers)
     second: Final = proxy.post(_SHORT, json=body if wrapped else {"custom_body": body}, headers=headers)
     assert first.status_code == 200, first.text
     assert second.status_code == 429, second.text
     assert upstream.call_count == 1
-    assert json.loads(upstream.calls.last.request.content)["model"] == _MODEL
+    forwarded: Final = json.loads(upstream.calls.last.request.content)
+    expected: Final = (
+        {"generation_config": {**config.get("generation_config", {}), "max_output_tokens": 1}}
+        if limit == "model_tpm_limit"
+        else config
+    )
+    assert forwarded == {"model": _MODEL, "input": "a red balloon", **expected}
 
 
 class _ChangeModel(CustomLogger):
