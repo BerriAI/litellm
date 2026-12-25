@@ -223,6 +223,7 @@ from litellm.types.completion import (
     CompletionDispatchContext,
     _CompletionDispatchResult,
 )
+from litellm.types.integrations.custom_logger import converted_stream_requested
 from litellm.types.litellm_params import (
     PROMPT_MANAGEMENT_APPLIED,
     ControlOptions,
@@ -5970,11 +5971,11 @@ def _after_sync_chat_agentic_loop(
     custom_llm_provider: str,
     stream: bool,
 ) -> Awaitable[_DispatchedAnswer] | _DispatchedAnswer:
-    if (
-        acompletion is True
-        or not isinstance(response, ModelResponse)
-        or not has_a_chat_completion_agentic_gate(logging_obj)
-    ):
+    if acompletion is True or not isinstance(response, ModelResponse):
+        return response
+    if not (_calls_a_tool(response) or converted_stream_requested(kwargs)):
+        return response
+    if not has_a_chat_completion_agentic_gate(logging_obj):
         return response
     looped: Final = run_async_function(
         _chat_agentic_loop_answer,
@@ -5992,6 +5993,10 @@ def _after_sync_chat_agentic_loop(
         stream=stream,
     )
     return response if looped is None else looped
+
+
+def _calls_a_tool(response: ModelResponse) -> bool:
+    return any(choice.message.tool_calls for choice in response.choices)
 
 
 async def _chat_agentic_loop_answer(

@@ -2650,6 +2650,10 @@ _SYNC_RETRIES_NEED_TENACITY: Final = (
 )
 
 
+def _asks_for_tools_or_a_search(kwargs: Mapping[str, object]) -> bool:
+    return bool(kwargs.get("tools")) or kwargs.get("web_search_options") is not None
+
+
 def _run_sync_chat_loop_hooks(
     call_type: str,
     model: str | None,
@@ -2658,7 +2662,9 @@ def _run_sync_chat_loop_hooks(
     from litellm.litellm_core_utils.chat_completion_agentic_loop import runs_its_own_chat_completion_loop
     from litellm.litellm_core_utils.fallback_utils import is_fallback_attempt
 
-    if call_type != CallTypes.completion.value or uses_fallbacks(kwargs) or is_fallback_attempt(kwargs):
+    if call_type != CallTypes.completion.value or not _asks_for_tools_or_a_search(kwargs):
+        return
+    if uses_fallbacks(kwargs) or is_fallback_attempt(kwargs):
         return
     loop_owners: Final = tuple(
         callback
