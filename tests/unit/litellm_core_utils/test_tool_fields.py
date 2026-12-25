@@ -460,6 +460,31 @@ async def test_a_malformed_client_drop_list_answers_400_over_a_configured_list_w
     assert upstream.bodies == []
 
 
+_KEPT_UNDER_DROP_PARAMS_BY_CALL: Final[Mapping[str, tuple[str, object]]] = {
+    "acompletion": ("seed", 7),
+    "aembedding": ("dimensions", 256),
+}
+
+
+@pytest.mark.parametrize(
+    "sent", [lambda name: [name, 5], lambda name: [5, name, None]], ids=["int_entry", "names_between_non_names"]
+)
+@_CALLS
+@pytest.mark.asyncio
+async def test_drop_params_keeps_the_names_of_a_client_drop_list_with_a_non_name_entry(
+    call: str, sent: Callable[[str], object]
+) -> None:
+    name, value = _KEPT_UNDER_DROP_PARAMS_BY_CALL[call]
+    upstream: Final = _Upstream(call)
+
+    await _call_upstream(
+        _upstream_router(call, None), call, upstream, drop_params=True, additional_drop_params=sent(name), **{name: value}
+    )
+
+    (body,) = upstream.bodies
+    assert name not in body
+
+
 _KEEPS_TOOLS: Final = DropPolicy(drop_params=False, additional_drop_params=frozenset())
 _DROPS_TOOLS: Final = DropPolicy(drop_params=False, additional_drop_params=frozenset({"tools"}))
 

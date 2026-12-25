@@ -360,7 +360,7 @@ def _malformed_additional_drop_params(data: Mapping[str, object]) -> MalformedFi
         _DROP_PARAM_NAMES.validate_python(data.get("additional_drop_params"))
     except ValidationError:
         return MalformedField(
-            "additional_drop_params", _MALFORMED_DROP_PARAM_NAMES_MESSAGE, _without_additional_drop_params
+            "additional_drop_params", _MALFORMED_DROP_PARAM_NAMES_MESSAGE, _with_only_the_named_drop_params
         )
     return None
 
@@ -408,6 +408,13 @@ def _drop_param_entries(value: object) -> tuple[object, ...] | None:
         return None
 
 
+def _with_only_the_named_drop_params(data: Mapping[str, object]) -> Mapping[str, object]:
+    entries: Final = _drop_param_entries(data.get("additional_drop_params"))
+    if entries is None:
+        return _without_additional_drop_params(data)
+    return {**data, "additional_drop_params": [entry for entry in entries if isinstance(entry, str)]}
+
+
 def _with_a_configured_drop_list_read_as_names(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     if _malformed_additional_drop_params(kwargs) is None or _sent_by_the_client(kwargs, "additional_drop_params"):
         return kwargs
@@ -421,9 +428,7 @@ def _with_a_configured_drop_list_read_as_names(kwargs: Mapping[str, object]) -> 
         _one_log_line(", ".join(map(repr, ignored))),
         _one_log_line(str(kwargs.get("model"))),
     )
-    if entries is None:
-        return _without_additional_drop_params(kwargs)
-    return {**kwargs, "additional_drop_params": [entry for entry in entries if isinstance(entry, str)]}
+    return _with_only_the_named_drop_params(kwargs)
 
 
 def resolve_deployment_request_fields(
