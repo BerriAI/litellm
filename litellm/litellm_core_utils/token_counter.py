@@ -1,6 +1,8 @@
 # What is this?
 ## Helper utilities for token counting
 import base64
+import contextlib
+import contextvars
 import io
 import math
 import re
@@ -8,7 +10,8 @@ import struct
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import cached_property, partial
@@ -279,28 +282,79 @@ def get_image_dimensions(
     Returns:
         Tuple[int, int]: The width and height of the image.
     """
-    img_data: bytes | None = None
     if data.startswith(("http://", "https://")):
-        try:
-            client: Final = get_httpx_client()
-            response: Final[httpx.Response] = safe_get(client, data)
-            max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
-            content_length: Final[str | None] = header_value(response.headers, "Content-Length")
-            if content_length is not None and int(content_length) > max_bytes:
-                pass  # skip download; img_data stays None
-            else:
-                body: Final = response.read()
-                if len(body) <= max_bytes:
-                    img_data = body
-        except Exception as error:
-            raise ValueError(f"Could not fetch the image URL to read its dimensions: {error}") from error
-        if img_data is None:
-            raise ValueError(f"Image URL is larger than the {MAX_IMAGE_URL_DOWNLOAD_SIZE_MB} MB download limit")
-    else:
-        _header, separator, payload = data.partition(",")
-        img_data = base64.b64decode(payload if separator else data)
+        return _url_image_dimensions(data)
+    _header, separator, payload = data.partition(",")
+    return _image_dimensions_from_bytes(base64.b64decode(payload if separator else data))
 
-    return _image_dimensions_from_bytes(img_data)
+
+@dataclass(frozen=True, slots=True)
+class _ImageSize:
+    dimensions: tuple[int, int]
+    read_from_image: bool
+
+
+_SIZED_IMAGE_TYPES: Final = frozenset({"png", "gif", "jpeg", "webp"})
+_image_sizes_this_call: Final[  # mutable-ok: call-scoped
+    contextvars.ContextVar[dict[str, Future[_ImageSize]] | None]
+] = contextvars.ContextVar("image_sizes_this_call", default=None)
+
+
+@contextlib.contextmanager
+def image_urls_sized_once_per_call() -> Generator[None]:
+    sizes: Final = _image_sizes_this_call.get()
+    token: Final = _image_sizes_this_call.set({} if sizes is None else sizes)
+    try:
+        yield
+    finally:
+        _image_sizes_this_call.reset(token)
+
+
+def forget_failed_image_sizes() -> None:
+    sizes: Final = _image_sizes_this_call.get()
+    if sizes is None:
+        return
+    for url in tuple(url for url, sizing in sizes.items() if _not_read_from_an_image(sizing)):
+        del sizes[url]
+
+
+def _not_read_from_an_image(sizing: Future[_ImageSize]) -> bool:
+    return sizing.done() and (sizing.exception() is not None or not sizing.result().read_from_image)
+
+
+def _url_image_dimensions(url: str) -> tuple[int, int]:
+    sizes: Final = _image_sizes_this_call.get()
+    if sizes is None:
+        return _downloaded_image_size(url).dimensions
+    claim: Final[Future[_ImageSize]] = Future()
+    sizing: Final = sizes.setdefault(url, claim)
+    if sizing is not claim:
+        return sizing.result().dimensions
+    try:
+        size: Final = _downloaded_image_size(url)
+    except BaseException as error:
+        claim.set_exception(error)
+        raise
+    claim.set_result(size)
+    return size.dimensions
+
+
+def _downloaded_image_size(url: str) -> _ImageSize:
+    body, answered_ok = _downloaded_image(url)
+    return _ImageSize(_image_dimensions_from_bytes(body), answered_ok and get_image_type(body) in _SIZED_IMAGE_TYPES)
+
+
+def _downloaded_image(url: str) -> tuple[bytes, bool]:
+    max_bytes: Final = int(MAX_IMAGE_URL_DOWNLOAD_SIZE_MB * 1024 * 1024)
+    try:
+        response: Final[httpx.Response] = safe_get(get_httpx_client(), url)
+        content_length: Final[str | None] = header_value(response.headers, "Content-Length")
+        body: Final = None if content_length is not None and int(content_length) > max_bytes else response.read()
+    except Exception as error:
+        raise ValueError(f"Could not fetch the image URL to read its dimensions: {error}") from error
+    if body is None or len(body) > max_bytes:
+        raise ValueError(f"Image URL is larger than the {MAX_IMAGE_URL_DOWNLOAD_SIZE_MB} MB download limit")
+    return body, response.is_success
 
 
 def _image_dimensions_from_bytes(img_data: bytes) -> tuple[int, int]:
@@ -426,6 +480,7 @@ _JPEG_MAX_MARKERS_PAST_HEADER: Final = 1024
 _VOYAGE_PIXELS_PER_TOKEN: Final = 560
 _VOYAGE_BILLED_PIXEL_RANGE: Final = (50_000, 2_000_000)
 _MAX_IMAGE_PATCHES: Final = 30_000
+_MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _ANTHROPIC_IMAGE_LIMITS: Final = MappingProxyType(
     {"claude-standard": (ANTHROPIC_IMAGE_MAX_LONG_EDGE_PX, 1568), "claude-high": (2576, 4784)}
 )
@@ -454,6 +509,16 @@ _PATCH_IMAGE_MULTIPLIERS: Final = MappingProxyType(
         "gpt-5.4-nano": 1.2,
         "gpt-5.2": 1.2,
         "gpt-4.1-mini": 1.62,
+    }
+)
+_GRID_IMAGE_TOKEN_COSTS: Final = MappingProxyType(
+    {"jina-clip-v1": (224, 1000), "jina-clip-v2": (512, 4000), "jina-embeddings-v4": (28, 10)}
+)
+_SMALLEST_IMAGE: Final = (1, 1)
+_BOUNDED_PATCH_IMAGE_TOKENS: Final = MappingProxyType(
+    {
+        "jina-embeddings-v5-omni-small": (256, 1280),
+        "jina-embeddings-v5-omni-nano": (256, 1280),
     }
 )
 
@@ -572,7 +637,7 @@ def _image_policy_model_name(model: str) -> str | None:
     provider, separator, provider_model = model.partition("/")
     if not separator:
         return model
-    if provider == "openai":
+    if provider in ("openai", "jina_ai"):
         return provider_model
     if provider == "openrouter":
         return provider_model.removeprefix("openai/") if provider_model.startswith("openai/") else None
@@ -689,11 +754,30 @@ def _image_model_family(model: str) -> str | None:
         return _provider_image_family(model)
     family: Final = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", provider_model)
     canonical: Final = litellm.azure_llms.get(f"azure/{family}", family) if model.startswith("azure/") else family
-    return (
-        canonical
-        if canonical in _TILE_IMAGE_TOKEN_COSTS or canonical in _PATCH_IMAGE_MULTIPLIERS
-        else _provider_image_family(model)
+    known_families: Final = (
+        _TILE_IMAGE_TOKEN_COSTS,
+        _PATCH_IMAGE_MULTIPLIERS,
+        _GRID_IMAGE_TOKEN_COSTS,
+        _BOUNDED_PATCH_IMAGE_TOKENS,
     )
+    return canonical if any(canonical in families for families in known_families) else _provider_image_family(model)
+
+
+def _grid_image_tokens(grid: tuple[int, int], dimensions: tuple[int, int]) -> int:
+    cell_edge, cell_tokens = grid
+    width, height = dimensions
+    return math.ceil(width / cell_edge) * math.ceil(height / cell_edge) * cell_tokens
+
+
+def _bounded_patch_image_tokens(bounds: tuple[int, int], dimensions: tuple[int, int]) -> int:
+    min_patches, max_patches = bounds
+    width, height = dimensions
+    patches: Final = max(1, round(width / 32)) * max(1, round(height / 32))
+    if min_patches <= patches <= max_patches:
+        return patches
+    target_patches, align = (max_patches, math.floor) if patches > max_patches else (min_patches, math.ceil)
+    scale: Final = math.sqrt(target_patches * 32**2 / (width * height))
+    return max(1, align(width * scale / 32)) * max(1, align(height * scale / 32))
 
 
 def _bills_small_images_at_native_size(models: Sequence[str]) -> bool:
@@ -715,6 +799,13 @@ def _image_policy_tokens(family: str | None, dimensions: tuple[int, int] | None,
     cohere_policy: Final = _COHERE_EMBED_IMAGE_POLICIES.get(family)
     if cohere_policy is not None:
         return _cohere_image_tokens(dimensions, cohere_policy)
+    sized: Final = _SMALLEST_IMAGE if dimensions is None else dimensions
+    grid: Final = _GRID_IMAGE_TOKEN_COSTS.get(family)
+    if grid is not None:
+        return _grid_image_tokens(grid, sized)
+    patch_bounds: Final = _BOUNDED_PATCH_IMAGE_TOKENS.get(family)
+    if patch_bounds is not None:
+        return _bounded_patch_image_tokens(patch_bounds, sized)
     anthropic_limits: Final = _ANTHROPIC_IMAGE_LIMITS.get(family)
     if anthropic_limits is not None:
         return _anthropic_image_tokens(dimensions, anthropic_limits)
@@ -762,13 +853,43 @@ def estimate_image_tokens(
     return max(_image_policy_tokens(family, dimensions, detail, inline) for family in families)
 
 
-_MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _EmbeddingInputT = TypeVar("_EmbeddingInputT")
 
 
+@dataclass(frozen=True, slots=True)
+class EmbeddingInputType:
+    snake_case: str | None = None
+    camel_case: str | None = None
+
+    @property
+    def camel_case_first(self) -> str | None:
+        return self.camel_case or self.snake_case
+
+
+NO_EMBEDDING_INPUT_TYPE: Final = EmbeddingInputType()
+
+
+def embedding_input_type(request: Mapping[str, object] | None) -> EmbeddingInputType:
+    if request is None:
+        return NO_EMBEDDING_INPUT_TYPE
+    snake_case: Final = request.get("input_type")
+    camel_case: Final = request.get("inputType")
+    return EmbeddingInputType(
+        snake_case if isinstance(snake_case, str) else None, camel_case if isinstance(camel_case, str) else None
+    )
+
+
+_BEDROCK_ASYNC_INVOKE_ROUTE: Final = "bedrock/async_invoke/"
+
+
 def _max_input_tokens(model: str) -> int | None:
+    catalog_model: Final = (
+        f"bedrock/{model.removeprefix(_BEDROCK_ASYNC_INVOKE_ROUTE)}"
+        if model.startswith(_BEDROCK_ASYNC_INVOKE_ROUTE)
+        else model
+    )
     try:
-        limit: Final = litellm.get_model_info(model).get("max_input_tokens")
+        limit: Final = litellm.get_model_info(catalog_model).get("max_input_tokens")
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
         return None
     return limit if isinstance(limit, int) and limit > 0 else None
@@ -809,9 +930,10 @@ def estimate_media_block_tokens(block: Mapping[str, object], models: Sequence[st
             )
 
 
-_PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "azure_ai", "voyage"})
+_PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS: Final = frozenset({"vertex_ai", "gemini", "azure_ai", "nvidia_nim"})
+_OBJECT_ITEM_EMBEDDING_PROVIDERS: Final = frozenset({"voyage", "empiriolabs"})
 
-_DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch"]
+_DataUriMediaScope: TypeAlias = Literal["per_item", "whole_batch", "object_items"]
 
 
 def _is_pdf_block(block: Mapping[str, object]) -> bool:
@@ -827,6 +949,7 @@ def _bedrock_base_model(resolved_model: str) -> str:
 def _bedrock_data_uri_media_scope(
     resolved_model: str, media: Sequence[Mapping[str, object]], input_type: str | None
 ) -> _DataUriMediaScope | None:
+    from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import EMBEDDING_MEDIA_KINDS
     from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
     from litellm.utils import supports_embedding_image_input
 
@@ -837,7 +960,7 @@ def _bedrock_data_uri_media_scope(
         case "cohere":
             return "whole_batch"
         case "twelvelabs":
-            return "per_item" if input_type == "image" else None
+            return "per_item" if input_type in EMBEDDING_MEDIA_KINDS else None
         case "nova" if any(map(_is_pdf_block, media)):
             return None
         case _:
@@ -863,13 +986,13 @@ def _is_twelvelabs_embedding_model(model: str) -> bool:
     )
 
 
-def _is_voyage_embedding_model(model: str) -> bool:
-    resolved: Final = _embedding_provider(model)
-    return resolved is not None and resolved[1] == "voyage"
-
-
 def _data_uri_media_scope(
-    model: str, media: Sequence[Mapping[str, object]], input_type: str | None, media_only_in_content: bool
+    model: str,
+    media: Sequence[Mapping[str, object]],
+    input_type: EmbeddingInputType,
+    media_only_in_content: bool,
+    *,
+    unmapped_reads_media: bool,
 ) -> _DataUriMediaScope | None:
     from litellm.utils import supports_embedding_image_input
 
@@ -877,29 +1000,49 @@ def _data_uri_media_scope(
     if resolved is None:
         return None
     resolved_model, provider = resolved
-    if media_only_in_content != (provider == "voyage"):
+    if media_only_in_content and provider not in _OBJECT_ITEM_EMBEDDING_PROVIDERS:
         return None
     if provider == "bedrock":
-        return _bedrock_data_uri_media_scope(resolved_model, media, input_type)
-    if not supports_embedding_image_input(model):
+        return _bedrock_data_uri_media_scope(resolved_model, media, input_type.camel_case_first)
+    if provider == "jina_ai":
+        return "per_item"
+    unmapped: Final = unmapped_reads_media and _missing_from_model_map(model)
+    if not unmapped and not supports_embedding_image_input(model):
         return None
-    if provider == "cohere":
-        return "whole_batch"
-    return "per_item" if provider in _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS else None
+    match provider:
+        case "cohere":
+            return "whole_batch"
+        case "voyage" | "empiriolabs":
+            return "object_items"
+        case "oci":
+            return "per_item" if (input_type.snake_case or "").lower() == "image" else None
+        case _:
+            return "per_item" if unmapped or provider in _PER_ITEM_DATA_URI_EMBEDDING_PROVIDERS else None
+
+
+def _missing_from_model_map(model: str) -> bool:
+    from litellm.utils import ModelInfoLookupMiss, catalog_with_runtime_registrations, lookup_catalog_model_info
+
+    info: Final = lookup_catalog_model_info(model, None)
+    return isinstance(info, ModelInfoLookupMiss) or info["key"] not in catalog_with_runtime_registrations()
 
 
 def count_embedding_input_tokens(
     value: _EmbeddingInputT,
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None = None,
-    input_type: str | None = None,
+    input_type: EmbeddingInputType = NO_EMBEDDING_INPUT_TYPE,
     source_images: Sequence[Mapping[str, object]] = (),
+    *,
+    unmapped_reads_media: bool = False,
 ) -> tuple[_EmbeddingInputT, int, bool]:
     """The input left to count as text, the tokens of the media priced out of it, and whether it holds media
     no deployment prices, which stays in the text."""
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_item_count
 
-    text, media_tokens, unpriced = _count_embedding_input(value, media_models, fallback_model, input_type)
+    text, media_tokens, unpriced = _count_embedding_input(
+        value, media_models, fallback_model, input_type, unmapped_reads_media
+    )
     if not source_images:
         return text, media_tokens, unpriced
     models: Final = tuple(media_models())
@@ -913,16 +1056,17 @@ def _count_embedding_input(
     value: _EmbeddingInputT,
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None,
-    input_type: str | None,
+    input_type: EmbeddingInputType,
+    unmapped_reads_media: bool,
 ) -> tuple[_EmbeddingInputT, int, bool]:
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_strings_as_images
 
-    images: Final = embedding_strings_as_images(value) if input_type == "image" else None
+    images: Final = embedding_strings_as_images(value) if input_type.camel_case_first == "image" else None
     if images is None:
-        return _count_embedding_media(value, media_models, fallback_model, input_type)
+        return _count_embedding_media(value, media_models, fallback_model, input_type, unmapped_reads_media)
     models: Final = tuple(media_models())
     if not models or not all(map(_is_twelvelabs_embedding_model, models)):
-        return _count_embedding_media(value, lambda: models, fallback_model, input_type)
+        return _count_embedding_media(value, lambda: models, fallback_model, input_type, unmapped_reads_media)
     text, media = images
     media_tokens: Final = sum(estimate_media_block_tokens(block, models, fallback_model) for block in media)
     return cast(_EmbeddingInputT, text), media_tokens, False  # cast-ok: the projection keeps the input's shape
@@ -932,51 +1076,69 @@ def _count_embedding_media(
     value: _EmbeddingInputT,
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None,
-    input_type: str | None,
+    input_type: EmbeddingInputType,
+    unmapped_reads_media: bool,
 ) -> tuple[_EmbeddingInputT, int, bool]:
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
+        embedding_input_holds_data_uri_text,
         embedding_input_holds_media_read_as_text,
         embedding_media_only_in_content,
-        split_embedding_content_media_for_tpm,
         split_embedding_media_for_tpm,
+        split_embedding_object_media_for_tpm,
     )
 
-    if embedding_input_holds_media_read_as_text(value, input_type):
-        return value, 0, True
-    projection: Final = split_embedding_media_for_tpm(value)
-    if not projection[1]:
-        return value, 0, False
+    read_as_text: Final = embedding_input_holds_media_read_as_text(value, input_type.camel_case_first)
+    text, media = split_embedding_media_for_tpm(value)
+    if not media:
+        return value, 0, read_as_text
     models: Final = tuple(media_models())
-    voyage_only: Final = bool(models) and all(map(_is_voyage_embedding_model, models))
-    text, media = split_embedding_content_media_for_tpm(value) if voyage_only else projection
-    in_content: Final = voyage_only or embedding_media_only_in_content(value)
-    if not media or not _prices_embedding_media(value, media, models, input_type, in_content):
+    in_content: Final = embedding_media_only_in_content(value)
+    scopes: Final[frozenset[_DataUriMediaScope | None]] = frozenset(
+        _data_uri_media_scope(model, media, input_type, in_content, unmapped_reads_media=unmapped_reads_media)
+        for model in models
+    )
+    if not _prices_embedding_media(value, models, scopes):
         return value, 0, True
-    media_tokens: Final = sum(estimate_media_block_tokens(block, models, fallback_model) for block in media)
-    return cast(_EmbeddingInputT, text), media_tokens, False  # cast-ok: the projection keeps the input's shape
+    reads_strings_as_text: Final = "object_items" in scopes
+    priced_text, priced_media = split_embedding_object_media_for_tpm(value) if reads_strings_as_text else (text, media)
+    media_tokens: Final = sum(estimate_media_block_tokens(block, models, fallback_model) for block in priced_media)
+    return (
+        cast(_EmbeddingInputT, priced_text),  # cast-ok: the projection keeps the input's shape
+        media_tokens,
+        read_as_text
+        or any(map(_missing_from_model_map, models))
+        or (reads_strings_as_text and embedding_input_holds_data_uri_text(value)),
+    )
+
+
+def count_pretokenized_input(value: object) -> int | None:
+    if not isinstance(value, list):
+        return None
+    if all(isinstance(token, int) for token in value):
+        return len(value)
+    if all(isinstance(token_ids, list) and all(isinstance(token, int) for token in token_ids) for token_ids in value):
+        return sum(len(token_ids) for token_ids in value)
+    return None
 
 
 def split_embedding_input_tokens(
     value: _EmbeddingInputT,
     media_models: Callable[[], Sequence[str]],
     fallback_model: str | None = None,
-    input_type: str | None = None,
+    input_type: EmbeddingInputType = NO_EMBEDDING_INPUT_TYPE,
     source_images: Sequence[Mapping[str, object]] = (),
+    *,
+    unmapped_reads_media: bool = False,
 ) -> tuple[_EmbeddingInputT, int]:
-    text, media_tokens, _ = count_embedding_input_tokens(value, media_models, fallback_model, input_type, source_images)
+    text, media_tokens, _ = count_embedding_input_tokens(
+        value, media_models, fallback_model, input_type, source_images, unmapped_reads_media=unmapped_reads_media
+    )
     return text, media_tokens
 
 
-def _prices_embedding_media(
-    value: object,
-    media: Sequence[Mapping[str, object]],
-    models: Sequence[str],
-    input_type: str | None,
-    in_content: bool,
-) -> bool:
+def _prices_embedding_media(value: object, models: Sequence[str], scopes: frozenset[_DataUriMediaScope | None]) -> bool:
     from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import embedding_input_is_all_media
 
-    scopes: Final = frozenset(_data_uri_media_scope(model, media, input_type, in_content) for model in models)
     return bool(models) and None not in scopes and ("whole_batch" not in scopes or embedding_input_is_all_media(value))
 
 

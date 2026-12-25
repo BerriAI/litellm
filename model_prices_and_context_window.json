@@ -62459,7 +62459,8 @@
         "source": "https://build.nvidia.com/nvidia/nvclip.md",
         "supported_endpoints": [
             "/v1/embeddings"
-        ]
+        ],
+        "supports_embedding_image_input": true
     },
     "nvidia_nim/nvidia/riva-translate-4b-instruct": {
         "litellm_provider": "nvidia_nim",

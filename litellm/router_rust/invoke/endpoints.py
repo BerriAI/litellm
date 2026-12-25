@@ -68,6 +68,7 @@ from litellm.router_strategy.complexity_router.context_compaction import (
 )
 from litellm.router_utils.dynamic_queue_router import DynamicQueueRouter, bound_request_queue
 from litellm.router_utils.endpoint_eligibility import endpoint_for_call
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import ITPM_INPUT_FIELDS
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
 from litellm.vector_stores.search_query import store_search_params
 
@@ -296,6 +297,24 @@ class Plan:
     def on_its_own_loop(self) -> bool:
         """``function_with_fallbacks`` runs these sync endpoints' whole walk on a private event loop."""
         return self.sync and self.kind in ("chat", "embedding", "image")
+
+    def itpm_estimated(self, named: Mapping[str, object]) -> Mapping[str, object]:
+        return named if self.kind in ("text", "embedding") else {}
+
+    @property
+    def itpm_input_fields(self) -> tuple[str, ...]:
+        """The request fields the endpoint sends its provider, in the order the deployment itpm estimate tries them."""
+        if self.kind == "chat" or self.handler == "anthropic_messages":
+            return ("messages",)
+        if self.kind == "text":
+            return ("prompt",)
+        if self.kind == "embedding" or self.handler in ("aresponses", "responses"):
+            return ("input",)
+        return ITPM_INPUT_FIELDS
+
+    @property
+    def sizes_itpm_before_the_call(self) -> bool:
+        return self.kind in ("chat", "text", "embedding", "generic")
 
     def pick_input(self, request: Mapping[str, object], *, for_context_window: bool = False) -> tuple[object, object]:
         """The ``messages`` and ``input`` the endpoint's attempt helper hands its pick, which every
@@ -1119,8 +1138,14 @@ def _attempt_call(
             )
             return AttemptCall(plan.host_op, final, kwargs, str(params.get("model")), group)
         case "text" | "embedding" | "image" | "transcription" | "rerank" | "adapter":
+            kwargs.update(plan.itpm_estimated(named))
             update_kwargs_with_deployment(
-                shaping, deployment, kwargs, usage=core.router_usage, splits_stream_timeout=plan.splits_stream_timeout
+                shaping,
+                deployment,
+                kwargs,
+                usage=core.router_usage,
+                splits_stream_timeout=plan.splits_stream_timeout,
+                produces_output_tokens=plan.kind != "embedding",
             )
             refused: Final = embedding_batch_refusal(plan, deployment, named.get("input"), kwargs, requested)
             if refused is not None:

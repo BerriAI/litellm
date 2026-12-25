@@ -6,6 +6,7 @@ from itertools import chain
 from typing import Final, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.url_utils import is_web_url
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +199,22 @@ def _tpm_embedding_file_block(part: Mapping[str, object]) -> _TPMMediaProjection
     return _TPMMediaProjection({**part, "file": _tpm_blank_fields(fields, ("file_data",))} if media else part, media)
 
 
+def _inline_image_url(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if is_web_url(value):
+        return value
+    data_uri: Final = value if value.startswith("data:") else f"data:application/octet-stream;base64,{value}"
+    return data_uri if _is_base64_data_uri(data_uri) else None
+
+
+def _tpm_inline_image_field(part: Mapping[str, object], field: str) -> _TPMMediaProjection:
+    url: Final = _inline_image_url(part.get(field))
+    if url is None:
+        return _TPMMediaProjection(part)
+    return _TPMMediaProjection(_tpm_blank_fields(part, (field,)), (_tpm_image_part(url),))
+
+
 _CONTENT_MEDIA_TYPES: Final = frozenset(("image_url", "image_base64", "video_base64"))
 
 
@@ -206,21 +223,23 @@ def _is_content_input(value: object) -> bool:
     return part is not None and "type" not in part and _is_json_array(part.get("content"))
 
 
+def _content_part_media(kind: str, source: str) -> tuple[Mapping[str, object], ...]:
+    if source.startswith("data:"):
+        return _tpm_embedding_leaf(source).media
+    if kind == "image_url" and source:
+        return (_tpm_image_part(source),)
+    inline_url: Final = _inline_image_url(source) if kind == "image_base64" else None
+    return () if inline_url is None else (_tpm_image_part(inline_url),)
+
+
 def _tpm_embedding_content_part(value: object) -> _TPMMediaProjection:
     part: Final = as_str_mapping(value)
     kind: Final = part.get("type") if part is not None else None
     if part is None or not isinstance(kind, str) or kind not in _CONTENT_MEDIA_TYPES:
-        return _TPMMediaProjection(value)
+        return _tpm_media_leaf(value)
     fields: Final = as_str_mapping(part.get(kind))
     raw_source: Final = fields.get("url") if fields is not None else part.get(kind)
-    source: Final = raw_source if isinstance(raw_source, str) else ""
-    media: Final = (
-        _tpm_embedding_leaf(source).media
-        if source.startswith("data:")
-        else (_tpm_image_part(source),)
-        if kind == "image_url" and source
-        else ()
-    )
+    media: Final = _content_part_media(kind, raw_source if isinstance(raw_source, str) else "")
     return _TPMMediaProjection({**part, kind: ""} if media else part, media)
 
 
@@ -228,6 +247,8 @@ def _tpm_embedding_leaf(value: object) -> _TPMMediaProjection:
     part: Final = as_str_mapping(value)
     if part is not None and part.get("type") == "file":
         return _tpm_embedding_file_block(part)
+    if part is not None and _is_media_instance(part):
+        return _tpm_inline_image_field(part, "image")
     if part is not None and _is_content_input(part):
         return _tpm_replace_field(part, "content", _tpm_media_list(part.get("content"), _tpm_embedding_content_part))
     if not isinstance(value, str) or is_plain_embedding_text(value):
@@ -242,18 +263,37 @@ def is_plain_embedding_text(value: object) -> bool:
     return isinstance(value, str) and not value.startswith("data:")
 
 
-_EMBEDDING_MEDIA_KINDS: Final = frozenset(("image", "video", "audio"))
+EMBEDDING_MEDIA_KINDS: Final = frozenset(("image", "video", "audio"))
 
 
 def _is_media_instance(value: object) -> bool:
     part: Final = as_str_mapping(value)
-    return part is not None and "type" not in part and not _EMBEDDING_MEDIA_KINDS.isdisjoint(part)
+    return part is not None and "type" not in part and not EMBEDDING_MEDIA_KINDS.isdisjoint(part)
+
+
+def _is_media_instance_read_as_text(value: object) -> bool:
+    return _is_media_instance(value) and not _tpm_embedding_leaf(value).media
+
+
+def _content_block_text(block: object) -> object:
+    fields: Final = as_str_mapping(block)
+    return fields.get("text") if fields is not None and fields.get("type") == "text" else None
+
+
+def embedding_instance_text(value: object) -> str | None:
+    part: Final = as_str_mapping(value)
+    if part is None or "type" in part or "role" in part:
+        return None
+    texts: Final = (part.get("text"), *map(_content_block_text, as_object_list(part.get("content")) or ()))
+    return "\n".join(text for text in texts if isinstance(text, str))
 
 
 def embedding_input_holds_media_read_as_text(value: object, input_type: str | None) -> bool:
-    items: Final = _embedding_items(value)
-    reads_strings_as_media: Final = input_type in _EMBEDDING_MEDIA_KINDS
-    return any(_is_media_instance(item) or (reads_strings_as_media and is_plain_embedding_text(item)) for item in items)
+    reads_strings_as_media: Final = input_type in EMBEDDING_MEDIA_KINDS
+    return any(
+        _is_media_instance_read_as_text(item) or (reads_strings_as_media and is_plain_embedding_text(item))
+        for item in _embedding_items(value)
+    )
 
 
 def _is_json_array(value: object) -> bool:
@@ -275,17 +315,21 @@ def split_embedding_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[
     return projection.content, projection.media
 
 
-def _tpm_embedding_content_input(value: object) -> _TPMMediaProjection:
-    return _tpm_embedding_leaf(value) if _is_content_input(value) else _TPMMediaProjection(value)
+def _tpm_embedding_object_item(value: object) -> _TPMMediaProjection:
+    return _TPMMediaProjection(value) if isinstance(value, str) else _tpm_embedding_item(value)
 
 
-def split_embedding_content_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[str, object], ...]]:
+def split_embedding_object_media_for_tpm(value: object) -> tuple[object, tuple[Mapping[str, object], ...]]:
     projection: Final = (
-        _tpm_media_list(value, _tpm_embedding_content_input)
+        _tpm_media_list(value, _tpm_embedding_object_item)
         if _is_json_array(value)
-        else _tpm_embedding_content_input(value)
+        else _tpm_embedding_object_item(value)
     )
     return projection.content, projection.media
+
+
+def embedding_input_holds_data_uri_text(value: object) -> bool:
+    return any(isinstance(item, str) and not is_plain_embedding_text(item) for item in _embedding_items(value))
 
 
 def embedding_item_count(value: object) -> int:

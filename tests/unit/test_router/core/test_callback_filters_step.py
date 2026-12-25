@@ -15,6 +15,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.router_usage import RouterUsageStore
 from litellm.router_rust.steps.callbacks import OptionalChecks, filtered_ids, filters_deployments
+from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import pick_input_sized_before_the_call
 from litellm.router_utils.pre_call_checks.model_rate_limit_check import ModelRateLimitingCheck
 from tests.unit.test_router.core.registry_helpers import MakeCore
 from tests.unit.test_router.core.scripted_host import ScriptedHost, deployment
@@ -104,15 +105,41 @@ def _rate_limit_check() -> ModelRateLimitingCheck:
         ({"websocket": _CLIENT_SOCKET}, False),
         ({"websocket": _CLIENT_SOCKET, "first_message": "{}"}, True),
         ({"websocket": _CLIENT_SOCKET, "first_message": "{}", "previous_response_id": "resp_1"}, False),
+        ({"messages": [{"role": "user", "content": "hi"}]}, True),
+        ({"input": "hi"}, True),
+        ({"prompt": "hi"}, True),
+        ({"input": "hi", "previous_response_id": "resp_1"}, False),
+        ({"websocket": "x", "input": "hi"}, False),
     ],
 )
-async def test_the_model_rate_limit_check_filters_only_a_new_socket_turn(
+async def test_the_model_rate_limit_check_filters_a_new_socket_turn_or_a_request_carrying_input(
     make_core: MakeCore, host: ScriptedHost, request_kwargs: Mapping[str, object], filters: bool
 ) -> None:
     host.lists["callbacks"].append(_rate_limit_check())
     checks: Final[OptionalChecks] = make_core(model_list=list(GROUP)).__dict__["_checks"]  # pyright: ignore[reportAny]  # RustCore's own attribute
 
-    assert checks.has_filters(request_kwargs) is filters
+    with pick_input_sized_before_the_call(True):
+        assert checks.has_filters(request_kwargs) is filters
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_kwargs", "filters"),
+    [
+        ({"messages": [{"role": "user", "content": "hi"}]}, False),
+        ({"input": "hi"}, False),
+        ({"prompt": "hi"}, False),
+        ({"websocket": _CLIENT_SOCKET, "first_message": "{}"}, True),
+    ],
+)
+async def test_the_model_rate_limit_check_filters_only_a_new_socket_turn_for_an_endpoint_whose_input_it_never_sizes(
+    make_core: MakeCore, host: ScriptedHost, request_kwargs: Mapping[str, object], filters: bool
+) -> None:
+    host.lists["callbacks"].append(_rate_limit_check())
+    checks: Final[OptionalChecks] = make_core(model_list=list(GROUP)).__dict__["_checks"]  # pyright: ignore[reportAny]  # RustCore's own attribute
+
+    with pick_input_sized_before_the_call(False):
+        assert checks.has_filters(request_kwargs) is filters
 
 
 @pytest.mark.asyncio

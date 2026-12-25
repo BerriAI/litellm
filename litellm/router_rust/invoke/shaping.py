@@ -779,6 +779,7 @@ def update_kwargs_with_deployment(
     function_name: str | None = None,
     splits_stream_timeout: bool = False,
     opens_responses_socket: bool = False,
+    produces_output_tokens: bool = True,
     caller_only_keys: frozenset[str] = frozenset(),
 ) -> None:
     """``_update_kwargs_with_deployment``, in place on the attempt's kwargs."""
@@ -856,6 +857,7 @@ def update_kwargs_with_deployment(
         store_in_context=deployment_has_io_token_limits(deployment),  # pyright: ignore[reportArgumentType]  # a deployment record
         opens_responses_socket=opens_responses_socket,
         metadata_channel=metadata_variable_name,
+        produces_output_tokens=produces_output_tokens,
     )
     metadata.setdefault(
         ROUTING_REQUEST_TAGS_METADATA_KEY,

@@ -17,11 +17,13 @@ import contextvars
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Generator, Mapping, MutableMapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from functools import partial
+from itertools import chain
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, TypeAlias, TypeVar
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -33,7 +35,8 @@ from litellm._logging import verbose_router_logger
 from litellm._uuid import uuid
 from litellm.constants import NO_MAX_TOKENS_TPM_RESERVATION_FRACTION
 from litellm.litellm_core_utils.attempt_settlement import current_attempt_id, release_in_background, released
-from litellm.litellm_core_utils.core_helpers import coerce_token_limit
+from litellm.litellm_core_utils.core_helpers import as_object_list, coerce_token_limit
+from litellm.litellm_core_utils.deployment_pricing import deployment_media_models
 from litellm.litellm_core_utils.internal_call_metadata import (
     IO_TOKEN_ATTEMPT_KEY,
     IO_TOKEN_RESERVATION_ID_KEY,
@@ -43,7 +46,19 @@ from litellm.litellm_core_utils.internal_call_metadata import (
     OTPM_COUNTER_KEY,
     OTPM_RESERVED_KEY,
 )
-from litellm.litellm_core_utils.token_counter import deployment_openai_model, offload_token_count
+from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
+    embedding_instance_text,
+    embedding_media_source_images,
+    image_part_url,
+)
+from litellm.litellm_core_utils.token_counter import (
+    EmbeddingInputType,
+    count_pretokenized_input,
+    deployment_openai_model,
+    embedding_input_type,
+    offload_token_count,
+    split_embedding_input_tokens,
+)
 from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.redis.stores.router_usage import MAX_INCREMENT, ROUTER_USAGE_TARGET, RouterUsage, UsageCounter
 from litellm.types.router import RouterErrors
@@ -85,6 +100,7 @@ class _IoTokenRateLimitRequest:
     kwargs: dict[str, object] | None
     opens_responses_socket: bool
     metadata_channel: str
+    produces_output_tokens: bool = True
 
 
 _io_token_rate_limit_request: Final[contextvars.ContextVar[_IoTokenRateLimitRequest | None]] = contextvars.ContextVar(
@@ -99,6 +115,7 @@ def set_io_token_rate_limit_request_kwargs(
     *,
     opens_responses_socket: bool = False,
     metadata_channel: str,
+    produces_output_tokens: bool = True,
 ) -> None:
     # The reservation sentinels are server-only, but `metadata` is caller
     # controlled on proxy requests. Strip any client-supplied copies here (this
@@ -114,8 +131,57 @@ def set_io_token_rate_limit_request_kwargs(
     # kwargs; overwriting (rather than skipping) also releases a previous
     # request's kwargs when a context is reused.
     _io_token_rate_limit_request.set(
-        _IoTokenRateLimitRequest(kwargs, opens_responses_socket, metadata_channel) if store_in_context else None
+        _IoTokenRateLimitRequest(kwargs, opens_responses_socket, metadata_channel, produces_output_tokens)
+        if store_in_context
+        else None
     )
+
+
+_pick_input_sized_before_the_call: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "pick_input_sized_before_the_call", default=False
+)
+
+
+@contextlib.contextmanager
+def pick_input_sized_before_the_call(sized: bool) -> Generator[None]:
+    token: Final = _pick_input_sized_before_the_call.set(sized)
+    try:
+        yield
+    finally:
+        _pick_input_sized_before_the_call.reset(token)
+
+
+def pick_input_is_sized_before_the_call() -> bool:
+    return _pick_input_sized_before_the_call.get()
+
+
+_itpm_counts_input_media: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "itpm_counts_input_media", default=False
+)
+
+
+@contextlib.contextmanager
+def itpm_counts_input_media(counts: bool) -> Generator[None]:
+    token: Final = _itpm_counts_input_media.set(counts)
+    try:
+        yield
+    finally:
+        _itpm_counts_input_media.reset(token)
+
+
+ITPM_INPUT_FIELDS: Final = ("prompt", "input", "messages")
+_itpm_input_fields: Final[contextvars.ContextVar[tuple[str, ...]]] = contextvars.ContextVar(
+    "itpm_input_fields", default=ITPM_INPUT_FIELDS
+)
+
+
+@contextlib.contextmanager
+def itpm_counts_only(fields: tuple[str, ...]) -> Generator[None]:
+    token: Final = _itpm_input_fields.set(fields)
+    try:
+        yield
+    finally:
+        _itpm_input_fields.reset(token)
 
 
 def get_io_token_rate_limit_request_kwargs() -> dict[str, object] | None:
@@ -193,20 +259,90 @@ def _tokenizer_and_served_models(deployment: object) -> tuple[str, str]:
     return deployment_openai_model(deployment) or served, served
 
 
-def _estimate_input_tokens(request_kwargs: Mapping[str, Any] | None, model: str = "") -> int:
+def _sent_request(request_kwargs: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = deployment.get("litellm_params")
+    return {**params, **request_kwargs} if is_str_keyed_mapping(params) else request_kwargs
+
+
+def _sent_media(
+    request_kwargs: Mapping[str, object], deployment: Mapping[str, object]
+) -> tuple[EmbeddingInputType, tuple[Mapping[str, object], ...]]:
+    sent: Final = _sent_request(request_kwargs, deployment)
+    input_type: Final = embedding_input_type(sent)
+    return input_type, embedding_media_source_images(sent, input_type.camel_case_first)
+
+
+def _countable_texts(text: object) -> tuple[str, ...]:
+    items: Final = as_object_list(text)
+    return _item_texts(text) if items is None else tuple(chain.from_iterable(map(_item_texts, items)))
+
+
+def _item_texts(item: object) -> tuple[str, ...]:
+    if isinstance(item, str):
+        return (item,)
+    chunks: Final = as_object_list(item)
+    if chunks is not None:
+        return tuple(chunk for chunk in chunks if isinstance(chunk, str))
+    instance_text: Final = embedding_instance_text(item)
+    return () if instance_text is None else (instance_text,)
+
+
+def _estimate_input_tokens(
+    request_kwargs: Mapping[str, Any] | None, deployment: Mapping[str, object], model: str = ""
+) -> int:
     if not request_kwargs:
         return 0
+    counted: Final = next((field for field in _itpm_input_fields.get() if request_kwargs.get(field)), None)
+    if counted is None:
+        return 0
+    if counted != "messages":
+        return _request_input_tokens(request_kwargs.get(counted), request_kwargs, deployment, model)
     messages: Final = request_kwargs.get("messages")
-    prompt: Final = request_kwargs.get("prompt")
-    input_text: Final = request_kwargs.get("input")
+    return _best_effort_tokens(
+        partial(token_counter, model=model, messages=messages),
+        partial(token_counter, model=model, messages=messages, use_default_image_token_count=True),
+    )
+
+
+def _best_effort_tokens(*counts: Callable[[], int]) -> int:
     # token_counter can raise from any of its tokenizer backends; this is a
     # best-effort estimate for the ITPM reservation and must never fail the
     # underlying request. Passing the deployment model name uses a model-specific
     # tokenizer when available, reducing the reservation over/under-estimate window
     # between pre-call and post-call reconcile.
-    with contextlib.suppress(Exception):
-        return max(0, int(token_counter(model=model, messages=messages, text=prompt or input_text)))
+    for count in counts:
+        with contextlib.suppress(Exception):
+            return max(0, int(count()))
     return 0
+
+
+def _request_input_tokens(
+    value: object, request_kwargs: Mapping[str, object], deployment: Mapping[str, object], model: str
+) -> int:
+    if value is None:
+        return 0
+    pretokenized: Final = count_pretokenized_input(value)
+    if pretokenized is not None:
+        return pretokenized
+    return _best_effort_tokens(partial(_text_and_media_tokens, value, request_kwargs, deployment, model))
+
+
+def _text_and_media_tokens(
+    value: object, request_kwargs: Mapping[str, object], deployment: Mapping[str, object], model: str
+) -> int:
+    input_type, source_images = _sent_media(request_kwargs, deployment)
+    text, media_tokens = (
+        split_embedding_input_tokens(
+            value,
+            partial(deployment_media_models, (deployment,)),
+            input_type=input_type,
+            source_images=source_images,
+            unmapped_reads_media=True,
+        )
+        if _itpm_counts_input_media.get()
+        else (value, 0)
+    )
+    return sum(int(token_counter(model=model, text=item)) for item in _countable_texts(text)) + media_tokens
 
 
 def _model_max_output_tokens(model_name: str) -> int | None:
@@ -451,6 +587,11 @@ def _usage_is_present(usage: object) -> bool:
     return any(hasattr(usage, key) for key in fields)
 
 
+def _reported_total_tokens(usage: object) -> int:
+    total_tokens: Final = _usage_field(usage, "total_tokens")
+    return total_tokens if isinstance(total_tokens, int) else 0
+
+
 def _resolve_reconcile_usage_tokens(
     kwargs: Mapping[str, object] | None,
     response_obj: object,
@@ -465,7 +606,12 @@ def _resolve_reconcile_usage_tokens(
     usage: Final = _openai_shaped_usage(_extract_response_usage(response_obj))
     if _usage_is_present(usage):
         prompt_tokens, completion_tokens, cached_tokens = _get_usage_tokens(usage)
-        return max(0, prompt_tokens - cached_tokens), completion_tokens, True
+        if not isinstance(response_obj, litellm.EmbeddingResponse):
+            return max(0, prompt_tokens - cached_tokens), completion_tokens, True
+        embedded_tokens: Final = max(prompt_tokens, _reported_total_tokens(usage) - completion_tokens)
+        if not embedded_tokens:
+            return 0, 0, False
+        return max(0, embedded_tokens - cached_tokens), completion_tokens, True
 
     if isinstance(kwargs, dict):
         standard_logging_object: Final = kwargs.get("standard_logging_object")
@@ -644,6 +790,12 @@ def _rate_limit_error(limit_label: str, limit: int, current: float) -> litellm.R
     )
 
 
+def _oversized_request_error(limit_label: str, limit: int, value: int) -> litellm.RateLimitError:
+    refusal: Final = _rate_limit_error(limit_label, limit, value)
+    refusal.deployment_has_itpm_room = limit_label == "ITPM"  # pyright: ignore[reportAttributeAccessIssue]  # read by the router's refusal handling
+    return refusal
+
+
 @with_service_target(ROUTER_USAGE_TARGET)
 def _sync_increment_with_rollback(
     usage: RouterUsage,
@@ -656,7 +808,7 @@ def _sync_increment_with_rollback(
     if value <= 0 or limit is None:
         return
     if value > min(limit, MAX_INCREMENT):
-        raise _rate_limit_error(limit_label, limit, value)
+        raise _oversized_request_error(limit_label, limit, value)
     current: Final = usage.increment_sync(counter, value, RoutingArgsTTL)
     if current is not None and current > limit:
         usage.increment_sync(counter, -value, RoutingArgsTTL)
@@ -675,11 +827,15 @@ async def _increment_with_rollback(
     if value <= 0 or limit is None:
         return
     if value > min(limit, MAX_INCREMENT):
-        raise _rate_limit_error(limit_label, limit, value)
+        raise _oversized_request_error(limit_label, limit, value)
     current: Final = await usage.increment(counter, value, RoutingArgsTTL)
     if current is not None and current > limit:
         await usage.increment(counter, -value, RoutingArgsTTL)
         raise _rate_limit_error(limit_label, limit, current)
+
+
+def _reserves_output_tokens(request: _IoTokenRateLimitRequest | None) -> bool:
+    return request is None or request.produces_output_tokens
 
 
 @with_service_target(ROUTER_USAGE_TARGET)
@@ -687,14 +843,15 @@ def io_token_pre_call_check(
     usage: RouterUsage,
     deployment: dict[str, object],
 ) -> dict[str, object] | None:
-    itpm_limit, otpm_limit = get_deployment_io_token_limits(deployment)
+    request: Final = _io_token_rate_limit_request.get()
+    itpm_limit, deployment_otpm_limit = get_deployment_io_token_limits(deployment)
+    otpm_limit: Final = deployment_otpm_limit if _reserves_output_tokens(request) else None
     if itpm_limit is None and otpm_limit is None:
         return deployment
 
-    request: Final = _io_token_rate_limit_request.get()
     request_kwargs: Final = None if request is None else request.kwargs
     _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = _estimate_input_tokens(request_kwargs, model=_model)
+    estimated_input: Final = _estimate_input_tokens(request_kwargs, deployment, model=_model)
     otpm_to_reserve: Final = (
         _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
     )
@@ -751,11 +908,12 @@ async def async_io_token_pre_call_check(
     usage: RouterUsage,
     deployment: dict[str, object],
 ) -> dict[str, object] | None:
-    itpm_limit, otpm_limit = get_deployment_io_token_limits(deployment)
+    request: Final = _io_token_rate_limit_request.get()
+    itpm_limit, deployment_otpm_limit = get_deployment_io_token_limits(deployment)
+    otpm_limit: Final = deployment_otpm_limit if _reserves_output_tokens(request) else None
     if itpm_limit is None and otpm_limit is None:
         return deployment
 
-    request: Final = _io_token_rate_limit_request.get()
     request_kwargs: Final = None if request is None else request.kwargs
     if request is not None and request.opens_responses_socket:
         _stash_reservation_in_metadata(
@@ -764,7 +922,7 @@ async def async_io_token_pre_call_check(
         )
         return deployment
     _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(request_kwargs, model=_model)
+    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(request_kwargs, deployment, model=_model)
     otpm_to_reserve: Final = (
         _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
     )
@@ -868,7 +1026,9 @@ async def _turn_itpm_tokens(
         if turn_params and turn_params.get("generate") is not False
         else None
     )
-    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(turn_input, model=tokenizer_model)
+    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(
+        turn_input, deployment, model=tokenizer_model
+    )
     return _reservation_value(estimated_input, limit)
 
 
@@ -887,6 +1047,56 @@ async def _raise_if_turn_input_passes_itpm(
     refusal: Final = _rate_limit_error("ITPM", limit, with_turn)
     refusal.deployment_has_itpm_room = count < limit  # pyright: ignore[reportAttributeAccessIssue]  # read by the router's refusal handling
     raise refusal
+
+
+_EstimateKey: TypeAlias = tuple[str, tuple[str, ...], EmbeddingInputType, tuple[str | None, ...]]
+
+
+def _estimate_key(deployment: Mapping[str, object], request_kwargs: Mapping[str, object]) -> _EstimateKey:
+    tokenizer_model, _ = _tokenizer_and_served_models(deployment)
+    input_type, source_images = _sent_media(request_kwargs, deployment)
+    return (
+        tokenizer_model,
+        deployment_media_models((deployment,)),
+        input_type,
+        tuple(map(image_part_url, source_images)),
+    )
+
+
+def _passes_itpm_on_its_own(deployment: Mapping[str, object], estimated_input: int) -> bool:
+    itpm_limit, _ = get_deployment_io_token_limits(dict(deployment))
+    return itpm_limit is not None and _reservation_value(estimated_input, itpm_limit) > min(itpm_limit, MAX_INCREMENT)
+
+
+_DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
+
+
+def _estimates_by_key(
+    request_kwargs: Mapping[str, object], limited: Mapping[_EstimateKey, _DeploymentT]
+) -> Mapping[_EstimateKey, int]:
+    return MappingProxyType(
+        {key: _estimate_input_tokens(request_kwargs, deployment, model=key[0]) for key, deployment in limited.items()}
+    )
+
+
+async def async_deployments_the_request_fits(
+    deployments: Sequence[_DeploymentT], request_kwargs: Mapping[str, object]
+) -> tuple[_DeploymentT, ...]:
+    limited: Final = MappingProxyType(
+        {
+            _estimate_key(deployment, request_kwargs): deployment
+            for deployment in deployments
+            if get_deployment_io_token_limits(dict(deployment))[0] is not None
+        }
+    )
+    if not limited:
+        return tuple(deployments)
+    estimated_input: Final = await offload_token_count(_estimates_by_key)(request_kwargs, limited)
+    return tuple(
+        deployment
+        for deployment in deployments
+        if not _passes_itpm_on_its_own(deployment, estimated_input.get(_estimate_key(deployment, request_kwargs), 0))
+    )
 
 
 @with_service_target(ROUTER_USAGE_TARGET)

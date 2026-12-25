@@ -31,6 +31,7 @@ from litellm.llms.gemini.empty_image_response import (
 )
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET, CounterIncrement, RouterUsage, UsageCounter
 from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
+    async_deployments_the_request_fits,
     async_io_token_pre_call_check,
     async_io_token_reconcile_success,
     async_io_token_refund_failure,
@@ -41,6 +42,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     io_token_pre_call_check,
     io_token_reconcile_success,
     io_token_refund_failure,
+    pick_input_is_sized_before_the_call,
 )
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.responses.streaming_websocket import ResponsesClientWebSocket
@@ -136,6 +138,12 @@ def _reset_offset_from_kwargs(kwargs: Mapping[str, object]) -> timedelta:
     return _DailyLimitParams.model_validate(litellm_params).reset_offset()
 
 
+def _opens_a_socket_turn(request_kwargs: Mapping[str, object]) -> bool:
+    return isinstance(request_kwargs.get("websocket"), ResponsesClientWebSocket) and isinstance(
+        request_kwargs.get("first_message"), str
+    )
+
+
 class ModelRateLimitingCheck(CustomLogger):
     """
     Pre-call check that enforces TPM/RPM or ITPM/OTPM limits on model deployments.
@@ -155,10 +163,12 @@ class ModelRateLimitingCheck(CustomLogger):
         self._io_token_conflict_warned_ids: set[str] = set()
 
     def filters_deployments_for(self, request_kwargs: Mapping[str, object]) -> bool:
-        return (
-            isinstance(request_kwargs.get("websocket"), ResponsesClientWebSocket)
-            and isinstance(request_kwargs.get("first_message"), str)
-            and not request_kwargs.get("previous_response_id")
+        if request_kwargs.get("previous_response_id"):
+            return False
+        return _opens_a_socket_turn(request_kwargs) or (
+            pick_input_is_sized_before_the_call()
+            and "websocket" not in request_kwargs
+            and any(map(request_kwargs.get, ("messages", "prompt", "input")))
         )
 
     async def async_filter_deployments(
@@ -169,8 +179,13 @@ class ModelRateLimitingCheck(CustomLogger):
         request_kwargs: dict[str, object] | None = None,  # mutable-ok: CustomLogger deployment-list contract
         parent_otel_span: Span | None = None,
     ) -> list[dict[str, object]]:  # mutable-ok: CustomLogger deployment-list contract
-        if not request_kwargs or not self.filters_deployments_for(request_kwargs):
+        if not request_kwargs or len(healthy_deployments) < 2 or not self.filters_deployments_for(request_kwargs):
             return healthy_deployments
+        if not _opens_a_socket_turn(request_kwargs):
+            return (
+                list(await async_deployments_the_request_fits(healthy_deployments, request_kwargs))
+                or healthy_deployments
+            )
         now: Final = self.clock()
         misses: Final = await asyncio.gather(
             *(
