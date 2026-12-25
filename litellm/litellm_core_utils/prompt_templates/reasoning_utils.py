@@ -1,14 +1,16 @@
 import base64
 import binascii
+import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from itertools import groupby
+from itertools import chain, groupby
 from typing import Final, cast  # noqa: TID251  # Existing casts retained unchanged in this pure move
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.reasoning_effort_utils import persistent_reasoning_items
 from litellm.types.llms.openai import (
     ChatCompletionReasoningItem,
     ChatCompletionReasoningSummaryTextBlock,
@@ -70,14 +72,32 @@ TURN_SETTINGS_MARKER: Final = "litellm_turn_settings:"
 TURN_SETTINGS_END: Final = ";"
 
 
-def encrypted_reasoning_signature(encrypted_content: str) -> str:
+class _TurnSettings(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    persistent_reasoning_items: tuple[Mapping[str, object], ...] = ()
+
+
+def _turn_settings_segment(carried: Sequence[Mapping[str, object]]) -> str:
+    if not carried:
+        return ""
+    settings: Final = json.dumps(
+        {"persistent_reasoning_items": [dict(item) for item in carried]}, separators=(",", ":")
+    )
+    encoded: Final = base64.urlsafe_b64encode(settings.encode()).decode().rstrip("=")
+    return f"{TURN_SETTINGS_MARKER}{encoded}{TURN_SETTINGS_END}"
+
+
+def encrypted_reasoning_signature(encrypted_content: str, carried: Sequence[Mapping[str, object]] = ()) -> str:
     """The opaque value a Responses API reasoning item's `encrypted_content` travels in.
 
     Anthropic clients echo a thinking block's `signature` and a redacted block's `data`
     back verbatim, so either field can carry the encrypted reasoning across turns; the
-    prefix tells the two apart from a signature Anthropic minted.
+    prefix tells the two apart from a signature Anthropic minted. `carried` holds the
+    persistent reasoning timing items OpenAI emitted ahead of this reasoning item, which
+    a stateless continuation must replay in place.
     """
-    return f"{ENCRYPTED_REASONING_SIGNATURE_PREFIX}{encrypted_content}"
+    return f"{ENCRYPTED_REASONING_SIGNATURE_PREFIX}{_turn_settings_segment(carried)}{encrypted_content}"
 
 
 def _carries_encrypted_reasoning(signature: object) -> bool:
@@ -110,6 +130,26 @@ def _encrypted_reasoning_field(block: Mapping[str, object]) -> object:
 
 def encrypted_content_of_block(block: Mapping[str, object]) -> str | None:
     return encrypted_content_from_signature(_encrypted_reasoning_field(block))
+
+
+def _turn_settings_of_block(block: Mapping[str, object]) -> _TurnSettings | None:
+    signature: Final = _encrypted_reasoning_field(block)
+    if not isinstance(signature, str) or not _carries_encrypted_reasoning(signature):
+        return None
+    payload: Final = signature.removeprefix(ENCRYPTED_REASONING_SIGNATURE_PREFIX)
+    if not payload.startswith(TURN_SETTINGS_MARKER):
+        return None
+    encoded: Final = payload.removeprefix(TURN_SETTINGS_MARKER).partition(TURN_SETTINGS_END)[0]
+    try:
+        decoded: Final = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+        return _TurnSettings.model_validate_json(decoded)
+    except (binascii.Error, ValueError, ValidationError):
+        return None
+
+
+def persistent_reasoning_items_of_block(block: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    settings: Final = _turn_settings_of_block(block)
+    return persistent_reasoning_items(settings.persistent_reasoning_items) if settings is not None else ()
 
 
 _UNVERIFIED_ENCRYPTED_CONTENT: Final = re.compile(r"encrypted content \S+ could not be verified", re.IGNORECASE)
@@ -391,6 +431,21 @@ def responses_reasoning_items_from_thinking_blocks(
         for _, group in groupby(enumerate(thinking_blocks), key=_reasoning_replay_group_key)
         if (item := _reasoning_item_from_block_group(tuple(block for _, block in group))) is not None
     )
+
+
+def responses_input_items_from_thinking_blocks(
+    thinking_blocks: Iterable[Mapping[str, object]],
+) -> tuple[Mapping[str, object], ...]:
+    groups: Final = (
+        tuple(block for _, block in group)
+        for _, group in groupby(enumerate(thinking_blocks), key=_reasoning_replay_group_key)
+    )
+    return tuple(chain.from_iterable(_input_items_of_block_group(group) for group in groups))
+
+
+def _input_items_of_block_group(group: tuple[Mapping[str, object], ...]) -> tuple[Mapping[str, object], ...]:
+    item: Final = _reasoning_item_from_block_group(group)
+    return (*persistent_reasoning_items_of_block(group[0]), *((item,) if item is not None else ()))
 
 
 def parse_content_for_reasoning(

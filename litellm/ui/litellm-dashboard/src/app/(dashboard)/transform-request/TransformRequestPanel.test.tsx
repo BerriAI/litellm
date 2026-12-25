@@ -135,7 +135,7 @@ describe("TransformRequestPanel", () => {
     transformRequestCallMock.mockResolvedValue({
       raw_request_api_base: "https://api.anthropic.com/v1/messages",
       raw_request_body: { model: "claude-opus-4-8" },
-      raw_request_headers: {},
+      raw_request_headers: { "content-type": "application/json" },
     });
 
     render(<TransformRequestPanel accessToken={ACCESS_TOKEN} />);
@@ -146,7 +146,10 @@ describe("TransformRequestPanel", () => {
     await user.click(getCopyButton());
 
     expect(writeText).toHaveBeenCalledTimes(1);
-    expect(writeText.mock.calls[0]?.[0]).toContain("https://api.anthropic.com/v1/messages");
+    const copiedCommand = writeText.mock.calls[0]?.[0] ?? "";
+    expect(copiedCommand).toContain("https://api.anthropic.com/v1/messages");
+    expect(copiedCommand.match(/content-type/gi)).toHaveLength(1);
+    expect(JSON.parse(/-d '([^']*)'$/.exec(copiedCommand)?.[1] ?? "")).toEqual({ model: "claude-opus-4-8" });
     expect(notify.success).toHaveBeenCalledWith("Copied to clipboard");
   });
 });

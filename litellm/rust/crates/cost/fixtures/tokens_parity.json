@@ -1582,14 +1582,14 @@
    "discount": {},
    "margin": {},
    "expected": {
-    "total": 0.030345000000000004,
+    "total": 0.020345000000000002,
     "breakdown": {
      "input_cost": 0.00617,
      "output_cost": 0.014175,
-     "total_cost": 0.030345000000000004,
-     "cost_for_built_in_tools_cost_usd_dollar": 0.01,
+     "total_cost": 0.020345000000000002,
+     "cost_for_built_in_tools_cost_usd_dollar": 0.0,
      "additional_costs": null,
-     "original_cost": 0.030345000000000004,
+     "original_cost": 0.020345000000000002,
      "discount_percent": 0.0,
      "discount_amount": 0.0,
      "margin_percent": 0.0,

@@ -40,6 +40,18 @@ describe("StackedUsageChart", () => {
     );
     expect(fills).toContain("#94a3b8");
   });
+
+  it("leaves room above the top gridline so it is not clipped and its label is not pushed down", () => {
+    const { container } = render(
+      <StackedUsageChart data={[{ day: "Dec 13", a: 10 }]} series={["a"]} xKey="day" format={String} />,
+    );
+    const gridlines = Array.from(container.querySelectorAll(".recharts-cartesian-grid-horizontal line")).map((line) =>
+      Number(line.getAttribute("y1")),
+    );
+    const halfLabelHeight = 8;
+    expect(gridlines.length).toBeGreaterThan(1);
+    expect(Math.min(...gridlines)).toBeGreaterThanOrEqual(halfLabelHeight);
+  });
 });
 
 describe("StackedUsageTooltipRow", () => {
