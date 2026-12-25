@@ -10148,6 +10148,39 @@ def test_completion_message_without_role_is_a_400(messages: list[dict[str, str |
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.parametrize(
+    ("messages", "index"),
+    [
+        ([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}, {"role": "developer"}], 2),
+        ([{"role": "developer", "content": None}, {"role": "user", "content": "hi"}], 0),
+    ],
+)
+@pytest.mark.parametrize("model", [MODEL, "fireworks_ai/kimi-k3", "openai/gpt-6.3-astra"])
+def test_completion_developer_message_without_content_is_a_400(
+    messages: list[dict[str, str | None]], index: int, model: str
+):
+    """A developer message with no content is the caller's mistake, rejected naming the field, never a 500."""
+    with pytest.raises(
+        litellm.MalformedRequestFieldError, match=re.escape(f"Missing required parameter: 'messages[{index}].content'.")
+    ) as exc_info:
+        litellm.completion(model=model, messages=messages, api_key="test-key")
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.model == model
+    assert exc_info.value.param == f"messages[{index}].content"
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+def test_completion_developer_message_with_empty_content_is_sent():
+    """An empty developer content is still content, so it reaches the provider instead of the missing-content 400."""
+    response: Final = litellm.completion(
+        model=MODEL,
+        messages=[{"role": "developer", "content": ""}, {"role": "user", "content": "hi"}],
+        mock_response="Hello there!",
+    )
+    assert response.choices[0].message.content == "Hello there!"
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
+@pytest.mark.parametrize(
     ("messages", "param", "sent_type"),
     [
         (
