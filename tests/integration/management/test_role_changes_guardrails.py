@@ -4,11 +4,13 @@ import os
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Final
 
 import httpx
 import psycopg
 import pytest
+import yaml
 from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import read_rows, write_rows
 from integration._support.process import OwnedState, owned_proxy
@@ -29,6 +31,7 @@ WAITING: Final = (
     "AND strpos(query, 'LiteLLM_GuardrailsTable') > 0"
 )
 ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
+ADMIN_ONLY: Final = {"detail": {"error": "Only a proxy admin can do this. No role includes it."}}
 FILTER: Final = {"guardrail": "litellm_content_filter", "mode": "pre_call"}
 
 
@@ -43,6 +46,17 @@ def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFacto
         ) as second,
     ):
         yield first, second
+
+
+@pytest.fixture(scope="module")
+def every_team_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
+    directory: Final = tmp_path_factory.mktemp("every-team")
+    shipped: Final = yaml.safe_load((Path(__file__).parents[1] / "proxy_config.yaml").read_text())
+    settings: Final = {**shipped.get("general_settings", {}), "team_guardrails_apply_to_all_teams": True}
+    config: Final = directory / "config.yaml"
+    config.write_text(yaml.safe_dump({**shipped, "general_settings": settings}))
+    with owned_proxy(session_gateway, directory, ROLES_ON, config=config, state=OwnedState.SHARED_WITH_WORKER) as owned:
+        yield owned
 
 
 def _person(scenario: Scenario, proxy: Gateway, *permissions: str) -> tuple[str, str]:
@@ -386,5 +400,25 @@ def test_a_role_cannot_approve_a_submission_with_a_setting_it_is_not_shown(
     assert refused.status_code == 403, refused.text
     assert _row(guardrail_id)["status"] == "pending_review"
     rejected: Final = second.request("POST", f"{path}/reject", key=key, params=seen)
+    assert rejected.status_code == 200, rejected.text
+    assert _row(guardrail_id)["status"] == "rejected"
+
+
+def test_with_team_guardrails_run_for_every_team_only_a_proxy_admin_approves(
+    scenario: Scenario, every_team_proxy: Gateway
+) -> None:
+    team_id: Final = scenario.team()
+    submitter_id, submitter = _person(scenario, every_team_proxy)
+    _add_member(every_team_proxy, {"team_id": team_id, "member": {"role": "user", "user_id": submitter_id}})
+    guardrail_id: Final = _submit(scenario, every_team_proxy, team_id, submitter)
+    _, reviewer = _person(scenario, every_team_proxy, "guardrail.approve", "guardrail.read")
+    seen: Final = {"expected_updated_at": _seen_at(every_team_proxy, reviewer, guardrail_id)}
+    path: Final = f"/guardrails/submissions/{guardrail_id}"
+
+    approved: Final = every_team_proxy.request("POST", f"{path}/approve", key=reviewer, params=seen)
+    assert (approved.status_code, approved.json()) == (403, ADMIN_ONLY), approved.text
+    assert _row(guardrail_id)["status"] == "pending_review"
+
+    rejected: Final = every_team_proxy.request("POST", f"{path}/reject", key=reviewer, params=seen)
     assert rejected.status_code == 200, rejected.text
     assert _row(guardrail_id)["status"] == "rejected"

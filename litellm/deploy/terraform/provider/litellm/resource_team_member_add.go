@@ -254,7 +254,7 @@ func resourceLiteLLMTeamMemberAddCreate(d *schema.ResourceData, m interface{}) e
 		return err
 	}
 
-	return resourceLiteLLMTeamMemberAddRead(d, m)
+	return readAfterMemberAdd(d, m, resourceLiteLLMTeamMemberAddRead)
 }
 
 func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) error {
@@ -303,6 +303,7 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 		return getMemberKey(configured[i].(map[string]interface{})) < getMemberKey(configured[j].(map[string]interface{}))
 	})
 	present := make([]interface{}, 0, len(configured))
+	settingsReported := true
 	for _, raw := range configured {
 		stateMember := raw.(map[string]interface{})
 		userID, _ := stateMember["user_id"].(string)
@@ -316,6 +317,7 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 			"user_email": userEmail,
 			"role":       member.Role,
 		})
+		settingsReported = settingsReported && roster.reportsSettingsFor(member)
 		values := managedValues(roster.settingsFor(member))
 		if first == nil {
 			first = values
@@ -328,6 +330,9 @@ func resourceLiteLLMTeamMemberAddRead(d *schema.ResourceData, m interface{}) err
 
 	if err := d.Set("member", present); err != nil {
 		return err
+	}
+	if !settingsReported {
+		return nil
 	}
 	if err := d.Set(memberSettingsInSyncAttr, inSync); err != nil {
 		return err

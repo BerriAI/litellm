@@ -33,11 +33,6 @@ async def provide_receiver(request: Request) -> TraceReceiver | None:
     return _RECEIVER_ADAPTER.validate_python(getattr(request.state, "tracing_receiver", None))
 
 
-async def provide_storage(request: Request) -> LensTraceStorage | None:
-    tracing: Final = await provide_receiver(request)
-    return tracing.storage if tracing is not None else None
-
-
 @asynccontextmanager
 async def manage_tracing(
     enabled: bool,

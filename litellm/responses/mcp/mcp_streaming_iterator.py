@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
+import httpx
 from openai.types.responses import ResponseFunctionWebSearch
 from typing_extensions import ReadOnly
 from typing_extensions import TypedDict as ExtraItemsTypedDict
@@ -19,6 +20,7 @@ from litellm.responses.mcp.stream_round_billing import StreamedRoundBilling
 from litellm.responses.streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
     partial_responses_incomplete_event_on_disconnect,
+    provider_request_id_headers_of_responses_stream,
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
@@ -1107,6 +1109,9 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
             verbose_logger.exception("Error creating follow-up iterator: %s", e)
             self.base_iterator = None
             self._stream_error = e
+
+    def provider_request_ids(self) -> httpx.Headers | None:
+        return provider_request_id_headers_of_responses_stream(self.base_iterator)
 
     def __iter__(self):
         return self

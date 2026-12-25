@@ -30,7 +30,7 @@ use crate::{
         },
         messages::transformation::{
             ANTHROPIC_MESSAGES_CONFIG, drop_sampling_params_removed_by_version,
-            provider_feature_betas,
+            provider_feature_betas, without_unserved_resumption,
         },
     },
     base_llm::{
@@ -202,6 +202,7 @@ impl MessagesDialect for VertexAiMessagesConfig {
             context.thinking.capabilities.supports_per_turn_effort,
             BetaProvider::VertexAi,
         );
+        let request = without_unserved_resumption(request, BetaProvider::VertexAi);
         let request = normalize_system_role_messages(
             request,
             context

@@ -7,7 +7,7 @@ from types import MappingProxyType, TracebackType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 from fastapi import HTTPException
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -38,6 +38,8 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (  # noqa: F401  # 
     get_salt_key,
 )
 from litellm.proxy.common_utils.fips import fips_mode_active
+from litellm.proxy.mcp_server.auth_profile_selection import takes_profiles
+from litellm.proxy.mcp_server.auth_profile_store import AccountsRefused, AccountsWrite
 from litellm.proxy.mcp_server.oauth_identity_binding import (
     RefreshTokenPresented,
     credential_binding_matches,
@@ -50,20 +52,15 @@ from litellm.proxy.mcp_server.oauth_utils import (
     stamp_admin_oauth_url_trust,
     validate_mcp_oauth_endpoint,
 )
-from litellm.proxy.utils import PrismaClient
+from litellm.proxy.utils import PrismaClient, query_raw_rows
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     MCPServerOAuthClientRepository,
     MCPServerRepository,
     MCPUserCredentialsRepository,
     PrismaTableRepository,
-)
-from litellm.repositories.team_repository import TeamRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
 )
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.mcp import MCPCredentials, MCPTransportType, MCPUpstreamProtocol, validate_mcp_protocol_transport
@@ -73,22 +70,18 @@ if TYPE_CHECKING:
     from prisma import Prisma
     from prisma import models as prisma_db_models
     from prisma import types as prisma_db_types
+    from typing_extensions import LiteralString
 
+    from litellm.proxy.db.prisma_client import PrismaTransaction, PrismaWrapper
     from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 
-class _UserEnvVarsTransactionClient(Protocol):
-    @property
-    def litellm_mcpuserenvvars(self) -> "TableActions[prisma_db_models.LiteLLM_MCPUserEnvVars]": ...
-
-    @property
-    def litellm_mcpservertable(self) -> "TableActions[prisma_db_models.LiteLLM_MCPServerTable]": ...
-
-    async def execute_raw(self, query: str, *args: object) -> int: ...
+class _RawStatements(Protocol):
+    async def execute_raw(self, query: "LiteralString", *args: object) -> int: ...
 
 
 class _UserEnvVarsTransaction(Protocol):
-    async def __aenter__(self) -> _UserEnvVarsTransactionClient: ...
+    async def __aenter__(self) -> "PrismaTransaction": ...
 
     async def __aexit__(
         self,
@@ -644,22 +637,6 @@ def _mcp_server_table_actions(
     return table
 
 
-def _verification_token_table_actions(
-    prisma_client: PrismaClient,
-) -> "TableActions[prisma_db_models.LiteLLM_VerificationToken]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_VerificationToken]] = VerificationTokenRepository(
-        prisma_client
-    ).table
-    return table
-
-
-def _team_table_actions(
-    prisma_client: PrismaClient,
-) -> "TableActions[prisma_db_models.LiteLLM_TeamTable]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_TeamTable]] = TeamRepository(prisma_client).table
-    return table
-
-
 def _oauth_client_table_actions(
     prisma_client: PrismaClient, *, use_writer: bool = False
 ) -> "TableActions[prisma_db_models.LiteLLM_MCPServerOAuthClient]":
@@ -737,22 +714,6 @@ async def _find_mcp_server_identifier_conflict(
     return None
 
 
-async def find_mcp_server_identifier_conflict(
-    prisma_client: PrismaClient,
-    *,
-    server_name: str | None,
-    alias: str | None,
-    exclude_server_id: str | None,
-) -> McpIdentifierConflict | None:
-    """Unlocked identifier-collision check, for callers outside a write path."""
-    return await _find_mcp_server_identifier_conflict(
-        _mcp_server_table_actions(prisma_client),
-        server_name=server_name,
-        alias=alias,
-        exclude_server_id=exclude_server_id,
-    )
-
-
 def _advisory_lock_key(name: str) -> int:
     """Signed 64-bit Postgres advisory-lock key for ``name``: BLAKE2b-64, or the
     first 8 bytes of SHA-256 when fips_mode is on."""
@@ -783,17 +744,16 @@ def _audit_row(
     """The row as the typed server. A row that no longer reads must not fail a change already committed."""
     if row is None or isinstance(row, LiteLLM_MCPServerTable):
         return row
-    try:
-        return next(iter(_readable_mcp_servers((row,))), None)
-    except ValueError:
+    server: Final = readable_mcp_server(row)
+    if server is None:
         verbose_proxy_logger.warning("Cannot read MCP server %s for audit", row.server_id)
-        return None
+    return server
 
 
 def _report_change(
     audit: ServerChange | None,
     server_id: str,
-    replaced: "prisma_db_models.LiteLLM_MCPServerTable | None",
+    replaced: "prisma_db_models.LiteLLM_MCPServerTable | LiteLLM_MCPServerTable | None",
     written: "prisma_db_models.LiteLLM_MCPServerTable | LiteLLM_MCPServerTable | None",
 ) -> None:
     """Call once the change is committed."""
@@ -801,8 +761,46 @@ def _report_change(
         audit(server_id, _audit_row(replaced), _audit_row(written))
 
 
-async def _lock_mcp_server(tx: "_UserEnvVarsTransactionClient", server_id: str) -> None:
+_WITH_ACCOUNTS: Final = (
+    'SELECT server_id FROM "LiteLLM_MCPServerTable" s WHERE server_id = ANY($1::text[]) '
+    "AND COALESCE(to_jsonb(s) -> 'additional_auth', 'null') NOT IN ('null', '[]')"
+)
+_ID_ROWS: Final = TypeAdapter(tuple[Mapping[str, str], ...])
+
+
+async def servers_with_accounts(
+    db: "Prisma | PrismaWrapper | PrismaTransaction", server_ids: Sequence[str]
+) -> frozenset[str]:
+    """The servers that have accounts. A set of the wrong shape counts."""
+    rows: Final = _ID_ROWS.validate_python(await db.query_raw(_WITH_ACCOUNTS, list(server_ids)))
+    return frozenset(row["server_id"] for row in rows)
+
+
+async def _lock_mcp_server(tx: "_RawStatements", server_id: str) -> None:
     await tx.execute_raw('SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_id=$1 FOR UPDATE', server_id)
+
+
+_KIND_COLUMNS: Final = frozenset({"transport", "auth_type", "spec_path", "is_byok"})
+
+
+class _KindEdit:
+    """A kind edit that sends no accounts, so stored ones must not end up on a kind that can't take them."""
+
+    async def save(self, tx: "PrismaTransaction", row: "prisma_db_models.LiteLLM_MCPServerTable") -> None:
+        if takes_profiles(row.transport, spec_path=row.spec_path, is_byok=row.is_byok, auth_type=row.auth_type):
+            return
+        if await servers_with_accounts(tx, (row.server_id,)):
+            needed: Final = "Remove this server's accounts first, or send additional_auth: [] in the same edit."
+            raise AccountsRefused(status_code=400, detail={"error": needed})
+
+
+async def _save_accounts(
+    accounts: AccountsWrite | _KindEdit | None,
+    tx: "PrismaTransaction",
+    row: "prisma_db_models.LiteLLM_MCPServerTable | None",
+) -> None:
+    if accounts is not None and row is not None:
+        await accounts.save(tx, row)
 
 
 async def _mcp_server_write_if_identifier_free(
@@ -814,6 +812,7 @@ async def _mcp_server_write_if_identifier_free(
     write: "Callable[[TableActions[prisma_db_models.LiteLLM_MCPServerTable]], Awaitable[prisma_db_models.LiteLLM_MCPServerTable | None]]",
     lock_server_id: str | None = None,
     validate_binding: bool = False,
+    accounts: AccountsWrite | _KindEdit | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     """Run ``write`` only when no other live row owns ``server_name``/``alias``.
 
@@ -839,6 +838,7 @@ async def _mcp_server_write_if_identifier_free(
             row: Final = await write(tx.litellm_mcpservertable)
             if validate_binding and row is not None and (failure := _stored_binding_failure(row)):
                 raise _RollbackInvalidBinding(failure)
+            await _save_accounts(accounts, tx, row)
             return row
     except _RollbackInvalidBinding as exc:
         return exc.failure
@@ -980,6 +980,14 @@ def decrypt_credentials(
     return credentials
 
 
+def readable_mcp_server(row: "prisma_db_models.LiteLLM_MCPServerTable") -> LiteLLM_MCPServerTable | None:
+    """None when the row no longer reads as a server."""
+    try:
+        return next(iter(_readable_mcp_servers((row,))), None)
+    except ValueError:
+        return None
+
+
 def _readable_mcp_servers(
     rows: Iterable["prisma_db_models.LiteLLM_MCPServerTable"],
 ) -> Iterable[LiteLLM_MCPServerTable]:
@@ -1053,107 +1061,23 @@ async def get_mcp_servers(prisma_client: PrismaClient, server_ids: Iterable[str]
     return list(_readable_mcp_servers(_mcp_servers))
 
 
-async def get_mcp_servers_by_verificationtoken(prisma_client: PrismaClient, token: str) -> list[str]:
-    """
-    Returns the mcp servers from the db for the verification token
-    """
-    verification_token_record: (
-        prisma_db_models.LiteLLM_VerificationToken | None
-    ) = await _verification_token_table_actions(prisma_client).find_unique(
-        where={
-            "token": token,
-        },
-        include={
-            "object_permission": True,
-        },
-    )
-
-    mcp_servers: list[str] | None = []
-    if verification_token_record is not None and verification_token_record.object_permission is not None:
-        mcp_servers = verification_token_record.object_permission.mcp_servers
-    return mcp_servers or []
-
-
-async def get_mcp_servers_by_team(prisma_client: PrismaClient, team_id: str) -> list[str]:
-    """
-    Returns the mcp servers from the db for the team id
-    """
-    team_record: prisma_db_models.LiteLLM_TeamTable | None = await _team_table_actions(prisma_client).find_unique(
-        where={
-            "team_id": team_id,
-        },
-        include={
-            "object_permission": True,
-        },
-    )
-
-    mcp_servers: list[str] | None = []
-    if team_record is not None and team_record.object_permission is not None:
-        mcp_servers = team_record.object_permission.mcp_servers
-    return mcp_servers or []
-
-
-async def get_objectpermissions_for_mcp_server(
-    prisma_client: PrismaClient, mcp_server_id: str
-) -> "Sequence[prisma_db_models.LiteLLM_ObjectPermissionTable]":
-    """
-    Get all the object permissions records and the associated team and verficiationtoken records that have access to the mcp server
-    """
-    object_permission_records: Final[
-        Sequence[prisma_db_models.LiteLLM_ObjectPermissionTable]
-    ] = await ObjectPermissionRepository(prisma_client).table.find_many(
-        where={
-            "mcp_servers": {"has": mcp_server_id},
-        },
-        include={
-            "teams": True,
-            "verification_tokens": True,
-        },
-    )
-
-    return object_permission_records
-
-
-async def get_virtualkeys_for_mcp_server(
-    prisma_client: PrismaClient, server_id: str
-) -> "Sequence[prisma_db_models.LiteLLM_VerificationToken]":
-    """
-    Get all the virtual keys that have access to the mcp server
-    """
-    virtual_keys: Final[
-        Sequence[prisma_db_models.LiteLLM_VerificationToken] | None
-    ] = await VerificationTokenRepository(prisma_client).table.find_many(
-        where={
-            "mcp_servers": {"has": server_id},
-        },
-    )
-
-    if virtual_keys is None:  # pyright: ignore[reportUnnecessaryComparison]  # unreachable per seam types; kept as-is
-        return []
-    return virtual_keys
-
-
-async def delete_mcp_server_from_team(prisma_client: PrismaClient, server_id: str):
-    """
-    Remove the mcp server from the team
-    """
-
-
-async def delete_mcp_server_from_virtualkey():
-    """
-    Remove the mcp server from the virtual key
-    """
-
-
 async def _delete_server_row(
     prisma_client: PrismaClient,
     server_id: str,
     drop_grants: "Callable[[Prisma, prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None",
+    lock_first: bool,
+    judge_locked: "Callable[[Prisma], Awaitable[None]] | None" = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | None":
     if drop_grants is None:
         return await MCPServerRepository(prisma_client).table.delete(where={"server_id": server_id})
     async with prisma_client.tx() as tx:
         rows: Final[TableActions[prisma_db_models.LiteLLM_MCPServerTable]] = getattr(tx, MCPServerRepository.table_name)
+        # delete returns the row as it read it beforehand, so a drop_grants that judges the row would miss an
+        # edit in flight. Not for everyone: a delete that waits here finds no row where it used to answer 202.
+        if lock_first:
+            await _lock_mcp_server(tx, server_id)
+        if judge_locked is not None:
+            await judge_locked(tx)
         deleted_server: Final = await rows.delete(where={"server_id": server_id})
         if deleted_server is not None:
             await drop_grants(tx, deleted_server)
@@ -1169,6 +1093,8 @@ async def delete_mcp_server(
     *,
     drop_grants: "Callable[[Prisma, prisma_db_models.LiteLLM_MCPServerTable], Awaitable[None]] | None" = None,
     audit: ServerChange | None = None,
+    lock_first: bool = False,
+    judge_locked: "Callable[[Prisma], Awaitable[None]] | None" = None,
 ) -> LiteLLM_MCPServerTable | None:
     """
     Delete the mcp server from the db by server_id
@@ -1191,7 +1117,7 @@ async def delete_mcp_server(
 
     Returns the deleted mcp server record if it exists, otherwise None
     """
-    deleted_server: Final = await _delete_server_row(prisma_client, server_id, drop_grants)
+    deleted_server: Final = await _delete_server_row(prisma_client, server_id, drop_grants, lock_first, judge_locked)
     if deleted_server is not None:
         _report_change(audit, server_id, deleted_server, None)
         credential_user_ids: list[str] = []
@@ -1295,7 +1221,11 @@ def _stored_binding_failure(row: "prisma_db_models.LiteLLM_MCPServerTable") -> M
 
 
 async def create_mcp_server_if_identifier_free(
-    prisma_client: PrismaClient, data: NewMCPServerRequest, touched_by: str, audit: ServerChange | None = None
+    prisma_client: PrismaClient,
+    data: NewMCPServerRequest,
+    touched_by: str,
+    audit: ServerChange | None = None,
+    accounts: AccountsWrite | None = None,
 ) -> LiteLLM_MCPServerTable | McpServerWriteFailure:
     """Create the row only when no other live server owns ``server_name``/``alias``.
 
@@ -1322,6 +1252,7 @@ async def create_mcp_server_if_identifier_free(
         exclude_server_id=None,
         write=_create,
         validate_binding=True,
+        accounts=accounts,
     )
     if isinstance(written, McpServerWriteFailure):
         return written
@@ -1473,6 +1404,7 @@ async def _update_mcp_server_row(
     stamp_oauth_urls: Callable[[MCPInfo | None, "prisma_db_models.LiteLLM_MCPServerTable"], MCPInfo | None]
     | None = None,
     replaced: "list[prisma_db_models.LiteLLM_MCPServerTable] | None" = None,  # mutable-ok: the write reports back
+    accounts: AccountsWrite | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable | McpServerWriteFailure | None":
     identifier_write: Final = any(field in data_dict for field in ("server_name", "alias"))
     protocol_write: Final = stamp_oauth_urls is not None or bool({"transport", "mcp_info"}.intersection(data_dict))
@@ -1512,13 +1444,15 @@ async def _update_mcp_server_row(
     binding_write: Final = not _BINDING_FLOW_FIELDS.isdisjoint(data_dict)
 
     lock_row: Final = protocol_write or binding_write or replaced is not None
+    judged: Final = accounts or (None if _KIND_COLUMNS.isdisjoint(data_dict) else _KindEdit())
     if not identifier_write and not protocol_write and not binding_write:
-        if expected_updated_at is None and replaced is None:
+        if expected_updated_at is None and replaced is None and judged is None:
             return await _update(_mcp_server_table_actions(prisma_client))
         async with _conditional_write_transaction(prisma_client) as tx:
             if replaced is not None:
                 await _lock_mcp_server(tx, server_id)
             written: Final = await _update(tx.litellm_mcpservertable)
+            await _save_accounts(judged, tx, written)
         if expected_updated_at is None:
             await publish_config_change_for_object_type(MCPServerRepository.table_name)
         return written
@@ -1538,6 +1472,7 @@ async def _update_mcp_server_row(
             write=_update,
             lock_server_id=server_id if lock_row else None,
             validate_binding=binding_write,
+            accounts=judged,
         )
     return await _mcp_server_write_if_identifier_free(
         prisma_client,
@@ -1547,6 +1482,7 @@ async def _update_mcp_server_row(
         write=_update,
         lock_server_id=server_id if lock_row else None,
         validate_binding=binding_write,
+        accounts=judged,
     )
 
 
@@ -1593,6 +1529,7 @@ async def update_mcp_server(
     *,
     stamp_oauth_urls: bool = False,
     audit: ServerChange | None = None,
+    accounts: AccountsWrite | None = None,
     check: Callable[[LiteLLM_MCPServerTable, LiteLLM_MCPServerTable], None] | None = None,
 ) -> LiteLLM_MCPServerTable | McpServerWriteFailure | None:
     """
@@ -1768,6 +1705,7 @@ async def update_mcp_server(
         expected_updated_at=expected_updated_at,
         stamp_oauth_urls=_stamp_oauth_urls if stamp_oauth_urls else None,
         replaced=None if audit is None else replaced,
+        accounts=accounts,
     )
 
     if isinstance(updated_mcp_server, McpServerWriteFailure):
@@ -2869,6 +2807,36 @@ async def approve_mcp_server(
     return table
 
 
+async def decide_pending_mcp_server(
+    prisma_client: PrismaClient,
+    pending: LiteLLM_MCPServerTable,
+    decision: Literal[MCPApprovalStatus.active, MCPApprovalStatus.rejected],
+    touched_by: str,
+    review_notes: str | None = None,
+    audit: ServerChange | None = None,
+) -> LiteLLM_MCPServerTable | None:
+    """None when the submission was changed or decided since ``pending`` was read."""
+    if pending.updated_at is None:
+        return None
+    async with _conditional_write_transaction(prisma_client) as tx:
+        written: Final = await _update_matching_revision(
+            tx.litellm_mcpservertable,
+            pending.server_id,
+            pending.updated_at,
+            {
+                "approval_status": decision,
+                "reviewed_at": datetime.now(timezone.utc),
+                "updated_by": touched_by,
+                **({} if review_notes is None else {"review_notes": review_notes}),
+            },
+        )
+    if written is None:
+        return None
+    await publish_config_change_for_object_type(MCPServerRepository.table_name)
+    _report_change(audit, pending.server_id, pending, written)
+    return readable_mcp_server(written)
+
+
 async def set_mcp_server_pinned_tools(
     prisma_client: PrismaClient,
     server_id: str,
@@ -2913,6 +2881,57 @@ async def reject_mcp_server(
     table: Final = LiteLLM_MCPServerTable.model_validate(updated.model_dump())
     decrypt_global_env_var_values(table.env_vars)
     return table
+
+
+_IDENTIFIER_GRANTED: Final = """
+SELECT 1 AS granted FROM "LiteLLM_ObjectPermissionTable"
+WHERE mcp_servers && $1::text[] OR mcp_tool_permissions ?| $1::text[]
+UNION ALL
+SELECT 1 FROM "LiteLLM_AccessGroupTable"
+WHERE access_mcp_server_ids && $1::text[] OR mcp_tool_permissions ?| $1::text[]
+UNION ALL
+SELECT 1
+FROM "LiteLLM_MCPToolsetTable" AS toolset,
+    jsonb_array_elements(CASE jsonb_typeof(toolset.tools) WHEN 'array' THEN toolset.tools ELSE '[]' END) AS tool
+WHERE tool ->> 'server_id' = ANY($1::text[])
+UNION ALL
+SELECT 1 FROM "LiteLLM_MCPToolsetTable" WHERE toolset_name = ANY($1::text[])
+UNION ALL
+SELECT 1 FROM "LiteLLM_MCPServerTable" WHERE mcp_access_groups && $1::text[]
+LIMIT 1
+"""
+
+
+class SavedServerNames(BaseModel):
+    """What a saved server can be addressed by."""
+
+    model_config = ConfigDict(frozen=True)
+
+    server_id: str
+    alias: str | None
+    server_name: str | None
+    mcp_access_groups: tuple[str, ...] | None
+
+
+_SAVED_NAMES: Final = TypeAdapter(tuple[SavedServerNames, ...])
+
+
+async def saved_server_names(prisma_client: PrismaClient, *, leaving_out: str) -> tuple[SavedServerNames, ...]:
+    """Every saved server's names but one's, waiting and rejected ones included, as the primary has them now.
+
+    A sign-in draft is left out: it is no saved server, and an add may take its name.
+    """
+    query: Final = (
+        'SELECT server_id, alias, server_name, mcp_access_groups FROM "LiteLLM_MCPServerTable" '
+        "WHERE server_id <> $1 AND approval_status IS DISTINCT FROM $2"
+    )
+    rows: Final = await query_raw_rows(prisma_client.writer_db, query, leaving_out, MCPApprovalStatus.draft.value)
+    return _SAVED_NAMES.validate_python(rows)
+
+
+async def mcp_identifier_is_granted(prisma_client: PrismaClient, identifiers: Sequence[str]) -> bool:
+    """True when a grant names one of these, even if no such server exists now."""
+    return bool(await query_raw_rows(prisma_client.writer_db, _IDENTIFIER_GRANTED, list(identifiers)))
 
 
 async def get_mcp_submissions(

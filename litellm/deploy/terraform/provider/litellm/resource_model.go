@@ -11,7 +11,7 @@ func resourceLiteLLMModel() *schema.Resource {
 		Read:          resourceLiteLLMModelRead,
 		Update:        resourceLiteLLMModelUpdate,
 		Delete:        resourceLiteLLMModelDelete,
-		CustomizeDiff: customizeLiteLLMModelDiff,
+		CustomizeDiff: validateAdditionalDropParams,
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},

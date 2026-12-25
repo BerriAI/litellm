@@ -5303,3 +5303,93 @@ def test_token_counter_counts_top_level_thinking_blocks(as_tuple: bool) -> None:
 
     assert thinking_count > base_count
     assert both_count == thinking_count
+
+
+@pytest.mark.parametrize(
+    "thinking_blocks",
+    [
+        [{"type": "thinking", "thinking": "   ", "signature": "sig"}],
+        [{"type": "thinking", "thinking": "Summary.", "signature": "sig"}],
+    ],
+    ids=["whitespace_block", "shorter_block"],
+)
+def test_token_counter_counts_the_echoed_reasoning_content_once_beside_a_shorter_block(
+    thinking_blocks: list[dict[str, str]],
+) -> None:
+    reasoning: Final = "Let me check every single detail carefully before answering the question."
+    with_reasoning: Final = {"role": "assistant", "content": "Done.", "reasoning_content": reasoning}
+    with_both: Final = {**with_reasoning, "thinking_blocks": thinking_blocks}
+
+    reasoning_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_reasoning])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert both_count == reasoning_count
+
+
+def test_token_counter_counts_reasoning_content_once_beside_blocks_with_no_thinking_text() -> None:
+    reasoning: Final = "Let me check every single detail carefully before answering the question."
+    with_reasoning: Final = {"role": "assistant", "content": "Done.", "reasoning_content": reasoning}
+    with_redacted: Final = {
+        **with_reasoning,
+        "thinking_blocks": [{"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIw"}],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_redacted]) == token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_reasoning]
+    )
+
+
+def test_token_counter_never_counts_less_than_the_thinking_blocks() -> None:
+    thinking: Final = "Let me check every single detail carefully before answering the question."
+    with_blocks: Final = {
+        "role": "assistant",
+        "content": "Done.",
+        "thinking_blocks": [{"type": "thinking", "thinking": thinking}],
+    }
+    with_both: Final = {**with_blocks, "reasoning_content": "Checked."}
+
+    blocks_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_blocks])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert both_count >= blocks_count
+
+
+def test_token_counter_counts_reasoning_content_concatenated_from_the_blocks_once() -> None:
+    texts: Final = ("The sum checks out, so I am done", "next I write the answer")
+    with_blocks: Final = {
+        "role": "assistant",
+        "content": "391",
+        "thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "sig"} for text in texts],
+    }
+    with_concatenated_reasoning: Final = {**with_blocks, "reasoning_content": "".join(texts)}
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_concatenated_reasoning]) == token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_blocks]
+    )
+
+
+def test_token_counter_never_counts_less_than_reasoning_content_joined_from_the_blocks_with_newlines() -> None:
+    texts: Final = tuple(f"Step {step}: verify the partial sum" for step in range(1, 9))
+    reasoning: Final = "\n".join(texts)
+    with_reasoning: Final = {"role": "assistant", "content": "391", "reasoning_content": reasoning}
+    with_both: Final = {
+        **with_reasoning,
+        "thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "sig"} for text in texts],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_both]) >= token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_reasoning]
+    )
+
+
+@pytest.mark.parametrize("blank", ["   ", "\n" * 200], ids=["spaces", "newlines"])
+def test_token_counter_counts_whitespace_only_thinking_text(blank: str) -> None:
+    base_message: Final = {"role": "assistant", "content": "Done."}
+    with_blank_block: Final = {
+        **base_message,
+        "thinking_blocks": [{"type": "thinking", "thinking": blank, "signature": "sig"}],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_blank_block]) > token_counter_new(
+        model="anthropic/kimi-k3", messages=[base_message]
+    )

@@ -1,4 +1,5 @@
 import type { Period } from "../insightsTypes";
+import { groupBy } from "../groupBy";
 import { addDays, daysIn } from "../periods";
 import {
   ASTRA,
@@ -111,7 +112,7 @@ const draftSessions = (block: DemoBlock, person: DemoPerson, personSeed: number,
 };
 
 const developerModels = (drafts: readonly Draft[]): ReadonlyMap<Draft, string> => {
-  const byDay = Map.groupBy(
+  const byDay = groupBy(
     drafts.filter(({ person }) => person.id === DEVELOPER),
     ({ day }) => day,
   );
@@ -141,7 +142,7 @@ const groupSessions = (block: DemoBlock, people: readonly DemoPerson[], totals: 
     return { ...draft, client, model, weight, project: pick(draft.person.projects, draft.seed + 4) };
   });
 
-  const groups = [...Map.groupBy(tagged, ({ person, task }) => `${person.id}/${task}`).values()];
+  const groups = [...groupBy(tagged, ({ person, task }) => `${person.id}/${task}`).values()];
   const groupCents = apportion(
     totals.cents,
     groups.map(([{ person, task }]) => person.taskCents[task]),
@@ -262,7 +263,7 @@ const buildRecords = (): DemoRecords => {
     ...groupSessions(block, engineers, block.engineering),
     ...groupSessions(block, others, block.others),
   ]);
-  const sessionsByUser = Map.groupBy(sessions, ({ user }) => user);
+  const sessionsByUser = groupBy(sessions, ({ user }) => user);
   return {
     sessions,
     pullRequests: DEMO_BLOCKS.flatMap((block) => pullRequests(block, sessionsByUser)),

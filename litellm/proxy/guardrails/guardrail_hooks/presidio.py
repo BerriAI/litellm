@@ -95,12 +95,13 @@ from litellm.types.guardrails import (
     PiiEntityType,
     PresidioPerRequestConfig,
 )
-from litellm.types.llms.openai import ChatCompletionToolCallChunk
+from litellm.types.llms.openai import ChatCompletionToolCallChunk, ResponsesTerminalEvent
 from litellm.types.proxy.guardrails.guardrail_hooks.presidio import (
     PresidioAnalyzeRequest,
     PresidioAnalyzeResponseItem,
 )
 from litellm.types.utils import (
+    CallTypes,
     ChatCompletionMessageToolCall,
     Delta,
     GuardrailStatus,
@@ -868,12 +869,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
     def __del__(self):
         """Cleanup: we try to close, but doing async cleanup in __del__ is risky."""
-
-    def _has_block_action(self) -> bool:
-        """Return True if pii_entities_config has any BLOCK action (fail-closed on analyzer errors)."""
-        if not self.pii_entities_config:
-            return False
-        return any(action == PiiAction.BLOCK for action in self.pii_entities_config.values())
 
     def _get_presidio_analyze_request_payload(
         self,
@@ -1705,6 +1700,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     request_data=kwargs,
                     mode="mask",
                 )
+            elif isinstance(result, ResponsesTerminalEvent):
+                return kwargs, await self._masked_copy_of_logged_response(kwargs, result, CallTypes.aresponses.value)
         else:
             return kwargs, await self._masked_copy_of_logged_response(kwargs, result, call_type)
 
@@ -1714,7 +1711,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self, kwargs: Mapping[str, object], result: object, call_type: str
     ) -> object:
         from litellm.llms import get_guardrail_translation_mapping
-        from litellm.types.utils import CallTypes
 
         if isinstance(result, ModelResponse):
             return await self._process_response_for_pii(response=result, request_data={**kwargs}, mode="mask")
