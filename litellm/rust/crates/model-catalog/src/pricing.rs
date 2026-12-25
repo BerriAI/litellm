@@ -24,7 +24,32 @@ impl<V: CatalogView + ?Sized> PricingTable for CostLookup<'_, V> {
     type Row = LoweredRow;
 
     fn find_lowered_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
-        self.table.lower_row(key, provider)
+        let lowered = self.table.lower_row(key, provider)?;
+        let fills_this_mode = lowered
+            .fields
+            .get("mode")
+            .is_none_or(|mode| matches!(mode.as_str(), Some("chat" | "responses")));
+        let entry_provider = lowered
+            .fields
+            .get("litellm_provider")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let filled: Fields = fills_this_mode
+            .then(|| self.context.rules.filling_prices(key, entry_provider))
+            .unwrap_or_default();
+        if filled.keys().all(|name| lowered.fields.contains_key(name)) {
+            return Some(lowered);
+        }
+        let fields: Fields = filled
+            .into_iter()
+            .chain(
+                lowered
+                    .fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone())),
+            )
+            .collect();
+        Some(Arc::new(LoweredRow::lower(Arc::new(fields), provider)))
     }
 
     fn row_at(&self, key: &str) -> Option<RowRef> {
@@ -159,6 +184,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::fallback::{CapabilityRules, FallbackRule};
     use crate::store::Store;
     use crate::test_support::{TestRows, bundled_rows, context, names};
     use crate::view::PricingContext;
@@ -369,6 +395,41 @@ mod tests {
             (receipt.total - listed).abs() < 1e-12,
             "{} vs {listed}",
             receipt.total
+        );
+    }
+
+    #[rstest]
+    #[case::the_rule_names_the_missing_rates("openai", Some(5e-6))]
+    #[case::the_rule_fills_another_provider("azure", None)]
+    fn a_row_without_rates_bills_the_rates_a_fill_rule_gives_it(
+        #[case] filled_provider: &str,
+        #[case] input_rate: Option<f64>,
+    ) {
+        let table =
+            Catalog::parse(br#"{"sol-fill": {"litellm_provider": "openai", "mode": "chat"}}"#)
+                .unwrap()
+                .value;
+        let rule: FallbackRule = serde_json::from_value(json!({
+            "name": "sol-fill-rates",
+            "pattern": "^sol-fill$",
+            "fill_missing_for_providers": [filled_provider],
+            "model_info": {"input_cost_per_token": 5e-6, "output_cost_per_token": 11e-6},
+        }))
+        .unwrap();
+        let context = PricingContext {
+            rules: CapabilityRules::new(&[rule]),
+            ..PricingContext::default()
+        };
+
+        let row = CostLookup::new(&table, &context)
+            .find_lowered_row("sol-fill", "openai")
+            .unwrap();
+
+        assert_eq!(
+            row.fields
+                .get("input_cost_per_token")
+                .and_then(Value::as_f64),
+            input_rate
         );
     }
 
