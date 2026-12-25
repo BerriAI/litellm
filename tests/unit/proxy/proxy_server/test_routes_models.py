@@ -398,6 +398,108 @@ def test_anthropic_description_uses_team_eligible_deployment(client: TestClient,
     assert (row["id"], row.get("description")) == ("shared", "A shared description")
 
 
+_ANTHROPIC_HEADERS: Final = {"anthropic-version": "2023-06-01"}
+
+
+@pytest.fixture
+def router_for_model_retrieval(monkeypatch: pytest.MonkeyPatch) -> Router:
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.model_cost})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "named",
+                "litellm_params": {"model": "anthropic/claude-haiku-4-5", "api_key": "test-provider-key"},
+                "model_info": {"display_name": "Named Model", "description": "A configured model description"},
+            },
+            {"model_name": "plain", "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-provider-key"}},
+            {
+                "model_name": "shared",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "test-provider-key"},
+                "model_info": {"team_id": "team-2", "description": "Another team's description"},
+            },
+            {
+                "model_name": "shared",
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-provider-key"},
+                "model_info": {"description": "A shared description"},
+            },
+            {
+                "model_name": "model_name_team-1_sonnet",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "test-provider-key"},
+                "model_info": {
+                    "team_id": "team-1",
+                    "team_public_model_name": "team-sonnet",
+                    "display_name": "Team Sonnet",
+                    "description": "A team model description",
+                },
+            },
+        ],
+        model_group_alias={"named-alias": "named"},
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.setattr(proxy_server, "user_model", None)
+    return router
+
+
+@pytest.mark.usefixtures("router_for_model_retrieval")
+@pytest.mark.parametrize("prefix", ["/v1/models", "/models"])
+@pytest.mark.parametrize(
+    ("model_id", "caller"),
+    [
+        ("named", {}),
+        ("plain", {}),
+        ("named-alias", {}),
+        ("team-sonnet", {"team_id": "team-1", "team_models": ["model_name_team-1_sonnet"]}),
+        ("shared", {}),
+        ("shared", {"role": LitellmUserRoles.INTERNAL_USER, "team_id": "team-1", "team_models": ["shared"]}),
+    ],
+    ids=[
+        "display-name-and-description",
+        "no-configured-metadata",
+        "router-alias",
+        "team-public-name",
+        "admin-sees-every-teams-description",
+        "team-member-sees-its-teams-description",
+    ],
+)
+def test_an_anthropic_client_retrieves_the_model_entry_the_listing_shows(
+    client: TestClient,
+    auth_as: _AuthAs,
+    prefix: str,
+    model_id: str,
+    caller: Mapping[str, str | list[str] | LitellmUserRoles],
+) -> None:
+    with auth_as(**caller):
+        listing: Final = client.get(prefix, headers=_ANTHROPIC_HEADERS)
+        retrieved: Final = client.get(f"{prefix}/{model_id}", headers=_ANTHROPIC_HEADERS)
+
+    assert listing.status_code == 200, listing.text
+    assert retrieved.status_code == 200, retrieved.text
+    listed: Final = {row["id"]: row for row in listing.json()["data"]}
+    assert retrieved.json() == listed[model_id]
+
+
+@pytest.mark.usefixtures("router_for_model_retrieval")
+@pytest.mark.parametrize("prefix", ["/v1/models", "/models"])
+def test_a_client_without_anthropic_version_still_retrieves_the_openai_model_object(
+    client: TestClient, auth_as: _AuthAs, prefix: str
+) -> None:
+    with auth_as():
+        retrieved: Final = client.get(f"{prefix}/named")
+
+    assert retrieved.status_code == 200, retrieved.text
+    assert retrieved.json() == {
+        "id": "named",
+        "object": "model",
+        "created": retrieved.json()["created"],
+        "owned_by": "anthropic",
+        "mode": "chat",
+        "max_input_tokens": retrieved.json()["max_input_tokens"],
+        "max_output_tokens": retrieved.json()["max_output_tokens"],
+    }
+
+
 @pytest.mark.parametrize("path", ["/v1/models", "/models"])
 def test_get_models_invalid_scope_returns_400(client, auth_as, patched_models, path):
     """Pins: ``GET /v1/models``, ``GET /models`` (error path: invalid scope)."""

@@ -810,3 +810,19 @@ def test_the_anthropic_sdk_reads_proxy_refusals_on_the_model_and_skills_routes_a
     }, not_found.value.response.text
     assert skills_refusal.value.body == refused, skills_refusal.value.response.text
     assert model_refusal.value.body == refused, model_refusal.value.response.text
+
+
+def test_the_anthropic_sdk_retrieves_the_model_the_anthropic_listing_shows(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model="anthropic/claude-haiku-4-5",
+            model_info={"display_name": "Integration Haiku", "description": "A configured model description"},
+        )
+        with anthropic.Anthropic(base_url=str(gateway.client.base_url), api_key=gateway.key, max_retries=0) as client:
+            retrieved: Final = client.models.retrieve(model)
+            listed: Final = next(item for item in client.models.list().data if item.id == model)
+        openai_object: Final = gateway.get(f"/v1/models/{model}")
+
+    assert retrieved.model_dump(mode="json") == listed.model_dump(mode="json")
+    assert (retrieved.type, retrieved.display_name) == ("model", "Integration Haiku"), retrieved
+    assert (openai_object["id"], openai_object["object"], "type" in openai_object) == (model, "model", False)

@@ -14702,6 +14702,7 @@ async def model_list(
 @management_endpoint_span_wrapper
 async def model_info(
     model_id: str,
+    request: Request = None,  # pyright: ignore[reportArgumentType]  # FastAPI always injects the Request; the None default only serves direct in-process callers
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     team_id: str | None = None,
     healthy_only: bool | None = False,
@@ -14718,11 +14719,14 @@ async def model_info(
     Query parameters mirror `/v1/models` so the same caller context (team
     scoping, health filtering, paused deployments) drives both endpoints; the
     listing's public id must resolve to the same internal deployment here.
+    A request with an `anthropic-version` header gets the Anthropic Models API
+    shape, the same entry `/v1/models` lists for the model under that header.
     """
     global llm_model_list, general_settings, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
 
     settings: Final = cast(dict[str, object], general_settings)  # any-ok: legacy settings
 
+    from litellm.llms.anthropic.common_utils import create_anthropic_model_response
     from litellm.proxy.utils import (
         create_model_info_response,
         get_available_model_listing_for_user,
@@ -14828,7 +14832,22 @@ async def model_info(
         team_id=team_id or user_api_key_dict.team_id,
     )
     response_id: Final = model_id if aliased_model_id else internal_to_public.get(resolved_model_id, model_id)
-    return {**response, "id": response_id}
+    public_response: Final[ModelInfoResponse] = {**response, "id": response_id}
+    http_request: Final = cast(Request | None, request)  # cast-ok: in-process callers pass no request
+    if http_request is None or http_request.headers.get("anthropic-version") is None:
+        return public_response
+    entries: Final = ((response_id, resolved_model_id),)
+    effective_team_id: Final = team_id or user_api_key_dict.team_id
+    return create_anthropic_model_response(
+        public_response,
+        display_names=configured_display_names(entries, llm_router),
+        descriptions=configured_descriptions(
+            entries,
+            llm_router,
+            team_id=effective_team_id,
+            include_all_teams=effective_team_id is None and user_api_key_has_admin_view(user_api_key_dict),
+        ),
+    )
 
 
 def _blocked_response_usage(original_response: object | None) -> "litellm.Usage":

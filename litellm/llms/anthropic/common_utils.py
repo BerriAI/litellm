@@ -3931,6 +3931,19 @@ def _anthropic_model_entry(
     }
 
 
+def _anthropic_created_at() -> str:
+    return datetime.fromtimestamp(DEFAULT_MODEL_CREATED_AT_TIME, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def create_anthropic_model_response(
+    model: ModelInfoResponse,
+    display_names: Mapping[str, str] = MappingProxyType({}),
+    *,
+    descriptions: Mapping[str, str] = MappingProxyType({}),
+) -> Mapping[str, object]:
+    return _anthropic_model_entry(model, _anthropic_created_at(), display_names, MappingProxyType({}), descriptions)
+
+
 def create_anthropic_model_list_response(
     models: Sequence[ModelInfoResponse],
     display_names: Mapping[str, str] = MappingProxyType({}),
@@ -3950,9 +3963,7 @@ def create_anthropic_model_list_response(
     listed_ids maps a model id to the id the caller should see it under (the Claude
     Code view); ids without an entry are listed as they are
     """
-    created_at: Final = (
-        datetime.fromtimestamp(DEFAULT_MODEL_CREATED_AT_TIME, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-    )
+    created_at: Final = _anthropic_created_at()
     data: Final = [
         _anthropic_model_entry(model, created_at, display_names, listed_ids, descriptions) for model in models
     ]
