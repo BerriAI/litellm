@@ -405,34 +405,52 @@ async def _async_uncount_shared(cache: DualCache, ref: tuple[str, str], buckets:
         await _async_count_shared(cache, _shared_count_key(ref, bucket), -count)
 
 
-def _release(pick: _SharedPick) -> None:
+def _note_unreleased(deployment_id: str, error: Exception) -> None:
+    verbose_router_logger.debug(
+        "least-busy routing could not drop an unanswered pick on deployment %s: %s", deployment_id, error
+    )
+
+
+_Unreleased: TypeAlias = Callable[[str, Exception], None]
+
+
+def _release(pick: _SharedPick, unreleased: _Unreleased) -> None:
     released: Final = outcome(functools.partial(pick.picks.release, pick.deployment_id, pick.token))
     if isinstance(released, Exception):
-        _warn_unreleased(pick.deployment_id, released)
+        unreleased(pick.deployment_id, released)
 
 
-async def _async_release(pick: _SharedPick) -> None:
+async def _async_release(pick: _SharedPick, unreleased: _Unreleased) -> None:
     released: Final = await async_outcome(pick.picks.async_release(pick.deployment_id, pick.token))
     if isinstance(released, Exception):
-        _warn_unreleased(pick.deployment_id, released)
+        unreleased(pick.deployment_id, released)
 
 
 @with_service_target(ROUTER_USAGE_TARGET)
-async def _async_forget_shared(shared: tuple[_SharedPick, ...]) -> None:
+async def _async_forget_shared(shared: tuple[_SharedPick, ...], unreleased: _Unreleased) -> None:
     for pick in shared:
-        await _async_release(pick)
+        await _async_release(pick, unreleased)
 
 
 @with_service_target(ROUTER_USAGE_TARGET)
-def _forget_shared(shared: tuple[_SharedPick, ...]) -> None:
+def _forget_shared(shared: tuple[_SharedPick, ...], unreleased: _Unreleased = _warn_unreleased) -> None:
     """Drop picks from the shared store once they started or were given up, in the background when a loop runs."""
     if not shared:
         return
     if in_event_loop():
-        release_in_background(_async_forget_shared(shared))
+        release_in_background(_async_forget_shared(shared, unreleased))
         return
     for pick in shared:
-        _release(pick)
+        _release(pick, unreleased)
+
+
+def _forget_unanswered(picks: SharedPicks, deployment_ids: tuple[str, ...], token: str) -> None:
+    """A pick whose answer never arrived may still have landed, on any candidate, so drop it from each."""
+    if token:
+        _forget_shared(
+            tuple(_SharedPick(picks, deployment_id, token) for deployment_id in frozenset(deployment_ids)),
+            _note_unreleased,
+        )
 
 
 def release_started_attempt(store: _ReservationStore, cache: DualCache, attempt_id: str) -> "asyncio.Task[None] | None":
@@ -711,6 +729,7 @@ class LeastBusyLoggingHandler(CustomLogger):
         )
         if isinstance(index, Exception):
             _warn_unreadable(model_group, index)
+            _forget_unanswered(picks, deployment_ids, token)
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
         return self._picked(
             healthy_deployments, deployment_ids, index, call_id, _shared_pick(picks, token, deployment_ids[index])
@@ -737,13 +756,11 @@ class LeastBusyLoggingHandler(CustomLogger):
                 picks.async_pick(self._candidates(deployment_ids, keys), self._shared_keys(refs), token)
             )
         except asyncio.CancelledError:
-            if token:
-                _forget_shared(
-                    tuple(_SharedPick(picks, deployment_id, token) for deployment_id in frozenset(deployment_ids))
-                )
+            _forget_unanswered(picks, deployment_ids, token)
             raise
         if isinstance(index, Exception):
             _warn_unreadable(model_group, index)
+            _forget_unanswered(picks, deployment_ids, token)
             return self._select(healthy_deployments, deployment_ids, keys, reserve, call_id)
         return self._picked(
             healthy_deployments, deployment_ids, index, call_id, _shared_pick(picks, token, deployment_ids[index])

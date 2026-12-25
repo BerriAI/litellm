@@ -26,7 +26,7 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.router_strategy.least_busy import LeastBusyLoggingHandler
-from litellm.router_strategy.least_busy_picks import Candidate, RedisPicks, reservations_key
+from litellm.router_strategy.least_busy_picks import PICKS_KEY, Candidate, RedisPicks
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -156,7 +156,7 @@ def test_a_lookup_reserves_nothing_and_a_reservation_keeps_its_key_no_longer_tha
 
     assert picks.pick(_IDLE, (), _token()) == 0
     with Redis(host=redis_server.host, port=redis_server.port) as redis:
-        assert 0 < int(redis.pttl(reservations_key("a"))) <= 30_000
+        assert 0 < int(redis.pttl(PICKS_KEY)) <= 30_000
     assert picks.pick(_IDLE, (), "") == 1
 
 
@@ -325,7 +325,9 @@ def _settled(redis: Redis, group: str, deployment_ids: tuple[str, ...]) -> bool:
     in_flight: Final = sum(int(redis.get(key) or 0) for key in redis.scan_iter(f"{group}_request_count:*"))
     seconds, microseconds = redis.time()
     now_ms: Final = seconds * 1000 + microseconds // 1000
-    live_picks: Final = sum(int(redis.zcount(reservations_key(id_), f"({now_ms}", "+inf")) for id_ in deployment_ids)
+    live_picks: Final = sum(
+        member.decode().endswith(deployment_ids) for member in redis.zrangebyscore(PICKS_KEY, f"({now_ms}", "+inf")
+    )
     return in_flight == 0 and live_picks == 0
 
 

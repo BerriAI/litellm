@@ -163,6 +163,16 @@ class ReplyNeverComes(SharedRedisCounters):
         return index
 
 
+class ReplyTimesOut(SharedRedisCounters):
+    """Redis takes the pick and reserves it, but its reply misses the client's socket timeout."""
+
+    def pick(self, candidates: Sequence[Candidate], counter_keys: Sequence[str], token: str) -> int:
+        index: Final = super().pick(candidates, counter_keys, token)
+        if token:
+            raise TimeoutError("Timeout reading from socket")
+        return index
+
+
 def _worker(
     shared: SharedRedisCounters | None, wall_clock: Callable[[], float] = time.time
 ) -> LeastBusyLoggingHandler:
@@ -277,6 +287,15 @@ async def test_a_pick_whose_caller_gives_up_before_redis_answers_is_freed_for_ev
     pick.cancel()
     with pytest.raises(asyncio.CancelledError):
         await pick
+
+    assert picking.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
+
+
+def test_a_pick_whose_reply_times_out_is_freed_for_every_worker() -> None:
+    redis: Final = ReplyTimesOut()
+    slow, picking = _worker(redis), _worker(redis)
+
+    assert slow.get_available_deployments(GROUP, HEALTHY, reserve=True, call_id="call-1") is DEPLOYMENT_A
 
     assert picking.get_available_deployments(GROUP, HEALTHY) is DEPLOYMENT_A
 
