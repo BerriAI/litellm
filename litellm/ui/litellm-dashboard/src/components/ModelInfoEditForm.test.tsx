@@ -110,9 +110,9 @@ describe("ModelInfoEditForm model access groups", () => {
     renderForm({ onSubmit, canEditAccessGroups: false, modelInfo: { access_groups: ["kept", "dropped"] } });
 
     expect(screen.queryByPlaceholderText("Select existing groups or type to create new ones")).not.toBeInTheDocument();
-    const chips = screen.getByLabelText("kept").parentElement as HTMLElement;
+    const groupsInput = screen.getAllByRole("combobox").find((input) => input.getAttribute("placeholder") === "")!;
     await user.click(within(screen.getByLabelText("dropped")).getByRole("button"));
-    await user.type(within(chips).getByRole("combobox"), "new-group");
+    await user.type(groupsInput, "new-group");
     expect(screen.queryByRole("option", { name: "new-group" })).not.toBeInTheDocument();
     await user.keyboard("{Enter}");
     await user.click(screen.getByRole("button", { name: /save changes/i }));
