@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import math
 import re
@@ -2079,6 +2080,19 @@ def _carries_non_finite_number(cost: object) -> bool:
     return any(_is_non_finite_float(member) for member in _COST_BREAKDOWN_ADAPTER.validate_python(cost).values())
 
 
+UsageCount: TypeAlias = Literal["prompt_tokens", "completion_tokens", "total_tokens"]
+USAGE_COUNTS: Final[tuple[UsageCount, ...]] = ("prompt_tokens", "completion_tokens", "total_tokens")
+
+
+@dataclass(frozen=True, slots=True)
+class _UsageProvenance:
+    unreported_counts: frozenset[UsageCount] = dataclasses.field(default=frozenset(), compare=False)
+    beside_counts: Literal["read", "nothing"] = dataclasses.field(default="read", compare=False)
+
+
+_EMPTY_USAGE_PROVENANCE: Final = _UsageProvenance()
+
+
 class Usage(SafeAttributeModel, CompletionUsage):
     model_config = ConfigDict(defer_build=False)
 
@@ -2089,6 +2103,7 @@ class Usage(SafeAttributeModel, CompletionUsage):
         0
     )  # hidden param for prompt caching. Might change, once openai introduces their equivalent.
     _dropped_non_finite_cost: bool = PrivateAttr(False)
+    _provenance: _UsageProvenance = PrivateAttr(default_factory=lambda: _EMPTY_USAGE_PROVENANCE)
 
     server_tool_use: ServerToolUse | None = None
     cost: float | None = None
@@ -2216,12 +2231,36 @@ class Usage(SafeAttributeModel, CompletionUsage):
             self._cache_read_input_tokens = params["prompt_cache_hit_tokens"]
 
         for k, v in params.items():
-            setattr(self, k, v)
+            if k != "_provenance":
+                setattr(self, k, v)
         self._dropped_non_finite_cost = dropped_non_finite_cost
 
     @staticmethod
     def dropped_non_finite_cost(usage: "Usage") -> bool:
         return usage._dropped_non_finite_cost
+
+    def is_unreported(self, count: UsageCount) -> bool:
+        return count in self._provenance.unreported_counts
+
+    def with_unreported(self, counts: frozenset[UsageCount]) -> "Usage":
+        marked: Final = super().model_copy()
+        marked._provenance = dataclasses.replace(
+            self._provenance, unreported_counts=self._provenance.unreported_counts | counts
+        )
+        return marked
+
+    def has_no_provider_counts(self) -> bool:
+        return self._provenance.beside_counts == "nothing"
+
+    def as_nothing_reported(self) -> "Usage":
+        marked: Final = super().model_copy()
+        marked._provenance = _UsageProvenance(unreported_counts=frozenset(USAGE_COUNTS), beside_counts="nothing")
+        return marked
+
+    def rebuilt(self) -> "Usage":
+        rebuilt: Final = Usage(**self.model_dump())
+        rebuilt._provenance = self._provenance
+        return rebuilt
 
     def __contains__(self, key: str) -> bool:
         # Define custom behavior for the 'in' operator
@@ -2394,16 +2433,9 @@ class ModelResponseStream(ModelResponseBase):
             created = created
 
         usage_to_set = None
-        if "usage" in kwargs and kwargs["usage"] is not None:
-            if isinstance(kwargs["usage"], dict):
-                usage_to_set = Usage(**kwargs["usage"])
-                kwargs["usage"] = usage_to_set
-            elif isinstance(kwargs["usage"], BaseModel):
-                dump: Final = (
-                    kwargs["usage"].model_dump() if hasattr(kwargs["usage"], "model_dump") else kwargs["usage"].dict()
-                )
-                usage_to_set = Usage(**dump)
-                kwargs["usage"] = usage_to_set
+        if "usage" in kwargs and isinstance(kwargs["usage"], dict | BaseModel):
+            usage_to_set = _normalize_model_response_usage(kwargs["usage"])
+            kwargs["usage"] = usage_to_set
 
         kwargs["id"] = id
         kwargs["created"] = created
@@ -2438,6 +2470,8 @@ class ModelResponseStream(ModelResponseBase):
 def _normalize_model_response_usage(usage: Mapping[str, object] | BaseModel) -> Usage:
     if isinstance(usage, dict):
         return Usage(**usage)
+    if isinstance(usage, Usage):
+        return usage.rebuilt()
     dump: Final = usage.model_dump() if hasattr(usage, "model_dump") else usage.dict()
     return Usage(**dump)
 
