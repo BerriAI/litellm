@@ -163,9 +163,14 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
     },
     enabled: urlLogId !== null && !(selectedLog !== null && matchesLogId(selectedLog, urlLogId)),
     staleTime: Infinity,
+    retry: false,
   };
 
-  const { data: urlLog } = useQuery(urlLogQueryOptions);
+  const { data: urlLog, error: urlLogError } = useQuery(urlLogQueryOptions);
+
+  useEffect(() => {
+    if (urlLogError) toast.fromError(urlLogError);
+  }, [urlLogError]);
 
   const displayLog = useMemo<LogEntry | null>(() => {
     if (urlLogId === null) return null;

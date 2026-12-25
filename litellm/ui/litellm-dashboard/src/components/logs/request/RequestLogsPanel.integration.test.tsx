@@ -10,6 +10,7 @@ import { render, renderWithProviders, testQueryClient } from "../../../../tests/
 import type { LogEntry } from "../types";
 import RequestLogsPanel from "./RequestLogsPanel";
 import { downloadCsv } from "@/app/(dashboard)/usage/_components/components/EntityUsage/teamUserSpend";
+import { toast } from "@/lib/toast";
 
 vi.mock("@/app/(dashboard)/usage/_components/components/EntityUsage/teamUserSpend", () => ({
   downloadCsv: vi.fn(),
@@ -735,6 +736,46 @@ describe("RequestLogsPanel", () => {
         expect(drawer()).toHaveTextContent("open");
       });
       expect(drawer()).toHaveAttribute("data-log-id", "victim-req");
+    });
+
+    it("tells the user why a ?log_id= lookup failed instead of opening nothing", async () => {
+      const fromError = vi.spyOn(toast, "fromError");
+      const failure = new Error(
+        "Spend log lookup by litellm_call_id took longer than 30s. Ask an admin to check that the LiteLLM_SpendLogs_litellm_call_id_idx index exists and is valid",
+      );
+      vi.mocked(uiSpendLogsCall).mockImplementation(async ({ params }) => {
+        if (params?.request_id === "call-old") throw failure;
+        return { data: [], total: 0, page: 1, page_size: 50, total_pages: 0 };
+      });
+      renderPanel("?log_id=call-old");
+
+      await waitFor(() => {
+        expect(fromError).toHaveBeenCalledWith(failure);
+      });
+      expect(drawer()).toHaveTextContent("closed");
+    });
+
+    it("asks for a ?log_id= lookup that failed only once, since each retry repeats a slow read", async () => {
+      const defaults = testQueryClient.getDefaultOptions();
+      testQueryClient.setDefaultOptions({ ...defaults, queries: { ...defaults.queries, retry: 3, retryDelay: 0 } });
+      vi.spyOn(toast, "fromError");
+      vi.mocked(uiSpendLogsCall).mockImplementation(async ({ params }) => {
+        if (params?.request_id === "call-old") throw new Error("Spend logs took longer than 30s");
+        return { data: [], total: 0, page: 1, page_size: 50, total_pages: 0 };
+      });
+      try {
+        renderPanel("?log_id=call-old");
+
+        await waitFor(() => {
+          expect(toast.fromError).toHaveBeenCalled();
+        });
+        const byIdCalls = vi
+          .mocked(uiSpendLogsCall)
+          .mock.calls.filter(([options]) => options.params?.request_id === "call-old");
+        expect(byIdCalls).toHaveLength(1);
+      } finally {
+        testQueryClient.setDefaultOptions(defaults);
+      }
     });
 
     it("closing the drawer removes ?log_id= from the URL and closes the drawer", async () => {

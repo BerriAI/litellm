@@ -3557,15 +3557,13 @@ async def _resolve_request_response_payload(
 
 
 def _parse_spend_log_ui_date(value: str | None) -> datetime | None:
-    if value is None:
-        return None
-    try:
-        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-    except ValueError as error:
+    parsed: Final = _spend_log_ui_date_or_none(value)
+    if value is not None and parsed is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={"error": f"Invalid date {value!r}, expected YYYY-MM-DD HH:MM:SS in UTC"},
-        ) from error
+        )
+    return parsed
 
 
 @router.get(
