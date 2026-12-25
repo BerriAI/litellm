@@ -741,6 +741,48 @@ describe("fallback errors on the extension's own session", () => {
     expect([...noFallback.warnings, ...notCopilot.warnings]).toEqual([]);
   });
 
+  it("trusts a fallback header that names a rate limit over the connection check, so a connected seat is not blamed", async () => {
+    const header = JSON.stringify([
+      { message: "litellm.RateLimitError: Github_copilotException - 429 Too Many Requests", type: "rate_limit_error", code: "429" },
+    ]);
+    const copilot = fakeCopilot([seat(true), { ...seat(false), credentialName: "second-copilot-seat" }]);
+    const { provider, warnings } = harness({
+      gateway: fakeGateway(modelGroups, answering("claude-sonnet-4-5", 1, header)),
+      sessions: new FakeSessions("sso"),
+      copilotApi: copilot.api,
+    });
+    await collect(provider, copilotModel()).run;
+    expect(warnings).toEqual([
+      { message: "This answer came from a fallback model, not copilot-gpt-5: litellm.RateLimitError: Github_copilotException - 429 Too Many Requests", action: undefined },
+    ]);
+    expect(copilot.listedFor).toEqual([]);
+  });
+
+  it("trusts fallback errors in the stream the same way when the header carried none", async () => {
+    const metadata = {
+      id: "litellm-fallback-metadata",
+      object: "chat.completion.chunk",
+      created: 0,
+      model: "claude-sonnet-4-5",
+      choices: [],
+      litellm_fallback: { fallback_model: "claude-sonnet-4-5", errors: [{ message: "litellm.RateLimitError: 429 Too Many Requests" }] },
+    } as ChatCompletionChunk;
+    const client = fakeGateway(modelGroups, () =>
+      streamOf(
+        (async function* () {
+          yield chunk({ content: "answer" });
+          yield metadata;
+        })(),
+        undefined,
+        1,
+      ),
+    );
+    const copilot = fakeCopilot([seat(true), { ...seat(false), credentialName: "second-copilot-seat" }]);
+    const { provider, warnings } = harness({ gateway: client, sessions: new FakeSessions("sso"), copilotApi: copilot.api });
+    await collect(provider, copilotModel()).run;
+    expect(warnings).toEqual([{ message: "This answer came from a fallback model, not copilot-gpt-5: litellm.RateLimitError: 429 Too Many Requests", action: undefined }]);
+  });
+
   it("warns once when the header already named the Copilot error", async () => {
     const header = JSON.stringify([{ message: "User 'u' has not connected GitHub Copilot for 'copilot-seat'.", type: "authentication_error", code: "401" }]);
     const copilot = fakeCopilot([seat(false)]);

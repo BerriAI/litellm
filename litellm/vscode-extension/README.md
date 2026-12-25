@@ -80,14 +80,14 @@ The chat keeps your conversation and shows what happened in plain words, and a n
 
 When the gateway rejects the extension's own sign-in, the extension forgets it and the status bar goes back to `LiteLLM: Sign in`. The gateway also answers some failures that are not about your credential with the same `auth_error`, such as a chat without `user` on a gateway with `enforce_user_param`. So before it forgets a sign-in on an `auth_error`, the extension checks that the same credential is rejected for the model list too, and otherwise keeps you signed in and shows the gateway's message. A blocked team is rejected for the model list as well, so the extension signs you out with the gateway's reason, and signing in again lets you pick another team on the consent page. Reconnect Copilot seat drops the connection GitHub stopped accepting and starts GitHub's device sign-in again for that credential. A provider group added by hand keeps showing the gateway's raw message, since its key lives in the Language Models editor. Pick a model lists the models again before it opens the picker. Try again first checks that the gateway answers at `/health/liveliness`, and only then lists the models again, so the LiteLLM models stay put while the gateway is still down. Anything else shows the gateway's own error message
 
-When the gateway answers from a fallback model because your Copilot seat is not connected, you get the answer plus a warning with a Connect Copilot seat button, so a fallback never hides a seat problem. When you signed in with SSO, the extension asks the gateway for the errors a fallback hid, and the gateway sends the exact reason when an admin turns it on
+When the gateway answers from a fallback model because your Copilot seat is not connected, you get the answer plus a warning with a Connect Copilot seat button, so a fallback never hides a seat problem. When you signed in with SSO, the extension asks the gateway for the errors a fallback hid, and the gateway sends the exact reason when an admin turns it on. With those errors the warning blames your seat only when they name a Copilot seat problem, and otherwise gives the gateway's reason, such as a rate limit, with no Connect button
 
 ```yaml
 general_settings:
   expose_fallback_errors_to_caller: true
 ```
 
-Without that setting the extension checks your Copilot connection itself whenever a fallback answered a model that runs on a Copilot seat, and shows the same warning when the seat is not connected. The last request's cost in the status bar tooltip uses the prices of the model that actually answered
+Without that setting, when the gateway sends no fallback errors, the extension checks your Copilot connection itself whenever a fallback answered a model that runs on a Copilot seat, and shows the same warning when the seat is not connected. The last request's cost in the status bar tooltip uses the prices of the model that actually answered
 
 ## Requirements
 

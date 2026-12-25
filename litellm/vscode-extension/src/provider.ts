@@ -10,10 +10,10 @@ import {
   renewalUnavailableNotice,
   wrongSignInNotice,
   classifyThrown,
-  copilotFallbackIn,
   describeFailure,
   fallbackWarning,
-  copilotProblemAmong,
+  fallbackErrorsIn,
+  reportedFallbackWarning,
   type BudgetResets,
   type FailureNotice,
   type GatewayFailure,
@@ -426,12 +426,14 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       throw await this.openingError(model, route, opened);
     }
     const { stream } = opened;
-    const headerProblem = copilotFallbackIn(stream.fallbackErrors);
-    if (headerProblem !== undefined) {
-      this.deps.notifier.warning(fallbackWarning(model.id, headerProblem, this.deps.account().noCopilotSeat));
+    const seatModel = model.providers.includes(GITHUB_COPILOT_PROVIDER);
+    const headerErrors = fallbackErrorsIn(stream.fallbackErrors);
+    const headerWarning = reportedFallbackWarning(model.id, headerErrors, seatModel, this.deps.account().noCopilotSeat);
+    if (headerWarning !== undefined) {
+      this.deps.notifier.warning(headerWarning);
     }
     const seatMissing =
-      headerProblem === undefined && stream.attemptedFallbacks > 0 && model.providers.includes(GITHUB_COPILOT_PROVIDER)
+      headerErrors.length === 0 && stream.attemptedFallbacks > 0 && seatModel
         ? hasUnconnectedCopilotSeat(this.deps.copilotApi(route.gatewayRoot))
         : Promise.resolve(false);
     const relayed = await relay(stream.chunks, progress);
@@ -449,13 +451,26 @@ export class LiteLLMChatProvider implements vscode.LanguageModelChatProvider<Lit
       cost: relayed.kind === "done" && answer.prices !== undefined ? requestCost(relayed.facts.usage, answer.prices) : undefined,
       blockedBy: relayed.kind === "failed" ? budgetThatBlocked(relayed.error) : undefined,
     });
-    const streamProblem = copilotProblemAmong(relayed.facts.fallbackErrors);
-    if (headerProblem === undefined && !signal.aborted && (streamProblem !== undefined || (await seatMissing))) {
-      this.deps.notifier.warning(fallbackWarning(model.id, streamProblem, this.deps.account().noCopilotSeat));
+    const afterStream = headerErrors.length > 0 || signal.aborted ? undefined : await this.fallbackWarningAfterStream(model.id, relayed.facts.fallbackErrors, seatModel, seatMissing);
+    if (afterStream !== undefined) {
+      this.deps.notifier.warning(afterStream);
     }
     if (relayed.kind === "failed") {
       throw await this.thrownError(model, route, relayed.error, opened.credential);
     }
+  }
+
+  private async fallbackWarningAfterStream(
+    model: string,
+    streamErrors: readonly string[],
+    seatModel: boolean,
+    seatMissing: Promise<boolean>,
+  ): Promise<FailureNotice | undefined> {
+    const noCopilotSeat = this.deps.account().noCopilotSeat;
+    if (streamErrors.length > 0) {
+      return reportedFallbackWarning(model, streamErrors, seatModel, noCopilotSeat);
+    }
+    return (await seatMissing) ? fallbackWarning(model, undefined, noCopilotSeat) : undefined;
   }
 
   private async openingError(model: LiteLLMModel, route: SessionRoute, opened: Exclude<OpenedStream, { kind: "opened" }>): Promise<unknown> {

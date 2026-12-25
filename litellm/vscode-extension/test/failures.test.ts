@@ -7,8 +7,10 @@ import {
   fallbackWarning,
   classifyHttpFailure,
   classifyThrown,
-  copilotFallbackIn,
+  copilotProblemAmong,
   describeFailure,
+  fallbackErrorsIn,
+  reportedFallbackWarning,
   type FailureContext,
   type GatewayFailure,
   type NamedBudget,
@@ -152,7 +154,9 @@ describe("describeFailure", () => {
   });
 });
 
-describe("copilotFallbackIn", () => {
+describe("fallback errors the gateway exposed", () => {
+  const copilotFallbackIn = (header: string | undefined) => copilotProblemAmong(fallbackErrorsIn(header));
+
   it("finds a Copilot connection error a fallback hid", () => {
     expect(copilotFallbackIn(JSON.stringify([{ message: "rate limited", type: "rate_limit_error", code: "429" }, { message: REJECTED, type: "authentication_error", code: "401" }]))).toEqual({ credential: "copilot-seat", rejected: true });
     expect(copilotFallbackIn(JSON.stringify([{ message: NOT_CONNECTED, type: "authentication_error", code: "401" }]))).toEqual({ credential: "copilot-seat", rejected: false });
@@ -160,9 +164,22 @@ describe("copilotFallbackIn", () => {
 
   it("ignores unrelated fallbacks, a missing header, and a header that is not JSON", () => {
     expect(copilotFallbackIn(JSON.stringify([{ message: "rate limited", type: "rate_limit_error", code: "429" }]))).toBeUndefined();
-    expect(copilotFallbackIn(undefined)).toBeUndefined();
-    expect(copilotFallbackIn("not json")).toBeUndefined();
-    expect(copilotFallbackIn(JSON.stringify({ message: NOT_CONNECTED }))).toBeUndefined();
+    expect(fallbackErrorsIn(undefined)).toEqual([]);
+    expect(fallbackErrorsIn("not json")).toEqual([]);
+    expect(fallbackErrorsIn(JSON.stringify({ message: NOT_CONNECTED }))).toEqual([]);
+  });
+
+  it("gives the gateway's reason for a seat model's fallback that was not about the seat, with no Connect button", () => {
+    const rateLimited = "litellm.RateLimitError: Github_copilotException - 429 Too Many Requests.";
+    expect(reportedFallbackWarning("copilot-gpt-5", [rateLimited], true, false)).toEqual({
+      message: "This answer came from a fallback model, not copilot-gpt-5: litellm.RateLimitError: Github_copilotException - 429 Too Many Requests",
+      action: undefined,
+    });
+    expect(reportedFallbackWarning("claude-sonnet-4-5", [rateLimited], false, false)).toBeUndefined();
+    expect(reportedFallbackWarning("copilot-gpt-5", [rateLimited, NOT_CONNECTED], true, false)?.action).toEqual({
+      label: "Connect Copilot seat",
+      command: Commands.connectCopilotSeat,
+    });
   });
 });
 
@@ -228,7 +245,7 @@ describe("a Copilot seat GitHub stopped accepting", () => {
 
   it("reconnects from a fallback warning too when the hidden error was GitHub rejecting the seat", () => {
     const header = JSON.stringify([{ message: REJECTED, type: "authentication_error", code: "401" }]);
-    const problem = copilotFallbackIn(header);
+    const problem = copilotProblemAmong(fallbackErrorsIn(header));
     expect(problem).toEqual({ credential: "copilot-seat", rejected: true });
     expect(fallbackWarning("copilot-gpt-5", problem, true).action).toEqual({
       label: "Reconnect Copilot seat",

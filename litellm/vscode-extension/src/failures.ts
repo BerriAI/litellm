@@ -329,8 +329,8 @@ export const describeFailure = (failure: GatewayFailure, context: FailureContext
   }
 };
 
-const fallbackMessages = (header: string): readonly string[] => {
-  const parsed = parseJson(header);
+export const fallbackErrorsIn = (header: string | undefined): readonly string[] => {
+  const parsed = header === undefined ? undefined : parseJson(header);
   return Array.isArray(parsed)
     ? parsed.map((entry: unknown) => (isRecord(entry) ? optionalString(entry.message) : undefined)).filter((message): message is string => message !== undefined)
     : [];
@@ -338,9 +338,6 @@ const fallbackMessages = (header: string): readonly string[] => {
 
 export const copilotProblemAmong = (messages: readonly string[]): CopilotProblem | undefined =>
   messages.map(copilotProblemIn).find((problem) => problem !== undefined);
-
-export const copilotFallbackIn = (header: string | undefined): CopilotProblem | undefined =>
-  header === undefined ? undefined : copilotProblemAmong(fallbackMessages(header));
 
 export const fallbackWarning = (model: string, problem: CopilotProblem | undefined, noCopilotSeat: boolean): FailureNotice => {
   if (problem?.rejected === true) {
@@ -358,4 +355,20 @@ export const fallbackWarning = (model: string, problem: CopilotProblem | undefin
         message: `This answer came from a fallback model, not ${model}, because your GitHub Copilot seat is not connected`,
         action: CONNECT_ACTION,
       };
+};
+
+export const reportedFallbackWarning = (
+  model: string,
+  fallbackErrors: readonly string[],
+  seatModel: boolean,
+  noCopilotSeat: boolean,
+): FailureNotice | undefined => {
+  const problem = copilotProblemAmong(fallbackErrors);
+  if (problem !== undefined) {
+    return fallbackWarning(model, problem, noCopilotSeat);
+  }
+  const [reason] = fallbackErrors;
+  return seatModel && reason !== undefined
+    ? { message: `This answer came from a fallback model, not ${model}: ${plainGatewayText(reason).replace(/\.+$/, "")}`, action: undefined }
+    : undefined;
 };
