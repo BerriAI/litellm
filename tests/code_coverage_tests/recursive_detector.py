@@ -8,6 +8,8 @@ NON_SDK_SOURCE_DIRS: Final = frozenset(
 )
 
 IGNORE_FUNCTIONS = [
+    "_search_with_follow_ups",  # _MAX_SEARCH_FOLLOW_UPS bound on the wider pages one vector store search sends.
+    "_asearch_with_follow_ups",  # _MAX_SEARCH_FOLLOW_UPS bound on the wider pages one vector store search sends.
     "compress",  # recurses once, on a history that replays no thinking (the part before the first block, or all of it stripped).
     "_send_repairing_rejected_requests",  # _MAX_REQUEST_REPAIRS bound, one tool-id rename, one strict drop, and one thinking strip.
     "_with_turns_before_missed_lookups",  # DEFAULT_MAX_RECURSE_DEPTH bound, and each call grows the path it has read.

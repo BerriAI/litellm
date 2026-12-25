@@ -1,3 +1,4 @@
+import math
 import re
 from collections.abc import Mapping
 from copy import deepcopy
@@ -14,7 +15,7 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import decoded_json_object, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
-from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig
+from litellm.llms.base_llm.vector_store.transformation import BaseVectorStoreConfig, SearchAgain
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.types.integrations.rag.bedrock_knowledgebase import (
@@ -167,6 +168,30 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 class _KBResponseFields(TypedDict, total=False, extra_items=object):
     pass
+
+
+_MAX_NUMBER_OF_RESULTS: Final = 100
+_FOLLOW_UP_MARGIN: Final = 2
+
+
+def _kb_response(response: httpx.Response) -> BedrockKBResponse:
+    return BedrockKBResponse(
+        **_KBResponseFields(**keyword_arguments(_DECODED_JSON.validate_python(response.json()), BedrockKBResponse))
+    )
+
+
+def _sent_vector_search(response: httpx.Response) -> Mapping[str, object] | None:
+    try:
+        sent_body: Final = decoded_json_object(_DECODED_JSON.validate_json(response.request.content))
+        return _vector_search_configuration(sent_body.get("retrievalConfiguration", {}))
+    except (RuntimeError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _follow_up_size(fetched: int, kept: int, wanted: int) -> int:
+    if kept == 0:
+        return _MAX_NUMBER_OF_RESULTS
+    return min(_MAX_NUMBER_OF_RESULTS, math.ceil(_FOLLOW_UP_MARGIN * fetched * wanted / kept))
 
 
 _BEDROCK_IMAGE_FORMATS: Final[Mapping[VectorStoreSearchImageMediaType, BedrockKBImageFormat]] = MappingProxyType(
@@ -541,11 +566,7 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         self, response: httpx.Response, litellm_logging_obj: LiteLLMLoggingObj
     ) -> VectorStoreSearchResponse:
         try:
-            response_data: Final = BedrockKBResponse(
-                **_KBResponseFields(
-                    **keyword_arguments(_DECODED_JSON.validate_python(response.json()), BedrockKBResponse)
-                )
-            )
+            response_data: Final = _kb_response(response)
             include_images: Final = litellm_logging_obj.model_call_details.get("query_image") is not None
             results: Final[list[VectorStoreSearchResult]] = []
             for item in response_data.get("retrievalResults", []) or []:
@@ -577,6 +598,33 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
                 status_code=response.status_code,
                 headers=response.headers,
             )
+
+    def search_again(
+        self,
+        response: httpx.Response,
+        page: VectorStoreSearchResponse,
+        sent: VectorStoreSearchOptionalRequestParams,
+        keep: int | None,
+    ) -> SearchAgain | None:
+        sent_search: Final = _sent_vector_search(response)
+        if sent_search is None or "rerankingConfiguration" in sent_search:
+            return None
+        requested: Final = sent_search.get("numberOfResults")
+        if requested is not None and not isinstance(requested, int):
+            return None
+        kept: Final = len(page.get("data") or [])
+        known_want: Final = requested if keep is None else keep
+        if known_want is not None and kept >= known_want:
+            return None
+        fetched: Final = len(_kb_response(response).get("retrievalResults") or [])
+        wanted: Final = fetched if known_want is None else known_want
+        bedrock_ran_out: Final = requested is not None and fetched < requested
+        if kept >= wanted or fetched >= _MAX_NUMBER_OF_RESULTS or bedrock_ran_out:
+            return None
+        return SearchAgain(
+            params={**sent, "max_num_results": _follow_up_size(fetched, kept, wanted)},
+            keep=wanted,
+        )
 
     # Vector store creation is not yet implemented
     def transform_create_vector_store_request(
