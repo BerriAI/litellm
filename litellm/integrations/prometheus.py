@@ -3440,7 +3440,7 @@ class PrometheusLogger(CustomLogger):
                 committed_spend=failure_committed.org,
             )
         except Exception as e:
-            verbose_logger.exception("prometheus Layer Error(): Exception occured - %s", e)
+            verbose_logger.exception("prometheus Layer Error(): Exception occurred - %s", e)
 
     def _extract_status_code(
         self,
@@ -3771,7 +3771,7 @@ class PrometheusLogger(CustomLogger):
             self._increment_billed_failure_metrics(request_data, original_exception, user_api_key_dict, enum_values)
 
         except Exception as e:
-            verbose_logger.exception("prometheus Layer Error(): Exception occured - %s", e)
+            verbose_logger.exception("prometheus Layer Error(): Exception occurred - %s", e)
 
     def _increment_billed_failure_metrics(
         self,
