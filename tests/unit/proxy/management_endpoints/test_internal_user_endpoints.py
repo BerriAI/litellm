@@ -2984,13 +2984,36 @@ async def test_user_update_applies_internal_user_budget_defaults_only_when_the_u
     assert ("budget_reset_at" in written) is ("budget_duration" in written_budget)
 
 
+def _export_audit_logs(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    from litellm.integrations.custom_logger import CustomLogger
+
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    mocker.patch("litellm.proxy.proxy_server.premium_user", True)  # test-quality-ok: enterprise audit logging on
+    exporter: Final = CustomLogger()
+    export: Final = mocker.AsyncMock()
+    exporter.async_log_audit_log_event = export
+    monkeypatch.setattr(litellm, "audit_log_callbacks", [exporter])
+    return export
+
+
+async def _exported_user_audits(export: AsyncMock) -> dict[str, tuple[object, object]]:
+    from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+
+    await drain_audit_tasks()
+    payloads: Final = tuple(call.args[0] for call in export.await_args_list)
+    return {
+        payload["object_id"]: (json.loads(payload["before_value"]), json.loads(payload["updated_values"]))
+        for payload in payloads
+        if payload["table_name"] == "LiteLLM_UserTable" and payload["action"] == "updated"
+    }
+
+
 @pytest.mark.asyncio
 async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_joining_the_role(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import litellm
     from litellm.proxy._types import LiteLLM_UserTable
-    from litellm.proxy.hooks.user_management_event_hooks import UserManagementEventHooks
     from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 
@@ -3014,7 +3037,7 @@ async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_jo
         new_callable=mocker.AsyncMock,
     )
 
-    audit_log: Final = mocker.spy(UserManagementEventHooks, "create_internal_user_audit_log")
+    export: Final = _export_audit_logs(mocker, monkeypatch)
 
     response: Final = await bulk_user_update(
         data=BulkUpdateUserRequest(all_users=True, user_updates={"user_role": LitellmUserRoles.INTERNAL_USER}),
@@ -3036,15 +3059,12 @@ async def test_bulk_all_users_role_resend_gives_budget_defaults_only_to_users_jo
         "user-spruce": None,
         "user-fir": 10.0,
     }
-    audited: Final = json.loads(audit_log.call_args.kwargs["after_value"])
-    assert {
-        key: audited["internal_user_role_defaults"][key] for key in ("user_ids", "max_budget", "budget_duration")
-    } == {
-        "user_ids": ["user-fir"],
-        "max_budget": 10.0,
-        "budget_duration": "30d",
+    audits: Final = await _exported_user_audits(export)
+    assert {user_id: after.get("max_budget") for user_id, (_, after) in audits.items()} == {
+        "user-spruce": None,
+        "user-fir": 10.0,
     }
-    prior_fir: Final = json.loads(audit_log.call_args.kwargs["before_value"])["user-fir"]
+    prior_fir: Final = audits["user-fir"][0]
     assert {key: prior_fir[key] for key in ("user_role", "max_budget", "budget_duration")} == {
         "user_role": LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value,
         "max_budget": 50.0,
@@ -3432,14 +3452,13 @@ async def test_bulk_user_update_serializes_metadata_for_all_users(mocker: Mocker
 
 
 @pytest.mark.asyncio
-async def test_bulk_all_users_update_writes_an_audit_row_with_each_users_prior_values(
+async def test_bulk_all_users_update_writes_one_audit_row_per_user_with_its_prior_values(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from litellm.proxy._types import LiteLLM_UserTable
     from litellm.proxy.management_endpoints.internal_user_endpoints import bulk_user_update
     from litellm.types.proxy.management_endpoints.internal_user_endpoints import BulkUpdateUserRequest
 
-    monkeypatch.setattr(litellm, "store_audit_logs", True)
     saved_users: Final = (
         LiteLLM_UserTable(user_id="user-spruce", metadata={"team": "infra"}, max_budget=5.0),
         LiteLLM_UserTable(user_id="user-fir"),
@@ -3456,32 +3475,25 @@ async def test_bulk_all_users_update_writes_an_audit_row_with_each_users_prior_v
         "litellm.proxy.common_utils.cache_invalidation_pubsub.publish_cache_invalidation",
         new_callable=mocker.AsyncMock,
     )
-    audit_write: Final = mocker.patch(  # test-quality-ok: capture the audit row at the database write boundary
-        "litellm.proxy.hooks.user_management_event_hooks.create_audit_log_for_update",
-        new_callable=mocker.AsyncMock,
-    )
+    export: Final = _export_audit_logs(mocker, monkeypatch)
 
     response: Final = await bulk_user_update(
         data=BulkUpdateUserRequest(all_users=True, user_updates={"metadata": {"team": "ml"}, "max_budget": 42.0}),
         user_api_key_dict=UserAPIKeyAuth(user_id="admin-spruce", user_role=LitellmUserRoles.PROXY_ADMIN),
         litellm_changed_by=None,
     )
-    for _ in range(100):
-        if audit_write.await_count:
-            break
-        await asyncio.sleep(0)
+    audits: Final = await _exported_user_audits(export)
 
     assert response.successful_updates == 2
-    audit_write.assert_awaited_once()
-    row: Final = audit_write.await_args.kwargs["request_data"]
-    assert (row.action, row.object_id) == ("updated", "admin-spruce")
-    assert json.loads(row.before_value) == {
-        "user-spruce": {"max_budget": 5.0, "metadata": {"team": "infra"}},
-        "user-fir": {"max_budget": None, "metadata": None},
-    }
-    assert {key: json.loads(row.updated_values)[key] for key in ("max_budget", "metadata")} == {
-        "max_budget": 42.0,
-        "metadata": {"team": "ml"},
+    assert audits == {
+        "user-spruce": (
+            {"metadata": {"team": "infra"}, "max_budget": 5.0},
+            {"metadata": {"team": "ml"}, "max_budget": 42.0},
+        ),
+        "user-fir": (
+            {"metadata": None, "max_budget": None},
+            {"metadata": {"team": "ml"}, "max_budget": 42.0},
+        ),
     }
 
 
