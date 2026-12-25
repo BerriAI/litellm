@@ -400,10 +400,10 @@ class AzureAIStudioConfig(OpenAIConfig):
         return name if azureAIGPT5Config.is_model_gpt_5_model(name) else None
 
     def params_from_base_model(self, model: str, base_model: str) -> tuple[str, ...]:
-        """The params a base_model adds to a deployment's own. On a deployment named after a model LiteLLM knows,
-        a base_model adds only the params that name's request carries, since the request keeps its shape."""
+        """The params a base_model adds to a deployment's own: only those the deployment's request carries,
+        since the request keeps the deployment name's shape."""
         base_model_params: Final = tuple(self.get_supported_openai_params(base_model))
-        if azureAIGPT5Config.is_model_gpt_5_model(model) or not has_catalog_entry(model, "azure_ai"):
+        if azureAIGPT5Config.is_model_gpt_5_model(model):
             return base_model_params
         carried: Final = frozenset(
             (

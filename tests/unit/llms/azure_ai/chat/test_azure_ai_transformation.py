@@ -3092,6 +3092,20 @@ def test_a_known_foundry_deployment_name_refuses_the_base_model_params_its_reque
         assert isinstance(dropped, dict) and not request_params.keys() & dropped.keys()
 
 
+@pytest.mark.parametrize("model", ("my-o4-mini", "model_router/my-router"))
+@pytest.mark.parametrize("base_model", ("azure/o4-mini", "azure/o3"))
+@pytest.mark.parametrize("drop_params", [False, True])
+def test_a_custom_named_foundry_deployment_never_silently_drops_the_effort_its_o_series_base_model_offers(
+    local_model_cost_map: None, model: str, base_model: str, drop_params: bool
+) -> None:
+    outcome: Final = _foundry_outcome(model, base_model, MappingProxyType({"reasoning_effort": "high"}), drop_params)
+
+    if drop_params:
+        assert isinstance(outcome, dict) and "reasoning_effort" not in outcome
+    else:
+        assert isinstance(outcome, str)
+
+
 @pytest.mark.parametrize("model", _KNOWN_NAMES)
 @pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
 @pytest.mark.parametrize("request_params", _BASE_MODEL_ONLY_REQUESTS)
