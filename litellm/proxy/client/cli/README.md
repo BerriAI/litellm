@@ -116,13 +116,13 @@ lite models add <model-name> [options]
 
 Options:
 
-- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times). The proxy needs `-p model=<provider>/<model>`, the upstream model the name routes to. Values are typed the same way as on `lite models update`, so `-p max_tokens=2048` stores a number
+- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times). `-p model=<provider>/<model>`, the upstream model the name routes to, is required. Values are typed the same way as on `lite models update`, so `-p max_tokens=2048` stores a number
 - `--info`, `-i`: Model info in key=value format (can be specified multiple times)
 
 Example:
 
 ```bash
-lite models add gpt-5.6 -p model=openai/gpt-5.6 -p api_key="$OPENAI_API_KEY" -i description="GPT-5.6 model"
+lite models add gpt-6.1-sol -p model=openai/gpt-6.1-sol -p api_key="$OPENAI_API_KEY" -i description="GPT-6.1 Sol model"
 ```
 
 #### Get Model Info
@@ -156,7 +156,7 @@ lite models update <model-id> [options]
 
 Options:
 
-- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times). A value that reads as a number or as `true` or `false` is sent as that type, so `-p temperature=0.7` and `-p top_k=40` store numbers. A parameter that takes text, such as `user`, `stop`, or `vertex_ai_project`, keeps the text you typed, and so do digits with a leading zero, such as `-p aws_account_id=012345678901`. To send text that looks like a number for any other parameter, wrap the value in JSON quotes, like `-p guardrailVersion='"1"'`
+- `--param`, `-p`: Model parameters in key=value format (can be specified multiple times). A value that reads as a number, as `true` or `false`, or as a JSON list or object is sent as that type, so `-p temperature=0.7` and `-p top_k=40` store numbers and `-p tags='["prod"]'` stores a list. A parameter that takes text, such as `user`, `stop`, or `vertex_ai_project`, keeps the text you typed, and so do digits with a leading zero, such as `-p aws_account_id=012345678901`. To send text that looks like a number for any other parameter, wrap the value in JSON quotes, like `-p guardrailVersion='"1"'`
 - `--info`, `-i`: Model info in key=value format (can be specified multiple times). An `id` here has to match `<model-id>`
 
 #### Import Models
@@ -744,7 +744,7 @@ lite models list
 2. Add a new model with parameters:
 
 ```bash
-lite models add gpt-5.6 -p model=openai/gpt-5.6 -p api_key="$OPENAI_API_KEY" -p max_tokens=2048
+lite models add gpt-6.1-sol -p model=openai/gpt-6.1-sol -p api_key="$OPENAI_API_KEY" -p max_tokens=2048
 ```
 
 3. Get model information in JSON format:

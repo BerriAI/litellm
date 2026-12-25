@@ -510,6 +510,8 @@ def test_models_update_sends_params_the_proxy_stores_with_their_json_type(mock_c
             "api_version=2024",
             "-p",
             "rpm=9",
+            "-p",
+            'tags=["prod"]',
         ],
     )
 
@@ -535,6 +537,7 @@ def test_models_update_sends_params_the_proxy_stores_with_their_json_type(mock_c
         "region": "us-east-1",
         "api_version": "2024",
         "rpm": 9,
+        "tags": ["prod"],
     }
 
 
@@ -563,6 +566,16 @@ def test_models_add_sends_params_the_proxy_stores_with_their_json_type(mock_clie
             "top_k=40",
             "-p",
             "rpm=9",
+            "-p",
+            'tags=["prod"]',
+            "-p",
+            'vertex_credentials={"type": "service_account"}',
+            "-p",
+            'logit_bias={"50256": -100}',
+            "-p",
+            "custom_list=[1, 2]",
+            "-p",
+            "custom_text=[not json",
         ],
     )
 
@@ -578,7 +591,21 @@ def test_models_add_sends_params_the_proxy_stores_with_their_json_type(mock_clie
         "stop": "123",
         "top_k": 40,
         "rpm": 9,
+        "tags": ["prod"],
+        "vertex_credentials": '{"type": "service_account"}',
+        "logit_bias": {"50256": -100},
+        "custom_list": [1, 2],
+        "custom_text": "[not json",
     }
+
+
+def test_models_add_refuses_a_model_without_its_upstream_model(mock_client, cli_runner):
+    result = cli_runner.invoke(cli, ["models", "add", "gpt-6.1-sol", "-p", "api_key=test-key", "-p", "max_tokens=2048"])
+
+    assert result.exit_code == 2, result.output
+    assert "--param model=<provider>/<model> is required" in result.output
+    assert "-p model=openai/gpt-6.1-sol" in result.output
+    mock_client.return_value.models.new.assert_not_called()
 
 
 @pytest.mark.parametrize("value", ["warm", "nan"])

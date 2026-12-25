@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, get_args
 import click
 import rich
 import yaml
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.litellm_core_utils.core_helpers import (
@@ -317,16 +317,16 @@ def _scalar_type(annotation: object) -> type[int] | type[float] | type[bool] | N
 
 
 @functools.cache
-def _chat_params() -> Mapping[str, TypeAdapter[int | float | bool] | None]:
+def _chat_params() -> Mapping[str, object]:
     """Read on first use, since importing litellm.completion starts the whole SDK"""
     import litellm
 
-    return {
-        name: TypeAdapter[int | float | bool](kind, config=ConfigDict(allow_inf_nan=False))
-        if (kind := _scalar_type(parameter.annotation)) is not None
-        else None
-        for name, parameter in inspect.signature(litellm.completion).parameters.items()
-    }
+    return {name: parameter.annotation for name, parameter in inspect.signature(litellm.completion).parameters.items()}
+
+
+@functools.cache
+def _scalar_adapter(kind: type[int] | type[float] | type[bool]) -> TypeAdapter[int | float | bool]:
+    return TypeAdapter[int | float | bool](kind, config=ConfigDict(allow_inf_nan=False))
 
 
 _ROUTER_TEXT_PARAMS: Final = frozenset(
@@ -345,37 +345,67 @@ _INTEGER: Final = re.compile(r"-?(0|[1-9]\d*)")
 _DECIMAL: Final = re.compile(r"-?(0|[1-9]\d*)\.\d+")
 _PARAM_HELP: Final = (
     "Model parameters in key=value format (can be specified multiple times). "
-    "A number or true/false is sent as that type unless the parameter takes text. "
+    "A number, true/false, or JSON list or object is sent as that type unless the parameter takes text. "
     "Digits with a leading zero, like 0042, stay text, "
     """and so does any value in JSON quotes, like -p guardrailVersion='"1"'"""
 )
 
 
-def _typed_param_value(name: str, value: str) -> str | int | float | bool:
+_JSON: Final = TypeAdapter[JsonValue](JsonValue)
+
+
+def _json_container(value: str) -> JsonValue | None:
+    if not value.startswith(("[", "{")):
+        return None
+    try:
+        return _JSON.validate_json(value)
+    except ValidationError:
+        return None
+
+
+def _container_or_text(annotation: object, value: str) -> JsonValue:
+    if annotation is str or str in get_args(annotation):
+        return value
+    container: Final = _json_container(value)
+    return value if container is None else container
+
+
+def _undeclared_value(value: str) -> JsonValue:
+    if value in ("true", "false"):
+        return value == "true"
+    if _INTEGER.fullmatch(value):
+        return int(value)
+    if _DECIMAL.fullmatch(value):
+        return float(value)
+    container: Final = _json_container(value)
+    return value if container is None else container
+
+
+def _typed_param_value(name: str, value: str) -> JsonValue:
     """The proxy converts the params it declares and stores the rest as sent, so those need their type here"""
     if len(value) > 1 and value.startswith('"') and value.endswith('"'):
         return value[1:-1]
+    if name in _ROUTER_TEXT_PARAMS:
+        return value
     from litellm.types.router import updateLiteLLMParams
 
-    if name in updateLiteLLMParams.model_fields or name in _ROUTER_TEXT_PARAMS:
-        return value
+    declared: Final = updateLiteLLMParams.model_fields.get(name)
+    if declared is not None:
+        return _container_or_text(declared.annotation, value)
     chat_params: Final = _chat_params()
     if name not in chat_params:
-        if value in ("true", "false"):
-            return value == "true"
-        if _INTEGER.fullmatch(value):
-            return int(value)
-        return float(value) if _DECIMAL.fullmatch(value) else value
-    adapter: Final = chat_params[name]
-    if adapter is None:
-        return value
+        return _undeclared_value(value)
+    annotation: Final = chat_params[name]
+    kind: Final = _scalar_type(annotation)
+    if kind is None:
+        return _container_or_text(annotation, value)
     try:
-        return adapter.validate_python(value)
+        return _scalar_adapter(kind).validate_python(value)
     except ValidationError:
         raise click.UsageError(f"--param {name}={value} is not a valid value for {name}") from None
 
 
-def _typed_params(param: tuple[str, ...]) -> Mapping[str, str | int | float | bool]:
+def _typed_params(param: tuple[str, ...]) -> Mapping[str, JsonValue]:
     return {name: _typed_param_value(name, value) for name, value in (p.split("=", 1) for p in param)}
 
 
@@ -397,6 +427,11 @@ def _typed_params(param: tuple[str, ...]) -> Mapping[str, str | int | float | bo
 def add_model(ctx: click.Context, model_name: str, param: tuple[str, ...], info: tuple[str, ...]) -> None:
     """Add a new model to the proxy"""
     model_params: Final = _typed_params(param)
+    if "model" not in model_params:
+        raise click.UsageError(
+            f"--param model=<provider>/<model> is required, the upstream model {model_name} routes to, "
+            f"like -p model=openai/{model_name}"
+        )
     model_info: Final = dict(i.split("=", 1) for i in info) if info else None
 
     client: Final = create_client(ctx)
