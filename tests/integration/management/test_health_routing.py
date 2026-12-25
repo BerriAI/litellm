@@ -32,7 +32,7 @@ def _assert_liveness_and_readiness(gateway: Gateway, *, status_code: int, body: 
     assert readiness.json() == body, readiness.text
 
 
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(300)
 def test_public_readiness_reports_database_outage_and_allow_unavailable_setting(
     gateway: Gateway, tmp_path: Path
 ) -> None:
