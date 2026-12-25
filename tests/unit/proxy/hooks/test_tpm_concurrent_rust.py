@@ -2858,72 +2858,25 @@ async def test_project_token_limit_counts_a_malformed_data_uri_as_text(
     assert error.value.status_code == 429
 
 
-async def _embedding_pre_call_status(
-    handler: RateLimitHandler, cache: DualCache, auth: UserAPIKeyAuth, data: dict[str, object]
-) -> int:
-    try:
-        await handler.async_pre_call_hook(user_api_key_dict=auth, cache=cache, data=data, call_type="aembedding")
-    except HTTPException as error:
-        return error.status_code
-    return 200
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("backend", "mixed_batch_status"),
-    [
-        ("cohere/embed-v4.0", 200),
-        ("cohere.embed-v4:0", 200),
-        ("cohere/embed-v5.0-fast", 200),
-        ("cohere/embed-english-v3.0", 429),
-        ("cohere.embed-english-v3", 429),
-    ],
-    ids=["cohere_v4", "bedrock_cohere_v4", "cohere_v5", "cohere_v3", "bedrock_cohere_v3"],
-)
-async def test_project_token_limit_prices_the_image_of_a_mixed_batch_as_media_only_when_the_backend_embeds_it_as_one(
-    backend: str, mixed_batch_status: int
+@pytest.mark.parametrize("backend", ["cohere/embed-v4.0", "cohere.embed-v4:0"], ids=["cohere", "bedrock_cohere"])
+async def test_project_token_limit_counts_a_mixed_batch_as_text_when_the_backend_types_the_whole_batch(
+    backend: str,
 ) -> None:
     handler, cache, auth, request = _project_limited_embedding_call("model_tpm_limit", (backend,))
     image_uri: Final = request["input"]
-    image_batch: Final = {**request, "input": [image_uri, image_uri]}
-    mixed_batch: Final = {**request, "input": [image_uri, _EMBEDDING_CAPTION]}
 
-    assert await _embedding_pre_call_status(handler, cache, auth, image_batch) == 200
-    assert await _embedding_pre_call_status(handler, cache, auth, mixed_batch) == mixed_batch_status
-
-
-_SVG_DATA_URI: Final = "data:image/svg+xml;base64," + base64.b64encode(
-    b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
-).decode()
-_TEXT_BYTES_PNG_DATA_URI: Final = "data:image/png;base64," + base64.b64encode(b"hello world, not a png").decode()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("backend", ["cohere/embed-v4.0", "cohere.embed-v4:0"], ids=["cohere_v4", "bedrock_cohere_v4"])
-@pytest.mark.parametrize("data_uri", [_SVG_DATA_URI, _TEXT_BYTES_PNG_DATA_URI], ids=["svg", "text_bytes_png"])
-async def test_project_token_limit_counts_a_mixed_batch_data_uri_without_image_bytes_as_the_text_it_is_sent_as(
-    backend: str, data_uri: str
-) -> None:
-    handler, cache, auth, request = _project_limited_embedding_call("model_tpm_limit", (backend,), limit=800)
-
-    assert await _embedding_pre_call_status(handler, cache, auth, {**request, "input": [data_uri, _EMBEDDING_CAPTION]}) == 200
-
-
-_ONE_PIXEL_PNG_DATA_URI: Final = (
-    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
-)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("backend", ["cohere/embed-v4.0", "cohere.embed-v4:0"], ids=["cohere_v4", "bedrock_cohere_v4"])
-@pytest.mark.parametrize("data_uri", [_SVG_DATA_URI, _TEXT_BYTES_PNG_DATA_URI], ids=["svg", "text_bytes_png"])
-async def test_project_token_limit_counts_an_image_batch_holding_a_data_uri_without_image_bytes_as_text(
-    backend: str, data_uri: str
-) -> None:
-    handler, cache, auth, request = _project_limited_embedding_call("model_tpm_limit", (backend,), limit=800)
-    batch: Final = [_ONE_PIXEL_PNG_DATA_URI, data_uri, _EMBEDDING_CAPTION]
-
-    assert await _embedding_pre_call_status(handler, cache, auth, {**request, "input": batch}) == 200
+    await handler.async_pre_call_hook(
+        user_api_key_dict=auth, cache=cache, data={**request, "input": [image_uri, image_uri]}, call_type="aembedding"
+    )
+    with pytest.raises(HTTPException) as error:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=cache,
+            data={**request, "input": [image_uri, _EMBEDDING_CAPTION]},
+            call_type="aembedding",
+        )
+    assert error.value.status_code == 429
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+import litellm
 from litellm.llms.cohere.embed.v1_transformation import CohereEmbeddingConfig
 from litellm.types.utils import EmbeddingResponse
 
@@ -264,7 +265,9 @@ class TestCohereEmbeddingV1Transform:
             response=response,
             api_key=None,
             logging_obj=self.logging_obj,
-            data=self.config.transform_request(model="cohere.embed-v4:0", input=input, inference_params={}),
+            data=litellm.BedrockCohereEmbeddingConfig().transform_request(
+                model="cohere.embed-v4:0", input=input, inference_params={}
+            ),
             model_response=EmbeddingResponse(),
             model="cohere.embed-v4:0",
             encoding=self.encoding,
@@ -274,3 +277,18 @@ class TestCohereEmbeddingV1Transform:
         assert result.usage is not None
         assert result.usage.prompt_tokens == expected_tokens
         assert result.usage.total_tokens == expected_tokens
+
+    @pytest.mark.parametrize(
+        ("input", "expected_body"),
+        [
+            ([IMAGE, "a short sentence"], {"texts": [IMAGE, "a short sentence"], "input_type": litellm.COHERE_DEFAULT_EMBEDDING_INPUT_TYPE}),
+            (["a short sentence", IMAGE], {"images": ["a short sentence", IMAGE], "input_type": "image"}),
+        ],
+    )
+    def test_transform_request_sends_a_mixed_list_by_its_last_item_for_the_v1_embed_endpoint(
+        self, input: list[str], expected_body: dict[str, object]
+    ):
+        assert self.config.transform_request(model="embed-v4.0", input=input, inference_params={}) == {
+            "model": "embed-v4.0",
+            **expected_body,
+        }

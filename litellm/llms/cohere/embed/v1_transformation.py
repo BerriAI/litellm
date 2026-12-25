@@ -10,7 +10,7 @@ from pydantic import TypeAdapter
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, subscript
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.llms.cohere.embed.transformation import CohereBilledUnits, cohere_embedding_request
+from litellm.llms.cohere.embed.transformation import CohereBilledUnits, cohere_request_by_last_item
 from litellm.llms.custom_httpx.http_handler import header_value
 from litellm.types.llms.bedrock import (
     CohereEmbeddingRequest,
@@ -66,7 +66,7 @@ class CohereEmbeddingConfig:
     def _transform_request(
         self, model: str, input: list[str], inference_params: Mapping[str, object]
     ) -> CohereEmbeddingRequestWithModel:
-        transformed_request: Final = cohere_embedding_request(model, input, "cohere")
+        transformed_request: Final = cohere_request_by_last_item(model, input)
         for k, v in inference_params.items():
             transformed_request[k] = v
 

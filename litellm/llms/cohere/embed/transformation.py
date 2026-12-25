@@ -221,7 +221,7 @@ def cohere_embedding_request(
     model: str, input: Sequence[str], custom_llm_provider: str, caller_fields: Iterable[str] = ()
 ) -> CohereEmbeddingRequestWithModel:
     if not sends_cohere_inputs(model, input, custom_llm_provider, caller_fields):
-        return _request_by_last_item(model, input)
+        return cohere_request_by_last_item(model, input)
     return CohereEmbeddingRequestWithModel(
         model=model,
         inputs=tuple(
@@ -232,7 +232,7 @@ def cohere_embedding_request(
     )
 
 
-def _request_by_last_item(model: str, input: Sequence[str]) -> CohereEmbeddingRequestWithModel:
+def cohere_request_by_last_item(model: str, input: Sequence[str]) -> CohereEmbeddingRequestWithModel:
     if input and is_base64_encoded(input[-1]):
         return CohereEmbeddingRequestWithModel(model=model, images=list(input), input_type="image")
     return CohereEmbeddingRequestWithModel(
@@ -317,7 +317,7 @@ class CohereEmbeddingConfig(BaseEmbeddingConfig):
         transformed_request: Final = (
             cohere_embedding_request(model, input, custom_llm_provider, (*inference_params, *extra_body_fields))
             if endpoint_takes_inputs
-            else _request_by_last_item(model, input)
+            else cohere_request_by_last_item(model, input)
         )
         for k, v in inference_params.items():
             transformed_request[k] = v
