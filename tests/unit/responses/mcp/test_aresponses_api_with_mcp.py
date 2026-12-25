@@ -3858,7 +3858,11 @@ async def test_a_keyed_streamed_request_runs_each_of_its_tool_rounds_once(
     _serve_responses(
         respx_mock,
         monkeypatch,
-        (_streamed(_function_call_round("call_first")), _streamed(_function_call_round("call_second")), _streamed(_ROUND_TWO_BODY)),
+        (
+            _streamed(_function_call_round("call_first")),
+            _streamed(_function_call_round("call_second")),
+            _streamed(_ROUND_TWO_BODY),
+        ),
     )
 
     with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
@@ -3881,7 +3885,9 @@ async def test_keyed_and_keyless_requests_with_one_prompt_never_share_a_gateway_
     keyed_first: bool,
 ) -> None:
     respond: Final = _streamed if stream else _ok
-    _serve_responses(respx_mock, monkeypatch, (respond(_answer_round("first caller")), respond(_answer_round("second caller"))))
+    _serve_responses(
+        respx_mock, monkeypatch, (respond(_answer_round("first caller")), respond(_answer_round("second caller")))
+    )
     caller_key: Final = f"caller-{uuid.uuid4().hex}"
 
     with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
@@ -3905,7 +3911,12 @@ async def test_a_keyed_streamed_request_leaves_no_round_behind_its_key(
     _serve_responses(
         respx_mock,
         monkeypatch,
-        (_streamed(_ROUND_ONE_BODY), _streamed(_ROUND_TWO_BODY), _ok(_ROUND_ONE_BODY), _ok(_answer_round("second caller"))),
+        (
+            _streamed(_ROUND_ONE_BODY),
+            _streamed(_ROUND_TWO_BODY),
+            _ok(_ROUND_ONE_BODY),
+            _ok(_answer_round("second caller")),
+        ),
     )
     caller_key: Final = f"caller-{uuid.uuid4().hex}"
 

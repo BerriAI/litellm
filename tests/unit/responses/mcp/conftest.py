@@ -25,7 +25,11 @@ def response_cache(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPat
         server = FakeServer()
         monkeypatch.setattr("litellm._redis.get_redis_client", lambda **_: FakeRedis(server=server))
         monkeypatch.setattr("litellm._redis.get_redis_async_client", lambda **_: AsyncFakeRedis(server=server))
-    cache = litellm.Cache(type="local") if request.param == "local" else litellm.Cache(type="redis", host="127.0.0.1", port="6379")
+    cache = (
+        litellm.Cache(type="local")
+        if request.param == "local"
+        else litellm.Cache(type="redis", host="127.0.0.1", port="6379")
+    )
     monkeypatch.setattr(litellm, "cache", cache)
     return cache
 

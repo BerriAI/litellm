@@ -3370,7 +3370,11 @@ def _chat_answer(text: str) -> Mapping[str, object]:
             "id": f"chatcmpl-{text.replace(' ', '-')}",
             "choices": (
                 MappingProxyType(
-                    {"index": 0, "finish_reason": "stop", "message": MappingProxyType({"role": "assistant", "content": text})}
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": MappingProxyType({"role": "assistant", "content": text}),
+                    }
                 ),
             ),
         }
@@ -3455,7 +3459,9 @@ async def test_keyed_auto_execute_requests_under_different_keys_each_get_their_o
         await cache_writes_settled()
         second: Final = await _keyed_echo_answer(f"caller-b-{uuid.uuid4().hex}", stream)
 
-    assert (first, second) == ("first caller", "second caller"), "A different cache_key must not reuse another key's round"
+    assert (first, second) == ("first caller", "second caller"), (
+        "A different cache_key must not reuse another key's round"
+    )
 
 
 @pytest.mark.asyncio
@@ -3471,7 +3477,9 @@ async def test_keyed_and_keyless_requests_with_one_prompt_never_share_a_gateway_
     keyed_first: bool,
 ):
     respond: Final = _streamed if stream else _ok
-    _serve_chat_rounds(respx_mock, monkeypatch, (respond(_chat_answer("first caller")), respond(_chat_answer("second caller"))))
+    _serve_chat_rounds(
+        respx_mock, monkeypatch, (respond(_chat_answer("first caller")), respond(_chat_answer("second caller")))
+    )
     caller_key: Final = f"caller-{uuid.uuid4().hex}"
 
     with _echo_tool_served_by(echo_tool_run_after_the_round_is_cached):
@@ -3479,7 +3487,9 @@ async def test_keyed_and_keyless_requests_with_one_prompt_never_share_a_gateway_
         await cache_writes_settled()
         second: Final = await _keyed_echo_answer(None if keyed_first else caller_key, stream)
 
-    assert (first, second) == ("first caller", "second caller"), "A keyed request's rounds must neither read nor write the shared cache"
+    assert (first, second) == ("first caller", "second caller"), (
+        "A keyed request's rounds must neither read nor write the shared cache"
+    )
 
 
 @pytest.mark.asyncio
@@ -3493,7 +3503,12 @@ async def test_a_keyed_streamed_request_leaves_no_round_behind_its_key(
     _serve_chat_rounds(
         respx_mock,
         monkeypatch,
-        (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO), _ok(_CHAT_ROUND_ONE), _ok(_chat_answer("second caller"))),
+        (
+            _streamed(_CHAT_ROUND_ONE),
+            _streamed(_CHAT_ROUND_TWO),
+            _ok(_CHAT_ROUND_ONE),
+            _ok(_chat_answer("second caller")),
+        ),
     )
     caller_key: Final = f"caller-{uuid.uuid4().hex}"
 
@@ -3502,5 +3517,7 @@ async def test_a_keyed_streamed_request_leaves_no_round_behind_its_key(
         await cache_writes_settled()
         unstreamed: Final = await _keyed_echo_answer(caller_key, stream=False)
 
-    assert (streamed, unstreamed) == ("PING", "second caller"), "The streamed round's tool call must not sit under the caller's key"
+    assert (streamed, unstreamed) == ("PING", "second caller"), (
+        "The streamed round's tool call must not sit under the caller's key"
+    )
 
