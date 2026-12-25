@@ -111,7 +111,7 @@ def _named_assets(
     )
 
 
-_NOT_INSIDE_A_LONGER_NAME: Final = r"(?<!(?<!\\)[\w-]){name}(?!\w|[.-]\w)"
+_NOT_INSIDE_A_LONGER_NAME: Final = r"(?<!(?<!\\)[\w./-]){name}(?!\w|[.-]\w)"
 
 
 def _json_text(value: str) -> str:
