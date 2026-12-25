@@ -1036,7 +1036,7 @@ async def get_mcp_servers(prisma_client: PrismaClient, server_ids: Iterable[str]
 
 async def served_mcp_server_ids(prisma_client: PrismaClient, server_ids: Iterable[str]) -> frozenset[str]:
     servers: Final = await find_many_in(
-        _mcp_server_table_actions(prisma_client),
+        _mcp_server_table_actions(prisma_client, use_writer=True),
         "server_id",
         server_ids,
         where={"OR": [{"approval_status": None}, {"approval_status": {"in": ["active", "approved"]}}]},

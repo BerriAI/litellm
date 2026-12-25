@@ -412,6 +412,37 @@ async def test_mcp_publication_from_the_modal_drops_only_servers_that_no_longer_
     assert rows.stored("litellm_settings")["public_mcp_servers"] == expected
 
 
+@pytest.mark.asyncio
+async def test_mcp_publication_from_the_modal_keeps_a_server_the_read_replica_has_not_seen_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    manager: Final = MCPServerManager()
+    manager.config_mcp_servers = {
+        server_id: generate_mock_mcp_server_config_record(server_id=server_id) for server_id in ("server-1", "server-3")
+    }
+    rows: Final = ConfigRows({"litellm_settings": {"public_mcp_servers": ["server-1", "server-just-created"]}})
+    replica: Final = ReplicaPrisma(
+        rows,
+        tables={"litellm_mcpservertable": _mcp_server_rows()},
+        writer_tables={"litellm_mcpservertable": RowsWithIds("server_id", ("server-just-created",))},
+    )
+    monkeypatch.setattr(litellm, "public_mcp_servers", ["server-1", "server-just-created"])
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", replica)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config", ProxyConfig())
+    monkeypatch.setattr("litellm.proxy.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
+
+    response: Final = await mgmt_endpoints.make_mcp_servers_public(
+        MakeMCPServersPublicRequest(mcp_server_ids=["server-1", "server-3"], previous_mcp_server_ids=["server-1"]),
+        generate_mock_user_api_key_auth(user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+
+    assert response["public_mcp_servers"] == ["server-1", "server-just-created", "server-3"]
+    assert rows.stored("litellm_settings")["public_mcp_servers"] == ["server-1", "server-just-created", "server-3"]
+
+
 def _mcp_server_rows() -> RowsWithIds:
     return RowsWithIds(
         "server_id",

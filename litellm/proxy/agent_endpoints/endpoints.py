@@ -1285,7 +1285,7 @@ async def _missing_agent_ids(
     )
     if not unregistered:
         return unregistered
-    stored: Final = await find_many_in(agents_table(prisma_client), "agent_id", unregistered)
+    stored: Final = await find_many_in(agents_table(prisma_client, use_writer=True), "agent_id", unregistered)
     return unregistered.difference(agent.agent_id for agent in stored)
 
 

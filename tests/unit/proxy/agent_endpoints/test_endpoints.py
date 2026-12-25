@@ -1327,6 +1327,7 @@ def _replica_that_missed_a_publish(
     stored_public_agent_groups: list[str | int],
     store_model_in_db: bool = True,
     agents_only_in_db: tuple[str, ...] = (),
+    agents_the_read_replica_lacks: tuple[str, ...] = (),
 ) -> tuple[ConfigRows, AgentRegistry]:
     import litellm
     from litellm.proxy.agent_endpoints import agent_registry as agent_registry_module
@@ -1342,7 +1343,14 @@ def _replica_that_missed_a_publish(
     monkeypatch.setattr(litellm, "public_agent_groups", [])
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client",
-        ReplicaPrisma(rows, cached_rows, tables={"litellm_agentstable": RowsWithIds("agent_id", agents_only_in_db)}),
+        ReplicaPrisma(
+            rows,
+            cached_rows,
+            tables={"litellm_agentstable": RowsWithIds("agent_id", agents_only_in_db)},
+            writer_tables={
+                "litellm_agentstable": RowsWithIds("agent_id", (*agents_only_in_db, *agents_the_read_replica_lacks))
+            },
+        ),
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", store_model_in_db)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"store_model_in_db": store_model_in_db})
@@ -1570,6 +1578,25 @@ async def test_make_agents_public_rejects_a_newly_ticked_agent_that_does_not_exi
 
     assert rejected.value.status_code == 404
     assert rows.stored("litellm_settings")["public_agent_groups"] == ["agent-1"]
+
+
+@pytest.mark.asyncio
+async def test_make_agents_public_keeps_an_agent_the_read_replica_has_not_seen_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+
+    rows, _ = _replica_that_missed_a_publish(
+        monkeypatch,
+        stored_public_agent_groups=["agent-1", "agent-just-created"],
+        agents_the_read_replica_lacks=("agent-just-created",),
+    )
+    monkeypatch.setattr(litellm, "public_agent_groups", ["agent-1", "agent-just-created"])
+
+    response: Final = await _make_agents_public(["agent-1", "agent-2"], previous_agent_ids=["agent-1"])
+
+    assert response["public_agent_groups"] == ["agent-1", "agent-just-created", "agent-2"]
+    assert rows.stored("litellm_settings")["public_agent_groups"] == ["agent-1", "agent-just-created", "agent-2"]
 
 
 @pytest.mark.asyncio
