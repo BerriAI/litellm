@@ -395,6 +395,15 @@ def test_a_routing_group_member_keeps_its_own_anthropic_name():
     assert claude_code_requested_group("claude-haiku-a", router, None) == "haiku-a"
 
 
+def test_an_anthropic_name_is_no_route_an_alias_can_send_a_request_to():
+    router = Router(model_list=[_deployment(SONNET_EU, "claude-sonnet-5-6-eu")])
+    names = ClaudeCodeRoutingNames(router, None, ({"plain-sonnet": "claude-sonnet-5-6-eu"},))
+
+    assert "claude-sonnet-5-6-eu" not in names
+    assert SONNET_EU in names
+    assert claude_code_requested_group("claude-sonnet-5-6-eu", router, None) == SONNET_EU
+
+
 def test_two_groups_sharing_an_anthropic_name_resolve_to_the_first_deployment_at_list_and_request():
     router = Router(model_list=[_deployment("first", "claude-shared"), _deployment("second", "claude-shared")])
     entries = (("second", "second"), ("first", "first"))

@@ -212,9 +212,7 @@ class ClaudeCodeRoutingNames:
     alias_maps: tuple[object, ...] = ()
 
     def __contains__(self, name: object) -> bool:
-        if not isinstance(name, str):
-            return False
-        return self._routes(name) or self._anthropic_target(name) is not None
+        return isinstance(name, str) and self._routes(name)
 
     def _aliased_or_deployment_id(self, name: str) -> bool:
         if name in litellm.model_alias_map or any(
