@@ -108,6 +108,7 @@ from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, StandardLoggingPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     LITELLM_PASS_THROUGH_DEPLOYMENT_MODEL_INFO_STATE_KEY,
+    LITELLM_PASS_THROUGH_ENDPOINT_MARKER,
     LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY,
     EndpointType,
     PassthroughStandardLoggingPayload,
@@ -3455,8 +3456,15 @@ async def test_create_pass_through_endpoint_auth_true_enforces_allowlist():
         assert any(value.get("auth") is True for value in registry.values())
         assert RouteChecks.is_auth_enforced_pass_through_route(route="/secure-passthrough", method="POST") is True
 
-        post_request = MagicMock(spec=Request)
-        post_request.method = "POST"
+        post_request = Request(
+            scope={
+                "type": "http",
+                "method": "POST",
+                "path": "/secure-passthrough",
+                "headers": [],
+                "endpoint": SimpleNamespace(**{LITELLM_PASS_THROUGH_ENDPOINT_MARKER: True}),
+            }
+        )
 
         without_allowlist = UserAPIKeyAuth(user_id="u", allowed_routes=["llm_api_routes"])
         with pytest.raises(HTTPException) as exc_info:
@@ -3540,8 +3548,15 @@ async def test_update_pass_through_endpoint_auth_true_enforces_allowlist():
 
         assert RouteChecks.is_auth_enforced_pass_through_route(route="/edited-passthrough", method="POST") is True
 
-        post_request = MagicMock(spec=Request)
-        post_request.method = "POST"
+        post_request = Request(
+            scope={
+                "type": "http",
+                "method": "POST",
+                "path": "/edited-passthrough",
+                "headers": [],
+                "endpoint": SimpleNamespace(**{LITELLM_PASS_THROUGH_ENDPOINT_MARKER: True}),
+            }
+        )
 
         without_allowlist = UserAPIKeyAuth(user_id="u", allowed_routes=["llm_api_routes"])
         with pytest.raises(HTTPException) as exc_info:

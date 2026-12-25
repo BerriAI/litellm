@@ -20,6 +20,7 @@ defaults to ``True`` so a config dict (raw, not Pydantic) without an
 """
 
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock
 
@@ -50,6 +51,7 @@ from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     _register_pass_through_endpoint,
 )
 from litellm.proxy.proxy_server import openai_exception_handler
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
 
 def test_passthrough_auth_defaults_to_true():
@@ -426,7 +428,10 @@ def test_overlapping_entries_with_different_auth_keep_the_route_grant_check(
         dict(reversed(entries) if closed_first else entries),
     )
     key_without_grant: Final = UserAPIKeyAuth(user_id="split-user", allowed_routes=["llm_api_routes"])
-    request: Final = Request(scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": []})
+    configured_handler: Final = SimpleNamespace(**{LITELLM_PASS_THROUGH_ENDPOINT_MARKER: True})
+    request: Final = Request(
+        scope={"type": "http", "method": method, "path": _SPLIT_ROUTE, "headers": [], "endpoint": configured_handler}
+    )
 
     try:
         allowed = RouteChecks.is_virtual_key_allowed_to_call_route(

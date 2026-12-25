@@ -292,11 +292,7 @@ class RouteChecks:
                         if route == "/auto_router/session" and RouteChecks.get_request_method(request) == "GET":
                             return True
 
-                        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
-                            InitPassThroughEndpointHelpers,
-                        )
-
-                        if InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route):
+                        if RouteChecks._llm_api_grant_reaches_pass_through(route=route, request=request):
                             if RouteChecks.is_auth_enforced_pass_through_route(
                                 route=route,
                                 method=RouteChecks.get_request_method(request=request),
@@ -641,6 +637,20 @@ class RouteChecks:
             if route == _llm_passthrough_route or route.startswith(_llm_passthrough_route + "/"):
                 return True
         return RouteChecks.is_builtin_eu_jev_decision_route(route=route)
+
+    @staticmethod
+    def _llm_api_grant_reaches_pass_through(route: str, request: Request | None) -> bool:
+        from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass_through_endpoints imports the auth stack
+            InitPassThroughEndpointHelpers,
+        )
+
+        from .auth_utils import request_dispatched_to_pass_through_endpoint  # noqa: PLC0415  # import cycle
+
+        if InitPassThroughEndpointHelpers.is_builtin_pass_through_route(route=route):
+            return True
+        return request_dispatched_to_pass_through_endpoint(
+            request
+        ) and InitPassThroughEndpointHelpers.is_registered_pass_through_route(route=route)
 
     @staticmethod
     def is_builtin_eu_jev_decision_route(route: str) -> bool:

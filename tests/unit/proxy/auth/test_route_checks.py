@@ -2,6 +2,7 @@ import os
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlencode
@@ -25,6 +26,7 @@ from litellm.proxy.auth.auth_checks_organization import user_is_org_admin
 from litellm.proxy.auth.login_utils import PASSWORD_RESET_ALLOWED_ROUTES
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import router as llm_passthrough_router
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 
 DAILY_ACTIVITY_ROUTE_PAIRS: Final[tuple[tuple[str, str], ...]] = (
     ("/user/daily/activity", "/user/daily/activity/aggregated"),
@@ -532,6 +534,18 @@ def _mock_request(method: str) -> Request:
     return request
 
 
+def _request_served_by(endpoint: object, route: str, method: str = "GET") -> Request:
+    return Request(scope={"type": "http", "method": method, "path": route, "headers": [], "endpoint": endpoint})
+
+
+def _served_by_configured_pass_through(route: str, method: str = "GET") -> Request:
+    return _request_served_by(SimpleNamespace(**{LITELLM_PASS_THROUGH_ENDPOINT_MARKER: True}), route, method)
+
+
+async def _built_in_handler() -> None:
+    return None
+
+
 @pytest.mark.parametrize(
     "route",
     [
@@ -750,6 +764,53 @@ def test_an_llm_api_key_can_call_the_built_in_eu_jev_decision_route(allowed_rout
     assert RouteChecks.is_virtual_key_allowed_to_call_route(
         route="/eu_jev/v1/systemone", valid_token=valid_token, request=_mock_request("POST")
     )
+
+
+_OPEN_ENTRIES_AT_BUILT_IN_PATHS: Final = {
+    "same-path:exact:/key/list:GET": {"endpoint_id": "same-path", "path": "/key/list", "type": "exact", "auth": False},
+    "under-placeholder:exact:/policy/info/qa-policy:GET": {
+        "endpoint_id": "under-placeholder",
+        "path": "/policy/info/qa-policy",
+        "type": "exact",
+        "auth": False,
+    },
+    "nested:subpath:/user:GET": {"endpoint_id": "nested", "path": "/user", "type": "subpath", "auth": False},
+}
+
+
+@pytest.mark.parametrize("route", ["/key/list", "/policy/info/qa-policy", "/user/info"])
+def test_an_open_pass_through_entry_reaches_an_llm_api_key_only_on_requests_it_serves(route: str) -> None:
+    valid_token: Final = UserAPIKeyAuth(user_id="test_user", allowed_routes=["llm_api_routes"])
+
+    with (
+        patch(
+            "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
+            _OPEN_ENTRIES_AT_BUILT_IN_PATHS,
+        ),
+        patch("litellm.proxy.utils.get_server_root_path", return_value="/"),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            RouteChecks.is_virtual_key_allowed_to_call_route(
+                route=route, valid_token=valid_token, request=_request_served_by(_built_in_handler, route)
+            )
+        served_by_pass_through: Final = RouteChecks.is_virtual_key_allowed_to_call_route(
+            route=route, valid_token=valid_token, request=_served_by_configured_pass_through(route)
+        )
+
+    assert exc_info.value.status_code == 403
+    assert served_by_pass_through is True
+
+
+def test_an_llm_api_key_keeps_a_built_in_provider_pass_through_under_the_server_root_path() -> None:
+    valid_token: Final = UserAPIKeyAuth(user_id="test_user", allowed_routes=["llm_api_routes"])
+    route: Final = "/litellm/bedrock/model/invoke"
+
+    with patch("litellm.proxy.utils.get_server_root_path", return_value="/litellm"):
+        allowed: Final = RouteChecks.is_virtual_key_allowed_to_call_route(
+            route=route, valid_token=valid_token, request=_request_served_by(_built_in_handler, route, "POST")
+        )
+
+    assert allowed is True
 
 
 @pytest.mark.parametrize("route", ["/model/info", "/v1/model/info", "/model_group/info"])
@@ -1391,6 +1452,7 @@ def test_virtual_key_llm_api_routes_allows_registered_pass_through_endpoints():
             RouteChecks.is_virtual_key_allowed_to_call_route(
                 route="/azure-assistant",
                 valid_token=valid_token,
+                request=_served_by_configured_pass_through("/azure-assistant"),
             )
             is True
         )
@@ -1398,6 +1460,7 @@ def test_virtual_key_llm_api_routes_allows_registered_pass_through_endpoints():
             RouteChecks.is_virtual_key_allowed_to_call_route(
                 route="/custom-endpoint/openai/assistants",
                 valid_token=valid_token,
+                request=_served_by_configured_pass_through("/custom-endpoint/openai/assistants"),
             )
             is True
         )
@@ -1405,6 +1468,7 @@ def test_virtual_key_llm_api_routes_allows_registered_pass_through_endpoints():
             RouteChecks.is_virtual_key_allowed_to_call_route(
                 route="/custom-endpoint",
                 valid_token=valid_token,
+                request=_served_by_configured_pass_through("/custom-endpoint"),
             )
             is True
         )
@@ -1451,6 +1515,7 @@ def test_virtual_key_llm_api_routes_allows_non_auth_enforced_pass_through_endpoi
             RouteChecks.is_virtual_key_allowed_to_call_route(
                 route="/azure-assistant",
                 valid_token=valid_token,
+                request=_served_by_configured_pass_through("/azure-assistant"),
             )
             is True
         )
@@ -1458,6 +1523,7 @@ def test_virtual_key_llm_api_routes_allows_non_auth_enforced_pass_through_endpoi
             RouteChecks.is_virtual_key_allowed_to_call_route(
                 route="/custom-endpoint/openai/assistants",
                 valid_token=valid_token,
+                request=_served_by_configured_pass_through("/custom-endpoint/openai/assistants"),
             )
             is True
         )
@@ -1465,6 +1531,7 @@ def test_virtual_key_llm_api_routes_allows_non_auth_enforced_pass_through_endpoi
             RouteChecks.is_virtual_key_allowed_to_call_route(
                 route="/custom-endpoint",
                 valid_token=valid_token,
+                request=_served_by_configured_pass_through("/custom-endpoint"),
             )
             is True
         )
@@ -1541,8 +1608,7 @@ def test_virtual_key_llm_api_routes_uses_method_specific_auth_setting():
             allowed_routes=["llm_api_routes"],
         )
 
-        get_request = MagicMock(spec=Request)
-        get_request.method = "GET"
+        get_request = _served_by_configured_pass_through("/custom", method="GET")
         assert (
             RouteChecks.is_virtual_key_allowed_to_call_route(
                 route="/custom",
@@ -1552,8 +1618,7 @@ def test_virtual_key_llm_api_routes_uses_method_specific_auth_setting():
             is True
         )
 
-        post_request = MagicMock(spec=Request)
-        post_request.method = "POST"
+        post_request = _served_by_configured_pass_through("/custom", method="POST")
         with pytest.raises(HTTPException) as exc_info:
             RouteChecks.is_virtual_key_allowed_to_call_route(
                 route="/custom",
