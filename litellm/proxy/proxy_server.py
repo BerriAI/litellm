@@ -1260,7 +1260,6 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
 from litellm.types.proxy.management_endpoints.user_requests import (
     default_internal_user_params_error,
     internal_user_budget_duration_error,
-    refused_budget_keys,
 )
 from litellm.types.proxy.model_deprecation import (
     DEFAULT_DEPRECATION_WARN_DAYS,
@@ -9659,26 +9658,20 @@ class ProxyConfig:
             _apply_background_response_settings(self.litellm_settings.get("responses", {}))
         for key in LITELLM_SETTINGS_SAFE_DB_OVERRIDES:
             if key in db_values and (value := self.litellm_settings.get(key)) is not None:
-                setattr(litellm, key, self._usable_setting(key, value))
+                self._log_refused_db_default_user_params(key, value)
+                setattr(litellm, key, value)
 
-    def _usable_setting(self, key: str, value: object) -> object:
-        if key != "default_internal_user_params":
-            return value
+    def _log_refused_db_default_user_params(self, key: str, value: object) -> None:
+        if key != "default_internal_user_params" or value is None:
+            return
         budget_error: Final = default_internal_user_params_error(value)
         if budget_error is not None and budget_error != self._db_default_user_params_refusal_logged:
             verbose_proxy_logger.error(
-                "Leaving out the parts of the litellm_settings.default_internal_user_params saved in the DB that "
-                "/user/new refuses, until a valid value is saved with /config/update or the config file: %s",
+                "The litellm_settings.default_internal_user_params saved in the DB has a value /user/new refuses. It "
+                "still applies as it did before this check existed, so save a valid value with /config/update: %s",
                 budget_error,
             )
         self._db_default_user_params_refusal_logged = budget_error
-        if budget_error is None:
-            return value
-        stored: Final = _as_settings_mapping(value)
-        if not isinstance(value, Mapping):
-            return None
-        refused: Final = refused_budget_keys(stored)
-        return {name: item for name, item in stored.items() if name not in refused}
 
     def _should_load_db_object(self, object_type: str | SupportedDBObjectType) -> bool:
         return should_load_db_object(object_type=object_type)
@@ -10278,7 +10271,8 @@ class ProxyConfig:
             }
         )
         for key, value in applied.items():
-            setattr(litellm, key, self._usable_setting(key, value))
+            self._log_refused_db_default_user_params(key, value)
+            setattr(litellm, key, value)
 
     def _reload_router_settings(self, upload: _BucketConfigUpload, llm_router: Router) -> None:
         previous, current = self._reload_bucket_section("router_settings", upload)

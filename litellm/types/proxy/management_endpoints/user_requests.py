@@ -126,14 +126,6 @@ def default_internal_user_params_error(params: object) -> str | None:
     return None
 
 
-def refused_budget_keys(params: Mapping[str, object]) -> frozenset[str]:
-    return frozenset(
-        key
-        for key in DefaultInternalUserBudgets.model_fields
-        if default_internal_user_params_error({key: params.get(key)}) is not None
-    )
-
-
 def internal_user_budget_duration_error(value: object) -> str | None:
     if value is None:
         return None
