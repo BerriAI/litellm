@@ -18,7 +18,7 @@ BaseAWSLLM._sign_request after the request body is finalized.
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from types import MappingProxyType
-from typing import Final, cast  # noqa: TID251  # map_openai_params returns the filtered params as a bare dict
+from typing import Final, Literal, cast  # noqa: TID251  # map_openai_params returns the filtered params as a bare dict
 
 import httpx
 from pydantic import TypeAdapter
@@ -97,6 +97,9 @@ class BedrockMantleResponsesAPIConfig(BedrockMantleAuthMixin, OpenAIResponsesAPI
     @property
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.BEDROCK_MANTLE
+
+    def retrieve_include_query_param(self) -> Literal["include", "include[]"]:
+        return "include"
 
     def starts_background_runs(self, model: str, api_base: str | None) -> bool:
         return True

@@ -821,12 +821,23 @@ class TestStoredResponseLifecycle:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("is_async", [False, True])
-    async def test_sigv4_signature_covers_the_retrieval_query_string(self, is_async: bool):
-        request: Final = await self._dispatched_request(
-            "get_responses", is_async, api_key=None, extra_query={"include": "reasoning.encrypted_content"}
-        )
+    @pytest.mark.parametrize(
+        ("extra_query", "expected_query"),
+        [
+            ({"include": "reasoning.encrypted_content"}, "include=reasoning.encrypted_content"),
+            ({"include[]": "reasoning.encrypted_content"}, "include=reasoning.encrypted_content"),
+            (
+                {"include[]": ["message.output_text.logprobs"], "include": "reasoning.encrypted_content"},
+                "include=reasoning.encrypted_content&include=message.output_text.logprobs",
+            ),
+        ],
+    )
+    async def test_sigv4_signature_covers_the_plain_include_bedrock_reads(
+        self, is_async: bool, extra_query: dict[str, object], expected_query: str
+    ):
+        request: Final = await self._dispatched_request("get_responses", is_async, api_key=None, extra_query=extra_query)
 
-        assert str(request.url) == f"{_STORED_RESPONSE_URL}?include%5B%5D=reasoning.encrypted_content"
+        assert str(request.url) == f"{_STORED_RESPONSE_URL}?{expected_query}"
         assert request.headers["authorization"].endswith(f"Signature={_sigv4_signature_of(request)}")
 
     @pytest.mark.asyncio

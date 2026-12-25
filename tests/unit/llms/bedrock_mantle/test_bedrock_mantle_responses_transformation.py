@@ -2161,7 +2161,9 @@ class TestStoredResponseLifecycle:
             monkeypatch.delenv(name, raising=False)
 
     @staticmethod
-    async def _dispatched_request(operation: str, model: str, is_async: bool, api_key: str | None) -> httpx.Request:
+    async def _dispatched_request(
+        operation: str, model: str, is_async: bool, api_key: str | None, **operation_kwargs: object
+    ) -> httpx.Request:
         seen: Final[list[httpx.Request]] = []
 
         def reply(request: httpx.Request) -> httpx.Response:
@@ -2181,6 +2183,7 @@ class TestStoredResponseLifecycle:
             "aws_access_key_id": _STORED_RESPONSE_CREDENTIALS.access_key,
             "aws_secret_access_key": _STORED_RESPONSE_CREDENTIALS.secret_key,
             "api_key": api_key,
+            **operation_kwargs,
         }
         if is_async:
             await getattr(litellm, f"a{operation}")(
@@ -2204,6 +2207,26 @@ class TestStoredResponseLifecycle:
             method,
             f"{responses_url}/{_STORED_RESPONSE_ID}{suffix}",
             body,
+        )
+        assert request.headers["authorization"].endswith(f"Signature={_stored_response_sigv4_signature_of(request)}")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("is_async", [False, True])
+    @pytest.mark.parametrize(("model", "responses_url"), _STORED_RESPONSE_MODEL_ROUTES)
+    async def test_a_bracketed_include_reaches_mantle_as_the_signed_plain_include_it_reads(
+        self, model: str, responses_url: str, is_async: bool
+    ):
+        request: Final = await self._dispatched_request(
+            "get_responses",
+            model,
+            is_async,
+            api_key=None,
+            extra_query={"include[]": ["message.output_text.logprobs", "reasoning.encrypted_content"]},
+        )
+
+        assert str(request.url) == (
+            f"{responses_url}/{_STORED_RESPONSE_ID}"
+            "?include=message.output_text.logprobs&include=reasoning.encrypted_content"
         )
         assert request.headers["authorization"].endswith(f"Signature={_stored_response_sigv4_signature_of(request)}")
 

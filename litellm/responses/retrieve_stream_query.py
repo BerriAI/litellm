@@ -86,10 +86,10 @@ def without_retrieve_stream_defaults(
 
 
 def retrieve_include_query(
-    extra_query: Mapping[str, object], drop_malformed: bool
+    extra_query: Mapping[str, object], include_param: Literal["include", "include[]"], drop_malformed: bool
 ) -> Mapping[str, object] | InvalidInputItemsQuery:
     include: Final = parsed_include(extra_query.get("include"), extra_query.get("include[]"), (), drop_malformed)
     if isinstance(include, InvalidInputItemsQuery):
         return include
     obfuscation: Final = {key: value for key, value in extra_query.items() if key == "include_obfuscation"}
-    return {"include[]": include, **obfuscation} if include else obfuscation
+    return {include_param: include, **obfuscation} if include else obfuscation

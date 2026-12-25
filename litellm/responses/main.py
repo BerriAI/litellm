@@ -2802,7 +2802,9 @@ def get_responses(
             custom_llm_provider=custom_llm_provider,
             drop_params=litellm_params.drop_params,
         )
-        include_query: Final = retrieve_include_query(extra_query or {}, drop_malformed)
+        include_query: Final = retrieve_include_query(
+            extra_query or {}, responses_api_provider_config.retrieve_include_query_param(), drop_malformed
+        )
         if isinstance(include_query, InvalidInputItemsQuery):
             _raise_invalid_input_items_query(include_query, custom_llm_provider)
         litellm_metadata: Final = _STR_DICT.validate_python(kwargs.get("litellm_metadata") or {})
