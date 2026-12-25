@@ -1093,12 +1093,12 @@ async def test_startup_warns_once_about_a_db_model_storing_the_cost_map_cache_re
     copied_price_warnings: Final = tuple(
         message
         for message in (record.getMessage() for record in caplog.records)
-        if '{"litellm_params": {"cache_read_input_token_cost": null}}' in message
+        if message.startswith("[copied cache read price] ")
     )
-    assert len(copied_price_warnings) == 1
-    assert copied_price_warnings[0].count("(id db-copied-cache-read)") == 1
-    assert "'copied-in-db' (id db-copied-cache-read)" in copied_price_warnings[0]
-    assert "config-copied-cache-read" not in copied_price_warnings[0]
+    assert sum('{"litellm_params": {"cache_read_input_token_cost": null}}' in m for m in copied_price_warnings) == 1
+    assert sum("(id db-copied-cache-read)" in message for message in copied_price_warnings) == 1
+    assert any("'copied-in-db' (id db-copied-cache-read)" in message for message in copied_price_warnings)
+    assert not any("config-copied-cache-read" in message for message in copied_price_warnings)
 
 
 @contextlib.asynccontextmanager

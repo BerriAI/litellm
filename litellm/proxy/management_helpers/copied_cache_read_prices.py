@@ -22,6 +22,7 @@ _TIERS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
 _TIER_RANGE: Final = TypeAdapter(tuple[object, ...])
 
 CLEAR_COPIED_CACHE_READ_PRICE_BODY: Final = '{"litellm_params": {"cache_read_input_token_cost": null}}'
+COPIED_CACHE_READ_PRICE_LOG_PREFIX: Final = "[copied cache read price]"
 
 CopySource: TypeAlias = Literal["cost_map", "earlier_cost_map"]
 RateKind: TypeAlias = Literal["short_prompt", "long_context", "tier"]
@@ -289,16 +290,13 @@ def warn_on_copied_cache_read_prices(
     flagged: Final = copied_cache_read_prices(deployments, catalog_row, billed_prices)
     if not flagged:
         return flagged
-    verbose_proxy_logger.warning(
-        "\n".join(
-            (
-                f"Found {len(flagged)} DB model(s) whose cache read price may be a copy of a cost map price that "
-                "Admin UI model edit pages before v1.116.0 saved when an admin edited the model's Input Cost, and "
-                "clearing it changes what the model bills.",
-                *(_describe(copied) for copied in flagged),
-                "If nobody set a listed price on purpose, clear it with PATCH /model/<id>/update and the body "
-                f"{CLEAR_COPIED_CACHE_READ_PRICE_BODY}, sent with the master key or a proxy admin key.",
-            )
-        )
-    )
+    for line in (
+        f"Found {len(flagged)} DB model(s) whose cache read price may be a copy of a cost map price that Admin UI "
+        "model edit pages before v1.116.0 saved when an admin edited the model's Input Cost, and clearing it changes "
+        "what the model bills. Each model is logged on its own line below.",
+        *(_describe(copied) for copied in flagged),
+        "If nobody set a listed price on purpose, clear it with PATCH /model/<id>/update and the body "
+        f"{CLEAR_COPIED_CACHE_READ_PRICE_BODY}, sent with the master key or a proxy admin key.",
+    ):
+        verbose_proxy_logger.warning(f"{COPIED_CACHE_READ_PRICE_LOG_PREFIX} {line}")
     return flagged

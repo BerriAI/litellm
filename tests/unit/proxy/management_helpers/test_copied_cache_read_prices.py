@@ -11,12 +11,14 @@ import pytest
 from pydantic import TypeAdapter
 
 import litellm
+from litellm.constants import MAX_STRING_LENGTH_STDOUT_LOG
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.proxy.management_endpoints.model_management_endpoints import update_db_model
 from litellm.proxy.management_helpers.copied_cache_read_price_history import LISTED_SHORT_PROMPT_CACHE_READ_PRICES
 from litellm.proxy.management_helpers.copied_cache_read_prices import (
     CLEAR_COPIED_CACHE_READ_PRICE_BODY,
+    COPIED_CACHE_READ_PRICE_LOG_PREFIX,
     CacheReadRate,
     CatalogRow,
     CopiedCacheReadPrice,
@@ -406,8 +408,10 @@ def test_the_warning_puts_each_copy_on_its_own_line_with_its_billing_and_ends_wi
 
     warnings: Final = _copied_price_warnings(caplog)
     assert len(named) == 4
-    assert len(warnings) == 1
-    header, already_short, stale_long, stale_flat, mixed, closing = warnings[0].split("\n")
+    assert all(warning.startswith(f"{COPIED_CACHE_READ_PRICE_LOG_PREFIX} ") for warning in warnings)
+    header, already_short, stale_long, stale_flat, mixed, closing = (
+        warning.removeprefix(f"{COPIED_CACHE_READ_PRICE_LOG_PREFIX} ") for warning in warnings
+    )
     assert header.startswith("Found 4 DB model(s)")
     assert "when an admin edited the model's Input Cost" in header
     assert "input price" not in header
@@ -435,6 +439,28 @@ def test_the_warning_puts_each_copy_on_its_own_line_with_its_billing_and_ends_wi
         f"already bill at this stored price instead of the cost map's {LONG_CONTEXT_FIELD}={LONG_PROMPT_RATE}" in mixed
     )
     assert f"PATCH /model/<id>/update and the body {CLEAR_COPIED_CACHE_READ_PRICE_BODY}" in closing
+
+
+def test_every_named_model_gets_its_own_record_under_the_stdout_log_limit(caplog: pytest.LogCaptureFixture) -> None:
+    deployments: Final = tuple(
+        _deployment(
+            "openai/acme-long-context",
+            SHORT_PROMPT_RATE,
+            model_name=f"acme-team-model-with-a-long-public-name-{index:02d}",
+            model_info={"id": f"dep-copied-{index:02d}"},
+        )
+        for index in range(20)
+    )
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        named: Final = warn_on_copied_cache_read_prices(deployments, _fixture_row, _billed_without_cost_map_cache_rates)
+
+    warnings: Final = _copied_price_warnings(caplog)
+    assert len(named) == len(deployments)
+    assert all(
+        sum(f"(id {deployment.model_info.id})" in warning for warning in warnings) == 1 for deployment in deployments
+    )
+    assert max(len(warning) for warning in warnings) < MAX_STRING_LENGTH_STDOUT_LOG
+    assert sum(len(warning) for warning in warnings) > MAX_STRING_LENGTH_STDOUT_LOG
 
 
 def test_nothing_is_logged_when_no_deployment_stores_a_copy(caplog: pytest.LogCaptureFixture) -> None:
