@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::watch,
     task::JoinHandle,
@@ -17,6 +17,7 @@ pub struct TcpProxy {
     port: u16,
     cuts: Arc<watch::Sender<u64>>,
     mutes: Arc<watch::Sender<u64>>,
+    closes: Arc<watch::Sender<u64>>,
     silent: Arc<AtomicBool>,
     accepting: JoinHandle<()>,
 }
@@ -27,6 +28,7 @@ impl TcpProxy {
         let port = listener.local_addr().map_err(Error::Port)?.port();
         let cuts = Arc::new(watch::Sender::new(0));
         let mutes = Arc::new(watch::Sender::new(0));
+        let closes = Arc::new(watch::Sender::new(0));
         let silent = Arc::new(AtomicBool::new(false));
         let accepting = litellm_call_scope::spawn_detached(accept(
             listener,
@@ -34,6 +36,7 @@ impl TcpProxy {
             cuts.clone(),
             Faults {
                 mutes: mutes.clone(),
+                closes: closes.clone(),
                 silent: silent.clone(),
             },
         ));
@@ -41,6 +44,7 @@ impl TcpProxy {
             port,
             cuts,
             mutes,
+            closes,
             silent,
             accepting,
         })
@@ -69,10 +73,17 @@ impl TcpProxy {
         self.silent.store(true, Ordering::SeqCst);
         self.drop_replies_on_open_connections();
     }
+
+    /// Closes every connection open now once Redis answers its next command, dropping that answer,
+    /// so Redis runs the command and the client sees the connection drop instead of a reply.
+    pub fn close_open_connections_after_their_next_reply(&self) {
+        self.closes.send_modify(|close| *close += 1);
+    }
 }
 
 struct Faults {
     mutes: Arc<watch::Sender<u64>>,
+    closes: Arc<watch::Sender<u64>>,
     silent: Arc<AtomicBool>,
 }
 
@@ -93,18 +104,30 @@ async fn accept(
             client,
             upstream,
             cuts.subscribe(),
-            faults.mutes.subscribe(),
-            faults.silent.load(Ordering::SeqCst),
+            Subscribed {
+                mute: faults.mutes.subscribe(),
+                close: faults.closes.subscribe(),
+                silent: faults.silent.load(Ordering::SeqCst),
+            },
         ));
     }
+}
+
+struct Subscribed {
+    mute: watch::Receiver<u64>,
+    close: watch::Receiver<u64>,
+    silent: bool,
 }
 
 async fn forward(
     client: TcpStream,
     upstream: u16,
     mut cut: watch::Receiver<u64>,
-    mut mute: watch::Receiver<u64>,
-    silent: bool,
+    Subscribed {
+        mut mute,
+        mut close,
+        silent,
+    }: Subscribed,
 ) {
     let Ok(server) = TcpStream::connect((HOST, upstream)).await else {
         return;
@@ -126,6 +149,10 @@ async fn forward(
             }
             Ok(()) = mute.changed() => {
                 let _ = tokio::io::copy(&mut server_reads, &mut tokio::io::sink()).await;
+            }
+            Ok(()) = close.changed() => {
+                let _ = server_reads.read(&mut [0; 4096]).await;
+                let _ = client_writes.shutdown().await;
             }
         }
     };

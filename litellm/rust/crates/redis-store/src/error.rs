@@ -13,6 +13,14 @@ pub enum Error {
 }
 
 impl Error {
+    pub fn may_have_applied(&self) -> bool {
+        match self {
+            Self::Redis(error) => error.may_have_applied(),
+            Self::Decode(_) => true,
+            Self::Memory(_) | Self::Encode(_) => false,
+        }
+    }
+
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Redis(error) => error.into(),
@@ -43,12 +51,6 @@ pub enum ErrorKind {
     Memory,
 }
 
-impl ErrorKind {
-    pub fn may_have_applied(self) -> bool {
-        matches!(self, Self::Timeout | Self::Decode)
-    }
-}
-
 impl From<&Error> for ErrorKind {
     fn from(error: &Error) -> Self {
         error.kind()
@@ -65,27 +67,5 @@ impl From<&litellm_redis_client::Error> for ErrorKind {
             Error::Server(_) => Self::Rejected,
             Error::Decode(_) => Self::Decode,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::ErrorKind;
-
-    #[rstest]
-    #[case::timed_out_after_sending(ErrorKind::Timeout, true)]
-    #[case::ran_but_replied_unreadably(ErrorKind::Decode, true)]
-    #[case::never_sent_past_the_breaker(ErrorKind::BreakerOpen, false)]
-    #[case::refused_or_dropped_connection(ErrorKind::Transport, false)]
-    #[case::rejected_by_redis(ErrorKind::Rejected, false)]
-    #[case::never_encoded(ErrorKind::Encode, false)]
-    #[case::memory_only(ErrorKind::Memory, false)]
-    fn only_a_command_redis_may_have_run_counts_as_possibly_applied(
-        #[case] kind: ErrorKind,
-        #[case] may_have_applied: bool,
-    ) {
-        assert_eq!(kind.may_have_applied(), may_have_applied);
     }
 }

@@ -1111,6 +1111,7 @@ async fn a_slot_group_whose_script_fails_does_not_charge_the_groups_before_it_ag
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     UnansweredAfterRunning,
+    ClosedAfterRunning,
     NeverArrived,
     RetryUnansweredToo,
 }
@@ -1165,6 +1166,7 @@ impl FaultyRedis {
             .unwrap();
         match fault {
             Fault::UnansweredAfterRunning => self.proxy.drop_replies_on_open_connections(),
+            Fault::ClosedAfterRunning => self.proxy.close_open_connections_after_their_next_reply(),
             Fault::NeverArrived => self.proxy.blackhole_open_connections(),
             Fault::RetryUnansweredToo => self.proxy.drop_every_reply(),
         }
@@ -1184,6 +1186,7 @@ fn without_a_request() -> Ctx<'static> {
 
 #[rstest]
 #[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::redis_ran_it_and_the_connection_closed(Fault::ClosedAfterRunning, None)]
 #[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
 #[case::the_retry_got_no_reply_either(Fault::RetryUnansweredToo, Some(100.0))]
 #[tokio::test]
@@ -1209,6 +1212,7 @@ async fn a_token_script_that_times_out_is_counted_once(
 
 #[rstest]
 #[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::redis_ran_it_and_the_connection_closed(Fault::ClosedAfterRunning, None)]
 #[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
 #[case::the_retry_got_no_reply_either(Fault::RetryUnansweredToo, Some(50.0))]
 #[tokio::test]

@@ -836,6 +836,7 @@ async fn a_cross_slot_token_script_on_the_post_call_batch_falls_back_to_plain_in
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     UnansweredAfterRunning,
+    ClosedAfterRunning,
     NeverArrived,
     RetryUnansweredToo,
 }
@@ -896,6 +897,7 @@ impl FaultyRedis {
             .unwrap();
         match fault {
             Fault::UnansweredAfterRunning => self.proxy.drop_replies_on_open_connections(),
+            Fault::ClosedAfterRunning => self.proxy.close_open_connections_after_their_next_reply(),
             Fault::NeverArrived => self.proxy.blackhole_open_connections(),
             Fault::RetryUnansweredToo => self.proxy.drop_every_reply(),
         }
@@ -904,6 +906,7 @@ impl FaultyRedis {
 
 #[rstest]
 #[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::redis_ran_it_and_the_connection_closed(Fault::ClosedAfterRunning, None)]
 #[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
 #[case::the_retry_got_no_reply_either(
     Fault::RetryUnansweredToo,
@@ -946,6 +949,7 @@ async fn a_post_call_token_script_that_times_out_is_counted_once(
 
 #[rstest]
 #[case::redis_ran_it_and_the_reply_was_lost(Fault::UnansweredAfterRunning, None)]
+#[case::redis_ran_it_and_the_connection_closed(Fault::ClosedAfterRunning, None)]
 #[case::the_send_never_reached_redis(Fault::NeverArrived, None)]
 #[case::the_retry_got_no_reply_either(
     Fault::RetryUnansweredToo,

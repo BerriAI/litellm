@@ -447,7 +447,7 @@ async fn settle<T>(first: Result<T, Error>, retry: impl FnOnce() -> Option<Pendi
         Ok(_) => return Settled::Applied,
         Err(error) => error,
     };
-    if !error.kind().may_have_applied() {
+    if !error.may_have_applied() {
         return Settled::NotApplied(error);
     }
     let Some(retried) = retry() else {
