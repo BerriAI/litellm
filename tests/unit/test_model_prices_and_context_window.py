@@ -16,6 +16,7 @@ import litellm
 from litellm.cost.entry import completion_cost
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
+from litellm.litellm_core_utils.health_check_helpers import wildcard_health_check_models
 from litellm.litellm_core_utils.reasoning_effort_capability import resolve_supported_reasoning_efforts
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.bedrock.common_utils import BedrockModelInfo
@@ -876,6 +877,56 @@ def test_abliteration_large_retires_into_a_live_abliteration_successor(path: Pat
     successor: Final = _ShutdownRow.model_validate(prices[retired.successor_model])
     assert successor.litellm_provider == "abliteration"
     assert successor.deprecation_date is None or successor.deprecation_date > retired.deprecation_date
+
+
+# https://docs.oracle.com/en-us/iaas/Content/generative-ai/deprecating-on-demand.htm, read 2026-12-25, retires these
+# grok models for on-demand use on 2026-08-15 and names xAI Grok 4.3 as the replacement of each
+OCI_GROK_ON_DEMAND_RETIREMENTS: Final = (
+    "oci/xai.grok-3",
+    "oci/xai.grok-3-fast",
+    "oci/xai.grok-3-mini",
+    "oci/xai.grok-3-mini-fast",
+    "oci/xai.grok-4",
+    "oci/xai.grok-4-fast",
+    "oci/xai.grok-4.1-fast",
+    "oci/xai.grok-code-fast-1",
+)
+
+
+@pytest.mark.parametrize("path", (PRICES_PATH, BACKUP_PRICES_PATH), ids=("main", "backup"))
+@pytest.mark.parametrize("model", OCI_GROK_ON_DEMAND_RETIREMENTS)
+def test_oci_grok_rows_oracle_retired_retire_into_a_live_oci_row(path: Path, model: str) -> None:
+    prices: Final[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue]).validate_json(path.read_bytes())
+    retired: Final = _ShutdownRow.model_validate(prices[model])
+    assert retired.deprecation_date == "2026-08-15"
+    assert retired.successor_model is not None
+    successor: Final = _ShutdownRow.model_validate(prices[retired.successor_model])
+    assert successor.litellm_provider == "oci"
+    assert successor.deprecation_date is None
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_oci_grok_wildcard_health_check_probes_a_model_oracle_still_serves_first() -> None:
+    probes: Final = wildcard_health_check_models(wildcard="oci/xai.grok-*", custom_llm_provider="oci")
+    assert probes[0] not in OCI_GROK_ON_DEMAND_RETIREMENTS
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("version", ("4.3", "4.6", "4.7"))
+@pytest.mark.parametrize("prompt_tokens", (10_000, 250_000), ids=("short_context", "long_context"))
+def test_oci_grok_rows_bill_like_their_xai_twins(version: str, prompt_tokens: int) -> None:
+    # Oracle's price list (https://apexapps.oracle.com/pls/apex/cetools/api/v1/products/?currencyCode=USD, parts
+    # B112080 to B112085, B112086 to B112592 and B113303 to B113308, read 2026-12-25) prices these at xAI's own
+    # standard rates, cached input and the 200K long context tier included
+    usage: Final = Usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=2_000,
+        total_tokens=prompt_tokens + 2_000,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=4_000),
+    )
+    oci_cost: Final = generic_cost_per_token(model=f"xai.grok-{version}", usage=usage, custom_llm_provider="oci")
+    xai_cost: Final = generic_cost_per_token(model=f"grok-{version}", usage=usage, custom_llm_provider="xai")
+    assert oci_cost == pytest.approx(xai_cost)
 
 
 @pytest.mark.parametrize("model", ("pplx-decider", "pplx-decider-flash"))
