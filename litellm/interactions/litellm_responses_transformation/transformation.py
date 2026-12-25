@@ -64,7 +64,7 @@ class LiteLLMResponsesInteractionsConfig:
         input: InteractionInput | None,
         optional_params: InteractionsAPIOptionalRequestParams,
         **kwargs: object,
-    ) -> dict[str, object]:
+    ) -> dict[str, object] | BadRequestError:
         """
         Transform an Interactions API request to a Responses API request.
 
@@ -89,7 +89,7 @@ class LiteLLMResponsesInteractionsConfig:
             malformed_bridge_fields({"instructions": system_instruction})
         )
         if unusable and not drops_unsupported_params(kwargs.get("drop_params")):
-            raise _invalid_system_instruction(system_instruction, model)
+            return _invalid_system_instruction(system_instruction, model)
         if system_instruction and not unusable:
             responses_request["instructions"] = system_instruction
 

@@ -15,6 +15,7 @@ import respx
 from pydantic import ValidationError
 
 import litellm
+from litellm.interactions.litellm_responses_transformation.handler import LiteLLMResponsesInteractionsHandler
 from litellm.interactions.litellm_responses_transformation.streaming_iterator import (
     LiteLLMResponsesInteractionsStreamingIterator,
 )
@@ -303,7 +304,7 @@ async def test_streamed_interaction_priced_per_second_reports_no_cost_before_it_
 )
 def test_an_unusable_system_instruction_answers_400_naming_it(system_instruction: object) -> None:
     with pytest.raises(litellm.BadRequestError) as refused:
-        LiteLLMResponsesInteractionsConfig.transform_interactions_request_to_responses_request(
+        LiteLLMResponsesInteractionsHandler().interactions_api_handler(
             model="anthropic/claude-haiku-5-5", input="hi", optional_params={"system_instruction": system_instruction}
         )
 
