@@ -3468,14 +3468,32 @@ class TestResponsesWSFirstFrameModelAuth:
         assert first_turn == "response.completed"
         assert sent_models.count("claude-sonnet-5-6") == 1
 
-    def test_managed_websocket_turns_are_answered_when_model_alias_map_holds_a_non_string_target(
+    def test_managed_websocket_keeps_serving_after_a_turn_names_a_model_alias_map_entry_with_a_non_string_target(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(litellm, "model_alias_map", {"bad-target": ["managed-group"]})
-
-        _assert_managed_socket_answers_turns(
-            monkeypatch, UserAPIKeyAuth(api_key="hashed-fixture-key"), ("managed-group", "managed-group"), False
+        _serve_managed_fallback(
+            monkeypatch,
+            UserAPIKeyAuth(api_key="hashed-fixture-key"),
+            ("managed-group", "anthropic/claude-sonnet-5-6"),
+            ("managed-backup", "anthropic/claude-haiku-5-5"),
         )
+
+        with respx.mock(assert_all_called=False) as transport:
+            transport.post(_PRIMARY_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            transport.post(_BACKUP_BASE + "/v1/messages").mock(side_effect=_anthropic_turn)
+            with TestClient(app).websocket_connect("/v1/responses") as websocket:
+                first: Final = _turn_ending(websocket, "managed-group", "one")
+                websocket.send_json({"type": "response.create", "model": "bad-target", "input": "two"})
+                broken_name_frame: Final = next(
+                    frame for frame in iter(websocket.receive_json, None) if frame["type"] in _TURN_ENDINGS
+                )
+                assert (broken_name_frame["type"], broken_name_frame["status"]) == ("error", 400)
+                last: Final = _turn_ending(websocket, "managed-group", "three")
+            sent_models: Final = [json.loads(call.request.content)["model"] for call in transport.calls]
+
+        assert (first, last) == ("response.completed", "response.completed")
+        assert sent_models == ["claude-sonnet-5-6", "claude-sonnet-5-6"]
 
     @pytest.mark.parametrize(
         ("caller", "path", "turn_models", "socket_model"),
