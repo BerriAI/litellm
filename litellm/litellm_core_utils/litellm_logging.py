@@ -880,9 +880,9 @@ _HOST_AND_PORT: Final = re.compile(r"(?:\[[^\]]*\]|[^:\[\]]*)(?::\d*)?")
 
 
 def mask_url_userinfo(url: str) -> str:
-    scheme, separator, rest = url.partition("://")
-    if not separator:
+    if "://" not in url:
         return url
+    scheme, _, rest = url.partition("://")
     authority: Final = re.split(r"[/?#]", rest, maxsplit=1)[0]
     searched: Final = authority if "@" in authority or _HOST_AND_PORT.fullmatch(authority) else rest
     userinfo_end: Final = searched.rfind("@")
