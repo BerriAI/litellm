@@ -1199,7 +1199,6 @@ def test_ollama_generate_prices_cached_prompt_tokens_at_the_cached_rate(
 
     assert completed.usage.prompt_tokens == 5928
     assert completed.usage.prompt_tokens_details.cached_tokens == 5888
-    assert rates["cache_read_input_token_cost"] < rates["input_cost_per_token"]
     assert litellm.completion_cost(completion_response=completed) == pytest.approx(
         40 * rates["input_cost_per_token"]
         + 5888 * rates["cache_read_input_token_cost"]

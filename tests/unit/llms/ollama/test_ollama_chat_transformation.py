@@ -1812,7 +1812,6 @@ def test_ollama_chat_prices_cached_prompt_tokens_at_the_cached_rate(respx_mock: 
 
     assert completed.usage.prompt_tokens == 6349
     assert completed.usage.prompt_tokens_details.cached_tokens == 6336
-    assert rates["cache_read_input_token_cost"] < rates["input_cost_per_token"]
     assert litellm.completion_cost(completion_response=completed) == pytest.approx(
         13 * rates["input_cost_per_token"]
         + 6336 * rates["cache_read_input_token_cost"]

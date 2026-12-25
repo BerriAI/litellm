@@ -49,15 +49,18 @@ def cached_prompt_tokens_details(cached_tokens: object) -> PromptTokensDetailsWr
 def done_chunk_usage(
     chunk: Mapping[str, object], prompt_tokens: int, completion_tokens: int
 ) -> ChatCompletionUsageBlock:
-    usage: Final = ChatCompletionUsageBlock(
+    details: Final = cached_prompt_tokens_details(chunk.get("prompt_eval_cached_count"))
+    total_tokens: Final = prompt_tokens + completion_tokens
+    if details is None:
+        return ChatCompletionUsageBlock(
+            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=total_tokens
+        )
+    return ChatCompletionUsageBlock(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
-        total_tokens=prompt_tokens + completion_tokens,
+        total_tokens=total_tokens,
+        prompt_tokens_details={"cached_tokens": details.cached_tokens},
     )
-    details: Final = cached_prompt_tokens_details(chunk.get("prompt_eval_cached_count"))
-    if details is not None:
-        usage["prompt_tokens_details"] = {"cached_tokens": details.cached_tokens}
-    return usage
 
 
 def _unknown_model_info(model: str) -> Mapping[str, object]:
