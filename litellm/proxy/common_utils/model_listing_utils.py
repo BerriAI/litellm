@@ -122,14 +122,19 @@ def claude_code_view_ids(
     Claude Code's view for Claude Code"""
     if not is_claude_code_client(headers):
         return anthropic_names
-    return MappingProxyType(
-        {
-            row["id"]: _rust.claude_code_listed_id(
-                anthropic_names.get(row["id"], row["id"]), row.get("max_input_tokens"), routing_names
-            )
-            for row in rows
-        }
+    return MappingProxyType({row["id"]: _claude_code_listed_id(row, routing_names, anthropic_names) for row in rows})
+
+
+def _claude_code_listed_id(
+    row: ModelInfoResponse, routing_names: Container[str], anthropic_names: Mapping[str, str]
+) -> str:
+    name: Final = anthropic_names.get(row["id"])
+    if name is None:
+        return _rust.claude_code_listed_id(row["id"], row.get("max_input_tokens"), routing_names)
+    owners: Final = (
+        _AnthropicNameOwners(routing_names) if isinstance(routing_names, ClaudeCodeRoutingNames) else routing_names
     )
+    return _rust.claude_code_listed_id(name, row.get("max_input_tokens"), owners)
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,6 +287,8 @@ class ClaudeCodeRoutingNames:
     def listed_anthropic_names(self, entries: Sequence[tuple[str, str]]) -> Mapping[str, str]:
         """Response id -> the `anthropic_model_name` the Anthropic-shaped listing shows the row under,
         for the rows a request naming it reaches"""
+        if self.llm_router is None or not _anthropic_names(self.llm_router, self.llm_router.registry().version):
+            return _NO_ALIASES
         named: Final = ((response_id, self._configured_anthropic_name(lookup_id)) for response_id, lookup_id in entries)
         return MappingProxyType(
             {

@@ -334,9 +334,9 @@ def test_a_wildcard_route_that_matches_an_anthropic_name_does_not_take_it(patter
     view = claude_code_view_ids((_row(SONNET_EU),), CLAUDE_CODE, names, anthropic_names)
 
     assert dict(anthropic_names) == {SONNET_EU: "claude-sonnet-5-6-eu"}
+    assert view[SONNET_EU] == "claude-sonnet-5-6-eu[1m]"
     assert claude_code_requested_group("claude-sonnet-5-6-eu", router, None) == SONNET_EU
     assert claude_code_requested_group(view[SONNET_EU], router, None) == SONNET_EU
-    assert claude_code_requested_group("claude-sonnet-5-6-eu[1m]", router, None) == SONNET_EU
 
 
 def test_a_wildcard_route_does_not_take_the_claude_code_spelling_of_a_non_claude_anthropic_name():
