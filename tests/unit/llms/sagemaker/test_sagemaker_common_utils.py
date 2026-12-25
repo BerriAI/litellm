@@ -651,7 +651,8 @@ async def test_lmi_failed_generation_raises_after_the_chunks_before_it(
 
 _ECHOED_SECRETS: Final = (
     "fetch https://f.example/d?api_key='SECRETVALUE1'&x-api-key=SECRETVALUE2 with key=\"SECRETVALUE3\","
-    r" api_key=\\\"SECRETVALUE4\\\" and api_key='SECRETVALUE5 in us-east-1"
+    r" api_key=\\\"SECRETVALUE4\\\", api_key=\"ab'SECRETVALUE6\", api_key%3DSECRETVALUE7"
+    " and api_key='SECRETVALUE5 in us-east-1"
 )
 
 
@@ -1007,7 +1008,7 @@ def test_a_model_message_masks_key_values_in_escaped_or_unclosed_quotes_and_keep
             "Message": "Received client error (422) from primary",
             "OriginalStatusCode": 422,
             "OriginalMessage": r'{"error":"grammar is not valid: \"api_key=\\\"SECRETVALUE1\\\" or api_key='
-            "'SECRETVALUE2 in us-east-1\"}",
+            "'SECRETVALUE2, api_key=\\\"ab'SECRETVALUE3\\\" or api_key%3DSECRETVALUE4 in us-east-1\"}",
         },
     )
     status, message = client_error_details(wrap(error))

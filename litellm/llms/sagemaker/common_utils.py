@@ -257,8 +257,9 @@ def _container_status(original_status_code: int | None) -> int:
 _INFERENCE_COMPONENT_WITHOUT_CAPACITY: Final = "Inference Component has no capacity to process this request"
 _REDACTED_VALUE: Final = "[REDACTED_API_KEY]"
 _NAMED_KEY_VALUE: Final = re.compile(
-    rf"""(?<=key=)(?!{re.escape(_REDACTED_VALUE)})"""
-    + r"""(?:(?P<quote>\\*["'])(?!\[REDACTED)[^"'\\]*(?P=quote)|(?P<open>\\*["'])?(?!\[REDACTED)[^&,\s"'\\<>]+)""",
+    rf"""(?:(?<=key=)|(?<=key%3D))(?!{re.escape(_REDACTED_VALUE)})"""
+    + r"""(?:(?P<quote>\\*["'])(?!\[REDACTED)(?:(?!(?P=quote))[^\\\n]){0,4096}(?P=quote)"""
+    + r"""|(?P<open>\\*["'])?(?!\[REDACTED)[^&,\s"'\\<>]+)""",
     re.IGNORECASE,
 )
 
