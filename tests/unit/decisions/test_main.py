@@ -803,6 +803,7 @@ def _unique_proxy_root() -> str:
         pytest.param("global", _LITELLM_LIVENESS, True, 1, id="global_to_a_litellm_proxy"),
         pytest.param("global", httpx.Response(404), None, 1, id="global_to_a_server_without_the_route"),
         pytest.param("global", httpx.Response(200, json={"status": "ok"}), None, 1, id="global_to_another_server"),
+        pytest.param("global", httpx.Response(200, text="<html>ok</html>"), None, 1, id="global_to_a_server_answering_html"),
         pytest.param("global", httpx.Response(401), None, 1, id="global_to_a_server_that_refuses_the_probe"),
         pytest.param("off", _LITELLM_LIVENESS, None, 0, id="off"),
     ],
