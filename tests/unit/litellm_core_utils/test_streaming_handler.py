@@ -6818,12 +6818,6 @@ async def test_azure_streaming_role_preserved_with_include_usage(sync_mode: bool
     )
 
 
-# Regression tests for https://github.com/BerriAI/litellm/issues/55033:
-# an Anthropic stream that sends `message_start` and then an `error` event,
-# with no content in between, must not be retried: the upstream already
-# accepted the request when it sent `message_start`.
-
-
 def _anthropic_message_start_chunk() -> ModelResponseStream:
     from litellm.litellm_core_utils.hidden_params import set_hidden_params
 
@@ -6866,18 +6860,22 @@ def _anthropic_overloaded_error() -> Exception:
     return AnthropicError(message="Overloaded", status_code=500)
 
 
-async def _async_stream_then_error(chunks, error):
+async def _async_stream_then_error(
+    chunks: Sequence[ModelResponseStream], error: Exception
+) -> AsyncIterator[ModelResponseStream]:
     for chunk in chunks:
         yield chunk
     raise error
 
 
-def _sync_stream_then_error(chunks, error):
+def _sync_stream_then_error(chunks: Sequence[ModelResponseStream], error: Exception) -> Iterator[ModelResponseStream]:
     yield from chunks
     raise error
 
 
-def _anthropic_stream_wrapper(completion_stream) -> CustomStreamWrapper:
+def _anthropic_stream_wrapper(
+    completion_stream: Iterator[ModelResponseStream] | AsyncIterator[ModelResponseStream],
+) -> CustomStreamWrapper:
     return CustomStreamWrapper(
         completion_stream=completion_stream,
         model="anthropic/claude-sonnet-4-5",
@@ -6894,7 +6892,9 @@ def _anthropic_stream_wrapper(completion_stream) -> CustomStreamWrapper:
     )
 
 
-async def _collect_stream_chunks(stream, sync_mode: bool, received: list) -> None:
+async def _collect_stream_chunks(
+    stream: CustomStreamWrapper, sync_mode: bool, received: list[ModelResponseStream]
+) -> None:
     if sync_mode:
         for chunk in stream:
             received.append(chunk)
@@ -6963,6 +6963,25 @@ async def test_anthropic_content_then_error_is_post_first_chunk(sync_mode: bool)
     assert received[0].choices[0].delta.content == "Hi"
     assert excinfo.value.is_pre_first_chunk is False
     assert wrapper.sent_first_chunk is True
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_anthropic_message_start_does_not_stamp_first_token_time(sync_mode: bool):
+    """`message_start` is a lifecycle chunk, not a token: first-token timing
+    must wait for the first content chunk."""
+    error = _anthropic_overloaded_error()
+    chunks = [_anthropic_message_start_chunk(), _anthropic_content_chunk("Hi")]
+    stream = _sync_stream_then_error(chunks, error) if sync_mode else _async_stream_then_error(chunks, error)
+    wrapper = _anthropic_stream_wrapper(stream)
+
+    first = next(wrapper) if sync_mode else await wrapper.__anext__()
+    assert first.choices[0].delta.content == ""
+    assert wrapper.logging_obj.completion_start_time is None
+
+    second = next(wrapper) if sync_mode else await wrapper.__anext__()
+    assert second.choices[0].delta.content == "Hi"
+    assert wrapper.logging_obj.completion_start_time is not None
 
 
 @pytest.mark.asyncio

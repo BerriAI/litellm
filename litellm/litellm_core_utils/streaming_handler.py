@@ -3079,7 +3079,11 @@ class CustomStreamWrapper:
 
                     if response is None:
                         continue
-                    if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(response):
+                    if (
+                        not self._first_token_time_recorded
+                        and not self._is_empty_reasoning_keepalive(response)
+                        and not _is_anthropic_message_start_chunk(response)
+                    ):
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
                         self._first_token_time_recorded = True
                     ## LOGGING
@@ -3299,7 +3303,11 @@ class CustomStreamWrapper:
                     if processed_chunk is None:
                         continue
 
-                    if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(processed_chunk):
+                    if (
+                        not self._first_token_time_recorded
+                        and not self._is_empty_reasoning_keepalive(processed_chunk)
+                        and not _is_anthropic_message_start_chunk(processed_chunk)
+                    ):
                         self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
                         self._first_token_time_recorded = True
 
