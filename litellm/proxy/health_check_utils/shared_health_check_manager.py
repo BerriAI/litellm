@@ -179,12 +179,13 @@ class SharedHealthCheckManager:
             return
 
         try:
+            probe_timestamp: Final = time.time()
             cache_data: Final = {
                 "healthy_endpoints": healthy_endpoints,
                 "unhealthy_endpoints": unhealthy_endpoints,
                 "healthy_count": len(healthy_endpoints),
                 "unhealthy_count": len(unhealthy_endpoints),
-                "timestamp": time.time(),
+                "timestamp": probe_timestamp,
                 "checked_by": self.pod_id,
             }
 
@@ -194,7 +195,7 @@ class SharedHealthCheckManager:
                 safe_dumps(cache_data),
                 ttl=self.health_check_ttl,
             )
-            self._last_reused_probe_timestamp = cache_data["timestamp"]
+            self._last_reused_probe_timestamp = probe_timestamp
 
             verbose_proxy_logger.info(
                 "Cached health check results for %d healthy and %d unhealthy endpoints",
