@@ -316,15 +316,6 @@ class OpikLogger(CustomBatchLogger):
         except Exception as e:
             verbose_logger.exception("OpikLogger failed to send batch - %s", e)
 
-    def _create_opik_headers(self) -> dict[str, str]:
-        headers: Final[dict[str, str]] = {}
-        if self.opik_workspace:
-            headers["Comet-Workspace"] = self.opik_workspace
-
-        if self.opik_api_key:
-            headers["authorization"] = self.opik_api_key
-        return headers
-
     async def async_send_batch(self) -> None:
         verbose_logger.info("Calling async_send_batch")
         if not self.log_queue:
