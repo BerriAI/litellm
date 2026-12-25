@@ -48,7 +48,7 @@ const PAGE_PRICED_ADD_ON_FEATURES: [&str; 3] = ["ocrHighResolution", "formulas",
 const OUTPUT_PARAM: &str = "output";
 const EXTRA_BODY_PARAM: &str = "extra_body";
 const STRING_INDEX_TYPE_FIELD: &str = "stringIndexType";
-const MARKDOWN_MODEL_ID: &str = "prebuilt-layout";
+const LAYOUT_MODEL_ID: &str = "prebuilt-layout";
 const UNRETURNABLE_OUTPUT_REASON: &str =
     "LiteLLM does not return the analyze result id that Azure serves figures and PDFs from";
 const UNSLICEABLE_INDEX_TYPE_REASON: &str = "LiteLLM splits prebuilt-layout markdown into pages only with unicodeCodePoint or utf16CodeUnit offsets";
@@ -279,7 +279,7 @@ impl BaseOcrConfig for AzureDocumentIntelligenceOcrConfig {
         )?;
         let slices_markdown_pages = output_content_format == Some(OutputContentFormat::Markdown)
             && response_format(non_default_params)? != OcrResponseFormat::Native
-            && model_id(model).is_ok_and(|id| id == MARKDOWN_MODEL_ID);
+            && model_id(model).is_ok_and(|id| id == LAYOUT_MODEL_ID);
         Ok(DocumentIntelligenceParams {
             pages: resolve_query_option(
                 non_default_params,
@@ -716,7 +716,11 @@ fn requested_features(url: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn usage_info(pages_processed: i64, features: &[String]) -> Result<OcrUsageInfo, Error> {
+fn usage_info(
+    model: &str,
+    pages_processed: i64,
+    features: &[String],
+) -> Result<OcrUsageInfo, Error> {
     let requested = |name: &str| {
         features
             .iter()
@@ -733,8 +737,10 @@ fn usage_info(pages_processed: i64, features: &[String]) -> Result<OcrUsageInfo,
     Ok(OcrUsageInfo {
         pages_processed: Some(pages_processed),
         pages_processed_add_on: (add_on_pages > 0).then_some(add_on_pages),
-        pages_processed_query_fields: (pages_processed > 0 && requested(QUERY_FIELDS_FEATURE))
-            .then_some(pages_processed),
+        pages_processed_query_fields: (pages_processed > 0
+            && requested(QUERY_FIELDS_FEATURE)
+            && model_id(model).is_ok_and(|id| id == LAYOUT_MODEL_ID))
+        .then_some(pages_processed),
         ..Default::default()
     })
 }
@@ -788,7 +794,7 @@ fn transform_completed_response(
         content: result.content,
         tables: result.tables,
         key_value_pairs: result.key_value_pairs,
-        usage_info: Some(usage_info(pages_processed, features)?),
+        usage_info: Some(usage_info(model, pages_processed, features)?),
         extra_fields: result
             .string_index_type
             .filter(|unit| unit != <&str>::from(StringIndexType::TextElements))

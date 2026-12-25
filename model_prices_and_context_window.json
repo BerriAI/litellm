@@ -16544,8 +16544,6 @@
     "azure_ai/doc-intelligence/prebuilt-document": {
         "litellm_provider": "azure_ai",
         "ocr_cost_per_page": 0.01,
-        "ocr_add_on_cost_per_page": 0.006,
-        "ocr_query_fields_cost_per_page": 0.01,
         "mode": "ocr",
         "supported_endpoints": [
             "/v1/ocr"
