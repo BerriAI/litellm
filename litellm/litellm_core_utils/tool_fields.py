@@ -516,7 +516,7 @@ def _claude_toolset_type(tool: object) -> str | None:
 
 
 def tools_without_claude_toolsets(
-    tools: Sequence[_ToolT], model: str, route: str, drop_params: bool
+    tools: Sequence[_ToolT], model: str, route: str, drop_params: bool, remedy: str = ""
 ) -> Sequence[_ToolT]:
     toolset_types: Final = tuple(tool_type for tool_type in map(_claude_toolset_type, tools) if tool_type is not None)
     if not toolset_types:
@@ -524,7 +524,7 @@ def tools_without_claude_toolsets(
     named_toolsets: Final = ", ".join(f"`{tool_type}`" for tool_type in toolset_types)
     if not drops_unsupported_params(drop_params):
         raise UnsupportedParamsError(
-            message=f"LiteLLM cannot send the Claude toolset {named_toolsets} to {model} on {route}. "
+            message=f"LiteLLM cannot send the Claude toolset {named_toolsets} to {model} on {route}. {remedy}"
             + _drop_params_hint("it"),
             model=model,
             llm_provider=route,

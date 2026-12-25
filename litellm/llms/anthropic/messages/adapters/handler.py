@@ -83,6 +83,7 @@ from litellm.llms.anthropic.messages.utils import (
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_CONVERSE_ROUTE_PREFIX,
     bedrock_capability_model,
+    claude_toolset_remedy,
     get_bedrock_base_model,
 )
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
@@ -961,7 +962,11 @@ class LiteLLMMessagesToCompletionTransformationHandler:
             mcp_checked_tools
             if mcp_checked_tools is None or is_claude_on_bedrock_converse
             else tools_without_claude_toolsets(
-                mcp_checked_tools, model=model, route=str(target_provider), drop_params=drop_params
+                mcp_checked_tools,
+                model=model,
+                route=str(target_provider),
+                drop_params=drop_params,
+                remedy=claude_toolset_remedy(model),
             )
         )
 

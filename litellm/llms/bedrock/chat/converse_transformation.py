@@ -112,6 +112,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_native_output_format,
     bedrock_native_output_retry_requested,
     bedrock_supports_tool_search,
+    claude_toolset_remedy,
     deployment_model_info,
     resolve_bedrock_service_tier,
 )
@@ -326,7 +327,9 @@ def _tools_without_claude_toolsets_off_claude(
 ) -> Sequence[object]:
     if base_model.startswith("anthropic"):
         return tools
-    return tools_without_claude_toolsets(tools, model=model, route="bedrock", drop_params=drop_params)
+    return tools_without_claude_toolsets(
+        tools, model=model, route="bedrock", drop_params=drop_params, remedy=claude_toolset_remedy(model)
+    )
 
 
 def _tools_the_model_accepts(
@@ -2925,6 +2928,14 @@ class AmazonConverseConfig(BaseConfig):
                 # "computer-use-2025-01-24" for Claude Sonnet 4.5, Haiku 4.5, Opus 4.1, Sonnet 4, Opus 4, and Sonnet 3.7
                 # "computer-use-2024-10-22" for older models
                 model_lower: Final = model.lower()
+                tool_version_header: Final = next(
+                    (
+                        header
+                        for tool in computer_use_tools
+                        if (header := AnthropicModelInfo().get_computer_tool_beta_header(tool.get("type", "")))
+                    ),
+                    None,
+                )
                 if (
                     "opus-4.7" in model_lower
                     or "opus_4.7" in model_lower
@@ -2944,7 +2955,7 @@ class AmazonConverseConfig(BaseConfig):
                     or "opus-4-5" in model_lower
                     or "opus_4_5" in model_lower
                 ):
-                    computer_use_header = "computer-use-2025-11-24"
+                    model_name_header = "computer-use-2025-11-24"
                 elif any(
                     pattern in model_lower
                     for pattern in [
@@ -2970,16 +2981,10 @@ class AmazonConverseConfig(BaseConfig):
                         "sonnet_3_7",
                     ]
                 ):
-                    computer_use_header = "computer-use-2025-01-24"
+                    model_name_header = "computer-use-2025-01-24"
                 else:
-                    computer_use_header = next(
-                        (
-                            header
-                            for tool in computer_use_tools
-                            if (header := AnthropicModelInfo().get_computer_tool_beta_header(tool.get("type", "")))
-                        ),
-                        "computer-use-2024-10-22",
-                    )
+                    model_name_header = "computer-use-2024-10-22"
+                computer_use_header: Final = tool_version_header or model_name_header
 
                 if computer_use_header not in anthropic_beta_list and not all(
                     tool.get("type", "").startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES) for tool in computer_use_tools

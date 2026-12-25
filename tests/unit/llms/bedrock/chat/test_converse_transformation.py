@@ -4651,14 +4651,22 @@ _FUNCTION_WEATHER_TOOL: Final = {
 }
 
 
+@pytest.mark.parametrize(
+    ("model", "names_base_model"),
+    [
+        ("bedrock/converse/us.amazon.nova-2-lite-v1:0", False),
+        ("bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", True),
+    ],
+    ids=["nova", "application-profile-without-base-model"],
+)
 def test_chat_completion_on_converse_answers_400_naming_a_claude_toolset_a_non_claude_model_cannot_run(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, model: str, names_base_model: bool
 ) -> None:
     monkeypatch.setattr(litellm, "drop_params", False)
 
-    with pytest.raises(litellm.UnsupportedParamsError, match="the Claude toolset `browser_toolset_20260801`"):
+    with pytest.raises(litellm.UnsupportedParamsError, match="the Claude toolset `browser_toolset_20260801`") as raised:
         litellm.completion(
-            model="bedrock/converse/us.amazon.nova-2-lite-v1:0",
+            model=model,
             messages=[{"role": "user", "content": "What is the weather in Paris?"}],
             tools=[_BROWSER_TOOLSET, _FUNCTION_WEATHER_TOOL],
             aws_access_key_id="test-access-key",
@@ -4666,6 +4674,8 @@ def test_chat_completion_on_converse_answers_400_naming_a_claude_toolset_a_non_c
             aws_region_name="us-east-1",
             client=HTTPHandler(),
         )
+
+    assert ("set `model_info.base_model`" in str(raised.value)) is names_base_model
 
 
 @pytest.mark.respx(assert_all_called=True)
@@ -4694,18 +4704,24 @@ def test_chat_completion_on_converse_drops_a_claude_toolset_a_non_claude_model_c
 
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
-    ("tool_type", "computer_use_beta"),
-    [("computer_20251124", "computer-use-2025-11-24"), ("computer_20250124", "computer-use-2025-01-24")],
+    ("model", "tool_type", "computer_use_beta"),
+    [
+        (_CLAUDE_ON_CONVERSE, "computer_20251124", "computer-use-2025-11-24"),
+        (_CLAUDE_ON_CONVERSE, "computer_20250124", "computer-use-2025-01-24"),
+        ("bedrock/converse/us.anthropic.claude-opus-4-8", "computer_20251124", "computer-use-2025-11-24"),
+        ("bedrock/converse/us.anthropic.claude-opus-4-5-20251101-v1:0", "computer_20250124", "computer-use-2025-01-24"),
+    ],
+    ids=["sonnet-5-5-20251124", "sonnet-5-5-20250124", "opus-4-8-20251124", "opus-4-5-20250124"],
 )
-def test_chat_completion_on_converse_sends_the_computer_use_beta_of_the_tool_version_for_a_model_no_list_names(
-    respx_mock: respx.Router, tool_type: str, computer_use_beta: str
+def test_chat_completion_on_converse_sends_the_computer_use_beta_of_the_tool_version(
+    respx_mock: respx.Router, model: str, tool_type: str, computer_use_beta: str
 ) -> None:
     route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
         return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
     )
 
     litellm.completion(
-        model=_CLAUDE_ON_CONVERSE,
+        model=model,
         messages=[{"role": "user", "content": "Take a screenshot of the screen."}],
         tools=[{"type": tool_type, "name": "computer", "display_width_px": 1024, "display_height_px": 768}],
         aws_access_key_id="test-access-key",
