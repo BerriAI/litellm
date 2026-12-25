@@ -94,14 +94,14 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     return any(not is_blank_credential(request_kwargs.get(key)) for key in clientside_credential_keys)
 
 
-_AWS_CREDENTIAL_KEYS: Final = tuple(
+AWS_CREDENTIAL_KEYS: Final = frozenset(
     field for field in CredentialLiteLLMParams.model_fields if field.startswith(("aws_", "s3_"))
 )
 CONFIGURABLE_CREDENTIAL_KEYS: Final = (
     *clientside_credential_keys,
     "litellm_credential_name",
     "organization",
-    *_AWS_CREDENTIAL_KEYS,
+    *AWS_CREDENTIAL_KEYS,
 )
 _AWS_IDENTITY_KEYS_A_CALLER_KEY_PAIR_CLEARS: Final = frozenset(
     (
