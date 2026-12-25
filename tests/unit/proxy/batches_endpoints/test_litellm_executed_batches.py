@@ -1398,8 +1398,8 @@ async def spend_past_the_tag_budget(router: Router, tag: str) -> str:
 
 ROW_METADATA_THAT_ROUTES_BY_ROW_TAGS: Final = pytest.mark.parametrize(
     "row_metadata",
-    [{"tags": ["fast"]}, {"tags": []}, {"tags": "fast"}, {"tags": ["fast"], "inherited_tags": []}],
-    ids=["own-tags", "empty-tags", "tags-not-a-list", "own-inherited-tags"],
+    [{"tags": ["fast"]}, {"tags": []}, {"tags": "fast"}, {"tags": ["fast"], "inherited_tags": []}, None],
+    ids=["own-tags", "empty-tags", "tags-not-a-list", "own-inherited-tags", "null-metadata"],
 )
 
 

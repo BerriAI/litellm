@@ -24,7 +24,7 @@ from litellm.constants import (
     ROUTING_REQUEST_TAGS_METADATA_KEY,
 )
 from litellm.integrations.prometheus import PrometheusLogger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, without
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.storage_backend import BaseFileStorageBackend
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
@@ -131,6 +131,8 @@ def _without_proxy_owned_metadata(body: Mapping[str, object]) -> Mapping[str, ob
 
 
 def _with_batch_request_tags(params: Mapping[str, object], batch_tags: Sequence[str]) -> Mapping[str, object]:
+    if "litellm_metadata" in params and params["litellm_metadata"] is None:
+        return without(params, "litellm_metadata")
     own: Final = as_str_mapping(params.get("litellm_metadata"))
     if own is None or get_tag_metadata_variable_name_from_kwargs(params) != "litellm_metadata":
         return params
