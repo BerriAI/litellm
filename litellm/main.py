@@ -5577,6 +5577,7 @@ def completion(
             remove_sensitive_keys=True,
             add_provider_specific_params=True,
             provider_config=provider_config,
+            drop_params=drop_unsupported_reasoning,
         )
 
         if litellm.add_function_to_prompt and optional_params.get(

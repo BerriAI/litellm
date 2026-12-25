@@ -706,7 +706,7 @@ def test_bedrock_converse_transform_request_drops_a_non_object_extra_body_under_
 
 
 def test_bedrock_converse_rejects_a_non_object_extra_body_without_drop_params() -> None:
-    with pytest.raises(litellm.BadRequestError, match="extra_body must be a JSON object"):
+    with pytest.raises(litellm.BadRequestError, match="Invalid type for 'extra_body': expected an object, got str"):
         _converse_body_sent(extra_body="not an object")
 
 

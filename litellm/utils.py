@@ -5546,6 +5546,7 @@ def get_optional_params_transcription(
         custom_llm_provider=custom_llm_provider,
         openai_params=list(default_params) if custom_llm_provider == "bedrock" else transcription_params,
         additional_drop_params=kwargs.get("additional_drop_params", None),
+        drop_params=drops_unsupported_params,
     )
     extra_body: Final = optional_params.get("extra_body")
     if isinstance(extra_body, dict) and not extra_body:
@@ -5733,6 +5734,7 @@ def get_optional_params_image_gen(
         custom_llm_provider=custom_llm_provider or "",
         openai_params=openai_params,
         additional_drop_params=additional_drop_params,
+        drop_params=normalized_drop_params,
     )
     # remove keys with None or empty dict/list values to avoid sending empty payloads
     optional_params = {
@@ -6108,6 +6110,7 @@ def get_optional_params_embeddings(
         custom_llm_provider=custom_llm_provider,
         openai_params=list(DEFAULT_EMBEDDING_PARAM_VALUES.keys()),
         additional_drop_params=additional_drop_params,
+        drop_params=drop_params,
     )
 
     if "extra_body" in final_params and not final_params["extra_body"]:
@@ -6306,6 +6309,7 @@ def pre_process_non_default_params(
     remove_sensitive_keys: bool = False,
     add_provider_specific_params: bool = False,
     provider_config: BaseConfig | None = None,
+    drop_params: bool | None = None,
 ) -> dict[str, object]:
     """
     Pre-process non-default params to a standardized format
@@ -6351,6 +6355,7 @@ def pre_process_non_default_params(
             custom_llm_provider=custom_llm_provider,
             openai_params=list(DEFAULT_CHAT_COMPLETION_PARAM_VALUES.keys()),
             additional_drop_params=additional_drop_params,
+            drop_params=drop_params,
         )
 
     if remove_sensitive_keys:
@@ -7306,6 +7311,7 @@ def get_optional_params(
         custom_llm_provider=custom_llm_provider,
         openai_params=list(DEFAULT_CHAT_COMPLETION_PARAM_VALUES.keys()),
         additional_drop_params=additional_drop_params,
+        drop_params=drop_params,
     )
     if _print_verbose_is_active():
         print_verbose(
@@ -7358,18 +7364,44 @@ def header_auth_params(custom_llm_provider: str) -> frozenset[str]:
     return AZURE_ENTRA_CREDENTIAL_PARAM_KEYS
 
 
+def _drops_a_non_object_extra_body(extra_body: object, custom_llm_provider: str, drop_params: bool | None) -> bool:
+    if extra_body is None or isinstance(extra_body, Mapping):
+        return False
+    if drop_params is True or litellm.drop_params is True:
+        verbose_logger.warning(
+            "drop_params dropped an extra_body that is not an object, got %s", type(extra_body).__name__
+        )
+        return True
+    from litellm.litellm_core_utils.prompt_templates.common_utils import invalid_type_message
+
+    raise MalformedRequestFieldError(
+        message=(
+            f"{invalid_type_message('extra_body', extra_body, expected='an object')}. "
+            "To drop it from the call, set `litellm.drop_params = True`."
+        ),
+        model=None,
+        llm_provider=custom_llm_provider,
+        body={"type": "invalid_request_error", "param": "extra_body"},
+    )
+
+
 def add_provider_specific_params_to_optional_params(
     optional_params: dict,
-    passed_params: dict,
+    passed_params: dict[str, object],
     custom_llm_provider: str,
     openai_params: list[str],
     additional_drop_params: Sequence[object] | None = None,
+    drop_params: bool | None = None,
 ) -> dict:
     """
     Add provider specific params to optional_params
     """
     from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 
+    if not _should_drop_param(k="extra_body", additional_drop_params=additional_drop_params) and (
+        _drops_a_non_object_extra_body(passed_params.get("extra_body"), custom_llm_provider, drop_params)
+    ):
+        passed_params.pop("extra_body")
     calls_through_openai_sdk: Final = custom_llm_provider in [
         "openai",
         "azure",
@@ -7381,7 +7413,7 @@ def add_provider_specific_params_to_optional_params(
     if calls_through_openai_sdk:
         # for openai, azure we should pass the extra/passed params within `extra_body` https://github.com/openai/openai-python/blob/ac33853ba10d13ac149b1fa3ca6dba7d613065c9/src/openai/resources/models.py#L46
         if _should_drop_param(k="extra_body", additional_drop_params=additional_drop_params) is False:
-            extra_body: Final = dict(passed_params.pop("extra_body", None) or {})
+            extra_body: Final = dict(as_str_mapping(passed_params.pop("extra_body", None)) or {})
             withheld_params: Final = (
                 frozenset[str]()
                 if custom_llm_provider == "litellm_proxy"

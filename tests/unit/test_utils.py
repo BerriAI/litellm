@@ -3886,6 +3886,89 @@ def test_completion_keeps_vector_store_routing_keys_out_of_provider_requests(
     assert "vector_store_ids" not in request_body
 
 
+@pytest.mark.parametrize(
+    ("model", "provider_kwargs"),
+    (
+        ("azure_ai/claude-opus-5-5", {"api_base": "https://foundry.test", "api_key": "test-key"}),
+        ("openai/gpt-6.1-terra", {"api_key": "test-key"}),
+        ("hosted_vllm/qwen", {"api_base": "https://vllm.test/v1"}),
+        ("anthropic/claude-sonnet-5-5", {"api_key": "test-key"}),
+        (
+            "bedrock/invoke/mistral.mistral-large-2402-v1:0",
+            {"aws_access_key_id": "test", "aws_secret_access_key": "test", "aws_region_name": "us-east-1"},
+        ),
+    ),
+)
+@pytest.mark.parametrize("extra_body", ('{"top_k": 5}', "", [["top_k", 5]], 5))
+def test_a_non_object_extra_body_answers_400_naming_it_before_any_provider_call(
+    model: str, provider_kwargs: Mapping[str, str], extra_body: object, respx_mock: respx.MockRouter
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as raised:
+        litellm.completion(
+            model=model,
+            messages=[{"role": "user", "content": "Say hi"}],
+            max_tokens=16,
+            extra_body=extra_body,
+            **provider_kwargs,
+        )
+
+    assert raised.value.status_code == 400
+    assert f"Invalid type for 'extra_body': expected an object, got {type(extra_body).__name__}" in str(raised.value)
+    assert not respx_mock.calls
+
+
+_OPENAI_REPLY: Final = {
+    "id": "chatcmpl-dropped-extra-body",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "gpt-6.1-terra",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+}
+_ANTHROPIC_REPLY: Final = {
+    "id": "msg-dropped-extra-body",
+    "type": "message",
+    "role": "assistant",
+    "model": "claude-sonnet-5-5",
+    "content": [{"type": "text", "text": "ok"}],
+    "stop_reason": "end_turn",
+    "stop_sequence": None,
+    "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "url", "reply"),
+    (
+        ("openai/gpt-6.1-terra", "https://api.openai.com/v1/chat/completions", _OPENAI_REPLY),
+        ("anthropic/claude-sonnet-5-5", "https://api.anthropic.com/v1/messages", _ANTHROPIC_REPLY),
+    ),
+)
+@pytest.mark.parametrize("drop_setting", ({"drop_params": True}, {"additional_drop_params": ["extra_body"]}))
+def test_a_non_object_extra_body_is_dropped_when_the_caller_drops_it(
+    model: str,
+    url: str,
+    reply: Mapping[str, object],
+    drop_setting: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post(url).respond(200, json=dict(reply))
+
+    response: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Say hi"}],
+        max_tokens=16,
+        api_key="test-key",
+        extra_body='{"top_k": 5}',
+        **drop_setting,
+    )
+
+    sent: Final[Mapping[str, object]] = json.loads(upstream.calls.last.request.content)
+    assert response.choices[0].message.content == "ok"
+    assert "top_k" not in sent
+    assert "extra_body" not in sent
+
+
 class TestExtraBodyCannotOverrideModel:
     @pytest.mark.parametrize("custom_llm_provider", ["edenai", "openai", "azure"])
     def test_extra_body_model_is_dropped_for_openai_compatible_providers(self, custom_llm_provider: str) -> None:
