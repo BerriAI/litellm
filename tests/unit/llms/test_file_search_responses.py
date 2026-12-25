@@ -25,6 +25,7 @@ import respx
 from httpx import Response
 
 import litellm
+from litellm.caching.caching import Cache, LiteLLMCacheType
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -1210,6 +1211,33 @@ def _streamed_text(events: Sequence[Any]) -> str:
     return "".join(event.delta for event in events if event.type == "response.output_text.delta")
 
 
+async def _emulated_file_search_row(stream: bool, call_id: str, **kwargs: Any) -> StandardLoggingPayload:
+    recorder: Final = _RowRecorder()
+    response = await litellm.aresponses(
+        model=_FS_MODEL,
+        input=_FS_QUESTION,
+        tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
+        stream=stream,
+        api_key="fs-stream-test-key",
+        litellm_logging_obj=Logging(
+            model=_FS_MODEL,
+            messages=[{"role": "user", "content": _FS_QUESTION}],
+            stream=stream,
+            call_type="aresponses",
+            start_time=datetime(2026, 1, 1),
+            litellm_call_id=call_id,
+            function_id=call_id,
+            dynamic_async_success_callbacks=[recorder],
+        ),
+        **kwargs,
+    )
+    if stream:
+        assert _streamed_text([event async for event in response]) == _FS_ANSWER
+    rows: Final = await recorder.rows()
+    assert len(rows) == 1
+    return rows[0]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "rounds",
@@ -1258,31 +1286,38 @@ def test_sync_streamed_emulated_file_search_streams_the_answer_and_completes(ant
 @pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
 async def test_emulated_file_search_logs_one_row_billing_both_rounds(anthropic_rounds, stream):
     anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
-    recorder: Final = _RowRecorder()
-    call_id: Final = f"fs-rounds-{stream}"
-    logging_obj: Final = Logging(
-        model=_FS_MODEL,
-        messages=[{"role": "user", "content": _FS_QUESTION}],
-        stream=stream,
-        call_type="aresponses",
-        start_time=datetime(2026, 1, 1),
-        litellm_call_id=call_id,
-        function_id=call_id,
-        dynamic_async_success_callbacks=[recorder],
-    )
+    row: Final = await _emulated_file_search_row(stream, f"fs-rounds-{stream}")
 
-    response = await litellm.aresponses(
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (412 + 530, 38 + 17)
+    assert row["response_cost"] == pytest.approx(_round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False], ids=["streamed", "not_streamed"])
+async def test_emulated_file_search_served_from_the_cache_bills_nothing(anthropic_rounds, monkeypatch, stream):
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+    await _emulated_file_search_row(False, f"fs-cache-warm-{stream}", caching=True)
+
+    row: Final = await _emulated_file_search_row(stream, f"fs-cache-hit-{stream}", caching=True)
+
+    assert (row["response_cost"], row["cache_hit"]) == (0.0, True)
+
+
+@pytest.mark.asyncio
+async def test_streamed_emulated_file_search_text_deltas_point_at_the_message_item(anthropic_rounds):
+    anthropic_rounds((_FS_SEARCH_ROUND, _FS_ANSWER_ROUND))
+
+    stream = await litellm.aresponses(
         model=_FS_MODEL,
         input=_FS_QUESTION,
         tools=[{"type": "file_search", "vector_store_ids": [_FS_STORE]}],
-        stream=stream,
+        stream=True,
         api_key="fs-stream-test-key",
-        litellm_logging_obj=logging_obj,
     )
-    if stream:
-        assert _streamed_text([event async for event in response]) == _FS_ANSWER
-    rows: Final = await recorder.rows()
+    events: Final = [event async for event in stream]
 
-    assert len(rows) == 1
-    assert (rows[0]["prompt_tokens"], rows[0]["completion_tokens"]) == (412 + 530, 38 + 17)
-    assert rows[0]["response_cost"] == pytest.approx(_round_cost(_FS_SEARCH_ROUND) + _round_cost(_FS_ANSWER_ROUND))
+    message: Final = events[-1].response.model_dump()["output"][1]
+    delta_item_ids: Final = {event.item_id for event in events if event.type == "response.output_text.delta"}
+    assert message["id"]
+    assert delta_item_ids == {message["id"]}

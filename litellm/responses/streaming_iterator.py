@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.core_helpers import (
     stamp_litellm_bill_on_usage,
 )
 from litellm.litellm_core_utils.exception_mapping_utils import mapped_stream_exception, with_deployment_debug_info
+from litellm.litellm_core_utils.hidden_params import served_from_cache
 from litellm.litellm_core_utils.internal_call_metadata import (
     is_background_response,
     requests_background,
@@ -1857,7 +1858,7 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
     def _set_events_from_response(
         self,
         transformed: ResponsesAPIResponse,
-        logging_obj: LiteLLMLoggingObj,
+        logging_obj: LiteLLMLoggingObj | None,
     ) -> None:
         self._events: Sequence[ResponsesAPIStreamingResponse] = build_synthetic_response_events(
             transformed=transformed,
@@ -1942,7 +1943,9 @@ class MockResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
 
 class AssembledResponsesAPIStreamingIterator(MockResponsesAPIStreamingIterator):
     """Fake a stream from a response litellm assembled from several upstream rounds, such as the emulated
-    file_search answer, so a caller that asked to stream gets events instead of one finished object."""
+    file_search answer, so a caller that asked to stream gets events instead of one finished object. The replay
+    bills what the rounds already billed, since repricing their summed usage misses what the usage does not show,
+    such as a round the cache served for free or a built-in tool no provider ran."""
 
     def __init__(
         self,
@@ -1962,14 +1965,19 @@ class AssembledResponsesAPIStreamingIterator(MockResponsesAPIStreamingIterator):
             call_type=CallTypes.responses.value,
         )
         self.sync_stream_cleanup = SyncStreamCleanup()
-        self._set_events_from_response(
-            transformed=ResponsesAPIRequestUtils.update_responses_api_response_id_with_model_id(
-                responses_api_response=response,
-                custom_llm_provider=custom_llm_provider,
-                litellm_metadata=litellm_metadata,
-            ),
-            logging_obj=logging_obj,
+        assembled: Final = ResponsesAPIRequestUtils.update_responses_api_response_id_with_model_id(
+            responses_api_response=response,
+            custom_llm_provider=custom_llm_provider,
+            litellm_metadata=litellm_metadata,
         )
+        bill: Final = assembled.hidden_params.get("response_cost")
+        usage: Final = assembled.usage
+        if isinstance(bill, bool) or not isinstance(bill, (int, float)) or not isinstance(usage, ResponseAPIUsage):
+            self._set_events_from_response(transformed=assembled, logging_obj=logging_obj)
+            return
+        stamp_litellm_bill_on_usage(assembled, usage, float(bill), custom_llm_provider)
+        self._completed_response_cache_hit = True if bill == 0 and served_from_cache(assembled) else None
+        self._set_events_from_response(transformed=assembled, logging_obj=None)
 
 
 class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
