@@ -29,7 +29,9 @@ from litellm.integrations.otel.model.baggage import (  # noqa: E402
     BAGGAGE_PROMOTED_KEYS,
     DEFAULT_BAGGAGE_METADATA_KEYS,
 )
-from litellm.integrations.otel.model.config import excluded_db_systems_from  # noqa: E402
+from litellm.integrations.otel.model.config import (  # noqa: E402
+    excluded_db_systems_from,
+)
 from litellm.integrations.otel.model.payloads import GuardrailSpanData  # noqa: E402
 from litellm.integrations.otel.model.spans import (  # noqa: E402
     LITELLM_PROXY_REQUEST_SPAN_NAME,
@@ -109,6 +111,24 @@ def test_excluded_services_normalize_to_db_system_names(given, expected):
 def test_excluded_services_from_env_csv(monkeypatch):
     monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis, postgres")
     assert OpenTelemetryV2Config().excluded_services == frozenset({"redis", "postgresql"})
+
+
+def test_exclusion_scope_reads_only_the_namespaced_env_and_logs_invalid_values(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES", "redis")
+    monkeypatch.delenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", raising=False)
+    monkeypatch.setenv("excluded_services_scope", "all")
+    assert OpenTelemetryV2Config().excluded_services_scope == "tenant"
+
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", " Operator ")
+    assert OpenTelemetryV2Config().excluded_services_scope == "operator"
+    monkeypatch.setenv("LITELLM_OTEL_EXCLUDED_SERVICES_SCOPE", "tenant,operator")
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        config: Final = OpenTelemetryV2Config()
+    assert config.excluded_services_scope == "tenant"
+    assert "Invalid excluded_services_scope 'tenant,operator'; using tenant" in caplog.text
+    assert config.excluded_services == frozenset({"redis"})
 
 
 @pytest.mark.parametrize("name", ["EXCLUDED_SERVICES", "excluded_services", "Excluded_Services"])
@@ -349,3 +369,77 @@ def test_guardrail_ignores_non_canonical_provider_keys():
     assert d.guardrail_name == "guardrail"  # fell back to the default
     assert d.status is None
     assert d.mode is None
+
+
+# --------------------------------------------------------------------------- #
+#  Metric metadata keys
+# --------------------------------------------------------------------------- #
+
+
+def test_metric_metadata_keys_default_to_empty():
+    assert OpenTelemetryV2Config().metric_metadata_keys == ()
+
+
+def test_metric_metadata_keys_from_env_csv(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LITELLM_OTEL_METRIC_METADATA_KEYS", "requester_metadata.component, requester_metadata.tier")
+    assert OpenTelemetryV2Config().metric_metadata_keys == ("requester_metadata.component", "requester_metadata.tier")
+
+
+def test_metric_metadata_keys_from_config_yaml_kwargs():
+    logger: Final = OpenTelemetryV2(metric_metadata_keys=["requester_metadata.component"])
+    assert logger.config.metric_metadata_keys == ("requester_metadata.component",)
+
+
+@pytest.mark.parametrize(
+    "entry,logged",
+    [
+        ("component", "use requester_metadata.<key>"),
+        ("requester_metadata.", "use requester_metadata.<key>"),
+        ("user_api_key_alias", "use requester_metadata.<key>"),
+        ("requester_metadata.user_api_key_alias", "would look like a proxy identity attribute"),
+        ("requester_metadata.user_api_key_custom", "would look like a proxy identity attribute"),
+        ("requester_metadata.headers", "would put request headers on metrics"),
+        ("requester_metadata.headers.x-forwarded-for", "would put request headers on metrics"),
+        ("requester_metadata.Headers.user-agent", "would put request headers on metrics"),
+    ],
+)
+def test_unusable_metric_metadata_key_is_dropped_and_logged(entry: str, logged: str, caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        config: Final = OpenTelemetryV2Config(metric_metadata_keys=[entry, "requester_metadata.component"])
+    assert config.metric_metadata_keys == ("requester_metadata.component",)
+    assert any(repr(entry) in record.message and logged in record.message for record in caplog.records), [
+        record.message for record in caplog.records
+    ]
+
+
+def test_metric_metadata_keys_dedupe_and_cap_at_twenty(caplog: pytest.LogCaptureFixture):
+    keys: Final = [f"requester_metadata.k{index}" for index in range(25)]
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        config: Final = OpenTelemetryV2Config(metric_metadata_keys=[keys[0], *keys])
+    assert config.metric_metadata_keys == tuple(keys[:20])
+    assert any("at most 20" in record.message and "k20" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "value,expected,logged",
+    [
+        (None, (), None),
+        ([123, "requester_metadata.component"], ("requester_metadata.component",), "each entry must be a string"),
+        ({"requester_metadata.component": True}, (), "use a list of requester_metadata.<key> entries"),
+        (123, (), "use a list of requester_metadata.<key> entries"),
+    ],
+)
+def test_metric_metadata_keys_of_the_wrong_shape_are_dropped_and_logged(
+    value: object, expected: tuple[str, ...], logged: str | None, caplog: pytest.LogCaptureFixture
+):
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        config: Final = OpenTelemetryV2Config(metric_metadata_keys=value)
+    assert config.metric_metadata_keys == expected
+    messages: Final = [record.message for record in caplog.records if "metric_metadata_keys" in record.message]
+    assert (logged is None and messages == []) or any(logged in message for message in messages), messages
+
+
+def test_metric_metadata_keys_of_the_wrong_shape_keep_the_logger_running(caplog: pytest.LogCaptureFixture):
+    with caplog.at_level(logging.ERROR, logger="LiteLLM"):
+        logger: Final = OpenTelemetryV2(metric_metadata_keys=None)
+    assert logger.config.metric_metadata_keys == ()

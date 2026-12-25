@@ -29,6 +29,7 @@ from litellm.integrations.otel.model.config import (  # noqa: E402
     is_otel_v2_enabled,
 )
 from litellm.integrations.otel.model.destination import OtelDestination  # noqa: E402
+from litellm.integrations.otel.model.request_io import request_input  # noqa: E402
 from litellm.integrations.otel.model.spans import LITELLM_PROXY_REQUEST_SPAN_NAME, SpanRole  # noqa: E402
 from litellm.integrations.otel.plumbing import context as otel_context  # noqa: E402
 from litellm.integrations.otel.plumbing import providers  # noqa: E402
@@ -174,6 +175,19 @@ def test_chat_request_stamps_root_observation_input_and_output():
     assert json.loads(attrs[INPUT_ATTR]) == [{"role": "user", "content": "ping"}]
     output = json.loads(attrs[OUTPUT_ATTR])
     assert [(turn["role"], turn["content"]) for turn in output] == [("assistant", "pong")]
+
+
+def test_root_observation_keeps_non_ascii_text_readable():
+    logger, exporter = _logger()
+    data: Final = {"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "Какая погода в Токио?"}]}
+    response: Final = ModelResponse(choices=[Choices(message=Message(role="assistant", content="half \ud83d 東京"))])
+
+    _run_request(logger, data, "acompletion", response)
+
+    attrs: Final = _root_attrs(exporter)
+    assert attrs[INPUT_ATTR] == '[{"role": "user", "content": "Какая погода в Токио?"}]'
+    assert '"content": "half \\ud83d 東京"' in attrs[OUTPUT_ATTR]
+    assert attrs[OUTPUT_ATTR].encode("utf-8")
 
 
 @pytest.mark.parametrize(
@@ -534,6 +548,8 @@ def _run_named_request(
     exporter: InMemorySpanExporter,
     litellm_params: Mapping[str, object],
     parent_context: Context | None = None,
+    *,
+    cache_hit: bool = False,
 ) -> tuple[Mapping[str, object], Mapping[str, object]]:
     response: Final = ModelResponse(choices=[Choices(message=Message(role="assistant", content="pong"))])
     root: Final = _start_root(logger, parent_context)
@@ -556,7 +572,10 @@ def _run_named_request(
     }
     asyncio.run(
         logger.async_log_success_event(
-            {"standard_logging_object": payload, "litellm_params": litellm_params}, response, None, None
+            {"standard_logging_object": payload, "litellm_params": litellm_params, "cache_hit": cache_hit},
+            response,
+            None,
+            None,
         )
     )
     generation: Final = next(
@@ -769,6 +788,102 @@ def test_body_metadata_user_session_and_tags_land_on_the_root_and_the_generation
     assert TRACE_NAME_ATTR not in generation_attrs
 
 
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+@pytest.mark.parametrize(
+    ("caller_tags", "cache_hit"), [([], False), (["caller-tag", "user_api_key_alias:team-a"], True)]
+)
+def test_langfuse_default_tags_are_added_to_the_request_and_generation(
+    monkeypatch: pytest.MonkeyPatch, metadata_key: str, caller_tags: list[str], cache_hit: bool
+) -> None:
+    monkeypatch.setattr(litellm, "langfuse_default_tags", ["user_api_key_alias", "cache_hit", "missing"])
+    logger, exporter = _logger(capture="no_content")
+
+    root_attrs, generation_attrs = _run_named_request(
+        logger,
+        exporter,
+        {metadata_key: {"user_api_key_alias": "team-a", "tags": caller_tags}},
+        cache_hit=cache_hit,
+    )
+
+    request_tags: Final = tuple(dict.fromkeys([*caller_tags, "user_api_key_alias:team-a"]))
+    assert tuple(root_attrs["langfuse.trace.tags"]) == request_tags
+    assert tuple(generation_attrs["langfuse.trace.tags"]) == (*request_tags, f"cache_hit:{cache_hit}")
+
+
+def test_langfuse_default_tags_respect_redact_user_api_key_info(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm, "langfuse_default_tags", ["user_api_key_alias", "team_id", "team_alias", "environment"]
+    )
+    monkeypatch.setattr(litellm, "redact_user_api_key_info", True)
+    logger, exporter = _logger(capture="no_content")
+    metadata: Final = {
+        "user_api_key_alias": "key-a",
+        "team_id": "team-1",
+        "team_alias": "team-a",
+        "environment": "prod",
+    }
+
+    root_attrs, generation_attrs = _run_named_request(logger, exporter, {"metadata": metadata})
+
+    for attrs in (root_attrs, generation_attrs):
+        assert tuple(attrs["langfuse.trace.tags"]) == ("environment:prod",)
+
+
+def test_a_key_scoped_langfuse_destination_gets_default_tags_from_a_logger_without_the_langfuse_mapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "langfuse_default_tags", ["environment"])
+    logger, exporter = _logger(mappers=("genai",))
+    destination: Final = OtelDestination(
+        endpoint="https://team.example.com/api/public/otel", callback_name="langfuse_otel"
+    )
+    token: Final = otel_context.set_request_destinations((destination,))
+    try:
+        _, generation_attrs = _run_named_request(logger, exporter, {"metadata": {"environment": "prod"}})
+    finally:
+        otel_context.reset_request_destinations(token)
+
+    assert tuple(generation_attrs["langfuse.trace.tags"]) == ("environment:prod",)
+
+
+def test_a_litellm_sub_call_keeps_the_caller_tags_on_the_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "langfuse_default_tags", ["proxy_base_url"])
+    monkeypatch.setenv("PROXY_BASE_URL", "http://proxy.test")
+    logger, _ = _logger()
+    root: Final = _start_root(logger)
+
+    for index, litellm_params in enumerate(({"metadata": {"tags": ["caller-tag"]}}, JUDGE_PARAMS)):
+        logger.log_pre_api_call(
+            model="gpt-5.4-mini",
+            messages=[],
+            kwargs={"litellm_call_id": f"call_{index}", "litellm_params": litellm_params, "call_type": "acompletion"},
+        )
+    root.end()
+
+    assert tuple(dict(root.attributes or {})["langfuse.trace.tags"]) == (
+        "caller-tag",
+        "proxy_base_url:http://proxy.test",
+    )
+
+
+def test_caller_metadata_cannot_override_proxy_values_in_langfuse_default_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "langfuse_default_tags", ["model_group", "environment"])
+    logger, exporter = _logger(capture="no_content")
+
+    # Routes such as /v1/messages keep the caller's metadata in "metadata" and the proxy's in "litellm_metadata"
+    root_attrs, generation_attrs = _run_named_request(
+        logger,
+        exporter,
+        {
+            "metadata": {"model_group": "spoofed", "environment": "prod"},
+            "litellm_metadata": {"model_group": "real-group"},
+        },
+    )
+
+    for attrs in (root_attrs, generation_attrs):
+        assert tuple(attrs["langfuse.trace.tags"]) == ("model_group:real-group", "environment:prod")
+
+
 def test_langfuse_user_and_session_headers_beat_body_metadata_on_both_spans():
     logger, exporter = _logger()
 
@@ -971,3 +1086,18 @@ def test_release_and_version_never_push_an_attribute_off_a_root_span_at_its_limi
     stamped: Final = dict(exporter.get_finished_spans()[0].attributes or {})
     assert stamped.items() >= {**server, TRACE_NAME_ATTR: "checkout"}.items()
     assert ("langfuse.release" in stamped, "langfuse.version" in stamped) == (room == 2, room == 2)
+
+
+@pytest.mark.parametrize(("strip", "expected_types"), [(True, ["text"]), (False, ["text", "image_url"])])
+def test_rendered_input_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, expected_types: list[str]
+) -> None:
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    messages: Final = [{"role": "user", "content": [{"type": "text", "text": "describe"}, image]}]
+
+    rendered: Final = request_input({"messages": messages})
+
+    assert rendered is not None
+    assert [part["type"] for part in json.loads(rendered)[0]["content"]] == expected_types
+    assert messages[0]["content"][1] is image

@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 
 import { toast } from "@/lib/toast";
+import { formatRawRequestCurl } from "@/utils/curlUtils";
 import { testConnectionRequest } from "../networking";
 import { prepareModelAddRequest } from "./handle_add_model_submit";
 
@@ -105,35 +106,8 @@ const ModelConnectionTest: React.FC<ModelConnectionTestProps> = ({
         ? getCleanErrorMessage(error.message)
         : t("addModel.modelConnectionTest.unknownError");
 
-  const formatCurlCommand = (
-    apiBase: string,
-    requestBody: Record<string, any>,
-    requestHeaders: Record<string, string>,
-  ) => {
-    const formattedBody = JSON.stringify(requestBody, null, 2)
-      .split("\n")
-      .map((line) => `  ${line}`)
-      .join("\n");
-
-    const headerString = Object.entries(requestHeaders)
-      .map(([key, value]) => `-H '${key}: ${value}'`)
-      .join(" \\\n  ");
-
-    return `curl -X POST \\
-  ${apiBase} \\
-  ${
-    headerString
-      ? `${headerString} \\
-  `
-      : ""
-  }-H 'Content-Type: application/json' \\
-  -d '{
-${formattedBody}
-  }'`;
-  };
-
   const curlCommand = rawResponse
-    ? formatCurlCommand(
+    ? formatRawRequestCurl(
         rawResponse.raw_request_api_base,
         rawResponse.raw_request_body,
         rawResponse.raw_request_headers || {},

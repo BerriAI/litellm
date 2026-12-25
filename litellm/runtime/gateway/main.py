@@ -40,7 +40,7 @@ from litellm.proxy.proxy_server import app
 def _is_gateway_route(route) -> bool:
     """Keep the route on the gateway if its path is in the LLM data-plane surface.
 
-    Prometheus registers /metrics as a Mount (``app.mount("/metrics", make_asgi_app())``),
+    Prometheus serves everything under /metrics/ from a Mount (``mount_metrics_app``),
     so Mounts are matched against GATEWAY_MOUNT_PATHS instead of being dropped with
     the UI static mounts.
     """

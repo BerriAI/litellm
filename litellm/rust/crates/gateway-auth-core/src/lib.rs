@@ -25,7 +25,10 @@ mod token;
 mod value;
 
 pub use affiliation::{Affiliation, Holder, Named, Team, TeamCopy};
-pub use caller::{Caller, Credential, JwtActor, JwtStamp, NotACaller, StoredKey, Via};
+pub use caller::{
+    Caller, Credential, DATABASE_UNAVAILABLE_KEY, DATABASE_UNAVAILABLE_ROLE,
+    DATABASE_UNAVAILABLE_USER_ID, JwtActor, JwtStamp, NotACaller, StoredKey, Via,
+};
 pub use error::{
     AddressNotAllowed, AgentIdentityFailure, AssertionRejection, AuthzDenial, BudgetExceeded,
     ClaimDenial, DeniedList, Error, JwtDenial, KeyDenial, KeyError, KeyFailure, ModelAccessDenied,

@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 test-support = []
-fips = ["rustls/fips", "litellm-http/fips", "litellm-at-rest/fips", "litellm-redis-client/fips"]
+fips = ["rustls/fips", "litellm-http/fips", "litellm-at-rest/fips", "litellm-redis-client/fips", "litellm-auth-aws/fips"]
 
 [dependencies]
 litellm-at-rest.workspace = true
@@ -30,6 +30,7 @@ litellm-callbacks.workspace = true
 litellm-callbacks-spend-log.workspace = true
 litellm-coroutine.workspace = true
 litellm-callbacks-budgets.workspace = true
+litellm-spend-log-row.workspace = true
 litellm-spend-log-writer.workspace = true
 parking_lot.workspace = true
 moka.workspace = true
@@ -99,7 +100,6 @@ litellm-callbacks-prometheus = { workspace = true, features = ["test-support"] }
 rcgen = "0.14.10"
 rstest.workspace = true
 litellm-cost = { workspace = true, features = ["test-support"] }
-litellm-spend-log-row.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["sync", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }

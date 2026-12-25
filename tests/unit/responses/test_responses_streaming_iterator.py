@@ -11,7 +11,7 @@ import gc
 import json
 import time
 import weakref
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from datetime import datetime
 from typing import Final, cast
 
@@ -24,6 +24,8 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import thread_pool_executor as thread_pool_executor_module
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
+from litellm.llms.xai.responses.transformation import XAIResponsesAPIConfig
 from litellm.responses import streaming_iterator as responses_streaming_iterator_module
 from litellm.responses.streaming_iterator import ResponsesAPIStreamingIterator
 from litellm.types.llms.openai import (
@@ -629,6 +631,195 @@ def test_partial_response_on_disconnect_bills_the_relayed_text_at_the_served_ser
     assert partial.usage.total_tokens == partial.usage.input_tokens + partial.usage.output_tokens
 
 
+def _input_tokens_billed_on_disconnect(
+    config: OpenAIResponsesAPIConfig, input_items: list[Mapping[str, object]]
+) -> int:
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=config,
+        logging_obj=_make_logging_obj(),
+        request_data={"model": "gpt-5.4-nano", "input": input_items},
+        custom_llm_provider=config.custom_llm_provider,
+    )
+    for event in (_CREATED_WITH_PRIORITY_TIER, _text_delta("A persimmon.", 1)):
+        iterator._process_chunk(json.dumps(event))
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+    assert incomplete_event is not None
+    return incomplete_event.response.usage.input_tokens
+
+
+@pytest.mark.parametrize("config", [OpenAIResponsesAPIConfig(), XAIResponsesAPIConfig()], ids=["openai", "xai"])
+def test_a_disconnect_bills_no_input_for_resent_gemini_searches(config: OpenAIResponsesAPIConfig) -> None:
+    question: Final = {"role": "user", "content": "Find a fruit tree"}
+    follow_up: Final = {"role": "user", "content": "Which one fruits first?"}
+    searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon", "fig"])]
+
+    with_searches: Final = _input_tokens_billed_on_disconnect(config, [question, *searches, follow_up])
+
+    assert with_searches == _input_tokens_billed_on_disconnect(config, [question, follow_up])
+
+
+def _reasoning_delta(event_type: str, text: str, sequence_number: int) -> Mapping[str, object]:
+    return {
+        "type": event_type,
+        "sequence_number": sequence_number,
+        "item_id": "rs_partial",
+        "output_index": 0,
+        "summary_index": 0,
+        "content_index": 0,
+        "delta": text,
+    }
+
+
+@pytest.mark.parametrize("event_type", ["response.reasoning_summary_text.delta", "response.reasoning_text.delta"])
+def test_partial_response_on_disconnect_bills_a_stream_that_relayed_only_reasoning(event_type: str) -> None:
+    iterator: Final = _live_iterator(_make_logging_obj())
+    reasoning: Final = ("Weighing which fox ", "story fits best.")
+    for event in (
+        _CREATED_WITH_PRIORITY_TIER,
+        *(_reasoning_delta(event_type, text, index) for index, text in enumerate(reasoning, start=1)),
+    ):
+        iterator._process_chunk(json.dumps(event))
+
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete_event is not None, "a stream cut after reasoning deltas must still be billed"
+    usage: Final = incomplete_event.response.usage
+    assert usage.output_tokens == litellm.token_counter(model="gpt-5.4-nano", text="".join(reasoning))
+    assert usage.output_tokens_details is not None, "the billed reasoning must be reported as reasoning tokens"
+    assert usage.output_tokens_details.reasoning_tokens == usage.output_tokens
+    assert usage.input_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", messages=[{"role": "user", "content": "tell me a story"}]
+    )
+    assert iterator.relayed_no_billable_output is False, "relayed reasoning is output the proxy must settle"
+
+
+def test_partial_response_on_disconnect_never_fetches_image_dimensions_for_a_reasoning_only_stream() -> None:
+    iterator: Final = ResponsesAPIStreamingIterator(
+        response=httpx.Response(200),
+        model="gpt-5.4-nano",
+        responses_api_provider_config=OpenAIResponsesAPIConfig(),
+        logging_obj=_make_logging_obj(),
+        request_data={"model": "gpt-5.4-nano", "input": _UNREACHABLE_IMAGE_INPUT},
+        custom_llm_provider="openai",
+    )
+    for event in (
+        _CREATED_WITH_PRIORITY_TIER,
+        _reasoning_delta("response.reasoning_summary_text.delta", "Looking at the picture.", 1),
+    ):
+        iterator._process_chunk(json.dumps(event))
+
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete_event is not None, "the estimate must not depend on reaching the caller's image URL"
+    assert incomplete_event.response.usage.input_tokens == litellm.token_counter(
+        model="gpt-5.4-nano",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Describe this picture."},
+                    {"type": "image_url", "image_url": {"url": "http://images.invalid/photo.png", "detail": "high"}},
+                ],
+            }
+        ],
+        use_default_image_token_count=True,
+    )
+
+
+def test_partial_response_on_disconnect_bills_at_most_a_million_characters_of_relayed_reasoning() -> None:
+    iterator: Final = _live_iterator(_make_logging_obj())
+    oversized_reasoning: Final = "fox " * 300_000
+    for event in (
+        _CREATED_WITH_PRIORITY_TIER,
+        _reasoning_delta("response.reasoning_summary_text.delta", oversized_reasoning, 1),
+        _reasoning_delta("response.reasoning_summary_text.delta", "one more thought", 2),
+    ):
+        iterator._process_chunk(json.dumps(event))
+
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete_event is not None
+    assert incomplete_event.response.usage.output_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text=oversized_reasoning[:1_000_000]
+    )
+
+
+def test_partial_response_on_disconnect_bills_relayed_reasoning_on_top_of_the_relayed_text() -> None:
+    iterator: Final = _live_iterator(_make_logging_obj())
+    for event in (
+        _CREATED_WITH_PRIORITY_TIER,
+        _reasoning_delta("response.reasoning_summary_text.delta", "Weighing which fox story fits best.", 1),
+        _text_delta("Once upon a time", 2),
+    ):
+        iterator._process_chunk(json.dumps(event))
+
+    incomplete_event: Final = iterator.partial_response_on_disconnect()
+
+    assert incomplete_event is not None
+    usage: Final = incomplete_event.response.usage
+    reasoning_tokens: Final = litellm.token_counter(model="gpt-5.4-nano", text="Weighing which fox story fits best.")
+    assert usage.output_tokens_details is not None
+    assert usage.output_tokens_details.reasoning_tokens == reasoning_tokens
+    assert usage.output_tokens == reasoning_tokens + litellm.token_counter(
+        model="gpt-5.4-nano", text="Once upon a time"
+    )
+    assert incomplete_event.response.output[0].content[0].text == "Once upon a time"
+
+
+@pytest.mark.asyncio
+async def test_a_completed_stream_without_provider_usage_bills_the_relayed_reasoning_as_reasoning_tokens() -> None:
+    iterator: Final = _live_iterator(_make_logging_obj())
+    completed_without_usage: Final = {
+        "type": "response.completed",
+        "sequence_number": 9,
+        "response": {**_CREATED_RESPONSE_WITH_PRIORITY_TIER, "status": "completed"},
+    }
+    for event in (
+        _CREATED_WITH_PRIORITY_TIER,
+        _reasoning_delta("response.reasoning_summary_text.delta", "Weighing which fox story fits best.", 1),
+        _text_delta("Once upon a time", 2),
+        completed_without_usage,
+    ):
+        iterator._process_chunk(json.dumps(event))
+
+    usage: Final = iterator.completed_response.response.usage
+    reasoning_tokens: Final = litellm.token_counter(model="gpt-5.4-nano", text="Weighing which fox story fits best.")
+    assert usage.output_tokens_details.reasoning_tokens == reasoning_tokens
+    assert usage.output_tokens == reasoning_tokens + litellm.token_counter(
+        model="gpt-5.4-nano", text="Once upon a time"
+    )
+
+
+class _UpstreamThatTimesOutAfterRelayingOnlyReasoning:
+    headers: dict[str, str] = {}
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        for event in (
+            _CREATED_WITH_PRIORITY_TIER,
+            _reasoning_delta("response.reasoning_summary_text.delta", "Weighing which fox story fits best.", 1),
+        ):
+            yield f"data: {json.dumps(event)}\n\n".encode()
+        raise httpx.ReadTimeout("Timeout on reading data from socket")
+
+
+@pytest.mark.asyncio
+async def test_mid_stream_failure_bills_a_stream_that_relayed_only_reasoning() -> None:
+    logging_obj: Final = _openai_responses_logging_obj()
+    iterator: Final = _live_iterator(logging_obj, upstream=_UpstreamThatTimesOutAfterRelayingOnlyReasoning())
+
+    with pytest.raises(litellm.Timeout):
+        await _ChunkRecorder().drain(iterator)
+    await iterator._await_pending_logging()
+
+    recorded: Final[object] = logging_obj.model_call_details.get("combined_usage_object")
+    assert isinstance(recorded, Usage), "a stream that failed after reasoning deltas must still be billed"
+    assert recorded.completion_tokens == litellm.token_counter(
+        model="gpt-5.4-nano", text="Weighing which fox story fits best."
+    )
+
+
 async def test_native_responses_failure_without_local_counting_bills_zero_tokens_and_the_fixed_margin_before_returning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1011,15 +1202,20 @@ async def test_a_provider_failure_while_draining_a_cut_stream_logs_no_failure_si
     )
 
 
+_TEXT_READ_WHILE_DRAINING: Final = "Once upon a time there was a stream"
+
+
 class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
     headers: dict[str, str] = {}
 
-    def __init__(self) -> None:
+    def __init__(self, usage: dict[str, int | None]) -> None:
         self.released: Final = asyncio.Event()
+        self.usage: Final = usage
 
     async def aiter_bytes(self) -> AsyncIterator[bytes]:
         yield f"data: {json.dumps(_CREATED_WITH_PRIORITY_TIER)}\n\n".encode()
         await self.released.wait()
+        yield f"data: {json.dumps(_text_delta(_TEXT_READ_WHILE_DRAINING, 8))}\n\n".encode()
         failed: Final = {
             "type": "response.failed",
             "sequence_number": 9,
@@ -1027,7 +1223,7 @@ class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
                 **_CREATED_RESPONSE_WITH_PRIORITY_TIER,
                 "status": "failed",
                 "error": {"code": "server_error", "message": "The model had an internal error"},
-                "usage": {"input_tokens": 400, "output_tokens": 9, "total_tokens": 409},
+                "usage": self.usage,
             },
         }
         yield f"data: {json.dumps(failed)}\n\n".encode()
@@ -1038,12 +1234,30 @@ class _UpstreamWhoseProviderFailsTheResponseOnceReleased:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disable_counting", (False, True))
+@pytest.mark.parametrize(
+    ("usage", "billed_counts"),
+    (
+        ({"input_tokens": 400, "output_tokens": 9, "total_tokens": 409}, lambda estimated_output: (400, 9, 409)),
+        (
+            {"input_tokens": 400, "output_tokens": None, "total_tokens": None},
+            lambda estimated_output: (400, estimated_output, 400 + estimated_output),
+        ),
+    ),
+    ids=("reported", "null_output_tokens"),
+)
 async def test_a_response_the_provider_fails_while_draining_is_billable_with_the_usage_that_event_reports(
     monkeypatch: pytest.MonkeyPatch,
     disable_counting: bool,
+    usage: dict[str, int | None],
+    billed_counts: Callable[[int], tuple[int, int, int]],
 ) -> None:
+    estimated_output: Final = (
+        0
+        if disable_counting
+        else litellm.token_counter(model="gpt-5.4-nano", text=_TEXT_READ_WHILE_DRAINING, count_response_tokens=True)
+    )
     monkeypatch.setattr(litellm, "disable_token_counter", disable_counting)
-    upstream: Final = _UpstreamWhoseProviderFailsTheResponseOnceReleased()
+    upstream: Final = _UpstreamWhoseProviderFailsTheResponseOnceReleased(usage)
     iterator, recorder = _recorded_stream(monkeypatch, upstream)
     iterator.outlive_consumer_until_settled()
 
@@ -1057,7 +1271,7 @@ async def test_a_response_the_provider_fails_while_draining_is_billable_with_the
     assert (recorder.success_payloads, recorder.failure_payloads) == ((), ())
     assert incomplete_event is not None, "no failure log bills a response that failed after its client left"
     billed: Final = incomplete_event.response.usage
-    assert (billed.input_tokens, billed.output_tokens, billed.total_tokens) == (400, 9, 409)
+    assert (billed.input_tokens, billed.output_tokens, billed.total_tokens) == billed_counts(estimated_output)
 
 
 class _UpstreamThatFailsOnceReleasedAfterRelayingText:

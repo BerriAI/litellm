@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Final
 
 import packaging
 
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls
 
 if TYPE_CHECKING:
@@ -175,7 +176,7 @@ class LunaryLogger:
                 parent_run_id=metadata.get("parent_run_id", None),
                 user_id=user_id,
                 name=model,
-                input=parse_messages(input),
+                input=parse_messages(logged_request_messages(input)),
                 timestamp=start_time.astimezone(timezone.utc).isoformat(),
                 template_id=template_id,
                 metadata=metadata,

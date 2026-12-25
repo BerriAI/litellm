@@ -122,10 +122,9 @@ class TestDeepgramMockTranscription:
                 {"version": "latest"},
                 "https://api.deepgram.com/v1/listen?model=nova-2&version=latest",
             ),
-            # Language parameter should be excluded
             (
-                {"language": "en", "punctuate": True},
-                "https://api.deepgram.com/v1/listen?model=nova-2&punctuate=true",
+                {"language": "multi", "punctuate": True},
+                "https://api.deepgram.com/v1/listen?model=nova-2&language=multi&punctuate=true",
             ),
             # Multiple parameters with boolean conversion
             (
@@ -187,8 +186,6 @@ class TestDeepgramMockTranscription:
                 assert "smart_format=true" in actual_url
                 assert "tier=enhanced" in actual_url
                 assert actual_url.startswith("https://api.deepgram.com/v1/listen?")
-                # Ensure language is not included even if it was in optional_params for other tests
-                assert "language=" not in actual_url
             else:
                 assert (
                     actual_url == expected_url

@@ -23,6 +23,7 @@ from pydantic import (
     PrivateAttr,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     ValidatorFunctionWrapHandler,
     WrapValidator,
     field_validator,
@@ -38,6 +39,7 @@ from typing_extensions import (
 
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
+from litellm.exceptions import CONTEXT_LENGTH_EXCEEDED_CODE
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     OTEL_DESTINATION_VALIDATORS,
     validate_arize_otlp_protocol_value,
@@ -45,8 +47,10 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     validate_langfuse_span_scope_value,
     validate_no_callback_env_reference,
 )
+from litellm.litellm_core_utils.routing_common_utils import extract_fallback_failure_detail
 from litellm.models.budget import BudgetLimitList, BudgetLimits, BudgetRolloverCap
 from litellm.proxy.auth.access_group_rules import AccessGroupRule, _validate_rules
+from litellm.proxy.common_utils.budget_alerts import OrganizationBudgetMetadata
 from litellm.proxy.mcp_server.stdio_gate import MCP_STDIO_DISABLED_MESSAGE, is_mcp_stdio_enabled
 from litellm.types.agents import (
     AgentCaller as AgentCaller,  # noqa: PLC0414  # public re-export
@@ -61,7 +65,8 @@ from litellm.types.integrations.compression_interception import (
 from litellm.types.integrations.otel_span_attributes import (
     SpanAttributes as SpanAttributes,  # noqa: PLC0414  # public re-export
 )
-from litellm.types.integrations.slack_alerting import AlertType
+from litellm.types.integrations.slack_alerting import AlertType as AlertType  # noqa: PLC0414  # re-exported
+from litellm.types.integrations.slack_alerting import ConfigurableAlertType
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -106,7 +111,7 @@ from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
 from litellm.types.proxy.skill_scanning import SkillScannerConfig
 from litellm.types.proxy.spend_capture_rate import SpendCaptureRateCheckSettings
-from litellm.types.router import AllowedModelRegion, RouterErrors, UpdateRouterConfig
+from litellm.types.router import AllowedModelRegion, CodexPriority, RouterErrors, UpdateRouterConfig
 from litellm.types.router_weights import validate_router_settings_dict
 from litellm.types.secret_managers.main import KeyManagementSystem
 from litellm.types.utils import (
@@ -187,22 +192,22 @@ class SupportedDBObjectType(str, enum.Enum):
     GUARDRAILS = "guardrails"
     POLICIES = "policies"
     VECTOR_STORES = "vector_stores"
+    VECTOR_STORE_INDEXES = "vector_store_indexes"
+    AGENTS = "agents"
     PASS_THROUGH_ENDPOINTS = "pass_through_endpoints"
     PROMPTS = "prompts"
     MODEL_COST_MAP = "model_cost_map"
+    SEARCH_TOOLS = "search_tools"
     TOOLS = "tools"
+    ANTHROPIC_BETA_HEADERS = "anthropic_beta_headers"
+    SSO_SETTINGS = "sso_settings"
+    CACHE_SETTINGS = "cache_settings"
+    SEMANTIC_FILTER_SETTINGS = "semantic_filter_settings"
     CONFIG_OVERRIDES = "config_overrides"
     WEBSEARCH_INTERCEPTION_SETTINGS = "websearch_interception_settings"
 
     def __str__(self):
         return str(self.value)
-
-
-class LiteLLMTeamRoles(enum.Enum):
-    # team admin
-    TEAM_ADMIN = "admin"
-    # team member
-    TEAM_MEMBER = "user"
 
 
 from litellm.types.proxy.auth.user_roles import (  # noqa: E402  # re-export after the definitions above
@@ -228,6 +233,10 @@ class LitellmTableNames(str, enum.Enum):
     UI_SETTINGS_TABLE_NAME = "LiteLLM_UISettings"
     AGENT_TABLE_NAME = "LiteLLM_AgentsTable"
     GUARDRAILS_TABLE_NAME = "LiteLLM_GuardrailsTable"
+    MCP_SERVER_TABLE_NAME = "LiteLLM_MCPServerTable"
+    ROLE_TABLE_NAME = "LiteLLM_Role"
+    ROLE_ASSIGNMENT_TABLE_NAME = "LiteLLM_RoleAssignment"
+    MCP_TOOLSET_TABLE_NAME = "LiteLLM_MCPToolsetTable"
 
 
 from litellm.types.integrations.slack_alerting import (
@@ -261,6 +270,11 @@ class LiteLLMRoutes(enum.Enum):
         "/openai/deployments/{model}/chat/completions",
         "/chat/completions",
         "/v1/chat/completions",
+        "/v1/litellm-chat/conversations",
+        "/v1/litellm-chat/conversations/{chat_id}",
+        "/v1/litellm-chat/vercel-ai/chat",
+        "/v1/litellm-chat/a2a-agents",
+        "/v1/litellm-chat/mcp-servers",
         "/cursor/chat/completions",
         "/cursor/models",
         "/cursor/v1/models",
@@ -315,21 +329,10 @@ class LiteLLMRoutes(enum.Enum):
         # fine_tuning
         "/fine_tuning/jobs",
         "/v1/fine_tuning/jobs",
+        "/fine_tuning/jobs/{fine_tuning_job_id}",
+        "/v1/fine_tuning/jobs/{fine_tuning_job_id}",
         "/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
         "/v1/fine_tuning/jobs/{fine_tuning_job_id}/cancel",
-        # assistants-related routes
-        "/assistants",
-        "/v1/assistants",
-        "/v1/assistants/{assistant_id}",
-        "/assistants/{assistant_id}",
-        "/threads",
-        "/v1/threads",
-        "/threads/{thread_id}",
-        "/v1/threads/{thread_id}",
-        "/threads/{thread_id}/messages",
-        "/v1/threads/{thread_id}/messages",
-        "/threads/{thread_id}/runs",
-        "/v1/threads/{thread_id}/runs",
         # models
         *MODEL_LIST_ROUTES,
         # token counter
@@ -477,6 +480,7 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/skills",
         "/skill-hub/skills/upload",
         "/skill-hub/skills/import",
+        "/skill-hub/skills/scan",
         "/skill-hub/skills/{name}",
         "/skill-hub/skills/{name}/archive",
         "/skill-hub/skills/{name}/content",
@@ -489,6 +493,8 @@ class LiteLLMRoutes(enum.Enum):
         "/skill-hub/skills/{name}/publish",
         "/skill-hub/skills/{name}/unpublish",
         "/skill-hub/skills/{name}/upload",
+        "/skill-hub/skills/{name}/refresh",
+        "/skill-hub/refresh-schedule",
         "/skill-hub/submissions",
         "/skill-hub/submissions/{submission_id}",
         "/skill-hub/submissions/{submission_id}/archive",
@@ -546,6 +552,7 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/mcp/server",
         "/v1/mcp/server/{path:path}",
         "/v1/mcp/sessions",
+        "/v1/mcp/logs",
     ]
 
     # Backwards-compat union — virtual keys may be configured with
@@ -575,24 +582,53 @@ class LiteLLMRoutes(enum.Enum):
         "/v1/agents/identity/providers/okta",
     )
 
+    agent_change_routes = (
+        "/v1/change_requests",
+        "/v1/change_requests/agents",
+        "/v1/change_requests/{change_id}",
+        "/v1/change_requests/{change_id}/withdraw",
+        "/v1/change_requests/{change_id}/decide",
+        "/v1/agents/{agent_id}/rollback",
+    )
+
+    # Cloud agent discovery — control-plane. Separate from agent_management_routes, which
+    # keys limited to llm_api_routes can reach.
+    agent_discovery_routes = (
+        "/v1/agents/discovery/sources",
+        "/v1/agents/discovery/sources/{source_id}",
+        "/v1/agents/discovery/sources/{source_id}/sync",
+        "/v1/agents/discovery/stop",
+        "/v1/agents/discovery/resume",
+        "/v1/agents/discovery/inventory",
+    )
+
     # Backwards-compat union — virtual keys may be configured with
     # allowed_routes=["agent_routes"], which should cover both halves.
-    agent_routes = agent_inference_routes + agent_management_routes
+    agent_routes = agent_inference_routes + agent_management_routes + agent_change_routes
 
     google_routes = [
+        "/antigravity/code-assist/v1internal:{method}",
+        "/antigravity/code-assist/v1internal/operations/{operation}",
         "/v1beta/models/{model_name:path}:countTokens",
         "/v1beta/models/{model_name:path}:generateContent",
         "/v1beta/models/{model_name:path}:streamGenerateContent",
+        "/v1/models/{model_name:path}:countTokens",
+        "/v1/models/{model_name:path}:generateContent",
+        "/v1/models/{model_name:path}:streamGenerateContent",
         "/models/{model_name:path}:countTokens",
         "/models/{model_name:path}:generateContent",
         "/models/{model_name:path}:streamGenerateContent",
+        "/v1beta/decisions",
         # Google Interactions API
         "/interactions",
         "/v1beta/interactions",
+        "/v1/interactions",
         "/interactions/{interaction_id}",
         "/v1beta/interactions/{interaction_id}",
+        "/v1/interactions/{interaction_id}",
         "/interactions/{interaction_id}/cancel",
         "/v1beta/interactions/{interaction_id}/cancel",
+        "/v1/interactions/{interaction_id}/cancel",
         # Google Managed Agents API
         "/v1beta/agents",
         "/v1beta/agents/{name}",
@@ -635,6 +671,7 @@ class LiteLLMRoutes(enum.Enum):
         "/user/info",
         "/v2/user/info",
         "/management/v1/users/me",
+        "/management/v1/users/me/permissions",
         "/model/info",
         "/v1/model/info",
         "/v2/model/info",
@@ -689,6 +726,7 @@ class LiteLLMRoutes(enum.Enum):
     team_service_account_key_routes = (
         KeyManagementRoutes.KEY_GENERATE.value,
         KeyManagementRoutes.KEY_UPDATE.value,
+        KeyManagementRoutes.KEY_DELETE.value,
     )
 
     management_routes = (
@@ -751,6 +789,10 @@ class LiteLLMRoutes(enum.Enum):
             "/jwt/key/mapping/delete",
             "/jwt/key/mapping/list",
             "/jwt/key/mapping/info",
+            "/management/v1/roles",
+            "/management/v1/roles/{role_id}",
+            "/management/v1/users/{user_id:path}/roles",
+            "/management/v1/users/{user_id:path}/roles/{role_id}",
             "/management/v1/customer_organizations",
             "/management/v1/apps",
             "/management/v1/apps/{app_id}",
@@ -771,6 +813,8 @@ class LiteLLMRoutes(enum.Enum):
         + key_management_routes
         + mcp_management_routes
         + list(agent_management_routes)
+        + list(agent_change_routes)
+        + list(agent_discovery_routes)
         + list(skill_hub_routes)
     )
 
@@ -832,6 +876,8 @@ class LiteLLMRoutes(enum.Enum):
             "/public/agent_hub",
             "/public/mcp_hub",
             "/public/skill_hub",
+            "/public/artifact",
+            "/public/artifact/upload",
             "/public/litellm_model_cost_map",
             "/moyai/connect/exchange",
         )
@@ -899,6 +945,7 @@ class LiteLLMRoutes(enum.Enum):
             # Create/update/delete and test_connection stay admin-only.
             "/search_tools/list",
             "/search_tools/ui/available_providers",
+            "/model/provider_plugins",
         ]
         + spend_tracking_routes
         + key_management_routes
@@ -935,6 +982,12 @@ class LiteLLMRoutes(enum.Enum):
         "/management/v1/customer_teams/daily/activity",
         "/management/v1/customer_members/daily/activity",
         *own_spend_log_routes,
+        # Every handler scopes artifacts to the caller: listing and opening return only what they may view, and
+        # sharing or deleting needs the owner or a proxy admin.
+        "/artifact/list",
+        "/artifact/{artifact_id}",
+        "/artifact/{artifact_id}/comments",
+        "/artifact/{artifact_id}/comments/{comment_id}",
         "/lens",
         "/lens/{path:path}",
         "/telemetry/ui_events",
@@ -1028,6 +1081,8 @@ class LiteLLMRoutes(enum.Enum):
         # Agent registry - reads are role-scoped and writes are proxy-admin-gated
         # inside agent_endpoints/endpoints.py
         *agent_management_routes,
+        *agent_change_routes,
+        *agent_discovery_routes,
         *skill_hub_routes,
     ]  # routes that manage their own allowed/disallowed logic
 
@@ -1158,6 +1213,10 @@ class LiteLLMPromptInjectionParams(LiteLLMPydanticObjectBase):
         default=False,
         description="Return rejected request error message as a string to the user. Default behaviour is to raise an exception.",
     )
+    fail_closed: bool = Field(
+        default=False,
+        description="Raise an HTTP 500 error if an unexpected error occurs during prompt injection detection instead of allowing the request through.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -1238,6 +1297,7 @@ class ModelInfo(LiteLLMPydanticObjectBase):
         | None
     )
     discoverable: bool | None = None
+    codex_priority: CodexPriority = None
 
     model_config = ConfigDict(protected_namespaces=(), extra="allow")
 
@@ -1378,6 +1438,8 @@ class KeyRequest(LiteLLMPydanticObjectBase):
     @model_validator(mode="before")
     @classmethod
     def validate_at_least_one(cls, values):
+        if isinstance(values, bytes):
+            return values
         if not values.get("keys") and not values.get("key_aliases"):
             raise ValueError("At least one of 'keys' or 'key_aliases' must be provided.")
         return values
@@ -1793,36 +1855,12 @@ class MCPSubmissionsSummary(LiteLLMPydanticObjectBase):
 ######## Skills API Types ########
 
 
-from litellm.models.skills import (  # noqa: E402  # public re-export
-    NewSkillRequest as NewSkillRequest,  # noqa: PLC0414  # public re-export
-)
-
-
-class UpdateSkillRequest(LiteLLMPydanticObjectBase):
-    """Request to update an existing skill"""
-
-    skill_id: str
-    display_title: str | None = None
-    description: str | None = None
-    instructions: str | None = None
-    file_content: bytes | None = None  # Binary content of skill files (zip)
-    file_name: str | None = None  # Original filename
-    file_type: str | None = None  # MIME type
-    metadata: dict[str, Any] | None = None
-
-
 from litellm.models.skills import (  # noqa: E402
     LiteLLM_SkillsTable as LiteLLM_SkillsTable,
 )
-
-
-class ListSkillsRequest(LiteLLMPydanticObjectBase):
-    """Request to list skills from LiteLLM database"""
-
-    limit: int | None = 20
-    offset: int | None = 0
-
-
+from litellm.models.skills import (  # noqa: E402  # public re-export
+    NewSkillRequest as NewSkillRequest,  # noqa: PLC0414  # public re-export
+)
 from litellm.types.proxy.management_endpoints.user_requests import (  # noqa: E402  # re-export after the definitions above
     NewUserRequest as NewUserRequest,  # noqa: PLC0414  # public re-export
 )
@@ -1944,17 +1982,6 @@ class BudgetDeleteRequest(LiteLLMPydanticObjectBase):
     id: str
 
 
-class CustomerBase(LiteLLMPydanticObjectBase):
-    user_id: str
-    alias: str | None = None
-    spend: float = 0.0
-    allowed_model_region: AllowedModelRegion | None = None
-    default_model: str | None = None
-    budget_id: str | None = None
-    litellm_budget_table: BudgetNewRequest | None = None
-    blocked: bool = False
-
-
 def reject_unknown_customer_fields(request: type[BaseModel], values: object) -> object:
     if not isinstance(values, dict):
         return values
@@ -1995,6 +2022,8 @@ class NewCustomerRequest(BudgetNewRequest):
     @model_validator(mode="before")
     @classmethod
     def check_user_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if values.get("max_budget") is not None and values.get("budget_id") is not None:
             raise ValueError("Set either 'max_budget' or 'budget_id', not both.")
 
@@ -2197,22 +2226,6 @@ class PatchTeamRequest(UpdateTeamRequest):
     team_id: str | None = None
 
 
-class ResetTeamBudgetRequest(LiteLLMPydanticObjectBase):
-    """
-    internal type used to reset the budget on a team
-    used by reset_budget()
-
-    team_id: str
-    spend: float
-    budget_reset_at: datetime
-    """
-
-    team_id: str
-    spend: float
-    budget_reset_at: datetime
-    updated_at: datetime
-
-
 class DeleteTeamRequest(LiteLLMPydanticObjectBase):
     team_ids: list[str]  # required
 
@@ -2238,6 +2251,14 @@ class BlockModelRequest(LiteLLMPydanticObjectBase):
 CALLBACK_VAR_NAMES: Final = frozenset({*StandardCallbackDynamicParams.__annotations__, *OTEL_DESTINATION_VARS})
 
 
+STORED_CALLBACK_ENTRY: Final = "stored_callback_entry"
+"""Validation context key for entries read back from key or team metadata.
+
+A new entry with a null variable is rejected. An entry stored before that check keeps resolving the way it always
+has, so a callback that works today is not dropped at request time.
+"""
+
+
 class AddTeamCallback(LiteLLMPydanticObjectBase):
     callback_name: str
     callback_type: Literal["success", "failure", "success_and_failure"] | None = "success_and_failure"
@@ -2245,13 +2266,20 @@ class AddTeamCallback(LiteLLMPydanticObjectBase):
 
     @model_validator(mode="before")
     @classmethod
-    def validate_callback_vars(cls, values):
+    def validate_callback_vars(cls, values, info: ValidationInfo):
+        if isinstance(values, bytes):
+            return values
+        is_stored_entry: Final = bool(info.context and info.context.get(STORED_CALLBACK_ENTRY))
         callback_vars: Final = values.get("callback_vars", {})
         for key, value in callback_vars.items():
             if key not in CALLBACK_VAR_NAMES:
                 raise ValueError(f"Invalid callback variable: {key}. Must be one of {set(CALLBACK_VAR_NAMES)}")
             if key in OTEL_DESTINATION_VARS and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string, got {type(value).__name__}")
+            if key == "arize_project_name" and value is not None and not isinstance(value, str):
+                raise ValueError(f"{key} must be a string, got {type(value).__name__}")
+            if value is None and not is_stored_entry:
+                continue
             callback_vars[key] = str(value)
             validate_no_callback_env_reference(key, callback_vars[key], source="key/team callback metadata")
             if key == "langfuse_environment":
@@ -2315,6 +2343,15 @@ class TeamCallbackMetadata(LiteLLMPydanticObjectBase):
         return values
 
 
+from litellm.models.budget import (  # noqa: E402
+    LiteLLM_BudgetTable as LiteLLM_BudgetTable,
+)
+from litellm.models.budget import (  # noqa: E402
+    LiteLLM_BudgetTableFull as LiteLLM_BudgetTableFull,
+)
+from litellm.models.budget import (  # noqa: E402
+    LiteLLM_TeamMemberTable as LiteLLM_TeamMemberTable,
+)
 from litellm.models.object_permission import (  # noqa: E402
     LiteLLM_ObjectPermissionTable as LiteLLM_ObjectPermissionTable,
 )
@@ -2327,27 +2364,12 @@ from litellm.models.team import (  # noqa: E402
 )
 
 
-class TeamRequest(LiteLLMPydanticObjectBase):
-    teams: list[str]
-
-
-from litellm.models.budget import (  # noqa: E402
-    LiteLLM_BudgetTable as LiteLLM_BudgetTable,
-)
-from litellm.models.budget import (  # noqa: E402
-    LiteLLM_BudgetTableFull as LiteLLM_BudgetTableFull,
-)
-from litellm.models.budget import (  # noqa: E402
-    LiteLLM_TeamMemberTable as LiteLLM_TeamMemberTable,
-)
-
-
 class NewOrganizationRequest(LiteLLM_BudgetTable):
     organization_id: str | None = None
     organization_alias: str
     models: list = []
     budget_id: str | None = None
-    metadata: dict | None = None
+    metadata: OrganizationBudgetMetadata | None = None
     model_rpm_limit: dict[str, int] | None = None
     model_tpm_limit: dict[str, int] | None = None
 
@@ -2433,6 +2455,13 @@ class PassThroughGenericEndpoint(LiteLLMPydanticObjectBase):
         default=False,
         description="Forward caller traceparent and tracestate even when forward_headers is disabled, "
         "without injecting LiteLLM trace context on this HTTP endpoint.",
+    )
+    strip_litellm_params: bool = Field(
+        default=True,
+        description="Remove top-level request body keys that share a name with a LiteLLM parameter "
+        "(litellm.types.utils.all_litellm_params, e.g. metadata, tags, order, id) before forwarding. "
+        "Set to False to send the target those keys as the client sent them. "
+        "LiteLLM reads them for its own use either way.",
     )
     auth: bool = Field(
         default=True,
@@ -2650,6 +2679,22 @@ DEFAULT_RESPONSES_WEBSOCKET_SESSION_LIMIT_SECONDS: Final[float] = 3600.0
 RequiredCustomerHeaders: TypeAlias = tuple[Annotated[str, Field(pattern=r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")], ...]
 REQUIRED_CUSTOMER_HEADERS_SETTING: Final = "required_customer_headers"
 REQUIRED_CUSTOMER_HEADERS_ADAPTER: Final = TypeAdapter[RequiredCustomerHeaders](RequiredCustomerHeaders)
+CLAUDE_CODE_GATEWAY_SETTING: Final = "claude_code_gateway"
+CLI_SSO_DEFAULT_TEAM_ID: Final = "default_team_id"
+CLI_SSO_AUTO_ENROLL: Final = "auto_enroll"
+
+
+class ClaudeCodeGatewaySettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    default_team_id: Annotated[str, Field(pattern=r"\S")] | None = None
+    auto_enroll: bool = False
+
+    @model_validator(mode="after")
+    def _require_team_for_auto_enrollment(self) -> Self:
+        if self.auto_enroll and self.default_team_id is None:
+            raise ValueError("auto_enroll requires default_team_id")
+        return self
 
 
 class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
@@ -2665,6 +2710,16 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         ),
     )
 
+    team_guardrails_resolve_os_environ: bool = Field(
+        False,
+        strict=True,
+        description="Resolve os.environ/ references in the api_key and api_base of team-submitted guardrails, as config guardrails do. When false, those values stay as submitted.",
+    )
+    team_guardrails_apply_to_all_teams: bool = Field(
+        False,
+        strict=True,
+        description="Run a team-submitted guardrail on every team's requests. When false, it runs only on requests whose key belongs to the submitting team. A change applies to loaded guardrails at their next sync from the database.",
+    )
     ldap_sync: LDAPSyncSettings | None = Field(
         None,
         description="Periodically synchronize LDAP groups to teams and existing users' memberships. Requires Redis.",
@@ -2677,9 +2732,9 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     def validate_access_group_rules(cls, value: object) -> tuple[AccessGroupRule, ...] | None:
         return _validate_rules(value) if value is not None else None
 
-    use_spend_logs_ledger: bool = Field(
-        True,
-        description="Apply request accounting from stored SpendLogs deliveries. Set to false to roll back to the previous in-memory and Redis spend queues.",
+    use_spend_logs_ledger: bool | None = Field(
+        None,
+        description="Apply request accounting from stored SpendLogs deliveries for every request. Unset or false, only the Rust gateway and customer usage requests do, and every other request uses the in-memory and Redis spend queues.",
     )
     disable_spend_logs: bool = Field(
         False,
@@ -2699,6 +2754,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         False,
         description="Return 400 for a request whose merged guardrails (request, key, team, project, policy and model level) name a guardrail that is not registered on the proxy, instead of serving it without that guardrail.",
     )
+    fail_startup_on_invalid_guardrail: bool = Field(
+        False,
+        description="Refuse to start the proxy when a guardrail in the config file fails to initialize, for example because its mode or `stream_scope` is not supported or, for a guardrail that checks its API key at startup, the key is missing, instead of logging the error and serving traffic without that guardrail. A guardrail still loads when it reads its API key only on the first request, ignores an unknown setting, or replaces an invalid value of one of its own settings with the default. Guardrails stored in the database are not checked, so a guardrail saved from the Admin UI never stops a restart or a rollback.",
+    )
 
     request_tag_mappings: Sequence[RequestTagMapping] | None = Field(
         None,
@@ -2714,7 +2773,15 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             raise ValueError("Only one mapping is allowed for each baggage key/value, including its any-value fallback")
         return rules
 
+    parse_request_body_like_route: bool = Field(
+        True, strict=True, description="Parse request bodies consistently during authorization and routing."
+    )
     completion_model: str | None = Field(None, description="proxy level default model for all chat completion calls")
+    bill_all_guardrail_entries_on_failure: bool = Field(
+        False,
+        strict=True,
+        description="Include custom guardrail charges added after the proxy cleans request metadata on failed calls",
+    )
     max_in_flight_requests_per_worker: int | None = Field(
         None, gt=0, description="maximum concurrent requests handled by each worker"
     )
@@ -2913,7 +2980,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     cancel_on_disconnect: bool | None = Field(
         None,
-        description="cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure",
+        description="cancel the in-flight upstream LLM request (non-streaming) when the client disconnects, freeing backend capacity (e.g. a vLLM GPU slot); the request is logged as a 499 failure. A streamed chat completion whose client disconnects while the proxy is still waiting for the upstream call is cancelled whatever this setting says",
     )
     infer_model_from_keys: bool | None = Field(
         None,
@@ -2976,7 +3043,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         None,
         description="List of alerting integrations - e.g. `alerting: ['slack', 'webhook', 'email']`. 'slack' posts Slack-format messages to any Slack-compatible webhook (Slack, Rocket.Chat, Mattermost); 'webhook' posts structured JSON budget alerts to WEBHOOK_URL",
     )
-    alert_types: list[AlertType] | None = Field(
+    alert_types: list[ConfigurableAlertType] | None = Field(
         None,
         description="List of alerting types. By default it is all alerts",
     )
@@ -3087,7 +3154,11 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     supported_db_objects: list[SupportedDBObjectType] | None = Field(
         None,
-        description="Fine-grained control over which object types to load from the database when store_model_in_db is True. Available types: 'models', 'mcp', 'guardrails', 'vector_stores', 'pass_through_endpoints', 'prompts', 'model_cost_map', 'tools', 'config_overrides'. If not set, all objects are loaded (default behavior).",
+        description=(
+            "Fine-grained control over which object types to load from the database when store_model_in_db is True. "
+            f"Available types: {', '.join(repr(object_type.value) for object_type in SupportedDBObjectType)}. "
+            "If not set, all objects are loaded (default behavior)."
+        ),
     )
     self_serve_budget_policy: Literal["disabled", "lower_only", "ceiling"] | None = Field(
         None,
@@ -3156,7 +3227,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     spend_capture_rate_check: SpendCaptureRateCheckSettings | None = Field(
         None,
         description=(
-            "Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY). "
+            "Daily check of the spend LiteLLM captured against the provider's own bill (OpenAI via OPENAI_ADMIN_KEY, Anthropic via ANTHROPIC_ADMIN_KEY). "
             "Publishes litellm_spend_capture_rate per provider and alerts when the ratio over the lookback window "
             "falls under the threshold (default 0.9). Off unless set."
         ),
@@ -3285,9 +3356,23 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         default=False,
         description="Require aggregate MCP requests to include x-mcp-servers unless a toolset or gateway OAuth session already scopes the server. Off by default.",
     )
+    mcp_remove_single_server_prefix: bool = Field(
+        default=False,
+        description="When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.",
+    )
     require_key_mcp_access_defined: bool | None = Field(
         None,
         description="When true, a virtual key that grants no MCP servers of its own inherits none from its team, so the team acts as a ceiling rather than a default and the key reaches no MCP servers until it grants some explicitly or through an access group. Keyless subjects admitted through a gateway or the dashboard are unaffected, since team membership is their only access path. Default false: such a key inherits every MCP server its team holds.",
+    )
+    safeguards_classifier_model: str | None = Field(
+        None,
+        description="Model from your model list that reviews each tool call for Claude Code's auto mode when the model behind /v1/messages cannot. Takes a chat model, or a decision model such as Jev. A self-hosted decision model behind a provider that also serves chat needs model_info.mode set to decisions. Unset means no review.",
+    )
+    safeguards_classifier_threshold: float | None = Field(
+        None,
+        gt=0,
+        le=1,
+        description="Probability, above 0 and up to 1, from which a decision model set as safeguards_classifier_model flags a tool call. Lower catches more and raises more false alarms. Chat models ignore it. Unset means 0.7.",
     )
     mcp_client_id_header: str | None = Field(
         None,
@@ -3324,6 +3409,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     skill_scanner: SkillScannerConfig | None = Field(
         None, description="Opt-in external scanner for manual admin review of skill submissions"
+    )
+    skill_hub_refresh_tokens: Mapping[str, str] | None = Field(
+        None,
+        description="Read-only access tokens the scheduled Skills Hub refresh uses, one per Git host, e.g. {'gitlab.example.com': 'os.environ/GITLAB_SKILLS_TOKEN'}. A host on a port other than 443 is written as 'host:port'. A token is sent only to its own host. Can only be set in the YAML config file.",
     )
     mcp_required_fields: list[str] | None = Field(
         None,
@@ -3421,6 +3510,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             "budgets and the key owner's personal max_budget does not apply "
             "(see GitHub issue #12905)."
         ),
+    )
+    enable_change_requests: bool = Field(
+        default=False,
+        description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
     )
     agent_access_default_deny: bool = Field(
         False,
@@ -3537,6 +3630,7 @@ class UserInfoV2Response(LiteLLMPydanticObjectBase):
     effective_max_budget: float | None = Field(default=None, exclude_if=lambda value: value is None)
     tpm_limit: int | None = None
     rpm_limit: int | None = None
+    max_parallel_requests: int | None = None
     models: list[str] = []
     budget_duration: str | None = None
     budget_reset_at: datetime | None = None
@@ -3565,7 +3659,7 @@ class LiteLLM_OrganizationTableUpdate(LiteLLM_BudgetTable):
     organization_alias: str | None = None
     budget_id: str | None = None
     spend: float | None = None
-    metadata: dict | None = None
+    metadata: OrganizationBudgetMetadata | None = None
     models: list[str] | None = None
     updated_by: str | None = None
     object_permission: LiteLLM_ObjectPermissionBase | None = None
@@ -3598,7 +3692,7 @@ class OrganizationUpdateRequestV2(LiteLLMPydanticObjectBase):
 
     organization_alias: str | None = None
     models: list[str] | None = None
-    metadata: dict | None = None
+    metadata: OrganizationBudgetMetadata | None = None
     tpm_limit: int | None = None
     rpm_limit: int | None = None
     max_budget: float | None = None
@@ -3634,17 +3728,6 @@ class NewOrganizationResponse(LiteLLM_OrganizationTable):
 ### PROJECT MANAGEMENT TYPES ###
 
 
-class ProjectBase(LiteLLMPydanticObjectBase):
-    """Base fields shared by project create/update requests"""
-
-    project_id: str | None = None
-    project_alias: str | None = None
-    team_id: str | None = None
-    metadata: dict | None = None
-    models: list[str] | None = None
-    blocked: bool = False
-
-
 class NewProjectRequest(LiteLLM_BudgetTable):
     """Request model for POST /project/new"""
 
@@ -3668,6 +3751,8 @@ class NewProjectRequest(LiteLLM_BudgetTable):
     @model_validator(mode="before")
     @classmethod
     def set_model_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if "tags" in values and values["tags"] is not None:
             if not isinstance(values["tags"], list):
                 raise ValueError(f"tags must be a list of strings, got {type(values['tags']).__name__}")
@@ -3704,6 +3789,8 @@ class UpdateProjectRequest(LiteLLM_BudgetTable):
     @model_validator(mode="before")
     @classmethod
     def set_model_info(cls, values):
+        if isinstance(values, bytes):
+            return values
         if "tags" in values and values["tags"] is not None:
             if not isinstance(values["tags"], list):
                 raise ValueError(f"tags must be a list of strings, got {type(values['tags']).__name__}")
@@ -3821,10 +3908,6 @@ class LiteLLM_AuditLogs(LiteLLMPydanticObjectBase):
         return self
 
 
-class LiteLLM_SpendLogs_ResponseObject(LiteLLMPydanticObjectBase):
-    response: list[LiteLLM_SpendLogs | Any] | None = None
-
-
 def _none_when_invalid(value: object, handler: ValidatorFunctionWrapHandler) -> object:
     try:
         return handler(value)
@@ -3847,14 +3930,17 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
 
     tools: list[dict] | None = None
     tool_choice: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
-    drop_params: bool | None = None
+    drop_params: bool | None = Field(default=None, validation_alias=AliasChoices("drop_params", "best_effort"))
     additional_drop_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
+    allowed_openai_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
     reasoning_effort: JsonValue = None
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None
+    instructions: JsonValue = None
+    extra_body: JsonValue = None
     system_instruction: JsonValue = Field(
         default=None,
         validation_alias=AliasChoices("systemInstruction", "system_instruction"),
@@ -4182,7 +4268,6 @@ class SpendLogsMetadata(TypedDict):
 
 
 class SpendLogsPayload(TypedDict):
-    ai_tool: NotRequired[ReadOnly[str | None]]
     accounting_payload: NotRequired[Mapping[str, object]]  # writable-ok: capture before buffering
     accounting_log_disabled: NotRequired[bool]  # writable-ok: capture logging mode before buffering
     accounting_delivery_id: NotRequired[str]  # writable-ok: assigned once before buffering
@@ -4231,14 +4316,29 @@ class ManagementEndpointLoggingPayload(LiteLLMPydanticObjectBase):
     end_time: datetime | None = None
 
 
+# Litellm router.py returns "No healthy deployment available" when there are no deployments available
+# Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
+_NO_DEPLOYMENT_MESSAGES: Final = ("No healthy deployment available", "No deployments available")
+_RATE_LIMIT_ERROR_PREFIX: Final = "litellm.RateLimitError: "
+
+
+def _is_router_no_deployment_error(detail: str) -> bool:
+    return detail.removeprefix(_RATE_LIMIT_ERROR_PREFIX).startswith(_NO_DEPLOYMENT_MESSAGES)
+
+
 def proxy_exception_status_code(message: str, code: str) -> str:
-    # Litellm router.py returns "No healthy deployment available" when there are no deployments available
-    # Should map to 429 errors https://github.com/BerriAI/litellm/issues/2487
-    if "No healthy deployment available" in message or "No deployments available" in message:
+    fallback_failure: Final = extract_fallback_failure_detail(message)
+    if fallback_failure is not None:
+        return "429" if _is_router_no_deployment_error(fallback_failure) else code
+    if any(no_deployment in message for no_deployment in _NO_DEPLOYMENT_MESSAGES):
         return "429"
     if RouterErrors.no_deployments_with_tag_routing.value in message:
         return "401"
     return code
+
+
+def openai_error_body_code(carried_code: object, status_code: str) -> str:
+    return CONTEXT_LENGTH_EXCEEDED_CODE if carried_code == CONTEXT_LENGTH_EXCEEDED_CODE else status_code
 
 
 class ProxyException(Exception):
@@ -4253,6 +4353,7 @@ class ProxyException(Exception):
         headers: dict[str, str] | None = None,
         openai_code: str | None = None,  # maps to 'code'  in openai
         provider_specific_fields: dict[str, object] | None = None,
+        keep_status: bool = False,
     ):
         self.message = str(message)
         super().__init__(self.message)
@@ -4269,7 +4370,7 @@ class ProxyException(Exception):
                     headers[k] = str(v)
         self.headers = headers or {}
         self.provider_specific_fields = provider_specific_fields
-        self.code = proxy_exception_status_code(self.message, self.code)
+        self.code = self.code if keep_status else proxy_exception_status_code(self.message, self.code)
 
     def to_dict(self) -> dict:
         """Converts the ProxyException instance to a dictionary."""
@@ -4277,7 +4378,7 @@ class ProxyException(Exception):
             "message": self.message,
             "type": self.type,
             "param": self.param,
-            "code": self.code,
+            "code": openai_error_body_code(self.openai_code, self.code),
         }
         if self.provider_specific_fields:
             error_dict["provider_specific_fields"] = self.provider_specific_fields
@@ -4433,6 +4534,11 @@ class ProxyErrorTypes(str, enum.Enum):
     Organization does not have access to the vector store
     """
 
+    project_vector_store_access_denied = "project_vector_store_access_denied"
+    """
+    Project does not have access to the vector store
+    """
+
     user_vector_store_access_denied = "user_vector_store_access_denied"
     """
     User does not have access to the vector store
@@ -4487,7 +4593,7 @@ class ProxyErrorTypes(str, enum.Enum):
 
     @classmethod
     def get_vector_store_access_error_type_for_object(
-        cls, object_type: Literal["key", "team", "org", "user"]
+        cls, object_type: Literal["key", "team", "org", "project", "user"]
     ) -> "ProxyErrorTypes":
         """
         Get the vector store access error type for object_type
@@ -4498,6 +4604,8 @@ class ProxyErrorTypes(str, enum.Enum):
             return cls.team_vector_store_access_denied
         elif object_type == "org":
             return cls.org_vector_store_access_denied
+        elif object_type == "project":
+            return cls.project_vector_store_access_denied
         elif object_type == "user":
             return cls.user_vector_store_access_denied
 
@@ -4536,19 +4644,11 @@ class SSOUserDefinedValues(TypedDict):
     budget_duration: str | None
 
 
-from litellm.types.integrations.slack_alerting import (
-    VirtualKeyEvent as VirtualKeyEvent,  # noqa: E402, PLC0414  # public re-export
-)
-
-
-class CreatePassThroughEndpoint(LiteLLMPydanticObjectBase):
-    path: str
-    target: str
-    headers: dict
-
-
 from litellm.models.team_membership import (  # noqa: E402
     LiteLLM_TeamMembership as LiteLLM_TeamMembership,
+)
+from litellm.types.integrations.slack_alerting import (
+    VirtualKeyEvent as VirtualKeyEvent,  # noqa: E402, PLC0414  # public re-export
 )
 
 #### Organization / Team Member Requests ####
@@ -4748,11 +4848,6 @@ class OrganizationMemberUpdateRequest(OrganizationMemberDeleteRequest):
         return value
 
 
-class OrganizationMemberUpdateResponse(MemberUpdateResponse):
-    organization_id: str
-    max_budget_in_organization: float
-
-
 ##########################################
 
 
@@ -4936,45 +5031,6 @@ class JWTKeyItem(TypedDict, total=False):
 
 
 JWKKeyValue = list[JWTKeyItem] | JWTKeyItem
-
-
-class JWKUrlResponse(TypedDict, total=False):
-    keys: JWKKeyValue
-
-
-class UserManagementEndpointParamDocStringEnums(str, enum.Enum):
-    user_id_doc_str = "Optional[str] - Specify a user id. If not set, a unique id will be generated."
-    user_alias_doc_str = "Optional[str] - A descriptive name for you to know who this user id refers to."
-    teams_doc_str = "Optional[list] - specify a list of team id's a user belongs to."
-    user_email_doc_str = "Optional[str] - Specify a user email."
-    send_invite_email_doc_str = "Optional[bool] - Specify if an invite email should be sent."
-    user_role_doc_str = """Optional[str] - Specify a user role - "proxy_admin", "proxy_admin_viewer", "internal_user", "internal_user_viewer", "team", "customer". Info about each role here: `https://github.com/BerriAI/litellm/litellm/proxy/_types.py#L20`"""
-    max_budget_doc_str = """Optional[float] - Specify max budget for a given user."""
-    budget_duration_doc_str = """Optional[str] - Budget is reset at the end of specified duration. If not set, budget is never reset. You can set duration as seconds ("30s"), minutes ("30m"), hours ("30h"), days ("30d"), months ("1mo")."""
-    models_doc_str = (
-        """Optional[list] - Model_name's a user is allowed to call. (if empty, key is allowed to call all models)"""
-    )
-    tpm_limit_doc_str = """Optional[int] - Specify tpm limit for a given user (Tokens per minute)"""
-    rpm_limit_doc_str = """Optional[int] - Specify rpm limit for a given user (Requests per minute)"""
-    auto_create_key_doc_str = """bool - Default=True. Flag used for returning a key as part of the /user/new response"""
-    aliases_doc_str = """Optional[dict] - Model aliases for the user - [Docs](https://litellm.vercel.app/docs/proxy/virtual_keys#model-aliases)"""
-    config_doc_str = """Optional[dict] - [DEPRECATED PARAM] User-specific config."""
-    allowed_cache_controls_doc_str = """Optional[list] - List of allowed cache control values. Example - ["no-cache", "no-store"]. See all values - https://docs.litellm.ai/docs/proxy/caching#turn-on--off-caching-per-request-"""
-    blocked_doc_str = """Optional[bool] - [Not Implemented Yet] Whether the user is blocked."""
-    guardrails_doc_str = """Optional[List[str]] - [Not Implemented Yet] List of active guardrails for the user"""
-    permissions_doc_str = (
-        """Optional[dict] - [Not Implemented Yet] User-specific permissions, eg. turning off pii masking."""
-    )
-    metadata_doc_str = """Optional[dict] - Metadata for user, store information for user. Example metadata = {"team": "core-infra", "app": "app2", "email": "ishaan@berri.ai" }"""
-    max_parallel_requests_doc_str = """Optional[int] - Rate limit a user based on the number of parallel requests. Raises 429 error, if user's parallel requests > x."""
-    model_max_budget_doc_str = """Optional[dict] - Model-specific max budget for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-budgets-to-keys)"""
-    model_rpm_limit_doc_str = """Optional[float] - Model-specific rpm limit for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-limits-to-keys)"""
-    model_tpm_limit_doc_str = """Optional[float] - Model-specific tpm limit for user. [Docs](https://docs.litellm.ai/docs/proxy/users#add-model-specific-limits-to-keys)"""
-    spend_doc_str = (
-        """Optional[float] - Amount spent by user. Default is 0. Will be updated by proxy whenever user is used."""
-    )
-    team_id_doc_str = """Optional[str] - [DEPRECATED PARAM] The team id of the user. Default is None."""
-    duration_doc_str = """Optional[str] - Duration for the key auto-created on `/user/new`. Default is None."""
 
 
 PassThroughEndpointLoggingResultValues = (
@@ -5184,6 +5240,15 @@ class UnregisteredJWTClientBehavior(str, enum.Enum):
     LINK_ONLY = "link_only"
 
 
+def _refuse_null(value: object) -> object:
+    if value is None:
+        raise ValueError(
+            "must not be null. An os.environ/ reference to an unset variable resolves to null, "
+            "so set that variable or remove the key"
+        )
+    return value
+
+
 class JWTIssuerConfig(LiteLLMBaseModel):
     """
     Issuer-bound JWT validation configuration.
@@ -5238,11 +5303,11 @@ class JWTIssuerConfig(LiteLLMBaseModel):
     customer_team_id_jwt_field: str | None = None
     virtual_key_claim_field: str | None = Field(
         default=None,
-        description="Issuer-specific claim path used for the virtual key mapping lookup. Falls back to the global field.",
+        description="Issuer-specific claim path used for the virtual key mapping lookup. Falls back to the global field, or to sub when spiffe_trust_domain is set.",
     )
     unregistered_jwt_client_behavior: UnregisteredJWTClientBehavior | None = Field(
         default=None,
-        description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy.",
+        description="Issuer-specific policy when the virtual key claim has no mapping. Falls back to the global policy, or to reject when spiffe_trust_domain is set.",
     )
     agent_identity_provider: Literal["okta"] | None = Field(
         default=None,
@@ -5252,8 +5317,32 @@ class JWTIssuerConfig(LiteLLMBaseModel):
         default=None,
         description="The Okta org this issuer belongs to. Required with agent_identity_provider: okta.",
     )
+    spiffe_trust_domain: str | None = Field(
+        default=None,
+        description=(
+            "The SPIFFE trust domain this issuer signs for, such as example.org. When set, every token from the issuer "
+            "must be a JWT-SVID whose sub is a SPIFFE ID in this trust domain."
+        ),
+    )
 
     model_config = ConfigDict(extra="forbid")
+
+    @field_validator("spiffe_trust_domain", mode="before")
+    @classmethod
+    def refuse_a_null_spiffe_trust_domain(cls, value: object) -> object:
+        return _refuse_null(value)
+
+    @model_validator(mode="after")
+    def validate_spiffe_issuer(self) -> "JWTIssuerConfig":
+        if self.spiffe_trust_domain is None:
+            return self
+        if not re.fullmatch(r"[a-z0-9._-]{1,255}", self.spiffe_trust_domain):
+            raise ValueError(
+                f"spiffe_trust_domain must be a lowercase SPIFFE trust domain name, got {self.spiffe_trust_domain!r}"
+            )
+        if self.disable_audience_validation:
+            raise ValueError("spiffe_trust_domain needs audience validation")
+        return self
 
     @model_validator(mode="after")
     def validate_okta_agent_issuer(self) -> "JWTIssuerConfig":
@@ -5284,6 +5373,19 @@ class JWTIssuerConfig(LiteLLMBaseModel):
                 f"JWT issuer {self.issuer} cannot set audience and disable_audience_validation=True together"
             )
         return self
+
+    @property
+    def own_virtual_key_claim_field(self) -> str | None:
+        """A SPIFFE issuer never inherits the global field or policy, whose defaults admit every workload."""
+        if self.virtual_key_claim_field is None and self.spiffe_trust_domain is not None:
+            return "sub"
+        return self.virtual_key_claim_field
+
+    @property
+    def own_unregistered_jwt_client_behavior(self) -> UnregisteredJWTClientBehavior | None:
+        if self.unregistered_jwt_client_behavior is None and self.spiffe_trust_domain is not None:
+            return UnregisteredJWTClientBehavior.REJECT
+        return self.unregistered_jwt_client_behavior
 
 
 DEFAULT_JWKS_STALE_TTL: Final = 3600
@@ -5500,8 +5602,10 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
             "If True, when a configured team_id_jwt_field / team_ids_jwt_field "
             "claim is present but does not resolve to any known team, defer to "
             "the single-team DB fallback (caller's only team membership) "
-            "instead of raising. Default False preserves strict claim-based "
-            "authorization."
+            "instead of raising. With team_id_upsert on, a caller without exactly "
+            "one team membership gets a 401 when the claimed team, or the "
+            "team_id_default team when the token has no claim, cannot be created. "
+            "Default False preserves strict claim-based authorization."
         ),
     )
     fallback_to_db_teams: bool = Field(
@@ -5581,11 +5685,24 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     @field_validator("public_key_url", "audience", mode="before")
     @classmethod
     def refuse_a_null_global_jwks_url_or_audience(cls, value: object) -> object:
-        if value is None:
-            raise ValueError(
-                "must not be null. An os.environ/ reference to an unset variable resolves to null, "
-                "so set that variable or remove the key"
-            )
+        return _refuse_null(value)
+
+    @field_validator("issuers", mode="after")
+    @classmethod
+    def refuse_a_spiffe_issuer_listed_twice(
+        cls, value: Sequence[JWTIssuerConfig] | None
+    ) -> Sequence[JWTIssuerConfig] | None:
+        issuers: Final = tuple(config.issuer for config in value or ())
+        repeated: Final = next(
+            (
+                config.issuer
+                for config in value or ()
+                if config.spiffe_trust_domain is not None and issuers.count(config.issuer) > 1
+            ),
+            None,
+        )
+        if repeated is not None:
+            raise ValueError(f"JWT issuer {repeated} sets spiffe_trust_domain and is listed more than once")
         return value
 
     def get_issuer_config(self, issuer: str | None) -> JWTIssuerConfig | None:
@@ -5596,12 +5713,12 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
     def is_virtual_key_mapping_configured(self) -> bool:
         if self.virtual_key_claim_field is not None:
             return True
-        return any(config.virtual_key_claim_field is not None for config in self.issuers or ())
+        return any(config.own_virtual_key_claim_field is not None for config in self.issuers or ())
 
     def get_virtual_key_claim_field(self, issuer: str | None) -> str | None:
         issuer_config: Final = self.get_issuer_config(issuer)
-        if issuer_config is not None and issuer_config.virtual_key_claim_field is not None:
-            return issuer_config.virtual_key_claim_field
+        if issuer_config is not None and issuer_config.own_virtual_key_claim_field is not None:
+            return issuer_config.own_virtual_key_claim_field
         return self.virtual_key_claim_field
 
     def is_user_identity_claim(self, claim_field: str, issuer: str | None) -> bool:
@@ -5615,8 +5732,8 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
 
     def get_unregistered_jwt_client_behavior(self, issuer: str | None) -> UnregisteredJWTClientBehavior:
         issuer_config: Final = self.get_issuer_config(issuer)
-        if issuer_config is not None and issuer_config.unregistered_jwt_client_behavior is not None:
-            return issuer_config.unregistered_jwt_client_behavior
+        if issuer_config is not None and issuer_config.own_unregistered_jwt_client_behavior is not None:
+            return issuer_config.own_unregistered_jwt_client_behavior
         return self.unregistered_jwt_client_behavior
 
 
@@ -5663,12 +5780,28 @@ class DefaultInternalUserParams(LiteLLMPydanticObjectBase):
         default=None,
         description="Default budget duration for new users (e.g. 'daily', 'weekly', 'monthly')",
     )
+    max_parallel_requests: int | None = Field(
+        default=None, ge=0, le=2_147_483_647, description="Default maximum parallel requests for new users"
+    )
+    tpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default tokens per minute limit for new users"
+    )
+    rpm_limit: int | None = Field(
+        default=None, ge=0, le=2**53 - 1, description="Default requests per minute limit for new users"
+    )
     models: list[str] | None = Field(default=None, description="Default list of models that new users can access")
 
     teams: list[str] | list[NewUserRequestTeam] | None = Field(
         default=None,
         description="Default teams for new users created",
     )
+
+
+class StoredDefaultInternalUserParams(DefaultInternalUserParams):
+    __doc__ = DefaultInternalUserParams.__doc__
+    model_config = ConfigDict(frozen=True)
+
+    _read_limits = field_validator("max_parallel_requests", "tpm_limit", "rpm_limit", mode="wrap")(_none_when_invalid)
 
 
 class BaseDailySpendTransaction(TypedDict):
@@ -5712,8 +5845,6 @@ class BaseDailySpendTransaction(TypedDict):
 
 class DailyTeamSpendTransaction(BaseDailySpendTransaction):
     team_id: str
-    user_id: NotRequired[ReadOnly[str]]
-    ai_tool: NotRequired[ReadOnly[str]]
 
 
 class DailyOrganizationSpendTransaction(BaseDailySpendTransaction):

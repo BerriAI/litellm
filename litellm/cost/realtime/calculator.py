@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
 from itertools import accumulate
 from types import MappingProxyType
@@ -14,6 +14,7 @@ from litellm.constants import (
     OPENAI_LIVE_TERMINAL_RESPONSE_EVENT_TYPES,
     REALTIME_METERED_USAGE_KEY,
     REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
+    ZOOM_AI_BYOL_LLM_KEY,
 )
 from litellm.cost.shared.model_info import lookup_model_info_or_none as _lookup_model_info_or_none
 from litellm.cost.shared.model_info import model_info_for_cost as _cost_map_model_info
@@ -21,11 +22,11 @@ from litellm.cost.shared.model_resolution import cost_map_entry_prices_anything
 from litellm.cost.shared.receipt import store_cost_breakdown_in_logging_obj as _store_cost_breakdown_in_logging_obj
 from litellm.cost.shared.response_usage import attribute_value as _attribute_value
 from litellm.cost.shared.response_usage import get_usage_object
-from litellm.cost.shared.utils import generic_cost_per_token
+from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.transcription.calculator import ADDON_PRICING_MODELS as _ADDON_PRICING_MODELS
 from litellm.cost.transcription.pricing import first_declared_transcription_rate as _first_declared_transcription_rate
 from litellm.cost.transcription.pricing import transcription_usage_cost as _transcription_usage_cost
-from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds
+from litellm.litellm_core_utils.audio_utils.utils import normalized_audio_duration_seconds, realtime_speech_characters
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.types.llms.base import CachedTokensDetails, LiteLLMBaseModel
@@ -180,8 +181,11 @@ class RealtimeAPITokenUsageProcessor(BaseTokenUsageProcessor):
         usage: Usage, results: OpenAIRealtimeStreamList
     ) -> LiteLLMRealtimeStreamLoggingObject:
         translated_input_seconds, _ = _translation_session_seconds(results)
+        characters: Final = sum(map(realtime_speech_characters, results))
         return LiteLLMRealtimeStreamLoggingObject(
-            usage=usage.model_copy(update={"seconds": translated_input_seconds})
+            usage=usage.model_copy(update={"input_characters": characters})
+            if characters
+            else usage.model_copy(update={"seconds": translated_input_seconds})
             if translated_input_seconds > 0
             else usage,
             results=results,
@@ -291,6 +295,16 @@ def split_responses_ws_logging_object_by_service_tier(
     )
 
 
+def responses_ws_cost_by_service_tier(
+    completion_response: LiteLLMRealtimeStreamLoggingObject,
+    price_tier_part: Callable[[LiteLLMRealtimeStreamLoggingObject], float],
+) -> float | None:
+    tier_parts: Final = split_responses_ws_logging_object_by_service_tier(completion_response)
+    if tier_parts is None:
+        return None
+    return sum(price_tier_part(part) for part in tier_parts)
+
+
 class _LiveResponsePayload(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -368,6 +382,9 @@ def _last_live_usage_seconds(results: Sequence[Mapping[str, object]], event_type
     )
 
 
+_SESSION_TIME_BILLED_PROVIDERS: Final = frozenset({LlmProviders.XAI.value, LlmProviders.ZOOM_AI.value})
+
+
 def _live_session_wall_clock_seconds(litellm_logging_obj: LitellmLoggingObject | None) -> float:
     if litellm_logging_obj is None:
         return 0.0
@@ -382,7 +399,7 @@ def _live_session_wall_clock_seconds(litellm_logging_obj: LitellmLoggingObject |
 def _live_model_rate(
     model_name: str,
     custom_llm_provider: str,
-    rate_field: Literal["input_cost_per_second", "input_cost_per_text_message"],
+    rate_field: Literal["input_cost_per_second", "input_cost_per_text_message", "input_cost_per_character"],
 ) -> float | None:
     model_info: Final = _lookup_model_info_or_none(model_name, custom_llm_provider)
     if model_info is None:
@@ -396,7 +413,7 @@ def _live_model_rate(
 def _first_live_model_rate(
     potential_model_names: Sequence[str | None],
     custom_llm_provider: str,
-    rate_field: Literal["input_cost_per_second", "input_cost_per_text_message"],
+    rate_field: Literal["input_cost_per_second", "input_cost_per_text_message", "input_cost_per_character"],
 ) -> float:
     return next(
         (
@@ -425,6 +442,18 @@ def _xai_metered_usage(litellm_logging_obj: LitellmLoggingObject | None) -> Real
         return None
     usage: Final = litellm_logging_obj.model_call_details.get(REALTIME_METERED_USAGE_KEY)
     return usage if isinstance(usage, RealtimeMeteredUsage) else None
+
+
+def _zoom_ai_byol_llm(
+    custom_llm_provider: str, litellm_logging_obj: LitellmLoggingObject | None
+) -> tuple[str, str] | None:
+    if custom_llm_provider != LlmProviders.ZOOM_AI.value or litellm_logging_obj is None:
+        return None
+    byol_llm: Final = litellm_logging_obj.model_call_details.get(ZOOM_AI_BYOL_LLM_KEY)
+    if not isinstance(byol_llm, str):
+        return None
+    provider, _, model = byol_llm.partition("/")
+    return provider, model
 
 
 def _live_response_token_costs(
@@ -478,7 +507,15 @@ def _candidate_realtime_token_costs(
         return None
 
 
-def _cost_map_entry_declares_pricing(model_name: str, custom_llm_provider: str) -> bool:
+def _prices_tokens(entry: Mapping[str, object]) -> bool:
+    return any(value is not None and "cost_per" in field and "token" in field for field, value in entry.items())
+
+
+def _cost_map_entry_declares_pricing(
+    model_name: str,
+    custom_llm_provider: str,
+    prices: Callable[[Mapping[str, object]], bool] = cost_map_entry_prices_anything,
+) -> bool:
     """Whether the entry behind ``model_name`` sets any rate of its own, even a zero one.
 
     The name is resolved the way ``get_model_info`` resolves it before the raw entry is read,
@@ -492,7 +529,7 @@ def _cost_map_entry_declares_pricing(model_name: str, custom_llm_provider: str) 
         litellm.model_cost.get(model_name),
         litellm.model_cost.get(f"{custom_llm_provider}/{model_name}"),
     )
-    return any(entry is not None and cost_map_entry_prices_anything(entry) for entry in entries)
+    return any(entry is not None and prices(entry) for entry in entries)
 
 
 def _first_priced_realtime_token_costs(
@@ -566,6 +603,7 @@ def handle_realtime_stream_cost_calculation(
         received_model,
         litellm_model_name,
     )
+    zoom_ai_byol_llm: Final = _zoom_ai_byol_llm(custom_llm_provider, litellm_logging_obj)
     input_cost_per_token, output_cost_per_token = (
         generic_cost_per_token(
             model=litellm_model_name,
@@ -575,6 +613,17 @@ def handle_realtime_stream_cost_calculation(
             model_info=token_model_info,
         )
         if token_model_info is not None
+        else _first_priced_realtime_token_costs(
+            potential_model_names=(zoom_ai_byol_llm[1],),
+            combined_usage_object=combined_usage_object,
+            custom_llm_provider=zoom_ai_byol_llm[0],
+            data_residency=None,
+        )
+        if zoom_ai_byol_llm is not None
+        and not (
+            custom_pricing_model is not None
+            and _cost_map_entry_declares_pricing(custom_pricing_model, custom_llm_provider, _prices_tokens)
+        )
         else _first_priced_realtime_token_costs(
             potential_model_names=potential_model_names,
             combined_usage_object=combined_usage_object,
@@ -591,7 +640,8 @@ def handle_realtime_stream_cost_calculation(
             addon_pricing_models=_transcription_addon_pricing_models(litellm_logging_obj),
             deployment_model_info=token_model_info,
         )
-        if any(r.get("type") == _TRANSCRIPTION_COMPLETED_EVENT_TYPE for r in results)
+        if custom_llm_provider != LlmProviders.ZOOM_AI.value
+        and any(r.get("type") == _TRANSCRIPTION_COMPLETED_EVENT_TYPE for r in results)
         else 0.0
     )
     translation_cost: Final = handle_realtime_translation_cost_calculation(
@@ -629,20 +679,34 @@ def handle_realtime_stream_cost_calculation(
     xai_metered: Final = (
         _xai_metered_usage(litellm_logging_obj) if custom_llm_provider == LlmProviders.XAI.value else None
     )
-    xai_audio_seconds: Final = (
+    billed_audio_seconds: Final = (
         xai_metered.audio_seconds_sent + xai_metered.audio_seconds_received
         if xai_metered is not None and xai_metered.push_to_talk
         else _live_session_wall_clock_seconds(litellm_logging_obj)
-        if custom_llm_provider == LlmProviders.XAI.value
+        if custom_llm_provider in _SESSION_TIME_BILLED_PROVIDERS
         else 0.0
     )
-    audio_duration_cost: Final = xai_audio_seconds * _first_live_model_rate(
+    audio_duration_cost: Final = billed_audio_seconds * _first_live_model_rate(
         potential_model_names,
         custom_llm_provider,
         "input_cost_per_second",
     )
     text_message_cost: Final = (xai_metered.text_messages if xai_metered is not None else 0) * _first_live_model_rate(
         potential_model_names, custom_llm_provider, "input_cost_per_text_message"
+    )
+    characters: Final = (
+        sum(map(realtime_speech_characters, results)) if custom_llm_provider == LlmProviders.ELEVENLABS.value else 0
+    )
+    character_rate: Final = token_model_info.get("input_cost_per_character") if token_model_info is not None else None
+    speech_cost: Final = (
+        characters
+        * (
+            character_rate
+            if character_rate is not None
+            else _first_live_model_rate(potential_model_names, custom_llm_provider, "input_cost_per_character")
+        )
+        if characters
+        else 0.0
     )
     live_response_costs: Final = tuple(
         _live_response_token_costs(
@@ -664,6 +728,7 @@ def handle_realtime_stream_cost_calculation(
         + live_voice_cost
         + audio_duration_cost
         + text_message_cost
+        + speech_cost
     )
     additional_costs: Final = tuple(
         (cost_name, cost)
@@ -673,6 +738,7 @@ def handle_realtime_stream_cost_calculation(
             ("live_voice_cost", live_voice_cost),
             ("audio_duration_cost", audio_duration_cost),
             ("text_message_cost", text_message_cost),
+            ("speech_cost", speech_cost),
         )
         if cost > 0
     )

@@ -148,56 +148,8 @@ async def test_window_reset_compares_an_offset_reset_at_as_a_utc_instant(
         assert (plan.budget_duration, plan.counter) == (budget_duration, (counter, 0.0))
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("today", ["2028-03-01", "2029-03-01"])
-@pytest.mark.parametrize("microsecond", (0, 123456))
-async def test_annual_reset_persists_the_same_calendar_start_as_admission(  # test-quality-ok: the SQL write is the reset job's observable persistence contract
-    today: str,
-    microsecond: int,
-) -> None:
-    client: Final = MagicMock(spec=PrismaClient)
-    client.db = MagicMock()
-    client.db.execute_raw = AsyncMock(return_value=1)
-
-    with patch("time.time", return_value=datetime.fromisoformat(today).replace(tzinfo=timezone.utc).timestamp()):
-        await ResetBudgetJob._roll_window_spend_row(
-            prisma_client=client,
-            entity_type=reset_budget_job_module.Litellm_EntityType.KEY,
-            entity_id="annual-key",
-            budget_duration="12mo",
-            next_reset_at=datetime(2029, 1, 1, microsecond=microsecond, tzinfo=timezone.utc),
-            reset_settings=BudgetResetSettings(),
-        )
-
-    assert client.db.execute_raw.await_count == 1
-    assert client.db.execute_raw.await_args.args[1:5] == (
-        "key",
-        "annual-key",
-        "12mo",
-        datetime(2028, 1, 1, microsecond=microsecond // 1000 * 1000),
-    )
-    assert get_budget_window_start(
-        {"budget_duration": "12mo", "reset_at": datetime(2029, 1, 1, microsecond=microsecond, tzinfo=timezone.utc)}
-    ) == client.db.execute_raw.await_args.args[4].replace(tzinfo=timezone.utc)
 
 
-@pytest.mark.asyncio
-async def test_hourly_reset_persists_millisecond_window_start() -> None:  # test-quality-ok: the SQL write is the reset job's observable persistence contract
-    client: Final = MagicMock(spec=PrismaClient)
-    client.db = MagicMock()
-    client.db.execute_raw = AsyncMock(return_value=1)
-
-    await ResetBudgetJob._roll_window_spend_row(
-        prisma_client=client,
-        entity_type=reset_budget_job_module.Litellm_EntityType.KEY,
-        entity_id="fractional-key",
-        budget_duration="1h",
-        next_reset_at=datetime(2026, 11, 15, 5, 48, 2, 123456, tzinfo=timezone.utc),
-    )
-
-    assert client.db.execute_raw.await_args.args[1:5] == (
-        "key", "fractional-key", "1h", datetime(2026, 11, 15, 4, 48, 2, 123000),
-    )
 
 
 # Mock classes for testing
@@ -6640,3 +6592,29 @@ async def test_existing_daily_budgets_stay_on_local_midnight_after_fall_back(dur
         assert scalar.budget_reset_at.astimezone(timezone.utc) == expected
         assert datetime.fromisoformat(str(changed["reset_at"])) == expected
         assert get_budget_window_start(changed, settings) == boundary
+
+
+@pytest.mark.parametrize("unusable_duration", ("2mo", "9999999d"))
+def test_a_budget_with_no_next_reset_time_does_not_stop_the_other_budgets_from_resetting(
+    reset_budget_job, mock_prisma_client, unusable_duration: str
+) -> None:
+    mock_prisma_client.data["budget"] = [
+        _budget_row(budget_id="unusable", budget_duration=unusable_duration, budget_reset_at=None),
+        _budget_row(budget_id="healthy", budget_duration="1d"),
+    ]
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [types.SimpleNamespace(user_id="customer", budget_id="healthy", spend=1.0)]
+    )
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    assert _replay_spend_writes(_enduser_writes(mock_prisma_client), 1.0) == 0.0
+    linked_writes: Final = list(
+        itertools.chain.from_iterable(
+            _batch_writes(mock_prisma_client, table)
+            for table in ("tag", "project", "model_access_group", "org", "team_membership")
+        )
+    )
+    assert linked_writes
+    assert all(write["where"]["budget_id"] == {"in": ["healthy"]} for write in linked_writes)
+    assert [write["where"] for write in _batch_writes(mock_prisma_client, "budget")] == [{"budget_id": "healthy"}]

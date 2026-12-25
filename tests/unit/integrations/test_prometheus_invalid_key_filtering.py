@@ -359,6 +359,22 @@ class TestSkipMetricsValidation:
         }
         assert prometheus_logger._should_skip_metrics_for_invalid_key(kwargs=kwargs) is True
 
+    @pytest.mark.parametrize("blank", [None, ""])
+    @pytest.mark.parametrize(
+        ("field", "skipped"),
+        [("litellm_credential_name", False), ("aws_access_key_id", True), ("aws_bedrock_runtime_endpoint", True)],
+        ids=["credential-name-the-router-restores", "aws-key-the-router-leaves", "endpoint-the-router-leaves"],
+    )
+    def test_a_blank_body_field_counts_as_the_callers_only_when_the_router_leaves_it(
+        self, prometheus_logger, field, skipped, blank
+    ):
+        kwargs: Final = {
+            "exception": litellm.AuthenticationError(message="Unauthorized", llm_provider="azure", model="gpt-4o"),
+            "litellm_params": {"proxy_server_request": {"body": {"model": "shared-deployment", field: blank}}},
+            **CALLED_THE_PROVIDER,
+        }
+        assert prometheus_logger._should_skip_metrics_for_invalid_key(kwargs=kwargs) is skipped
+
     @pytest.mark.parametrize("field", PROVIDER_CREDENTIAL_FIELDS + PROVIDER_ENDPOINT_FIELDS)
     def test_count_a_provider_401_on_a_provider_credential_field_the_deployment_owns(self, prometheus_logger, field):
         kwargs: Final = {
