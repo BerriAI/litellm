@@ -3,9 +3,16 @@ Functions to create audit logs for LiteLLM Proxy
 """
 
 import asyncio
+import atexit
 import contextlib
 import functools
 import json
+import logging
+import os
+import queue
+import select
+import sys
+import threading
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -17,9 +24,12 @@ from weakref import WeakKeyDictionary
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import LevelRoutingStreamHandler, verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.secret_redaction import REDACTED
+from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
 from litellm.proxy._types import (
     AUDIT_ACTIONS,
     LiteLLM_AuditLogs,
@@ -43,6 +53,217 @@ _MAX_PENDING_AUDIT_WRITES: Final = 10_000
 _MAX_ROWS_PER_AUDIT_INSERT: Final = 1_000
 _AUDIT_DATABASE_CALLBACK_NAME: Final = "audit_log_database"
 _AUDIT_LOG_PRIMARY_KEY: Final = "LiteLLM_AuditLog_pkey"
+_STDOUT_AUDIT_LOG_CALLBACK: Final = "stdout"
+_STDOUT_AUDIT_LOG_QUEUE_SIZE: Final = 10_000
+_STDOUT_AUDIT_LOG_EXIT_DRAIN_SECONDS: Final = 2.0
+_STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS: Final = frozenset({"password", "secret"})
+_STDOUT_AUDIT_LOG_REDACTOR: Final = SensitiveDataMasker(sensitive_patterns=set(_STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS))
+
+
+def _write_fd(fd: int, line: str) -> None:
+    pending = memoryview(line.encode())  # rebind-ok: shrinks to the unwritten tail after each partial write
+    while pending:
+        try:
+            pending = pending[os.write(fd, pending) :]
+        except BlockingIOError:
+            _ = select.select([], [fd], [])
+
+
+def _stream_fd(stream: object) -> int | None:
+    fileno: Final[object] = getattr(stream, "fileno", None)
+    if not callable(fileno):
+        return None
+    try:
+        fd: Final[object] = fileno()
+    except (OSError, ValueError):
+        return None
+    return fd if isinstance(fd, int) else None
+
+
+def _handler_fd(handler: logging.Handler) -> int | None:
+    """LevelRoutingStreamHandler picks its stream per record, and the writer thread only logs warnings and errors, which go to stderr."""
+    if isinstance(handler, LevelRoutingStreamHandler):
+        return _stream_fd(sys.stderr)
+    stream: Final[object] = getattr(handler, "stream", None)
+    return _stream_fd(stream) if isinstance(handler, logging.StreamHandler) else None
+
+
+def _write_stdout_line(line: str) -> None:
+    """Writes to the stdout file descriptor directly, so a stuck write never holds the sys.stdout lock that interpreter exit needs."""
+    if (fd := _stream_fd(sys.stdout)) is None:
+        _ = sys.stdout.write(line)
+        sys.stdout.flush()
+    else:
+        _write_fd(fd, line)
+
+
+def _log_from_writer_thread(level: int, msg: str, *args: object, exc_info: bool = False) -> None:
+    """Formats with the proxy's log handlers but writes to a stream handler's file descriptor directly, since stderr often shares the stuck stdout pipe."""
+    if not verbose_proxy_logger.isEnabledFor(level):
+        return
+    pathname, lineno, func, _ = verbose_proxy_logger.findCaller(stacklevel=2)
+    record: Final = verbose_proxy_logger.makeRecord(
+        verbose_proxy_logger.name, level, pathname, lineno, msg, args, sys.exc_info() if exc_info else None, func
+    )
+    if not verbose_proxy_logger.filter(record):
+        return
+    logger: logging.Logger | None = verbose_proxy_logger
+    while logger is not None:
+        for handler in logger.handlers:
+            if level < handler.level or not handler.filter(record):
+                continue
+            with contextlib.suppress(Exception):
+                if (fd := _handler_fd(handler)) is None:
+                    handler.handle(record)
+                else:
+                    _write_fd(fd, handler.format(record) + str(getattr(handler, "terminator", "\n")))
+        logger = logger.parent if logger.propagate else None
+
+
+class _StdoutAuditLogWriter:
+    """Writes queued lines from one daemon thread, so a stuck stdout neither blocks the event loop nor process exit."""
+
+    __slots__ = (
+        "_drop_lock",
+        "_dropped",
+        "_last_dropped_id",
+        "_lines",
+        "_start_lock",
+        "_thread",
+    )
+
+    def __init__(self) -> None:
+        self._lines: Final[queue.Queue[str]] = queue.Queue(maxsize=_STDOUT_AUDIT_LOG_QUEUE_SIZE)
+        self._start_lock: Final = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._drop_lock: Final = threading.Lock()
+        self._dropped = 0
+        self._last_dropped_id = ""
+        _ = atexit.register(self._drain_at_exit)
+
+    def submit(self, line: str, audit_id: str) -> None:
+        """Drops the line when the queue is full. The writer thread logs the drops once stdout takes a line again, since stderr often shares the stuck stdout pipe."""
+        self._ensure_started()
+        try:
+            self._lines.put_nowait(line)
+        except queue.Full:
+            with self._drop_lock:
+                self._dropped += 1
+                self._last_dropped_id = audit_id
+
+    def join(self) -> None:
+        self._lines.join()
+
+    def _drain_at_exit(self) -> None:
+        """Gives queued lines a bounded time to reach stdout at exit, so a healthy stdout loses none and a stuck one delays exit by at most _STDOUT_AUDIT_LOG_EXIT_DRAIN_SECONDS."""
+        with self._lines.all_tasks_done:
+            _ = self._lines.all_tasks_done.wait_for(
+                lambda: not self._lines.unfinished_tasks, timeout=_STDOUT_AUDIT_LOG_EXIT_DRAIN_SECONDS
+            )
+
+    def _ensure_started(self) -> None:
+        with self._start_lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="litellm-audit-log-stdout", daemon=True)
+                self._thread.start()
+
+    def _log_drops(self) -> None:
+        with self._drop_lock:
+            dropped, last_dropped_id = self._dropped, self._last_dropped_id
+            self._dropped = 0
+        if dropped:
+            _log_from_writer_thread(
+                logging.WARNING,
+                "stdout audit log queue is full (%d lines), dropped %d audit logs, latest %s",
+                _STDOUT_AUDIT_LOG_QUEUE_SIZE,
+                dropped,
+                last_dropped_id,
+            )
+
+    def _run(self) -> None:
+        previous_write_failed = False
+        while True:
+            line: str = self._lines.get()
+            try:
+                if previous_write_failed:
+                    _write_stdout_line("\n")
+                _write_stdout_line(line)
+                previous_write_failed = False
+                self._log_drops()
+            except Exception:  # noqa: BLE001  # the writer thread must outlive any write error
+                previous_write_failed = True
+                _log_from_writer_thread(logging.ERROR, "Failed to write audit log to stdout", exc_info=True)
+            finally:
+                self._lines.task_done()
+
+
+_STDOUT_AUDIT_LOG_WRITER: Final = _StdoutAuditLogWriter()
+
+
+def _redact_json_string(value: str, depth: int) -> str:
+    stripped: Final = value.lstrip()
+    if not stripped.startswith(("{", "[", '"')):
+        return value
+    try:
+        decoded: Final[JsonValue] = json.loads(value)
+    except json.JSONDecodeError:
+        lowered: Final = value.lower()
+        return (
+            REDACTED
+            if stripped.startswith(("{", "[")) and any(p in lowered for p in _STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS)
+            else value
+        )
+    except (ValueError, RecursionError):
+        return REDACTED
+    match decoded:
+        case dict() | list():
+            return json.dumps(_redact_json_values(decoded, depth))
+        case str():
+            redacted: Final = _redact_json_values(decoded, depth)
+            return value if redacted == decoded else json.dumps(redacted)
+        case _:
+            return value
+
+
+def _redact_json_values(value: JsonValue, depth: int = 0) -> object:
+    """Redacts sensitive keys, including inside strings that hold JSON, such as team metadata, however many times they were encoded. Anything past the depth limit is redacted whole, since it went unchecked."""
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return REDACTED
+    match value:
+        case dict():
+            return redact_credentials_in_payload(
+                {key: _redact_json_values(item, depth + 1) for key, item in value.items()}, _STDOUT_AUDIT_LOG_REDACTOR
+            )
+        case list():
+            return [_redact_json_values(item, depth + 1) for item in value]
+        case str():
+            return _redact_json_string(value, depth + 1)
+        case _:
+            return value
+
+
+def _stdout_audit_value(value: str | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return _redact_json_string(value, 0)
+    except RecursionError:
+        return REDACTED
+
+
+class _StdoutAuditLogger(CustomLogger):
+    async def async_log_audit_log_event(self, audit_log: StandardAuditLogPayload) -> None:
+        line: Final = (
+            json.dumps(
+                {
+                    **audit_log,
+                    "before_value": _stdout_audit_value(audit_log["before_value"]),
+                    "updated_values": _stdout_audit_value(audit_log["updated_values"]),
+                }
+            )
+            + "\n"
+        )
+        _STDOUT_AUDIT_LOG_WRITER.submit(line, audit_log["id"])
 
 
 class AuditBacklogFull(Exception):
@@ -111,6 +332,25 @@ def get_audit_log_changed_by(
     return user_api_key_dict.user_id or litellm_proxy_admin_name
 
 
+def _new_audit_log_callback(name: str) -> "CustomLogger | S3Logger | None":
+    if name == _STDOUT_AUDIT_LOG_CALLBACK:
+        return _StdoutAuditLogger()
+    audit_params: Final[Mapping[str, object] | None] = getattr(litellm, "s3_audit_callback_params", None)
+    if name == "s3_v2" and audit_params is not None:
+        from litellm.integrations import s3_v2
+
+        return s3_v2.S3Logger(s3_callback_params_override=audit_params)
+    from litellm.litellm_core_utils.litellm_logging import (
+        _init_custom_logger_compatible_class,
+    )
+
+    return _init_custom_logger_compatible_class(
+        logging_integration=name,
+        internal_usage_cache=None,
+        llm_router=None,
+    )
+
+
 def _resolve_audit_log_callback(name: str) -> "CustomLogger | S3Logger | None":
     """Resolve a string callback name to a CustomLogger instance, with caching.
 
@@ -121,31 +361,16 @@ def _resolve_audit_log_callback(name: str) -> "CustomLogger | S3Logger | None":
     if name in _audit_log_callback_cache:
         return _audit_log_callback_cache[name]
 
-    instance: CustomLogger | S3Logger | None
-    audit_params: Final[Mapping[str, object] | None] = getattr(litellm, "s3_audit_callback_params", None)
-    if name == "s3_v2" and audit_params is not None:
-        from litellm.integrations import s3_v2
-
-        instance = s3_v2.S3Logger(s3_callback_params_override=audit_params)
-    else:
-        from litellm.litellm_core_utils.litellm_logging import (
-            _init_custom_logger_compatible_class,
-        )
-
-        instance = _init_custom_logger_compatible_class(
-            logging_integration=name,
-            internal_usage_cache=None,
-            llm_router=None,
-        )
-
+    instance: Final = _new_audit_log_callback(name)
     if instance is not None:
         _audit_log_callback_cache[name] = instance
     return instance
 
 
 def known_audit_log_callback_names() -> tuple[str, ...]:
-    return tuple(
-        litellm._known_custom_logger_compatible_callbacks  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownArgumentType]  # untyped List of the callback Literal's args, no public alias
+    return (
+        _STDOUT_AUDIT_LOG_CALLBACK,
+        *litellm._known_custom_logger_compatible_callbacks,  # pyright: ignore[reportPrivateUsage, reportUnknownMemberType, reportUnknownArgumentType]  # untyped List of the callback Literal's args, no public alias
     )
 
 
