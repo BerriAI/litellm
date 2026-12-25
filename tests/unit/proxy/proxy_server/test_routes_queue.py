@@ -457,6 +457,29 @@ def test_a_queued_spend_row_ignores_key_fields_forged_in_the_litellm_metadata_bu
     assert payload["organization_id"] != "forged-org"
 
 
+def test_a_queued_spend_row_bills_the_end_user_the_proxy_validated(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "validate_end_user_id_in_db", True)
+    _queue_router(monkeypatch, default_priority=0)
+    logger: Final = _QueueRequestLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    with auth_as(end_user_id="known-end-user"):
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={"model": "gpt-4", "messages": [{"role": "user", "content": "hi"}], "user": "known-end-user"},
+        )
+    assert response.status_code == 200, response.text
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = get_logging_payload(
+        kwargs=logger.requests.get_nowait(),
+        response_obj=litellm.ModelResponse.model_validate(response.json()),
+        start_time=now,
+        end_time=now,
+    )
+    assert payload["end_user"] == "known-end-user"
+
+
 def test_a_queued_spend_row_stores_the_trace_id_the_caller_sent(
     client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
