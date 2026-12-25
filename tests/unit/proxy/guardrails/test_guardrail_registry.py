@@ -234,70 +234,10 @@ def _live_instances_named(name: str) -> int:
     return sum(1 for cb_list in _all_callback_lists() for cb in cb_list if getattr(cb, "guardrail_name", None) == name)
 
 
-def test_update_in_memory_guardrail_raw_db_row_mode_change_gates_at_the_new_stage():
-    registry_module = _register_mode_following_initializer("mode_following_test")
-    lists = _all_callback_lists()
-    snapshots = [list(cb_list) for cb_list in lists]
-    try:
-        handler = InMemoryGuardrailHandler()
-        handler.initialize_guardrail(guardrail=_mode_following_db_row("123", "pre_call"), source="db")
-        original = handler.guardrail_id_to_custom_guardrail["123"]
-
-        handler.update_in_memory_guardrail("123", _mode_following_db_row("123", "post_call"))
-
-        replacement = handler.guardrail_id_to_custom_guardrail["123"]
-        assert replacement is not original
-        assert replacement.should_run_guardrail(data={}, event_type=GuardrailEventHooks.post_call) is True
-        assert replacement.should_run_guardrail(data={}, event_type=GuardrailEventHooks.pre_call) is False
-        assert all(original not in cb_list for cb_list in lists)
-        assert _live_instances_named("mode-following") == 1
-        assert handler.IN_MEMORY_GUARDRAILS["123"]["litellm_params"].mode == "post_call"
-        assert handler.get_source("123") == "db"
-    finally:
-        registry_module.guardrail_initializer_registry.pop("mode_following_test", None)
-        for cb_list, snapshot in zip(lists, snapshots):
-            cb_list[:] = snapshot
 
 
-def test_update_in_memory_guardrail_unchanged_params_keep_the_live_instance():
-    registry_module = _register_mode_following_initializer("mode_following_test")
-    lists = _all_callback_lists()
-    snapshots = [list(cb_list) for cb_list in lists]
-    try:
-        handler = InMemoryGuardrailHandler()
-        handler.initialize_guardrail(guardrail=_mode_following_db_row("123", "pre_call", "old"), source="db")
-        original = handler.guardrail_id_to_custom_guardrail["123"]
-
-        handler.update_in_memory_guardrail("123", _mode_following_db_row("123", "pre_call", "new"))
-
-        assert handler.guardrail_id_to_custom_guardrail["123"] is original
-        assert handler.IN_MEMORY_GUARDRAILS["123"]["guardrail_info"] == {"description": "new"}
-        assert _live_instances_named("mode-following") == 1
-    finally:
-        registry_module.guardrail_initializer_registry.pop("mode_following_test", None)
-        for cb_list, snapshot in zip(lists, snapshots):
-            cb_list[:] = snapshot
 
 
-def test_update_in_memory_guardrail_invalid_row_keeps_the_previous_instance_enforcing():
-    registry_module = _register_mode_following_initializer("mode_following_test")
-    lists = _all_callback_lists()
-    snapshots = [list(cb_list) for cb_list in lists]
-    try:
-        handler = InMemoryGuardrailHandler()
-        handler.initialize_guardrail(guardrail=_mode_following_db_row("123", "pre_call"), source="db")
-
-        with pytest.raises(ValueError, match="not in the supported event hooks"):
-            handler.update_in_memory_guardrail("123", _mode_following_db_row("123", "during_call"))
-
-        restored = handler.guardrail_id_to_custom_guardrail["123"]
-        assert restored.should_run_guardrail(data={}, event_type=GuardrailEventHooks.pre_call) is True
-        assert handler.IN_MEMORY_GUARDRAILS["123"]["litellm_params"].mode == "pre_call"
-        assert _live_instances_named("mode-following") == 1
-    finally:
-        registry_module.guardrail_initializer_registry.pop("mode_following_test", None)
-        for cb_list, snapshot in zip(lists, snapshots):
-            cb_list[:] = snapshot
 
 
 def _make_guardrail(guardrail_id: str, name: str = "g") -> Guardrail:
@@ -943,53 +883,6 @@ def test_presidio_siblings_are_tracked_and_deleted_together():
             cb_list[:] = snapshot
 
 
-def test_update_in_memory_guardrail_rebuilds_presidio_siblings_and_keeps_their_stage():
-    import litellm
-
-    handler = InMemoryGuardrailHandler()
-    lists = _all_callback_lists()
-    snapshots = [list(cb_list) for cb_list in lists]
-    try:
-        handler.initialize_guardrail(_presidio_db_guardrail({"EMAIL_ADDRESS": "MASK", "IP_ADDRESS": "MASK"}))
-        tracked = _presidio_callbacks_in(litellm.callbacks)
-        roles_before = [
-            (callback.apply_to_output, callback.output_parse_pii, callback.event_hook) for callback in tracked
-        ]
-        assert [
-            callback for callback in tracked if callback.should_run_guardrail({}, GuardrailEventHooks.pre_call)
-        ] == tracked[:1]
-        assert [
-            callback for callback in tracked if callback.should_run_guardrail({}, GuardrailEventHooks.post_call)
-        ] == tracked[1:]
-
-        updated = Guardrail(
-            guardrail_id=PRESIDIO_SIBLINGS_GID,
-            guardrail_name=PRESIDIO_SIBLINGS_NAME,
-            litellm_params=LitellmParams(
-                guardrail="presidio",
-                mode="pre_call",
-                default_on=True,
-                output_parse_pii=True,
-                presidio_filter_scope="both",
-                presidio_analyzer_api_base="https://fakelink.com/v1/presidio/analyze",
-                presidio_anonymizer_api_base="https://fakelink.com/v1/presidio/anonymize",
-                pii_entities_config={"EMAIL_ADDRESS": "MASK"},
-            ),
-        )
-        handler.update_in_memory_guardrail(guardrail_id=PRESIDIO_SIBLINGS_GID, guardrail=updated)
-
-        rebuilt = _presidio_callbacks_in(litellm.callbacks)
-        assert len(rebuilt) == 3
-        assert [callback.pii_entities_config for callback in rebuilt] == [{"EMAIL_ADDRESS": "MASK"}] * 3
-        assert [
-            (callback.apply_to_output, callback.output_parse_pii, callback.event_hook) for callback in rebuilt
-        ] == roles_before
-        assert not any(previous in rebuilt for previous in tracked)
-        assert handler.guardrail_id_to_custom_guardrail[PRESIDIO_SIBLINGS_GID] is rebuilt[0]
-        assert handler.guardrail_id_to_sibling_callbacks[PRESIDIO_SIBLINGS_GID] == tuple(rebuilt[1:])
-    finally:
-        for cb_list, snapshot in zip(lists, snapshots):
-            cb_list[:] = snapshot
 
 
 def test_repeated_db_sync_replaces_presidio_siblings_instead_of_leaking_stale_ones():

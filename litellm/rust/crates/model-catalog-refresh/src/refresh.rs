@@ -2,7 +2,7 @@ use litellm_error::Report;
 use litellm_model_catalog::{CostMap, IntegrityLimits};
 
 use crate::fetch::redact_url;
-use crate::{Failed, Source};
+use crate::{Failed, Source, names_a_local_file};
 
 /// What a refresh found. Only `Replaced` hands the host a new document, and it keeps what it serves otherwise
 #[derive(Debug)]
@@ -37,15 +37,21 @@ impl Refreshed {
                 reason: failed.reason,
                 retryable: failed.retryable,
             }),
-            Self::Rejected(error) if error.is_integrity() => Err(Kept {
-                detail: Report::new(&error).to_string(),
-                reason: format!(
-                    "model cost map from {} failed integrity validation",
-                    redact_url(url)
-                ),
-                fallback_reason: "Remote data failed integrity validation".to_owned(),
-                retryable: false,
-            }),
+            Self::Rejected(error) if error.is_integrity() => {
+                let detail = Report::new(&error).to_string();
+                Err(Kept {
+                    reason: format!(
+                        "model cost map from {} failed integrity validation",
+                        redact_url(url)
+                    ),
+                    fallback_reason: match names_a_local_file(url) {
+                        true => format!("Cost map file failed integrity validation ({detail})"),
+                        false => "Remote data failed integrity validation".to_owned(),
+                    },
+                    detail,
+                    retryable: false,
+                })
+            }
             Self::Rejected(error) => {
                 let detail = Report::new(&error).to_string();
                 let reason = format!("invalid JSON from {}: {detail}", redact_url(url));
@@ -210,6 +216,29 @@ mod tests {
             kept.detail.contains("has 1 models, below minimum"),
             "{}",
             kept.detail
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_local_file_that_lost_its_models_says_the_file_failed_integrity_and_its_model_count(
+        limits: IntegrityLimits,
+    ) {
+        let body = br#"{"only": {"litellm_provider": "openai"}}"#;
+        let kept = refresh(&document(body), limits)
+            .await
+            .or_kept("file:///etc/litellm/cost.json")
+            .unwrap_err();
+        assert_eq!(
+            (kept.reason, kept.fallback_reason),
+            (
+                "model cost map from file:///etc/litellm/cost.json failed integrity validation"
+                    .to_owned(),
+                format!(
+                    "Cost map file failed integrity validation (catalog: has 1 models, below minimum {})",
+                    limits.min_model_count()
+                )
+            )
         );
     }
 

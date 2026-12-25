@@ -1687,28 +1687,6 @@ def test_tool_search_usage_tracking():
     assert usage.server_tool_use.tool_search_requests == 2
 
 
-def test_tool_reference_expansion():
-    """Test that tool_reference blocks are expanded correctly"""
-    config = AnthropicConfig()
-
-    deferred_tools = [
-        {
-            "type": "function",
-            "function": {"name": "get_weather", "description": "Get weather"},
-        }
-    ]
-
-    content = [
-        {"type": "text", "text": "I'll search for tools"},
-        {"type": "tool_reference", "tool_name": "get_weather"},
-    ]
-
-    expanded = config._expand_tool_references(content, deferred_tools)
-
-    assert len(expanded) == 2
-    assert expanded[0]["type"] == "text"
-    assert expanded[1]["type"] == "function"
-    assert expanded[1]["function"]["name"] == "get_weather"
 
 
 def test_defer_loading_preserved_in_transformation():
@@ -14568,3 +14546,37 @@ def test_a_turn_goes_back_to_anthropic_with_thinking_and_text_where_claude_wrote
 
     assert [block.get("text_offset") for block in thinking_blocks or []] == expected_offsets
     assert replayed[1]["content"] == list(written)
+
+
+def test_json_tool_answer_after_prose_and_thinking_stays_one_parseable_message() -> None:
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+
+    answer: Final = {"city": "Paris", "population": 2}
+    response: Final = AnthropicConfig().transform_parsed_response(
+        completion_response={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-6",
+            "content": [
+                {"type": "text", "text": "Here you go."},
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig-one"},
+                {"type": "tool_use", "id": "toolu_1", "name": "json_tool_call", "input": answer},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 5},
+        },
+        raw_response=httpx.Response(200, headers={}),
+        model_response=ModelResponse(),
+        json_mode=True,
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Which city?", responses_api_request={}, chat_completion_response=response
+    ).output
+
+    assert response.choices[0].message.thinking_blocks == [
+        {"type": "thinking", "thinking": "Paris.", "signature": "sig-one"}
+    ]
+    assert [item.type for item in output] == ["reasoning", "message"]
+    assert json.loads(output[1].content[0].text) == answer

@@ -1,17 +1,19 @@
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, NamedTuple, TypeAlias
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
 from litellm.proxy._types import UI_TEAM_ID, LiteLLM_TeamTable, SpecialMCPServerNames, UserAPIKeyAuth
+from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
 from litellm.proxy.auth.auth_checks import ObjectPermissionNotFoundError, TeamNotFoundError, get_object_permission
 from litellm.proxy.auth.jwt import ClaimReading
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, get_management_object_ttl
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler, is_mcp_admitted_user_subject
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.types.agents import AgentResponse
 from litellm.types.mcp_server.auth_profile_grants import ProfileGrants, UnreadableGrants
 
 _NO_SAVED_ROW: Final = "__no_saved_object_permission__"
@@ -162,6 +164,24 @@ async def caller_auth_profile_grants(caller: UserAPIKeyAuth | None) -> tuple[Pro
         verbose_proxy_logger.warning("Could not read MCP auth profile grants (%s)", type(exc).__name__)
         verbose_proxy_logger.debug("MCP auth profile grant read failure", exc_info=True)
         return UnreadableGrants()
+
+
+class AgentGrantKey(NamedTuple):
+    """What decides an identity-bound agent's grants, held by reference."""
+
+    policy: AgentResponse
+    team_id: str | None
+    jwt_claims: object
+
+
+def agent_grant_key(caller: UserAPIKeyAuth | None) -> AgentGrantKey | None:
+    """Restates what ``caller_auth_profile_grants`` looks at for an identity-bound agent; None for other callers."""
+    policy: Final = managed_agent_policy(caller)
+    if caller is None or policy is None or caller.authenticated_by_custom_auth:
+        return None
+    if caller.object_permission or caller.object_permission_id or caller.catalog_key_agent_changed:
+        return None
+    return AgentGrantKey(policy, caller.team_id, caller.jwt_claims)
 
 
 KeyPermissionReader: TypeAlias = Callable[[UserAPIKeyAuth], Awaitable[LiteLLM_ObjectPermissionTable | None]]

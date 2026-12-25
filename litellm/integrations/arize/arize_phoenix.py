@@ -12,7 +12,6 @@ from litellm.types.integrations.arize_phoenix import ArizePhoenixConfig
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SpanProcessor
     from opentelemetry.trace import Span as _Span
     from opentelemetry.trace import SpanKind, Tracer
 
@@ -34,7 +33,6 @@ else:
     Tracer = Any
     TracerProvider = Any
     SpanKind = Any
-    SpanProcessor = Any
     try:
         from litellm.integrations.opentelemetry import (
             LITELLM_TRACER_NAME,
@@ -91,36 +89,6 @@ class ArizePhoenixLogger(OpenTelemetry):
             self.config.endpoint,
             self.config.exporter,
         )
-
-    def flush_tracer_providers(self) -> None:
-        """
-        Flush all cached per-project providers and the shared span processor.
-
-        Call on graceful proxy shutdown. Do not call on LRU eviction — in-flight
-        spans may still reference evicted providers.
-        """
-        if getattr(self, "_use_injected_tracer_provider", False):
-            return
-
-        shared_processor: Final[SpanProcessor | None] = getattr(self, "_shared_span_processor", None)
-        if shared_processor is not None:
-            try:
-                shared_processor.force_flush()
-            except Exception as e:
-                verbose_logger.debug(
-                    "ArizePhoenixLogger: shared span processor force_flush failed: %s",
-                    e,
-                )
-
-        with getattr(self, "_project_providers_lock", threading.Lock()):
-            project_providers: Final[Mapping[str, TracerProvider]] = getattr(self, "_project_providers", {})
-            providers: Final = list(project_providers.values())
-
-        for provider in providers:
-            try:
-                provider.force_flush()
-            except Exception as e:
-                verbose_logger.debug("ArizePhoenixLogger: TracerProvider force_flush failed: %s", e)
 
     def _get_litellm_resource_for_project(self, project_name: str):
         """
