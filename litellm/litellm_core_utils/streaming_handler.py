@@ -160,7 +160,7 @@ async def _read_upstream_chunk(iterator: AsyncIterator[object]) -> object:
 
 _STREAMING_CHOICE_KEYS: Final = frozenset({"finish_reason", "index", "delta", "logprobs", "message"})
 
-_GCHUNK_FIELDS: Final[frozenset[str]] = frozenset((*GChunk.__annotations__, HIDDEN_PARAMS_ATTR))
+_GCHUNK_FIELDS: Final[frozenset[str]] = frozenset(GChunk.__annotations__)
 _GCHUNK_REQUIRED_FIELDS: Final[frozenset[str]] = GChunk.__required_keys__
 _GCHUNK_VALUE_FIELDS: Final[tuple[str, ...]] = (
     *sorted(_GCHUNK_REQUIRED_FIELDS),

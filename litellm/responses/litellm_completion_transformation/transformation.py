@@ -90,6 +90,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
     message_field,
     parts_of,
 )
+from litellm.litellm_core_utils.service_tier_utils import BILLING_ONLY_PROVIDER_FIELDS
 from litellm.litellm_core_utils.tool_fields import (
     BridgedTool,
     DeferredTopLevelTool,
@@ -4515,11 +4516,14 @@ class LiteLLMCompletionResponsesConfig:
 
         # Surface provider-specific fields (generic passthrough from any provider)
         response_hidden_params: Final = get_hidden_params(responses_api_response)
-        provider_fields: Final = (
+        provider_fields: Final = as_str_mapping(
             response_hidden_params.get("provider_specific_fields") if response_hidden_params is not None else None
         )
-        if provider_fields:
-            setattr(responses_api_response, "provider_specific_fields", provider_fields)
+        client_provider_fields: Final = {
+            name: value for name, value in (provider_fields or {}).items() if name not in BILLING_ONLY_PROVIDER_FIELDS
+        }
+        if client_provider_fields:
+            setattr(responses_api_response, "provider_specific_fields", client_provider_fields)
 
         return responses_api_response
 

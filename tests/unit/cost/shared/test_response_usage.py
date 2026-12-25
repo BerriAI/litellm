@@ -150,6 +150,10 @@ def _row_cost(key: str, rate_suffix: str, cached_tokens: int) -> float:
         pytest.param(NOVA_PRO_PROFILE, None, None, None, 0, "", id="latency-not-reported"),
         pytest.param(NOVA_PRO_PROFILE, "optimized", "priority", None, 0, "_priority", id="served-priority"),
         pytest.param(NOVA_PRO_PROFILE, "optimized", None, "flex", 0, "_flex", id="requested-flex"),
+        pytest.param(NOVA_PRO_PROFILE, None, None, "latency_optimized", 0, "", id="requested-latency-not-served"),
+        pytest.param(
+            NOVA_PRO_PROFILE, "optimized", None, "latency_optimized", 0, "_latency_optimized", id="requested-and-served"
+        ),
         pytest.param(NOVA_PRO_BASE, "optimized", None, None, 0, "", id="row-without-latency-prices"),
     ],
 )

@@ -195,9 +195,12 @@ def served_performance_latency(completion_response: object) -> str | None:
 def billable_tier_with_served_latency(billable_tier: str | None, completion_response: object) -> str | None:
     """A standard call Bedrock served at optimized latency bills its row's latency-optimized prices. A priced
     tier keeps its own price, since AWS lists no price for a priced tier at optimized latency."""
+    tier: Final = (
+        None if billable_tier is not None and billable_tier.lower() == LATENCY_OPTIMIZED_SERVICE_TIER else billable_tier
+    )
     served_latency: Final = served_performance_latency(completion_response)
-    if prices_a_service_tier(billable_tier) or served_latency is None or served_latency.lower() != OPTIMIZED_LATENCY:
-        return billable_tier
+    if prices_a_service_tier(tier) or served_latency is None or served_latency.lower() != OPTIMIZED_LATENCY:
+        return tier
     return LATENCY_OPTIMIZED_SERVICE_TIER
 
 

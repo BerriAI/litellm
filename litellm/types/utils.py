@@ -616,6 +616,7 @@ class GenericStreamingChunk(TypedDict, total=False):
 
     # use this dict if you want to return any provider specific fields in the response
     provider_specific_fields: dict[str, Any] | None
+    _hidden_params: ReadOnly[Mapping[str, object]]
 
 
 from enum import Enum

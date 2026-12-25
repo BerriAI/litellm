@@ -825,6 +825,33 @@ class TestLiteLLMCompletionResponsesConfig:
         assert responses_api_response.hidden_params["model_id"] == "m1"
         assert responses_api_response.provider_specific_fields == {"k": "v"}
 
+    @pytest.mark.parametrize(
+        ("provider_fields", "client_fields"),
+        [
+            ({"performance_config_latency": "optimized", "traffic_type": "ON_DEMAND"}, {"traffic_type": "ON_DEMAND"}),
+            ({"performance_config_latency": "optimized"}, None),
+        ],
+    )
+    def test_transform_chat_completion_response_keeps_the_served_latency_out_of_the_response_body(
+        self, provider_fields: dict[str, str], client_fields: dict[str, str] | None
+    ) -> None:
+        chat_completion_response = ModelResponse(
+            model="test-model",
+            choices=[Choices(finish_reason="stop", index=0, message=Message(content="hi", role="assistant"))],
+        )
+        setattr(chat_completion_response, HIDDEN_PARAMS_ATTR, {"provider_specific_fields": provider_fields})
+
+        responses_api_response = (
+            LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+                request_input="hi",
+                responses_api_request={},
+                chat_completion_response=chat_completion_response,
+            )
+        )
+
+        assert responses_api_response.model_dump(mode="json").get("provider_specific_fields") == client_fields
+        assert responses_api_response.hidden_params["provider_specific_fields"] == provider_fields
+
     def test_transform_chat_completion_response_handles_missing_hidden_params(self):
         """Test that missing _hidden_params defaults to empty dict"""
         # Setup - no _hidden_params set

@@ -24,6 +24,7 @@ GEMINI_TRAFFIC_TYPE_SERVICE_TIERS: Final[Mapping[str, str]] = MappingProxyType(
 PERFORMANCE_CONFIG_LATENCY_FIELD: Final = "performance_config_latency"
 OPTIMIZED_LATENCY: Final = "optimized"
 LATENCY_OPTIMIZED_SERVICE_TIER: Final = "latency_optimized"
+BILLING_ONLY_PROVIDER_FIELDS: Final = frozenset({PERFORMANCE_CONFIG_LATENCY_FIELD})
 
 
 def _json_object(value: object) -> Mapping[str, object] | None:

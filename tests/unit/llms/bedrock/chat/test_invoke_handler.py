@@ -3289,6 +3289,7 @@ def test_a_responses_api_call_on_bedrock_bills_the_latency_bedrock_served(
 
     assert sent == [{"latency": "optimized"}]
     assert _served_latency(completed) == "optimized"
+    assert "performance_config_latency" not in completed.model_dump_json()
     assert litellm.completion_cost(
         completion_response=completed, model=f"bedrock/{LATENCY_OPTIMIZED_NOVA}", call_type="responses"
     ) == pytest.approx(_latency_priced_cost(LATENCY_OPTIMIZED_NOVA, "_latency_optimized", 9, 12))
