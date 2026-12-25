@@ -203,6 +203,11 @@ fn attempt<S: RowSource>(
         }
         (_, Some(_)) => return Some(Unpriced::NotPorted(Kind::Tokens).into()),
     };
+    let (prompt, completion) = if rule == Rule::Vertex {
+        rule::vertex_characters(candidate, row, &call, &query.usage, (prompt, completion))
+    } else {
+        (prompt, completion)
+    };
     let completion = completion + rule::song_fee(candidate, row, &query.usage);
     let breakdown_row = match lookup {
         Lookup::Given {
@@ -776,6 +781,115 @@ mod tests {
             ..usage(0, 0)
         };
         let receipt = priced(price(&source, &tokens_query(provider, "song", spent)));
+
+        assert_eq!(receipt.total, expected);
+    }
+
+    #[rstest]
+    #[case::each_side_by_character("medlm", Some(4_000.0), Some(2_000.0), false, 0.0012 + 0.001)]
+    #[case::a_side_not_counted_bills_tokens("medlm", None, Some(2_000.0), false, 0.001 + 0.001)]
+    #[case::past_128k_tokens_without_that_price_bills_tokens(
+        "medlm",
+        Some(600_000.0),
+        Some(2_000.0),
+        false,
+        0.001 + 0.001
+    )]
+    #[case::a_token_priced_model_ignores_characters(
+        "claude",
+        Some(4_000.0),
+        Some(2_000.0),
+        false,
+        0.001 + 0.001
+    )]
+    #[case::a_deployment_row_bills_any_model_by_character(
+        "claude",
+        Some(4_000.0),
+        Some(2_000.0),
+        true,
+        0.0012 + 0.001
+    )]
+    fn vertex_bills_a_counted_side_by_character(
+        #[case] model: &str,
+        #[case] prompt: Option<f64>,
+        #[case] completion: Option<f64>,
+        #[case] any_model: bool,
+        #[case] expected: f64,
+    ) {
+        let row = crate::testing::unit_row(&[
+            (Meter::TEXT_INPUT, 1e-6),
+            (Meter::TEXT_OUTPUT, 2e-6),
+            (Meter::Input(crate::price::InputUnit::Character), 3e-7),
+            (Meter::Output(crate::price::OutputUnit::Character), 5e-7),
+        ]);
+        let source = TestSource::with_row(model, row);
+        let spent = TokenUsage {
+            vertex_characters: Some(crate::query::VertexCharacters {
+                prompt,
+                completion,
+                completion_tokens: 500,
+                any_model,
+            }),
+            ..usage(1_000, 500)
+        };
+        let receipt = priced(price(
+            &source,
+            &tokens_query(Provider::VertexAi, model, spent),
+        ));
+
+        assert_eq!(receipt.total, expected);
+    }
+
+    #[rstest]
+    #[case::under_128k(1_000, 500, 1_000.0 * 1e-6 + 500.0 * 2e-6)]
+    #[case::prompt_past_128k(200_000, 500, 200_000.0 * 3e-6 + 500.0 * 2e-6)]
+    #[case::completion_past_128k(1_000, 200_000, 1_000.0 * 1e-6 + 200_000.0 * 5e-6)]
+    fn vertex_bills_a_row_with_128k_token_prices_by_each_reported_count(
+        #[case] prompt_tokens: u64,
+        #[case] completion_tokens: u64,
+        #[case] expected: f64,
+    ) {
+        let row = TestRow {
+            prices: crate::testing::prices(&[
+                (
+                    Meter::TEXT_INPUT,
+                    crate::price::ServiceTier::Standard,
+                    crate::testing::BASE,
+                    1e-6,
+                ),
+                (
+                    Meter::TEXT_OUTPUT,
+                    crate::price::ServiceTier::Standard,
+                    crate::testing::BASE,
+                    2e-6,
+                ),
+                (
+                    Meter::TEXT_INPUT,
+                    crate::price::ServiceTier::Standard,
+                    crate::testing::over(128_000),
+                    3e-6,
+                ),
+                (
+                    Meter::TEXT_OUTPUT,
+                    crate::price::ServiceTier::Standard,
+                    crate::testing::over(128_000),
+                    5e-6,
+                ),
+            ]),
+            ..TestRow::default()
+        };
+        let source = TestSource::with_row("claude", row);
+        let spent = TokenUsage {
+            vertex_characters: Some(crate::query::VertexCharacters {
+                completion_tokens,
+                ..Default::default()
+            }),
+            ..usage(prompt_tokens, completion_tokens)
+        };
+        let receipt = priced(price(
+            &source,
+            &tokens_query(Provider::VertexAi, "claude", spent),
+        ));
 
         assert_eq!(receipt.total, expected);
     }

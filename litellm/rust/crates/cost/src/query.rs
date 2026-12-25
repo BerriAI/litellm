@@ -278,12 +278,27 @@ pub struct TokenUsage {
     pub input_audio_seconds: f64,
     pub input_video_seconds: f64,
     pub queries: u64,
+    /// `None` when the host did not count them, which leaves a Vertex AI model billed by character to Python
+    pub vertex_characters: Option<VertexCharacters>,
     /// The songs a Gemini response carries, which the host counts off the response
     pub generated_songs: u64,
     /// `server_tool_use.web_search_requests` when the usage reports it, zero included
     pub web_search: Option<WebSearchUse>,
     pub speed: Option<Speed>,
     pub inference_geo: Option<InferenceGeo>,
+}
+
+/// Characters of the formatted prompt and of the response text, which Vertex AI bills a model `cost_router` does
+/// not price by token by. A side the host has no count for bills by token
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
+pub struct VertexCharacters {
+    pub prompt: Option<f64>,
+    pub completion: Option<f64>,
+    /// `usage.completion_tokens` as reported, which the rule bills past 128k tokens
+    pub completion_tokens: u64,
+    /// A deployment's own row bills by character whatever the model is named
+    pub any_model: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

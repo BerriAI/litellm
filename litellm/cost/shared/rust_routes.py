@@ -307,6 +307,8 @@ def rust_token_kind_cost(
     reported_cost: float | None = None,
     row: Mapping[str, object] | None = None,
     generated_songs: int = 0,
+    vertex_characters: tuple[float | None, float | None] | None = None,
+    vertex_bills_any_model_by_character: bool = False,
 ) -> tuple[float, float] | None:
     """A kind Rust prices from token usage: ``tokens``, ``generic_tokens``, ``decisions`` or ``batch_line``. ``reported_cost`` is the
     cost the provider stated on the usage, for the providers that bill it, and ``row`` the row the caller resolved
@@ -325,6 +327,14 @@ def rust_token_kind_cost(
                     **({} if kind == "generic_tokens" else _provider_usage_facts(custom_llm_provider, usage)),
                     **(_batch_output(usage) if kind == "batch_line" else {}),
                     "generated_songs": generated_songs,
+                    "vertex_characters": None
+                    if vertex_characters is None
+                    else {
+                        "prompt": vertex_characters[0],
+                        "completion": vertex_characters[1],
+                        "completion_tokens": _count(usage.completion_tokens),
+                        "any_model": vertex_bills_any_model_by_character,
+                    },
                 }
             },
             row,

@@ -13014,7 +13014,6 @@ def test_completion_cost_params_2():
 
 
 def test_completion_cost_params_gemini_3():
-    from litellm.cost.chat.providers.vertex_ai import cost_per_character
     from litellm.utils import Choices, Message, ModelResponse, Usage
 
     os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
@@ -13065,19 +13064,17 @@ def test_completion_cost_params_gemini_3():
         vertex_ai_citation_metadata=[],
     )
 
-    pc, cc = cost_per_character(
-        **{
-            "model": "gemini-3.8-flash",
-            "custom_llm_provider": "vertex_ai",
-            "prompt_characters": None,
-            "completion_characters": 3,
-            "usage": usage,
-        }
+    pc, cc = cost_per_token(
+        model="gemini-3.8-flash",
+        custom_llm_provider="vertex_ai",
+        prompt_characters=None,
+        completion_characters=3,
+        usage_object=usage,
     )
 
     model_info = litellm.get_model_info("gemini-3.8-flash")
 
-    # gemini-3.8-flash has no per-character pricing, so cost_per_character
+    # gemini-3.8-flash has no per-character pricing, so the character rule
     # falls back to per-token pricing using usage.prompt_tokens / usage.completion_tokens
     assert round(pc, 10) == round(3771 * model_info["input_cost_per_token"], 10)
     assert round(cc, 10) == round(

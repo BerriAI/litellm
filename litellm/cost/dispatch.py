@@ -13,7 +13,6 @@ from litellm.cost.chat.providers import databricks as databricks_pricing
 from litellm.cost.chat.providers import fireworks_ai as fireworks_ai_pricing
 from litellm.cost.chat.providers import gemini as gemini_pricing
 from litellm.cost.chat.providers import perplexity as perplexity_pricing
-from litellm.cost.chat.providers import vertex_ai as vertex_ai_pricing
 from litellm.cost.chat.providers import xai as xai_pricing
 from litellm.cost.decisions.calculator import decisions_cost
 from litellm.cost.ocr.calculator import OCRPricing, unpriced_ocr_cost
@@ -516,15 +515,16 @@ def _deployment_row_cost(
         return decisions_priced
     match custom_llm_provider:
         case "vertex_ai" if call_type not in ("embedding", "aembedding"):
-            return vertex_ai_pricing.cost_per_character(
-                model=model,
-                custom_llm_provider=custom_llm_provider,
-                prompt_characters=prompt_characters,
-                completion_characters=completion_characters,
-                usage=usage,
-                service_tier=service_tier,
+            return rust_token_kind_cost(
+                "tokens",
+                model,
+                custom_llm_provider,
+                usage,
+                service_tier,
                 vertex_location=vertex_location,
-                row=row,
+                row=dict(row),
+                vertex_characters=(prompt_characters, completion_characters),
+                vertex_bills_any_model_by_character=True,
             )
         case "perplexity":
             return _rust_deployment_row_token_cost(row, model, custom_llm_provider, usage) or (
@@ -789,7 +789,8 @@ def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
     """The token rule Rust ports for the call's provider. None leaves the call to the provider's Python rule."""
     if (
         _reads_a_fact_rust_is_not_handed(call)
-        or call.completion_window is not None
+        # the Vertex AI rule never read the completion window
+        or (call.completion_window is not None and call.custom_llm_provider != "vertex_ai")
         or _reads_a_price_rust_has_no_meter_for(call)
     ):
         return None
@@ -803,7 +804,19 @@ def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
         call.vertex_location,
         _reported_cost(call),
         generated_songs=gemini_pricing.generated_songs(call.response) if call.custom_llm_provider == "gemini" else 0,
+        vertex_characters=_vertex_characters(call.call_type, call.prompt_characters, call.completion_characters)
+        if call.custom_llm_provider == "vertex_ai"
+        else None,
     )
+
+
+def _vertex_characters(
+    call_type: str, prompt_characters: float | None, completion_characters: float | None
+) -> tuple[float | None, float | None]:
+    """The character counts Vertex AI bills a chat call by. An embedding call bills by token."""
+    if call_type in ("embedding", "aembedding"):
+        return None, None
+    return prompt_characters, completion_characters
 
 
 def _rust_decisions_cost(call: _PricedCall) -> tuple[float, float] | None:
@@ -853,8 +866,6 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
     usage: Final = call.usage
     service_tier: Final = call.service_tier
     match call.custom_llm_provider:
-        case "vertex_ai":
-            return _vertex_ai_cost(call)
         case provider if provider in FIRST_PARTY_ANTHROPIC_API_PROVIDERS:
             return anthropic_pricing.cost_per_token(
                 model=model, usage=usage, service_tier=service_tier, custom_llm_provider=provider
@@ -905,32 +916,6 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
             )
         case _:
             return _cost_map_row_cost(call)
-
-
-def _vertex_ai_cost(call: _PricedCall) -> tuple[float, float]:
-    match vertex_ai_pricing.cost_router(
-        model=call.model_without_prefix,
-        custom_llm_provider=call.custom_llm_provider,
-        call_type=call.call_type,
-    ):
-        case "cost_per_character":
-            return vertex_ai_pricing.cost_per_character(
-                model=call.model_without_prefix,
-                custom_llm_provider=call.custom_llm_provider,
-                prompt_characters=call.prompt_characters,
-                completion_characters=call.completion_characters,
-                usage=call.usage,
-                service_tier=call.service_tier,
-                vertex_location=call.vertex_location,
-            )
-        case "cost_per_token":
-            return vertex_ai_pricing.cost_per_token(
-                model=call.model_without_prefix,
-                custom_llm_provider=call.custom_llm_provider,
-                usage=call.usage,
-                service_tier=call.service_tier,
-                vertex_location=call.vertex_location,
-            )
 
 
 def _bedrock_cost(call: _PricedCall) -> tuple[float, float]:

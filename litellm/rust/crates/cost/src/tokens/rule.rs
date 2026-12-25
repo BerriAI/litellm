@@ -69,6 +69,9 @@ const VERTEX_TOKEN_PRICED: [&str; 7] = [
     "gemini-2",
 ];
 
+/// `vertex_ai.py` `models_without_dynamic_pricing`
+const VERTEX_WITHOUT_128K_PRICING: [&str; 3] = ["gemini-1.0-pro", "gemini-pro", "gemini-2"];
+
 /// `chat/providers/{deepseek,tencent,amazon_nova,databricks,fireworks_ai}.py`
 const GENERIC_PROVIDERS: [&str; 5] = [
     "deepseek",
@@ -122,8 +125,9 @@ impl Rule {
             }),
             Provider::BedrockMantle => Ok(Self::Bedrock { geo: false }),
             Provider::VertexAi
-                if !VERTEX_TOKEN_PRICED.iter().any(|name| model.contains(name))
-                    || prices_above_128k(row)
+                if (query.usage.vertex_characters.is_none()
+                    && (!VERTEX_TOKEN_PRICED.iter().any(|name| model.contains(name))
+                        || prices_above_128k(row)))
                     || (web_search && !model.to_lowercase().contains("claude")) =>
             {
                 Err(Kind::Tokens)
@@ -393,6 +397,97 @@ fn is_model_router(model: &str) -> bool {
 
 /// `_per_second_pricing_cost`: a row without a positive token price or tiers, in a wall-clock mode, with a
 /// per-second price bills response time, not tokens
+/// `chat/providers/vertex_ai.py` `cost_per_character`: a model `cost_router` does not price by token bills each
+/// side by its character count when the row lists a character price, and by tokens otherwise. Past 128k tokens,
+/// counted as four characters each, only the `_above_128k_tokens` character price bills, and it bills the
+/// completion by its token count. `_handle_128k_pricing`: a row with an `_above_128k_tokens` token price bills
+/// each side's reported token count at one rate, with no cache, modality, or service tier price
+pub(super) fn vertex_characters(
+    candidate: &Candidate,
+    row: &impl LoweredRow,
+    call: &CallContext,
+    usage: &TokenUsage,
+    (prompt, completion): (Usd, Usd),
+) -> (Usd, Usd) {
+    let model = &*candidate.model;
+    let Some(counted) = usage.vertex_characters else {
+        return (prompt, completion);
+    };
+    if candidate.provider != Provider::VertexAi {
+        return (prompt, completion);
+    }
+    let uplift = call
+        .non_global_endpoint
+        .then(|| row.adjustments().get(&Uplift::NonGlobalEndpoint))
+        .flatten();
+    let flat = row.prices().flat();
+    let (prompt, completion) = if prices_above_128k(row) {
+        let by_token = |meter: Meter, tokens: u64| {
+            let rate = |band: Band| {
+                let when = When {
+                    band,
+                    ..Default::default()
+                };
+                flat.get(&Price::online(meter.clone(), when))
+            };
+            let rate = (tokens > 128_000)
+                .then(|| rate(OVER_128K))
+                .flatten()
+                .or_else(|| rate(Band::Base));
+            let cost = rate.map_or(Usd::ZERO, |rate| rate * Quantity::Count(tokens));
+            uplift.map_or(cost, |uplift| cost * uplift)
+        };
+        (
+            by_token(Meter::TEXT_INPUT, usage.prompt_tokens),
+            by_token(Meter::TEXT_OUTPUT, counted.completion_tokens),
+        )
+    } else {
+        (prompt, completion)
+    };
+    if !counted.any_model && VERTEX_TOKEN_PRICED.iter().any(|name| model.contains(name)) {
+        return (prompt, completion);
+    }
+    let side = |characters: Option<f64>, meter: Meter, above_128k: f64, by_token: Usd| {
+        let Some(characters) = characters else {
+            return by_token;
+        };
+        let above = characters * 4.0 > 128_000.0 && !VERTEX_WITHOUT_128K_PRICING.contains(&model);
+        let band = if above {
+            Band::over_prompt_tokens(128_000)
+        } else {
+            Band::Base
+        };
+        let when = When {
+            band,
+            ..Default::default()
+        };
+        let Some(rate) = flat.get(&Price::online(meter, when)) else {
+            return by_token;
+        };
+        let billed = if above { above_128k } else { characters };
+        if !billed.is_finite() || billed < 0.0 {
+            return Usd::ZERO;
+        }
+        let cost = rate * Quantity::Fraction(billed);
+        uplift.map_or(cost, |uplift| cost * uplift)
+    };
+    let completion_tokens = counted.completion_tokens as f64;
+    (
+        side(
+            counted.prompt,
+            Meter::Input(InputUnit::Character),
+            counted.prompt.unwrap_or_default(),
+            prompt,
+        ),
+        side(
+            counted.completion,
+            Meter::Output(OutputUnit::Character),
+            completion_tokens,
+            completion,
+        ),
+    )
+}
+
 /// `cost_per_generated_song`: Lyria bills a flat price per song, which its row lists as `output_cost_per_image`
 pub(super) fn song_fee(candidate: &Candidate, row: &impl LoweredRow, usage: &TokenUsage) -> Usd {
     let gemini = matches!(&candidate.provider, Provider::Other(name) if name == "gemini");
