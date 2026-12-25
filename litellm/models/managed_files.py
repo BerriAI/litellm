@@ -8,9 +8,27 @@ Canonical definitions for the ``litellm_managed*`` tables. Re-exported from
 from datetime import datetime
 from typing import Literal
 
+from pydantic import ConfigDict
+
 from litellm.types.llms.base import LiteLLMPydanticObjectBase
 from litellm.types.llms.openai import OpenAIFileObject, ResponsesAPIResponse
 from litellm.types.utils import LiteLLMBatch, LiteLLMFineTuningJob
+
+
+class BatchInputRowGroup(LiteLLMPydanticObjectBase):
+    model_config = ConfigDict(frozen=True)
+
+    row_model: str | None
+    request_count: int
+    input_tokens: int
+    capped_output_tokens: int
+    uncapped_outputs: int
+
+
+class BatchInputFileSummary(LiteLLMPydanticObjectBase):
+    model_config = ConfigDict(frozen=True)
+
+    row_groups: tuple[BatchInputRowGroup, ...]
 
 
 class LiteLLM_ManagedFileTable(LiteLLMPydanticObjectBase):
@@ -23,6 +41,7 @@ class LiteLLM_ManagedFileTable(LiteLLMPydanticObjectBase):
     updated_by: str | None = None
     storage_backend: str | None = None
     storage_url: str | None = None
+    batch_input_summary: BatchInputFileSummary | None = None
 
 
 class LiteLLM_ManagedObjectTable(LiteLLMPydanticObjectBase):

@@ -1,0 +1,94 @@
+import json
+from typing import Final
+
+import pytest
+
+import litellm
+from litellm.models.managed_files import BatchInputRowGroup
+from litellm.proxy.hooks.batch_input_file_summary import (
+    deployment_model_counted_at_upload,
+    summarize_upload_to_deployment,
+)
+
+
+def _router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "gemini-batch",
+                "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "gemini-test-key"},
+                "model_info": {"id": "gemini-deployment"},
+            },
+            {
+                "model_name": "gemini-batch",
+                "litellm_params": {"model": "gemini/gemini-3.7-flash", "api_key": "gemini-test-key"},
+                "model_info": {"id": "second-gemini-deployment"},
+            },
+            {
+                "model_name": "openai-batch",
+                "litellm_params": {"model": "openai/gpt-5.5-mini", "api_key": "openai-test-key"},
+                "model_info": {"id": "openai-deployment"},
+            },
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("purpose", "model_ids", "counted_model"),
+    [
+        ("batch", ("gemini-deployment",), "gemini-3.8-flash"),
+        ("batch", ("second-gemini-deployment", "gemini-deployment"), "gemini-3.7-flash"),
+        ("batch", ("openai-deployment",), None),
+        ("batch", ("gemini-deployment", "openai-deployment"), None),
+        ("batch", ("no-such-deployment",), None),
+        ("batch", (), None),
+        ("user_data", ("gemini-deployment",), None),
+    ],
+    ids=[
+        "gemini",
+        "first of two gemini copies",
+        "openai serves its copy back",
+        "an openai copy can be read",
+        "unknown deployment",
+        "no upload",
+        "not a batch file",
+    ],
+)
+def test_only_a_batch_file_no_deployment_will_serve_back_is_counted_at_upload(
+    purpose: str, model_ids: tuple[str, ...], counted_model: str | None
+):
+    assert deployment_model_counted_at_upload(_router(), purpose, model_ids) == counted_model
+
+
+def test_an_upload_is_counted_as_the_deployment_copy_with_rows_renamed_to_the_deployment_model():
+    messages: Final = [{"role": "user", "content": "Say hi to the whole team"}]
+    rows: Final = (
+        {
+            "custom_id": "a",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {"model": "gemini-batch", "messages": messages, "max_tokens": 7},
+        },
+        {
+            "custom_id": "b",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {"model": "gemini-batch", "messages": messages},
+        },
+    )
+    uploaded: Final = "\n".join(map(json.dumps, rows)).encode()
+
+    summary: Final = summarize_upload_to_deployment(
+        {"file": ("rows.jsonl", uploaded, "application/jsonl"), "purpose": "batch"}, "gemini-3.8-flash"
+    )
+
+    row_tokens: Final = litellm.token_counter(model="gemini-3.8-flash", messages=messages)
+    assert summary.row_groups == (
+        BatchInputRowGroup(
+            row_model="gemini-3.8-flash",
+            request_count=2,
+            input_tokens=2 * row_tokens,
+            capped_output_tokens=7,
+            uncapped_outputs=1,
+        ),
+    )

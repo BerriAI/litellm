@@ -23,7 +23,7 @@ from typing import (
 from pydantic import JsonValue
 
 if TYPE_CHECKING:
-    from litellm.models.managed_files import LiteLLM_ManagedFileTable
+    from litellm.models.managed_files import BatchInputFileSummary, LiteLLM_ManagedFileTable
     from litellm.types.llms.openai import OpenAIFileObject
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
@@ -110,6 +110,7 @@ class ManagedFileIdWriter(Protocol):
         litellm_parent_otel_span: object,
         model_mappings: dict[str, str],
         user_api_key_dict: UserAPIKeyAuth,
+        batch_input_summary: BatchInputFileSummary | None = None,
     ) -> None: ...
 
 

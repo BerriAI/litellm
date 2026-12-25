@@ -52,6 +52,7 @@ from litellm.litellm_core_utils.core_helpers import get_or_create_metadata_bucke
 from litellm.llms.base_llm.files.litellm_db_storage_backend import LITELLM_DB_STORAGE_BACKEND_NAME
 from litellm.llms.base_llm.files.transformation import BaseFileEndpoints, FileListModelScope
 from litellm.llms.base_llm.managed_resources.isolation import build_list_page
+from litellm.models.managed_files import BatchInputFileSummary
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_utils import enforce_team_s3_bucket_allowlist
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -81,6 +82,10 @@ from litellm.proxy.common_utils.openai_error_payload import (
     relayable_raised_headers,
     with_litellm_call_id,
     with_notice_when_the_file_or_batch_create_may_exist,
+)
+from litellm.proxy.hooks.batch_input_file_summary import (
+    provider_serves_uploaded_file_content,
+    summarize_uploaded_batch_input,
 )
 from litellm.proxy.openai_files_endpoints.batch_file_validation import (
     BATCH_LINE_SHAPE,
@@ -449,6 +454,7 @@ async def _with_recorded_owner(
     model_key: str,
     proxy_logging_obj: ProxyLogging,
     user_api_key_dict: UserAPIKeyAuth,
+    batch_input_summary: BatchInputFileSummary | None = None,
 ) -> OpenAIFileObject:
     managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files")
     if isinstance(managed_files_obj, ManagedFileIdWriter):
@@ -458,6 +464,7 @@ async def _with_recorded_owner(
             litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
             model_mappings={model_key: provider_file_id},
             user_api_key_dict=user_api_key_dict,
+            batch_input_summary=batch_input_summary,
         )
     return response
 
@@ -573,10 +580,22 @@ async def route_create_file(
                 custom_llm_provider=credentials["custom_llm_provider"],
                 model_info=resolved_deployment_model_info(llm_router, model),
             )
+            batch_input_summary: Final = (
+                await asyncio.to_thread(summarize_uploaded_batch_input, upload_request["file"])
+                if purpose == "batch" and not provider_serves_uploaded_file_content(credentials["custom_llm_provider"])
+                else None
+            )
 
         provider_file_id: Final = routed_upload.id
         routed_upload.id = encode_file_id_with_model(file_id=provider_file_id, model=model)
-        return await _with_recorded_owner(routed_upload, provider_file_id, model, proxy_logging_obj, user_api_key_dict)
+        return await _with_recorded_owner(
+            routed_upload,
+            provider_file_id,
+            model,
+            proxy_logging_obj,
+            user_api_key_dict,
+            batch_input_summary=batch_input_summary,
+        )
 
     # Handle managed files (supports loadbalancing via llm_router.acreate_file)
     # Priority: Check for managed files BEFORE deprecated loadbalancing

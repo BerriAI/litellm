@@ -17,12 +17,15 @@ import pytest
 from typing import TYPE_CHECKING, Final, Literal, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import litellm
 from litellm._internal_context import internal_parent_request_id, is_internal_call
 from litellm.llms.base_llm.files.transformation import FileListModelScope
+from litellm.models.managed_files import BatchInputFileSummary, BatchInputRowGroup
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.openai_files_endpoints.common_utils import BATCH_CREATE_HIDDEN_PARAM
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.llms.openai import FileListPage, OpenAIFileObject
+from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import LiteLLMBatch
 
 if TYPE_CHECKING:
@@ -2370,6 +2373,13 @@ class _FakeFilesRouter:
     def registry(self) -> "_FakeFilesRouter":
         return self
 
+    def deployment(self, id: str) -> Deployment:
+        return Deployment(
+            model_name="batch-model",
+            litellm_params=LiteLLM_Params(model=f"{self.provider}/served-model"),
+            model_info=ModelInfo(id=id),
+        )
+
     def credentials(self, model_id: str, form: str) -> dict[str, str]:
         assert form == "with_provider"
         return {"custom_llm_provider": self.provider, "api_key": f"key-of-{model_id}"}
@@ -2437,6 +2447,50 @@ async def _create_managed_file(
         managed_files.get_output_file_id_from_unified_file_id(decoded),
     )
     return json.loads(stored["model_mappings"]), stored["flat_model_file_ids"], carried
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gemini", "openai"])
+async def test_a_batch_upload_keeps_its_count_only_when_the_provider_will_not_serve_it_back(provider: str):
+    messages: Final = [{"role": "user", "content": "Say hi"}]
+    row: Final = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {"model": "batch-model", "messages": messages, "max_tokens": 3},
+    }
+    managed_files, mock_prisma = _make_real_managed_files_instance()
+
+    await managed_files.acreate_file(
+        create_file_request={
+            "file": ("rows.jsonl", json.dumps(row).encode(), "application/jsonl"),
+            "purpose": "batch",
+            "litellm_metadata": _REQUEST_METADATA,
+        },
+        llm_router=_FakeFilesRouter({"batch-model": ("dep-1",)}, provider=provider),
+        target_model_names_list=["batch-model"],
+        litellm_parent_otel_span=None,
+        user_api_key_dict=_make_team_member_api_key_dict(),
+    )
+
+    written: Final = mock_prisma.db.litellm_managedfiletable.upsert.await_args.kwargs["data"]
+    if provider == "openai":
+        assert "batch_input_summary" not in written["create"]
+        assert "batch_input_summary" not in written["update"]
+        return
+    expected: Final = BatchInputFileSummary(
+        row_groups=(
+            BatchInputRowGroup(
+                row_model="served-model",
+                request_count=1,
+                input_tokens=litellm.token_counter(model="served-model", messages=messages),
+                capped_output_tokens=3,
+                uncapped_outputs=0,
+            ),
+        )
+    )
+    assert BatchInputFileSummary.model_validate_json(written["create"]["batch_input_summary"]) == expected
+    assert BatchInputFileSummary.model_validate_json(written["update"]["batch_input_summary"]) == expected
 
 
 @pytest.mark.asyncio

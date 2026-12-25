@@ -18,13 +18,13 @@ Quick summary:
 """
 
 import itertools
-import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypeAlias
 from urllib.parse import parse_qs, urlsplit
 
+import openai
 from fastapi import HTTPException
 from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
@@ -32,17 +32,13 @@ from typing_extensions import TypedDict
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
-from litellm.batches.batch_utils import (
-    batch_row_counter,
-    estimate_batch_entry_tokens,
-    extract_file_access_credentials,
-    iter_batch_input_lines,
-)
+from litellm.batches.batch_utils import extract_file_access_credentials
 from litellm.constants import BATCH_TPD_DESCRIPTOR_SUFFIX, BATCH_TPD_WINDOW_SECONDS
 from litellm.exceptions import RateLimitErrorCategory
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.core_helpers import decoded_json_object
-from litellm.litellm_core_utils.token_counter import batch_entry_contains_input_audio_content_blocks
+from litellm.litellm_core_utils.file_id_codec import decode_model_from_file_id
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.models.managed_files import BatchInputFileSummary
 from litellm.proxy._types import (
     ProxyErrorTypes,
     ProxyException,
@@ -66,6 +62,7 @@ from litellm.proxy.hooks.batch_enqueued_tokens import (
     plan_batch_enqueued_tokens,
     resolve_batch_enqueued_token_scopes,
 )
+from litellm.proxy.hooks.batch_input_file_summary import summarize_batch_input
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     ITPM_DESCRIPTOR_KEYS,
     OTPM_DESCRIPTOR_KEYS,
@@ -75,7 +72,6 @@ from litellm.proxy.hooks.parallel_request_limiter_v3 import (
     batch_rate_limit_descriptors,
     coalesce_rate_limit_descriptors,
     get_or_create_request_stash,
-    get_output_candidate_count,
     no_max_tokens_output_floor,
     project_io_token_rate_limit_descriptors,
     resolve_model_group_alias_via_proxy_router,
@@ -85,6 +81,7 @@ from litellm.proxy.hooks.rate_limiter_utils import io_limit_entries, resolve_llm
 from litellm.redis.stores.rate_limits import RATE_LIMITS_TARGET, CounterIncrement, RateLimitScope
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import BatchInputFormat, HttpxBinaryResponseContent
+from litellm.types.passthrough_endpoints.managed_id_rewriter import ManagedFileIdReader
 
 if TYPE_CHECKING:
     from opentelemetry.trace import Span as _Span
@@ -118,7 +115,6 @@ else:
 
 
 _BATCH_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
-_DECODED_JSON: Final = TypeAdapter(object)
 _WINDOW_START_ADAPTER: Final[TypeAdapter[int | float | str | None]] = TypeAdapter(int | float | str | None)
 
 
@@ -150,16 +146,6 @@ def _batch_create_routing_model(data: Mapping[str, object]) -> str | None:
 IncrementAmounts: TypeAlias = dict[Literal["requests", "tokens"], int]
 
 
-def _floor_audio_row_tokens(counted: int, entry: Mapping[str, object], raw_line: bytes) -> int:
-    """
-    Keep the size-based estimate an ``input_audio`` row reserved before token_counter could count the block
-    (#38459), since the counter prices audio at a default rate the row's model may exceed.
-    """
-    if batch_entry_contains_input_audio_content_blocks(entry):
-        return max(counted, estimate_batch_entry_tokens(raw_line))
-    return counted
-
-
 class BatchFileUsage(LiteLLMBaseModel):
     """
     Internal model for batch file usage tracking, used for batch rate limiting
@@ -182,6 +168,77 @@ def _rows_were_rewritten_on_upload(input_file_id: str) -> bool:
     from litellm.proxy.openai_files_endpoints.common_utils import is_base64_encoded_unified_file_id
 
     return bool(is_base64_encoded_unified_file_id(input_file_id))
+
+
+def _usage_of(
+    summary: BatchInputFileSummary, routing_alias_by_row_model: Mapping[str, str], output_floor: int
+) -> tuple[BatchFileUsage, frozenset[str]]:
+    """The batch's usage under this caller's limits, and the models its rows name, read from a row count."""
+    named: Final = tuple(
+        (
+            tuple(dict.fromkeys((routing_alias_by_row_model.get(group.row_model, group.row_model), group.row_model))),
+            group,
+        )
+        for group in summary.row_groups
+        if group.row_model is not None
+    )
+    return (
+        BatchFileUsage(
+            total_tokens=sum(group.input_tokens for group in summary.row_groups),
+            request_count=sum(group.request_count for group in summary.row_groups),
+            output_tokens=sum(
+                group.capped_output_tokens + output_floor * group.uncapped_outputs for group in summary.row_groups
+            ),
+            per_model_usage={
+                charged_to: {
+                    "total_tokens": group.input_tokens,
+                    "output_tokens": group.capped_output_tokens + output_floor * group.uncapped_outputs,
+                    "request_count": group.request_count,
+                }
+                for charged_to, group in named
+            },
+        ),
+        frozenset(charged_to[0] for charged_to, _ in named),
+    )
+
+
+def _summary_of_content(file_id: str, file_content: object) -> BatchInputFileSummary:
+    content: Final = getattr(file_content, "content", None)
+    if not isinstance(content, bytes):
+        raise ValueError(f"Expected bytes content from file retrieval for {file_id}, got {type(content)}")
+    return summarize_batch_input(
+        content,
+        file_content.batch_input_format
+        if isinstance(file_content, HttpxBinaryResponseContent)
+        else BatchInputFormat.UNKNOWN,
+    )
+
+
+async def _stored_batch_input_summary(file_id: str, parent_otel_span: "Span | None") -> BatchInputFileSummary | None:
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    managed_files_obj: Final = proxy_logging_obj.get_proxy_hook("managed_files") if proxy_logging_obj else None
+    if not isinstance(managed_files_obj, ManagedFileIdReader):
+        return None
+    row: Final = await managed_files_obj.get_unified_file_id(file_id, parent_otel_span)
+    return row.batch_input_summary if row is not None else None
+
+
+def _unreadable_batch_input_file(file_id: str, error: Exception) -> HTTPException:
+    provider_refused: Final = (
+        isinstance(error, (BaseLLMException, openai.APIStatusError)) and 400 <= error.status_code < 500
+    )
+    return HTTPException(
+        status_code=400 if provider_refused else 503,
+        detail={
+            "error": (
+                f"LiteLLM could not read batch input file {file_id} to count it against the batch limits that "
+                "apply to this request, so it did not create the batch. Some providers, such as Gemini, never "
+                "serve back a file uploaded to them, so LiteLLM counts their files when they are uploaded through "
+                "LiteLLM with target_model_names or model. Upload the file that way and create the batch again."
+            )
+        },
+    )
 
 
 def _key_and_team_io_token_limits(
@@ -634,58 +691,6 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         if not models:
             return False
         return True
-
-    def _estimate_entry_output_tokens(
-        self,
-        entry: Mapping[str, object],
-        min_configured_otpm_limit: int | None,
-    ) -> int:
-        """Conservative per-row output-token estimate for the project OTPM reservation.
-
-        Batch completion never reconciles actual usage back into the rate
-        limiter, so this pre-call estimate is the only OTPM enforcement a
-        batch gets. Mirrors the real-time no-``max_tokens`` floor so a row
-        that omits an output cap can't be used to bypass OTPM the way an
-        unbounded streaming request could.
-
-        Embeddings rows are identified by the row's own ``url`` (the OpenAI
-        batch schema puts the target route there, e.g. ``/v1/embeddings``),
-        never by body shape: a `/v1/responses` row also carries `body.input`
-        with no `messages`/`prompt`, so guessing from body shape alone would
-        misclassify a token-generating Responses row as a zero-output
-        embeddings row and let it skip the OTPM reservation entirely.
-        """
-        url: Final = entry.get("url")
-        if isinstance(url, str) and "embeddings" in url:
-            return 0  # embeddings: no output tokens
-        raw_body: Final = entry.get("body")
-        body: Final[Mapping[str, object]] = (
-            MappingProxyType(_BATCH_BODY_ADAPTER.validate_python(raw_body))
-            if isinstance(raw_body, Mapping)
-            else MappingProxyType({})
-        )
-        # `max_tokens`/`max_completion_tokens` cap chat completions; `/v1/responses`
-        # rows cap output with `max_output_tokens` instead -- omitting it here
-        # would fall through to the floor estimate for every capped Responses row.
-        explicit_cap: Final = next(
-            (
-                v
-                for v in (
-                    body.get("max_tokens"),
-                    body.get("max_completion_tokens"),
-                    body.get("max_output_tokens"),
-                )
-                if v is not None
-            ),
-            None,
-        )
-        candidate_count: Final = get_output_candidate_count(body)
-        if explicit_cap is not None:
-            try:
-                return max(0, int(explicit_cap)) * candidate_count
-            except (TypeError, ValueError, OverflowError):
-                pass
-        return no_max_tokens_output_floor(min_configured_otpm_limit) * candidate_count
 
     @staticmethod
     def _has_applicable_batch_rate_limits(
@@ -1191,98 +1196,16 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                     (self._get_file_bound_batch_model(data) or _batch_create_routing_model(data)) if data else None
                 )
             )
-            if is_managed_file and user_api_key_dict is not None:
-                file_content = await self._fetch_managed_file_content(
-                    file_id=file_id,
-                    user_api_key_dict=user_api_key_dict,
-                )
-            else:
-                provider_file_id, fetch_kwargs = await self._resolve_batch_input_file_fetch_params(
-                    file_id=file_id,
-                    custom_llm_provider=custom_llm_provider,
-                    data=data or {},
-                    user_api_key_dict=user_api_key_dict,
-                )
-                # For non-managed files, use the standard litellm.afile_content
-                file_content = await litellm.afile_content(
-                    file_id=provider_file_id,
-                    user_api_key_dict=user_api_key_dict,
-                    **_FileContentFetchKwargs(**fetch_kwargs),
-                )
-
-            input_format: Final = (
-                file_content.batch_input_format
-                if isinstance(file_content, HttpxBinaryResponseContent)
-                else BatchInputFormat.UNKNOWN
+            summary: Final = await self._batch_input_summary(
+                file_id=file_id,
+                is_managed_file=bool(is_managed_file),
+                custom_llm_provider=custom_llm_provider,
+                user_api_key_dict=user_api_key_dict,
+                data=data or {},
             )
-            count_row: Final = batch_row_counter(input_format)
-            file_content_bytes: Final = getattr(file_content, "content", None)
-            if not isinstance(file_content_bytes, bytes):
-                raise ValueError(
-                    f"Expected bytes content from file retrieval for {file_id}, got {type(file_content_bytes)}"
-                )
-
-            # Single streaming pass over the JSONL lines, accounting each row
-            # independently. One bad row can never abort the pass: a malformed
-            # line is skipped (its request can't run upstream anyway) and a row
-            # the token counter can't measure falls back to a conservative
-            # size-based estimate. This guarantees two things a restricted caller
-            # must not be able to break by crafting a row that raises:
-            #   1. The allowlist check below always sees every parseable
-            #      ``body.model`` (the loop never stops early), so models can't be
-            #      smuggled in after a bad row.
-            #   2. The token total is never silently zeroed, so the TPM limit
-            #      can't be evaded by sending uncountable rows.
-            # Counting stays best-effort, so a legitimate (e.g. multimodal) row
-            # the counter can't measure is estimated, not hard-rejected.
-            models: Final[set[str]] = set()
-            # Keyed by the models each row is charged to, so the project ITPM/OTPM
-            # quota for that model is charged with only its own rows' tokens,
-            # never the whole batch's -- see `_create_project_io_descriptors_for_models`.
-            per_model_usage: Final[dict[tuple[str, ...], dict[str, int]]] = {}
-            total_tokens = 0
-            output_tokens = 0  # rebind-ok: accumulated per JSONL row in the loop below
-            request_count = 0
-            for raw_line in iter_batch_input_lines(file_content_bytes):
-                request_count += 1
-                try:
-                    entry = _DECODED_JSON.validate_python(json.loads(raw_line))
-                except Exception:
-                    entry_total_tokens = estimate_batch_entry_tokens(raw_line)
-                    entry_output_tokens = no_max_tokens_output_floor(min_configured_otpm_limit)
-                    total_tokens += entry_total_tokens
-                    output_tokens += entry_output_tokens
-                    continue
-
-                try:
-                    row: Mapping[str, object] = decoded_json_object(entry)
-                    if count_row is None or (counted := count_row(row)) is None:
-                        entry_total_tokens = estimate_batch_entry_tokens(raw_line)
-                    else:
-                        entry_total_tokens = _floor_audio_row_tokens(counted, row, raw_line)
-                except Exception:
-                    entry_total_tokens = estimate_batch_entry_tokens(raw_line)
-                total_tokens += entry_total_tokens
-
-                row_model: str | None = (entry.get("body") or {}).get("model") if isinstance(entry, dict) else None
-                model: str | None = routing_alias_by_row_model.get(row_model, row_model) if row_model else None
-                if model:
-                    models.add(model)
-
-                if isinstance(entry, dict):
-                    entry_output_tokens = self._estimate_entry_output_tokens(entry, min_configured_otpm_limit)
-                else:
-                    entry_output_tokens = no_max_tokens_output_floor(min_configured_otpm_limit)
-                output_tokens += entry_output_tokens
-
-                if isinstance(model, str) and isinstance(row_model, str):
-                    model_usage = per_model_usage.setdefault(
-                        tuple(dict.fromkeys((model, row_model))),
-                        {"total_tokens": 0, "output_tokens": 0, "request_count": 0},
-                    )
-                    model_usage["total_tokens"] += entry_total_tokens
-                    model_usage["output_tokens"] += entry_output_tokens
-                    model_usage["request_count"] += 1
+            usage, models = _usage_of(
+                summary, routing_alias_by_row_model, no_max_tokens_output_floor(min_configured_otpm_limit)
+            )
 
             # Validate every model named in the batch JSONL against the
             # caller's per-key model allowlist. Without this, a caller
@@ -1295,13 +1218,6 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                     models=models,
                     target_model_names=target_model_names or None,
                 )
-
-            return BatchFileUsage(
-                total_tokens=total_tokens,
-                request_count=request_count,
-                output_tokens=output_tokens,
-                per_model_usage=per_model_usage,
-            )
 
         except HTTPException as e:
             # Distinguish intentional 403s from `_enforce_batch_file_model_access`
@@ -1318,7 +1234,41 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             raise
         except Exception as e:
             verbose_proxy_logger.error("Error counting input file usage for %s: %s", file_id, e)
-            raise
+            raise _unreadable_batch_input_file(file_id, e) from e
+        else:
+            return usage
+
+    async def _batch_input_summary(
+        self,
+        file_id: str,
+        is_managed_file: bool,
+        custom_llm_provider: str,
+        user_api_key_dict: UserAPIKeyAuth | None,
+        data: Mapping[str, object],
+    ) -> BatchInputFileSummary:
+        if is_managed_file and user_api_key_dict is not None:
+            return await self._managed_file_summary(file_id=file_id, user_api_key_dict=user_api_key_dict)
+        stored: Final = (
+            await _stored_batch_input_summary(
+                file_id, user_api_key_dict.parent_otel_span if user_api_key_dict else None
+            )
+            if decode_model_from_file_id(file_id)
+            else None
+        )
+        if stored is not None:
+            return stored
+        provider_file_id, fetch_kwargs = await self._resolve_batch_input_file_fetch_params(
+            file_id=file_id,
+            custom_llm_provider=custom_llm_provider,
+            data=data,
+            user_api_key_dict=user_api_key_dict,
+        )
+        file_content: Final = await litellm.afile_content(
+            file_id=provider_file_id,
+            user_api_key_dict=user_api_key_dict,
+            **_FileContentFetchKwargs(**fetch_kwargs),
+        )
+        return _summary_of_content(file_id, file_content)
 
     async def _enforce_batch_file_model_access(
         self,
@@ -1444,23 +1394,16 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 detail=f"User {user_api_key_dict.user_id} does not have access to the file {file_id}",
             )
 
-    async def _fetch_managed_file_content(
+    async def _managed_file_summary(
         self,
         file_id: str,
         user_api_key_dict: UserAPIKeyAuth,
-    ) -> "HttpxBinaryResponseContent":
+    ) -> BatchInputFileSummary:
         """
-        Fetch file content from managed files hook.
+        Count a managed file through the managed files hook, which holds its owner and its provider copies.
 
-        This is needed for managed files because they require proper user context
-        to verify file ownership and access permissions.
-
-        Args:
-            file_id: The managed file ID (base64 encoded)
-            user_api_key_dict: User authentication information
-
-        Returns:
-            HttpxBinaryResponseContent with the file content
+        The owner is checked before anything about the file is read. A count taken at upload, kept for a file whose
+        provider will not serve it back, is used as is; otherwise the hook reads the file from a provider that has it.
         """
         from litellm.llms.base_llm.files.transformation import BaseFileEndpoints
 
@@ -1472,7 +1415,6 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 f"Cannot import proxy_server dependencies: {e}. Managed files require proxy_server to be initialized."
             )
 
-        # Get the managed files hook
         if proxy_logging_obj is None:
             raise ValueError("proxy_logging_obj not available. Cannot access managed files hook.")
 
@@ -1488,15 +1430,16 @@ class _PROXY_BatchRateLimiter(CustomLogger):
 
         await self._check_managed_file_ownership(managed_files_obj, file_id, user_api_key_dict)
 
-        # Use the managed files hook to get file content
-        # This properly handles user permissions and file ownership
+        stored: Final = await _stored_batch_input_summary(file_id, user_api_key_dict.parent_otel_span)
+        if stored is not None:
+            return stored
+
         file_content: Final = await managed_files_obj.afile_content(
             file_id=file_id,
             litellm_parent_otel_span=user_api_key_dict.parent_otel_span,
             llm_router=llm_router,
         )
-
-        return file_content
+        return _summary_of_content(file_id, file_content)
 
     @with_service_target(RATE_LIMITS_TARGET)
     async def async_pre_call_hook(

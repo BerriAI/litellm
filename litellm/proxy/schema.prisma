@@ -1540,6 +1540,7 @@ model LiteLLM_ManagedFileTable {
   flat_model_file_ids String[]  @default([]) // Flat list of model file id's - for faster querying of model id -> unified file id
   storage_backend String? // Storage backend name (e.g., "azure_storage", "gcs", "default")
   storage_url String? // The actual storage URL where the file is stored
+  batch_input_summary Json? // Token counts of a batch input file a provider will not serve back, taken at upload
   created_at DateTime @default(now())
   created_by String?
   team_id String? // Team that owns the resource; populated for service-account keys without a user_id so listings can isolate by team.

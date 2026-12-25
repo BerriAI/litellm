@@ -88,6 +88,10 @@ class BaseFilesConfig(BaseConfig):
         """
         return "POST"
 
+    @property
+    def serves_uploaded_file_content(self) -> bool:
+        return True
+
     @abstractmethod
     def get_supported_openai_params(self, model: str) -> list[OpenAICreateFileRequestOptionalParams]:
         pass

@@ -32,7 +32,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import rewrite_rows_naming_model
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import extract_file_data
 from litellm.llms.openai.common_utils import CreatedOnSomeDeployments
-from litellm.models.managed_files import LiteLLM_ManagedFileTable
+from litellm.models.managed_files import BatchInputFileSummary, BatchInputRowGroup, LiteLLM_ManagedFileTable
 from litellm.proxy._types import LiteLLM_UserTableFiltered, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.hooks import get_proxy_hook
 from litellm.proxy.management_endpoints.internal_user_endpoints import ui_view_users
@@ -1862,6 +1862,112 @@ async def _route_alias_upload(llm_router: Router, file: FileTypes) -> None:
         custom_llm_provider="openai",
         model="gpt-5.4-nano-batch",
     )
+
+
+class _RecordedUploads:
+    def __init__(self) -> None:
+        self.batch_input_summaries: tuple[BatchInputFileSummary | None, ...] = ()
+
+    async def store_unified_file_id(
+        self,
+        file_id: str,
+        file_object: OpenAIFileObject | None,
+        litellm_parent_otel_span: object,
+        model_mappings: dict[str, str],
+        user_api_key_dict: UserAPIKeyAuth,
+        batch_input_summary: BatchInputFileSummary | None = None,
+    ) -> None:
+        self.batch_input_summaries = (*self.batch_input_summaries, batch_input_summary)
+
+
+async def _record_model_routed_upload(llm_router: Router, model: str, content: bytes) -> _RecordedUploads:
+    recorded: Final = _RecordedUploads()
+    await route_create_file(
+        llm_router=llm_router,
+        _create_file_request=CreateFileRequest(file=("rows.jsonl", content, "application/jsonl"), purpose="batch"),
+        purpose="batch",
+        proxy_logging_obj=MagicMock(get_proxy_hook=MagicMock(return_value=recorded)),
+        user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="test-user"),
+        target_model_names_list=[],
+        is_router_model=False,
+        router_model=None,
+        custom_llm_provider="openai",
+        model=model,
+    )
+    return recorded
+
+
+@pytest.mark.asyncio
+async def test_a_model_routed_gemini_batch_upload_keeps_the_count_of_the_rows_gemini_received(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upload_session: Final = "https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=u1"
+    received: Final[list[bytes]] = []
+
+    def gemini_upload(request: httpx.Request) -> httpx.Response:
+        if "upload_id" not in str(request.url):
+            return httpx.Response(200, headers={"x-goog-upload-url": upload_session})
+        received.append(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "file": {
+                    "name": "files/abc123",
+                    "uri": "https://generativelanguage.googleapis.com/v1beta/files/abc123",
+                    "sizeBytes": str(len(request.content)),
+                    "createTime": "2026-12-25T00:00:00Z",
+                    "displayName": "rows.jsonl",
+                }
+            },
+        )
+
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gemini-batch",
+                "litellm_params": {"model": "gemini/gemini-3.8-flash", "api_key": "gemini-test-key"},
+                "model_info": {"id": "gemini-batch-id"},
+            }
+        ]
+    )
+    with respx.mock(assert_all_called=False) as gemini:
+        gemini.post(url__startswith="https://generativelanguage.googleapis.com/upload/v1beta/files").mock(
+            side_effect=gemini_upload
+        )
+        recorded: Final = await _record_model_routed_upload(
+            router, "gemini-batch", _batch_row("a", "gemini-batch") + b"\n" + _batch_row("b", "gemini-batch")
+        )
+
+    gemini_rows: Final = [json.loads(line) for line in received[0].splitlines() if line.strip()]
+    row_model: Final = gemini_rows[0]["body"]["model"]
+    assert recorded.batch_input_summaries == (
+        BatchInputFileSummary(
+            row_groups=(
+                BatchInputRowGroup(
+                    row_model=row_model,
+                    request_count=2,
+                    input_tokens=sum(
+                        litellm.token_counter(model=row_model, messages=row["body"]["messages"]) for row in gemini_rows
+                    ),
+                    capped_output_tokens=0,
+                    uncapped_outputs=2,
+                ),
+            )
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_model_routed_batch_upload_to_a_provider_that_serves_files_back_keeps_no_count(
+    uploads_at_the_provider: list[ExtractedFileData],
+):
+    recorded: Final = await _record_model_routed_upload(
+        _router_with_executed_batch_model(), "gpt-5.4-nano-batch", _batch_row("a", "gpt-5.4-nano-batch")
+    )
+
+    assert uploads_at_the_provider
+    assert recorded.batch_input_summaries == (None,)
 
 
 class _FirstLoggedId(CustomLogger):

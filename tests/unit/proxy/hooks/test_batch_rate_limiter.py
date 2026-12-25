@@ -24,6 +24,7 @@ import litellm
 from litellm import DualCache
 from litellm.batches.batch_utils import estimate_batch_entry_tokens
 from litellm.constants import BATCH_TPD_WINDOW_SECONDS
+from litellm.models.managed_files import BatchInputFileSummary
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.hooks.batch_rate_limiter import (
     BatchFileUsage,
@@ -885,6 +886,207 @@ async def test_managed_file_of_another_tenant_is_denied_before_it_is_read(
     assert denied.value.status_code == 403
     assert not provider_route.called
     assert not unrouted_managed_read.called
+
+
+_GEMINI_DEPLOYMENT_MODEL: Final = "gemini-3.8-flash"
+_GEMINI_PROVIDER_FILE: Final = "files/abc123"
+_GEMINI_DOWNLOAD_URL: Final = "https://generativelanguage.googleapis.com/download/v1beta/files/abc123:download"
+
+
+def _gemini_rows_as_uploaded() -> bytes:
+    return "\n".join(json.dumps(row) for row in _batch_rows(("Say hi", "Say hello there"))).encode()
+
+
+async def _install_gemini_managed_file(
+    openai_files: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    file_id: str,
+    summary: BatchInputFileSummary | None,
+) -> respx.Route:
+    from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
+
+    from litellm import Router
+    from litellm.models.managed_files import LiteLLM_ManagedFileTable
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import ProxyLogging
+
+    refused_download: Final = openai_files.get(_GEMINI_DOWNLOAD_URL).mock(
+        return_value=httpx.Response(
+            400,
+            json={"error": {"code": 400, "message": "Only GENERATED files can be downloaded.", "status": "INVALID_ARGUMENT"}},
+        )
+    )
+    row: Final = LiteLLM_ManagedFileTable(
+        unified_file_id=file_id,
+        model_mappings={"gemini-deployment": _GEMINI_PROVIDER_FILE},
+        flat_model_file_ids=[_GEMINI_PROVIDER_FILE],
+        created_by="test-user-regression",
+        team_id="team-owner",
+        batch_input_summary=summary,
+    )
+    file_cache: Final = InternalUsageCache(dual_cache=DualCache())
+    await file_cache.async_set_cache(key=file_id, value=row.model_dump(), litellm_parent_otel_span=None)
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_managedfiletable.find_first = AsyncMock(return_value=row)
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    proxy_logging.proxy_hook_mapping["managed_files"] = _PROXY_LiteLLMManagedFiles(
+        internal_usage_cache=file_cache, prisma_client=prisma_client
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gemini-batch",
+                "litellm_params": {"model": f"gemini/{_GEMINI_DEPLOYMENT_MODEL}", "api_key": "gemini-test-key"},
+                "model_info": {"id": "gemini-deployment", "mode": "batch"},
+            }
+        ]
+    )
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    return refused_download
+
+
+def _gemini_managed_file_id(name: str) -> str:
+    return base64.urlsafe_b64encode(
+        f"litellm_proxy:application/jsonl;unified_id,{name};target_model_names,gemini-batch".encode()
+    ).decode()
+
+
+def _uploaded_gemini_summary() -> BatchInputFileSummary:
+    from litellm.proxy.hooks.batch_input_file_summary import summarize_upload_to_deployment
+
+    return summarize_upload_to_deployment(
+        {"file": ("rows.jsonl", _gemini_rows_as_uploaded(), "application/jsonl"), "purpose": "batch"},
+        _GEMINI_DEPLOYMENT_MODEL,
+    )
+
+
+def _caller_with_enqueued_allowance(limit: int) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key=hash_token("sk-gemini-batch"),
+        user_id="test-user-regression",
+        team_id="team-owner",
+        metadata={"batch_enqueued_token_limit": limit},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_batch_over_the_key_allowance_is_refused_with_the_count_taken_at_upload(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    file_id: Final = _gemini_managed_file_id("over-allowance")
+    summary: Final = _uploaded_gemini_summary()
+    refused_download: Final = await _install_gemini_managed_file(openai_files, monkeypatch, file_id, summary)
+    _, _, batch_limiter = _make_limiters()
+    batch_tokens: Final = sum(group.input_tokens for group in summary.row_groups)
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(batch_tokens - 1),
+            cache=DualCache(),
+            data={"input_file_id": file_id},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 429
+    assert f"Batch requires {batch_tokens} tokens" in str(refused.value.detail)
+    assert not refused_download.called
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_batch_within_the_key_allowance_reserves_the_count_taken_at_upload(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.hooks.parallel_request_limiter_v3 import get_request_stash
+
+    file_id: Final = _gemini_managed_file_id("within-allowance")
+    summary: Final = _uploaded_gemini_summary()
+    refused_download: Final = await _install_gemini_managed_file(openai_files, monkeypatch, file_id, summary)
+    _, _, batch_limiter = _make_limiters()
+    batch_tokens: Final = sum(group.input_tokens for group in summary.row_groups)
+    data: Final = {"input_file_id": file_id}
+
+    result: Final = await batch_limiter.async_pre_call_hook(
+        user_api_key_dict=_caller_with_enqueued_allowance(batch_tokens),
+        cache=DualCache(),
+        data=data,
+        call_type="acreate_batch",
+    )
+
+    assert result is data
+    stash: Final = get_request_stash()
+    assert stash is not None and stash.batch_enqueued_reservation is not None
+    assert stash.batch_enqueued_reservation.tokens == batch_tokens
+    assert data["_batch_request_count"] == 2
+    assert not refused_download.called
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_file_with_no_count_from_upload_is_refused_instead_of_let_through(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    file_id: Final = _gemini_managed_file_id("uncounted")
+    refused_download: Final = await _install_gemini_managed_file(openai_files, monkeypatch, file_id, None)
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(1_000_000),
+            cache=DualCache(),
+            data={"input_file_id": file_id},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 503
+    assert f"could not read batch input file {file_id}" in str(refused.value.detail)
+    assert refused_download.called
+
+
+@pytest.mark.asyncio
+async def test_a_model_routed_gemini_file_is_counted_from_its_upload(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    file_id: Final = encode_file_id_with_model(_GEMINI_PROVIDER_FILE, "gemini-batch")
+    summary: Final = _uploaded_gemini_summary()
+    refused_download: Final = await _install_gemini_managed_file(openai_files, monkeypatch, file_id, summary)
+    _, _, batch_limiter = _make_limiters()
+    batch_tokens: Final = sum(group.input_tokens for group in summary.row_groups)
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=_caller_with_enqueued_allowance(batch_tokens - 1),
+            cache=DualCache(),
+            data={"input_file_id": file_id, "model": "gemini-batch"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 429
+    assert f"Batch requires {batch_tokens} tokens" in str(refused.value.detail)
+    assert not refused_download.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider_status", "refusal_status"), [(400, 400), (404, 400), (503, 503)])
+async def test_a_batch_whose_input_file_cannot_be_read_is_refused_under_a_limit(
+    openai_files: respx.MockRouter, provider_status: int, refusal_status: int
+):
+    openai_files.get("https://api.openai.com/v1/files/file-unreadable/content").mock(
+        return_value=httpx.Response(provider_status, json={"error": {"message": "cannot serve this file"}})
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-unreadable"), rpm_limit=100),
+            cache=DualCache(),
+            data={"input_file_id": "file-unreadable"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == refusal_status
+    assert "could not read batch input file file-unreadable" in str(refused.value.detail)
 
 
 _BATCH_ALIAS: Final = "nano-batch-alias"

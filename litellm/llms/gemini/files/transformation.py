@@ -78,6 +78,10 @@ class GoogleAIStudioFilesHandler(GeminiModelInfo, BaseFilesConfig):
     def custom_llm_provider(self) -> LlmProviders:
         return LlmProviders.GEMINI
 
+    @property
+    def serves_uploaded_file_content(self) -> bool:
+        return False
+
     def validate_environment(
         self,
         headers: dict[str, str],

@@ -74,6 +74,7 @@ from litellm.llms.base_llm.managed_resources.isolation import (
 from litellm.llms.openai.common_utils import CreatedButNotRecorded
 from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_URI_PREFIXES
 from litellm.llms.xai.batches.transformation import is_xai_batch_results_id
+from litellm.models.managed_files import BatchInputFileSummary
 from litellm.proxy._types import (
     CallTypes,
     LiteLLM_ManagedFileTable,
@@ -82,6 +83,10 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.hooks.batch_input_file_summary import (
+    deployment_model_counted_at_upload,
+    summarize_upload_to_deployment,
+)
 from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     sanitize_for_log,
@@ -1300,6 +1305,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         litellm_parent_otel_span: Optional[Span],
         model_mappings: Dict[str, str],
         user_api_key_dict: UserAPIKeyAuth,
+        batch_input_summary: BatchInputFileSummary | None = None,
     ) -> None:
         verbose_logger.info(f"Storing LiteLLM Managed File object with id={file_id} in cache")
         storage_metadata: Final = _storage_metadata_of(file_object)
@@ -1317,6 +1323,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 updated_by=user_api_key_dict.user_id,
                 storage_backend=storage_metadata.get("storage_backend"),
                 storage_url=storage_metadata.get("storage_url"),
+                batch_input_summary=batch_input_summary,
             )
             await self.internal_usage_cache.async_set_cache(
                 key=file_id,
@@ -1351,6 +1358,10 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                 f"Storage metadata: storage_backend={db_data.get('storage_backend')}, "
                 f"storage_url={db_data.get('storage_url')}"
             )
+
+        if batch_input_summary is not None:
+            db_data["batch_input_summary"] = batch_input_summary.model_dump_json()
+            update_data["batch_input_summary"] = batch_input_summary.model_dump_json()
 
         result = await _managed_file_table(self.prisma_client).upsert(
             where={"unified_file_id": file_id},
@@ -2872,6 +2883,9 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         uploads: Final = tuple(chain.from_iterable(map(_provider_uploads, responses)))
         kept_uploads: Final = tuple(upload for index, upload in enumerate(uploads) if _is_kept_upload(uploads, index))
         model_mappings: Final = {upload.model_id: upload.provider_file_id for upload in kept_uploads}
+        counted_model: Final = deployment_model_counted_at_upload(
+            llm_router, create_file_request["purpose"], tuple(upload.model_id for upload in kept_uploads)
+        )
 
         await self.store_unified_file_id(
             file_id=response.id,
@@ -2879,6 +2893,11 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             litellm_parent_otel_span=litellm_parent_otel_span,
             model_mappings=model_mappings,
             user_api_key_dict=user_api_key_dict,
+            batch_input_summary=(
+                await asyncio.to_thread(summarize_upload_to_deployment, create_file_request, counted_model)
+                if counted_model is not None
+                else None
+            ),
         )
         _start_deleting_redundant_uploads(
             llm_router, tuple(upload for upload in uploads[1:] if upload not in kept_uploads), create_file_request

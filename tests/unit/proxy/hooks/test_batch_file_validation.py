@@ -1827,7 +1827,7 @@ async def test_should_skip_when_project_has_no_io_limits_and_no_other_limits():
 
 
 @pytest.mark.asyncio
-async def test_count_input_file_usage_raises_on_non_bytes_content():
+async def test_count_input_file_usage_refuses_a_file_it_cannot_read_as_bytes():
     from litellm.proxy.hooks.batch_rate_limiter import PROXY_BatchRateLimiter
 
     rate_limiter = PROXY_BatchRateLimiter(
@@ -1839,13 +1839,16 @@ async def test_count_input_file_usage_raises_on_non_bytes_content():
     bad_content.content = "not-bytes"
 
     with patch("litellm.afile_content", new=AsyncMock(return_value=bad_content)):
-        with pytest.raises(ValueError, match="Expected bytes content"):
+        with pytest.raises(HTTPException) as refused:
             await rate_limiter.count_input_file_usage(
                 file_id="file-plain",
                 custom_llm_provider="openai",
                 user_api_key_dict=UserAPIKeyAuth(api_key="sk", models=["*"]),
                 data={},
             )
+
+    assert refused.value.status_code == 503
+    assert "could not read batch input file file-plain" in str(refused.value.detail)
 
 
 # Streaming input counting — peak memory must not scale with a full dict list
@@ -2009,7 +2012,7 @@ async def test_count_input_file_usage_enforces_models_when_token_counting_fails(
 
     with (
         patch("litellm.afile_content", new=AsyncMock(return_value=fake_content)),
-        patch("litellm.proxy.hooks.batch_rate_limiter.batch_row_counter", return_value=_boom),
+        patch("litellm.proxy.hooks.batch_input_file_summary.batch_row_counter", return_value=_boom),
         patch("litellm.proxy.auth.auth_checks.can_key_call_model", new=deny),
         patch("litellm.proxy.proxy_server.llm_router", MagicMock(model_list=[])),
     ):
@@ -2054,7 +2057,7 @@ async def test_count_input_file_usage_estimates_tokens_when_counting_fails_for_a
 
     with (
         patch("litellm.afile_content", new=AsyncMock(return_value=fake_content)),
-        patch("litellm.proxy.hooks.batch_rate_limiter.batch_row_counter", return_value=_boom),
+        patch("litellm.proxy.hooks.batch_input_file_summary.batch_row_counter", return_value=_boom),
         patch("litellm.proxy.auth.auth_checks.can_key_call_model", new=allow),
         patch("litellm.proxy.proxy_server.llm_router", MagicMock(model_list=[])),
     ):
@@ -2071,9 +2074,19 @@ async def test_count_input_file_usage_estimates_tokens_when_counting_fails_for_a
 
 
 @pytest.mark.asyncio
-async def test_count_input_file_usage_collects_models_after_malformed_line():
-    """A malformed JSONL line must not abort model collection. A restricted model
-    named on a row AFTER a malformed line must still be collected and denied by the
+@pytest.mark.parametrize(
+    "bad_row",
+    [
+        b"{ this is not valid json\n",
+        b'{"custom_id": "x", "method": "POST", "url": "/v1/chat/completions", "body": "not-an-object"}\n',
+        b'{"custom_id": "x", "method": "POST", "url": "/v1/chat/completions", "body": ["a"]}\n',
+        b'{"custom_id": "x", "method": "POST", "url": "/v1/chat/completions", "body": {"model": ["a"]}}\n',
+    ],
+    ids=["malformed line", "string body", "list body", "list model"],
+)
+async def test_count_input_file_usage_collects_models_after_malformed_line(bad_row: bytes):
+    """A bad JSONL row must not abort model collection. A restricted model
+    named on a row AFTER a bad row must still be collected and denied by the
     allowlist check, otherwise a caller could hide a restricted model behind a bad
     row."""
     from litellm.proxy.hooks.batch_rate_limiter import PROXY_BatchRateLimiter
@@ -2083,11 +2096,7 @@ async def test_count_input_file_usage_collects_models_after_malformed_line():
         parallel_request_limiter=_mock_parallel_request_limiter(),
     )
     fake_content = MagicMock()
-    fake_content.content = (
-        _one_row_batch_bytes("only-allowed")
-        + b"{ this is not valid json\n"
-        + _one_row_batch_bytes("restricted-model")
-    )
+    fake_content.content = _one_row_batch_bytes("only-allowed") + bad_row + _one_row_batch_bytes("restricted-model")
     user = UserAPIKeyAuth(
         api_key="sk-x",
         user_id="bob",
@@ -2122,39 +2131,42 @@ async def test_count_input_file_usage_collects_models_after_malformed_line():
 # ---------------------------------------------------------------------------
 
 
-def _output_estimator(monkeypatch: pytest.MonkeyPatch):
-    """A `_PROXY_BatchRateLimiter` whose output-token floor is observable:
-    the no-`max_tokens` floor mock returns a distinctive sentinel so tests can
-    tell "floor was used" apart from "an explicit cap was read"."""
+async def _output_tokens_of(entry: dict, monkeypatch: pytest.MonkeyPatch) -> int:
+    """The output tokens a one-row batch reserves, with the no-`max_tokens` floor
+    mocked to a distinctive sentinel so tests can tell "floor was used" apart
+    from "an explicit cap was read"."""
+    import json as _json
+
     from litellm.proxy.hooks import batch_rate_limiter
     from litellm.proxy.hooks.batch_rate_limiter import PROXY_BatchRateLimiter
 
-    limiter = MagicMock()
     monkeypatch.setattr(batch_rate_limiter, "no_max_tokens_output_floor", MagicMock(return_value=999))
-    return PROXY_BatchRateLimiter(
-        internal_usage_cache=MagicMock(),
-        parallel_request_limiter=limiter,
-    )
+    rate_limiter = PROXY_BatchRateLimiter(internal_usage_cache=MagicMock(), parallel_request_limiter=MagicMock())
+    fake_content = MagicMock()
+    fake_content.content = (_json.dumps(entry) + "\n").encode("utf-8")
+    with patch("litellm.afile_content", new=AsyncMock(return_value=fake_content)):
+        usage = await rate_limiter.count_input_file_usage(file_id="file-one-row", custom_llm_provider="openai")
+    return usage.output_tokens
 
 
-def test_estimate_entry_output_tokens_zero_for_embeddings_url(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.asyncio
+async def test_estimate_entry_output_tokens_zero_for_embeddings_url(monkeypatch: pytest.MonkeyPatch):
     """A real `/v1/embeddings` row reserves zero output tokens."""
-    rate_limiter = _output_estimator(monkeypatch)
     entry = {
         "url": "/v1/embeddings",
         "body": {"model": "text-embedding-3-small", "input": "hello world"},
     }
 
-    assert rate_limiter._estimate_entry_output_tokens(entry, None) == 0
+    assert await _output_tokens_of(entry, monkeypatch) == 0
 
 
-def test_estimate_entry_output_tokens_does_not_zero_responses_row_with_input(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.asyncio
+async def test_estimate_entry_output_tokens_does_not_zero_responses_row_with_input(monkeypatch: pytest.MonkeyPatch):
     """Pre-fix: a `/v1/responses` row carries `body.input` with no `messages`/
     `prompt`, so the old body-shape heuristic misclassified it as embeddings
     and reserved zero output tokens -- a project caller could submit large
     Responses generations against a quota-limited model without consuming
     OTPM. The row's own `url` (not body shape) must decide this."""
-    rate_limiter = _output_estimator(monkeypatch)
     entry = {
         "url": "/v1/responses",
         "body": {"model": "gpt-4o", "input": "write me an essay"},
@@ -2162,33 +2174,30 @@ def test_estimate_entry_output_tokens_does_not_zero_responses_row_with_input(mon
 
     # No explicit cap on the row, so it must fall back to the no-max-tokens
     # floor -- never straight to zero.
-    assert rate_limiter._estimate_entry_output_tokens(entry, None) == 999
+    assert await _output_tokens_of(entry, monkeypatch) == 999
     from litellm.proxy.hooks import batch_rate_limiter
 
     batch_rate_limiter.no_max_tokens_output_floor.assert_called_once_with(None)
 
 
-def test_estimate_entry_output_tokens_uses_max_output_tokens_for_responses(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.asyncio
+async def test_estimate_entry_output_tokens_uses_max_output_tokens_for_responses(monkeypatch: pytest.MonkeyPatch):
     """`/v1/responses` caps output with `max_output_tokens`, not `max_tokens`/
     `max_completion_tokens`. Pre-fix this field was never inspected, so a
     capped Responses row still fell through to the (possibly larger) floor
     estimate instead of the caller's own declared cap."""
-    rate_limiter = _output_estimator(monkeypatch)
     entry = {
         "url": "/v1/responses",
         "body": {"model": "gpt-4o", "input": "hi", "max_output_tokens": 123},
     }
 
-    assert rate_limiter._estimate_entry_output_tokens(entry, None) == 123
-    from litellm.proxy.hooks import batch_rate_limiter
-
-    batch_rate_limiter.no_max_tokens_output_floor.assert_not_called()
+    assert await _output_tokens_of(entry, monkeypatch) == 123
 
 
-def test_estimate_entry_output_tokens_prefers_max_tokens_over_max_output_tokens(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.asyncio
+async def test_estimate_entry_output_tokens_prefers_max_tokens_over_max_output_tokens(monkeypatch: pytest.MonkeyPatch):
     """When a row somehow carries both fields, the chat-style cap wins first --
     `max_output_tokens` is only consulted once the chat-style caps are absent."""
-    rate_limiter = _output_estimator(monkeypatch)
     entry = {
         "url": "/v1/chat/completions",
         "body": {
@@ -2199,9 +2208,10 @@ def test_estimate_entry_output_tokens_prefers_max_tokens_over_max_output_tokens(
         },
     }
 
-    assert rate_limiter._estimate_entry_output_tokens(entry, None) == 50
+    assert await _output_tokens_of(entry, monkeypatch) == 50
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body_extra", "expected"),
     [
@@ -2218,20 +2228,19 @@ def test_estimate_entry_output_tokens_prefers_max_tokens_over_max_output_tokens(
         ({"n": 3}, 2997),
     ],
 )
-def test_estimate_entry_output_tokens_multiplies_candidate_count(
+async def test_estimate_entry_output_tokens_multiplies_candidate_count(
     body_extra, expected, monkeypatch: pytest.MonkeyPatch
 ):
     """A row generating n / best_of candidates consumes that many completions'
     worth of output tokens, so the OTPM reservation must scale with the
     effective candidate count. Pre-fix a `max_tokens: 40, n: 10` row consumed
     up to 400 output tokens while reserving only 40."""
-    rate_limiter = _output_estimator(monkeypatch)
     entry = {
         "url": "/v1/chat/completions",
         "body": {"model": "gpt-4o", "messages": [], **body_extra},
     }
 
-    assert rate_limiter._estimate_entry_output_tokens(entry, None) == expected
+    assert await _output_tokens_of(entry, monkeypatch) == expected
 
 
 # ---------------------------------------------------------------------------
