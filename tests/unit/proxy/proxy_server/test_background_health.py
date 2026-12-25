@@ -1277,3 +1277,157 @@ async def test_background_health_check_with_redis_counts_the_failed_probe_a_pod_
 
     assert probes == ["bad"]
     assert router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None) == []
+
+
+_ONE_BAD_DEPLOYMENT: Final = [
+    {
+        "model_name": "chat",
+        "litellm_params": {"model": "openai/bad", "api_key": "<API_KEY>"},
+        "model_info": {"id": "bad"},
+    }
+]
+
+
+def _pod_reusing_health_checks_for_three_intervals(
+    monkeypatch: pytest.MonkeyPatch, *, redis: object, database: object, configured: bool | None
+) -> tuple[litellm.Router, list[object]]:
+    router: Final = litellm.Router(
+        model_list=_ONE_BAD_DEPLOYMENT,
+        enable_health_check_routing=True,
+        allowed_fails_policy=AllowedFailsPolicy(AuthenticationErrorAllowedFails=1),
+    )
+    monkeypatch.setattr(proxy_server, "health_check_interval", 60)
+    monkeypatch.setattr(proxy_server, "health_check_concurrency", 1)
+    monkeypatch.setattr(proxy_server, "health_check_details", True)
+    monkeypatch.setattr(proxy_server, "use_shared_health_check", configured)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis)
+    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "background_health_check_loop_active", False)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", _ONE_BAD_DEPLOYMENT)
+    monkeypatch.setattr(proxy_server, "health_check_results", {"healthy_endpoints": [], "unhealthy_endpoints": []})
+    intervals: Final[list[object]] = []
+
+    async def _sleep_for_three_intervals(_seconds: float) -> None:
+        intervals.append(_seconds)
+        if len(intervals) == 3:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(proxy_server.asyncio, "sleep", _sleep_for_three_intervals)
+    return router, intervals
+
+
+def _saved_auth_failure(confirmed_at: datetime) -> dict[str, object]:
+    return {
+        "health_check_id": "check-1",
+        "model_name": "chat",
+        "model_id": "bad",
+        "status": "unhealthy",
+        "error_message": "invalid key",
+        "details": {"exception_status": 401},
+        "checked_at": confirmed_at,
+        "created_at": confirmed_at,
+        "updated_at": confirmed_at,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("probes_the_other_pod_ran", "cooled_down"),
+    [(1, []), (3, ["bad"])],
+    ids=["one-failed-probe-read-three-times", "three-failed-probes"],
+)
+async def test_background_health_check_without_redis_counts_each_failed_probe_another_pod_saved_once(
+    monkeypatch: pytest.MonkeyPatch, probes_the_other_pod_ran: int, cooled_down: list[str]
+) -> None:
+    first_probe: Final = datetime.now(timezone.utc) - timedelta(seconds=30)
+    database: Final = _DatabaseWhereAnotherPodHoldsTheHealthCheck([_saved_auth_failure(first_probe)])
+    router, intervals = _pod_reusing_health_checks_for_three_intervals(
+        monkeypatch, redis=None, database=database, configured=None
+    )
+    read_saved_checks: Final = database.query_raw
+
+    async def _the_other_pod_probes_between_reads(sql: str, *args: object) -> list[dict[str, object]]:
+        probe: Final = min(len(intervals), probes_the_other_pod_ran - 1)
+        database.saved_checks = [_saved_auth_failure(first_probe + timedelta(seconds=probe))]
+        return await read_saved_checks(sql, *args)
+
+    monkeypatch.setattr(database, "query_raw", _the_other_pod_probes_between_reads)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert [
+        model_id
+        for model_id, _ in router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None)
+    ] == cooled_down
+
+
+class _UnreachableDatabase:
+    def __init__(self) -> None:
+        self.db = self
+
+    @asynccontextmanager
+    async def tx(self, timeout: timedelta) -> AsyncIterator[NoReturn]:
+        raise ConnectionError("database unreachable")
+        yield
+
+    async def query_raw(self, sql: str, *args: object) -> NoReturn:
+        raise ConnectionError("database unreachable")
+
+
+@pytest.mark.asyncio
+async def test_background_health_check_without_redis_probes_itself_while_postgres_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = _pod_reusing_health_checks_for_three_intervals(
+        monkeypatch, redis=None, database=_UnreachableDatabase(), configured=None
+    )
+    found_unhealthy: Final = [{"model": "openai/bad", "model_id": "bad", "error": "invalid key"}]
+
+    async def _probe(*_args: object, **_kwargs: object) -> tuple[list[object], list[object], dict[str, object]]:
+        return [], list(found_unhealthy), {}
+
+    monkeypatch.setattr(proxy_server, "_run_direct_health_check_with_instrumentation", _probe)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert proxy_server.health_check_results["unhealthy_endpoints"] == found_unhealthy
+
+
+class _RedisWhereAnotherPodProbesEveryInterval:
+    def __init__(self) -> None:
+        self.probes = 0
+
+    async def async_get_cache(self, key: str, **_kwargs: object) -> dict[str, object] | None:
+        if key != "health_check_results":
+            return None
+        self.probes += 1
+        return {
+            "healthy_endpoints": [],
+            "unhealthy_endpoints": [
+                {"model": "openai/bad", "model_id": "bad", "error": "invalid key", "exception_status": 401}
+            ],
+            "timestamp": 2**40 + self.probes,
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "cooled_down"), [(None, ["bad"]), (True, [])], ids=["setting-left-out", "setting-on"]
+)
+async def test_background_health_check_with_redis_counts_another_pods_failed_probes_unless_the_operator_opted_in(
+    monkeypatch: pytest.MonkeyPatch, configured: bool | None, cooled_down: list[str]
+) -> None:
+    router, _ = _pod_reusing_health_checks_for_three_intervals(
+        monkeypatch, redis=_RedisWhereAnotherPodProbesEveryInterval(), database=None, configured=configured
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await _run_background_health_check()
+
+    assert [
+        model_id
+        for model_id, _ in router.health().cooldowns.get_active_cooldowns(model_ids=["bad"], parent_otel_span=None)
+    ] == cooled_down

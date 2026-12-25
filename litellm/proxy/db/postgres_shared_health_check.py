@@ -104,6 +104,8 @@ class PostgresSharedHealthCheck:
         self._probe: Probe | None = None
         self._model_list: Sequence[Mapping[str, object]] = ()
         self._outcome: HealthCheckOutcome | None = None
+        self._newest_counted_confirmation: datetime | None = None
+        self.reused_already_counted_verdicts = False
         self._runner = ScheduledJobRunner(
             ScheduledJob(
                 name=BACKGROUND_HEALTH_CHECK_JOB_NAME,
@@ -137,30 +139,42 @@ class PostgresSharedHealthCheck:
         details: bool,
         probe: Probe,
         save: Save,
-    ) -> HealthCheckOutcome | None:
+    ) -> HealthCheckOutcome:
         """
         This cycle's results: probed here when this pod claimed the occurrence, otherwise read from Postgres.
 
         A deployment with no verdict confirmed within one interval plus one lease is probed here, which covers a pod
         whose deployments differ from the claiming pod's.
 
-        None means the saved verdicts could not be read, and the caller keeps what it already has. It never probes
-        in that case, since a database outage would otherwise make every pod probe at once.
+        When the saved verdicts cannot be read, every deployment is probed here, so a database outage never hides a
+        provider outage.
         """
         self._probe, self._save, self._outcome, self._model_list = probe, save, None, model_list
+        self.reused_already_counted_verdicts = False
         try:
             await self._runner.tick(prisma_client)
         finally:
             self._probe, self._save, self._model_list = None, None, ()
         if self._outcome is not None:
+            self._newest_counted_confirmation = datetime.now(timezone.utc)
             return self._outcome
         try:
             rows: Final = await query_latest_health_checks(prisma_client)
         except Exception as e:  # noqa: BLE001 - the next cycle reads again
-            verbose_proxy_logger.warning("Could not read shared health check results from Postgres: %s", e)
-            return None
-        max_age: Final = timedelta(seconds=self._interval_seconds()) + self._lease()
-        healthy, unhealthy = endpoints_from_latest_checks(
-            model_list, rows, details=details, not_before=datetime.now(timezone.utc) - max_age
+            verbose_proxy_logger.warning(
+                "Could not read shared health check results from Postgres, probing here instead: %s", e
+            )
+            return await probe(model_list)
+        not_before: Final = datetime.now(timezone.utc) - timedelta(seconds=self._interval_seconds()) - self._lease()
+        healthy, unhealthy = endpoints_from_latest_checks(model_list, rows, details=details, not_before=not_before)
+        own_ids: Final = {_deployment_id(deployment) for deployment in model_list}
+        newest_confirmation: Final = max(
+            (row.updated_at for row in rows if row.model_id in own_ids and row.updated_at >= not_before), default=None
         )
+        if newest_confirmation is not None:
+            counted: Final = self._newest_counted_confirmation
+            self.reused_already_counted_verdicts = counted is not None and newest_confirmation <= counted
+            self._newest_counted_confirmation = (
+                newest_confirmation if counted is None else max(counted, newest_confirmation)
+            )
         return await with_own_deployments_covered(model_list, (healthy, unhealthy, {}), probe)

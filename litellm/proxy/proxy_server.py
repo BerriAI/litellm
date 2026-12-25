@@ -4640,6 +4640,20 @@ def _health_check_failure(
     return model_id, _exception_for_saved_status(endpoint, saved_status), saved_status
 
 
+def _counts_reused_verdicts(
+    redis_shared: "SharedHealthCheckManager | None", postgres_shared: "PostgresSharedHealthCheck | None"
+) -> bool:
+    """
+    Whether a failed probe this worker read from another worker counts toward the deployment's allowed fails.
+
+    Each probe counts once per worker, as it did when every worker probed. A fleet that set use_shared_health_check
+    to true never counted a reused probe, and keeps that.
+    """
+    if redis_shared is not None:
+        return use_shared_health_check is not True and not redis_shared.reused_an_already_reused_probe
+    return postgres_shared is None or not postgres_shared.reused_already_counted_verdicts
+
+
 def _write_health_state_to_router_cache(
     healthy_endpoints: list,
     unhealthy_endpoints: list,
@@ -4914,9 +4928,6 @@ async def _run_background_health_check():
                 probe=direct_probe,
                 save=partial(_save_shared_health_check, prisma_client, _llm_model_list),
             )
-            if shared_outcome is None:
-                await asyncio.sleep(health_check_interval)
-                continue
             healthy_endpoints, unhealthy_endpoints, _exceptions_by_model_id = shared_outcome
         else:
             (
@@ -4975,8 +4986,7 @@ async def _run_background_health_check():
             list(routing_healthy),
             list(routing_unhealthy),
             _exceptions_by_model_id,
-            count_saved_verdicts=shared_health_manager is None
-            or not shared_health_manager.reused_an_already_reused_probe,
+            count_saved_verdicts=_counts_reused_verdicts(shared_health_manager, postgres_shared_health_check),
         )
 
         await asyncio.sleep(health_check_interval)

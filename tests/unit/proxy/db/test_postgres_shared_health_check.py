@@ -97,7 +97,7 @@ class _Pod:
         self.saves = (*self.saves, (healthy, unhealthy, checked_by))
         return True
 
-    async def cycle(self, database: _ScriptedDatabase) -> HealthCheckOutcome | None:
+    async def cycle(self, database: _ScriptedDatabase) -> HealthCheckOutcome:
         return await self.shared.run_cycle(
             database.client(), MODEL_LIST, details=True, probe=self.probe, save=self.save
         )
@@ -202,11 +202,12 @@ async def test_results_shared_by_a_pod_with_other_deployments_are_narrowed_to_th
     )
 
 
-async def test_a_pod_that_cannot_read_the_saved_checks_keeps_its_results_instead_of_probing() -> None:
+async def test_a_pod_that_cannot_read_the_saved_checks_probes_every_deployment_itself() -> None:
     pod: Final = _Pod()
     outcome: Final = await pod.cycle(_ScriptedDatabase(wins_the_run=False, read_fails=True))
-    assert outcome is None
-    assert pod.probes == 0
+    assert outcome == ([{"model": "openai/chat-model", "model_id": "chat-1"}], [], {})
+    assert pod.probed == ("image", "chat")
+    assert pod.saves == ()
 
 
 def _row(model_id: str, status: str, checked_at: datetime, **fields: object) -> LatestHealthCheckRow:
