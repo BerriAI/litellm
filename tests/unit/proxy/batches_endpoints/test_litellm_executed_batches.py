@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import copy
 import json
 from collections.abc import Callable, Mapping, Sequence
@@ -16,6 +17,7 @@ from openai.types.batch_request_counts import BatchRequestCounts
 
 import litellm
 from litellm.caching.caching import Cache
+from litellm.caching.dual_cache import DualCache
 from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
@@ -41,12 +43,19 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     is_base64_encoded_unified_file_id,
     is_litellm_executed_batch,
 )
-from litellm.proxy.utils import PrismaClient, ProxyLogging
+from litellm.proxy.utils import InternalUsageCache, PrismaClient, ProxyLogging
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
-from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
+from litellm.types.utils import (
+    CallTypes,
+    CallTypesLiteral,
+    EmbeddingResponse,
+    LiteLLMBatch,
+    ModelResponse,
+    SpecialEnums,
+)
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -147,6 +156,10 @@ class FakeManagedBatchStore:
         self.files = files
         self.objects: dict[str, StoredObject] = {}
         self.calls: list[StoreCall] = []
+        self.managed_files_hook = PROXY_LiteLLMManagedFiles(
+            internal_usage_cache=InternalUsageCache(dual_cache=DualCache()),
+            prisma_client=cast("PrismaClient", FakePrismaClient(self.objects, files)),
+        )
 
     def get_unified_batch_id(self, batch_id: str, model_id: str) -> str:
         return SpecialEnums.LITELLM_MANAGED_BATCH_COMPLETE_STR.value.format(model_id, batch_id)
@@ -179,6 +192,17 @@ class FakeManagedBatchStore:
             )
         )
         self.write(file_object)
+
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: CallTypesLiteral,
+    ) -> Exception | str | Mapping[str, object] | None:
+        return await self.managed_files_hook.async_pre_call_hook(
+            user_api_key_dict=user_api_key_dict, cache=cache, data=data, call_type=call_type
+        )
 
     def write(self, batch: LiteLLMBatch, age: timedelta = timedelta(0)) -> None:
         self.objects[batch.id] = StoredObject(
@@ -235,14 +259,25 @@ class FakeManagedObjectTable:
         return 1
 
 
+class FakeManagedFileTable:
+    def __init__(self, files: Mapping[str, LiteLLM_ManagedFileTable]) -> None:
+        self.files = files
+
+    async def find_first(self, where: Mapping[str, str]) -> LiteLLM_ManagedFileTable | None:
+        return self.files.get(where["unified_file_id"])
+
+
 class FakeDb:
-    def __init__(self, objects: dict[str, StoredObject]) -> None:
+    def __init__(self, objects: dict[str, StoredObject], files: Mapping[str, LiteLLM_ManagedFileTable]) -> None:
         self.litellm_managedobjecttable = FakeManagedObjectTable(objects)
+        self.litellm_managedfiletable = FakeManagedFileTable(files)
 
 
 class FakePrismaClient:
-    def __init__(self, objects: dict[str, StoredObject]) -> None:
-        self.db = FakeDb(objects)
+    def __init__(
+        self, objects: dict[str, StoredObject], files: Mapping[str, LiteLLM_ManagedFileTable] = MappingProxyType({})
+    ) -> None:
+        self.db = FakeDb(objects, files)
 
 
 class FakeRouter:
@@ -436,7 +471,7 @@ def make_runner(
         prisma_client=cast("PrismaClient", prisma),
         managed_files=store,
         batches=ManagedBatchRepository(prisma),
-        proxy_logging_obj=MagicMock(spec=ProxyLogging),
+        proxy_logging_obj=MagicMock(spec=ProxyLogging, hook_cache=DualCache()),
         general_settings=general_settings,
         concurrency=concurrency,
         heartbeat_seconds=heartbeat_seconds,
@@ -1095,6 +1130,7 @@ async def test_each_endpoint_awaits_only_its_router_method(
     awaited = {name: getattr(harness.router, name).await_count for name in ROUTER_METHODS}
     assert awaited == {name: int(name == method) for name in ROUTER_METHODS}
     kwargs = getattr(harness.router, method).await_args.kwargs
+    assert set(kwargs) == {*body, "model", "metadata", "disable_fallbacks"}
     assert kwargs["model"] == BATCH_MODEL
     assert kwargs["disable_fallbacks"] is True
     assert all(kwargs[key] == value for key, value in body.items())
@@ -1463,3 +1499,146 @@ async def test_batch_line_cannot_claim_another_keys_semantic_cache_scope(caller:
     team_a_key, own_key, claimed_key = (semantic_cache.get_cache_key(**params) for params in provider.params)
     assert own_key != team_a_key
     assert claimed_key == own_key
+
+
+def managed_file_id(provider_file_id: str) -> str:
+    unified_file_id: Final = SpecialEnums.LITELLM_MANAGED_FILE_COMPLETE_STR.value.format(
+        "application/pdf", f"unified-{provider_file_id}", BATCH_MODEL, provider_file_id, DEPLOYMENT_ID
+    )
+    return base64.urlsafe_b64encode(unified_file_id.encode()).decode().rstrip("=")
+
+
+TEAM_A_PROVIDER_FILE_ID: Final = "file-provider-a"
+TEAM_A_FILE_ID: Final = managed_file_id(TEAM_A_PROVIDER_FILE_ID)
+FILES_WITH_TEAM_A_FILE: Final = MappingProxyType(
+    {
+        INPUT_FILE_ID: managed_input_file(),
+        TEAM_A_FILE_ID: LiteLLM_ManagedFileTable(
+            unified_file_id=TEAM_A_FILE_ID,
+            model_mappings={DEPLOYMENT_ID: TEAM_A_PROVIDER_FILE_ID},
+            flat_model_file_ids=[TEAM_A_PROVIDER_FILE_ID],
+            created_by=TEAM_A.user_id,
+            team_id=TEAM_A.team_id,
+        ),
+    }
+)
+FILE_ROW_CASES: Final = (
+    pytest.param(
+        "/v1/chat/completions",
+        "acompletion",
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "summarize the file"},
+                        {"type": "file", "file": {"file_id": TEAM_A_FILE_ID}},
+                    ],
+                }
+            ]
+        },
+        {"messages": [{"role": "user", "content": "hi"}]},
+        id="chat",
+    ),
+    pytest.param(
+        "/v1/responses",
+        "aresponses",
+        {
+            "input": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "summarize the file"},
+                        {"type": "input_file", "file_id": TEAM_A_FILE_ID},
+                    ],
+                }
+            ]
+        },
+        {"input": "hi"},
+        id="responses",
+    ),
+)
+
+
+def batch_row(endpoint: BatchEndpoint, custom_id: str, body: Mapping[str, object]) -> dict[str, object]:
+    return {"custom_id": custom_id, "method": "POST", "url": endpoint, "body": {"model": "row-model", **body}}
+
+
+@pytest.mark.parametrize(("endpoint", "method", "file_body", "plain_body"), FILE_ROW_CASES)
+async def test_a_row_naming_a_managed_file_the_batch_key_may_not_read_fails_with_the_direct_routes_403(
+    endpoint: BatchEndpoint, method: str, file_body: Mapping[str, object], plain_body: Mapping[str, object]
+) -> None:
+    rows: Final = jsonl(batch_row(endpoint, "plain", plain_body), batch_row(endpoint, "denied", file_body))
+    harness: Final = make_runner(content=rows, files=FILES_WITH_TEAM_A_FILE, user=TEAM_B)
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.status == "completed"
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=1, total=2)
+    router_method: Final = getattr(harness.router, method)
+    assert router_method.await_count == 1
+    assert all(router_method.await_args.kwargs[key] == value for key, value in plain_body.items())
+    assert set(harness.uploads.calls[0].lines()) == {"plain"}
+    error_lines: Final = harness.uploads.calls[1].lines()
+    assert set(error_lines) == {"denied"}
+    response: Final = error_lines["denied"]["response"]
+    assert isinstance(response, dict)
+    assert response["status_code"] == 403
+    assert response["body"] == {
+        "error": {
+            "message": f"User {TEAM_B.user_id} does not have access to the file {TEAM_A_FILE_ID}",
+            "type": "permission_error",
+            "param": None,
+            "code": "403",
+        }
+    }
+
+
+@pytest.mark.parametrize(("endpoint", "method", "file_body", "plain_body"), FILE_ROW_CASES)
+async def test_a_row_naming_its_own_managed_file_reaches_the_router_with_the_deployment_copy_of_the_file(
+    endpoint: BatchEndpoint, method: str, file_body: Mapping[str, object], plain_body: Mapping[str, object]
+) -> None:
+    harness: Final = make_runner(
+        content=jsonl(batch_row(endpoint, "own", file_body)), files=FILES_WITH_TEAM_A_FILE, user=TEAM_A
+    )
+    _, finished = await harness.create_and_finish(endpoint)
+
+    assert finished.request_counts == BatchRequestCounts(completed=1, failed=0, total=1)
+    kwargs: Final = getattr(harness.router, method).await_args.kwargs
+    assert kwargs["model_file_id_mapping"] == {TEAM_A_FILE_ID: {DEPLOYMENT_ID: TEAM_A_PROVIDER_FILE_ID}}
+    assert all(kwargs[key] == value for key, value in file_body.items())
+
+
+class RequestReplacingStore(FakeManagedBatchStore):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: CallTypesLiteral,
+    ) -> dict[str, object]:
+        return {**data, "messages": [{"role": "user", "content": f"rewritten for {call_type}"}]}
+
+
+class NoAnswerHookStore(FakeManagedBatchStore):
+    async def async_pre_call_hook(
+        self,
+        user_api_key_dict: UserAPIKeyAuth,
+        cache: DualCache,
+        data: dict[str, object],
+        call_type: CallTypesLiteral,
+    ) -> None:
+        return None
+
+
+@pytest.mark.parametrize(
+    ("store_factory", "sent_content"),
+    [(RequestReplacingStore, "rewritten for acompletion"), (NoAnswerHookStore, "hi 1")],
+    ids=["hook returns a new request", "hook returns nothing"],
+)
+async def test_each_row_sends_the_request_the_managed_files_hook_hands_back(
+    store_factory: Callable[[Mapping[str, LiteLLM_ManagedFileTable]], FakeManagedBatchStore], sent_content: str
+) -> None:
+    harness: Final = make_runner(content=jsonl(chat_row("row-1", "hi 1")), store_factory=store_factory)
+    await harness.create_and_finish()
+
+    assert harness.router.acompletion.await_args.kwargs["messages"] == [{"role": "user", "content": sent_content}]
