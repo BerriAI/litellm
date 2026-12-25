@@ -78,7 +78,7 @@ from litellm.litellm_core_utils.reasoning_effort_utils import (
     warn_dropped_reasoning,
 )
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp
+from litellm.litellm_core_utils.tool_fields import tool_params_without_hosted_mcp, tools_without_claude_toolsets
 from litellm.llms.anthropic.chat.transformation import (
     DROP_UNSUPPORTED_ADAPTIVE_THINKING_WARNING,
     DROP_UNSUPPORTED_OUTPUT_CONFIG_WARNING,
@@ -319,6 +319,14 @@ def _system_text_converse_sends(message: AllMessageValues) -> AllMessageValues |
         if text_parts
         else None
     )
+
+
+def _tools_without_claude_toolsets_off_claude(
+    tools: Sequence[object], model: str, base_model: str, drop_params: bool
+) -> Sequence[object]:
+    if base_model.startswith("anthropic"):
+        return tools
+    return tools_without_claude_toolsets(tools, model=model, route="bedrock", drop_params=drop_params)
 
 
 def _tools_the_model_accepts(
@@ -1926,7 +1934,9 @@ class AmazonConverseConfig(BaseConfig):
                         list[OpenAIChatCompletionToolParam],
                         list(
                             tools_without_unsupported_tool_search(
-                                tools=_TOOLS_AS_RECEIVED.validate_python(value),
+                                tools=_tools_without_claude_toolsets_off_claude(
+                                    _TOOLS_AS_RECEIVED.validate_python(value), model, base_model, drop_params
+                                ),
                                 model=model,
                                 route="bedrock",
                                 drop_params=drop_params,
@@ -2962,7 +2972,14 @@ class AmazonConverseConfig(BaseConfig):
                 ):
                     computer_use_header = "computer-use-2025-01-24"
                 else:
-                    computer_use_header = "computer-use-2024-10-22"
+                    computer_use_header = next(
+                        (
+                            header
+                            for tool in computer_use_tools
+                            if (header := AnthropicModelInfo().get_computer_tool_beta_header(tool.get("type", "")))
+                        ),
+                        "computer-use-2024-10-22",
+                    )
 
                 if computer_use_header not in anthropic_beta_list and not all(
                     tool.get("type", "").startswith(ANTHROPIC_CLIENT_TOOLSET_PREFIXES) for tool in computer_use_tools

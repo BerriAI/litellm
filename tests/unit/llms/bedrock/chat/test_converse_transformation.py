@@ -4645,6 +4645,79 @@ def test_chat_completion_on_converse_carries_a_typed_claude_tool_through_a_conti
     assert continued_body["toolConfig"] == first_body["toolConfig"]
 
 
+_FUNCTION_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+
+
+def test_chat_completion_on_converse_answers_400_naming_a_claude_toolset_a_non_claude_model_cannot_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="the Claude toolset `browser_toolset_20260801`"):
+        litellm.completion(
+            model="bedrock/converse/us.amazon.nova-2-lite-v1:0",
+            messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+            tools=[_BROWSER_TOOLSET, _FUNCTION_WEATHER_TOOL],
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(),
+        )
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_chat_completion_on_converse_drops_a_claude_toolset_a_non_claude_model_cannot_run_under_drop_params(
+    respx_mock: respx.Router,
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_converse_reply("ok"))
+    )
+
+    litellm.completion(
+        model="bedrock/converse/us.amazon.nova-2-lite-v1:0",
+        messages=[{"role": "user", "content": "What is the weather in Paris?"}],
+        tools=[_BROWSER_TOOLSET, _FUNCTION_WEATHER_TOOL],
+        drop_params=True,
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert "tools" not in body.get("additionalModelRequestFields", {})
+    assert [tool["toolSpec"]["name"] for tool in body["toolConfig"]["tools"]] == ["get_weather"]
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("tool_type", "computer_use_beta"),
+    [("computer_20251124", "computer-use-2025-11-24"), ("computer_20250124", "computer-use-2025-01-24")],
+)
+def test_chat_completion_on_converse_sends_the_computer_use_beta_of_the_tool_version_for_a_model_no_list_names(
+    respx_mock: respx.Router, tool_type: str, computer_use_beta: str
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://.*/converse$").mock(
+        return_value=httpx.Response(200, json=_SCREENSHOT_TURN)
+    )
+
+    litellm.completion(
+        model=_CLAUDE_ON_CONVERSE,
+        messages=[{"role": "user", "content": "Take a screenshot of the screen."}],
+        tools=[{"type": tool_type, "name": "computer", "display_width_px": 1024, "display_height_px": 768}],
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        client=HTTPHandler(),
+    )
+
+    betas: Final = json.loads(route.calls.last.request.content)["additionalModelRequestFields"]["anthropic_beta"]
+    assert [beta for beta in betas if beta.startswith("computer-use")] == [computer_use_beta]
+
+
 def test_transform_request_with_bash_tool_only():
     """Test transformation with only bash tool."""
     config = AmazonConverseConfig()
