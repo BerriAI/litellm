@@ -562,7 +562,7 @@ def _gpt_5_row_declared_reasoning_efforts(
                 return None
             return AzureOpenAIGPT5Config.row_declared_reasoning_efforts(azure_model)
         case "azure_ai":
-            foundry_model: Final = AzureAIStudioConfig().reasoning_effort_model(model, base_model)
+            foundry_model: Final = AzureAIStudioConfig.gpt_5_base_model(model, base_model) or model
             if not AzureAIGPT5Config.is_model_gpt_5_model(foundry_model):
                 return None
             return AzureAIGPT5Config.row_declared_reasoning_efforts(foundry_model)

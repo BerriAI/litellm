@@ -30,6 +30,8 @@ def get_supported_openai_params(
             add capabilities, never strip ones the real model already supports.
             The exception is a gpt-5-family base_model on a custom-named azure_ai
             deployment, which sets the request shape, so its params are the whole answer.
+            On an azure_ai deployment named after a model LiteLLM knows, a gpt-5 base_model
+            adds only the params that name's request carries.
 
     Returns:
     - List if custom_llm_provider is mapped
@@ -66,7 +68,11 @@ def get_supported_openai_params(
         )
         supported_params = provider_config.get_supported_openai_params(model=azure_ai_gpt_5_base_model or model)
         if azure_ai_gpt_5_base_model is None and base_model and base_model != model:
-            base_model_params: Final = provider_config.get_supported_openai_params(model=base_model)
+            base_model_params: Final = (
+                provider_config.params_from_base_model(model, base_model)
+                if isinstance(provider_config, litellm.AzureAIStudioConfig)
+                else provider_config.get_supported_openai_params(model=base_model)
+            )
             supported_params = list(dict.fromkeys([*supported_params, *base_model_params]))
         return supported_params
 

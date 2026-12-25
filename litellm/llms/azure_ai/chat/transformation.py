@@ -320,25 +320,12 @@ def _foundry_reasoning_effort(
 
 
 def _catalog_reasoning_effort_outcome(
-    requested: object,
-    model: str,
-    *,
-    base_model: str | None,
-    level_check_waived: bool,
-    gpt_5_effort_row: str | None,
+    requested: object, model: str, *, base_model: str | None, level_check_waived: bool
 ) -> _SendReasoningEffort | _LeaveReasoningEffortToModel | _UnsendableReasoningEffort | None:
-    catalog_levels: Final = (
-        _catalog_reasoning_efforts(model, base_model)
-        if gpt_5_effort_row is None
-        else azureAIGPT5Config.row_declared_reasoning_efforts(gpt_5_effort_row)
-    )
-    if catalog_levels is None and gpt_5_effort_row is None:
+    catalog_levels: Final = _catalog_reasoning_efforts(model, base_model)
+    if catalog_levels is None:
         return None
-    if level_check_waived:
-        return _foundry_reasoning_effort(requested, None)
-    return _foundry_reasoning_effort(
-        requested, catalog_levels if catalog_levels is not None else REASONING_EFFORT_ADVERTISEMENT_ORDER
-    )
+    return _foundry_reasoning_effort(requested, None if level_check_waived else catalog_levels)
 
 
 def _reasoning_effort_params(
@@ -347,18 +334,13 @@ def _reasoning_effort_params(
     *,
     base_model: str | None,
     level_check_waived: bool,
-    gpt_5_effort_row: str | None,
     drop_params: bool,
 ) -> Mapping[str, str]:
     if _REASONING_EFFORT not in non_default_params:
         return {}
     requested: Final = non_default_params[_REASONING_EFFORT]
     outcome: Final = _catalog_reasoning_effort_outcome(
-        requested,
-        model,
-        base_model=base_model,
-        level_check_waived=level_check_waived,
-        gpt_5_effort_row=gpt_5_effort_row,
+        requested, model, base_model=base_model, level_check_waived=level_check_waived
     )
     match outcome:
         case None:
@@ -408,36 +390,38 @@ def _without_tool_choice_when_no_tools(optional_params: Mapping[str, object]) ->
 
 class AzureAIStudioConfig(OpenAIConfig):
     @staticmethod
-    def _gpt_5_name(base_model: str | None) -> str | None:
-        name: Final = base_model.rsplit("/", 1)[-1] if base_model else None
-        return name if name is not None and azureAIGPT5Config.is_model_gpt_5_model(name) else None
+    def _gpt_5_name(base_model: str) -> str | None:
+        name: Final = base_model.rsplit("/", 1)[-1]
+        return name if azureAIGPT5Config.is_model_gpt_5_model(name) else None
 
     @staticmethod
     def gpt_5_base_model(model: str, base_model: str | None) -> str | None:
         """The deployment name a gpt-5-family base_model stands for, so a custom-named deployment takes the
         params and request shape of the deployment named after its base_model. A deployment named after a
-        model LiteLLM knows keeps its own name and request shape, and takes from its base_model only the
-        params its own name lacks."""
+        model LiteLLM knows keeps its own name, since its base_model then only sets pricing."""
         if base_model is None or azureAIGPT5Config.is_model_gpt_5_model(model) or has_catalog_entry(model, "azure_ai"):
             return None
         return AzureAIStudioConfig._gpt_5_name(base_model)
 
-    def _params_from_gpt_5_base_model(self, model: str, base_model: str | None) -> frozenset[str]:
-        if base_model is None or self._gpt_5_name(base_model) is None:
-            return frozenset()
-        if azureAIGPT5Config.is_model_gpt_5_model(model) or not has_catalog_entry(model, "azure_ai"):
-            return frozenset()
-        return frozenset(self.get_supported_openai_params(base_model)) - frozenset(
-            self.get_supported_openai_params(model)
+    def params_from_base_model(self, model: str, base_model: str) -> list[str]:  # mutable-ok: joins a param list
+        """The params a base_model adds to a deployment's own. On a deployment named after a model LiteLLM knows,
+        a gpt-5 base_model adds only the params that name's request carries, since the request keeps its shape."""
+        base_model_params: Final = self.get_supported_openai_params(base_model)
+        if (
+            self._gpt_5_name(base_model) is None
+            or azureAIGPT5Config.is_model_gpt_5_model(model)
+            or not has_catalog_entry(model, "azure_ai")
+        ):
+            return base_model_params
+        carried: Final = frozenset(
+            (
+                *cast(  # cast-ok: OpenAIConfig returns parameter names but leaves the list elements untyped
+                    Sequence[str], super().get_supported_openai_params(model)
+                ),
+                *((_REASONING_EFFORT,) if _catalog_levels(base_model) else ()),
+            )
         )
-
-    def _gpt_5_effort_row(self, model: str, base_model: str | None) -> str | None:
-        if _REASONING_EFFORT not in self._params_from_gpt_5_base_model(model, base_model):
-            return None
-        return self._gpt_5_name(base_model)
-
-    def reasoning_effort_model(self, model: str, base_model: str | None) -> str:
-        return self._gpt_5_effort_row(model, base_model) or self.gpt_5_base_model(model, base_model) or model
+        return [param for param in base_model_params if param in carried]
 
     @staticmethod
     def raise_if_base_model_bridge_would_drop_a_param(
@@ -510,18 +494,11 @@ class AzureAIStudioConfig(OpenAIConfig):
                 declared_reasoning_efforts=declared_reasoning_efforts,
                 reasoning_drop_logger=reasoning_drop_logger,
             )
-        from_gpt_5_base_model: Final = self._params_from_gpt_5_base_model(model, base_model)
-        gpt_5_base_model_params: Final = {
-            param: value
-            for param, value in non_default_params.items()
-            if param in from_gpt_5_base_model and param != _REASONING_EFFORT
-        }
         foundry_effort: Final = _reasoning_effort_params(
             non_default_params,
             model,
             base_model=base_model,
             level_check_waived=bool(declared_reasoning_efforts) or _REASONING_EFFORT in allowed_openai_params,
-            gpt_5_effort_row=self._gpt_5_effort_row(model, base_model),
             drop_params=drop_params or litellm.drop_params is True,
         )
         openai_params: Final[dict[str, object]] = {  # mutable-ok: OpenAIConfig.map_openai_params returns a dict
@@ -535,7 +512,6 @@ class AzureAIStudioConfig(OpenAIConfig):
                 allowed_openai_params=allowed_openai_params,
             ),
             **foundry_effort,
-            **gpt_5_base_model_params,
         }
         mapped_params: Final = _without_rejected_params(openai_params, model, base_model)
         if (
@@ -550,16 +526,10 @@ class AzureAIStudioConfig(OpenAIConfig):
         }
 
     def refuses_reasoning_effort(self, model: str, reasoning_effort: object, *, base_model: str | None) -> bool:
-        if azureAIGPT5Config.is_model_gpt_5_model(self.gpt_5_base_model(model, base_model) or model):
-            return False
-        return isinstance(
-            _catalog_reasoning_effort_outcome(
-                reasoning_effort,
-                model,
-                base_model=base_model,
-                level_check_waived=False,
-                gpt_5_effort_row=self._gpt_5_effort_row(model, base_model),
-            ),
+        return not azureAIGPT5Config.is_model_gpt_5_model(
+            self.gpt_5_base_model(model, base_model) or model
+        ) and isinstance(
+            _catalog_reasoning_effort_outcome(reasoning_effort, model, base_model=base_model, level_check_waived=False),
             _UnsendableReasoningEffort,
         )
 

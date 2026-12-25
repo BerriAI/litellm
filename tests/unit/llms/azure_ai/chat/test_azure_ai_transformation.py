@@ -20,7 +20,6 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     get_model_cost_map,
     install_model_cost_map,
 )
-from litellm.litellm_core_utils.reasoning_effort_capability import gpt_5_row_refuses_reasoning_effort
 from litellm.llms.azure_ai.azure_model_router.transformation import (
     AzureModelRouterConfig,
 )
@@ -3040,113 +3039,86 @@ def test_a_gpt_5_base_model_keeps_the_params_a_known_foundry_deployment_name_lis
 
 _KNOWN_NAMES: Final = ("model-router", "Phi-4")
 _GPT_5_BASE_MODELS: Final = ("azure_ai/gpt-5.6-terra", "azure_ai/gpt-chat-latest")
-_REASONING_EFFORT_LEVELS: Final = ("none", "minimal", "low", "medium", "high", "xhigh")
-
-
-def _row_levels(base_model: str) -> object:
-    return litellm.model_cost[base_model].get("reasoning_effort_levels")
-
-
-@pytest.mark.parametrize("model", _KNOWN_NAMES)
-@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
-@pytest.mark.parametrize("level", _REASONING_EFFORT_LEVELS)
-def test_a_known_foundry_deployment_name_sends_each_effort_its_gpt_5_base_models_row_allows(
-    local_model_cost_map: None, model: str, base_model: str, level: str
-) -> None:
-    accepted: Final = litellm.get_supported_openai_params(
-        model=model, custom_llm_provider="azure_ai", base_model=base_model
-    )
-    row_levels: Final = _row_levels(base_model)
-    outcome: Final = _foundry_outcome(model, base_model, MappingProxyType({"reasoning_effort": level}), False)
-
-    assert accepted is not None and "reasoning_effort" in accepted
-    if row_levels is None or level in row_levels:
-        assert isinstance(outcome, dict) and outcome.get("reasoning_effort") == level
-    else:
-        assert isinstance(outcome, str)
+_GPT_5_ONLY_REQUESTS: Final = (
+    *(
+        MappingProxyType({"reasoning_effort": level})
+        for level in ("none", "minimal", "low", "medium", "high", "xhigh")
+    ),
+    MappingProxyType({"verbosity": "low"}),
+)
 
 
 @pytest.mark.parametrize("model", _KNOWN_NAMES)
 @pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
-def test_a_known_foundry_deployment_name_sends_the_verbosity_its_gpt_5_base_model_accepts(
-    local_model_cost_map: None, model: str, base_model: str
-) -> None:
-    accepted: Final = litellm.get_supported_openai_params(
-        model=model, custom_llm_provider="azure_ai", base_model=base_model
-    )
-    outcome: Final = _foundry_outcome(model, base_model, MappingProxyType({"verbosity": "low"}), False)
-
-    assert accepted is not None and "verbosity" in accepted
-    assert isinstance(outcome, dict) and outcome.get("verbosity") == "low"
-
-
-@pytest.mark.parametrize("model", _KNOWN_NAMES)
-@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
-@pytest.mark.parametrize("reasoning_effort", ["turbo", 5])
+@pytest.mark.parametrize("request_params", _GPT_5_ONLY_REQUESTS)
 @pytest.mark.parametrize("drop_params", [False, True])
-def test_a_known_foundry_deployment_name_refuses_an_effort_that_names_no_level(
-    local_model_cost_map: None, model: str, base_model: str, reasoning_effort: object, drop_params: bool
+def test_a_known_foundry_deployment_name_never_silently_drops_what_its_gpt_5_base_model_offers(
+    local_model_cost_map: None,
+    model: str,
+    base_model: str,
+    request_params: MappingProxyType[str, object],
+    drop_params: bool,
 ) -> None:
-    outcome: Final = _foundry_outcome(
-        model, base_model, MappingProxyType({"reasoning_effort": reasoning_effort}), drop_params
-    )
+    outcome: Final = _foundry_outcome(model, base_model, request_params, drop_params)
 
     if drop_params:
-        assert isinstance(outcome, dict) and "reasoning_effort" not in outcome
+        assert isinstance(outcome, dict)
     else:
-        assert isinstance(outcome, str)
+        assert isinstance(outcome, str) or request_params.items() <= outcome.items()
+
+
+@pytest.mark.parametrize("model", _KNOWN_NAMES)
+@pytest.mark.parametrize(
+    ("base_model", "request_params", "sent"),
+    [
+        ("azure_ai/gpt-5.6-terra", MappingProxyType({"reasoning_effort": "none"}), False),
+        ("azure_ai/gpt-5.6-terra", MappingProxyType({"verbosity": "low"}), False),
+        ("azure_ai/gpt-chat-latest", MappingProxyType({"reasoning_effort": "medium"}), True),
+        ("azure_ai/gpt-chat-latest", MappingProxyType({"verbosity": "low"}), False),
+    ],
+)
+def test_a_known_foundry_deployment_name_refuses_the_gpt_5_params_its_request_does_not_carry(
+    local_model_cost_map: None, model: str, base_model: str, request_params: MappingProxyType[str, object], sent: bool
+) -> None:
+    refused: Final = _foundry_outcome(model, base_model, request_params, drop_params=False)
+    dropped: Final = _foundry_outcome(model, base_model, request_params, drop_params=True)
+
+    if sent:
+        assert isinstance(refused, dict) and request_params.items() <= refused.items()
+    else:
+        assert isinstance(refused, str)
+        assert isinstance(dropped, dict) and not request_params.keys() & dropped.keys()
 
 
 @pytest.mark.parametrize("model", _KNOWN_NAMES)
 @pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
-@pytest.mark.parametrize("level", _REASONING_EFFORT_LEVELS)
-def test_allowed_openai_params_sends_any_effort_level_to_a_known_foundry_deployment_name(
-    local_model_cost_map: None, model: str, base_model: str, level: str
+@pytest.mark.parametrize("request_params", _GPT_5_ONLY_REQUESTS)
+def test_allowed_openai_params_still_sends_a_gpt_5_param_to_a_known_foundry_deployment_name(
+    local_model_cost_map: None, model: str, base_model: str, request_params: MappingProxyType[str, object]
 ) -> None:
     params: Final = litellm.get_optional_params(
         model=model,
         custom_llm_provider="azure_ai",
         base_model=base_model,
-        reasoning_effort=level,
-        allowed_openai_params=["reasoning_effort"],
+        allowed_openai_params=list(request_params),
+        **request_params,
     )
 
-    assert params["reasoning_effort"] == level
+    assert request_params.items() <= params.items()
 
 
-@pytest.mark.parametrize("model", _KNOWN_NAMES)
-@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
-@pytest.mark.parametrize("reasoning_effort", ["auto", "default", {"effort": "auto", "summary": "detailed"}])
-def test_a_known_foundry_deployment_name_leaves_an_auto_or_default_effort_to_the_model(
-    local_model_cost_map: None, model: str, base_model: str, reasoning_effort: object
+def test_model_router_still_takes_tool_choice_from_a_gpt_5_base_model_that_supports_it(
+    local_model_cost_map: None,
 ) -> None:
-    outcome: Final = _foundry_outcome(
-        model, base_model, MappingProxyType({"reasoning_effort": reasoning_effort}), drop_params=False
+    params: Final = litellm.get_optional_params(
+        model="model-router",
+        custom_llm_provider="azure_ai",
+        base_model="azure_ai/gpt-chat-latest",
+        tools=[_GET_WEATHER_TOOL],
+        tool_choice="required",
     )
 
-    assert isinstance(outcome, dict) and "reasoning_effort" not in outcome
-
-
-@pytest.mark.parametrize("model", _KNOWN_NAMES)
-@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
-@pytest.mark.parametrize("level", [*_REASONING_EFFORT_LEVELS, "turbo"])
-def test_the_router_drops_exactly_the_efforts_a_known_foundry_deployment_name_would_refuse(
-    local_model_cost_map: None, model: str, base_model: str, level: str
-) -> None:
-    chat_config: Final = litellm.ProviderConfigManager.get_provider_chat_config(
-        model=model, provider=litellm.LlmProviders.AZURE_AI
-    )
-    assert chat_config is not None
-    router_drops: Final = chat_config.refuses_reasoning_effort(
-        model, level, base_model=base_model
-    ) or gpt_5_row_refuses_reasoning_effort(
-        level, model=model, custom_llm_provider="azure_ai", base_model=base_model, deployment_model_info=None
-    )
-    mapping_refuses: Final = isinstance(
-        _foundry_outcome(model, base_model, MappingProxyType({"reasoning_effort": level}), False), str
-    )
-
-    assert router_drops == mapping_refuses
+    assert params["tool_choice"] == "required"
 
 
 _GET_TIME_TOOL: Final = {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}
