@@ -18,6 +18,7 @@ SEARCH_PROVIDERS = [
     "duckduckgo",
     "searchapi",
     "serper",
+    "serpwiz",
     "seltz",
     "apiserpent",
     "tinyfish",
