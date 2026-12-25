@@ -43,6 +43,8 @@ _mirrored_call: Final[ContextVar[bool]] = ContextVar("mirrored_call", default=Fa
 
 _unsent_transform: Final[ContextVar[bool]] = ContextVar("unsent_transform", default=False)
 
+_litellm_built_history: Final[ContextVar[bool]] = ContextVar("litellm_built_history", default=False)
+
 _resent_on: Final[ContextVar[Callable[[Exception], bool] | None]] = ContextVar("resent_on", default=None)
 
 _nested_tool_call_failure: Final[ContextVar[Literal["marks_request_span", "spares_request_span"] | None]] = ContextVar(
@@ -189,6 +191,22 @@ def unsent_transform() -> Generator[None]:
 
 def in_unsent_transform() -> bool:
     return _unsent_transform.get()
+
+
+@contextmanager
+def litellm_built_history() -> Generator[None]:
+    """Calls whose history LiteLLM built, its retries and fallbacks included, sent to whichever deployment the
+    router picks, so each one decides at send time whether its route lets Claude drop thinking bound to a prefix
+    the caller never sent."""
+    token: Final = _litellm_built_history.set(True)
+    try:
+        yield
+    finally:
+        _restore(_litellm_built_history, token)
+
+
+def in_litellm_built_history() -> bool:
+    return _litellm_built_history.get()
 
 
 @contextmanager

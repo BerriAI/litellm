@@ -28,6 +28,11 @@ class TencentAnthropicMessagesConfig(AnthropicMessagesConfig):
     def custom_llm_provider(self) -> str | None:
         return "tencent"
 
+    def takes_thinking_block_binding(self) -> bool:
+        """It serves no Claude model, and ``thinking.block_binding`` is Claude's control for thinking bound to
+        another prefix."""
+        return False
+
     def should_strip_billing_metadata(self) -> bool:
         return True
 

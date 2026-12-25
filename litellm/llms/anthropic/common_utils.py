@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from collections.abc import Awaitable, Callable, Container, Iterable, Mapping, MutableMapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, filterfalse, takewhile
@@ -20,7 +21,7 @@ from pydantic import BeforeValidator, ConfigDict, Field, JsonValue, StrictBool, 
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
-from litellm._internal_context import in_unsent_transform
+from litellm._internal_context import in_unsent_transform, litellm_built_history
 from litellm.anthropic_beta_headers_manager import filter_and_transform_beta_headers, resolve_beta_provider
 from litellm.constants import (
     ADVISOR_NATIVE_PROVIDERS,
@@ -3141,8 +3142,8 @@ def anthropic_request_dropping_mismatched_thinking(
     request: Mapping[str, object], model: str, custom_llm_provider: str, api_base: str | None
 ) -> Mapping[str, object]:
     """The provider drops only the thinking blocks bound to another prefix, keeping a binding the caller set. Only
-    adaptive thinking models check the prefix, and only a native Messages route sends the setting as written, since a
-    chat adapter rejects or rewrites ``thinking``."""
+    Claude's adaptive thinking models check the prefix, and only a native Messages route to a provider that serves
+    Claude sends the setting as written, since a chat adapter rejects or rewrites ``thinking``."""
     if not AnthropicModelInfo.is_adaptive_thinking_model(model, custom_llm_provider) or not _sent_on_native_messages(
         model, custom_llm_provider, api_base
     ):
@@ -3168,30 +3169,6 @@ def _as_routed_to(request: Mapping[str, object], deployment: Mapping[str, object
     return MappingProxyType({**request, "thinking": params["thinking"]})
 
 
-def _sent_to_deployment(request: Mapping[str, object], deployment: Mapping[str, object]) -> Mapping[str, object]:
-    params: Final = _litellm_params_of(deployment)
-    model: Final = params.get("model")
-    if not isinstance(model, str):
-        return request
-    provider: Final = params.get("custom_llm_provider")
-    api_base: Final = params.get("api_base")
-    routed: Final = _as_routed_to(request, deployment)
-    bound: Final = anthropic_request_dropping_mismatched_thinking(
-        routed,
-        model,
-        declared_provider(model, provider if isinstance(provider, str) else None) or "",
-        api_base if isinstance(api_base, str) else None,
-    )
-    return request if bound == routed else bound
-
-
-def _dropping_mismatched_thinking_on_every_deployment(
-    request: Mapping[str, object], deployments: Sequence[Mapping[str, object]]
-) -> Mapping[str, object]:
-    sent: Final = tuple(_sent_to_deployment(request, deployment) for deployment in deployments)
-    return sent[0] if sent and all(each == sent[0] for each in sent) else request
-
-
 def _requested_route(request: Mapping[str, object]) -> tuple[str, str, str | None]:
     model: Final = request.get("model")
     custom_llm_provider: Final = request.get("custom_llm_provider")
@@ -3203,14 +3180,6 @@ def _requested_route(request: Mapping[str, object]) -> tuple[str, str, str | Non
     )
 
 
-def _bound_to_its_prefix(
-    request: Mapping[str, object], deployments: Sequence[Mapping[str, object]] | None
-) -> Mapping[str, object]:
-    if deployments is None:
-        return anthropic_request_dropping_mismatched_thinking(request, *_requested_route(request))
-    return _dropping_mismatched_thinking_on_every_deployment(request, deployments)
-
-
 async def send_dropping_mismatched_thinking(
     send: Callable[[Mapping[str, object]], Awaitable[_SentT]],
     request: Mapping[str, object],
@@ -3220,21 +3189,28 @@ async def send_dropping_mismatched_thinking(
 ) -> _SentT:
     """For a request LiteLLM built, whose thinking the provider binds to a prefix the caller never sent. One
     with no thinking setting to carry the binding is resent once without thinking. A request the proxy router
-    sends to one of ``deployments`` gets the drop only when each of them, its own thinking setting filled in,
-    would take it the same way, and no resend when any of them asks for the binding error."""
+    sends to one of ``deployments`` gets the drop at send time on the deployment the router picks, a fallback
+    included, with that deployment's own thinking setting, and no resend when any of them asks for the binding
+    error."""
     pinned: Final = anthropic_request_errors_on_thinking_binding_mismatch(caller_request) or any(
         anthropic_request_errors_on_thinking_binding_mismatch(_as_routed_to(request, deployment))
         for deployment in deployments or ()
     )
-    bound: Final = request if pinned else _bound_to_its_prefix(request, deployments)
-    try:
-        return await send(bound)
-    except litellm.BadRequestError as error:
-        unbound: Final = anthropic_messages_request_without_thinking(bound)
-        if not is_anthropic_thinking_binding_mismatch_error(str(error)) or pinned or unbound == bound:
-            raise
-        _record_thinking_strip(caller_request.get("litellm_logging_obj"), error)
-        return await send(unbound)
+    routed: Final = deployments is not None
+    bound: Final = (
+        request
+        if pinned or routed
+        else anthropic_request_dropping_mismatched_thinking(request, *_requested_route(request))
+    )
+    with litellm_built_history() if routed and not pinned else nullcontext():
+        try:
+            return await send(bound)
+        except litellm.BadRequestError as error:
+            unbound: Final = anthropic_messages_request_without_thinking(bound)
+            if not is_anthropic_thinking_binding_mismatch_error(str(error)) or pinned or unbound == bound:
+                raise
+            _record_thinking_strip(caller_request.get("litellm_logging_obj"), error)
+            return await send(unbound)
 
 
 def _record_thinking_strip(logging_obj: object, error: Exception) -> None:

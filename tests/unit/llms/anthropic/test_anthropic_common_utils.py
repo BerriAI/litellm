@@ -5629,6 +5629,7 @@ async def test_send_dropping_mismatched_thinking_sends_the_drop_only_where_the_m
         ),
         ("databricks/databricks-claude-sonnet-5", "databricks", {"api_base": "https://gateway.example.com"}, None),
         ("claude-opus-5.5", "github_copilot", {"thinking": {"type": "adaptive"}}, {"type": "adaptive"}),
+        ("minimax-m3", "tencent", {"thinking": {"type": "adaptive"}}, {"type": "adaptive"}),
     ],
     ids=[
         "effort_on_model_thinking_by_default",
@@ -5641,6 +5642,7 @@ async def test_send_dropping_mismatched_thinking_sends_the_drop_only_where_the_m
         "omitted_on_a_workspace_route",
         "omitted_on_a_gateway_route",
         "adaptive_on_github_copilot",
+        "adaptive_on_tencent_minimax",
     ],
 )
 async def test_send_dropping_mismatched_thinking_drops_on_the_thinking_the_call_sends(
@@ -5660,3 +5662,28 @@ async def test_send_dropping_mismatched_thinking_drops_on_the_thinking_the_call_
     assert await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body) == "sent"
 
     assert send.await_args.args[0].get("thinking") == sent_thinking
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("custom_llm_provider", ["tencent", "minimax", "deepseek"])
+async def test_send_dropping_mismatched_thinking_keeps_the_thinking_of_a_provider_serving_no_claude_model(
+    monkeypatch: pytest.MonkeyPatch, custom_llm_provider: str
+) -> None:
+    model: Final = "a-model-thinking-adaptively"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"{custom_llm_provider}/{model}",
+        {"litellm_provider": custom_llm_provider, "mode": "chat", "supports_adaptive_thinking": True},
+    )
+    request_body: Final = {
+        "model": model,
+        "custom_llm_provider": custom_llm_provider,
+        "messages": list(_STALE_THINKING_TURN),
+        "thinking": {"type": "adaptive"},
+    }
+    send: Final = AsyncMock(return_value="sent")
+
+    assert await send_dropping_mismatched_thinking(send, request_body, caller_request=request_body) == "sent"
+
+    assert send.await_args.args[0].get("thinking") == {"type": "adaptive"}

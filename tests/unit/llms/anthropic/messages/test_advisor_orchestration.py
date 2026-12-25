@@ -13,6 +13,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import suppress
 from typing import Dict, Final
 from unittest.mock import AsyncMock, patch
 
@@ -1640,10 +1641,10 @@ def _deployment_of(model: str, **settings: object) -> Mapping[str, object]:
         ),
         pytest.param(
             _ADVISOR_GROUP,
-            (_deployment_of(_ADVISOR), _deployment_of(_ADVISOR_THINKING_WHEN_ASKED)),
+            (_deployment_of(_ADVISOR_THINKING_WHEN_ASKED),),
             _ADVISOR_GROUP,
             ((None, None, True), (None, None, False)),
-            id="one_deployment_thinks_only_when_asked",
+            id="a_deployment_thinks_only_when_asked",
         ),
         pytest.param(
             _ADVISOR_GROUP,
@@ -1692,6 +1693,56 @@ async def test_advisor_routed_by_the_proxy_drops_mismatched_thinking_only_as_eve
     ]
     assert isinstance(result, dict)
     assert result["content"][0]["text"] == "Final answer."
+
+
+_ADVISOR_FALLBACK_GROUP: Final = "advisor-fallback-group"
+
+
+@pytest.mark.parametrize(
+    ("fallback", "fallback_sends"),
+    [
+        pytest.param(_deployment_of(_ADVISOR_THINKING_WHEN_ASKED), None, id="fallback_thinks_only_when_asked"),
+        pytest.param(
+            _deployment_of(_ADVISOR_THINKING_UNLESS_DISABLED, thinking=_THINKING_OFF),
+            _THINKING_OFF,
+            id="fallback_turns_thinking_off",
+        ),
+        pytest.param(_deployment_of(_ADVISOR), _DROPPING_MISMATCHED_THINKING, id="fallback_thinks_by_default"),
+    ],
+)
+async def test_advisor_router_fallback_gets_the_drop_only_as_its_own_deployment_sends_thinking(
+    claude_binding_thinking: Callable[[ClaudeReply], ClaudeUpstream],
+    fallback: Mapping[str, object],
+    fallback_sends: object,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.llms.anthropic.messages.native.interceptors.advisor import AdvisorOrchestrationHandler
+
+    router: Final = Router(
+        model_list=[
+            {"model_name": _ADVISOR_GROUP, "litellm_params": dict(_deployment_of(_ADVISOR, api_base="http://127.0.0.1:9"))},
+            {"model_name": _ADVISOR_FALLBACK_GROUP, "litellm_params": dict(fallback)},
+        ],
+        fallbacks=[{_ADVISOR_GROUP: [_ADVISOR_FALLBACK_GROUP]}],
+        num_retries=0,
+    )
+    upstream: Final = claude_binding_thinking(_advised_turn)
+
+    with patch.object(proxy_server, "llm_router", router), suppress(litellm.InternalServerError):
+        _ = await AdvisorOrchestrationHandler().handle(
+            model=f"anthropic/{_EXECUTOR}",
+            messages=list(_EXECUTOR_THINKING_HISTORY),
+            tools=[{**ADVISOR_TOOL, "model": _ADVISOR_GROUP}],
+            stream=False,
+            max_tokens=2048,
+            custom_llm_provider="anthropic",
+            thinking={"type": "adaptive"},
+        )
+
+    assert [(thinking, signed) for _, thinking, signed in _sent(upstream)][:2] == [
+        (_DROPPING_MISMATCHED_THINKING, True),
+        (fallback_sends, True),
+    ]
 
 
 async def test_advisor_group_returns_a_binding_mismatch_when_its_deployment_pinned_error(

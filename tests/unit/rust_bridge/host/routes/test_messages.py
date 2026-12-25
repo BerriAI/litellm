@@ -160,6 +160,25 @@ def test_call_settings_tell_the_route_when_litellm_runs_a_tool_the_request_carri
     assert settled.litellm_runs_a_tool is runs_a_tool
 
 
+def test_call_settings_tell_the_route_when_litellm_built_the_history() -> None:
+    from litellm._internal_context import litellm_built_history
+
+    configured: Final = messages_host.MessagesSettings(
+        drop_params=False,
+        reasoning_auto_summary=False,
+        additional_drop_params=(),
+        request_timeout=None,
+        drops_unsupported_params=False,
+    )
+
+    with litellm_built_history():
+        settled: Final = messages_host._with_call_settings(
+            configured, {"model": "anthropic/claude-fable-5-2", "tools": None}, None
+        )
+
+    assert settled.litellm_runs_a_tool is True
+
+
 @pytest.mark.parametrize(
     ("global_drop_params", "kwargs", "drop_params", "drops_unsupported_params"),
     [

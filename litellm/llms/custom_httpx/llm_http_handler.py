@@ -3293,7 +3293,7 @@ class BaseLLMHTTPHandler:
                     )
                 ),
             )
-            if self.sends_a_tool_litellm_runs(logging_obj, filtered_params.get("tools"))
+            if self.sends_history_litellm_built(logging_obj, filtered_params.get("tools"))
             else filtered_params
         )
         stamp: Final = current_messages_key_hash_stamp()
@@ -6755,13 +6755,20 @@ class BaseLLMHTTPHandler:
         )
 
     @staticmethod
-    def sends_a_tool_litellm_runs(logging_obj: LiteLLMLoggingObj | None, tools: object) -> bool:
-        """Web search interception or a server-fulfilled callback tool, whose loop edits the history it resends."""
+    def sends_history_litellm_built(logging_obj: LiteLLMLoggingObj | None, tools: object) -> bool:
+        """A call LiteLLM makes with a history it built, or one carrying web search interception or a
+        server-fulfilled callback tool, whose loop edits the history it resends."""
+        from litellm._internal_context import in_litellm_built_history
         from litellm.constants import LITELLM_WEB_SEARCH_TOOL_NAME
         from litellm.litellm_core_utils.prompt_templates.factory import has_tool_with_name
 
-        return has_tool_with_name(tools, LITELLM_WEB_SEARCH_TOOL_NAME) or (
-            logging_obj is not None and bool(BaseLLMHTTPHandler._server_fulfilled_tools_in_request(logging_obj, tools))
+        return (
+            in_litellm_built_history()
+            or has_tool_with_name(tools, LITELLM_WEB_SEARCH_TOOL_NAME)
+            or (
+                logging_obj is not None
+                and bool(BaseLLMHTTPHandler._server_fulfilled_tools_in_request(logging_obj, tools))
+            )
         )
 
     @staticmethod

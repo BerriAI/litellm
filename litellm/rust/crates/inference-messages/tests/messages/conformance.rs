@@ -489,14 +489,31 @@ async fn every_provider_lets_claude_drop_thinking_bound_to_another_prefix_when_l
         "bedrock_claude_platform",
         "bedrock_mantle",
         "vertex_ai",
-        "deepseek",
-        "tencent",
-        "minimax",
         "openrouter",
         "edenai"
     )]
     provider_name: &str,
 ) {
+    assert_eq!(
+        thinking_sent_when_litellm_runs_a_tool(provider_name).await,
+        json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+        "{provider_name}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_provider_serving_no_claude_model_keeps_the_thinking_when_litellm_runs_a_tool(
+    #[values("deepseek", "tencent", "minimax")] provider_name: &str,
+) {
+    assert_eq!(
+        thinking_sent_when_litellm_runs_a_tool(provider_name).await,
+        json!({"type": "adaptive"}),
+        "{provider_name}"
+    );
+}
+
+async fn thinking_sent_when_litellm_runs_a_tool(provider_name: &str) -> Value {
     let server = MockServer::start().await;
     let Provider {
         route,
@@ -528,12 +545,7 @@ async fn every_provider_lets_claude_drop_thinking_bound_to_another_prefix_when_l
         [upstream_response(false, streams_aws_events)],
     )
     .await;
-
-    assert_eq!(
-        recorded["requests"][0]["body"]["thinking"],
-        json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
-        "{provider_name}: {recorded}"
-    );
+    recorded["requests"][0]["body"]["thinking"].clone()
 }
 
 async fn exchange(
