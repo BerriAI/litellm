@@ -406,6 +406,26 @@ describe("AddModelPanel submit payload contract", () => {
     });
   });
 
+  it("keeps cache reads free when the Input Cost is 0 and the cache read box is blank", async () => {
+    const { user, openAdvanced, fillRequired, submit } = await setup();
+    await fillRequired();
+    await openAdvanced();
+    await user.click(screen.getByRole("switch", { name: "Custom Pricing" }));
+    fireEvent.change(await screen.findByLabelText("Input Cost (per 1M tokens)"), { target: { value: "0" } });
+    await submit();
+
+    expect(lastCreatedModel()).toStrictEqual({
+      model_name: "gpt-4o",
+      litellm_params: {
+        ...alwaysMounted,
+        ...advancedOpenExtras,
+        input_cost_per_token: 0,
+        cache_read_input_token_cost: 0,
+      },
+      model_info: { ...baseModelInfo },
+    });
+  });
+
   it.each([
     ["2", 0.000002],
     ["0", 0],

@@ -418,7 +418,7 @@ const AdvancedSettings: React.FC<AdvancedSettingsProps> = ({
                           value={(control.value as string | undefined) ?? ""}
                           onChange={control.onChange}
                           onBlur={control.onBlur}
-                          placeholder={t("addModel.advancedSettings.defaultsToInputCost")}
+                          placeholder={t("addModel.advancedSettings.cacheWriteCostPlaceholder")}
                         />
                       )}
                     </MountedFormField>

@@ -49,6 +49,8 @@ export const prepareModelAddRequest = async (formValues: Record<string, any>, ac
       formValues.cache_read_input_token_cost !== ""
     ) {
       formValues.cache_read_input_token_cost = Number(formValues.cache_read_input_token_cost) / 1000000;
+    } else if (formValues.input_cost_per_token === 0) {
+      formValues.cache_read_input_token_cost = 0;
     } else {
       delete formValues.cache_read_input_token_cost;
     }

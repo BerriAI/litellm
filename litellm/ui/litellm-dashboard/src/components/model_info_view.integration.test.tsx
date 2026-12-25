@@ -1920,7 +1920,7 @@ describe("ModelInfoView", () => {
       await user.clear(screen.getByPlaceholderText("Enter output cost"));
       await user.type(screen.getByPlaceholderText("Enter output cost"), "12");
       await user.type(screen.getByPlaceholderText("Defaults to the cost map cache read rate, else Input Cost"), "5");
-      await user.type(screen.getByPlaceholderText("Defaults to Input Cost if blank"), "9");
+      await user.type(screen.getByPlaceholderText("Defaults to the cost map cache write rate, else Input Cost"), "9");
       await user.type(screen.getByPlaceholderText("Defaults to the cost map 1 hour rate, else Cache Write Cost"), "15");
 
       const payload = await save(user);
@@ -2483,7 +2483,7 @@ describe("ModelInfoView", () => {
       screen.getByPlaceholderText("Enter input cost"),
       screen.getByPlaceholderText("Enter output cost"),
       screen.getByPlaceholderText("Defaults to the cost map cache read rate, else Input Cost"),
-      screen.getByPlaceholderText("Defaults to Input Cost if blank"),
+      screen.getByPlaceholderText("Defaults to the cost map cache write rate, else Input Cost"),
       screen.getByPlaceholderText("Defaults to the cost map 1 hour rate, else Cache Write Cost"),
     ];
 
@@ -2500,7 +2500,7 @@ describe("ModelInfoView", () => {
       expect(mockModelPatchUpdateCall).not.toHaveBeenCalled();
     });
 
-    it("sends a zero price as 0 and leaves a blank cache read cost unset", async () => {
+    it("sends a zero price as 0 and keeps a blank cache read cost free", async () => {
       const user = userEvent.setup();
       await enterEditMode(user);
       setInputCost("0");
@@ -2508,8 +2508,11 @@ describe("ModelInfoView", () => {
 
       const payload = await save(user);
 
-      expect(payload.litellm_params).toMatchObject({ input_cost_per_token: 0, output_cost_per_token: 0 });
-      expect(payload.litellm_params).not.toHaveProperty("cache_read_input_token_cost");
+      expect(payload.litellm_params).toMatchObject({
+        input_cost_per_token: 0,
+        output_cost_per_token: 0,
+        cache_read_input_token_cost: 0,
+      });
     });
 
     it("sends an explicit null for a cleared cache read cost instead of falling back to the input cost", async () => {
