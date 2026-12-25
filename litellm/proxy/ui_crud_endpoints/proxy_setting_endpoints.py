@@ -91,6 +91,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
     DefaultTeamSSOParams,
     SSOConfig,
 )
+from litellm.types.proxy.management_endpoints.user_requests import default_internal_user_params_error
 
 if TYPE_CHECKING:
     from prisma.errors import PrismaError
@@ -1285,6 +1286,9 @@ async def update_internal_user_settings(
     Update the default internal user parameters for SSO users.
     These settings will be applied to new users who sign in via SSO.
     """
+    budget_error: Final = default_internal_user_params_error({"budget_duration": settings.budget_duration})
+    if budget_error is not None:
+        raise HTTPException(status_code=400, detail={"error": budget_error})
     if settings.teams is not None:
         await _validate_default_teams_exist(settings.teams)
 

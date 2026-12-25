@@ -1,10 +1,12 @@
 from collections.abc import Mapping
 from typing import Annotated, Final, Literal
 
-from pydantic import AfterValidator, Field, field_validator, model_validator
+from pydantic import AfterValidator, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
-from litellm.models.budget import BudgetRolloverCap
+from litellm.models.budget import BudgetLimits, BudgetRolloverCap
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy.common_utils.timezone_utils import budget_duration_error
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from litellm.types.proxy.management_endpoints.request_base import GenerateRequestBase
 from litellm.types.utils import LiteLLMPydanticObjectBase
@@ -95,6 +97,31 @@ class UpdateUserRequest(UpdateUserRequestNoUserIDorEmail):
         if values.get("user_id") is None and values.get("user_email") is None:
             raise ValueError("Either user id or user email must be provided")
         return values
+
+
+def _persistable_budget_duration(value: str) -> str:
+    error: Final = budget_duration_error(value)
+    if error is not None:
+        raise PydanticCustomError("budget_duration", "{error}", {"error": error})
+    return value
+
+
+class DefaultInternalUserBudgets(LiteLLMPydanticObjectBase):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    budget_duration: Annotated[str, AfterValidator(_persistable_budget_duration)] | None = None
+    budget_limits: BudgetLimits | None = None
+
+
+def default_internal_user_params_error(params: object) -> str | None:
+    try:
+        _ = DefaultInternalUserBudgets.model_validate(params)
+    except ValidationError as error:
+        return "; ".join(
+            f"default_internal_user_params.{'.'.join(str(part) for part in detail['loc'])}: {detail['msg']}"
+            for detail in error.errors(include_url=False)
+        )
+    return None
 
 
 class LiteLLM_UserTableWithKeyCount(LiteLLM_UserTable):

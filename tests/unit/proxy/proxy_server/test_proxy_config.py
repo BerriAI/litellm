@@ -45,12 +45,14 @@ from litellm.constants import DEFAULT_SSL_CIPHERS
 from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.proxy._types import CommonProxyErrors, ConfigGeneralSettings
+from litellm.proxy.common_utils.timezone_utils import budget_duration_error
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
 from litellm.proxy.config_resolvers.settings_store import SettingsStore, config_ownership_message
 from litellm.proxy.guardrails.guardrail_helpers import loaded_guardrail_names
 from litellm.proxy.guardrails.init_guardrails import GuardrailInitializationError
 from litellm.proxy.litellm_pre_call_utils import should_auto_drop_params_for_agentic_cli
+from litellm.proxy.management_helpers.utils import get_new_internal_user_defaults
 from litellm.proxy.proxy_server import (
     BucketConfigReader,
     ProxyConfig,
@@ -3407,6 +3409,12 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         {"general_settings": ["enforce_user_param"]},
         {"litellm_settings": "drop_params"},
         {"router_settings": ["num_retries"]},
+        {"litellm_settings": {"default_internal_user_params": {"budget_duration": "banana"}}},
+        {
+            "litellm_settings": {
+                "default_internal_user_params": {"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]}
+            }
+        },
     ],
     ids=[
         "responses-ttl",
@@ -3415,6 +3423,8 @@ async def test_bucket_config_reload_serves_what_a_fresh_worker_serves_once_a_ref
         "general-settings-not-a-mapping",
         "litellm-settings-not-a-mapping",
         "router-settings-not-a-mapping",
+        "default-user-budget-duration",
+        "default-user-budget-window",
     ],
 )
 async def test_bucket_config_reload_refuses_an_upload_with_a_bad_setting_before_changing_anything(
@@ -5625,6 +5635,73 @@ async def test_load_config_refuses_to_start_when_a_guardrail_setting_has_the_wro
         await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
 
     assert isinstance(refused.value.__cause__, TypeError), f"got {refused.value.__cause__!r}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_params_yaml", "expected_error"),
+    [
+        (
+            "    budget_duration: banana\n",
+            f"default_internal_user_params.budget_duration: {budget_duration_error('banana')}",
+        ),
+        (
+            "    budget_limits:\n      - budget_duration: banana\n        max_budget: 5\n",
+            f"default_internal_user_params.budget_limits: Value error, {budget_duration_error('banana')}",
+        ),
+        (
+            "    budget_limits:\n"
+            "      - budget_duration: 1d\n        max_budget: 5\n"
+            "      - budget_duration: 1d\n        max_budget: 2\n",
+            "Each budget duration may appear only once",
+        ),
+    ],
+    ids=["scalar", "window", "duplicate-windows"],
+)
+async def test_load_config_refuses_to_start_on_a_default_user_budget_that_user_new_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, default_params_yaml: str, expected_error: str
+):
+    config_file: Final = tmp_path / "default_user_budget.yaml"
+    config_file.write_text("model_list: []\nlitellm_settings:\n  default_internal_user_params:\n" + default_params_yaml)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.setattr(litellm, "default_internal_user_params", None)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+
+    with pytest.raises(ValueError, match=re.escape(expected_error)):
+        await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+
+    assert litellm.default_internal_user_params is None
+
+
+@pytest.mark.asyncio
+async def test_load_config_gives_a_member_add_user_the_default_budget_and_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    config_file: Final = tmp_path / "default_user_budget.yaml"
+    config_file.write_text(
+        "model_list: []\n"
+        "litellm_settings:\n"
+        "  default_internal_user_params:\n"
+        "    budget_duration: 30d\n"
+        "    max_budget: 5\n"
+        "    budget_limits:\n"
+        "      - budget_duration: 1d\n"
+        "        max_budget: 2\n"
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", False)
+    monkeypatch.setattr(litellm, "default_internal_user_params", None)
+    monkeypatch.delenv("LITELLM_CONFIG_BUCKET_NAME", raising=False)
+
+    await ProxyConfig().load_config(router=None, config_file_path=str(config_file))
+    defaults: Final = get_new_internal_user_defaults(user_id="member-1", user_email="member-1@example.com")
+
+    assert defaults["budget_duration"] == "30d"
+    assert defaults["max_budget"] == 5.0
+    windows: Final = json.loads(str(defaults["budget_limits"]))
+    assert [(window["budget_duration"], window["max_budget"]) for window in windows] == [("1d", 2.0)]
+    assert all(window["reset_at"] for window in windows)
 
 
 @pytest.mark.asyncio

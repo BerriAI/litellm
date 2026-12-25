@@ -1257,6 +1257,7 @@ from litellm.types.proxy.management_endpoints.ui_sso import (
     DefaultTeamSSOParams,
     LiteLLM_UpperboundKeyGenerateParams,
 )
+from litellm.types.proxy.management_endpoints.user_requests import default_internal_user_params_error
 from litellm.types.proxy.model_deprecation import (
     DEFAULT_DEPRECATION_WARN_DAYS,
     ModelDeprecationResponse,
@@ -7744,6 +7745,10 @@ class ProxyConfig:
                     if litellm.max_internal_user_budget is None:
                         litellm.max_internal_user_budget = litellm.default_max_internal_user_budget
                 elif key == "default_internal_user_params" and isinstance(value, dict):
+                    if (
+                        budget_error := default_internal_user_params_error(_UNTYPED_VALUE.validate_python(value))
+                    ) is not None:
+                        raise ValueError(budget_error)
                     litellm.default_internal_user_params = (
                         {**value, "max_budget": float(value["max_budget"])}
                         if value.get("max_budget") is not None
@@ -9907,6 +9912,11 @@ class ProxyConfig:
         self, content: Mapping[str, object], settings: Mapping[Section, Mapping[str, SettingsJsonValue]]
     ) -> None:
         _ = _background_response_settings(settings["litellm_settings"].get("responses", {}))
+        default_user_params: Final = settings["litellm_settings"].get("default_internal_user_params")
+        if isinstance(default_user_params, Mapping) and (
+            budget_error := default_internal_user_params_error(default_user_params)
+        ):
+            raise ValueError(budget_error)
         trial_router: Final = Router()
         try:
             trial_router.apply(
@@ -22985,6 +22995,11 @@ async def update_config(
                 config_info.litellm_settings if config_info.litellm_settings is not None else {}
             )
         )
+        default_user_params: Final = raw_litellm_settings.get("default_internal_user_params")
+        if isinstance(default_user_params, Mapping) and (
+            budget_error := default_internal_user_params_error(default_user_params)
+        ):
+            raise HTTPException(status_code=400, detail={"error": budget_error})
         incoming_success_callback: Final = raw_litellm_settings.get("success_callback")
         updated_litellm_settings: Final[Mapping[str, JsonValue]] = _CONFIG_SECTION_VALUES.validate_python(
             {
