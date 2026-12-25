@@ -391,6 +391,14 @@
       "loading": "加载中…",
       "emptyQueue": "这里没有变更。",
       "emptyHistory": "此智能体没有已保存的版本。",
+      "emptyHint": "提议的变更会显示在这里。",
+      "emptyHistoryHint": "此智能体的已保存版本会显示在这里。",
+      "columns": {
+        "change": "变更",
+        "state": "状态",
+        "by": "提交人",
+        "date": "日期"
+      },
       "deletedAgent": "已删除的智能体",
       "version": "版本 {{version}}",
       "author": "{{author}}，{{time}}",

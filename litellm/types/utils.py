@@ -234,6 +234,8 @@ class ProviderSpecificModelInfo(TypedDict, total=False):
     supports_embedding_dimensions: ReadOnly[bool | None]
     supports_audio_output: bool | None
     supports_pdf_input: bool | None
+    gemini_supports_global_media_resolution: ReadOnly[bool | None]
+    gemini_supports_media_resolution: ReadOnly[bool | None]
     supports_part_media_resolution: ReadOnly[bool | None]
     supports_media_in_tool_response: ReadOnly[bool | None]
     supports_speech_metadata: ReadOnly[bool | None]
@@ -569,6 +571,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
     bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
+    bedrock_supports_converse_unsigned_reasoning_replay: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
     supports_bedrock_invoke_prompt: ReadOnly[bool | None]
     supports_bedrock_runtime_chat_completions_inline_reasoning: ReadOnly[bool | None]
@@ -727,6 +730,9 @@ class CallTypes(str, Enum):
     #########################################################
     create_interaction = "create_interaction"
     acreate_interaction = "acreate_interaction"
+    aget_interaction = "aget_interaction"
+    adelete_interaction = "adelete_interaction"
+    acancel_interaction = "acancel_interaction"
 
     #########################################################
     # Container Call Types
@@ -875,6 +881,10 @@ CallTypesLiteral = Literal[
     "compact_responses",
     "acompact_responses",
     "acreate_skill",
+    "acreate_interaction",
+    "aget_interaction",
+    "adelete_interaction",
+    "acancel_interaction",
     "acreate_realtime_client_secret",
     "arealtime_calls",
     "acreate_realtime_transcription_session",
@@ -2358,9 +2368,10 @@ class ModelResponseStream(ModelResponseBase):
         provider_specific_fields: dict[str, Any] | None = None,
         **kwargs,
     ) -> None:
-        if choices is not None and isinstance(choices, list):
+        choice_list: Final = [choices] if isinstance(choices, (dict, BaseModel)) else choices
+        if isinstance(choice_list, list):
             new_choices: Final = []
-            for choice in choices:
+            for choice in choice_list:
                 _new_choice = None
                 if isinstance(choice, StreamingChoices):
                     _new_choice = choice
@@ -3165,11 +3176,6 @@ class GenericImageParsingChunk(TypedDict):
     type: str
     media_type: str
     data: str
-
-
-class ResponseFormatChunk(TypedDict, total=False):
-    type: Required[Literal["json_object", "text"]]
-    response_schema: dict
 
 
 class LoggedLiteLLMParams(TypedDict, total=False):
@@ -4484,6 +4490,8 @@ DEPLOYMENT_SCOPED_CAPABILITY_FIELDS: Final[frozenset[str]] = frozenset(
         "supports_server_side_fallback",
         "supports_pdf_input",
         "supports_continuation",
+        "gemini_supports_media_resolution",
+        "gemini_supports_global_media_resolution",
         "reasoning_modes",
         "reasoning_contexts",
         "supports_persistent_reasoning",

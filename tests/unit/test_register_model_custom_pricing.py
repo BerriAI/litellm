@@ -1095,6 +1095,31 @@ def test_register_model_inherits_builtin_token_pricing_for_unmapped_key(monkeypa
         publish(litellm.model_cost)
 
 
+@pytest.mark.parametrize("geo", ["au", "ca", "in"])
+def test_register_model_inherits_the_base_rows_prices_for_an_unmapped_geo_profile(
+    monkeypatch: pytest.MonkeyPatch, geo: str
+) -> None:
+    base_key: Final = "anthropic.lit-geo-inherit-model"
+    base_row: Final = {
+        "litellm_provider": "bedrock_converse",
+        "mode": "chat",
+        "input_cost_per_token": 3e-06,
+        "output_cost_per_token": 1.5e-05,
+    }
+    geo_key: Final = f"{geo}.{base_key}"
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", {**litellm.get_model_cost_map(url=""), base_key: base_row})
+    publish(litellm.model_cost)
+
+    try:
+        litellm.register_model({geo_key: {"mode": "chat"}}, persist_across_reloads=False)
+        info: Final = litellm.get_model_info(geo_key)
+        assert info["input_cost_per_token"] == base_row["input_cost_per_token"]
+        assert info["output_cost_per_token"] == base_row["output_cost_per_token"]
+    finally:
+        publish(litellm.model_cost)
+
+
 def test_register_model_keeps_the_capabilities_an_unregistered_region_alias_resolves_to(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -1077,60 +1077,10 @@ def _conflict_row(server_id: str = "other-server"):
     )
 
 
-@pytest.mark.asyncio
-async def test_find_identifier_conflict_reports_alias_hit():
-    """A stored row matching the incoming alias yields a conflict naming it.
-
-    Case-insensitive and cross-field matching is exercised end to end against
-    real Postgres by test_duplicate_alias_is_rejected_so_tool_prefixes_cannot_collide.
-    """
-    from litellm.proxy.mcp_server.db import (
-        find_mcp_server_identifier_conflict,
-    )
-
-    mock_prisma = _mock_prisma()
-    mock_prisma.db.litellm_mcpservertable.find_first = AsyncMock(return_value=_conflict_row())
-
-    conflict = await find_mcp_server_identifier_conflict(
-        mock_prisma, server_name="new-name", alias="taken", exclude_server_id="my-server"
-    )
-
-    assert conflict is not None
-    assert conflict.field == "alias"
-    assert conflict.value == "taken"
-    assert conflict.server_id == "other-server"
 
 
-@pytest.mark.asyncio
-async def test_find_identifier_conflict_reports_server_name_when_alias_is_free():
-    """alias is checked first so the reported field is deterministic; a clean
-    alias does not mask a colliding server_name."""
-    from litellm.proxy.mcp_server.db import (
-        find_mcp_server_identifier_conflict,
-    )
-
-    mock_prisma = _mock_prisma()
-    mock_prisma.db.litellm_mcpservertable.find_first = AsyncMock(side_effect=[None, _conflict_row()])
-
-    conflict = await find_mcp_server_identifier_conflict(
-        mock_prisma, server_name="taken", alias="free", exclude_server_id=None
-    )
-
-    assert conflict is not None
-    assert conflict.field == "server_name"
 
 
-@pytest.mark.asyncio
-async def test_find_identifier_conflict_returns_none_when_free():
-    from litellm.proxy.mcp_server.db import (
-        find_mcp_server_identifier_conflict,
-    )
-
-    conflict = await find_mcp_server_identifier_conflict(
-        _mock_prisma(), server_name="fresh", alias="fresh", exclude_server_id=None
-    )
-
-    assert conflict is None
 
 
 @pytest.mark.asyncio

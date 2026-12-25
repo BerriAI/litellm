@@ -233,13 +233,6 @@ class CodeExecutionToolCaller(TypedDict):
 ToolCaller = DirectToolCaller | CodeExecutionToolCaller
 
 
-class AnthropicContainer(TypedDict, total=False):
-    """Container metadata for code execution."""
-
-    id: Required[str]
-    expires_at: str | None  # ISO 8601 timestamp
-
-
 AllAnthropicToolsValues = (
     AnthropicComputerTool
     | AnthropicHostedTools
@@ -890,14 +883,6 @@ class AnthropicResponse(LiteLLMBaseModel):
 
     usage: AnthropicResponseUsageBlock
     """Billing and rate-limit usage."""
-
-
-from .openai import ChatCompletionUsageBlock
-
-
-class AnthropicChatCompletionUsageBlock(ChatCompletionUsageBlock, total=False):
-    cache_creation_input_tokens: int
-    cache_read_input_tokens: int
 
 
 ANTHROPIC_API_HEADERS: Final = {

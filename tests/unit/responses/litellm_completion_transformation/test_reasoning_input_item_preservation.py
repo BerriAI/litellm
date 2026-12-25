@@ -389,7 +389,57 @@ class TestEncryptedReasoningRoundTrip:
         assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
         assert [len(message["tool_calls"]) for message in assistants] == [1]
 
-    def test_merge_keeps_only_the_newest_block(self) -> None:
+    @pytest.mark.parametrize("reasoning_after_answer", [False, True], ids=["reasoning_first", "reasoning_after"])
+    def test_merge_keeps_the_newest_block_on_an_answer_carrying_claude_server_tool_state(
+        self, reasoning_after_answer: bool
+    ) -> None:
+        answer: Final = {
+            "role": "assistant",
+            "content": "Ran it.",
+            "provider_specific_fields": {
+                "server_tool_calls": [
+                    {
+                        "id": "srvtoolu_1",
+                        "type": "function",
+                        "function": {"name": "bash_code_execution", "arguments": '{"command": "ls"}'},
+                    }
+                ]
+            },
+        }
+        reasoning: Final = {
+            "role": "assistant",
+            "content": None,
+            "thinking_blocks": [
+                {"type": "thinking", "thinking": "older", "signature": "a"},
+                {"type": "thinking", "thinking": "newer", "signature": "b"},
+            ],
+        }
+        messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
+            [answer, reasoning, {"role": "user", "content": "and?"}]
+            if reasoning_after_answer
+            else [reasoning, answer]
+        )
+        kept: Final = [
+            block["thinking"]
+            for block in chain.from_iterable(message.get("thinking_blocks") or [] for message in messages)
+        ]
+        assert kept == ["newer"]
+
+    def test_merge_keeps_every_block_whose_place_in_the_answer_was_recorded(self) -> None:
+        blocks: Final = [
+            {"type": "thinking", "thinking": "first", "signature": "a"},
+            {"type": "thinking", "thinking": "second", "signature": "b", "text_offset": len("Part 1. ")},
+        ]
+        messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
+            [
+                {"role": "assistant", "content": None, "thinking_blocks": blocks},
+                {"role": "assistant", "content": "Part 1. Part 2."},
+            ]
+        )
+        assert len(messages) == 1
+        assert messages[0]["thinking_blocks"] == blocks
+
+    def test_merge_drops_every_block_on_a_multi_block_text_answer(self) -> None:
         messages: Final = LiteLLMCompletionResponsesConfig._merge_reasoning_only_assistant_messages(
             [
                 {
@@ -405,7 +455,7 @@ class TestEncryptedReasoningRoundTrip:
             ]
         )
         assert len(messages) == 1
-        assert [block["thinking"] for block in messages[0]["thinking_blocks"]] == ["newer"]
+        assert messages[0]["thinking_blocks"] == []
 
     @pytest.mark.parametrize("blocks_from_reasoning_item", [False, True], ids=["own_blocks", "reasoning_item_blocks"])
     @pytest.mark.parametrize(
@@ -583,7 +633,7 @@ class TestEncryptedReasoningRoundTrip:
         expected_roles: Final = ["assistant", "user"] if ends_on_user_turn else ["assistant"]
         assert [message["role"] for message in messages] == expected_roles
         assert messages[0]["reasoning_content"] == "first\nsecond"
-        assert messages[0]["thinking_blocks"] == [{"type": "thinking", "thinking": "c", "signature": "sig-c"}]
+        assert messages[0]["thinking_blocks"] == [{"type": "thinking", "thinking": "a", "signature": "sig-a"}]
 
     def test_encrypted_only_reasoning_preserved_before_user_turn(self):
         """A signed item with no plaintext still survives a stateless replay."""
@@ -832,6 +882,80 @@ async def test_a_signed_dangling_reasoning_item_reaches_anthropic_as_thinking_al
     assert [m["content"] for m in wire_messages if m["role"] == "assistant"] == [[signed_thinking]]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer_replayed", [True, False], ids=["with_answer", "reasoning_alone"])
+@pytest.mark.parametrize("block_count", [2, 3])
+async def test_a_follow_up_after_a_multi_block_text_answer_reaches_anthropic_without_misplaced_thinking(
+    block_count: int, answer_replayed: bool
+) -> None:
+    blocks: Final = [
+        {"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(block_count)
+    ]
+    answer: Final = "\n".join(f"Part {part}: done." for part in range(block_count))
+    answer_item: Final = {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": answer, "annotations": []}],
+    }
+    server: Final = _RecordingAnthropicServer()
+
+    await litellm.aresponses(
+        model="anthropic/claude-opus-5-6",
+        api_key="<API_KEY>",
+        input=[
+            _QUESTION,
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+            *([answer_item] if answer_replayed else []),
+            _FOLLOW_UP,
+        ],
+        reasoning={"effort": "high"},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    )
+
+    assert server.request_body is not None, "the bridged turn never reached Anthropic"
+    wire_messages: Final = server.request_body["messages"]
+    assert isinstance(wire_messages, list)
+    assert [m["role"] for m in wire_messages] == ["user", "assistant", "user"]
+    assert wire_messages[1]["content"] == ([{"type": "text", "text": answer}] if answer_replayed else [blocks[0]])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block_count", [1, 2])
+async def test_a_follow_up_after_a_streamed_answer_that_opened_with_text_reaches_anthropic_without_thinking(
+    block_count: int,
+) -> None:
+    blocks: Final = [
+        {"type": "thinking", "thinking": "", "signature": f"sig-part-{part}"} for part in range(block_count)
+    ]
+    answer: Final = "Part 1: no.\nPart 2: 97 x 103."
+    server: Final = _RecordingAnthropicServer()
+
+    await litellm.aresponses(
+        model="anthropic/claude-opus-5-6",
+        api_key="<API_KEY>",
+        input=[
+            _QUESTION,
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": answer, "annotations": []}],
+            },
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+            _FOLLOW_UP,
+        ],
+        reasoning={"effort": "high"},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    )
+
+    assert server.request_body is not None, "the bridged turn never reached Anthropic"
+    wire_messages: Final = server.request_body["messages"]
+    assert isinstance(wire_messages, list)
+    assert [m["role"] for m in wire_messages] == ["user", "assistant", "user"]
+    assert wire_messages[1]["content"] == [{"type": "text", "text": answer}]
+
+
 def test_a_turn_with_thinking_after_text_goes_back_to_anthropic_in_the_order_it_was_written() -> None:
     plan: Final = "I will check Linz first. "
     first_thinking: Final = {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"}
@@ -940,6 +1064,100 @@ def test_two_thinking_blocks_before_the_text_both_go_back_when_thinking_follows_
         {"type": "text", "text": "Checking Linz now."},
         {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
     ]
+
+
+def _reasoning_item(position: int, block: Mapping[str, object]) -> dict[str, object]:
+    return {"type": "reasoning", "id": f"rs_{position}", "summary": [], "encrypted_content": json.dumps([block])}
+
+
+def _answer_item(text: str) -> dict[str, object]:
+    return {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    }
+
+
+_OPENING: Final = {"type": "thinking", "thinking": "", "signature": "sig-opening"}
+_AFTER_PART_1: Final = {"type": "thinking", "thinking": "", "signature": "sig-after-part-1", "text_offset": 0}
+_AFTER_PART_2: Final = {"type": "thinking", "thinking": "", "signature": "sig-after-part-2", "text_offset": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("history", "expected_assistant_content"),
+    [
+        pytest.param(
+            [
+                _reasoning_item(1, _OPENING),
+                _answer_item("Part 1. "),
+                _reasoning_item(2, _AFTER_PART_1),
+                _answer_item("Part 2. "),
+                _reasoning_item(3, _AFTER_PART_2),
+                _answer_item("Part 3."),
+            ],
+            [
+                _OPENING,
+                {"type": "text", "text": "Part 1. "},
+                {k: v for k, v in _AFTER_PART_1.items() if k != "text_offset"},
+                {"type": "text", "text": "Part 2. "},
+                {k: v for k, v in _AFTER_PART_2.items() if k != "text_offset"},
+                {"type": "text", "text": "Part 3."},
+            ],
+            id="items_in_written_order",
+        ),
+        pytest.param(
+            [
+                _reasoning_item(1, _OPENING),
+                _reasoning_item(2, _AFTER_PART_1),
+                _reasoning_item(3, _AFTER_PART_2),
+                _answer_item("Part 1. Part 2. Part 3."),
+            ],
+            [_OPENING, {"type": "text", "text": "Part 1. Part 2. Part 3."}],
+            id="regrouped_answer_that_opened_with_thinking",
+        ),
+        pytest.param(
+            [
+                _reasoning_item(1, {**_OPENING, "text_offset": 0}),
+                _reasoning_item(2, _AFTER_PART_1),
+                _answer_item("Part 1. Part 2. Part 3."),
+            ],
+            [{"type": "text", "text": "Part 1. Part 2. Part 3."}],
+            id="regrouped_answer_that_opened_with_text",
+        ),
+        pytest.param(
+            [_reasoning_item(1, _OPENING), _reasoning_item(2, _AFTER_PART_1)],
+            [_OPENING],
+            id="reasoning_resent_without_its_answer",
+        ),
+        pytest.param(
+            [_answer_item("Part 1. "), _reasoning_item(2, _AFTER_PART_1)],
+            [
+                {"type": "text", "text": "Part 1. "},
+                {k: v for k, v in _AFTER_PART_1.items() if k != "text_offset"},
+            ],
+            id="thinking_written_after_its_answer_text",
+        ),
+    ],
+)
+async def test_a_follow_up_replays_only_thinking_that_goes_back_where_claude_wrote_it(
+    history: list[dict[str, object]], expected_assistant_content: list[Mapping[str, object]]
+) -> None:
+    server: Final = _RecordingAnthropicServer()
+
+    await litellm.aresponses(
+        model="anthropic/claude-opus-5-6",
+        api_key="<API_KEY>",
+        input=[_QUESTION, *history, _FOLLOW_UP],
+        reasoning={"effort": "high"},
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(server)),
+    )
+
+    assert server.request_body is not None, "the bridged turn never reached Anthropic"
+    wire_messages: Final = server.request_body["messages"]
+    assert isinstance(wire_messages, list)
+    assert [m["content"] for m in wire_messages if m["role"] == "assistant"] == [expected_assistant_content]
 
 
 def test_a_user_follow_up_after_a_text_answer_with_thinking_between_its_text_replays_both_blocks_in_order() -> None:
