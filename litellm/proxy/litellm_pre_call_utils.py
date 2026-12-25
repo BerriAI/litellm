@@ -1258,7 +1258,7 @@ def _strip_router_reserved_metadata(
 _METADATA_SLOTS: Final = ("metadata", "litellm_metadata")
 _FALLBACK_LIST_KEYS: Final = ("fallbacks", "default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _CALLER_UNSETTABLE_METADATA_FIELDS: Final = ROUTER_RESERVED_METADATA_FIELDS | frozenset(
-    {"standard_logging_guardrail_information", "user_api_end_user_max_budget"}
+    {"standard_logging_guardrail_information", "user_api_end_user_max_budget", "headers", "requester_metadata"}
 )
 
 
@@ -1293,11 +1293,15 @@ def _fallbacks_without_target_metadata(fallbacks: object, depth: int = 0) -> obj
     return [_fallback_entry_without_target_metadata(entry, depth) for entry in entries]
 
 
+def _is_fallback_group_map(fields: Mapping[str, object]) -> bool:
+    return bool(fields) and all(as_object_list(targets) is not None for targets in fields.values())
+
+
 def _fallback_entry_without_target_metadata(entry: object, depth: int) -> object:
     fields: Final = as_str_mapping(entry)
     if fields is None:
         return entry
-    if not isinstance(fields.get("model"), str):
+    if _is_fallback_group_map(fields):
         return {group: _fallbacks_without_target_metadata(targets, depth + 1) for group, targets in fields.items()}
     return {
         key: _fallbacks_without_target_metadata(value, depth + 1) if key in _FALLBACK_LIST_KEYS else value

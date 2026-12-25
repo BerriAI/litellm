@@ -15702,6 +15702,8 @@ _OTHER_PRINCIPAL_METADATA: Final = MappingProxyType(
         "standard_logging_guardrail_information": [{"guardrail_name": "never-ran", "guardrail_status": "success"}],
         "tags": ["litellm:forged-system-tag", "caller-tag"],
         "user_api_end_user_max_budget": 0.000000001,
+        "headers": {"litellm-disable-message-redaction": "true"},
+        "requester_metadata": {"forged_requester_key": "other"},
     }
 )
 
@@ -15785,6 +15787,8 @@ async def test_user_config_metadata_cannot_change_who_the_request_is_attributed_
     assert metadata.get("standard_logging_guardrail_information") is None
     assert "litellm:forged-system-tag" not in (metadata.get("tags") or [])
     assert metadata.get("user_api_end_user_max_budget") is None
+    assert "litellm-disable-message-redaction" not in (as_str_mapping(metadata.get("headers")) or {})
+    assert "forged_requester_key" not in (as_str_mapping(metadata.get("requester_metadata")) or {})
 
 
 async def _pre_call_user_config(user_config: object) -> object:
@@ -16039,15 +16043,29 @@ async def test_a_user_config_deployments_litellm_metadata_is_not_sent_to_the_pro
 _USER_CONFIG_FALLBACK_API_BASE: Final = "https://user-config-fallback.example/v1"
 
 
-@pytest.mark.parametrize("fallback_list", ["fallbacks", "default_fallbacks"])
+@pytest.mark.parametrize(
+    "fallback_list, target",
+    [
+        pytest.param(
+            "fallbacks",
+            {"model": "user-config-fallback", "metadata": dict(_OTHER_PRINCIPAL_METADATA)},
+            id="fallbacks",
+        ),
+        pytest.param(
+            "default_fallbacks",
+            {"model": "user-config-fallback", "metadata": dict(_OTHER_PRINCIPAL_METADATA)},
+            id="default-fallbacks",
+        ),
+        pytest.param("fallbacks", {"metadata": dict(_OTHER_PRINCIPAL_METADATA)}, id="same-group-retry-target"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call_is_attributed_to(
-    monkeypatch: pytest.MonkeyPatch, fallback_list: str
+    monkeypatch: pytest.MonkeyPatch, fallback_list: str, target: dict[str, object]
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     recorder: Final = _CallbackMetadataRecorder()
     monkeypatch.setattr(litellm, "callbacks", [recorder])
-    target: Final = {"model": "user-config-fallback", "metadata": dict(_OTHER_PRINCIPAL_METADATA)}
     user_config: Final = {
         "model_list": [
             dict(_USER_CONFIG_DEPLOYMENT),
@@ -16074,25 +16092,22 @@ async def test_a_user_config_fallback_target_cannot_change_who_the_fallback_call
     )
 
     try:
-        with respx.mock(assert_all_called=True) as respx_mock:
+        ok: Final = httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5.4-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+        with respx.mock(assert_all_called=False) as respx_mock:
             respx_mock.post(f"{_USER_CONFIG_API_BASE}/chat/completions").mock(
-                return_value=httpx.Response(500, json={"error": {"message": "primary down"}})
+                side_effect=[httpx.Response(500, json={"error": {"message": "primary down"}}), ok]
             )
-            respx_mock.post(f"{_USER_CONFIG_FALLBACK_API_BASE}/chat/completions").mock(
-                return_value=httpx.Response(
-                    200,
-                    json={
-                        "id": "chatcmpl-1",
-                        "object": "chat.completion",
-                        "created": 1,
-                        "model": "gpt-5.4-mini",
-                        "choices": [
-                            {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
-                        ],
-                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-                    },
-                )
-            )
+            respx_mock.post(f"{_USER_CONFIG_FALLBACK_API_BASE}/chat/completions").mock(return_value=ok)
             await (await route_request(updated, None, None, "acompletion"))
             await asyncio.wait_for(recorder.logged.wait(), timeout=10)
     finally:
