@@ -3017,10 +3017,6 @@ async def test_unsigned_reasoning_streamed_after_text_closes_the_message_and_ope
         (item.id, item.type, item.summary[0]["text"] if item.type == "reasoning" else item.content[0]["text"])
         for item in done_items
     ] == [(item.id, kind, text) for item, (kind, text) in zip(completed, written, strict=True)]
-    opened: Final = {
-        event.item.id: event.output_index for event in events if event.type == "response.output_item.added"
-    }
-    assert list(opened.values()) == list(range(len(written))), "each item opens at the next output index"
     assert [
         (event.type, event.output_index, event.delta)
         for event in events
@@ -3039,11 +3035,37 @@ async def test_unsigned_reasoning_streamed_after_text_closes_the_message_and_ope
         (event.type, event.output_index)
         for event in events
         if event.type in ("response.output_item.added", "response.output_item.done")
-    ] == [
-        pair
-        for index in range(len(written))
-        for pair in (("response.output_item.added", index), ("response.output_item.done", index))
-    ], "an item is done before the next one is added"
+    ] == list(
+        chain.from_iterable(
+            (("response.output_item.added", index), ("response.output_item.done", index))
+            for index in range(len(written))
+        )
+    ), "an item is done before the next one is added"
+
+
+def test_a_disconnect_during_unsigned_reasoning_after_text_keeps_that_reasoning_in_the_partial_response() -> None:
+    plan: Final = "I will check Linz first. "
+    iterator: Final = _build_iterator(
+        [
+            _chunk(plan),
+            _unsigned_reasoning_chunk("Linz or Graz? Linz."),
+            _chunk("Checking Linz now."),
+            _unsigned_reasoning_chunk("Is the stock "),
+            _unsigned_reasoning_chunk("low?"),
+        ]
+    )
+    streamed: Final = list(itertools.takewhile(lambda event: getattr(event, "delta", None) != "low?", iterator))
+
+    partial: Final = iterator.partial_response_on_disconnect()
+
+    assert streamed, "the stream reached the reasoning written after the text"
+    assert partial is not None
+    assert [(item.type, item.content[0].text) for item in partial.response.output] == [
+        ("message", plan),
+        ("reasoning", "Linz or Graz? Linz."),
+        ("message", "Checking Linz now."),
+        ("reasoning", "Is the stock low?"),
+    ]
 
 
 @pytest.mark.asyncio

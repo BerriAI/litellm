@@ -1249,8 +1249,12 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _streamed_unsigned_reasoning_blocks(self) -> tuple[Mapping[str, object], ...]:
         return tuple(
             {"type": "thinking", "thinking": text, **({"text_offset": offset} if offset else {})}
-            for offset, text in self._streamed_reasoning_runs
+            for offset, text in (*self._streamed_reasoning_runs, *self._open_reasoning_run())
         )
+
+    def _open_reasoning_run(self) -> tuple[tuple[int, str], ...]:
+        text: Final = "".join(self._accumulated_reasoning_content_parts)
+        return ((self._closed_message_text_length, text),) if self._reasoning_active and text else ()
 
     def _split_where_the_stream_split(self, response: ModelResponse) -> ModelResponse:
         """
