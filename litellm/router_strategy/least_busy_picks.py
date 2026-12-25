@@ -16,7 +16,8 @@ SELECTION_RESERVATION_TTL_SECONDS: Final = 30.0
 _T = TypeVar("_T")
 _SCRIPT_INDEX: Final = TypeAdapter(int)
 _REFUSED_FOR_NOW: Final = re.compile(
-    r"(?:^|: -)(?:BUSY|MASTERDOWN|MISCONF|NOREPLICAS|OOM|TRYAGAIN) |command not allowed when used memory > 'maxmemory'"
+    r"(?:^|: -)(?:BUSY|MASTERDOWN|MISCONF|NOREPLICAS|OOM|READONLY|TRYAGAIN) "
+    r"|command not allowed when used memory > 'maxmemory'"
 )
 
 # KEYS: each candidate's picks, a sorted set of pick tokens scored by expiry in ms, then each candidate's in-flight

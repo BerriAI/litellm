@@ -334,6 +334,10 @@ def test_a_refused_script_splits_picks_only_until_the_store_tries_one_call_again
             "Error running script (call to f_bbf62851afdac4f76d00340c0767975f4d848d88): @user_script:1: "
             "@user_script: 1: -OOM command not allowed when used memory > 'maxmemory'."
         ),
+        ResponseError(
+            "Error running script (call to f_bbf62851afdac4f76d00340c0767975f4d848d88): @user_script:1: "
+            "@user_script: 1: -READONLY You can't write against a read only replica."
+        ),
     ],
 )
 def test_a_refusal_redis_gives_every_worker_fails_the_start_without_splitting_later_picks(
