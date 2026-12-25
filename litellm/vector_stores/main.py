@@ -36,7 +36,7 @@ from litellm.types.vector_stores import (
     VectorStoreFileCounts,
     VectorStoreResultContent,
     VectorStoreSearchOptionalRequestParams,
-    VectorStoreSearchQueryImage,
+    VectorStoreSearchQueryImageInput,
     VectorStoreSearchResponse,
     VectorStoreSearchResult,
 )
@@ -349,7 +349,7 @@ class _FallbackSearch:
     plan: VectorStoreFallbackPlan
     query: str | tuple[str, ...] | None
     options: Mapping[str, object]
-    query_image: VectorStoreSearchQueryImage | None
+    query_image: VectorStoreSearchQueryImageInput | None
     timeout: float | httpx.Timeout | None
     logger: LiteLLMLoggingObj
     embedding: VectorStoreEmbeddingExecutor
@@ -470,7 +470,7 @@ async def asearch(
     custom_llm_provider: str | None = None,
     router: "Router | None" = None,
     *,
-    query_image: VectorStoreSearchQueryImage | None = None,
+    query_image: VectorStoreSearchQueryImageInput | None = None,
     **kwargs: object,
 ) -> VectorStoreSearchResponse:
     """
@@ -577,7 +577,7 @@ def search(
     custom_llm_provider: str | None = None,
     router: "Router | None" = None,
     *,
-    query_image: VectorStoreSearchQueryImage | None = None,
+    query_image: VectorStoreSearchQueryImageInput | None = None,
     **kwargs: object,
 ) -> VectorStoreSearchResponse | Coroutine[object, object, VectorStoreSearchResponse]:
     """

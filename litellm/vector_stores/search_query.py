@@ -14,15 +14,16 @@ from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mappi
 from litellm.types.vector_stores import (
     RETRIEVAL_QUERY_PARAMS,
     VectorStoreSearchQueryImage,
-    VectorStoreSearchQueryImageBase64,
+    VectorStoreSearchQueryImageInput,
     VectorStoreSearchQueryImageURL,
 )
 
-_QUERY_IMAGE: Final[TypeAdapter[VectorStoreSearchQueryImageBase64 | VectorStoreSearchQueryImageURL]] = TypeAdapter(
-    VectorStoreSearchQueryImage
+_QUERY_IMAGE: Final[TypeAdapter[VectorStoreSearchQueryImage | VectorStoreSearchQueryImageURL]] = TypeAdapter(
+    VectorStoreSearchQueryImageInput
 )
 _Query = TypeVar("_Query", bound=str | Sequence[str])
 _CALLER_QUERY_PARAMS: Final = ("query_image", *RETRIEVAL_QUERY_PARAMS)
+SEARCH_QUERY_PARAMS: Final = ("query", *_CALLER_QUERY_PARAMS)
 _BASE64_LINE_BREAKS: Final = str.maketrans("", "", "\r\n")
 
 
@@ -34,7 +35,7 @@ class TextSearchQuery(Generic[_Query]):
 
 @dataclass(frozen=True, slots=True)
 class ImageSearchQuery:
-    image: VectorStoreSearchQueryImage
+    image: VectorStoreSearchQueryImageInput
     query: Literal[""] = ""
 
 
@@ -112,11 +113,11 @@ def sent_query_image(query_image: object, extra_body: object) -> object:
     return None if body is None else body.get("query_image")
 
 
-def _without_retrieval_query(params: Mapping[str, object]) -> Mapping[str, object]:
+def _without_search_query(params: Mapping[str, object]) -> Mapping[str, object]:
     return {
         key: value
         for key, value in params.items()
-        if key not in (*RETRIEVAL_QUERY_PARAMS, "fallbacks", "_vector_store_fallback_plan")
+        if key not in (*SEARCH_QUERY_PARAMS, "fallbacks", "_vector_store_fallback_plan")
     }
 
 
@@ -124,8 +125,8 @@ def store_search_params(litellm_params: Mapping[str, object]) -> Mapping[str, ob
     extra_body: Final = as_str_mapping(litellm_params.get("extra_body"))
     return MappingProxyType(
         {
-            **_without_retrieval_query(litellm_params),
-            **({} if extra_body is None else {"extra_body": _without_retrieval_query(extra_body)}),
+            **_without_search_query(litellm_params),
+            **({} if extra_body is None else {"extra_body": _without_search_query(extra_body)}),
         }
     )
 

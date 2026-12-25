@@ -636,6 +636,46 @@ async def test_aquery_forwards_vector_store_params_to_search_but_not_completion(
     assert not ({"milvus_text_field", "outputFields"} & set(completion_kwargs))
 
 
+@pytest.mark.asyncio
+async def test_aquery_searches_with_the_messages_query_never_one_saved_on_the_vector_store():
+    from unittest.mock import AsyncMock
+
+    from litellm.types.vector_stores import VectorStoreSearchResponse
+
+    fake_search: Final = AsyncMock(
+        return_value=VectorStoreSearchResponse(object="vector_store.search_results.page", search_query="q", data=[])
+    )
+    fake_completion: Final = AsyncMock(
+        return_value=ModelResponse(
+            id="chatcmpl-test",
+            choices=[{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            model="gpt-4o-mini",
+        )
+    )
+    with (
+        patch("litellm.vector_stores.asearch", new=fake_search),  # test-quality-ok: the search boundary under test
+        patch("litellm.acompletion", new=fake_completion),  # test-quality-ok: the completion boundary under test
+    ):
+        await litellm.aquery(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "what is litellm?"}],
+            retrieval_config={"vector_store_id": "kb", "custom_llm_provider": "bedrock"},
+            vector_store_params={
+                "vector_store_id": "kb",
+                "custom_llm_provider": "bedrock",
+                "aws_region_name": "us-west-2",
+                "query": "from the store",
+                "query_image": {"type": "url", "url": "s3://other-bucket/red.jpg"},
+                "retrievalQuery": {"text": "from the store"},
+            },
+        )
+
+    search_kwargs: Final = fake_search.await_args.kwargs
+    assert search_kwargs["query"] == "what is litellm?"
+    assert search_kwargs["aws_region_name"] == "us-west-2"
+    assert not ({"query_image", "retrievalQuery"} & set(search_kwargs))
+
+
 _UNDECODABLE_FILE: Final = {"filename": "notes.txt", "content": "x"}
 
 

@@ -3365,7 +3365,7 @@ def test_vector_store_search_reads_an_s3_query_image_only_from_a_bucket_the_admi
     assert expected_status == 200 or "s3://media-bucket/dir/red.jpg" in str(response.json())
 
 
-@pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query"])
+@pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query", "query", "query_image"])
 def test_a_stored_raw_retrieval_query_never_reaches_the_search_request(retrieval_query_param: str):
     request_data: Final = build_request_data_from_managed_vector_store(
         {
@@ -3378,7 +3378,7 @@ def test_a_stored_raw_retrieval_query_never_reaches_the_search_request(retrieval
     assert request_data == {"custom_llm_provider": "bedrock", "aws_region_name": "us-west-2"}
 
 
-@pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query"])
+@pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query", "query", "query_image"])
 def test_a_raw_retrieval_query_in_a_stores_extra_body_never_reaches_the_search_request(retrieval_query_param: str):
     request_data: Final = build_request_data_from_managed_vector_store(
         {

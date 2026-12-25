@@ -158,9 +158,17 @@ async def _run_hook(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retrieval_query_param", ["retrievalQuery", "retrieval_query"])
-async def test_a_store_configured_with_a_raw_retrieval_query_still_runs_its_chat_search(
-    monkeypatch: pytest.MonkeyPatch, retrieval_query_param: str
+@pytest.mark.parametrize(
+    ("retrieval_query_param", "stored_value"),
+    [
+        ("retrievalQuery", {"text": "from the store"}),
+        ("retrieval_query", {"text": "from the store"}),
+        ("query", "from the store"),
+        ("query_image", {"type": "url", "url": "s3://other-bucket/red.jpg"}),
+    ],
+)
+async def test_a_store_configured_with_a_search_query_still_runs_the_chats_own_search(
+    monkeypatch: pytest.MonkeyPatch, retrieval_query_param: str, stored_value: object
 ) -> None:
     monkeypatch.setattr(
         litellm,
@@ -170,7 +178,7 @@ async def test_a_store_configured_with_a_raw_retrieval_query_still_runs_its_chat
                 LiteLLM_ManagedVectorStore(
                     vector_store_id="vs-raw",
                     custom_llm_provider="bedrock",
-                    litellm_params={"aws_region_name": "us-west-2", retrieval_query_param: {"text": "from the store"}},
+                    litellm_params={"aws_region_name": "us-west-2", retrieval_query_param: stored_value},
                 )
             ],
         ),
@@ -186,7 +194,7 @@ async def test_a_store_configured_with_a_raw_retrieval_query_still_runs_its_chat
     assert len(router.calls) == 1
     assert router.calls[0]["query"] == "what is litellm?"
     assert router.calls[0]["aws_region_name"] == "us-west-2"
-    assert retrieval_query_param not in router.calls[0]
+    assert retrieval_query_param == "query" or retrieval_query_param not in router.calls[0]
 
 
 @pytest.mark.asyncio

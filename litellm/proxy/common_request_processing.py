@@ -110,6 +110,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
     media_file_ids,
     names_an_unlisted_s3_bucket,
     s3_media_uris,
+    search_query_image_uris,
 )
 from litellm.litellm_core_utils.core_helpers import (
     FinishEvidence,
@@ -1735,13 +1736,13 @@ async def refuse_s3_media_the_key_may_not_read(
 ) -> None:
     if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return
-    if not s3_media_uris(data):
+    if not s3_media_uris(data) and not search_query_image_uris(data):
         return
     is_unlisted: Final = _unlisted_s3_uri_check(general_settings)
     readable_file_ids: Final = await _unified_file_ids_the_key_may_read(
         data, user_api_key_dict, managed_files, lambda uri: is_managed_s3_uri(uri) or is_unlisted(uri)
     )
-    s3_uris: Final = s3_media_uris(data, readable_file_ids)
+    s3_uris: Final = tuple(dict.fromkeys((*s3_media_uris(data, readable_file_ids), *search_query_image_uris(data))))
     managed_uris: Final = tuple(filter(is_managed_s3_uri, s3_uris))
     if managed_uris:
         raise HTTPException(

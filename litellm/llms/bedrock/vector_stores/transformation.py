@@ -50,7 +50,8 @@ from litellm.types.vector_stores import (
     VectorStoreSearchImageMediaType,
     VectorStoreSearchOptionalRequestParams,
     VectorStoreSearchQueryImage,
-    VectorStoreSearchQueryImageBase64,
+    VectorStoreSearchQueryImageInput,
+    VectorStoreSearchQueryImageURL,
     VectorStoreSearchResponse,
     VectorStoreSearchResult,
 )
@@ -199,7 +200,7 @@ _SNIFFED_IMAGE_MEDIA_TYPES: Final[Mapping[str, VectorStoreSearchImageMediaType]]
 
 
 class _QueryImageParams(TypedDict, total=False):
-    query_image: ReadOnly[VectorStoreSearchQueryImage | None]
+    query_image: ReadOnly[VectorStoreSearchQueryImageInput | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +226,7 @@ def _s3_object_size(response: httpx.Response) -> int:
     return len(response.content) if total is None else int(total.group(1))
 
 
-def _s3_query_image(read: _S3ImageRead, response: httpx.Response) -> VectorStoreSearchQueryImageBase64:
+def _s3_query_image(read: _S3ImageRead, response: httpx.Response) -> VectorStoreSearchQueryImage:
     from litellm.litellm_core_utils.token_counter import get_image_type
 
     if response.status_code == _RANGE_NOT_SATISFIABLE:
@@ -249,9 +250,14 @@ def _s3_query_image(read: _S3ImageRead, response: httpx.Response) -> VectorStore
     media_type: Final = _SNIFFED_IMAGE_MEDIA_TYPES.get(get_image_type(response.content) or "")
     if media_type is None:
         raise _query_image_error(f"query_image {read.uri} is not a PNG, JPEG, GIF, or WebP image")
-    return VectorStoreSearchQueryImageBase64(
+    return VectorStoreSearchQueryImage(
         type="base64", media_type=media_type, data=base64.b64encode(response.content).decode()
     )
+
+
+def _s3_query_image_source(params: _QueryImageParams) -> VectorStoreSearchQueryImageURL | None:
+    query_image: Final = params.get("query_image")
+    return None if query_image is None or query_image["type"] == "base64" else query_image
 
 
 def _retrieval_query(query: str, params: _QueryImageParams) -> BedrockKBRetrievalQuery:
@@ -360,10 +366,9 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
     def get_supported_openai_params(self, model: str) -> list[VECTOR_STORE_OPENAI_PARAMS]:
         return ["filters", "max_num_results", "ranking_options", "query_image"]
 
-    def _s3_image_read(self, params: _QueryImageParams, litellm_params: Mapping[str, object]) -> _S3ImageRead | None:
-        query_image: Final = params.get("query_image")
-        if query_image is None or query_image["type"] == "base64":
-            return None
+    def _s3_image_read(
+        self, query_image: VectorStoreSearchQueryImageURL, litellm_params: Mapping[str, object]
+    ) -> _S3ImageRead:
         location: Final = s3_object_location(query_image["url"])
         if location is None:
             raise _query_image_error(f"query_image.url {query_image['url']} is not an s3://<bucket>/<key> URL")
@@ -397,9 +402,10 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         headers: Mapping[str, object],
         get: Callable[[str, Mapping[str, object]], httpx.Response],
     ) -> VectorStoreSearchOptionalRequestParams:
-        read: Final = self._s3_image_read(vector_store_search_optional_params, litellm_params)
-        if read is None:
+        query_image: Final = _s3_query_image_source(vector_store_search_optional_params)
+        if query_image is None:
             return vector_store_search_optional_params
+        read: Final = self._s3_image_read(query_image, litellm_params)
         return {
             **vector_store_search_optional_params,
             "query_image": _s3_query_image(read, get(read.url, read.headers)),
@@ -414,11 +420,10 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         headers: Mapping[str, object],
         get: Callable[[str, Mapping[str, object]], Awaitable[httpx.Response]],
     ) -> VectorStoreSearchOptionalRequestParams:
-        read: Final = await run_off_loop_if_aws(
-            self, self._s3_image_read, vector_store_search_optional_params, litellm_params
-        )
-        if read is None:
+        query_image: Final = _s3_query_image_source(vector_store_search_optional_params)
+        if query_image is None:
             return vector_store_search_optional_params
+        read: Final = await run_off_loop_if_aws(self, self._s3_image_read, query_image, litellm_params)
         return {
             **vector_store_search_optional_params,
             "query_image": _s3_query_image(read, await get(read.url, read.headers)),

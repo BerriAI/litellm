@@ -65,7 +65,7 @@ class VectorStoreInfoRequest(LiteLLMBaseModel):
 VectorStoreSearchImageMediaType: TypeAlias = Literal["image/jpeg", "image/png", "image/gif", "image/webp"]
 
 
-class VectorStoreSearchQueryImageBase64(TypedDict):
+class VectorStoreSearchQueryImage(TypedDict):
     """Base64 image to search a multimodal vector store with, in place of a text query"""
 
     type: ReadOnly[Literal["base64"]]
@@ -80,8 +80,8 @@ class VectorStoreSearchQueryImageURL(TypedDict):
     url: ReadOnly[str]
 
 
-VectorStoreSearchQueryImage: TypeAlias = Annotated[
-    VectorStoreSearchQueryImageBase64 | VectorStoreSearchQueryImageURL, Field(discriminator="type")
+VectorStoreSearchQueryImageInput: TypeAlias = Annotated[
+    VectorStoreSearchQueryImage | VectorStoreSearchQueryImageURL, Field(discriminator="type")
 ]
 
 
@@ -135,7 +135,7 @@ class VectorStoreSearchOptionalRequestParams(TypedDict, total=False):
     max_num_results: int | None
     ranking_options: dict | None
     rewrite_query: bool | None
-    query_image: ReadOnly[VectorStoreSearchQueryImage | None]
+    query_image: ReadOnly[VectorStoreSearchQueryImageInput | None]
 
 
 class VectorStoreSearchRequest(VectorStoreSearchOptionalRequestParams, total=False):

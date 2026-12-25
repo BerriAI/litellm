@@ -80,7 +80,7 @@ _S3_SCHEME: Final = "s3://"
 _S3_MEDIA_PART_TYPES: Final = frozenset(
     {"image_url", "file", "input_image", "input_file", "computer_screenshot", "image", "document"}
 )
-_MEDIA_PART_KEYS: Final = frozenset({"file_data", "fileData", "query_image"})
+_GEMINI_MEDIA_PART_KEYS: Final = frozenset({"file_data", "fileData"})
 _MEDIA_URI_KEYS: Final = frozenset({"url", "image_url", "file_id", "file_url", "file_data", "file_uri", "fileUri"})
 _ENCODED_FILE_ID_PREFIXES: Final = ("file-", "batch_")
 _EMBEDDED_S3_URI: Final = re.compile(r"s3://[^;]*")
@@ -136,7 +136,7 @@ class _BodyNode:
 
 def _is_media_part(fields: Mapping[str, object], key: str | None) -> bool:
     part_type: Final = fields.get("type")
-    return (isinstance(part_type, str) and part_type in _S3_MEDIA_PART_TYPES) or key in _MEDIA_PART_KEYS
+    return (isinstance(part_type, str) and part_type in _S3_MEDIA_PART_TYPES) or key in _GEMINI_MEDIA_PART_KEYS
 
 
 def _child_nodes(node: _BodyNode) -> Iterator[_BodyNode]:
@@ -263,6 +263,17 @@ def s3_media_uris(
         map(partial(_media_uri_candidates, trusted_file_ids), _body_nodes(request_body))
     )
     return tuple(dict.fromkeys(filter(is_s3_uri, chain(media_uris, _mapped_provider_file_ids(request_body)))))
+
+
+def _query_image_url(query_image: object) -> str | None:
+    url: Final = (as_str_mapping(query_image) or {}).get("url")
+    return url if isinstance(url, str) and is_s3_uri(url) else None
+
+
+def search_query_image_uris(request_body: Mapping[str, object]) -> tuple[str, ...]:
+    extra_body: Final = as_str_mapping(request_body.get("extra_body")) or {}
+    urls: Final = map(_query_image_url, (request_body.get("query_image"), extra_body.get("query_image")))
+    return tuple(dict.fromkeys(filter(None, urls)))
 
 
 def is_managed_s3_uri(uri: str) -> bool:

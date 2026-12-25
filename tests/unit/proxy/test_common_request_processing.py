@@ -1250,6 +1250,21 @@ class TestProxyBaseLLMRequestProcessing:
         assert refused.value.detail.count(_S3_OBJECT) == 1
 
     @pytest.mark.asyncio
+    async def test_a_query_image_field_a_chat_request_never_reads_is_not_refused(self) -> None:
+        response: Final = await _send_s3_media(
+            "acompletion",
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "metadata": {"query_image": {"type": "url", "url": "s3://other-bucket/cat.png"}},
+            },
+            LitellmUserRoles.INTERNAL_USER,
+            {},
+        )
+
+        assert "a cat" in str(response)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("path", "route_type", "has_router", "priority_header", "body_priority", "expected_priority"),
         [

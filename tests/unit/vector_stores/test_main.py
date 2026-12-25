@@ -248,6 +248,18 @@ def test_search_sends_line_wrapped_query_image_data_to_bedrock_as_sent(line_brea
     assert posted["retrievalQuery"]["image"]["inlineContent"] == data
 
 
+def test_search_takes_a_query_image_built_with_the_released_type():
+    from litellm.types.vector_stores import VectorStoreSearchQueryImage
+
+    client: Final = _search_with_recorded_post(
+        custom_llm_provider="bedrock",
+        query_image=VectorStoreSearchQueryImage(type="base64", media_type="image/jpeg", data="/9j/4AAQSkZJRg=="),
+    )
+
+    posted: Final = json.loads(client.post.call_args.kwargs["data"])
+    assert posted["retrievalQuery"]["image"] == {"format": "jpeg", "inlineContent": "/9j/4AAQSkZJRg=="}
+
+
 def test_search_by_a_query_image_sent_in_extra_body_sends_a_bedrock_image_retrieval_query():
     client: Final = _search_with_recorded_post(custom_llm_provider="bedrock", extra_body={"query_image": QUERY_IMAGE})
 

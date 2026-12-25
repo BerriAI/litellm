@@ -13,6 +13,7 @@ from litellm.litellm_core_utils.cloud_storage_security import (
     media_file_ids,
     names_an_unlisted_s3_bucket,
     s3_media_uris,
+    search_query_image_uris,
 )
 
 
@@ -202,11 +203,6 @@ def _gemini_turn(*parts: object) -> dict[str, object]:
         pytest.param(
             _user_turn(1, 2.5, True, None, {"type": "image_url", "image_url": {"url": _MANAGED_UPLOAD}}),
             id="numbers-before-the-media-part",
-        ),
-        pytest.param({"query_image": {"type": "url", "url": _MANAGED_UPLOAD}}, id="vector-store-query-image"),
-        pytest.param(
-            {"extra_body": {"query_image": {"type": "url", "url": _MANAGED_UPLOAD}}},
-            id="vector-store-query-image-in-extra-body",
         ),
     ),
 )
@@ -462,3 +458,31 @@ def test_s3_media_uris_names_each_s3_object_once_in_the_order_it_first_appears()
 )
 def test_names_an_unlisted_s3_bucket_checks_the_bucket_of_every_decoding(uri: str, names_an_unlisted_bucket: bool):
     assert names_an_unlisted_s3_bucket(uri, frozenset({"listed-bucket"}).__contains__) is names_an_unlisted_bucket
+
+
+@pytest.mark.parametrize(
+    ("request_body", "uris"),
+    [
+        pytest.param({"query_image": {"type": "url", "url": _MANAGED_UPLOAD}}, (_MANAGED_UPLOAD,), id="top-level"),
+        pytest.param(
+            {"query": "", "extra_body": {"query_image": {"type": "url", "url": _MANAGED_UPLOAD}}},
+            (_MANAGED_UPLOAD,),
+            id="extra-body",
+        ),
+        pytest.param(
+            {"metadata": {"query_image": {"type": "url", "url": _MANAGED_UPLOAD}}}, (), id="nested-in-metadata"
+        ),
+        pytest.param(
+            {"retrieval_config": {"query_image": {"type": "url", "url": _MANAGED_UPLOAD}}},
+            (),
+            id="nested-in-a-rag-retrieval-config",
+        ),
+        pytest.param(
+            {"query_image": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}, (), id="base64"
+        ),
+    ],
+)
+def test_search_query_image_uris_names_only_the_s3_images_a_vector_store_search_reads(
+    request_body: dict[str, object], uris: tuple[str, ...]
+):
+    assert search_query_image_uris(request_body) == uris

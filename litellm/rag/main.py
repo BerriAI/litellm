@@ -39,6 +39,7 @@ from litellm.types.rag import (
 from litellm.types.utils import ModelResponse
 from litellm.types.vector_stores import VectorStoreSearchResponse
 from litellm.utils import client
+from litellm.vector_stores.search_query import SEARCH_QUERY_PARAMS
 
 if TYPE_CHECKING:
     from litellm import Router
@@ -77,7 +78,7 @@ _FORWARDABLE_RETRIEVAL_CONFIG_KEYS: Final = frozenset(
 )
 
 _SEARCH_ARGS_SET_BY_PIPELINE: Final = frozenset(
-    {"vector_store_id", "query", "max_num_results", "custom_llm_provider", "router"}
+    {"vector_store_id", "max_num_results", "custom_llm_provider", "router", *SEARCH_QUERY_PARAMS}
 )
 
 
