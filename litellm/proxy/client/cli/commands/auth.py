@@ -21,6 +21,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict, assert_never
 from litellm.litellm_core_utils.cli_keyring import (
     DISABLE_KEYRING_ENV_VAR,
     SYSTEM_KEYRING,
+    BoundedReadVault,
     KeyringDisabled,
     KeyringDiscardsWrites,
     KeyringNotInstalled,
@@ -297,9 +298,9 @@ def _credentials_to_revoke(vault: SecretVault) -> tuple[Mapping[str, object], ..
     return (current,) if left is None else (left, current)
 
 
-def save_token(record: CliTokenData, *, vault: SecretVault = SYSTEM_KEYRING) -> SecretSave:
+def save_token(record: CliTokenData, *, vault: SecretVault = SYSTEM_KEYRING, renewal: bool = False) -> SecretSave:
     """Store a credential the PKCE layer produced, secret in the vault and the rest on disk"""
-    return save_cli_token(CliTokenRecord(**record), vault=vault)
+    return save_cli_token(CliTokenRecord(**record), vault=vault, renewal=renewal)
 
 
 def _renewal_saver(vault: SecretVault, http: Http) -> Callable[[CliTokenData], None]:
@@ -309,11 +310,14 @@ def _renewal_saver(vault: SecretVault, http: Http) -> Callable[[CliTokenData], N
     machine out on the next command; the user hears about it rather than guessing. The save
     can take the keychain entry of a login an earlier logout could not end, which leaves no
     other record of that login's refresh token, so it is revoked the way a login revokes it.
+    The proxy has already spent the old refresh token by now, so the save asks the keychain
+    with a bounded wait and keeps the rotation in the token file when it stops answering.
     """
 
     def save(record: CliTokenData) -> None:
-        left: Final = _login_left_in_keychain(vault)
-        outcome: Final = save_token(record, vault=vault)
+        bounded: Final = BoundedReadVault(vault)
+        left: Final = _login_left_in_keychain(bounded)
+        outcome: Final = save_token(record, vault=bounded, renewal=True)
         if isinstance(outcome, (CredentialNotSaved, CredentialNotRecorded)):
             _warn(storage_notice(outcome))
         if left is not None:

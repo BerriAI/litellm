@@ -17,6 +17,9 @@ throwaway value, because a keychain can answer neither way and block forever.
 
 import os
 import threading
+from collections.abc import Callable
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Final, Protocol, TypeAlias
@@ -226,6 +229,55 @@ class KeyringVault:
         except Exception:  # noqa: BLE001  # report the failure as a value so `lite logout` can warn
             return SecretStranded()
         return SecretErased()
+
+
+def _read_within(read: Callable[[], SecretRead], timeout_seconds: float) -> SecretRead | None:
+    answer: Final[Future[SecretRead]] = Future()
+
+    def ask() -> None:
+        try:
+            answer.set_result(read())
+        except BaseException as error:  # noqa: BLE001  # handed to the waiting caller, which raises it there
+            answer.set_exception(error)
+
+    threading.Thread(target=ask, daemon=True, name="litellm-cli-keyring-read").start()
+    try:
+        return answer.result(timeout=timeout_seconds)
+    except FutureTimeout:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class BoundedReadVault:
+    """A vault whose reads give up after a bounded wait, for the save that follows a spent refresh token.
+
+    A renewal has already rotated the refresh token by the time it saves the new one, and
+    `lite auth print-token` runs as a helper that Claude Code and Codex kill on their own timeout,
+    so a keychain that stops answering a read there would take the only refresh token the proxy
+    still accepts down with the helper. A read that runs out of time counts as a keychain that
+    stopped answering, the same as a pre-flight that times out, so nothing else is asked of it and
+    the save keeps the secret in the token file. Reads before the refresh keep waiting, because a
+    keychain that asks the user to unlock it answers those late and nothing has been spent yet.
+    """
+
+    vault: SecretVault
+    timeout_seconds: float = _PREFLIGHT_TIMEOUT_SECONDS
+    stopped_answering: threading.Event = field(default_factory=threading.Event, compare=False, repr=False)
+
+    def read(self) -> SecretRead:
+        if self.stopped_answering.is_set():
+            return KeyringUnreachable()
+        answer: Final = _read_within(self.vault.read, self.timeout_seconds)
+        if answer is None:
+            self.stopped_answering.set()
+            return KeyringUnreachable()
+        return answer
+
+    def write(self, blob: str) -> SecretWrite:
+        return KeyringUnreachable() if self.stopped_answering.is_set() else self.vault.write(blob)
+
+    def erase(self) -> SecretErase:
+        return KeyringUnreachable() if self.stopped_answering.is_set() else self.vault.erase()
 
 
 SYSTEM_KEYRING: Final[SecretVault] = KeyringVault()

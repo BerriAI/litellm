@@ -199,15 +199,16 @@ def _load_cli_token(vault: SecretVault) -> CliTokenRecord | None:
     return _resolve_secret(record, vault)
 
 
-def save_cli_token(record: CliTokenRecord, *, vault: SecretVault = SYSTEM_KEYRING) -> SecretSave:
+def save_cli_token(record: CliTokenRecord, *, vault: SecretVault = SYSTEM_KEYRING, renewal: bool = False) -> SecretSave:
+    """`renewal` marks a record that continues the stored login rather than replacing it with another"""
     try:
         with cli_token_lock():
-            return _save_cli_token(record, vault)
+            return _save_cli_token(record, vault, renewal)
     except (OSError, Timeout) as error:
         return CredentialNotSaved(str(error))
 
 
-def _save_cli_token(record: CliTokenRecord, vault: SecretVault) -> SecretSave:
+def _save_cli_token(record: CliTokenRecord, vault: SecretVault, renewal: bool) -> SecretSave:
     """Store a freshly minted credential. Reports where its secret material ended up, and why.
 
     The token file is what makes a keychain-backed credential findable again, and it is also the
@@ -218,6 +219,11 @@ def _save_cli_token(record: CliTokenRecord, vault: SecretVault) -> SecretSave:
     Staging can still succeed and the replacement fail afterwards. That is the one case where the
     keychain has already taken the new secret, and it reports itself as such rather than claiming
     the previous login survived.
+
+    A renewal the keychain would not take leaves this same login one rotation back in the keychain,
+    which the next read moves the file's newer secret over. It gets no note, because the note's
+    login is revoked later, and the proxy ends a refresh token's whole rotation chain, the secret
+    this renewal just kept in the file included.
     """
     replaced: Final = _read_token_file()
     stamped: Final = _stamped_past_every_stored_login(record, vault)
@@ -229,7 +235,7 @@ def _save_cli_token(record: CliTokenRecord, vault: SecretVault) -> SecretSave:
         return outcome if _commit_token_file(staged) else CredentialNotRecorded()
     discard_staged_json(staged)
     kept: Final = _keep_the_secret_in_the_file(stamped, outcome)
-    if not isinstance(kept, CredentialNotSaved):
+    if not renewal and not isinstance(kept, CredentialNotSaved):
         _note_the_login_left_in_the_keychain(replaced)
     return kept
 

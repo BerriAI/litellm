@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.cli_keyring import (
     KEYRING_ACCOUNT,
     KEYRING_PREFLIGHT_ACCOUNT,
     KEYRING_SERVICE,
+    BoundedReadVault,
     KeyringDisabled,
     KeyringDiscardsWrites,
     KeyringNotInstalled,
@@ -1421,6 +1422,57 @@ class TestKeyringVault:
         install_fake_keyring(_FakeKeyringModule(get_error=RuntimeError("locked")))
 
         assert KeyringVault().erase() == KeyringUnreachable()
+
+
+class _SilentReadsVault(FakeSecretVault):
+    """A keychain whose reads never answer until `released` is set, the way a paused daemon behaves"""
+
+    def __init__(self, blob: str | None = None) -> None:
+        super().__init__(blob)
+        self.released: Final = threading.Event()
+
+    def read(self):
+        self.released.wait(30)
+        return super().read()
+
+
+class TestBoundedReadVault:
+    """The renewal's save runs after the proxy spent the old refresh token, so it must not wait on a
+    keychain that went silent, and must not report a keychain that answered as one that did not."""
+
+    def test_a_silent_keychain_is_asked_nothing_more_after_one_timed_out_read(self):
+        silent: Final = _SilentReadsVault("blob-1")
+        vault: Final = BoundedReadVault(silent, timeout_seconds=0.05)
+        try:
+            assert _answered_within(5, vault.read) == KeyringUnreachable()
+            reads_before: Final = silent.reads
+
+            assert _answered_within(5, vault.read) == KeyringUnreachable()
+            assert _answered_within(5, lambda: vault.write("blob-2")) == KeyringUnreachable()
+            assert _answered_within(5, vault.erase) == KeyringUnreachable()
+            assert (silent.reads, silent.writes, silent.erases) == (reads_before, [], 0)
+        finally:
+            silent.released.set()
+
+    def test_a_keychain_that_answers_in_time_is_passed_through(self):
+        inner: Final = FakeSecretVault("blob-1")
+        vault: Final = BoundedReadVault(inner, timeout_seconds=5)
+
+        assert vault.read() == SecretFound("blob-1")
+        assert vault.write("blob-2") == SecretStored()
+        assert inner.blob == "blob-2"
+        assert vault.erase() == SecretErased()
+        assert vault.read() == SecretMissing()
+
+    def test_an_error_the_keychain_raises_reaches_the_caller_unchanged(self):
+        class _RaisingVault(FakeSecretVault):
+            def read(self):
+                raise RuntimeError("backend crashed")
+
+        started: Final = time.monotonic()
+        with pytest.raises(RuntimeError, match="backend crashed"):
+            BoundedReadVault(_RaisingVault(), timeout_seconds=5).read()
+        assert time.monotonic() - started < 4
 
 
 class TestIsCliTokenFreshWithExpiresAt:
