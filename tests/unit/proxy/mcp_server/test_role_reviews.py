@@ -70,9 +70,10 @@ async def _refusal(
     *,
     approving: bool = True,
     seen: str | None = SEEN,
+    database: object = DATABASE,
 ) -> tuple[int, str] | None:
     try:
-        await check_role_decides(DATABASE, submitted, caller, approving=approving, seen_updated_at=seen)
+        await check_role_decides(database, submitted, caller, approving=approving, seen_updated_at=seen)
     except HTTPException as refused:
         return refused.status_code, refused.detail["error"]
     return None
@@ -213,7 +214,7 @@ async def test_a_saved_server_with_an_empty_id_does_not_stop_an_approval() -> No
 
     database: Final = SimpleNamespace(writer_db=SimpleNamespace(query_raw=query_raw))
 
-    await check_role_decides(database, _submitted(), _holder(READ, DECIDE), approving=True, seen_updated_at=SEEN)
+    assert await _refusal(_submitted(), _holder(READ, DECIDE), database=database) is None
 
 
 def test_a_role_takes_nothing_from_what_a_view_only_admin_is_shown() -> None:
