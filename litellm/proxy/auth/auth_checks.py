@@ -1353,6 +1353,9 @@ async def _team_model_scope(
     team_object: LiteLLM_TeamTable,
     valid_token: UserAPIKeyAuth | None,
     llm_router: Router | None,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
 ) -> tuple[str, ...]:
     """The team model check; the team's list as a routing scope, or none when the key's access groups admit the
     model the team's list does not."""
@@ -1376,7 +1379,7 @@ async def _team_model_scope(
         ):
             raise
         return ()
-    return team_list_scope(team_object)
+    return await team_list_scope(team_object, prisma_client, user_api_key_cache, proxy_logging_obj)
 
 
 async def common_checks(
@@ -1541,7 +1544,11 @@ async def common_checks(
     # 2. If team can call model (or key's access_group_ids grant it)
     with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):
         team_scope: Final = (
-            await _team_model_scope(_model, team_object, valid_token, llm_router) if _model and team_object else ()
+            await _team_model_scope(
+                _model, team_object, valid_token, llm_router, prisma_client, user_api_key_cache, proxy_logging_obj
+            )
+            if _model and team_object
+            else ()
         )
 
     # 2.2. If team member has per-member model scope, enforce it
@@ -5640,7 +5647,8 @@ async def _agent_caller_model_scopes(
             proxy_logging_obj=proxy_logging_obj,
             key_model_aliases=caller_key_model_aliases,
         )
-        return (team_list_scope(caller_team), member_scope)
+        team_scope: Final = await team_list_scope(caller_team, prisma_client, user_api_key_cache, proxy_logging_obj)
+        return (team_scope, member_scope)
     caller_user: Final = await load_user(valid_token)
     if caller_user is None:
         return ()
@@ -5653,10 +5661,27 @@ async def _agent_caller_model_scopes(
     return (user_models(caller_user),)
 
 
-def team_list_scope(team_object: LiteLLM_TeamTable) -> tuple[str, ...]:
-    """The team's ``models`` as a routing scope. A team with access groups may reach a model through them instead,
-    which its list does not show, so it adds none."""
-    return () if team_object.access_group_ids else tuple(team_object.models)
+async def team_list_scope(
+    team_object: LiteLLM_TeamTable,
+    prisma_client: PrismaClient | None,
+    user_api_key_cache: UserApiKeyCache,
+    proxy_logging_obj: ProxyLogging,
+) -> tuple[str, ...]:
+    """The team's ``models`` as a routing scope, with the models its access groups grant, which it reaches through
+    them too. The groups are read only for a list that can narrow."""
+    models: Final = tuple(team_object.models)
+    if not team_object.access_group_ids or not models or any(model in _EVERY_MODEL for model in models):
+        return models
+    granted: Final = await get_models_from_access_groups(
+        access_group_ids=team_object.access_group_ids,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    return (*models, *granted)
+
+
+_EVERY_MODEL: Final = frozenset({"*", SpecialModelNames.all_proxy_models.value})
 
 
 def _model_in_team_aliases(model: str, team_model_aliases: dict[str, str] | None = None) -> bool:
