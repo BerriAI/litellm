@@ -661,6 +661,7 @@ async fn build_provider(
             {
                 return Ok(loader.ambient().await);
             }
+            let named_environment_keys = environment_keys && session_name.is_some();
             let sdk_config = loader.sts_config(&resolved, sts_region).await;
             if let (Some(irsa_role), Some(token_file), None, None) = (
                 &web_identity_role,
@@ -690,7 +691,8 @@ async fn build_provider(
             };
             Ok(SharedCredentialsProvider::new(AssumedRole {
                 provider: builder.configure(&sdk_config).build().await,
-                fallback: (web_identity_role.is_none() && !attributed).then_some(running_as),
+                fallback: (web_identity_role.is_none() && !attributed && !named_environment_keys)
+                    .then_some(running_as),
             }))
         }
         AwsAuthFlow::WebIdentity {
@@ -2689,23 +2691,15 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::role_allows_itself(false, vec![], "role-access", &["AssumeRole"])]
-    #[case::role_denies_itself(
-        true,
-        vec![Some("arn:aws:sts::123456789012:assumed-role/target/i-1")],
-        "ambient-access",
-        &["AssumeRole", "GetCallerIdentity"]
-    )]
+    #[case::role_allows_itself(false, Ok("role-access"))]
+    #[case::role_denies_itself(true, Err(()))]
     #[tokio::test]
-    async fn environment_keys_assume_the_role_before_signing_as_it(
+    async fn environment_keys_with_a_session_name_assume_the_role_or_fail(
         #[case] deny_assume_role: bool,
-        #[case] caller_arns: Vec<Option<&'static str>>,
-        #[case] signing_key: &str,
-        #[case] actions: &[&str],
+        #[case] expected: Result<&str, ()>,
     ) {
         let sts = Sts {
             deny_assume_role,
-            caller_arns: Arc::new(std::sync::Mutex::new(caller_arns)),
             ..Sts::default()
         };
         let environment = lookup(TEMPORARY_ENVIRONMENT_CREDENTIALS);
@@ -2715,25 +2709,27 @@ mod tests {
             ..AwsParams::default()
         };
 
-        let credentials = AwsCredentialSource::from_params(&params, &environment)
+        let result = AwsCredentialSource::from_params(&params, &environment)
             .resolve(
                 &sts_service(&sts, None),
                 "us-east-1",
                 BEDROCK_SERVICE,
                 &environment,
             )
-            .await
-            .unwrap();
+            .await;
 
-        assert_eq!(credentials.access_key_id(), signing_key);
-        let sent = sts.sent();
         assert_eq!(
-            sent.iter().map(StsRequest::action).collect::<Vec<_>>(),
-            actions
+            result
+                .as_ref()
+                .map(|credentials| credentials.access_key_id())
+                .map_err(|_| ()),
+            expected
         );
-        assert_eq!(sent[0].form["RoleSessionName"], "audit-check");
+        let [request] = sts.sent().try_into().unwrap();
+        assert_eq!(request.action(), "AssumeRole");
+        assert_eq!(request.form["RoleSessionName"], "audit-check");
         assert!(
-            sent[0]
+            request
                 .authorization
                 .as_deref()
                 .unwrap()
