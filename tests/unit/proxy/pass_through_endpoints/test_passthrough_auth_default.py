@@ -706,55 +706,64 @@ async def test_an_entry_at_a_builtin_path_never_skips_the_builtin_common_checks(
         await run_checks()
 
 
-_PROTECTED_UPSTREAM: Final = "http://127.0.0.1:9/protected"
-_OPEN_UPSTREAM: Final = "http://127.0.0.1:9/open"
+_PARENT_UPSTREAM: Final = "http://127.0.0.1:9/parent"
+_CHILD_UPSTREAM: Final = "http://127.0.0.1:9/child"
 _PROTECTED_PARENT: Final = {
-    "id": "nested-protected",
+    "id": "nested-parent",
     "path": "/nested",
-    "target": _PROTECTED_UPSTREAM,
+    "target": _PARENT_UPSTREAM,
     "include_subpath": True,
     "auth": True,
 }
 _PARENT_WITHOUT_AUTH: Final = {
-    "id": "nested-protected",
+    "id": "nested-parent",
     "path": "/nested",
-    "target": _PROTECTED_UPSTREAM,
+    "target": _PARENT_UPSTREAM,
     "include_subpath": True,
 }
-_OPEN_CHILD: Final = {"id": "nested-open", "path": "/nested/inner", "target": _OPEN_UPSTREAM, "auth": False}
+_OPEN_PARENT: Final = {
+    "id": "nested-parent",
+    "path": "/nested",
+    "target": _PARENT_UPSTREAM,
+    "include_subpath": True,
+    "auth": False,
+}
+_OPEN_CHILD: Final = {"id": "nested-child", "path": "/nested/inner", "target": _CHILD_UPSTREAM, "auth": False}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("entries", "status", "open_target_called"),
+    ("entries", "status", "served_by"),
     [
-        ([_PROTECTED_PARENT, _OPEN_CHILD], 401, False),
-        ([_PARENT_WITHOUT_AUTH, _OPEN_CHILD], 401, False),
-        ([_OPEN_CHILD, _PROTECTED_PARENT], 200, True),
-        ([_OPEN_CHILD, _PARENT_WITHOUT_AUTH], 200, True),
+        ([_PROTECTED_PARENT, _OPEN_CHILD], 401, None),
+        ([_PARENT_WITHOUT_AUTH, _OPEN_CHILD], 401, None),
+        ([_OPEN_PARENT, _OPEN_CHILD], 200, "parent"),
+        ([_OPEN_CHILD, _PROTECTED_PARENT], 200, "child"),
+        ([_OPEN_CHILD, _PARENT_WITHOUT_AUTH], 200, "child"),
     ],
     ids=[
         "auth-true-parent-first",
         "parent-without-auth-first",
+        "open-parent-first",
         "open-child-before-auth-true-parent",
         "open-child-before-parent-without-auth",
     ],
 )
-async def test_an_open_entry_never_opens_the_protected_entry_that_forwards_its_path(
+async def test_a_keyless_call_under_a_broader_entry_follows_the_entry_that_forwards_it(
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,
     respx_mock: respx.MockRouter,
     entries: list[dict[str, object]],
     status: int,
-    open_target_called: bool,
+    served_by: str | None,
 ) -> None:
     app: Final = FastAPI(exception_handlers={ProxyException: openai_exception_handler})
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", _MASTER_KEY_STUB)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"pass_through_endpoints": entries})
     for entry in entries:
         await _register_pass_through_endpoint(endpoint=entry, app=app, premium_user=False, visited_endpoints=set())
-    protected: Final = respx_mock.route(url__startswith=_PROTECTED_UPSTREAM).respond(json={"from": "protected"})
-    open_target: Final = respx_mock.get(_OPEN_UPSTREAM).respond(json={"from": "open"})
+    parent: Final = respx_mock.route(url__startswith=_PARENT_UPSTREAM).respond(json={"from": "parent"})
+    child: Final = respx_mock.get(_CHILD_UPSTREAM).respond(json={"from": "child"})
 
     try:
         with TestClient(app) as client:
@@ -764,8 +773,8 @@ async def test_an_open_entry_never_opens_the_protected_entry_that_forwards_its_p
             InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id=str(entry["id"]))
 
     assert response.status_code == status, response.text
-    assert not protected.called
-    assert open_target.called is open_target_called
+    assert parent.called is (served_by == "parent")
+    assert child.called is (served_by == "child")
 
 
 @pytest.mark.asyncio
