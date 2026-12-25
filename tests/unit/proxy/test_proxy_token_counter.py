@@ -5158,7 +5158,7 @@ async def _route_count(route: str, conversation: tuple[dict[str, object], ...], 
             id="azure-utils-6-tool-calls",
         ),
         pytest.param(
-            _AZURE_GROK_4_1_NON_REASONING, "responses", _responses_tool_round_trips(6), True, 449, 80,
+            _AZURE_GROK_4_1_NON_REASONING, "responses", _responses_tool_round_trips(6), True, 449, 100,
             id="azure-responses-6-tool-calls",
         ),
     ],
