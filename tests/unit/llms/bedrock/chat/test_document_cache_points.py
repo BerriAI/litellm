@@ -300,27 +300,42 @@ def test_a_model_outside_claude_keeps_its_cache_point_where_the_client_put_it(
     assert _block_kinds(body) == [["text", "document", "cachePoint"]]
 
 
-@pytest.mark.parametrize(
-    "model",
-    [
-        pytest.param("bedrock/converse/us-east-1/us.anthropic.claude-sonnet-4-6", id="region_path_converse"),
-        pytest.param("bedrock/us-east-1/global.anthropic.claude-sonnet-4-6", id="region_path_global"),
-    ],
-)
-def test_a_claude_deployment_named_with_a_region_path_moves_a_refused_cache_point(
-    model: str, respx_mock: respx.MockRouter, local_model_cost_map: None
-) -> None:
+_REGION_PATH_CLAUDE_MODELS: Final = [
+    pytest.param("bedrock/converse/us-east-1/us.anthropic.claude-sonnet-4-6", id="region_path_converse"),
+    pytest.param("bedrock/us-east-1/global.anthropic.claude-sonnet-4-6", id="region_path_global"),
+]
+
+
+def _region_path_body(respx_mock: respx.MockRouter, model: str) -> RequestObject:
     converse: Final = r"https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.+/converse"
     route: Final = respx_mock.post(url__regex=converse).mock(return_value=httpx.Response(200, json=_REPLY))
-
     litellm.completion(
         model=model,
         messages=[{"role": "user", "content": [_QUESTION, _file("text/plain")]}],
         client=HTTPHandler(),
         **_CREDENTIALS,
     )
+    return _REQUEST.validate_json(route.calls[0].request.content)
 
-    assert _block_kinds(_REQUEST.validate_json(route.calls[0].request.content)) == [["text", "document"]]
+
+@pytest.mark.parametrize("model", _REGION_PATH_CLAUDE_MODELS)
+def test_a_claude_deployment_named_with_a_region_path_moves_a_refused_cache_point(
+    model: str, respx_mock: respx.MockRouter, local_model_cost_map: None
+) -> None:
+    body: Final = _region_path_body(respx_mock, model)
+
+    assert _block_kinds(body) == [["text", "document"]]
+
+
+@pytest.mark.parametrize("model", _REGION_PATH_CLAUDE_MODELS)
+def test_a_flag_on_the_base_model_row_decides_for_a_region_path_claude_id(
+    model: str, respx_mock: respx.MockRouter, local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(litellm.model_cost[get_bedrock_base_model(_CLAUDE)], _FLAG, True)
+
+    body: Final = _region_path_body(respx_mock, model)
+
+    assert _block_kinds(body) == [["text", "document", "cachePoint"]]
 
 
 _ONE_PIXEL_PNG: Final = (
@@ -406,6 +421,28 @@ def test_a_profile_arn_that_sets_the_flag_logs_no_warning(
         _routed_body(respx_mock, arn, {_FLAG: True})
 
     assert not [message for message in map(logging.LogRecord.getMessage, caplog.records) if _FLAG in message]
+
+
+def test_a_profile_arn_with_a_misspelled_flag_still_warns_how_to_fix_a_refused_cache_point(
+    respx_mock: respx.MockRouter, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    arn: Final = "arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/misspelled-profile"
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        _routed_body(respx_mock, arn, {_FLAG: "flase"})
+
+    warnings: Final = [message for message in map(logging.LogRecord.getMessage, caplog.records) if _FLAG in message]
+    assert [message for message in warnings if arn in message]
+
+
+def test_a_moved_cache_point_is_logged_as_a_warning(
+    respx_mock: respx.MockRouter, local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        _completion_body(respx_mock, [{"role": "user", "content": [_file("text/plain"), _QUESTION]}])
+
+    warnings: Final = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert [message for message in warnings if _CLAUDE in message and "cachePoint" in message]
 
 
 def test_a_nested_cost_map_flag_on_a_nova_row_decides(

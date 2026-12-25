@@ -6,6 +6,7 @@ from functools import lru_cache, reduce
 from typing import Final
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import lax_bool
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG,
     bedrock_converse_supports_cache_point_after_non_pdf_document,
@@ -44,7 +45,7 @@ def place_document_cache_points(
     if bedrock_converse_supports_cache_point_after_non_pdf_document(model, model_info):
         _warn_when_the_model_is_unidentified(model, model_info)
         return tuple(messages)
-    verbose_logger.debug(
+    verbose_logger.warning(
         "Bedrock refuses a cachePoint right after a non-PDF document on %s, so litellm moved it to a message end "
         "or dropped it",
         model,
@@ -59,7 +60,9 @@ def place_document_cache_points(
 
 
 def _warn_when_the_model_is_unidentified(model: str, model_info: Mapping[str, object] | None) -> None:
-    declared: Final = model_info is not None and BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG in model_info
+    declared: Final = (
+        model_info is not None and lax_bool(model_info.get(BEDROCK_NON_PDF_DOCUMENT_CACHE_POINT_FLAG)) is not None
+    )
     if declared or not bedrock_converse_target_unidentified(model, None):
         return
     _warn_once(model)

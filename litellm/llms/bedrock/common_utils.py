@@ -1562,7 +1562,8 @@ def bedrock_converse_supports_cache_point_after_non_pdf_document(
     )
     if deployment is not None:
         return deployment
-    keys: Final = (*_bedrock_price_map_keys(model), get_bedrock_base_model(model))
+    price_map_keys: Final = _bedrock_price_map_keys(model)
+    keys: Final = (*price_map_keys, *map(get_bedrock_base_model, price_map_keys))
     rows: Final = (_model_cost_row_as_read(key) for key in keys)
     mapped: Final = next(
         (
