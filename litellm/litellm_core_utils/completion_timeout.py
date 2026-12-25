@@ -35,8 +35,7 @@ class CompletionTimeout:
     def _fallback_when_no_explicit_timeout(
         global_timeout: float | str | None,
         custom_llm_provider: str,
-        unset_read_timeout: float | None,
-    ) -> float | httpx.Timeout:
+    ) -> float:
         """
         Used when ``model_timeout`` and kwargs timeouts are all unset.
 
@@ -45,16 +44,13 @@ class CompletionTimeout:
         (including ``6000``) is honored. ``None`` falls back to
         :data:`~litellm.constants.DEFAULT_A2A_AGENT_TIMEOUT` for an A2A agent, the same
         default the native A2A route uses, and to
-        :data:`~litellm.constants.COMPLETION_HTTP_FALLBACK_SECONDS` for every other provider,
-        with its read limit raised to ``unset_read_timeout`` when the call needs longer.
+        :data:`~litellm.constants.COMPLETION_HTTP_FALLBACK_SECONDS` for every other provider.
         """
         if global_timeout is not None:
             return float(global_timeout)
         if custom_llm_provider == LlmProviders.A2A.value:
             return DEFAULT_A2A_AGENT_TIMEOUT
-        if unset_read_timeout is None or unset_read_timeout <= COMPLETION_HTTP_FALLBACK_SECONDS:
-            return COMPLETION_HTTP_FALLBACK_SECONDS
-        return httpx.Timeout(COMPLETION_HTTP_FALLBACK_SECONDS, read=unset_read_timeout)
+        return COMPLETION_HTTP_FALLBACK_SECONDS
 
     @staticmethod
     def _longer_limit(first: float | None, second: float | None) -> float | None:
@@ -143,7 +139,6 @@ class CompletionTimeout:
         supports_httpx_timeout: Callable[[str], bool],
         stream_kind: StreamKind,
         transport: bool = False,
-        unset_read_timeout: float | None = None,
     ) -> float | httpx.Timeout:
         """
         Request timeout resolution order (first non-None wins):
@@ -153,7 +148,7 @@ class CompletionTimeout:
         3. ``kwargs["request_timeout"]``
         4. ``global_timeout`` (the explicitly-configured ``litellm.request_timeout``),
            or, when nothing was configured, ``DEFAULT_A2A_AGENT_TIMEOUT`` for an A2A agent and 600
-           for every other provider, reading for up to ``unset_read_timeout`` when that is longer.
+           for every other provider.
 
         A stream then applies ``kwargs["stream_timeout"]`` per :meth:`for_stream`.
         Coerce :class:`httpx.Timeout` when the provider does not support it.
@@ -170,9 +165,7 @@ class CompletionTimeout:
             supports_httpx_timeout=supports_httpx_timeout,
             stream_kind=stream_kind,
         )
-        fallback: Final = partial(
-            CompletionTimeout._fallback_when_no_explicit_timeout, unset_read_timeout=unset_read_timeout
-        )
+        fallback: Final = CompletionTimeout._fallback_when_no_explicit_timeout
         timeout: Final = resolve_with(fallback=fallback(global_timeout, custom_llm_provider))
         any_provider_timeout: Final = resolve_with(fallback=fallback(global_timeout, ""))
         if not transport or timeout == any_provider_timeout:
@@ -193,7 +186,7 @@ class CompletionTimeout:
         kwargs: Mapping[str, object],
         custom_llm_provider: str,
         *,
-        fallback: float | httpx.Timeout,
+        fallback: float,
         supports_httpx_timeout: Callable[[str], bool],
         stream_kind: StreamKind,
     ) -> float | httpx.Timeout:
