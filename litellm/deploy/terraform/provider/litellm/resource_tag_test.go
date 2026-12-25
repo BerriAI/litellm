@@ -535,6 +535,20 @@ func TestResourceLiteLLMTag_LinkedBudgetPlan(t *testing.T) {
 			[]string{"rpm_limit", "model_max_budget"},
 		},
 		{
+			"a limit added after the tag's own budget_id is written into its config is planned",
+			map[string]interface{}{"name": "prod", "budget_id": "proxy-created", "tpm_limit": 50, "owns_budget": true},
+			map[string]interface{}{"name": "prod", "budget_id": "proxy-created", "tpm_limit": 50, "rpm_limit": 5, "max_budget": 5.0, "model_max_budget": perModel},
+			map[string]string{"budget_id": "proxy-created", "model_max_budget": perModel},
+			[]string{"rpm_limit", "max_budget", "model_max_budget"},
+		},
+		{
+			"a limit set while moving from the tag's own budget to a shared one is not planned",
+			map[string]interface{}{"name": "prod", "budget_id": "proxy-created", "tpm_limit": 50, "owns_budget": true},
+			map[string]interface{}{"name": "prod", "budget_id": "shared", "tpm_limit": 50, "rpm_limit": 5, "model_max_budget": perModel},
+			map[string]string{"budget_id": "shared", "model_max_budget": perModel},
+			[]string{"budget_id"},
+		},
+		{
 			"the first inline limit on a tag without a budget is planned",
 			map[string]interface{}{"name": "prod"},
 			map[string]interface{}{"name": "prod", "tpm_limit": 100},
@@ -588,5 +602,106 @@ func TestResourceLiteLLMTag_LinkedBudgetPlan(t *testing.T) {
 				t.Errorf("planned attributes = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func TestResourceLiteLLMTag_OwnsBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		state      map[string]interface{}
+		config     map[string]interface{}
+		rawConfig  map[string]string
+		proxyAfter string
+		want       bool
+	}{
+		{
+			"a budget the proxy creates on create is the tag's own",
+			nil,
+			map[string]interface{}{"name": "prod", "tpm_limit": 100},
+			map[string]string{},
+			"proxy-created", true,
+		},
+		{
+			"a budget linked on create is shared",
+			nil,
+			map[string]interface{}{"name": "prod", "budget_id": "shared", "tpm_limit": 100},
+			map[string]string{"budget_id": "shared"},
+			"shared", false,
+		},
+		{
+			"a budget the proxy creates for a tag's first limit on update is the tag's own",
+			map[string]interface{}{"name": "prod"},
+			map[string]interface{}{"name": "prod", "tpm_limit": 100},
+			map[string]string{},
+			"proxy-created", true,
+		},
+		{
+			"the tag's own budget stays its own once budget_id is written into the config",
+			map[string]interface{}{"name": "prod", "budget_id": "proxy-created", "tpm_limit": 50, "owns_budget": true},
+			map[string]interface{}{"name": "prod", "budget_id": "proxy-created", "tpm_limit": 50, "rpm_limit": 5},
+			map[string]string{"budget_id": "proxy-created"},
+			"proxy-created", true,
+		},
+		{
+			"moving from the tag's own budget to another one makes it shared",
+			map[string]interface{}{"name": "prod", "budget_id": "proxy-created", "tpm_limit": 50, "owns_budget": true},
+			map[string]interface{}{"name": "prod", "budget_id": "shared", "tpm_limit": 50},
+			map[string]string{"budget_id": "shared"},
+			"shared", false,
+		},
+		{
+			"a linked budget stays shared after budget_id is removed from the config",
+			map[string]interface{}{"name": "prod", "budget_id": "shared", "tpm_limit": 50},
+			map[string]interface{}{"name": "prod", "tpm_limit": 60},
+			map[string]string{},
+			"shared", false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				fmt.Fprintf(w, `{"prod":{"name":"prod","litellm_budget_table":{"budget_id":%q,"tpm_limit":100}}}`, tc.proxyAfter)
+			}))
+			defer srv.Close()
+
+			res := resourceLiteLLMTag()
+			var state *terraform.InstanceState
+			if tc.state != nil {
+				prior := schema.TestResourceDataRaw(t, res.Schema, tc.state)
+				prior.SetId("prod")
+				state = prior.State()
+				state.RawConfig = tagRawConfig(tc.rawConfig)
+			}
+			diff, err := res.Diff(context.Background(), state, terraform.NewResourceConfigRaw(tc.config), nil)
+			if err != nil {
+				t.Fatalf("diff failed: %v", err)
+			}
+			diff.RawConfig = tagRawConfig(tc.rawConfig)
+
+			applied, diags := res.Apply(context.Background(), state, diff, NewClient(srv.URL, "test-key", true))
+			if diags.HasError() {
+				t.Fatalf("apply failed: %+v", diags)
+			}
+			if got := applied.Attributes["owns_budget"] == "true"; got != tc.want {
+				t.Errorf("owns_budget = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResourceLiteLLMTagRead_BudgetReplacedOutsideTerraformIsNotOwned(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"prod":{"name":"prod","litellm_budget_table":{"budget_id":"other","tpm_limit":100}}}`))
+	}))
+	defer srv.Close()
+
+	d := schema.TestResourceDataRaw(t, resourceLiteLLMTag().Schema, map[string]interface{}{
+		"name": "prod", "budget_id": "proxy-created", "tpm_limit": 100, "owns_budget": true,
+	})
+	d.SetId("prod")
+	if err := resourceLiteLLMTagRead(d, NewClient(srv.URL, "test-key", true)); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if d.Get("owns_budget").(bool) {
+		t.Error("a budget attached outside Terraform must not be treated as the tag's own")
 	}
 }
