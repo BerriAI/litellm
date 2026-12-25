@@ -126,6 +126,12 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     chat_template_tool_section,
     served_by_xai,
 )
+from litellm.litellm_core_utils.ptu_pricing import (
+    declares_ptu_shares,
+    is_ptu_cost_attribution_enabled,
+    ptu_identity_error,
+    ptu_terms,
+)
 from litellm.litellm_core_utils.routing_common_utils import (
     deployments_the_caller_may_use,
     resolve_model_group_alias,
@@ -5531,6 +5537,8 @@ def prepare_config_models(
     model_list: Sequence[dict[str, object]],  # mutable-ok: out-param, each entry is prepared in place
     *,
     capability_limit: int | None,
+    raw_model_list: Sequence[Mapping[str, object]] = (),
+    answered_only_by_the_db: frozenset[str] | None = None,
 ) -> None:
     validate_auto_router_capability_limits(model_list, limit=capability_limit)
     for model in model_list:
@@ -5539,6 +5547,8 @@ def prepare_config_models(
         validate_deployment_complexity_router_placement(model)
         validate_deployment_access_windows(model)
         pin_complexity_router_model_id(model)
+    if answered_only_by_the_db is not None:
+        pin_ids_of_config_models_reading_unset_references(model_list, raw_model_list, answered_only_by_the_db)
 
 
 def resolve_config_model_plugins(
@@ -5553,6 +5563,10 @@ def resolve_config_model_plugins(
             complexity_router_config=complexity_router_config,
             config_file_path=config_file_path,
         )
+
+
+def _bucket_config_location(bucket_name: str, object_key: str) -> str:
+    return f"{bucket_name}/{object_key}"
 
 
 def config_model_id(model: Mapping[str, object]) -> str:
@@ -5578,9 +5592,106 @@ def config_models_by_id(model_list: Iterable[Mapping[str, object]]) -> Mapping[s
         {
             config_model_id(model): copy.deepcopy(model)
             for model in model_list
-            if config_model_is_active_for_environment(model)
+            if config_model_is_active_for_environment(model) and _config_model_ptu_identity_error(model) is None
         }
     )
+
+
+def pin_ids_of_config_models_reading_unset_references(
+    model_list: Sequence[dict[str, object]],  # mutable-ok: out-param, model_info is stamped in place
+    raw_model_list: Sequence[Mapping[str, object]],
+    answered_only_by_the_db: frozenset[str],
+) -> None:
+    unset: Final = tuple(
+        _names_unset_without_the_db(model, raw_model, answered_only_by_the_db)
+        for model, raw_model in zip(model_list, raw_model_list, strict=True)
+    )
+    as_booted: Final = tuple(
+        _config_model_id_with_references(model, raw_model, names, keep_references=False)
+        for model, raw_model, names in zip(model_list, raw_model_list, unset, strict=True)
+    )
+    shared: Final = frozenset(model_id for model_id in as_booted if as_booted.count(model_id) > 1)
+    for model, raw_model, names, model_id in zip(model_list, raw_model_list, unset, as_booted, strict=True):
+        if names:
+            _pin_config_model_id(
+                model,
+                _config_model_id_with_references(model, raw_model, names, keep_references=True)
+                if model_id in shared
+                else model_id,
+            )
+
+
+def _names_unset_without_the_db(
+    model: Mapping[str, object], raw_model: Mapping[str, object], answered_only_by_the_db: frozenset[str]
+) -> frozenset[str]:
+    references: Final = _secret_references(
+        "litellm_params", raw_model.get("litellm_params"), model.get("litellm_params")
+    )
+    return frozenset(name for name, is_set in references if not is_set or name in answered_only_by_the_db)
+
+
+def _config_model_id_with_references(
+    model: Mapping[str, object], raw_model: Mapping[str, object], names: frozenset[str], *, keep_references: bool
+) -> str:
+    return config_model_id(
+        {
+            **model,
+            "litellm_params": _with_references(
+                raw_model.get("litellm_params"), model.get("litellm_params"), names, keep_references
+            ),
+        }
+    )
+
+
+def _pin_config_model_id(
+    model: dict[str, object],  # mutable-ok: out-param, model_info is stamped in place
+    model_id: str,
+) -> None:
+    model_info: Final = _str_keyed(model.get("model_info")) or {}
+    if model_info.get("id") is not None or _config_model_ptu_identity_error(model) is not None:
+        return
+    model["model_info"] = {**model_info, "id": model_id}  # rebind-ok: out-param, model_info is stamped in place
+
+
+def _config_model_ptu_identity_error(model: Mapping[str, object]) -> str | None:
+    model_info: Final = _str_keyed(model.get("model_info")) or {}
+    if ptu_terms(model_info) is None or not (declares_ptu_shares(model_info) or is_ptu_cost_attribution_enabled()):
+        return None
+    declared_id: Final = model_info.get("id")
+    return ptu_identity_error(
+        declared_id=None if declared_id is None else str(declared_id),
+        taken=False,
+        current_id=config_model_id(model),
+        model_name=str(model.get("model_name", "")),
+    )
+
+
+def _with_references(raw: object, resolved: object, names: frozenset[str], keep: bool, depth: int = 0) -> object:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH:
+        return resolved
+    if isinstance(raw, str) and raw.startswith(_SECRET_REFERENCE_PREFIX):
+        if raw.removeprefix(_SECRET_REFERENCE_PREFIX) not in names or resolved == raw:
+            return resolved
+        return raw if keep else None
+    raw_mapping: Final = _str_keyed(raw)
+    resolved_mapping: Final = _str_keyed(resolved)
+    if raw_mapping is not None and resolved_mapping is not None:
+        return {
+            key: _with_references(raw_mapping.get(key), value, names, keep, depth + 1)
+            for key, value in resolved_mapping.items()
+        }
+    raw_items: Final = _list_entries(raw)
+    resolved_items: Final = _list_entries(resolved)
+    if raw_items is None or resolved_items is None or len(raw_items) != len(resolved_items):
+        return resolved
+    return [
+        _with_references(raw_item, resolved_item, names, keep, depth + 1)
+        for raw_item, resolved_item in zip(raw_items, resolved_items, strict=True)
+    ]
+
+
+def _list_entries(value: object) -> tuple[object, ...] | None:
+    return _CONFIG_ENTRIES.validate_python(value) if isinstance(value, list) else None
 
 
 _CONFIG_MODEL_FIELDS: Final = frozenset({"model_name", "litellm_params", "model_info"})
@@ -5856,9 +5967,17 @@ def _secret_references(key: str, raw: object, resolved: object, depth: int = 0) 
     return frozenset()
 
 
-def _unresolved_secret_names(raw: Mapping[str, object], resolved: Mapping[str, object]) -> frozenset[str]:
+def _model_list_reference_names(model_list: object) -> frozenset[str]:
+    return frozenset(name for name, _ in _secret_references("model_list", model_list, model_list))
+
+
+def _unresolved_secret_names(
+    raw: Mapping[str, object], resolved: Mapping[str, object], *, set_only_by_the_db: frozenset[str] = frozenset()
+) -> frozenset[str]:
     reloaded: Final = MappingProxyType({section: raw.get(section) for section in _RELOADED_BUCKET_SECTIONS})
-    return frozenset(name for name, is_set in _secret_references("", reloaded, resolved) if not is_set)
+    return frozenset(
+        name for name, is_set in _secret_references("", reloaded, resolved) if not is_set or name in set_only_by_the_db
+    )
 
 
 def _config_entries(config: Mapping[str, object], section: str) -> tuple[Mapping[str, object], ...]:
@@ -5930,6 +6049,7 @@ class _BucketConfigUpload:
     credentials: tuple[CredentialItem, ...]
     settings: Mapping[Section, Mapping[str, SettingsJsonValue]]
     unresolved: frozenset[str]
+    unset: frozenset[str]
 
 
 @dataclass(slots=True)
@@ -6595,12 +6715,13 @@ class ProxyConfig:
         self._bucket_credentials_accepted: tuple[CredentialItem, ...] = ()
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
         self._bucket_config_unreadable_reason: str | None = None
-        self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
+        self._bucket_config_refusals_logged: tuple[tuple[Mapping[str, object], str], ...] = ()
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
         self._jwt_auth_turned_off: bool = False
         self._jwt_settings_at_start: Mapping[str, object] = MappingProxyType({})
         self._bucket_config_unresolved: frozenset[str] = frozenset()
+        self._bucket_config_unset: frozenset[str] = frozenset()
         self._litellm_setting_defaults: Final = MappingProxyType(
             {key: _litellm_attribute(key) for key in _LIVE_LITELLM_DB_OVERRIDES}
         )
@@ -6643,6 +6764,7 @@ class ProxyConfig:
         self._latest_applied_environment_read: int = 0
         self._db_environment_keys: frozenset[str] = frozenset()
         self._db_environment_values_the_bucket_file_overrides: Mapping[str, str] = MappingProxyType({})
+        self._bucket_config_db_environment: Mapping[str, str] = MappingProxyType({})
         self._sso_environment_removals: frozenset[str] = frozenset()
         self._warned_shadowed_keys: frozenset[tuple[Section, str]] = frozenset()
         self._warned_unmanaged_keys: frozenset[str] = frozenset()
@@ -7559,6 +7681,7 @@ class ProxyConfig:
             environment_first=not self._bucket_config_accepted and ProxyStartupEvent.bucket_config_reload_enabled(),
         )
         self._bucket_config_unresolved = _unresolved_secret_names(self._bucket_config_read, config)
+        self._bucket_config_unset = self._bucket_config_unresolved
 
         self._warn_on_misplaced_jwt_keys(config=config)
 
@@ -8236,7 +8359,15 @@ class ProxyConfig:
         model_list: Final = config.get("model_list", None)
         if model_list:
             router_params["model_list"] = model_list
-            prepare_config_models(model_list, capability_limit=_license_check.auto_router_capability_limit())
+            bucket_reload: Final = ProxyStartupEvent.bucket_config_reload_enabled()
+            prepare_config_models(
+                model_list,
+                capability_limit=_license_check.auto_router_capability_limit(),
+                raw_model_list=_CONFIG_MODEL_LIST.validate_python(self._bucket_config_read.get("model_list") or ())
+                if bucket_reload
+                else (),
+                answered_only_by_the_db=frozenset() if bucket_reload else None,
+            )
         config_models: Final[Mapping[str, Mapping[str, object]]] = (
             config_models_by_id(model_list or ())
             if ProxyStartupEvent.bucket_config_reload_enabled()
@@ -8809,6 +8940,7 @@ class ProxyConfig:
         try:
             config_data = await proxy_config.get_config()
             search_tools = self.parse_search_tools(config_data)
+            await self._resolve_bucket_config_against_db_environment()
         except Exception as e:
             verbose_proxy_logger.warning(
                 "Failed to load config in _update_llm_router: %s. "
@@ -9676,7 +9808,7 @@ class ProxyConfig:
         object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
         if bucket_name is None or object_key is None:
             return
-        location: Final = f"{bucket_name}/{object_key}"
+        location: Final = _bucket_config_location(bucket_name, object_key)
         read_errors: Final = _BucketReadErrors()
         try:
             content: Final = await self._read_bucket_config(
@@ -9695,7 +9827,7 @@ class ProxyConfig:
             return
         if self._bucket_config_unreadable_reason is not None:
             self._bucket_config_unreadable_reason = None
-            self._bucket_config_refusal_logged = None
+            self._bucket_config_refusals_logged = ()
             verbose_proxy_logger.info("Bucket config reload: %s is readable again", location)
         if all(
             content.get(section) == self._bucket_config_accepted.get(section) for section in _RELOADED_BUCKET_SECTIONS
@@ -9705,19 +9837,36 @@ class ProxyConfig:
                 self._accept_bucket_config(content, location=location)
             return
         async with DB_RECONCILE_LOCK:
-            environment_before: Final = MappingProxyType(dict(os.environ))
-            environment_before_db: Final = self._environment_before_db
-            db_environment_keys: Final = self._db_environment_keys
-            license_before: Final = (_license_check.license_str, _license_check.airgapped_license_data)
-            premium_before: Final = premium_user
-            upload: Final = self._prepared_bucket_config(content, location=location)
-            if upload is not None and await self._apply_bucket_config(upload):
-                return
-            _restore_environment(_changed_keys(environment_before, os.environ), environment_before)
-            self._environment_before_db = environment_before_db
-            self._db_environment_keys = db_environment_keys
-            _license_check.license_str, _license_check.airgapped_license_data = license_before
-            _set_premium_user(premium_before)
+            await self._reload_bucket_config_content(content, location=location)
+
+    async def _resolve_bucket_config_against_db_environment(self) -> None:
+        bucket_name: Final = os.environ.get("LITELLM_CONFIG_BUCKET_NAME")
+        object_key: Final = os.environ.get("LITELLM_CONFIG_BUCKET_OBJECT_KEY")
+        if bucket_name is None or object_key is None or not ProxyStartupEvent.bucket_config_reload_enabled():
+            return
+        db_environment: Final = self._db_environment_values()
+        if not self._bucket_config_accepted or db_environment == self._bucket_config_db_environment:
+            return
+        if await self._reload_bucket_config_content(
+            self._bucket_config_accepted, location=_bucket_config_location(bucket_name, object_key)
+        ):
+            self._bucket_config_db_environment = db_environment
+
+    async def _reload_bucket_config_content(self, content: Mapping[str, object], *, location: str) -> bool:
+        environment_before: Final = MappingProxyType(dict(os.environ))
+        environment_before_db: Final = self._environment_before_db
+        db_environment_keys: Final = self._db_environment_keys
+        license_before: Final = (_license_check.license_str, _license_check.airgapped_license_data)
+        premium_before: Final = premium_user
+        upload: Final = self._prepared_bucket_config(content, location=location)
+        if upload is not None and await self._apply_bucket_config(upload):
+            return True
+        _restore_environment(_changed_keys(environment_before, os.environ), environment_before)
+        self._environment_before_db = environment_before_db
+        self._db_environment_keys = db_environment_keys
+        _license_check.license_str, _license_check.airgapped_license_data = license_before
+        _set_premium_user(premium_before)
+        return False
 
     def _with_general_settings_in_use(self, content: Mapping[str, object]) -> Mapping[str, object]:
         at_start: Final = self._bucket_config_at_start
@@ -9777,22 +9926,22 @@ class ProxyConfig:
         self, content: Mapping[str, object], level: int, message: str, *args: object
     ) -> None:
         refusal: Final = (MappingProxyType(copy.deepcopy(dict(content))), message % args)
-        if refusal == self._bucket_config_refusal_logged:
+        if refusal in self._bucket_config_refusals_logged:
             return
-        self._bucket_config_refusal_logged = refusal
+        self._bucket_config_refusals_logged = (
+            *(
+                logged
+                for logged in self._bucket_config_refusals_logged
+                if logged[0] in (refusal[0], self._bucket_config_accepted)
+            ),
+            refusal,
+        )
         verbose_proxy_logger.log(level, message, *args)
 
     def _prepared_bucket_config(self, content: Mapping[str, object], *, location: str) -> _BucketConfigUpload | None:
         db_values: Final = self._db_environment_values()
         _restore_environment(self._db_environment_keys, self._environment_before_db or MappingProxyType({}))
-        upload: Final = self._prepared_bucket_config_without_db_environment(content, location=location)
-        if upload is None:
-            return None
-        set_by_the_file: Final = _environment_keys(upload.content)
-        reapplied: Final = {key: value for key, value in db_values.items() if key not in set_by_the_file}
-        os.environ.update(reapplied)
-        self._db_environment_keys = self._db_environment_keys | frozenset(reapplied)
-        return upload
+        return self._prepared_bucket_config_over_db_environment(content, location=location, db_values=db_values)
 
     def _db_environment_values(self) -> Mapping[str, str]:
         applied: Final = self._db_environment_keys - _environment_keys(self._bucket_config_accepted)
@@ -9803,8 +9952,8 @@ class ProxyConfig:
             }
         )
 
-    def _prepared_bucket_config_without_db_environment(
-        self, content: Mapping[str, object], *, location: str
+    def _prepared_bucket_config_over_db_environment(
+        self, content: Mapping[str, object], *, location: str, db_values: Mapping[str, str]
     ) -> _BucketConfigUpload | None:
         if content.get("model_list") is not None and not isinstance(content.get("model_list"), list):
             self._log_refused_bucket_config_once(
@@ -9833,12 +9982,38 @@ class ProxyConfig:
         except Exception as e:  # noqa: BLE001  # unusable environment_variables must keep the last good config
             self._log_refused_bucket_config_once(content, logging.WARNING, _INVALID_BUCKET_SETTINGS, location, e)
             return None
+        reapplied: Final = {key: value for key, value in db_values.items() if key not in _environment_keys(content)}
+        set_only_by_the_db: Final = frozenset(reapplied) - frozenset(self._environment_before_db or {})
         in_use: Final = self._with_general_settings_in_use(content)
         raw: Final = MappingProxyType({section: in_use.get(section) for section in _RELOADED_BUCKET_SECTIONS})
+        answered_only_by_the_db: Final = frozenset(
+            name
+            for name in set_only_by_the_db & _model_list_reference_names(raw.get("model_list"))
+            if get_secret(f"{_SECRET_REFERENCE_PREFIX}{name}") is None
+        )
+        os.environ.update({key: reapplied[key] for key in set_only_by_the_db})
+        self._db_environment_keys = self._db_environment_keys | frozenset(reapplied)
         try:
             resolved: Final = _RESOLVED_CONFIG.validate_python(self._check_for_os_environ_vars(config=dict(raw)))
+            os.environ.update(reapplied)
             model_list: Final = _CONFIG_MODEL_LIST.validate_python(resolved.get("model_list") or [])
-            prepare_config_models(model_list, capability_limit=_license_check.auto_router_capability_limit())
+            prepare_config_models(
+                model_list,
+                capability_limit=_license_check.auto_router_capability_limit(),
+                raw_model_list=_CONFIG_MODEL_LIST.validate_python(raw.get("model_list") or ()),
+                answered_only_by_the_db=answered_only_by_the_db,
+            )
+            left_out_for_ptu_ids: Final = sorted(
+                str(model.get("model_name", "")) for model in model_list if _config_model_ptu_identity_error(model)
+            )
+            if left_out_for_ptu_ids:
+                self._log_refused_bucket_config_once(
+                    content,
+                    logging.WARNING,
+                    "Bucket config reload: %s leaves out %s, which set PTU fields without model_info.id",
+                    location,
+                    left_out_for_ptu_ids,
+                )
             models: Final = config_models_by_id(model_list)
             deployments: Final = MappingProxyType(
                 {
@@ -9883,7 +10058,8 @@ class ProxyConfig:
             deployments=deployments,
             credentials=credentials,
             settings=settings,
-            unresolved=unresolved,
+            unresolved=_unresolved_secret_names(raw, resolved, set_only_by_the_db=set_only_by_the_db),
+            unset=unresolved,
         )
 
     def _reload_bucket_environment(self, content: Mapping[str, object]) -> None:
@@ -9981,7 +10157,9 @@ class ProxyConfig:
                 sorted(needing_restart),
             )
         self._bucket_config_accepted = MappingProxyType(copy.deepcopy(dict(content)))
-        self._bucket_config_refusal_logged = None
+        self._bucket_config_refusals_logged = tuple(
+            logged for logged in self._bucket_config_refusals_logged if logged[0] == content
+        )
         self._bucket_models_refused = None
 
     async def _apply_bucket_config(self, upload: _BucketConfigUpload) -> bool:
@@ -10096,8 +10274,17 @@ class ProxyConfig:
         self._remove_credentials_dropped_by(upload, llm_router)
         await self._reload_bucket_settings(upload, llm_router)
         self._accept_bucket_config(upload.content, location=upload.location)
+        self._bucket_config_refusals_logged = ()
         self._bucket_credentials_accepted = upload.credentials
         self._bucket_config_unresolved = upload.unresolved
+        if upload.unset - self._bucket_config_unset:
+            verbose_proxy_logger.warning(
+                "Bucket config reload: %s references %s, which are no longer set on this worker, so what reads them "
+                "falls back to its default, such as the provider key in the proxy's own environment",
+                upload.location,
+                sorted(upload.unset - self._bucket_config_unset),
+            )
+        self._bucket_config_unset = upload.unset
         if upsert_ids or delete_ids or credential_moved_ids:
             previous_names: Final = _config_model_names(previous, previous)
             wanted_names: Final = _config_model_names(upload.models, upload.models)

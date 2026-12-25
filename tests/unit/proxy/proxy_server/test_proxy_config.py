@@ -2053,6 +2053,10 @@ def _deployments_named(router: litellm.Router, model_name: str) -> tuple[Deploym
     )
 
 
+def _deployment_ids_named(router: litellm.Router, model_name: str) -> tuple[str | None, ...]:
+    return tuple(deployment.model_info.id for deployment in _deployments_named(router, model_name))
+
+
 def _reload_summaries(caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
     return tuple(
         record.getMessage()
@@ -2825,7 +2829,18 @@ async def _boot_from_the_file_key_upload(
 
 
 def _db_sync_with_a_row_setting_the_luna_keys(
-    monkeypatch: pytest.MonkeyPatch, proxy_config: ProxyConfig
+    monkeypatch: pytest.MonkeyPatch, proxy_config: ProxyConfig, db_key: str = "luna-db-key"
+) -> Callable[[], Awaitable[object]]:
+    return _db_sync_with_an_environment_row(
+        monkeypatch, proxy_config, {"LUNA_FILE_KEY": db_key, "LUNA_DB_ONLY_KEY": db_key}
+    )
+
+
+def _db_sync_with_an_environment_row(
+    monkeypatch: pytest.MonkeyPatch,
+    proxy_config: ProxyConfig,
+    row: Mapping[str, str | None],
+    revision: int | None = None,
 ) -> Callable[[], Awaitable[object]]:
     from litellm.proxy import proxy_server
 
@@ -2833,7 +2848,8 @@ def _db_sync_with_a_row_setting_the_luna_keys(
     sync_db_models: Final = _db_model_sync(monkeypatch, proxy_config)
     db_environment: Final = SimpleNamespace(
         param_name="environment_variables",
-        param_value={key: encrypt_value_helper("luna-db-key") for key in ("LUNA_FILE_KEY", "LUNA_DB_ONLY_KEY")},
+        param_value={key: None if value is None else encrypt_value_helper(value) for key, value in row.items()},
+        reload_revision=revision,
     )
     db: Final = MagicMock()
     db.db.litellm_config.find_first = AsyncMock(return_value=None)
@@ -2861,7 +2877,7 @@ async def test_bucket_config_boot_and_an_identical_reload_send_the_key_the_files
 
 
 @pytest.mark.asyncio
-async def test_bucket_config_db_syncs_and_reloads_keep_the_files_key_when_a_db_row_sets_the_same_variable(
+async def test_bucket_config_db_syncs_and_reloads_keep_the_files_key_until_the_file_stops_setting_the_db_rows_variable(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caplog: pytest.LogCaptureFixture
 ) -> None:
     bucket: Final = _FakeBucket(_file_key_upload())
@@ -2881,10 +2897,12 @@ async def test_bucket_config_db_syncs_and_reloads_keep_the_files_key_when_a_db_r
         await sync_db_models()
 
     assert sent_after_the_upload == ("Bearer luna-file-key", "Bearer luna-file-key")
-    assert _reload_summaries(caplog) == ("Bucket config reload: added=['luna-other'] changed=[] removed=[]",)
-    assert _reload_warnings(caplog, "references ['LUNA_FILE_KEY'], which are not set on this worker")
-    assert (after_the_db_sync, os.environ.get("LUNA_FILE_KEY")) == ("luna-file-key", "luna-file-key")
-    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == sent_after_the_upload
+    assert _reload_summaries(caplog) == (
+        "Bucket config reload: added=['luna-other'] changed=[] removed=[]",
+        "Bucket config reload: added=[] changed=['luna-direct', 'luna-vault'] removed=[]",
+    )
+    assert (after_the_db_sync, os.environ.get("LUNA_FILE_KEY")) == ("luna-file-key", "luna-db-key")
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == ("Bearer luna-db-key", "Bearer luna-db-key")
     assert (
         config_ownership_message(section="environment_variables", key="LUNA_FILE_KEY", shadows_db_value=True)
         in caplog.messages
@@ -2893,19 +2911,22 @@ async def test_bucket_config_db_syncs_and_reloads_keep_the_files_key_when_a_db_r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("variable", "pod_environment", "sent", "summary"),
+    ("variable", "pod_environment", "sent", "summaries"),
     [
         (
             "LUNA_FILE_KEY",
             {"LUNA_FILE_KEY": "luna-pod-file-key"},
             "Bearer luna-pod-file-key",
-            "Bucket config reload: added=['luna-other'] changed=['luna-direct', 'luna-vault'] removed=[]",
+            ("Bucket config reload: added=['luna-other'] changed=['luna-direct', 'luna-vault'] removed=[]",),
         ),
         (
             "LUNA_DB_ONLY_KEY",
             {},
-            "Bearer luna-pod-key",
-            "Bucket config reload: added=['luna-other'] changed=[] removed=[]",
+            "Bearer luna-db-key",
+            (
+                "Bucket config reload: added=[] changed=['luna-direct', 'luna-vault'] removed=[]",
+                "Bucket config reload: added=['luna-other'] changed=[] removed=[]",
+            ),
         ),
     ],
     ids=["the file stops setting a variable a db row sets", "only a db row sets the variable"],
@@ -2917,7 +2938,7 @@ async def test_a_reloaded_proxy_and_a_proxy_booted_on_its_new_bucket_file_send_t
     variable: str,
     pod_environment: Mapping[str, str],
     sent: str,
-    summary: str,
+    summaries: tuple[str, ...],
 ) -> None:
     new_upload: Final = _env_key_upload(variable, _luna_entry("luna-other"))
     bucket: Final = _FakeBucket(
@@ -2939,7 +2960,350 @@ async def test_a_reloaded_proxy_and_a_proxy_booted_on_its_new_bucket_file_send_t
 
     assert sent_by_the_reloaded_proxy == (sent, sent)
     assert await _keys_sent_by_the_file_key_models(fresh_router, respx_mock) == sent_by_the_reloaded_proxy
-    assert _reload_summaries(caplog) == (summary,)
+    assert _reload_summaries(caplog) == summaries
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_models_send_the_db_key_from_the_boot_db_sync_when_only_a_db_row_sets_the_variable(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caplog: pytest.LogCaptureFixture
+) -> None:
+    proxy_config, router = await _boot_from_the_file_key_upload(
+        monkeypatch, _FakeBucket(_env_key_upload("LUNA_DB_ONLY_KEY"))
+    )
+
+    ids_at_boot: Final = _deployment_ids_named(router, "luna-direct")
+    await _db_sync_with_a_row_setting_the_luna_keys(monkeypatch, proxy_config)()
+    sent_after_the_boot_db_sync: Final = await _keys_sent_by_the_file_key_models(router, respx_mock)
+    ids_after_the_boot_db_sync: Final = _deployment_ids_named(router, "luna-direct")
+    with caplog.at_level(logging.INFO, logger="LiteLLM Proxy"):
+        for _ in range(2):
+            await _db_sync_with_a_row_setting_the_luna_keys(monkeypatch, proxy_config, "luna-db-rotated-key")()
+
+    assert sent_after_the_boot_db_sync == ("Bearer luna-db-key", "Bearer luna-db-key")
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == (
+        "Bearer luna-db-rotated-key",
+        "Bearer luna-db-rotated-key",
+    )
+    assert ids_after_the_boot_db_sync == ids_at_boot
+    assert _deployment_ids_named(router, "luna-direct") == ids_at_boot
+    assert _reload_summaries(caplog) == (
+        "Bucket config reload: added=[] changed=['luna-direct', 'luna-vault'] removed=[]",
+    )
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_models_fall_back_to_the_pod_key_and_keep_reloading_once_the_db_drops_their_variable(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, caplog: pytest.LogCaptureFixture
+) -> None:
+    bucket: Final = _FakeBucket(_env_key_upload("LUNA_DB_ONLY_KEY"))
+    proxy_config, router = await _boot_from_the_file_key_upload(monkeypatch, bucket)
+    await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_KEY": "luna-db-key"}, 1)()
+    sent_while_the_db_sets_it: Final = await _keys_sent_by_the_file_key_models(router, respx_mock)
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_KEY": None}, 2)()
+        bucket.config = _env_key_upload("LUNA_DB_ONLY_KEY", _luna_entry("luna-other"))
+        await proxy_config.reload_bucket_config_models()
+
+    assert sent_while_the_db_sets_it == ("Bearer luna-db-key", "Bearer luna-db-key")
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == ("Bearer luna-pod-key", "Bearer luna-pod-key")
+    assert "luna-other" in _model_names(router)
+    assert _reload_warnings(caplog, "which are not set on this worker") == ()
+    assert _reload_warnings(caplog, "references ['LUNA_DB_ONLY_KEY'], which are no longer set on this worker")
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_twins_reading_two_db_only_keys_send_only_the_db_keys_after_the_boot_db_sync(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    for key in ("LUNA_TWIN_1", "LUNA_TWIN_2"):
+        monkeypatch.setenv(key, "unset")
+        monkeypatch.delenv(key)
+    twins: Final = [
+        _luna_entry("luna-twins", {"api_key": f"os.environ/{key}", "api_base": "https://luna.invalid/v1"})
+        for key in ("LUNA_TWIN_1", "LUNA_TWIN_2")
+    ]
+    proxy_config, router = await _boot_from_the_file_key_upload(monkeypatch, _FakeBucket({"model_list": twins}))
+    await _db_sync_with_an_environment_row(
+        monkeypatch, proxy_config, {"LUNA_TWIN_1": "luna-twin-key-1", "LUNA_TWIN_2": "luna-twin-key-2"}
+    )()
+    upstream: Final = respx_mock.post("https://luna.invalid/v1/chat/completions").respond(
+        200,
+        json={
+            "id": "c1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+    for _ in range(12):
+        await router.acompletion(model="luna-twins", messages=list(_HI))
+
+    assert len(_deployments_named(router, "luna-twins")) == 2
+    assert {call.request.headers["authorization"] for call in upstream.calls} == {
+        "Bearer luna-twin-key-1",
+        "Bearer luna-twin-key-2",
+    }
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_retries_a_db_key_rotation_the_reload_refused_once_the_missing_variable_is_back(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("LUNA_POD_BASE", "https://luna.invalid/v1")
+    bucket: Final = _FakeBucket(
+        {"model_list": [_luna_entry("luna-direct", {"api_key": "os.environ/LUNA_DB_ONLY_KEY", "api_base": "os.environ/LUNA_POD_BASE"})]}
+    )
+    proxy_config, router = await _boot_from_the_file_key_upload(monkeypatch, bucket, {"LUNA_POD_BASE": "https://luna.invalid/v1"})
+    await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_KEY": "luna-db-key"}, 1)()
+    monkeypatch.delenv("LUNA_POD_BASE")
+    await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_KEY": "luna-db-rotated-key"}, 2)()
+    monkeypatch.setenv("LUNA_POD_BASE", "https://luna.invalid/v1")
+    await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_KEY": "luna-db-rotated-key"}, 2)()
+    upstream: Final = respx_mock.post("https://luna.invalid/v1/chat/completions").respond(
+        200,
+        json={
+            "id": "c1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-6-luna",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+    await router.acompletion(model="luna-direct", messages=list(_HI))
+
+    assert upstream.calls[-1].request.headers["authorization"] == "Bearer luna-db-rotated-key"
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_model_keeps_its_id_when_a_nested_value_only_the_db_sets_rotates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LUNA_DB_ONLY_HEADER", "unset")
+    monkeypatch.delenv("LUNA_DB_ONLY_HEADER")
+    proxy_config, router = await _boot_from_bucket(
+        monkeypatch,
+        _FakeBucket(
+            {"model_list": [_luna_entry("luna-headers", {"extra_headers": {"X-Luna-Key": "os.environ/LUNA_DB_ONLY_HEADER"}})]}
+        ),
+    )
+    await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_HEADER": "luna-header-1"})()
+    ids_after_the_boot_db_sync: Final = _deployment_ids_named(router, "luna-headers")
+
+    await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_HEADER": "luna-header-2"})()
+
+    assert _deployment_ids_named(router, "luna-headers") == ids_after_the_boot_db_sync
+    assert _deployments_named(router, "luna-headers")[0].litellm_params.extra_headers == {"X-Luna-Key": "luna-header-2"}
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_models_send_the_db_key_when_the_boot_db_sync_cannot_read_db_models(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    proxy_config, router = await _boot_from_the_file_key_upload(
+        monkeypatch, _FakeBucket(_env_key_upload("LUNA_DB_ONLY_KEY"))
+    )
+    sync_db_models: Final = _db_sync_with_a_row_setting_the_luna_keys(monkeypatch, proxy_config)
+    monkeypatch.setattr(proxy_config, "get_models_from_db", AsyncMock(return_value=None))
+
+    await sync_db_models()
+
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == ("Bearer luna-db-key", "Bearer luna-db-key")
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_model_keeps_its_id_when_the_db_stores_a_variable_the_secret_manager_answers_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setenv("LUNA_MANAGED_KEY", "unset")
+    monkeypatch.delenv("LUNA_MANAGED_KEY")
+    read_secret: Final = proxy_server.get_secret
+    monkeypatch.setattr(
+        proxy_server,
+        "get_secret",
+        lambda name, *args, **kwargs: "luna-manager-key"
+        if name == "os.environ/LUNA_MANAGED_KEY"
+        else read_secret(name, *args, **kwargs),
+    )
+    proxy_config, router = await _boot_from_bucket(
+        monkeypatch, _FakeBucket({"model_list": [_luna_entry("luna-managed", {"api_key": "os.environ/LUNA_MANAGED_KEY"})]})
+    )
+    ids_at_boot: Final = _deployment_ids_named(router, "luna-managed")
+
+    for db_key in ("luna-manager-key", "luna-db-key"):
+        await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_MANAGED_KEY": db_key})()
+
+        assert _deployment_ids_named(router, "luna-managed") == ids_at_boot
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_model_keeps_its_id_through_a_db_rotation_when_a_secret_manager_lacks_the_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "secret_manager_would_be_consulted", lambda name: True)
+    proxy_config, router = await _boot_from_the_file_key_upload(
+        monkeypatch, _FakeBucket(_env_key_upload("LUNA_DB_ONLY_KEY"))
+    )
+    ids_at_boot: Final = _deployment_ids_named(router, "luna-direct")
+
+    for db_key in ("luna-db-key", "luna-db-rotated-key"):
+        await _db_sync_with_a_row_setting_the_luna_keys(monkeypatch, proxy_config, db_key)()
+
+    assert _deployment_ids_named(router, "luna-direct") == ids_at_boot
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_model_keeps_its_id_when_a_db_only_variable_holds_a_boolean(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LUNA_DB_ONLY_DROP", "unset")
+    monkeypatch.delenv("LUNA_DB_ONLY_DROP")
+    proxy_config, router = await _boot_from_bucket(
+        monkeypatch, _FakeBucket({"model_list": [_luna_entry("luna-drop", {"drop_params": "os.environ/LUNA_DB_ONLY_DROP"})]})
+    )
+    ids_at_boot: Final = _deployment_ids_named(router, "luna-drop")
+
+    for value in ("true", "false"):
+        await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_DROP": value})()
+
+        assert _deployment_ids_named(router, "luna-drop") == ids_at_boot
+    assert _deployments_named(router, "luna-drop")[0].litellm_params.drop_params is False
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_ptu_model_without_an_id_keeps_its_id_through_db_rotations_while_attribution_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", raising=False)
+    monkeypatch.setenv("LUNA_DB_ONLY_KEY", "unset")
+    monkeypatch.delenv("LUNA_DB_ONLY_KEY")
+    ptu: Final = {
+        **_luna_entry("luna-ptu", {"api_key": "os.environ/LUNA_DB_ONLY_KEY"}),
+        "model_info": {
+            "ptu_count": 1,
+            "cost_per_ptu_per_hour": 0.01,
+            "ptu_effective_from": "2026-01-01T00:00:00Z",
+            "team_id": "luna-ptu-team",
+        },
+    }
+    proxy_config, router = await _boot_from_bucket(monkeypatch, _FakeBucket({"model_list": [ptu]}))
+    ids_at_boot: Final = frozenset(router.registry().names(kind="ids"))
+
+    for db_key in ("luna-db-key", "luna-db-rotated-key"):
+        await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_KEY": db_key})()
+
+        assert frozenset(router.registry().names(kind="ids")) == ids_at_boot
+    assert len(ids_at_boot) == 1
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_ptu_model_without_an_id_stays_left_out_after_the_db_sets_the_variable_it_reads(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "true")
+    monkeypatch.setenv("LUNA_DB_ONLY_KEY", "unset")
+    monkeypatch.delenv("LUNA_DB_ONLY_KEY")
+    ptu_terms: Final = {
+        "ptu_count": 1,
+        "cost_per_ptu_per_hour": 0.01,
+        "ptu_effective_from": "2026-01-01T00:00:00Z",
+        "team_id": "luna-ptu-team",
+    }
+    undeclared: Final = {**_luna_entry("luna-ptu", {"api_key": "os.environ/LUNA_DB_ONLY_KEY"}), "model_info": ptu_terms}
+    undeclared_reading_no_variable: Final = {**_luna_entry("luna-ptu-plain"), "model_info": ptu_terms}
+    declared: Final = {
+        **_luna_entry("luna-ptu-declared", {"api_key": "os.environ/LUNA_DB_ONLY_KEY"}),
+        "model_info": {**ptu_terms, "id": "luna-ptu-declared"},
+    }
+
+    proxy_config, router = await _boot_from_bucket(
+        monkeypatch, _FakeBucket({"model_list": [undeclared, undeclared_reading_no_variable, declared]})
+    )
+    assert frozenset(router.registry().names(kind="ids")) == {"luna-ptu-declared"}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for db_key in ("luna-db-key", "luna-db-rotated-key"):
+            await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_KEY": db_key})()
+            await proxy_config.reload_bucket_config_models()
+
+            assert frozenset(router.registry().names(kind="ids")) == {"luna-ptu-declared"}
+    assert len(_reload_warnings(caplog, "without model_info.id")) == 2
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_logs_a_refused_db_re_resolve_again_after_the_db_value_recovered(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LUNA_DB_ONLY_RPM", "unset")
+    monkeypatch.delenv("LUNA_DB_ONLY_RPM")
+    bucket: Final = _FakeBucket({"model_list": [_luna_entry("luna-rpm", {"rpm": "os.environ/LUNA_DB_ONLY_RPM"})]})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for rpm in ("abc", "5", "abc"):
+            await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_RPM": rpm})()
+            await proxy_config.reload_bucket_config_models()
+
+    assert len(_reload_warnings(caplog, "keeping the last good config")) == 2
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_logs_a_refused_upload_and_a_refused_db_re_resolve_once_each_while_both_stay_refused(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LUNA_DB_ONLY_RPM", "unset")
+    monkeypatch.delenv("LUNA_DB_ONLY_RPM")
+    bucket: Final = _FakeBucket({"model_list": [_luna_entry("luna-rpm", {"rpm": "os.environ/LUNA_DB_ONLY_RPM"})]})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+    bucket.config = {"model_list": "not a list"}
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for _ in range(3):
+            await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_RPM": "abc"})()
+            await proxy_config.reload_bucket_config_models()
+
+    assert len(_reload_warnings(caplog, "keeping the last good config")) == 2
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_logs_a_refused_db_re_resolve_once_while_the_db_value_stays_unusable(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("LUNA_DB_ONLY_RPM", "unset")
+    monkeypatch.delenv("LUNA_DB_ONLY_RPM")
+    bucket: Final = _FakeBucket({"model_list": [_luna_entry("luna-rpm", {"rpm": "os.environ/LUNA_DB_ONLY_RPM"})]})
+    proxy_config, _ = await _boot_from_bucket(monkeypatch, bucket)
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for _ in range(3):
+            await _db_sync_with_an_environment_row(monkeypatch, proxy_config, {"LUNA_DB_ONLY_RPM": "abc"})()
+            await proxy_config.reload_bucket_config_models()
+
+    assert len(_reload_warnings(caplog, "keeping the last good config")) == 1
+
+
+@pytest.mark.asyncio
+async def test_bucket_config_models_keep_the_pods_own_value_for_a_variable_the_db_also_sets(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    proxy_config, router = await _boot_from_the_file_key_upload(
+        monkeypatch, _FakeBucket(_env_key_upload("LUNA_DB_ONLY_KEY")), {"LUNA_DB_ONLY_KEY": "luna-pod-env-key"}
+    )
+
+    await _db_sync_with_a_row_setting_the_luna_keys(monkeypatch, proxy_config)()
+
+    assert await _keys_sent_by_the_file_key_models(router, respx_mock) == (
+        "Bearer luna-pod-env-key",
+        "Bearer luna-pod-env-key",
+    )
 
 
 @pytest.mark.asyncio
