@@ -28,6 +28,7 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.fallback_utils import without_global_fallbacks_around
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request, provider_for_generic_call
 from litellm.litellm_core_utils.routing_metrics import invalid_routing_metrics
 from litellm.litellm_core_utils.total_deadline import enforce_total_timeout_scope
@@ -1085,7 +1086,9 @@ def _with_team_deployment_attribution(
             "model_group": team_deployment.public_model_name,
             "deployment": deployment.litellm_params.model,
             "model_info": deployment.model_info.model_dump(),
-            "api_base": deployment.litellm_params.api_base,
+            "api_base": None
+            if deployment.litellm_params.api_base is None
+            else mask_api_base_credentials(deployment.litellm_params.api_base),
             "deployment_model_name": deployment.model_name,
         },
     }

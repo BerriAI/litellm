@@ -3031,9 +3031,11 @@ class _SuccessRecorder(CustomLogger):
         super().__init__()
         self.logged: Final = asyncio.Event()
         self.standard_logging_objects: Final[list[object]] = []
+        self.litellm_params: Final[list[object]] = []
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         self.standard_logging_objects.append(kwargs.get("standard_logging_object"))
+        self.litellm_params.append(kwargs.get("litellm_params"))
         self.logged.set()
 
 
@@ -3066,6 +3068,41 @@ async def test_a_model_less_file_call_logs_the_team_deployment_it_used(
     logged: Final = recorder.standard_logging_objects[-1]
     assert isinstance(logged, dict), logged
     assert (logged["model_id"], logged["model_group"], logged["model"]) == ("team-a-openai/*", "openai/*", "openai/*")
+
+
+@pytest.mark.asyncio
+async def test_a_model_less_file_call_attributes_the_team_deployment_api_base_without_its_userinfo(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url_password: Final = "pass" + "word-" + "x" * 8
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    recorder: Final = _SuccessRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    method, path, body = _VECTOR_STORE_FILE_CALLS["avector_store_file_retrieve"]
+    team_params: Final = {**_TEAM_OPENAI_PARAMS, "api_base": f"https://user:{url_password}@team-openai.example/v1"}
+
+    with respx.mock(assert_all_called=True) as respx_mock:
+        respx_mock.route(method=method, host="team-openai.example", path=f"/v1{path}").mock(
+            return_value=httpx.Response(200, json=body)
+        )
+        await (
+            await route_request(
+                dict(_model_less_vector_store_file_request("avector_store_file_retrieve")),
+                _team_a_router(("openai/*", team_params)),
+                None,
+                "avector_store_file_retrieve",
+                user_api_key_dict=_TEAM_A_MEMBER,
+            )
+        )
+        await asyncio.wait_for(recorder.logged.wait(), timeout=10)
+
+    logged_params: Final = recorder.litellm_params[-1]
+    assert isinstance(logged_params, dict), logged_params
+    assert [
+        logged_params[field]["api_base"]
+        for field in ("metadata", "litellm_metadata")
+        if "api_base" in (logged_params.get(field) or {})
+    ] == ["https://*****@team-openai.example/v1"]
 
 
 @pytest.mark.parametrize("newer_first", [True, False])

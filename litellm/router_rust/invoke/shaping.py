@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.completion_timeout import CompletionTimeout
 from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping, without
 from litellm.litellm_core_utils.get_litellm_params import SUPPLEMENTAL_KWARGS_KEYS
 from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider, inferred_provider
+from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
 from litellm.litellm_core_utils.per_call_pricing import model_info_with_request_prices
 from litellm.litellm_core_utils.reasoning_effort_capability import deployment_reasoning_effort_levels
 from litellm.litellm_core_utils.request_timeout_resolver import get_service_tier_timeout
@@ -833,7 +834,9 @@ def update_kwargs_with_deployment(
         {
             "deployment": deployment_model,
             "model_info": model_info,
-            "api_base": deployment_api_base,
+            "api_base": mask_api_base_credentials(deployment_api_base)
+            if isinstance(deployment_api_base, str)
+            else deployment_api_base,
             "deployment_model_name": deployment_model_name,
             KUBERNETES_POD_ROUTING_KEY: routing,
         }
