@@ -493,28 +493,46 @@ async def test_an_accepted_websocket_whose_send_fails_once_the_client_left_keeps
     assert [line["status"] for line in lines.lines] == [101]
 
 
+def _sends_until(failing_type: str) -> Send:
+    async def send(message: Message) -> None:
+        if message["type"] == failing_type:
+            raise OSError("connection reset by peer")
+
+    return send
+
+
 @pytest.mark.asyncio
-async def test_a_websocket_whose_accept_fails_because_the_client_left_is_logged_as_499():
+@pytest.mark.parametrize(
+    ("messages", "failing_type", "expected_status"),
+    [
+        (({"type": "websocket.accept"},), "websocket.accept", 499),
+        (({"type": "websocket.close", "code": 1008},), "websocket.close", 499),
+        (({"type": "websocket.accept"}, {"type": "websocket.close", "code": 1000}), "websocket.close", 101),
+    ],
+)
+async def test_a_failed_websocket_send_is_499_only_while_the_handshake_has_not_reached_the_client(
+    messages: tuple[Message, ...], failing_type: str, expected_status: int
+):
     logger, lines = _access_logger()
 
     async def realtime(_: Scope, receive: Receive, send: Send) -> None:
         await receive()
-        await send({"type": "websocket.accept"})
+        for message in messages:
+            await send(message)
 
     async def connects() -> Message:
         return {"type": "websocket.connect"}
-
-    async def client_gone(_: Message) -> None:
-        raise OSError("connection reset by peer")
 
     middleware: Final = AccessLogMiddleware(realtime, logger=logger, trusted_proxy_cidrs=lambda: ())
 
     with pytest.raises(OSError, match="connection reset by peer"):
         await middleware(
-            {"type": "websocket", "path": "/v1/realtime", "headers": [], "query_string": b""}, connects, client_gone
+            {"type": "websocket", "path": "/v1/realtime", "headers": [], "query_string": b""},
+            connects,
+            _sends_until(failing_type),
         )
 
-    assert [line["status"] for line in lines.lines] == [499]
+    assert [line["status"] for line in lines.lines] == [expected_status]
 
 
 @pytest.mark.asyncio

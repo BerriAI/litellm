@@ -132,7 +132,7 @@ def _error_type(status: int, failure: BaseException | None) -> str | None:
 
 
 class _ObservedResponse:
-    __slots__ = ("call_id", "client_left_ns", "clock", "complete", "sent_ns", "status")
+    __slots__ = ("call_id", "client_left_ns", "clock", "complete", "handshake_sent", "sent_ns", "status")
 
     def __init__(self, clock: Callable[[], int]) -> None:
         self.clock: Final = clock
@@ -141,6 +141,7 @@ class _ObservedResponse:
         self.complete: bool = False
         self.client_left_ns: int | None = None
         self.sent_ns: int | None = None
+        self.handshake_sent: bool = False
 
     def observe(self, message: Message) -> None:
         fields: Final = _message_fields(message)
@@ -155,15 +156,16 @@ class _ObservedResponse:
         if self.status is None and message_type in _WEBSOCKET_HANDSHAKE_STATUS:
             self.status = _WEBSOCKET_HANDSHAKE_STATUS[message_type]
 
-    def observe_sent(self) -> None:
+    def observe_sent(self, message: Message) -> None:
+        if _message_fields(message).get("type", "") in _WEBSOCKET_HANDSHAKE_STATUS:
+            self.handshake_sent = True
         if self.complete and self.sent_ns is None:
             self.sent_ns = self.clock()
 
     def observe_send_failed(self, message: Message) -> None:
         message_type: Final = _message_fields(message).get("type", "")
-        if self.client_left_ns is None and (
-            message_type.startswith("http.") or message_type in _WEBSOCKET_HANDSHAKE_STATUS
-        ):
+        handshake_undelivered: Final = message_type in _WEBSOCKET_HANDSHAKE_STATUS and not self.handshake_sent
+        if self.client_left_ns is None and (message_type.startswith("http.") or handshake_undelivered):
             self.client_left_ns = self.clock()
 
     def observe_received(self, message: Message) -> None:
@@ -240,7 +242,7 @@ class AccessLogMiddleware:
             except OSError:
                 response.observe_send_failed(message)
                 raise
-            response.observe_sent()
+            response.observe_sent(message)
 
         started_ns: Final = self.clock()
         auth_slot: Final = RequestAuthSlot()
