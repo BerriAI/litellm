@@ -1632,6 +1632,21 @@ async def test_a_timeout_penalizes_the_deployment_in_the_latency_router_that_rou
 
 
 @pytest.mark.asyncio
+async def test_a_caller_cannot_guess_the_mark_of_another_latency_router() -> None:
+    registered: Final = _latency_router_for("registered")
+    other: Final = _latency_router_for("other")
+    shuffle_router: Final = _latency_router_for("shuffle", routing_strategy="simple-shuffle")
+    request: Final = {"metadata": {}}
+    registered.get_available_deployment(model="shared-group", request_kwargs=request)
+
+    await _send_and_log(
+        shuffle_router, metadata={"_latency_routed_by": request["metadata"]["_latency_routed_by"] + 1}
+    )
+
+    assert _latencies_recorded_by(other) == {}
+
+
+@pytest.mark.asyncio
 async def test_many_latency_routers_share_one_callback_and_the_last_still_records() -> None:
     routers: Final = tuple(_latency_router_for(f"deployment-{index}") for index in range(MAX_CALLBACKS + 1))
 

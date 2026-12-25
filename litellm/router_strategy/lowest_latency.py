@@ -2,9 +2,10 @@
 #   picks based on response time (for streaming, this is time to first token)
 import json
 import random
+import secrets
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from itertools import chain, count
+from itertools import chain
 from math import ceil, isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -260,7 +261,6 @@ def _caller_hung_up_on_speech(response_obj: object, metadata: object) -> bool:
 
 
 _ROUTED_BY: Final = "_latency_routed_by"
-_handler_ids: Final = count()
 _handlers: Final["WeakValueDictionary[int, LowestLatencyLoggingHandler]"] = WeakValueDictionary()
 
 
@@ -279,7 +279,8 @@ class LowestLatencyLoggingHandler(CustomLogger):
         self.routing_args = RoutingArgs.model_validate(routing_args)
         self.clock: Final = clock
         self._adopted_at: Final[dict[str, tuple[int, int]]] = {}  # mutable-ok: newest merge adopted per map
-        self._handler_id: Final = next(_handler_ids)
+        # random, because callers can write request metadata; an int, because string metadata is sent to OpenAI
+        self._handler_id: Final = secrets.randbits(63)
         _handlers[self._handler_id] = self
 
     def _handler_that_routed(self, kwargs: Mapping[str, object]) -> "LowestLatencyLoggingHandler":
