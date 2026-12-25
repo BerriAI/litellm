@@ -36,7 +36,9 @@ IMAGE_EDIT_HEALTH_CHECK_PROMPT: Final = (
 ANTHROPIC_MESSAGES_HEALTH_CHECK_MAX_TOKENS: Final = 16
 RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS: Final = 16
 INTERACTIONS_ENDPOINT: Final = "/v1beta/interactions"
-INTERACTIONS_HEALTH_CHECK_PROMPT: Final = "Reply with only the word OK."
+INTERACTIONS_HEALTH_CHECK_PROMPT: Final = (
+    "Respond only with plain text. Never generate video, audio, or images. Reply with only the word OK."
+)
 WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT: Final = 2
 WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT: Final = 3
 BEDROCK_ANY_MODEL_ROUTES: Final = frozenset({"converse", "invoke"})
@@ -63,7 +65,7 @@ def _cost_map_list(model: str, custom_llm_provider: str, field: str) -> Sequence
 
 def interactions_health_check_params(model_params: Mapping[str, object]) -> Mapping[str, object]:
     defaults: Final = {"store": False, "input": INTERACTIONS_HEALTH_CHECK_PROMPT}
-    return {k: v for k, v in {**defaults, **model_params}.items() if k not in ("messages", "stream")}
+    return {k: v for k, v in {**defaults, **model_params}.items() if k not in ("messages", "stream", "background")}
 
 
 def interactions_health_check_mode(model: str, custom_llm_provider: str) -> Literal["interactions"] | None:

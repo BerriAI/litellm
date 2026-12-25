@@ -1072,8 +1072,15 @@ def _interactions_reply(model: str) -> dict[str, object]:
             {"type": "video", "duration": "5s", "resolution": "720p"},
         ),
         ({"stream": True}, INTERACTIONS_HEALTH_CHECK_PROMPT, None),
+        ({"background": True}, INTERACTIONS_HEALTH_CHECK_PROMPT, None),
     ),
-    ids=("video-model-gets-a-text-prompt", "operator-input-wins", "operator-format-wins", "stream-is-never-sent"),
+    ids=(
+        "video-model-gets-a-text-prompt",
+        "operator-input-wins",
+        "operator-format-wins",
+        "stream-is-never-sent",
+        "background-is-never-sent",
+    ),
 )
 async def test_ahealth_check_sends_interactions_only_models_a_cheap_interaction(
     health_check_params: dict[str, object],
@@ -1101,6 +1108,7 @@ async def test_ahealth_check_sends_interactions_only_models_a_cheap_interaction(
     assert sent.get("response_format") == expected_response_format
     assert "generation_config" not in sent
     assert "stream" not in sent
+    assert "background" not in sent
     assert "alt" not in upstream.calls[0].request.url.params
 
 
