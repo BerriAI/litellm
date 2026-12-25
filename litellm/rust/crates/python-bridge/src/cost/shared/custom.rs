@@ -1,5 +1,5 @@
 //! The prices a caller or a row states outright: `custom_cost_per_token`, `custom_cost_per_second` and a row's
-//! per-second rate
+//! per-second rate, and the Azure Prompt Shield price a guardrail is configured with
 
 use litellm_cost::{CallLength, FlatAmounts, FlatCounts, LengthRates};
 use pyo3::prelude::*;
@@ -82,4 +82,19 @@ pub(crate) fn per_second_pricing_cost_from_info(
         bills_audio_seconds,
     };
     Ok(litellm_cost::length_cost(&rates, length).map(|cost| (cost, 0.0)))
+}
+
+/// What an Azure Prompt Shield call costs: `0.0` on the free tier, its text records at the configured price per
+/// 1,000 otherwise, and `None` when no price is configured
+#[pyfunction]
+pub(crate) fn azure_prompt_shield_cost(
+    text_records: f64,
+    cost_tier: Option<&str>,
+    price_per_1000_text_records: Option<f64>,
+) -> Option<f64> {
+    litellm_cost::guardrail::prompt_shield_cost(
+        text_records,
+        cost_tier == Some("free"),
+        price_per_1000_text_records,
+    )
 }

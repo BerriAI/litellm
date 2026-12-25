@@ -17,6 +17,7 @@ from litellm.cost.shared.rust_routes import (
     rust_azure_assistant_tools_cost,
     rust_file_search_cost,
     rust_image_tool_token_cost,
+    rust_web_search_per_call_cost,
 )
 from litellm.cost.shared.token_cost import generic_cost_per_token
 from litellm.cost.shared.web_search_requests import (
@@ -275,13 +276,28 @@ class StandardBuiltInToolCostTracking:
             if result is not None:
                 return result
 
-        per_call_cost = StandardBuiltInToolCostTracking.get_cost_for_web_search(
-            web_search_options=standard_built_in_tools_params.get("web_search_options", None),
-            model_info=model_info,
-        )
-        return per_call_cost * StandardBuiltInToolCostTracking._billable_web_search_calls(
+        calls: Final = StandardBuiltInToolCostTracking._billable_web_search_calls(
             resolved_usage, response_object, zero_is_reported=resolved_provider in _REPORTS_ZERO_WEB_SEARCHES
         )
+        web_search_options: Final = standard_built_in_tools_params.get("web_search_options", None)
+        rust_cost: Final = (
+            None
+            if model_info is None
+            else rust_web_search_per_call_cost(
+                model,
+                resolved_provider,
+                calls,
+                (web_search_options or {}).get("search_context_size", None),
+                model_info,
+            )
+        )
+        if rust_cost is not None:
+            return rust_cost
+        per_call_cost = StandardBuiltInToolCostTracking.get_cost_for_web_search(
+            web_search_options=web_search_options,
+            model_info=model_info,
+        )
+        return per_call_cost * calls
 
     @staticmethod
     def _billable_web_search_calls(usage: Usage | None, response_object: object, *, zero_is_reported: bool) -> int:

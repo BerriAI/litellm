@@ -341,6 +341,7 @@ mod parity {
                         .as_u64()
                         .unwrap_or(0),
                     container: listed.filter(|_| by_container),
+                    web_search: None,
                     defaults: Defaults {
                         vector_store_per_gb_per_day: default("vector_store_per_gb_per_day"),
                         computer_use_input_per_1k_tokens: default(

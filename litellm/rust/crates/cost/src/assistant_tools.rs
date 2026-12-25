@@ -8,9 +8,9 @@
 
 use crate::metered;
 use crate::money::{UnitPrice, Usd};
-use crate::price::{Feature, Meter, Price, When};
+use crate::price::{Feature, Meter, Price, SearchContextSize, When};
 use crate::priced::Quantity;
-use crate::query::{Candidate, Header, Kind, PriceSource, Provider};
+use crate::query::{Candidate, Header, Kind, PriceSource, Provider, WebSearchUse};
 use crate::receipt::{PriceOutcome, Unpriced};
 use crate::row::{LoweredRow, RowSource};
 
@@ -42,6 +42,10 @@ pub struct AssistantToolsQuery {
     /// The response holds a file search call. Main then bills the file search and none of the add-ons
     #[cfg_attr(feature = "serde", serde(default))]
     pub file_search: Option<FileSearch>,
+    /// The web searches a response made that no provider rule bills. Main bills each at the row's price for the
+    /// requested context size, medium when the request names none, and bills nothing else on this query
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub web_search: Option<WebSearchUse>,
     pub defaults: Defaults,
 }
 
@@ -95,6 +99,20 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &AssistantToolsQuery) -> Pr
         )
     {
         return Unpriced::NotPorted(Kind::AssistantTools).into();
+    }
+    if let Some(used) = query.web_search {
+        let size = used.context.unwrap_or(SearchContextSize::Medium);
+        let fee = header
+            .candidates
+            .first()
+            .and_then(|candidate| call_row(source, header, candidate))
+            .and_then(|row| {
+                row.prices()
+                    .flat()
+                    .get(&Price::online(Meter::WebSearch(size), When::default()))
+            })
+            .map_or(Usd::ZERO, |rate| rate * Quantity::Count(used.requests));
+        return metered::stated(source, header, fee);
     }
     if let Some(file_search) = query.file_search {
         return match file_search_cost(source, query, file_search) {
@@ -249,6 +267,7 @@ mod tests {
                 file_search: UnitPrice::new(0.125).expect("a finite price"),
             },
             file_search: None,
+            web_search: None,
         }
     }
 
@@ -317,6 +336,31 @@ mod tests {
         #[case] expected: f64,
     ) {
         assert_eq!(total_of(price(&source(), &query)), expected);
+    }
+
+    #[rstest]
+    #[case::the_requested_size(Some(SearchContextSize::High), 6.0)]
+    #[case::medium_when_the_request_names_none(None, 3.0)]
+    #[case::a_size_the_row_does_not_price_is_free(Some(SearchContextSize::Low), 0.0)]
+    fn web_searches_bill_at_the_price_of_their_context_size(
+        #[case] context: Option<SearchContextSize>,
+        #[case] expected: f64,
+    ) {
+        let source = TestSource::with_row(
+            "searcher",
+            unit_row(&[
+                (Meter::WebSearch(SearchContextSize::Medium), 1.5),
+                (Meter::WebSearch(SearchContextSize::High), 3.0),
+            ]),
+        );
+        let query = AssistantToolsQuery {
+            web_search: Some(WebSearchUse {
+                requests: 2,
+                context,
+            }),
+            ..tools(Provider::Other("openai".into()), "searcher")
+        };
+        assert_eq!(total_of(price(&source, &query)), expected);
     }
 
     fn on_the_deployment_row(key: &str, query: AssistantToolsQuery) -> AssistantToolsQuery {

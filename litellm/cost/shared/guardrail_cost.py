@@ -12,6 +12,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.core_helpers import (
     redact_nested_match_and_regex_keys,  # pyright: ignore[reportUnknownVariableType]  # signature uses bare dict
 )
+from litellm.rust_bridge._rust import azure_prompt_shield_cost
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import CostBreakdown, GuardrailStatus, StandardLoggingGuardrailInformation
@@ -78,10 +79,6 @@ def _bedrock_guardrail_pricing(aws_region_name: str | None) -> tuple[str, Guardr
     return None
 
 
-def _priced_units(units: int, price_per_unit: float | None) -> float | None:
-    return None if price_per_unit is None else units * price_per_unit
-
-
 def bedrock_guardrail_cost_by_unit(
     usage_units: Mapping[str, int], aws_region_name: str | None
 ) -> Mapping[str, float | None] | None:
@@ -95,13 +92,9 @@ def bedrock_guardrail_cost_by_unit(
         rust_guardrail_cost_by_unit,
     )
 
-    rust_cost: Final = rust_guardrail_cost_by_unit(pricing_key, usage_units)
-    if rust_cost is not None:
-        return rust_cost
-    return {
-        counter: _priced_units(units, pricing.guardrail_cost_per_unit.get(counter))
-        for counter, units in usage_units.items()
-    }
+    return rust_guardrail_cost_by_unit(
+        pricing_key, usage_units, {"guardrail_cost_per_unit": dict(pricing.guardrail_cost_per_unit)}
+    )
 
 
 def guardrail_cost_total(cost_by_unit: Mapping[str, float | None] | None) -> float:
@@ -292,11 +285,9 @@ def azure_prompt_shield_guardrail_cost(
     Returns 0.0 on the free tier, ``text_records * price / 1000`` when a price is
     configured, and None when pricing is not configured (usage-only tracking).
     """
-    if cost_tier == "free":
-        return 0.0
-    if price_per_1000_text_records is None:
-        return None
-    return usage_units.get(AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT, 0) * price_per_1000_text_records / 1000.0
+    return azure_prompt_shield_cost(
+        usage_units.get(AZURE_PROMPT_SHIELD_TEXT_RECORD_UNIT, 0), cost_tier, price_per_1000_text_records
+    )
 
 
 def _billable_entry_cost(entry: GuardrailCostEntry) -> float:

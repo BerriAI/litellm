@@ -80,8 +80,8 @@ mod _rust {
     };
     #[pymodule_export]
     use crate::cost::{
-        billable_service_tier, cost_per_second, cost_per_token_custom_pricing_helper,
-        per_second_pricing_cost_from_info,
+        azure_prompt_shield_cost, billable_service_tier, cost_per_second,
+        cost_per_token_custom_pricing_helper, per_second_pricing_cost_from_info,
     };
     #[pymodule_export]
     use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure};
@@ -358,6 +358,7 @@ mod tests {
                 "claude_code_picker_accepts",
                 "claude_code_read_back",
                 "cost_per_second",
+                "azure_prompt_shield_cost",
                 "cost_per_token_custom_pricing_helper",
                 "per_second_pricing_cost_from_info",
                 "budget_check_decision",

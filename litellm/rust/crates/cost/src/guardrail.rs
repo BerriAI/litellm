@@ -44,6 +44,19 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &GuardrailQuery) -> PriceOu
     })
 }
 
+/// What an Azure Prompt Shield call costs from its text record count: nothing on the free tier, the configured
+/// price per 1,000 records otherwise. `None` where no price is configured, so the call is tracked without a cost
+pub fn prompt_shield_cost(
+    text_records: f64,
+    free_tier: bool,
+    price_per_1000: Option<f64>,
+) -> Option<f64> {
+    if free_tier {
+        return Some(0.0);
+    }
+    price_per_1000.map(|price| text_records * price / 1000.0)
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -94,6 +107,21 @@ mod tests {
         assert_eq!(
             (receipt.total, receipt.defaulted_to_zero.len()),
             (expected, unpriced_units)
+        );
+    }
+
+    #[rstest]
+    #[case::the_free_tier_is_free(true, Some(0.75), Some(0.0))]
+    #[case::a_configured_price_bills_per_thousand(false, Some(0.75), Some(1.5))]
+    #[case::no_price_tracks_usage_only(false, None, None)]
+    fn a_prompt_shield_call_bills_its_text_records(
+        #[case] free_tier: bool,
+        #[case] price: Option<f64>,
+        #[case] expected: Option<f64>,
+    ) {
+        assert_eq!(
+            super::prompt_shield_cost(2000.0, free_tier, price),
+            expected
         );
     }
 }

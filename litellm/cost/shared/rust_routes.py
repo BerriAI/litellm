@@ -594,15 +594,40 @@ def rust_file_search_cost(
     return None if receipt is None else receipt.total
 
 
-def rust_guardrail_cost_by_unit(pricing_key: str, usage_units: Mapping[str, int]) -> Mapping[str, float | None] | None:
-    """What each usage counter of a Bedrock guardrail bills on the cost map row ``pricing_key``. None for a counter
-    the row has no price for."""
+def rust_web_search_per_call_cost(
+    model: str,
+    custom_llm_provider: str | None,
+    calls: int,
+    search_context_size: object,
+    row: Mapping[str, object],
+) -> float | None:
+    """What ``calls`` web searches bill on ``row`` at its price for the requested context size, medium when the
+    request names none of the three sizes."""
+    receipt: Final = price_query(
+        "assistant_tools",
+        _header(model, custom_llm_provider or ""),
+        {
+            "web_search": {
+                "requests": calls,
+                "context": search_context_size if search_context_size in ("low", "medium", "high") else None,
+            },
+            "defaults": _assistant_tool_defaults(),
+        },
+        row=row,
+    )
+    return None if receipt is None else receipt.total
+
+
+def rust_guardrail_cost_by_unit(
+    pricing_key: str, usage_units: Mapping[str, int], row: Mapping[str, object]
+) -> Mapping[str, float | None]:
+    """What each usage counter of a Bedrock guardrail bills on ``row``, the cost map row ``pricing_key``. None for a
+    counter the row has no price for. A negative count bills nothing."""
     receipt: Final = price_query(
         "guardrail",
         _header(pricing_key, "bedrock"),
-        {"usage_units": [{"unit": counter, "units": units} for counter, units in usage_units.items()]},
+        {"usage_units": [{"unit": counter, "units": max(units, 0)} for counter, units in usage_units.items()]},
+        row=row,
     )
-    if receipt is None:
-        return None
-    billed: Final = dict(receipt.guardrail_unit_costs)
+    billed: Final = {} if receipt is None else dict(receipt.guardrail_unit_costs)
     return {counter: billed.get(counter) for counter in usage_units}

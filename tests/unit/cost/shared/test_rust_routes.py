@@ -11,14 +11,15 @@ from litellm.cost.shared.rust_routes import (
     rust_ocr_batch_cost,
     rust_ocr_cost,
     rust_rerank_cost,
-    rust_returned_image_cost,
     rust_resolved_search_cost,
+    rust_returned_image_cost,
     rust_session_meter_cost,
     rust_speech_cost,
     rust_token_kind_cost,
     rust_transcription_cost,
     rust_vector_store_search_cost,
     rust_video_cost,
+    rust_web_search_per_call_cost,
 )
 from litellm.llms.base_llm.ocr.transformation import OCRResponse, OCRUsageInfo
 from litellm.types.utils import CompletionTokensDetailsWrapper, Usage
@@ -195,7 +196,9 @@ def test_guardrail_bills_each_priced_counter_and_leaves_an_unpriced_one_unknown(
     unit_prices: Final = litellm.model_cost["bedrock/guardrails"]["guardrail_cost_per_unit"]
 
     cost_by_unit: Final = rust_guardrail_cost_by_unit(
-        "bedrock/guardrails", {"contentPolicyUnits": 3, "wordPolicyUnits": 5, "unknownUnits": 2}
+        "bedrock/guardrails",
+        {"contentPolicyUnits": 3, "wordPolicyUnits": 5, "unknownUnits": 2},
+        litellm.model_cost["bedrock/guardrails"],
     )
 
     assert cost_by_unit == {
@@ -203,6 +206,22 @@ def test_guardrail_bills_each_priced_counter_and_leaves_an_unpriced_one_unknown(
         "wordPolicyUnits": 0.0,
         "unknownUnits": None,
     }
+
+
+@pytest.mark.parametrize(
+    ("search_context_size", "price_per_call"),
+    [("high", 0.5), (None, 0.25), ("unlisted-size", 0.25), ("low", 0.0)],
+)
+def test_web_searches_bill_per_call_at_the_rows_price_for_the_context_size(
+    search_context_size: str | None, price_per_call: float
+) -> None:
+    row: Final = {
+        "search_context_cost_per_query": {"search_context_size_medium": 0.25, "search_context_size_high": 0.5}
+    }
+
+    cost: Final = rust_web_search_per_call_cost("a-search-model", "openai", 3, search_context_size, row)
+
+    assert cost == 3 * price_per_call
 
 
 def test_returned_image_is_billed_at_the_deployments_own_image_price() -> None:

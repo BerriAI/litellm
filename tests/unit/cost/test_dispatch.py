@@ -9211,7 +9211,9 @@ def test_base_model_keeps_the_deployment_providers_image_price_when_its_own_prov
         size="1024-x-1024",
     )
 
-    assert cost == pytest.approx(litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"])
+    assert cost == pytest.approx(
+        litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"]
+    )
 
 
 @pytest.mark.parametrize(
