@@ -3039,7 +3039,8 @@ def test_a_gpt_5_base_model_keeps_the_params_a_known_foundry_deployment_name_lis
 
 _KNOWN_NAMES: Final = ("model-router", "Phi-4")
 _GPT_5_BASE_MODELS: Final = ("azure_ai/gpt-5.6-terra", "azure_ai/gpt-chat-latest")
-_GPT_5_ONLY_REQUESTS: Final = (
+_REASONING_BASE_MODELS: Final = (*_GPT_5_BASE_MODELS, "azure/o4-mini", "azure/o3")
+_BASE_MODEL_ONLY_REQUESTS: Final = (
     *(
         MappingProxyType({"reasoning_effort": level})
         for level in ("none", "minimal", "low", "medium", "high", "xhigh")
@@ -3049,10 +3050,10 @@ _GPT_5_ONLY_REQUESTS: Final = (
 
 
 @pytest.mark.parametrize("model", _KNOWN_NAMES)
-@pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
-@pytest.mark.parametrize("request_params", _GPT_5_ONLY_REQUESTS)
+@pytest.mark.parametrize("base_model", _REASONING_BASE_MODELS)
+@pytest.mark.parametrize("request_params", _BASE_MODEL_ONLY_REQUESTS)
 @pytest.mark.parametrize("drop_params", [False, True])
-def test_a_known_foundry_deployment_name_never_silently_drops_what_its_gpt_5_base_model_offers(
+def test_a_known_foundry_deployment_name_never_silently_drops_what_its_base_model_offers(
     local_model_cost_map: None,
     model: str,
     base_model: str,
@@ -3075,9 +3076,10 @@ def test_a_known_foundry_deployment_name_never_silently_drops_what_its_gpt_5_bas
         ("azure_ai/gpt-5.6-terra", MappingProxyType({"verbosity": "low"}), False),
         ("azure_ai/gpt-chat-latest", MappingProxyType({"reasoning_effort": "medium"}), True),
         ("azure_ai/gpt-chat-latest", MappingProxyType({"verbosity": "low"}), False),
+        ("azure/o4-mini", MappingProxyType({"reasoning_effort": "none"}), False),
     ],
 )
-def test_a_known_foundry_deployment_name_refuses_the_gpt_5_params_its_request_does_not_carry(
+def test_a_known_foundry_deployment_name_refuses_the_base_model_params_its_request_does_not_carry(
     local_model_cost_map: None, model: str, base_model: str, request_params: MappingProxyType[str, object], sent: bool
 ) -> None:
     refused: Final = _foundry_outcome(model, base_model, request_params, drop_params=False)
@@ -3092,7 +3094,7 @@ def test_a_known_foundry_deployment_name_refuses_the_gpt_5_params_its_request_do
 
 @pytest.mark.parametrize("model", _KNOWN_NAMES)
 @pytest.mark.parametrize("base_model", _GPT_5_BASE_MODELS)
-@pytest.mark.parametrize("request_params", _GPT_5_ONLY_REQUESTS)
+@pytest.mark.parametrize("request_params", _BASE_MODEL_ONLY_REQUESTS)
 def test_allowed_openai_params_still_sends_a_gpt_5_param_to_a_known_foundry_deployment_name(
     local_model_cost_map: None, model: str, base_model: str, request_params: MappingProxyType[str, object]
 ) -> None:

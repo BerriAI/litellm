@@ -390,28 +390,20 @@ def _without_tool_choice_when_no_tools(optional_params: Mapping[str, object]) ->
 
 class AzureAIStudioConfig(OpenAIConfig):
     @staticmethod
-    def _gpt_5_name(base_model: str) -> str | None:
-        name: Final = base_model.rsplit("/", 1)[-1]
-        return name if azureAIGPT5Config.is_model_gpt_5_model(name) else None
-
-    @staticmethod
     def gpt_5_base_model(model: str, base_model: str | None) -> str | None:
         """The deployment name a gpt-5-family base_model stands for, so a custom-named deployment takes the
         params and request shape of the deployment named after its base_model. A deployment named after a
         model LiteLLM knows keeps its own name, since its base_model then only sets pricing."""
         if base_model is None or azureAIGPT5Config.is_model_gpt_5_model(model) or has_catalog_entry(model, "azure_ai"):
             return None
-        return AzureAIStudioConfig._gpt_5_name(base_model)
+        name: Final = base_model.rsplit("/", 1)[-1]
+        return name if azureAIGPT5Config.is_model_gpt_5_model(name) else None
 
-    def params_from_base_model(self, model: str, base_model: str) -> list[str]:  # mutable-ok: joins a param list
+    def params_from_base_model(self, model: str, base_model: str) -> tuple[str, ...]:
         """The params a base_model adds to a deployment's own. On a deployment named after a model LiteLLM knows,
-        a gpt-5 base_model adds only the params that name's request carries, since the request keeps its shape."""
-        base_model_params: Final = self.get_supported_openai_params(base_model)
-        if (
-            self._gpt_5_name(base_model) is None
-            or azureAIGPT5Config.is_model_gpt_5_model(model)
-            or not has_catalog_entry(model, "azure_ai")
-        ):
+        a base_model adds only the params that name's request carries, since the request keeps its shape."""
+        base_model_params: Final = tuple(self.get_supported_openai_params(base_model))
+        if azureAIGPT5Config.is_model_gpt_5_model(model) or not has_catalog_entry(model, "azure_ai"):
             return base_model_params
         carried: Final = frozenset(
             (
@@ -421,7 +413,7 @@ class AzureAIStudioConfig(OpenAIConfig):
                 *((_REASONING_EFFORT,) if _catalog_levels(base_model) else ()),
             )
         )
-        return [param for param in base_model_params if param in carried]
+        return tuple(param for param in base_model_params if param in carried)
 
     @staticmethod
     def raise_if_base_model_bridge_would_drop_a_param(
