@@ -150,8 +150,8 @@ from litellm.responses.streaming_iterator import (
 )
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router import Router
+from litellm.router_api import fallback_target_name, fallback_targets
 from litellm.router_strategy.complexity_router.config import ComplexityRouterConfig
-from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets, fallback_target_name
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import (
     REASONING_EFFORT,
@@ -1115,12 +1115,10 @@ def _model_groups_reachable_from(
 
 
 def _next_model_groups(group: str, llm_router: Router, fallback_lists: tuple[object, ...]) -> frozenset[str]:
-    fallback_targets: Final = itertools.chain.from_iterable(
-        continuation_fallback_targets(fallbacks, (group,)) for fallbacks in fallback_lists
-    )
+    targets: Final = itertools.chain.from_iterable(fallback_targets(fallbacks, group) for fallbacks in fallback_lists)
     names: Final = (
         llm_router.registry().resolve(group, kind="alias"),
-        *(fallback_target_name(target) for target in fallback_targets),
+        *(fallback_target_name(target) for target in targets),
     )
     return frozenset(name for name in names if name is not None)
 

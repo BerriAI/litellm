@@ -332,6 +332,16 @@ def fallback_target_name(target: object) -> str | None:
     return target_name(target)
 
 
+def fallback_targets(fallbacks: object, model_group: str) -> Sequence[object]:
+    """
+    The targets a router fallbacks list sends ``model_group`` to, the whole list when it is in the
+    request-level form (was ``continuation_fallback_targets``). Needs no router instance.
+    """
+    from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets
+
+    return continuation_fallback_targets(fallbacks, (model_group,))
+
+
 def request_fallback_chain(
     fallbacks: Sequence[Mapping[str, list[str]]],  # mutable-ok: the fallbacks config shape
     request_kwargs: Mapping[str, object],
