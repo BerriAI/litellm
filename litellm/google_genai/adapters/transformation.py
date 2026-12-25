@@ -1,10 +1,9 @@
 import json
 import re
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType, TracebackType
-from typing import Annotated, Final, NoReturn, TypeAlias, TypeVar, cast
+from typing import Annotated, Final, TypeAlias, TypeVar, cast
 
 from pydantic import (
     AllowInfNan,
@@ -165,43 +164,19 @@ def _first_present(config: Mapping[str, object], keys: Sequence[str]) -> object 
     return next((config[key] for key in keys if config.get(key) is not None), None)
 
 
-@dataclass(frozen=True, slots=True)
-class _InvalidGenAIField:
-    field: str
-
-
-def _raise_invalid_field(invalid: _InvalidGenAIField, model: str, llm_provider: str | None) -> NoReturn:
-    raise BadRequestError(
-        message=f"generateContent {invalid.field} is not valid", model=model, llm_provider=llm_provider
-    )
-
-
-def _function_declarations(tool: object) -> tuple[Mapping[str, object], ...] | _InvalidGenAIField:
+def _function_declarations(tool: object) -> tuple[Mapping[str, object], ...]:
     declarations: Final = _first_present(as_str_mapping(tool) or _EMPTY_STR_MAPPING, _FUNCTION_DECLARATIONS_KEYS)
-    if declarations is None or as_str_mapping(declarations) is not None:
-        return ()
     if not isinstance(declarations, (list, tuple)):
-        return _InvalidGenAIField("tools[].functionDeclarations")
-    items: Final = tuple(item for item in _GENAI_CONTENT_PARTS.validate_python(declarations) if item is not None)
-    mappings: Final = tuple(as_str_mapping(item) for item in items)
-    if any(mapping is None for mapping in mappings):
-        return _InvalidGenAIField("tools[].functionDeclarations[]")
-    return tuple(mapping for mapping in mappings if mapping is not None)
+        return ()
+    items: Final = _GENAI_CONTENT_PARTS.validate_python(declarations)
+    return tuple(mapping for item in items if (mapping := as_str_mapping(item)) is not None)
 
 
-def _tool_choice(tool_config: object) -> ChatCompletionToolChoiceValues | _InvalidGenAIField:
-    fields: Final = as_str_mapping(tool_config)
-    if fields is None:
-        return _InvalidGenAIField("toolConfig")
-    calling_config: Final = _first_present(fields, _FUNCTION_CALLING_CONFIG_KEYS)
-    if calling_config is None:
-        return "auto"
-    calling_fields: Final = as_str_mapping(calling_config)
-    if calling_fields is None:
-        return _InvalidGenAIField("toolConfig.functionCallingConfig")
-    mode: Final = calling_fields.get("mode")
-    if isinstance(mode, (list, dict)):
-        return _InvalidGenAIField("toolConfig.functionCallingConfig.mode")
+def _tool_choice(tool_config: object) -> ChatCompletionToolChoiceValues:
+    calling_config: Final = as_str_mapping(
+        _first_present(as_str_mapping(tool_config) or _EMPTY_STR_MAPPING, _FUNCTION_CALLING_CONFIG_KEYS)
+    )
+    mode: Final = calling_config.get("mode") if calling_config is not None else None
     return _TOOL_CHOICE_BY_MODE.get(mode, "auto") if isinstance(mode, str) else "auto"
 
 
@@ -719,20 +694,13 @@ class GoogleGenAIAdapter:
             if isinstance(tools, list) and len(tools) > 0:
                 # Tools are in Google GenAI format, transform them
                 openai_tools: Final = self._transform_google_genai_tools_to_openai(tools)
-                if isinstance(openai_tools, _InvalidGenAIField):
-                    _raise_invalid_field(
-                        openai_tools, model, litellm_params.custom_llm_provider if litellm_params else None
-                    )
 
                 if openai_tools:
                     completion_request["tools"] = openai_tools
 
         # Handle tool_config (tool choice)
         if tool_config:
-            tool_choice: Final = self._transform_google_genai_tool_config_to_openai(tool_config)
-            if isinstance(tool_choice, _InvalidGenAIField):
-                _raise_invalid_field(tool_choice, model, litellm_params.custom_llm_provider if litellm_params else None)
-            completion_request["tool_choice"] = tool_choice
+            completion_request["tool_choice"] = self._transform_google_genai_tool_config_to_openai(tool_config)
 
         #########################################################
         # forward any litellm specific params
@@ -780,14 +748,12 @@ class GoogleGenAIAdapter:
     def _transform_google_genai_tools_to_openai(
         self,
         tools: Sequence[object],
-    ) -> list[ChatCompletionToolParam] | _InvalidGenAIField:
+    ) -> list[ChatCompletionToolParam]:
         """Transform Google GenAI tools to OpenAI tools format"""
         openai_tools: Final = list[_JsonDict]()
 
         for tool in tools:
-            if isinstance(declarations := _function_declarations(tool), _InvalidGenAIField):
-                return declarations
-            for func_decl in declarations:
+            for func_decl in _function_declarations(tool):
                 function_chunk: _JsonDict = {"name": name if isinstance(name := func_decl.get("name"), str) else ""}
 
                 if isinstance(description := func_decl.get("description"), str):
@@ -807,7 +773,7 @@ class GoogleGenAIAdapter:
     def _transform_google_genai_tool_config_to_openai(
         self,
         tool_config: object,
-    ) -> ChatCompletionToolChoiceValues | _InvalidGenAIField:
+    ) -> ChatCompletionToolChoiceValues:
         """Transform Google GenAI tool_config to OpenAI tool_choice"""
         return _tool_choice(tool_config)
 
