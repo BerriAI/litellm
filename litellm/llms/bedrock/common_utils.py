@@ -1289,7 +1289,8 @@ def bedrock_deployment_may_serve_claude(model: str, base_model: object) -> bool:
         return get_bedrock_base_model(base_model).startswith("anthropic")
     if get_bedrock_base_model(model).startswith("anthropic"):
         return True
-    return is_bedrock_arn(model) and not any(resource in model for resource in _ARN_RESOURCES_THAT_NAME_THEIR_MODEL)
+    arn: Final = without_bedrock_route_prefix(model.removeprefix("bedrock/"))
+    return arn.startswith("arn:") and not any(resource in arn for resource in _ARN_RESOURCES_THAT_NAME_THEIR_MODEL)
 
 
 def bedrock_capability_model(model: str, base_model: object) -> str:

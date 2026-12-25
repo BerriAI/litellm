@@ -4757,8 +4757,9 @@ _FUNCTION_WEATHER_TOOL: Final = {
             {"base_model": "us.amazon.nova-2-lite-v1:0"},
         ),
         ("bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.amazon.nova-2-lite-v1:0", {}),
+        ("bedrock/nova/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/agent", {}),
     ],
-    ids=["nova", "application-profile-of-nova", "system-profile-of-nova"],
+    ids=["nova", "application-profile-of-nova", "system-profile-of-nova", "nova-custom-model"],
 )
 def test_chat_completion_on_converse_answers_400_naming_a_claude_toolset_a_non_claude_model_cannot_run(
     monkeypatch: pytest.MonkeyPatch, model: str, litellm_params: dict[str, str]

@@ -84,10 +84,10 @@ from litellm.llms.anthropic.messages.utils import (
 )
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_CONVERSE_ROUTE_PREFIX,
+    BedrockModelInfo,
     bedrock_capability_model,
     bedrock_deployment_may_serve_claude,
     get_bedrock_base_model,
-    is_bedrock_arn,
 )
 from litellm.types.integrations.custom_logger import CONVERTED_STREAM_KEYS
 from litellm.types.llms.anthropic_messages.anthropic_response import (
@@ -172,12 +172,9 @@ def _carries_claude_toolsets(
     model: str, target_provider: str | None, deployment_model_info: Mapping[str, object] | None
 ) -> bool:
     route_model: Final = model.removeprefix("bedrock/")
-    routes_to_converse: Final = route_model.startswith(BEDROCK_CONVERSE_ROUTE_PREFIX) or (
-        is_bedrock_arn(route_model) and not route_model.startswith("invoke/")
-    )
     return (
         target_provider == "bedrock"
-        and routes_to_converse
+        and BedrockModelInfo.get_bedrock_route(route_model) == "converse"
         and bedrock_deployment_may_serve_claude(
             route_model, None if deployment_model_info is None else deployment_model_info.get("base_model")
         )

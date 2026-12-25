@@ -415,8 +415,19 @@ def test_claude_toolsets_reach_a_bedrock_arn_that_may_serve_claude(
         ("converse/arn:aws:bedrock:us-east-1:123456789012:foundation-model/amazon.nova-2-lite-v1:0", {}),
         ("converse/arn:aws:bedrock:us-east-1:123456789012:provisioned-model/agent", _NOVA_BASE_MODEL),
         ("arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", _NOVA_BASE_MODEL),
+        ("nova/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/agent", {}),
+        ("invoke/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/agent", _CLAUDE_BASE_MODEL),
+        ("llama/arn:aws:bedrock:us-east-1:123456789012:imported-model/agent", {}),
     ],
-    ids=["system-profile-of-nova", "foundation-model-arn-of-nova", "provisioned-nova", "application-profile-of-nova"],
+    ids=[
+        "system-profile-of-nova",
+        "foundation-model-arn-of-nova",
+        "provisioned-nova",
+        "application-profile-of-nova",
+        "nova-custom-model",
+        "claude-profile-on-invoke",
+        "imported-llama",
+    ],
 )
 def test_claude_toolsets_to_a_bedrock_arn_of_another_model_answer_400(
     monkeypatch: pytest.MonkeyPatch, model: str, base_model: dict[str, str]
