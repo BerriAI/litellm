@@ -4452,6 +4452,32 @@ def test_a_request_naming_the_deployments_own_api_base_keeps_the_deployment_key(
     _assert_gpt_request({endpoint: api_base}, {}, router, error)
 
 
+def test_a_fallback_groups_own_api_base_does_not_carry_the_requested_groups_key() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "openai/gpt-5.6",
+                    "api_key": f"{name}-server-key",
+                    "api_base": f"https://{name}.example/v1",
+                    "configurable_clientside_auth_params": ["api_base"],
+                },
+            }
+            for name in ("gpt-a", "gpt-z")
+        ]
+    )
+    request: Final = {"model": "gpt-a", "api_base": "https://gpt-z.example/v1", "fallbacks": ["gpt-z"]}
+    with pytest.raises(ValueError, match=_NEEDS_OWN_KEY):
+        is_request_body_safe(request_body=request, general_settings={}, llm_router=router, model="gpt-a")
+    assert is_request_body_safe(
+        request_body={**request, "api_base": "https://gpt-a.example/v1", "fallbacks": []},
+        general_settings={},
+        llm_router=router,
+        model="gpt-a",
+    )
+
+
 def test_the_deferred_body_check_leaves_the_api_key_check_to_the_second_pass() -> None:
     router: Final = _gpt_router(["api_base"])
     _assert_gpt_request({"api_base": _CALLER_HOST}, {}, router, None, defer_model_checks=True)

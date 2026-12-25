@@ -862,6 +862,7 @@ class _OptInGroups:
     every: tuple[str, ...]
     vertex_target: tuple[str, ...]
     team_id: str | None = None
+    reachable: tuple[str, ...] = ()
 
 
 _OptInKey = tuple[str | tuple[str, str | None], ...]
@@ -905,13 +906,13 @@ def _resolve_opt_in_groups(
             f"Rejected Request: the request names more than {_MAX_OPT_IN_FALLBACK_MODELS} fallback models, "
             "too many to check against configurable_clientside_auth_params."
         )
-    every: Final = _distinct_opt_in_groups(
-        _opt_in_model_groups(model, also_requested_models, llm_router, team_id), llm_router, team_id
-    )
+    reachable: Final = _opt_in_model_groups(model, also_requested_models, llm_router, team_id)
+    every: Final = _distinct_opt_in_groups(reachable, llm_router, team_id)
     return _OptInGroups(
         every=every,
         vertex_target=tuple(group for group in every if _model_group_reads_vertex_target(group, llm_router, team_id)),
         team_id=team_id,
+        reachable=tuple(sorted(reachable)),
     )
 
 
@@ -1023,8 +1024,8 @@ def _admin_chose_endpoint(
     if llm_router is None or not isinstance(value, str):
         return False
     groups: Final = opt_in_groups()
-    return bool(groups.every) and all(
-        _model_group_chose_endpoint(group, param, value, llm_router, groups.team_id) for group in groups.every
+    return bool(groups.reachable) and all(
+        _model_group_chose_endpoint(group, param, value, llm_router, groups.team_id) for group in groups.reachable
     )
 
 
