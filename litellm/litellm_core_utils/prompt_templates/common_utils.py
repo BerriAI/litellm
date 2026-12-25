@@ -13,7 +13,6 @@ from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Final, TypeAlias, TypeVar, cast
 
 from pydantic import TypeAdapter
-from rpds import HashTrieMap, HashTrieSet
 
 from litellm.constants import GEMINI_FILE_INSPECTION_KEYS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
@@ -333,6 +332,8 @@ _MOVED_PRIVATE_NAME_MODULES: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 if TYPE_CHECKING:
+    from rpds import HashTrieMap
+
     from litellm.litellm_core_utils.litellm_logging import Logging as LoggingClass
 
 
@@ -1182,6 +1183,8 @@ def unpack_defs(
 
     import copy
     from collections import deque
+
+    from rpds import HashTrieMap, HashTrieSet
 
     # Combine the defs handed down by the caller with defs/definitions found on
     # the current node.  Local keys shadow parent keys to match JSON-schema
