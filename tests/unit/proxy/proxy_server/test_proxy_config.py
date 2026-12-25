@@ -5674,6 +5674,38 @@ async def test_load_config_refuses_to_start_on_a_default_user_budget_that_user_n
     assert litellm.default_internal_user_params is None
 
 
+def test_a_db_stored_default_user_budget_that_user_new_refuses_never_reaches_new_users(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    current: Final = {"budget_duration": "30d", "max_budget": 5}
+    monkeypatch.setattr(litellm, "default_internal_user_params", current)
+    proxy_config: Final = ProxyConfig()
+    stored_row: Final = {
+        "default_internal_user_params": {"budget_limits": [{"budget_duration": "banana", "max_budget": 5}]}
+    }
+
+    with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):
+        for _ in range(2):
+            proxy_config._apply_litellm_settings_db_values(
+                proxy_config._prepared_db_settings_values("litellm_settings", stored_row)
+            )
+
+    assert litellm.default_internal_user_params == current
+    assert "budget_limits" not in get_new_internal_user_defaults(user_id="member-1")
+    refusals: Final = [
+        record.getMessage() for record in caplog.records if "default_internal_user_params" in record.getMessage()
+    ]
+    assert len(refusals) == 1
+    assert budget_duration_error("banana") in refusals[0]
+
+    proxy_config._apply_litellm_settings_db_values(
+        proxy_config._prepared_db_settings_values(
+            "litellm_settings", {"default_internal_user_params": {"budget_duration": "7d"}}
+        )
+    )
+    assert litellm.default_internal_user_params == {"budget_duration": "7d"}
+
+
 @pytest.mark.asyncio
 async def test_load_config_gives_a_member_add_user_the_default_budget_and_windows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

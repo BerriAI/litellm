@@ -6597,6 +6597,7 @@ class ProxyConfig:
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
+        self._db_default_user_params_refusal_logged: str | None = None
         self._bucket_models_refused: tuple[Mapping[str, object], frozenset[str]] | None = None
         self._bucket_config_at_start: Mapping[str, object] | None = None
         self._jwt_auth_turned_off: bool = False
@@ -9635,7 +9636,20 @@ class ProxyConfig:
             _apply_background_response_settings(self.litellm_settings.get("responses", {}))
         for key in LITELLM_SETTINGS_SAFE_DB_OVERRIDES:
             if key in db_values and (value := self.litellm_settings.get(key)) is not None:
+                if key == "default_internal_user_params" and self._refuses_db_default_user_params(value):
+                    continue
                 setattr(litellm, key, value)
+
+    def _refuses_db_default_user_params(self, value: SettingsJsonValue) -> bool:
+        budget_error: Final = default_internal_user_params_error(value)
+        if budget_error is not None and budget_error != self._db_default_user_params_refusal_logged:
+            verbose_proxy_logger.error(
+                "Ignoring litellm_settings.default_internal_user_params stored in the DB and keeping the current "
+                "value, since /user/new refuses it: %s. Save a valid value in Default User Settings to replace it",
+                budget_error,
+            )
+        self._db_default_user_params_refusal_logged = budget_error
+        return budget_error is not None
 
     def _should_load_db_object(self, object_type: str | SupportedDBObjectType) -> bool:
         return should_load_db_object(object_type=object_type)
