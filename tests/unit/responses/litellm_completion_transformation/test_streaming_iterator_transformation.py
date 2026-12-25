@@ -862,6 +862,33 @@ async def test_a_streamed_paused_claude_turn_resends_its_finished_search_with_th
     assert not any("Tokyo sister cities" in str(block.get("text", "")) for block in assistant_blocks)
 
 
+@pytest.mark.asyncio
+async def test_a_streamed_claude_search_from_an_unknown_provider_carries_no_result() -> None:
+    from litellm.llms.anthropic.chat.handler import ModelResponseIterator
+
+    parser: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=False, json_mode=False)
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="in-house-search-model",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [parser.chunk_parser(event) for event in _STREAMED_PAUSED_SEARCH_CHAIN]
+        ),
+        request_input="Play the sister city chain.",
+        responses_api_request={"tools": [{"type": "web_search"}]},
+        custom_llm_provider=None,
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode=False)
+
+    completed: Final = next(
+        event for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+    )
+    streamed_types: Final = [
+        event.item.type for event in events if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+    ]
+    assert "reasoning" not in streamed_types
+    assert [item.type for item in completed.response.output if item.type == "reasoning"] == []
+
+
 def test_tool_calls_present_only_in_final_response_are_emitted_before_completed():
     iterator = LiteLLMCompletionStreamingIterator(
         model="test-model",
