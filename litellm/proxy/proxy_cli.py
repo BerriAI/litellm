@@ -26,6 +26,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import StartupOutputSettings, print_startup_message, print_startup_warning, terminal_text
 from litellm._logging_facilities import LoggingSettings, configure_logging_facilities, server_logs_debug
+from litellm._process_defaults import DEV_ENV_EXPORTED_NAMES, DEV_ENV_HOT_RELOAD, names_exported_over_dotenv
 from litellm.constants import (
     DEFAULT_MAX_REQUEST_HEADER_SIZE,
     DEFAULT_NUM_WORKERS_LITELLM_PROXY,
@@ -722,21 +723,25 @@ class ProxyInitializationHelpers:
         return True
 
     @staticmethod
-    def configure_dev_reload(uvicorn_args: MutableMapping[str, object], config_path: str | None) -> None:
+    def configure_dev_reload(
+        uvicorn_args: MutableMapping[str, object], config_path: str | None, exported_names: tuple[str, ...]
+    ) -> None:
         """Wire up --reload (dev only): watch *.py, the --config YAML, and .env,
         and signal reloaded workers to re-read .env with override so edits to
         existing keys actually take effect rather than staying masked by the
-        value inherited from the reloader process."""
+        value inherited from the reloader process. ``exported_names`` keep the
+        value the shell gave them."""
         from litellm._logging import verbose_proxy_logger
 
         uvicorn_args.update(ProxyInitializationHelpers._get_reload_options(config_path))
-        os.environ["LITELLM_DEV_ENV_HOT_RELOAD"] = "True"
+        os.environ[DEV_ENV_HOT_RELOAD] = "True"
+        os.environ[DEV_ENV_EXPORTED_NAMES] = ",".join(exported_names)
         env_path: Final = os.path.join(os.getcwd(), ".env")
         ProxyInitializationHelpers._patch_statreload_extra_paths([config_path, env_path])
         verbose_proxy_logger.warning(
-            "LiteLLM --reload: worker processes re-read .env with override, so .env "
-            "values win over shell-exported environment variables. Unset a key in .env "
-            "to let a shell-exported value take precedence."
+            "LiteLLM --reload: worker processes re-read .env with override, so edits to .env take effect. "
+            "Shell-exported variables that differ from .env keep the exported value: %s",
+            ", ".join(exported_names) or "none",
         )
 
     _configure_dev_reload = configure_dev_reload
@@ -1637,6 +1642,7 @@ def run_server(
     control_plane: bool,
 ):
     dependencies: Final = ctx.find_object(CliDependencies) or CliDependencies()
+    exported_names: Final = names_exported_over_dotenv(os.environ) if reload else ()
     if cli_args:
         if cli_args == ("xai-oauth", "login"):
             from litellm.llms.xai.oauth import XAIOAuthAuthenticator
@@ -2341,7 +2347,7 @@ def run_server(
                 uvicorn_args["loop"] = loop_type
 
             if reload:
-                ProxyInitializationHelpers.configure_dev_reload(uvicorn_args, config)
+                ProxyInitializationHelpers.configure_dev_reload(uvicorn_args, config, exported_names)
 
             if num_workers > 1:
                 start_query_engine_reaper()
