@@ -2893,7 +2893,9 @@ def _request_debug_info(model: object, extra_kwargs: object, completion_kwargs: 
             kwargs=as_str_mapping(completion_kwargs) or _NO_LITELLM_PARAMS
         )
         shown_api_base: Final = _api_base_without_credentials(api_base) if api_base else ""
-        head: Final = f"\nModel: {model}" + (f"\nAPI Base: `{shown_api_base}`" if shown_api_base else "")
+        head: Final = (f"\nModel: {model}" if model else "") + (
+            f"\nAPI Base: `{shown_api_base}`" if shown_api_base else ""
+        )
         prompt: Final = (
             f"\nMessages: `{messages}`" if messages and litellm.redact_messages_in_exceptions is False else ""
         )

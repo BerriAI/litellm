@@ -9,7 +9,7 @@ import gc
 import json
 import time
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import datetime
 from typing import Final
 
@@ -466,15 +466,19 @@ class _CutStream(httpx.AsyncByteStream):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "cut",
+    "make_cut",
     [
-        httpx.ReadError("Response payload is not completed"),
-        httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
-        ConnectionResetError("Connection reset by peer"),
+        lambda: httpx.ReadError("Response payload is not completed"),
+        lambda: httpx.RemoteProtocolError("peer closed connection without sending complete message body"),
+        lambda: ConnectionResetError("Connection reset by peer"),
     ],
-    ids=lambda cut: type(cut).__name__,
+    ids=["ReadError", "RemoteProtocolError", "ConnectionResetError"],
 )
-async def test_a_stream_cut_mid_way_raises_its_own_error_naming_the_deployment(cut: Exception) -> None:
+@pytest.mark.parametrize("model", ["gemini/gemini-3.8-flash", None], ids=["model", "agent"])
+async def test_a_stream_cut_mid_way_raises_its_own_error_naming_the_deployment(
+    make_cut: Callable[[], Exception], model: str | None
+) -> None:
+    cut: Final = make_cut()
     logging_obj: Final = LitellmLogging(
         model="gemini/gemini-3.8-flash",
         messages=[{"role": "user", "content": "hi"}],
@@ -499,7 +503,7 @@ async def test_a_stream_cut_mid_way_raises_its_own_error_naming_the_deployment(c
     delta: Final = {"event_type": "step.delta", "id": "interaction-1", "delta": {"type": "text", "text": "Hel"}}
     iterator: Final = InteractionsAPIStreamingIterator(
         response=httpx.Response(200, stream=_CutStream((delta,), cut)),
-        model="gemini/gemini-3.8-flash",
+        model=model,
         interactions_api_config=GoogleAIStudioInteractionsConfig(),
         logging_obj=logging_obj,
         custom_llm_provider="gemini",
@@ -516,3 +520,4 @@ async def test_a_stream_cut_mid_way_raises_its_own_error_naming_the_deployment(c
     assert "API Base: `https://relay.example/gemini`" in debug_info
     assert "model_group: `interactions-alias`" in debug_info
     assert "deployment: `gemini/gemini-3.8-flash`" in debug_info
+    assert ("\nModel: " in debug_info) is (model is not None), debug_info

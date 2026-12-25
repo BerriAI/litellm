@@ -762,6 +762,7 @@ async def test_a_pass_through_stream_cut_mid_way_raises_its_error_naming_the_ups
     debug_info: Final = getattr(error, "litellm_debug_info", None)
     assert isinstance(debug_info, str)
     assert f"API Base: `{GEMINI_STREAM_URL}`" in debug_info
+    assert "Model: gemini-3.8-flash\n" in debug_info
     assert "Key Name: `alert-key`\nTeam: `alert-team`" in debug_info
     assert all(line in debug_info for line in deployment_lines), debug_info
     assert ("model_group" in debug_info) is bool(deployment_lines), debug_info

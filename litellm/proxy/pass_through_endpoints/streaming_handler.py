@@ -94,9 +94,15 @@ def _custom_llm_provider_of(litellm_logging_obj: LiteLLMLoggingObj) -> str | Non
 def _with_upstream_debug_info(error: Exception, litellm_logging_obj: LiteLLMLoggingObj, upstream_url: str) -> Exception:
     call_details: Final = as_str_mapping(litellm_logging_obj.model_call_details) or {}
     litellm_params: Final = as_str_mapping(call_details.get("litellm_params")) or {}
+    logged_model: Final = litellm_logging_obj.model
+    model: Final = (
+        logged_model
+        if logged_model and logged_model != "unknown"
+        else VertexPassthroughLoggingHandler.extract_model_from_url(upstream_url)
+    )
     return with_deployment_debug_info(
         error,
-        litellm_logging_obj.model,
+        model,
         _custom_llm_provider_of(litellm_logging_obj) or "",
         {**litellm_params, "api_base": upstream_url},
     )
