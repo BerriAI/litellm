@@ -650,6 +650,7 @@ from litellm.proxy.common_utils.healthy_model_filter import (
 from litellm.proxy.common_utils.hook_cache import HookCache
 from litellm.proxy.common_utils.html_forms.default_credentials_hint import should_hide_default_credentials_hint
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
+    ResolvedModelTarget,
     check_file_size_under_limit,
     decode_form_routing_fields,
     dispatched_url_model,
@@ -861,6 +862,7 @@ from litellm.proxy.litellm_pre_call_utils import (
     LiteLLMProxyRequestSetup,
     add_litellm_data_to_request,
     drop_client_set_user_api_key_fields,
+    global_then_key_alias_target,
     parse_litellm_settings_drop_params,
     request_routing_metadata,
     request_served_model,
@@ -21659,6 +21661,7 @@ async def async_queue_request(
             "body": copy.copy(data),  # use copy instead of deepcopy
         }
 
+        client_model_fields: Final = _client_requested_model_fields(request, data.get("model"))
         data["model"] = await _queued_served_model(request, data.get("model"), model, user_api_key_dict)
 
         # users can pass in 'user' param to /chat/completions. Don't override it
@@ -21741,7 +21744,7 @@ async def async_queue_request(
             async def produce_queue_stream() -> StreamingResponse | JSONResponse:
                 queued_stream: Final = await schedule_queued_call()
                 data["litellm_logging_obj"] = getattr(queued_stream, "logging_obj", None)
-                data.update(_client_requested_model_fields(request))
+                data.update(client_model_fields)
                 return await create_response(
                     generator=async_data_generator(
                         user_api_key_dict=user_api_key_dict,
@@ -21790,18 +21793,19 @@ async def _queued_served_model(
         user_model_view(),
         url_model.target if url_model is not None else query_model,
     )
-    if llm_router is None:
+    if llm_router is None or isinstance(selected, ResolvedModelTarget) or not isinstance(selected, str):
         return selected
+    prepared: Final = global_then_key_alias_target(selected, user_api_key_dict)
     settings: Final = await proxy_config.get_hierarchical_router_settings(
         user_api_key_dict=user_api_key_dict, prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj
     )
     if not isinstance(settings, Mapping):
-        return selected
-    return await resolve_per_request_model_group_alias(selected, settings, user_api_key_dict, llm_router) or selected
+        return prepared
+    return await resolve_per_request_model_group_alias(prepared, settings, user_api_key_dict, llm_router) or prepared
 
 
-def _client_requested_model_fields(request: Request) -> Mapping[str, str]:
-    client_model: Final = get_client_requested_model(request)
+def _client_requested_model_fields(request: Request, body_model: object) -> Mapping[str, str]:
+    client_model: Final = get_client_requested_model(request) or (body_model if isinstance(body_model, str) else None)
     return MappingProxyType({} if client_model is None else {"_litellm_client_requested_model": client_model})
 
 

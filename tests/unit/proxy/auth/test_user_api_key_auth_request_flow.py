@@ -11193,22 +11193,56 @@ async def test_queued_chat_is_authorized_and_routed_on_the_router_settings_model
 
 
 @pytest.mark.asyncio
-async def test_queued_chat_stream_names_the_model_the_client_sent_when_an_alias_rewrote_it(
+@pytest.mark.parametrize(
+    ("aliases", "models", "body_model", "query_model", "served"),
+    [
+        ({"alias-model": "gpt-a", "gpt-a": "gpt-b"}, ["gpt-a", "gpt-b"], "gpt-a", "alias-model", "gpt-a"),
+        ({"alias-model": "gpt-a"}, [], "key-alias", None, "gpt-a"),
+        ({"alias-model": "gpt-a"}, ["gpt-a", "gpt-b"], "gpt-a", "key-alias", "gpt-a"),
+        ({}, ["gpt-a", "gpt-b"], "key-alias-to-group", None, "gpt-b"),
+    ],
+    ids=["query-alias-resolved-once", "body-key-alias-then-team-alias", "query-key-alias-then-team-alias", "key-alias-only"],
+)
+async def test_queued_chat_serves_the_model_chat_would_after_key_and_team_aliases(
     monkeypatch: pytest.MonkeyPatch,
+    aliases: dict,
+    models: list,
+    body_model: str,
+    query_model: str | None,
+    served: str,
 ) -> None:
     router: Final = _queued_alias_router()
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
-    token: Final = _alias_token(monkeypatch, "team", {"alias-model": "gpt-a"}, ["gpt-a"])
-    body: Final = {"model": "alias-model", "messages": [{"role": "user", "content": "hi"}], "priority": 0, "stream": True}
+    token: Final = _alias_token(monkeypatch, "team", aliases, models).model_copy(
+        update={"aliases": {"key-alias": "alias-model", "key-alias-to-group": "gpt-b"}}
+    )
+    body: Final = {"model": body_model, "messages": [{"role": "user", "content": "hi"}], "priority": 0}
 
-    response: Final = await _queue_through_auth(token, router, body, None)
+    response: Final = await _queue_through_auth(token, router, body, query_model)
+
+    assert response.choices[0].message.content == served
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body_model", "query_model"), [("alias-model", None), ("gpt-b", "alias-model")], ids=["body-alias", "query-alias"]
+)
+async def test_queued_chat_stream_names_the_model_the_client_sent_when_an_alias_rewrote_it(
+    monkeypatch: pytest.MonkeyPatch, body_model: str, query_model: str | None
+) -> None:
+    router: Final = _queued_alias_router()
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
+    token: Final = _alias_token(monkeypatch, "team", {"alias-model": "gpt-a"}, ["gpt-a", "gpt-b"])
+    body: Final = {"model": body_model, "messages": [{"role": "user", "content": "hi"}], "priority": 0, "stream": True}
+
+    response: Final = await _queue_through_auth(token, router, body, query_model)
     raw: Final = b"".join([chunk if isinstance(chunk, bytes) else chunk.encode() async for chunk in response.body_iterator])
     chunks: Final = [
         json.loads(line[len(b"data: ") :]) for line in raw.splitlines() if line.startswith(b"data: {")
     ]
 
     assert chunks
-    assert {chunk["model"] for chunk in chunks} == {"alias-model"}
+    assert {chunk["model"] for chunk in chunks} == {body_model}
     assert "".join(chunk["choices"][0]["delta"].get("content") or "" for chunk in chunks if chunk["choices"]) == "gpt-a"
 
 
