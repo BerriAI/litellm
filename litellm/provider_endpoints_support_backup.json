@@ -5929,6 +5929,31 @@
         "a2a": true,
         "generateContent": true
       }
+    },
+    "nexroute": {
+      "display_name": "NexRoute (`nexroute`)",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": true,
+        "text_completion": true,
+        "embeddings": true,
+        "image_generations": true,
+        "image_edits": false,
+        "audio_transcriptions": true,
+        "audio_speech": true,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": false,
+        "batches": false,
+        "messages": true,
+        "interactions": true,
+        "systemone": false,
+        "a2a": true,
+        "generateContent": true
+      }
     }
   },
   "endpoints": {
