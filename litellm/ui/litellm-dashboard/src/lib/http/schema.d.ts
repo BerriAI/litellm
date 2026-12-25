@@ -55876,6 +55876,7 @@ export interface components {
         TokenCountRequest: {
             additional_drop_params?: components["schemas"]["JsonValue"];
             allowed_openai_params?: components["schemas"]["JsonValue"];
+            chat_template_kwargs?: components["schemas"]["JsonValue"];
             /** Contents */
             contents?: {
                 [key: string]: unknown;
@@ -55893,6 +55894,7 @@ export interface components {
             parallel_tool_calls?: components["schemas"]["JsonValue"];
             /** Prompt */
             prompt?: string | null;
+            reasoning?: components["schemas"]["JsonValue"];
             reasoning_effort?: components["schemas"]["JsonValue"];
             response_format?: components["schemas"]["JsonValue"];
             /** System */

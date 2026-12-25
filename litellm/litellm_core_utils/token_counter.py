@@ -766,7 +766,7 @@ _MEDIA_FILE_CHARS_PER_TOKEN: Final = 4
 _EmbeddingInputT = TypeVar("_EmbeddingInputT")
 
 
-def _max_input_tokens(model: str) -> int | None:
+def max_input_tokens(model: str) -> int | None:
     try:
         limit: Final = litellm.get_model_info(model).get("max_input_tokens")
     except Exception:  # noqa: BLE001  # get_model_info raises a bare Exception for an unmapped model
@@ -776,7 +776,7 @@ def _max_input_tokens(model: str) -> int | None:
 
 def _media_file_tokens(data: str, models: Sequence[str]) -> int:
     text_estimate: Final = len(data) // _MEDIA_FILE_CHARS_PER_TOKEN
-    ceilings: Final = tuple(map(_max_input_tokens, models))
+    ceilings: Final = tuple(map(max_input_tokens, models))
     known_ceilings: Final = tuple(ceiling for ceiling in ceilings if ceiling is not None)
     if not known_ceilings or len(known_ceilings) != len(ceilings):
         return text_estimate

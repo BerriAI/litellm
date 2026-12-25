@@ -224,6 +224,7 @@ from litellm.integrations.SlackAlerting.utils import add_langfuse_trace_id_to_al
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import (
+    UPSTREAM_USAGE_COST,
     attribute_or_none,
     coerce_token_limit,
     get_or_create_metadata_bucket,
@@ -6946,7 +6947,7 @@ class ProxyLogging:
         read_tap: "_ReadBytesTap[object] | None",
         provider_stream: object,
     ) -> "Callable[[Logging], Awaitable[None]] | None":
-        """Refuse a stream that error cut off before it parked a chat response, returning how to bill what the
+        """Refuse a stream that error cut off before it parked its response, returning how to bill what the
         provider sent so far on the failure row, or None when the stream is not refused here."""
         if read_tap is not None:
             if not ProxyLogging._refuse_messages_stream(request_data, error):
@@ -6957,18 +6958,20 @@ class ProxyLogging:
                 read_tap=read_tap,
                 provider_stream=provider_stream,
             )
-        if not ProxyLogging._refuse_cut_off_chat_stream(request_data, error, provider_stream):
+        if not ProxyLogging._refuse_cut_off_stream(request_data, error, provider_stream):
             return None
-        return partial(ProxyLogging._bill_cut_off_chat_stream, provider_stream)
+        return partial(ProxyLogging._bill_cut_off_stream, provider_stream)
 
     @staticmethod
-    def _refuse_cut_off_chat_stream(
-        request_data: Mapping[str, object], error: Exception, provider_stream: object
-    ) -> bool:
+    def _refuse_cut_off_stream(request_data: Mapping[str, object], error: Exception, provider_stream: object) -> bool:
         logging_obj: Final = request_data.get("litellm_logging_obj")
         if not isinstance(logging_obj, Logging) or not isinstance(error, _STREAM_REFUSAL_ERRORS):
             return False
-        if logging_obj.stream_success_claimed or not isinstance(getattr(provider_stream, "chunks", None), list):
+        if logging_obj.stream_success_claimed:
+            return False
+        if logging_obj.call_type not in _RESPONSES_CALL_TYPES and not isinstance(
+            getattr(provider_stream, "chunks", None), list
+        ):
             return False
         if getattr(logging_obj, "_deferred_stream_complete_args", None) is not None:
             return False
@@ -7037,6 +7040,16 @@ class ProxyLogging:
             await unlogged_billing(logging_obj)
 
     @staticmethod
+    async def _bill_cut_off_stream(provider_stream: object, logging_obj: Logging) -> None:
+        cut_off_responses: Final = await offload_token_count(partial_responses_incomplete_event_on_disconnect)(
+            provider_stream
+        )
+        if cut_off_responses is not None:
+            ProxyLogging._bill_cut_off_responses_stream(cut_off_responses, logging_obj)
+            return
+        await ProxyLogging._bill_cut_off_chat_stream(provider_stream, logging_obj)
+
+    @staticmethod
     async def _bill_cut_off_chat_stream(provider_stream: object, logging_obj: Logging) -> None:
         partial_response: Final = await offload_token_count(ProxyLogging._assemble_cut_off_chat_stream)(
             provider_stream, logging_obj
@@ -7066,7 +7079,8 @@ class ProxyLogging:
                 model=cut_off.response.model,
                 usage=ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(usage),
                 service_tier=served_tier if isinstance(served_tier, str) else None,
-            )
+            ),
+            bill=usage.cost if UPSTREAM_USAGE_COST in cut_off.response.hidden_params else None,
         )
 
     @staticmethod

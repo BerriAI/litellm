@@ -13,6 +13,8 @@ from typing import Final
 
 from litellm.types.utils import API_ROUTE_TO_CALL_TYPES, CallTypes
 
+_RESPONSES_API_CALL_TYPES: Final = frozenset({CallTypes.responses, CallTypes.aresponses})
+
 
 def _segment_matches(route_segment: str, pattern_segment: str) -> bool:
     """
@@ -79,6 +81,13 @@ def get_call_types_for_route(route: str) -> Sequence[CallTypes] | None:
         if _route_matches_pattern(route, pattern):
             return call_types
     return None
+
+
+def is_responses_api_route(route: str | None) -> bool:
+    if route is None:
+        return False
+    call_types: Final = get_call_types_for_route(route)
+    return call_types is not None and not _RESPONSES_API_CALL_TYPES.isdisjoint(call_types)
 
 
 def get_routes_for_call_type(call_type: CallTypes) -> list[str]:
