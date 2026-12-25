@@ -584,7 +584,7 @@ _SYNC_ENDPOINTS: Final = [
 def test_weighted_failover_moves_a_sync_call_to_another_deployment(
     monkeypatch: pytest.MonkeyPatch, endpoint: str, module: object, model: str, arguments: dict[str, object]
 ) -> None:
-    keys_called: list[object] = []
+    keys_called: Final[list[object]] = []
     answer: Final = object()
 
     def provider(**kwargs: object) -> object:
@@ -602,7 +602,7 @@ def test_weighted_failover_moves_a_sync_call_to_another_deployment(
     assert keys_called == ["bad", "good"]
 
 
-def test_sync_completion_stream_fails_over_to_another_deployment():
+def test_sync_completion_stream_fails_over_to_another_deployment() -> None:
     router: Final = Router(
         model_list=[
             {
@@ -617,7 +617,12 @@ def test_sync_completion_stream_fails_over_to_another_deployment():
             },
             {
                 "model_name": "test-model",
-                "litellm_params": {"model": "openai/gpt-6-luna", "api_key": "good", "mock_response": "ok from B", "weight": 0},
+                "litellm_params": {
+                    "model": "openai/gpt-6-luna",
+                    "api_key": "good",
+                    "mock_response": "ok from B",
+                    "weight": 0,
+                },
                 "model_info": {"id": "B"},
             },
         ],
