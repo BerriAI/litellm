@@ -1031,7 +1031,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         from litellm.litellm_core_utils.redact_messages import (
             redacted_litellm_params,
             redacted_mcp_tool_call_entry,
-            redacted_rerank_request_entries,
+            redacted_request_text_entries,
             redacted_standard_logging_payload,
         )
 
@@ -1053,7 +1053,7 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
         redacted_request: Final = (
             MappingProxyType(
                 {
-                    **redacted_rerank_request_entries(model_call_details),
+                    **redacted_request_text_entries(model_call_details),
                     **redacted_mcp_tool_call_entry(model_call_details),
                 }
             )
