@@ -58,6 +58,7 @@ from litellm.litellm_core_utils.core_helpers import (
     normalize_drop_params,
     require_attributes,
     require_get,
+    should_return_raw_model_name,
     str_param,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import (
@@ -3585,7 +3586,8 @@ async def _aresponses_websocket(
     first_message: Final = kwargs.get("first_message")
     client_model: Final = (
         None
-        if any(AzureFoundryModelInfo.is_model_router_call(model=name) for name in (model, responses_ws_client_model))
+        if should_return_raw_model_name(_STR_MAPPING.validate_python(kwargs))
+        or any(AzureFoundryModelInfo.is_model_router_call(model=name) for name in (model, responses_ws_client_model))
         else responses_ws_client_model
     )
     ignores_persistent: Final = _ignores_persistent_reasoning(responses_api_provider_config)

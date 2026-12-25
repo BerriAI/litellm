@@ -23,6 +23,7 @@ import respx
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 
+from litellm.constants import RETURN_RAW_MODEL_NAME_METADATA_KEY
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
@@ -8549,15 +8550,16 @@ class _ProviderChunk(BaseModel):
 class TestResponsesWebSocketClientModel:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "model, client_model, reported_model",
+        "model, client_model, litellm_metadata, reported_model",
         [
-            ("openai/gpt-5.4-mini", "oai-alias", "oai-alias"),
-            ("azure/model-router", "azure-router", "gpt-5.4-mini-2026-03-17"),
-            ("azure/router-deployment", "model-router", "gpt-5.4-mini-2026-03-17"),
+            ("openai/gpt-5.4-mini", "oai-alias", {}, "oai-alias"),
+            ("openai/gpt-5.4-mini", "oai-alias", {RETURN_RAW_MODEL_NAME_METADATA_KEY: True}, "gpt-5.4-mini-2026-03-17"),
+            ("azure/model-router", "azure-router", {}, "gpt-5.4-mini-2026-03-17"),
+            ("azure/router-deployment", "model-router", {}, "gpt-5.4-mini-2026-03-17"),
         ],
     )
     async def test_native_relay_sends_the_client_model_and_logs_the_provider_model(
-        self, model: str, client_model: str, reported_model: str
+        self, model: str, client_model: str, litellm_metadata: Mapping[str, object], reported_model: str
     ):
         from unittest.mock import AsyncMock, patch
 
@@ -8618,6 +8620,7 @@ class TestResponsesWebSocketClientModel:
                     api_key="sk-test",
                     api_base="https://example-resource.openai.azure.com" if model.startswith("azure/") else None,
                     litellm_logging_obj=logging_obj,
+                    litellm_metadata=dict(litellm_metadata),
                     first_message=json.dumps({"type": "response.create", "model": client_model, "input": "hi"}),
                     responses_ws_client_model=client_model,
                 ),
