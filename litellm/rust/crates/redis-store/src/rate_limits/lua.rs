@@ -1,4 +1,4 @@
-//! The limiter's Lua, byte for byte as `main`'s Python registered it, so both share one script SHA.
+//! The limiter's Lua, byte for byte as Python registered it, so both share one script SHA.
 //! The exceptions are the window-guarded increment, which only Rust runs and which floors its counter at zero,
 //! and `TOKEN_INCREMENT`, which also opens a window for a scope that has none.
 

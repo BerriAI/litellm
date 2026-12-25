@@ -44,6 +44,7 @@ from litellm.integrations.datadog.datadog_mock_client import (
 )
 from litellm.litellm_core_utils.core_helpers import require_get
 from litellm.litellm_core_utils.dd_tracing import tracer
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
@@ -506,11 +507,8 @@ class DataDogLogger(
                     end_time=end_time,
                 )
 
-            # Build headers
-            headers: Final[dict[str, str]] = {}  # mutable-ok: built here, sent as is
-            # Add API key if available (required for direct API, optional for agent)
-            if self.DD_API_KEY:
-                headers["DD-API-KEY"] = self.DD_API_KEY
+            # API key is required for the direct API and optional for the agent
+            headers: Final[Mapping[str, str]] = {"DD-API-KEY": self.DD_API_KEY} if self.DD_API_KEY else {}
 
             response: Final = self.sync_client.post(
                 url=self.intake_url,
@@ -729,7 +727,7 @@ class DataDogLogger(
 
         litellm_params: Final = require_get(kwargs.get("litellm_params", {}))
         metadata: Final = litellm_params.get("metadata", {}) or {}  # if litellm_params['metadata'] == None
-        messages: Final = kwargs.get("messages")
+        messages: Final = logged_request_messages(kwargs.get("messages"))
         optional_params: Final = kwargs.get("optional_params", {})
         call_type: Final = kwargs.get("call_type", "litellm.completion")
         cache_hit: Final = kwargs.get("cache_hit", False)

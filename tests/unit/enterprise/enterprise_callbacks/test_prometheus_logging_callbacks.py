@@ -867,6 +867,7 @@ async def test_async_post_call_failure_hook(prometheus_logger, known_model_route
             client_ip=None,
             user_agent=None,
             api_provider="openai",
+            service_tier=None,
         )
     finally:
         litellm.prometheus_emit_rate_limit_labels = original_emit

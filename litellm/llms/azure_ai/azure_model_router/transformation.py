@@ -127,7 +127,7 @@ class AzureModelRouterConfig(AzureAIStudioConfig):
         Returns:
             Dictionary with additional costs, or None if not applicable.
         """
-        from litellm.llms.azure_ai.cost_calculator import (
+        from litellm.cost.chat.providers.azure_ai import (
             calculate_azure_model_router_flat_cost,
         )
 

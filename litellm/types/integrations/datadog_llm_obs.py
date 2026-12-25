@@ -95,6 +95,7 @@ class LLMMetrics(TypedDict, total=False):
 class LLMObsPayload(TypedDict, total=False):
     parent_id: str
     trace_id: str
+    session_id: ReadOnly[str]
     apm_id: str
     span_id: str
     name: str

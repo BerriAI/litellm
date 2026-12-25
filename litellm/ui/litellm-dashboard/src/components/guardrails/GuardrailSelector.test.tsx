@@ -43,7 +43,7 @@ describe("GuardrailSelector", () => {
       },
     ];
 
-    vi.mocked(networking.getGuardrailsList).mockResolvedValue({
+    vi.mocked(networking.getUsableGuardrailsList).mockResolvedValue({
       guardrails: mockGuardrails,
     });
 
@@ -51,7 +51,7 @@ describe("GuardrailSelector", () => {
 
     // Verify API was called with correct token
     await waitFor(() => {
-      expect(networking.getGuardrailsList).toHaveBeenCalledWith(mockAccessToken);
+      expect(networking.getUsableGuardrailsList).toHaveBeenCalledWith(mockAccessToken);
     });
   });
 });
