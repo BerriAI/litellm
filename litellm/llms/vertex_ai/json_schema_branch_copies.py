@@ -68,6 +68,7 @@ class _DeclaredJsonSchema:
 class _JsonSchemaRewrite:
     root: Mapping[str, JsonValue]
     referenced_definitions: frozenset[int]
+    pin_copy: Callable[[JsonValue], JsonValue]
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,20 +293,16 @@ def _branch_property_definitions(
             yield from ((name, properties[name]) for name in _names_defined_in(branch.schema, names))
 
 
-def _const_as_enum(definition: JsonValue) -> JsonValue:
-    if not isinstance(definition, dict) or "const" not in definition:
-        return definition
-    other_keywords: Final = {keyword: value for keyword, value in definition.items() if keyword != "const"}
-    return {**other_keywords, "enum": [definition["const"]]}
-
-
 def _gemini_enforces_enum_value(value: JsonValue) -> bool:
     return isinstance(value, (str, int, float)) and not isinstance(value, bool)
 
 
 def _pins_values_gemini_ignores(definition: JsonValue) -> bool:
-    enum: Final = definition.get("enum") if isinstance(definition, dict) else None
-    return isinstance(enum, list) and not all(map(_gemini_enforces_enum_value, enum))
+    if not isinstance(definition, dict):
+        return False
+    enum: Final = definition.get("enum")
+    unenforced_enum: Final = isinstance(enum, list) and not all(map(_gemini_enforces_enum_value, enum))
+    return unenforced_enum or any("const" in subschema for subschema in (definition, *_nested_subschemas(definition)))
 
 
 def _single_value_enum(definition: JsonValue) -> bool:
@@ -332,9 +329,11 @@ def _one_enum(definitions: Sequence[JsonValue]) -> JsonValue:
     return {"enum": values} if declared_type is None else {"enum": values, "type": declared_type}
 
 
-def _merged_definition(definitions: Sequence[JsonValue], *, conjoined: bool) -> _MergedDefinition:
+def _merged_definition(
+    definitions: Sequence[JsonValue], pin_copy: Callable[[JsonValue], JsonValue], *, conjoined: bool
+) -> _MergedDefinition:
     distinct: Final = {id(definition): definition for definition in definitions}
-    as_enums: Final = map(_const_as_enum, distinct.values())
+    as_enums: Final = map(pin_copy, distinct.values())
     by_content: Final = {json.dumps(definition, sort_keys=True, default=str): definition for definition in as_enums}
     unique: Final = tuple(by_content.values())
     return _MergedDefinition(
@@ -462,6 +461,21 @@ def _one_of_groups_in(level: _JsonSchemaBranchLevel) -> Iterator[tuple[_JsonSche
     return (tuple(group) for _, group in groupby(one_of, key=lambda b: b.parent))
 
 
+def _admitted_types(schema: Mapping[str, JsonValue]) -> frozenset[str] | None:
+    match schema.get("type"):
+        case str() as json_type:
+            return frozenset({json_type.lower()})
+        case list() as json_types:
+            return frozenset(json_type.lower() for json_type in json_types if isinstance(json_type, str))
+        case _:
+            return None
+
+
+def _narrows_the_node_type(branch: Mapping[str, JsonValue], node_types: frozenset[str] | None) -> bool:
+    branch_types: Final = _admitted_types(branch)
+    return branch_types is not None and (node_types is None or not node_types <= branch_types)
+
+
 def _branches_keep_rules_the_copy_drops(
     levels: Sequence[_JsonSchemaBranchLevel], schema: Mapping[str, JsonValue], names: frozenset[str]
 ) -> bool:
@@ -474,22 +488,24 @@ def _branches_keep_rules_the_copy_drops(
     branches: Final = tuple(chain.from_iterable(level.branches for level in levels[1:]))
     objects: Final = tuple(branch.schema for branch in branches if not _excludes_objects(branch.schema))
     one_of_groups: Final = chain.from_iterable(map(_one_of_groups_in, levels[1:]))
+    node_types: Final = _admitted_types(schema)
     return (
         not all(_keeps_only_what_the_copy_carries(branch, required) for branch in objects)
+        or any(_narrows_the_node_type(branch, node_types) for branch in objects)
         or bool(_narrowed_declared_names(schema, branches))
         or not all(_alternatives_are_disjoint(group, names) for group in one_of_groups)
     )
 
 
 def _hoisted_properties(
-    schema: Mapping[str, JsonValue], root: Mapping[str, JsonValue], budget: _HoistBudget, declared_above: frozenset[str]
+    schema: Mapping[str, JsonValue], rewrite: _JsonSchemaRewrite, budget: _HoistBudget, declared_above: frozenset[str]
 ) -> tuple[Mapping[str, JsonValue], _HoistBudget]:
     missing: Final = _missing_required_names(schema, declared_above)
     if not missing or budget.search <= 0 or budget.copies <= 0:
         return _EMPTY_SCHEMA, budget
     names: Final = frozenset(missing)
     entry_limit: Final = budget.search // len(missing) + 1
-    levels: Final = _json_schema_branch_levels(schema, root, entry_limit)
+    levels: Final = _json_schema_branch_levels(schema, rewrite.root, entry_limit)
     search_left: Final = budget.search - (entry_limit - levels[-1].entries_left) * len(missing)
     if search_left < 0:
         return _EMPTY_SCHEMA, _HoistBudget(0, budget.copies)
@@ -501,7 +517,9 @@ def _hoisted_properties(
     )
     conjoined: Final = _conjoined_names(levels, names)
     merged: Final = {
-        name: _merged_definition(tuple(definition for _, definition in group), conjoined=name in conjoined)
+        name: _merged_definition(
+            tuple(definition for _, definition in group), rewrite.pin_copy, conjoined=name in conjoined
+        )
         for name, group in groupby(found, key=lambda item: item[0])
     }
     copies_left: Final = budget.copies - sum(merge.size for merge in merged.values())
@@ -575,9 +593,7 @@ def _with_branch_required_names_declared(
     if not isinstance(schema, dict) or depth > _MAX_JSON_SCHEMA_REWRITE_DEPTH:
         return _DeclaredJsonSchema(schema, budget)
     hoisted, budget_left = (
-        _hoisted_properties(schema, rewrite.root, budget, declared_above)
-        if hoists_left > 0
-        else (_EMPTY_SCHEMA, budget)
+        _hoisted_properties(schema, rewrite, budget, declared_above) if hoists_left > 0 else (_EMPTY_SCHEMA, budget)
     )
     declared: Final = schema.get("properties")
     with_hoisted: Final = (
@@ -649,7 +665,9 @@ def _referenced_definitions(root: Mapping[str, JsonValue]) -> frozenset[int]:
     return frozenset(chain.from_iterable(step.ids for step in takewhile(lambda step: bool(step.frontier), steps)))
 
 
-def declare_branch_required_names(parameters: Mapping[str, JsonValue]) -> JsonValue:
+def declare_branch_required_names(
+    parameters: Mapping[str, JsonValue], pin_copy: Callable[[JsonValue], JsonValue]
+) -> JsonValue:
     """
     Gemini answers 400 on a node whose `required` names are defined only in its anyOf, oneOf or allOf branches, and
     once the node declares a name it enforces only the node's own `properties` and `required`, ignoring every rule
@@ -660,14 +678,15 @@ def declare_branch_required_names(parameters: Mapping[str, JsonValue]) -> JsonVa
     `anyOf`), and no alternative defines it beside another declared name whose definition also differs between
     branches. A node gets no copy at all when a branch carries a rule the copy cannot carry (`not`, `maxProperties`,
     a closed `additionalProperties`, a `required` name the node does not require, or anything else outside
-    _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, or sits in a `oneOf` whose alternatives no
-    copied name's single value tells apart. A `const` or `enum` holding a boolean, null, object or array is not
-    copied, since Gemini enforces only string and number enums. Copies follow the order of `required`. Gemini
-    accepts a name an enclosing anyOf, oneOf or allOf node declares, and a `$defs` or `definitions` entry no `$ref`
-    reaches, so both stay as sent. A node whose `additionalProperties` is `false` or a non-empty schema, or whose
-    `properties` is not a map, stays as sent, and so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH, past
-    which Gemini answers "Message too deep". A schema with `$id` or `$anchor` below its root stays as sent, since a
-    copy would move a reference or an identifier into another resource. A path stops copying after
+    _BRANCH_KEYWORDS_THE_COPY_KEEPS), narrows a name the node declares, takes fewer types than the node (an
+    object-only branch under a nullable node), or sits in a `oneOf` whose alternatives no copied name's single value
+    tells apart. A copy that still holds a `const` after pinning, or an `enum` holding a boolean, null, object or
+    array, is not copied, since Gemini enforces only string and number enums. Copies follow the order of `required`.
+    Gemini accepts a name an enclosing anyOf, oneOf or allOf node declares, and a `$defs` or `definitions` entry no
+    `$ref` reaches, so both stay as sent. A node whose `additionalProperties` is `false` or a non-empty schema, or
+    whose `properties` is not a map, stays as sent, and so does a node deeper than _GEMINI_MAX_JSON_SCHEMA_DEPTH,
+    past which Gemini answers "Message too deep". A schema with `$id` or `$anchor` below its root stays as sent,
+    since a copy would move a reference or an identifier into another resource. A path stops copying after
     _MAX_JSON_SCHEMA_HOISTS_PER_PATH nodes. One schema checks at most _JSON_SCHEMA_SEARCH_BUDGET branch entries per
     missing name, and copies at most _JSON_SCHEMA_HOIST_BUDGET bytes plus its own size.
     """
@@ -677,7 +696,7 @@ def declare_branch_required_names(parameters: Mapping[str, JsonValue]) -> JsonVa
     budget: Final = _HoistBudget(
         _JSON_SCHEMA_SEARCH_BUDGET, _JSON_SCHEMA_HOIST_BUDGET + len(json.dumps(schema, default=str))
     )
-    rewrite: Final = _JsonSchemaRewrite(schema, _referenced_definitions(schema))
+    rewrite: Final = _JsonSchemaRewrite(schema, _referenced_definitions(schema), pin_copy)
     return _with_branch_required_names_declared(
         schema, rewrite, budget, _MAX_JSON_SCHEMA_HOISTS_PER_PATH, 0, _NO_NAMES
     ).schema

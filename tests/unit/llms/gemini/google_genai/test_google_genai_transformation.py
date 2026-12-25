@@ -348,7 +348,7 @@ def test_normalize_response_schema_declares_required_names_from_branches() -> No
     assert config_dict == {
         "responseJsonSchema": {
             **_REQUIRED_NAME_IN_BRANCHES,
-            "properties": {"name": {"enum": ["People", "Email"]}},
+            "properties": {"name": {"enum": ["People", "Email"], "type": "string"}},
         }
     }
 

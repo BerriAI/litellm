@@ -1546,6 +1546,12 @@ def _with_pinned_consts(parameters: Mapping[str, JsonValue]) -> dict[str, JsonVa
     return pinned
 
 
+def _pinned_copy(definition: JsonValue) -> JsonValue:
+    pinned: Final = deepcopy(definition)
+    _pin_scalar_consts(pinned, pins_empty_string=True)
+    return pinned
+
+
 def build_json_schema(parameters: Mapping[str, JsonValue], pin_consts: bool = True) -> JsonValue:
     """
     Build a JSON Schema for use with Gemini's responseJsonSchema parameter.
@@ -1570,7 +1576,7 @@ def build_json_schema(parameters: Mapping[str, JsonValue], pin_consts: bool = Tr
     # JSON Schema by adding conflicting fields to $ref nodes.
     # See: https://blog.google/technology/developers/gemini-api-structured-outputs/
     schema: Final = _with_pinned_consts(parameters) if pin_consts else dict(parameters)
-    return declare_branch_required_names(schema)
+    return declare_branch_required_names(schema, _pinned_copy)
 
 
 _build_json_schema = build_json_schema

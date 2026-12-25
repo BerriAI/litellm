@@ -4333,7 +4333,7 @@ def test_gemini_tool_mapping_keeps_a_true_property_nested_in_an_anyof_branch() -
 
 
 _NAME_BRANCHES: Final = ({"properties": {"name": {"const": "People"}}}, {"properties": {"name": {"const": "Email"}}})
-_NAME_AS_ENUMS: Final = {"enum": ["People", "Email"]}
+_NAME_AS_ENUMS: Final = {"enum": ["People", "Email"], "type": "string"}
 _UNION: Final = {"type": ["object", "null"], "anyOf": list(_NAME_BRANCHES), "required": ["name"]}
 
 
@@ -4394,7 +4394,7 @@ def test_build_json_schema_merges_hoisted_names_into_declared_properties() -> No
 
     assert build_json_schema(schema, pin_consts=False)["properties"] == {
         "other": {"type": "integer"},
-        "name": {"enum": ["People"]},
+        "name": {"enum": ["People"], "type": "string"},
     }
 
 
@@ -4472,7 +4472,7 @@ def test_build_json_schema_follows_refs_to_definition_names_with_escaped_charact
 ) -> None:
     schema: Final = {"$defs": {definition_name: _NAME_BRANCHES[0]}, "anyOf": [{"$ref": ref}], "required": ["name"]}
 
-    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"]}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"], "type": "string"}}
 
 
 def test_build_json_schema_stops_at_a_ref_cycle() -> None:
@@ -4505,7 +4505,7 @@ def test_build_json_schema_copies_number_values_gemini_enforces() -> None:
     }
 
     assert build_json_schema(schema, pin_consts=False)["properties"] == {
-        "name": {"anyOf": [{"enum": [1]}, {"enum": [1.5, "People"]}]}
+        "name": {"anyOf": [{"enum": [1], "type": "integer"}, {"enum": [1.5, "People"]}]}
     }
 
 
@@ -4639,7 +4639,7 @@ def test_build_json_schema_copies_nothing_from_a_branch_an_all_of_arm_keeps_from
         "required": ["name"],
     }
 
-    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["Email"]}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["Email"], "type": "string"}}
 
 
 def test_build_json_schema_keeps_values_of_different_types_as_separate_alternatives() -> None:
@@ -4651,6 +4651,38 @@ def test_build_json_schema_keeps_values_of_different_types_as_separate_alternati
     assert build_json_schema(schema)["properties"] == {
         "name": {"anyOf": [{"enum": [1], "type": "integer"}, {"enum": ["People"], "type": "string"}]}
     }
+
+
+def test_build_json_schema_pins_a_const_nested_inside_the_copied_definition() -> None:
+    payload: Final = {"type": "object", "properties": {"name": {"const": "People"}}, "required": ["name"]}
+    schema: Final = {"anyOf": [{"properties": {"payload": payload}}], "required": ["payload"]}
+
+    copied: Final = build_json_schema(schema, pin_consts=False)["properties"]["payload"]
+
+    assert copied["properties"]["name"] == {"enum": ["People"], "type": "string"}
+
+
+def _tag_branches(branch_type: JsonValue) -> list[JsonValue]:
+    return [{"type": branch_type, "properties": {"tag": {"const": tag}}} for tag in ("a", "b")]
+
+
+def test_build_json_schema_leaves_a_nullable_node_whose_branches_only_take_objects_as_sent() -> None:
+    schema: Final = {"type": ["object", "null"], "anyOf": _tag_branches("object"), "required": ["tag"]}
+
+    assert build_json_schema(schema, pin_consts=False) == schema
+
+
+@pytest.mark.parametrize(
+    ("node_type", "branch_type"),
+    [("object", "object"), (["object", "null"], ["object", "null"])],
+    ids=["object-node", "nullable-branches"],
+)
+def test_build_json_schema_declares_a_name_when_branches_take_every_type_the_node_takes(
+    node_type: JsonValue, branch_type: JsonValue
+) -> None:
+    schema: Final = {"type": node_type, "anyOf": _tag_branches(branch_type), "required": ["tag"]}
+
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"tag": {"enum": ["a", "b"], "type": "string"}}
 
 
 def test_build_json_schema_declares_a_name_its_branches_also_require() -> None:
@@ -4672,7 +4704,7 @@ def test_build_json_schema_declares_names_that_vary_in_separate_branch_groups() 
     }
 
     assert build_json_schema(schema, pin_consts=False)["properties"] == {
-        "kind": {"enum": ["text", "count"]},
+        "kind": {"enum": ["text", "count"], "type": "string"},
         "value": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
     }
 
@@ -4687,7 +4719,7 @@ def test_build_json_schema_declares_a_varying_name_beside_one_every_branch_defin
     }
 
     assert build_json_schema(schema, pin_consts=False)["properties"] == {
-        "kind": {"enum": ["text", "count"]},
+        "kind": {"enum": ["text", "count"], "type": "string"},
         "value": {"type": "string"},
     }
 
@@ -4700,7 +4732,7 @@ def test_build_json_schema_declares_a_varying_name_beside_one_every_branch_defin
 def test_build_json_schema_declares_a_name_beside_alternatives_that_cannot_be_objects(other: JsonValue) -> None:
     schema: Final = {"type": ["object", "null"], "anyOf": [_NAME_BRANCHES[0], other], "required": ["name"]}
 
-    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"]}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"], "type": "string"}}
 
 
 @pytest.mark.parametrize("node_type", ["OBJECT", ["OBJECT", "NULL"]], ids=["uppercase", "uppercase-type-list"])
@@ -4721,7 +4753,7 @@ def test_build_json_schema_declares_names_on_nodes_typed_in_uppercase(node_type:
 def test_build_json_schema_copies_no_definition_from_alternatives_that_cannot_be_objects(other: JsonValue) -> None:
     schema: Final = {"anyOf": [_NAME_BRANCHES[0], other], "required": ["name"]}
 
-    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"]}}
+    assert build_json_schema(schema, pin_consts=False)["properties"] == {"name": {"enum": ["People"], "type": "string"}}
 
 
 def test_build_json_schema_keeps_a_const_definitions_other_keywords() -> None:
