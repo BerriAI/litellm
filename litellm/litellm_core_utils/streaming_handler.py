@@ -395,6 +395,22 @@ def _tool_calling_choice_indices(upstream_choices: Sequence[object]) -> frozense
     )
 
 
+def _closes_audio(audio: object) -> bool:
+    fields: Final = as_str_mapping(audio)
+    return (fields.get("expires_at") if fields is not None else attribute_or_none(audio, "expires_at")) is not None
+
+
+def _ends_openai_chat_response(chunk: object) -> bool:
+    """OpenAI and Azure audio output streams send no finish_reason, so their end shows as the audio's closing
+    expires_at delta, or as the usage-only chunk that is only sent once the whole response is done."""
+    choices: Final = object_items(attribute_or_none(chunk, "choices"))
+    if not choices:
+        return attribute_or_none(chunk, "usage") is not None
+    return any(
+        _closes_audio(stored_attribute(attribute_or_none(choice, "delta"), AUDIO_ATTRIBUTE)) for choice in choices
+    )
+
+
 def _carries_payload(choice: StreamingChoices) -> bool:
     return choice.logprobs is not None or any(choice.delta.model_dump(exclude_none=True, exclude={"role"}).values())
 
@@ -791,6 +807,7 @@ class CustomStreamWrapper:
         self.carried_chunk_choice_fields: Mapping[int, Mapping[str, object]] = _NO_CHOICE_FIELDS_BY_INDEX
         self.intermittent_finish_reason: str | None = None  # finish reasons that show up mid-stream
         self.received_any_finish_reason = False  # a later chunk can reset intermittent_finish_reason
+        self.received_end_of_response = False
         self.special_tokens = [
             "<|assistant|>",
             "<|system|>",
@@ -2281,6 +2298,7 @@ class CustomStreamWrapper:
             response_obj = self.handle_openai_chat_completion_chunk(chunk)
             if response_obj is None:
                 return _ProviderChunkEarlyReturn(None)
+            self.received_end_of_response |= _ends_openai_chat_response(chunk)
             completion_obj["content"] = response_obj["text"]
             self.intermittent_finish_reason = response_obj.get("finish_reason", None)
             self.received_any_finish_reason |= response_obj["finish_reason"] is not None
@@ -2874,6 +2892,7 @@ class CustomStreamWrapper:
             and self.received_finish_reason is None
             and self.intermittent_finish_reason is None
             and not self.received_any_finish_reason
+            and not self.received_end_of_response
         )
 
     @staticmethod

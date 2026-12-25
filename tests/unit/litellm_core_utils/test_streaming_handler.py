@@ -3278,6 +3278,147 @@ async def test_stream_that_sends_no_chunks_keeps_the_default_stop(
 
     assert [c.choices[0].finish_reason for c in received if c.choices and c.choices[0].finish_reason] == ["stop"]
 
+_AUDIO_API_KEY: Final = "test-key"
+_AZURE_AUDIO_API_BASE: Final = "https://audio-stream.openai.azure.com"
+_AUDIO_CHUNK: Final[Mapping[str, object]] = {
+    "id": "chatcmpl-audio",
+    "object": "chat.completion.chunk",
+    "created": 1,
+    "model": "gpt-audio-1.5",
+}
+_AUDIO_USAGE: Final[Mapping[str, object]] = {
+    "prompt_tokens": 14,
+    "completion_tokens": 40,
+    "total_tokens": 54,
+    "completion_tokens_details": {"audio_tokens": 32, "text_tokens": 8},
+}
+
+
+def _audio_choice_chunk(delta: Mapping[str, object]) -> Mapping[str, object]:
+    return {**_AUDIO_CHUNK, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+
+
+_SPOKEN_REPLY: Final = (
+    _audio_choice_chunk({"role": "assistant", "content": None}),
+    _audio_choice_chunk({"audio": {"id": "audio_1", "transcript": ""}}),
+    _audio_choice_chunk({"audio": {"transcript": "Hello there, friend."}}),
+    _audio_choice_chunk({"audio": {"data": "AAAAAAAA"}}),
+)
+_TOOL_CALL_REPLY: Final = (
+    _audio_choice_chunk({"role": "assistant", "content": None}),
+    _audio_choice_chunk(
+        {
+            "tool_calls": [
+                {"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": ""}}
+            ]
+        }
+    ),
+    _audio_choice_chunk({"tool_calls": [{"index": 0, "function": {"arguments": '{"city":"Paris"}'}}]}),
+)
+_USAGE_ONLY_CHUNK: Final = {**_AUDIO_CHUNK, "choices": [], "usage": _AUDIO_USAGE}
+_AUDIO_CLOSE_CHUNK: Final = _audio_choice_chunk({"audio": {"expires_at": 1798176407}})
+
+
+def _sse_body(frames: Sequence[Mapping[str, object]]) -> bytes:
+    return b"".join(f"data: {json.dumps(frame)}\n\n".encode() for frame in frames) + b"data: [DONE]\n\n"
+
+
+def _audio_stream_route(
+    respx_mock: respx.MockRouter, provider: Literal["openai", "azure"], frames: Sequence[Mapping[str, object]]
+) -> None:
+    url: Final = (
+        "https://api.openai.com/v1/chat/completions"
+        if provider == "openai"
+        else f"{_AZURE_AUDIO_API_BASE}/openai/deployments/gpt-audio-1.5/chat/completions"
+    )
+    respx_mock.post(url__startswith=url).mock(
+        return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=_sse_body(frames))
+    )
+
+
+async def _stream_audio_reply(
+    provider: Literal["openai", "azure"], sync_mode: bool
+) -> tuple[CustomStreamWrapper, list[ModelResponseStream]]:
+    request: Final[Mapping[str, object]] = {
+        "model": f"{provider}/gpt-audio-1.5",
+        "api_key": _AUDIO_API_KEY,
+        "messages": [{"role": "user", "content": "Say hello in five words."}],
+        "modalities": ["text", "audio"],
+        "audio": {"voice": "alloy", "format": "pcm16"},
+        "stream": True,
+        **({"api_base": _AZURE_AUDIO_API_BASE, "api_version": "2025-04-01-preview"} if provider == "azure" else {}),
+    }
+    if sync_mode:
+        sync_stream: Final = litellm.completion(**request)
+        assert isinstance(sync_stream, CustomStreamWrapper)
+        return sync_stream, list(sync_stream)
+    async_stream: Final = await litellm.acompletion(**request)
+    assert isinstance(async_stream, CustomStreamWrapper)
+    return async_stream, [chunk async for chunk in async_stream]
+
+
+def _streamed_finish_reasons(chunks: Sequence[ModelResponseStream]) -> list[str]:
+    return [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices and chunk.choices[0].finish_reason]
+
+
+@pytest.mark.parametrize(
+    ("provider", "frames"),
+    [
+        pytest.param("openai", (*_SPOKEN_REPLY, _USAGE_ONLY_CHUNK, _AUDIO_CLOSE_CHUNK), id="openai-usage-then-close"),
+        pytest.param("openai", (*_SPOKEN_REPLY, _AUDIO_CLOSE_CHUNK), id="openai-without-usage"),
+        pytest.param("azure", (*_SPOKEN_REPLY, _AUDIO_CLOSE_CHUNK, _USAGE_ONLY_CHUNK), id="azure-close-then-usage"),
+        pytest.param("azure", (*_SPOKEN_REPLY, _AUDIO_CLOSE_CHUNK), id="azure-without-usage"),
+    ],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_audio_reply_that_streams_no_finish_reason_ends_with_stop_and_is_priced(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: Literal["openai", "azure"],
+    frames: Sequence[Mapping[str, object]],
+    sync_mode: bool,
+) -> None:
+    """OpenAI and Azure end an audio reply with the audio's expires_at delta and never send a finish_reason."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _audio_stream_route(respx_mock, provider, frames)
+
+    stream, chunks = await _stream_audio_reply(provider, sync_mode)
+
+    assert _streamed_finish_reasons(chunks) == ["stop"]
+    assert "".join(
+        str((chunk.choices[0].delta.audio or {}).get("transcript") or "") for chunk in chunks if chunk.choices
+    ) == ("Hello there, friend.")
+    response_cost: Final = stream._hidden_params["response_cost"]
+    assert isinstance(response_cost, float) and response_cost > 0
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_audio_model_tool_call_that_streams_no_finish_reason_ends_with_tool_calls_after_its_usage_chunk(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    """A forced tool call on gpt-audio streams no audio, so OpenAI's usage-only chunk is what closes it."""
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _audio_stream_route(respx_mock, "openai", (*_TOOL_CALL_REPLY, _USAGE_ONLY_CHUNK))
+
+    _, chunks = await _stream_audio_reply("openai", sync_mode)
+
+    assert _streamed_finish_reasons(chunks) == ["tool_calls"]
+
+
+@pytest.mark.parametrize("provider", ["openai", "azure"])
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_audio_reply_cut_before_its_closing_delta_still_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, provider: Literal["openai", "azure"], sync_mode: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    _audio_stream_route(respx_mock, provider, _SPOKEN_REPLY)
+
+    with pytest.raises(MidStreamFallbackError, match="Stream ended before a finish_reason was received"):
+        await _stream_audio_reply(provider, sync_mode)
+
 
 _ANTHROPIC_PARTIAL_EVENTS: Final[tuple[dict[str, object], ...]] = (
     {

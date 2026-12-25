@@ -260,6 +260,66 @@ def test_chat_stream_that_sends_only_done_still_completes_empty(gateway: Gateway
         assert text.rstrip().endswith("data: [DONE]"), text
 
 
+AudioEnding = Literal["audio-usage-then-close", "audio-close-only", "audio-cut"]
+
+
+def _audio_frames(identity: str, ending: AudioEnding) -> tuple[bytes, ...]:
+    """OpenAI and Azure audio replies carry no finish_reason. The audio's expires_at delta closes them, and the
+    usage-only chunk comes just before it when include_usage is on."""
+    chunk: Final = {"id": identity, "object": "chat.completion.chunk", "created": 1, "model": "gpt-audio-1.5"}
+
+    def delta(fields: Mapping[str, JsonValue]) -> bytes:
+        return _data({**chunk, "choices": [{"index": 0, "delta": dict(fields), "finish_reason": None}]})
+
+    spoken: Final = (
+        delta({"role": "assistant", "content": None}),
+        delta({"audio": {"id": "audio_1", "transcript": "Hello there"}}),
+        delta({"audio": {"data": "AAAAAAAA"}}),
+    )
+    usage: Final = _data({**chunk, "choices": [], "usage": _USAGE})
+    close: Final = delta({"audio": {"expires_at": 1798176407}})
+    match ending:
+        case "audio-usage-then-close":
+            return (*spoken, usage, close, b"data: [DONE]\n\n")
+        case "audio-close-only":
+            return (*spoken, close, b"data: [DONE]\n\n")
+        case "audio-cut":
+            return (*spoken, b"data: [DONE]\n\n")
+
+
+def _audio_upstream(ending: AudioEnding) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        assert request.method == "POST" and _TARGETS["openai"] in request.target, request.target
+        return Reply(content_type="text/event-stream", chunks=_audio_frames(f"upstream-{uuid.uuid4().hex}", ending))
+
+    return answering_model_discovery(respond)
+
+
+@pytest.mark.parametrize(
+    ("ending", "status"),
+    [("audio-usage-then-close", "success"), ("audio-close-only", "success"), ("audio-cut", "failure")],
+)
+def test_chat_audio_reply_without_a_finish_reason_completes_only_once_its_audio_closes(
+    gateway: Gateway, ending: AudioEnding, status: str
+) -> None:
+    with wire_server(_audio_upstream(ending)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(model="openai/gpt-audio-1.5", api_base=wire.url, api_key=_PROVIDER_KEY)
+        text, call_id = _post(
+            gateway,
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "modalities": ["text", "audio"],
+                "audio": {"voice": "alloy", "format": "pcm16"},
+                "messages": [{"role": "user", "content": f"Say hello {uuid.uuid4().hex}"}],
+            },
+        )
+        completed: Final = status == "success"
+        assert _finish_reasons(text) == (("stop",) if completed else ()), text
+        assert len(_chat_errors(text)) == (0 if completed else 1), text
+        assert spend_row(call_id)["status"] == status
+
+
 @pytest.mark.parametrize("family", ["openai", "anthropic", "gemini", "langgraph", "agentcore"])
 def test_chat_stream_with_a_provider_finish_reason_still_completes(gateway: Gateway, family: Family) -> None:
     with wire_server(_upstream(family)) as wire, gateway.scenario() as scenario:
