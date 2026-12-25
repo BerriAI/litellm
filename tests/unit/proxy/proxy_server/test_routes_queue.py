@@ -247,6 +247,43 @@ def test_a_queued_request_logs_none_of_the_callback_credentials_the_caller_sent_
     assert "queue-string-metadata" in logged
 
 
+def test_a_queued_request_applies_the_tags_the_caller_sent_in_string_metadata(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], patched_queue: MagicMock
+) -> None:
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "priority": 0,
+                "metadata": json.dumps({"tags": ["queue-string-tag"]}),
+            },
+        )
+    assert response.status_code == 200, response.text
+    forwarded_metadata: Final = patched_queue.schedule_acompletion.call_args.kwargs["metadata"]
+    assert "queue-string-tag" in forwarded_metadata["tags"]
+
+
+def test_a_queued_request_logs_none_of_the_user_api_key_fields_the_caller_sent_in_metadata(
+    client: TestClient, auth_as: Callable[..., AbstractContextManager[None]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _queue_router(monkeypatch, default_priority=0)
+    logger: Final = _QueueRequestLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    with auth_as():
+        response: Final = client.post(
+            "/queue/chat/completions",
+            json={
+                "model": "gpt-4",
+                "messages": [{"role": "user", "content": "hi"}],
+                "metadata": {"user_api_key_team_alias": "caller-spoofed-alias"},
+            },
+        )
+    assert response.status_code == 200, response.text
+    assert "caller-spoofed-alias" not in json.dumps(logger.requests.get_nowait()["litellm_params"], default=str)
+
+
 @pytest.mark.parametrize("storage_mode", [None, "latest_turn"])
 @pytest.mark.parametrize(
     ("key_setting", "team_setting", "stored"),
