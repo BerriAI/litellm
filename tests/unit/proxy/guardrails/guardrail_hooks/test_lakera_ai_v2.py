@@ -5,7 +5,7 @@ PR checklist requires at least one test in tests/test_litellm/.
 Additional tests live in tests/guardrails_tests/test_lakera_v2.py.
 """
 
-import importlib, logging, os
+import importlib, logging, os, uuid
 from collections.abc import Callable, Mapping
 from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2482,8 +2482,8 @@ async def test_call_v2_guard_returns_the_lakera_verdict_and_logs_it_without_the_
 @pytest.mark.parametrize(
     ("lakera_status", "expected_status"),
     [
-        *((status, 400) for status in (400, 401, 403, 404, 413, 422)),
-        *((status, status) for status in (408, 409, 429, 500, 503)),
+        *((status, 400) for status in (400, 404, 413, 422)),
+        *((status, status) for status in (401, 403, 408, 409, 429, 500, 503)),
     ],
 )
 async def test_lakera_error_response_names_the_guardrail_and_the_reason(
@@ -2516,6 +2516,82 @@ async def test_lakera_error_response_names_the_guardrail_and_the_reason(
     assert retry_after_seconds(raised.value) == 7.0
     logged: Final = request_data["metadata"]["standard_logging_guardrail_information"][0]
     assert logged["guardrail_status"] == "guardrail_failed_to_respond"
+
+
+def _rejected_key_handler(lakera_status: int) -> MagicMock:
+    request: Final = httpx.Request("POST", "https://api.lakera.ai/v2/guard")
+
+    def reject(**_: object) -> httpx.Response:
+        body: Final = {
+            "error": "ErrInvalidToken",
+            "message": "invalid authentication token",
+            "details": "",
+            "request_id": str(uuid.uuid4()),
+        }
+        response: Final = httpx.Response(lakera_status, json=body, request=request)
+        raise httpx.HTTPStatusError("Lakera error", request=request, response=response)
+
+    return MagicMock(post=AsyncMock(side_effect=reject))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lakera_status", [401, 403])
+async def test_a_rejected_lakera_key_on_one_deployment_still_gets_an_answer_from_the_other(
+    lakera_status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guardrail: Final = LakeraAIGuardrail(
+        api_key="test_key", guardrail_name="lakera-guard", event_hook="post_call", default_on=False
+    )
+    guardrail.async_handler = _rejected_key_handler(lakera_status)
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "mixed",
+                "litellm_params": {
+                    "model": "openai/guarded",
+                    "api_key": "test_key",
+                    "mock_response": "from guarded",
+                    "guardrails": ["lakera-guard"],
+                },
+            },
+            {
+                "model_name": "mixed",
+                "litellm_params": {"model": "openai/healthy", "api_key": "test_key", "mock_response": "from healthy"},
+            },
+        ],
+        num_retries=2,
+    )
+
+    answers: Final = [
+        (await router.acompletion(model="mixed", messages=[{"role": "user", "content": "hello"}]))
+        .choices[0]
+        .message.content
+        for _ in range(8)
+    ]
+
+    assert guardrail.async_handler.post.await_count >= 1, "the guarded deployment was never picked"
+    assert answers == ["from healthy"] * 8
+
+
+@pytest.mark.asyncio
+async def test_repeated_lakera_rejections_raise_the_same_message() -> None:
+    guardrail: Final = LakeraAIGuardrail(api_key="test_key", guardrail_name="lakera-guard")
+    guardrail.async_handler = _rejected_key_handler(401)
+
+    async def rejection_message() -> str:
+        with pytest.raises(BaseLLMException) as raised:
+            await guardrail.call_v2_guard(
+                messages=[{"role": "user", "content": "hello"}], request_data={"metadata": {}}, event_type="pre_call"
+            )
+        return raised.value.message
+
+    first: Final = await rejection_message()
+    assert first == await rejection_message()
+    assert first == (
+        "Guardrail 'lakera-guard' failed: Lakera returned 401: "
+        '{"error":"ErrInvalidToken","message":"invalid authentication token","details":""}'
+    )
 
 
 _CARD: Final = "4111 1111 1111 1111"
