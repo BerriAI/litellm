@@ -4390,22 +4390,12 @@ def test_only_an_admin_pinned_api_base_gets_the_deployment_key(
             False,
             id="embedding_config_with_whitespace_root_api_key",
         ),
-        pytest.param({"metadata": {"api_base": _CALLER_HOST}}, False, id="metadata_without_api_key"),
-        pytest.param({"metadata[api_base]": _CALLER_HOST}, False, id="form_metadata_without_api_key"),
+        pytest.param({"metadata": {"api_base": _CALLER_HOST}}, True, id="metadata_that_never_routes"),
+        pytest.param({"metadata[api_base]": _CALLER_HOST}, True, id="form_metadata_that_never_routes"),
         pytest.param(
             {"litellm_params": {"metadata": {"base_url": _CALLER_HOST}}},
-            False,
-            id="litellm_params_metadata_without_api_key",
-        ),
-        pytest.param(
-            {"api_key": "caller-key", "litellm_params": {"metadata": {"api_base": _CALLER_HOST}}},
             True,
-            id="litellm_params_metadata_with_root_api_key",
-        ),
-        pytest.param(
-            {"api_key": "caller-key", "litellm_metadata": {"api_base": _CALLER_HOST}},
-            True,
-            id="metadata_with_root_api_key",
+            id="litellm_params_metadata_that_never_routes",
         ),
         pytest.param(
             {"api_key": "caller-key", "fallbacks": [{"model": "gpt-5.6-mini", "api_base": _CALLER_HOST}]},
@@ -4433,12 +4423,17 @@ _CONFIGURED_HOST: Final = "https://configured.example/v1"
     [
         pytest.param((_CONFIGURED_HOST,), _CONFIGURED_HOST, None, id="the_deployments_own_api_base"),
         pytest.param((_CONFIGURED_HOST,), f"{_CONFIGURED_HOST}/", None, id="the_own_api_base_with_a_trailing_slash"),
+        pytest.param(
+            (_CONFIGURED_HOST,), "HTTPS://Configured.Example/v1", None, id="the_own_api_base_in_other_letter_case"
+        ),
+        pytest.param((_CONFIGURED_HOST,), "https://configured.example/V1", _NEEDS_OWN_KEY, id="another_path_case"),
         pytest.param((_CONFIGURED_HOST,), _CALLER_HOST, _NEEDS_OWN_KEY, id="another_api_base"),
         pytest.param((_CONFIGURED_HOST, None), _CONFIGURED_HOST, _NEEDS_OWN_KEY, id="one_of_two_deployments_set_it"),
     ],
 )
+@pytest.mark.parametrize("endpoint", ["api_base", "base_url"])
 def test_a_request_naming_the_deployments_own_api_base_keeps_the_deployment_key(
-    deployment_api_bases: tuple[str | None, ...], api_base: str, error: str | None
+    deployment_api_bases: tuple[str | None, ...], api_base: str, error: str | None, endpoint: str
 ) -> None:
     router: Final = Router(
         model_list=[
@@ -4447,14 +4442,14 @@ def test_a_request_naming_the_deployments_own_api_base_keeps_the_deployment_key(
                 "litellm_params": {
                     "model": "openai/gpt-5.6",
                     "api_key": "server-held-key",
-                    "configurable_clientside_auth_params": ["api_base"],
+                    "configurable_clientside_auth_params": [endpoint],
                     **({} if deployment_api_base is None else {"api_base": deployment_api_base}),
                 },
             }
             for deployment_api_base in deployment_api_bases
         ]
     )
-    _assert_gpt_request({"api_base": api_base}, {}, router, error)
+    _assert_gpt_request({endpoint: api_base}, {}, router, error)
 
 
 def test_the_deferred_body_check_leaves_the_api_key_check_to_the_second_pass() -> None:
