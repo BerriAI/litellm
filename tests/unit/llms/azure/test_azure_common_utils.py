@@ -3669,7 +3669,7 @@ _CHAT_BODY: Final = MappingProxyType(
 )
 
 
-def _chat_with(api_base: str, api_version: str, credential: Mapping[str, str]) -> object:
+def _chat_with(api_base: str, api_version: str, credential: Mapping[str, object]) -> object:
     return litellm.completion(
         model="azure/gpt-4.1",
         api_base=api_base,
@@ -3680,7 +3680,7 @@ def _chat_with(api_base: str, api_version: str, credential: Mapping[str, str]) -
     )
 
 
-def _embed_with(api_base: str, api_version: str, credential: Mapping[str, str]) -> object:
+def _embed_with(api_base: str, api_version: str, credential: Mapping[str, object]) -> object:
     return litellm.embedding(
         model="azure/text-embedding-3-small",
         api_base=api_base,
@@ -3709,7 +3709,7 @@ def test_azure_v1_api_sends_the_calls_ad_token_over_the_hosts_entra_identity(
     respx_mock,
     monkeypatch: pytest.MonkeyPatch,
     source: str,
-    call: Callable[[str, str, Mapping[str, str]], object],
+    call: Callable[[str, str, Mapping[str, object]], object],
     route_path: str,
     upstream_body: Mapping[str, object],
     credential: Mapping[str, str],
@@ -3724,6 +3724,33 @@ def test_azure_v1_api_sends_the_calls_ad_token_over_the_hosts_entra_identity(
     call(f"https://{host}/openai/v1", "v1", credential)
 
     assert route.calls.last.request.headers["authorization"] == expected_authorization
+
+
+@pytest.mark.parametrize("source", (*_HOST_ENTRA_SOURCES, None))
+@pytest.mark.parametrize(("call", "route_path", "upstream_body"), _V1_CALLS.values(), ids=_V1_CALLS.keys())
+def test_azure_v1_api_sends_the_calls_token_provider_over_its_static_token(
+    no_host_azure_credentials,
+    respx_mock,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str | None,
+    call: Callable[[str, str, Mapping[str, object]], object],
+    route_path: str,
+    upstream_body: Mapping[str, object],
+) -> None:
+    if source is not None:
+        _use_host_entra(source, monkeypatch)
+    host: Final = f"{uuid.uuid4().hex}.openai.azure.com"
+    route: Final = respx_mock.post(host=host, path=route_path).mock(
+        return_value=httpx.Response(200, json=dict(upstream_body))
+    )
+
+    call(
+        f"https://{host}/openai/v1",
+        "v1",
+        {"azure_ad_token": "caller-static-token", "azure_ad_token_provider": lambda: "caller-provider-token"},
+    )
+
+    assert route.calls.last.request.headers["authorization"] == "Bearer caller-provider-token"
 
 
 _DEPLOYMENT_CALLS: Final = {
@@ -3745,7 +3772,7 @@ def test_azure_call_api_key_wins_over_the_hosts_username_and_password(
     no_host_azure_credentials,
     respx_mock,
     monkeypatch: pytest.MonkeyPatch,
-    call: Callable[[str, str, Mapping[str, str]], object],
+    call: Callable[[str, str, Mapping[str, object]], object],
     route_path: str,
     upstream_body: Mapping[str, object],
     credential: Mapping[str, str],

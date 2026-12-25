@@ -913,8 +913,8 @@ class BaseAzureLLM(BaseOpenAILLM):
             )
             v1_token_provider: Final = (
                 v1_client_params.get("api_key")
-                or v1_client_params.get("azure_ad_token")
                 or v1_client_params.get("azure_ad_token_provider")
+                or v1_client_params.get("azure_ad_token")
             )
             v1_api_key: Final[str | Callable[[], str | Awaitable[str]] | None] = (
                 _async_azure_ad_token_provider(v1_token_provider)
@@ -986,6 +986,10 @@ class BaseAzureLLM(BaseOpenAILLM):
         azure_ad_token_provider = _callable_azure_ad_token_provider(litellm_params.get("azure_ad_token_provider"))
         # If we have api_key, then we have higher priority
         azure_ad_token = litellm_params.get("azure_ad_token")
+        has_static_azure_ad_token: Final = (
+            isinstance(azure_ad_token, str) and bool(azure_ad_token) and not azure_ad_token.startswith("oidc/")
+        )
+        mints_host_token: Final = not api_key and not has_static_azure_ad_token
 
         # litellm_params sometimes contains the key, but the value is None
         # We should respect environment variables in this case
@@ -1000,7 +1004,7 @@ class BaseAzureLLM(BaseOpenAILLM):
 
         max_retries: Final = _call_max_retries(litellm_params.get("max_retries"))
         timeout: Final = litellm_params.get("timeout")
-        if not api_key and azure_ad_token_provider is None and tenant_id and client_id and client_secret:
+        if mints_host_token and azure_ad_token_provider is None and tenant_id and client_id and client_secret:
             verbose_logger.debug("Using Azure AD Token Provider from Entra ID for Azure Auth")
             azure_ad_token_provider = get_azure_ad_token_from_entra_id(
                 tenant_id=tenant_id,
@@ -1008,7 +1012,7 @@ class BaseAzureLLM(BaseOpenAILLM):
                 client_secret=client_secret,
                 scope=scope,
             )
-        if not api_key and azure_ad_token_provider is None and azure_username and azure_password and client_id:
+        if mints_host_token and azure_ad_token_provider is None and azure_username and azure_password and client_id:
             verbose_logger.debug("Using Azure Username and Password for Azure Auth")
             azure_ad_token_provider = get_azure_ad_token_from_username_password(
                 azure_username=azure_username,
@@ -1025,7 +1029,7 @@ class BaseAzureLLM(BaseOpenAILLM):
                 azure_tenant_id=tenant_id,
                 scope=scope,
             )
-        elif not api_key and azure_ad_token_provider is None and litellm.enable_azure_ad_token_refresh is True:
+        elif mints_host_token and azure_ad_token_provider is None and litellm.enable_azure_ad_token_refresh is True:
             verbose_logger.debug(
                 "Using Azure AD token provider based on Service Principal with Secret workflow for Azure Auth"
             )
