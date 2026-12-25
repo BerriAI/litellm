@@ -154,7 +154,9 @@ def encode_interaction_response_id(
 ) -> InteractionBody:
     if not project or not location:
         return response_body
-    raw_id: Final = response_body.get("id")
-    if not isinstance(raw_id, str) or not raw_id:
-        return response_body
-    return {**response_body, "id": codec.encode(project, location, raw_id)}
+    references: Final = {
+        key: codec.encode(project, location, raw_id)
+        for key in ("id", "previous_interaction_id")
+        if isinstance(raw_id := response_body.get(key), str) and raw_id
+    }
+    return {**response_body, **references} if references else response_body

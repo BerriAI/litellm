@@ -58,6 +58,9 @@ async def test_only_the_item_id_in_the_path_is_rewritten(suffix: str) -> None:
         ({"id": "raw"}, "project", None),
         ({"status": "completed"}, "project", "global"),
         ({"id": ""}, "project", "global"),
+        ({"previous_interaction_id": "previous"}, None, "global"),
+        ({"previous_interaction_id": ""}, "project", "global"),
+        ({"previous_interaction_id": None}, "project", "global"),
     ],
 )
 def test_responses_without_a_complete_route_and_id_pass_through(
@@ -71,3 +74,12 @@ def test_response_encoding_keeps_other_fields_and_does_not_mutate_input() -> Non
     response: Final = encode_interaction_response_id(body, "origin", "global", _CODEC)
     assert response == {"id": _CODEC.encode("origin", "global", "first"), "status": "completed"}
     assert body == {"id": "first", "status": "completed"}
+
+
+@pytest.mark.parametrize("current", [{}, {"id": "next"}])
+def test_previous_interaction_reference_uses_the_same_route_as_the_current_id(current: dict[str, str]) -> None:
+    body: Final = {**current, "previous_interaction_id": "first", "status": "completed"}
+    response: Final = encode_interaction_response_id(body, "origin", "global", _CODEC)
+    assert response["previous_interaction_id"] == _CODEC.encode("origin", "global", "first")
+    assert response.get("id") == (_CODEC.encode("origin", "global", "next") if current else None)
+    assert body == {**current, "previous_interaction_id": "first", "status": "completed"}

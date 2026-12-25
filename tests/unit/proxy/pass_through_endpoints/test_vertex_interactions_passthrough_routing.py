@@ -268,6 +268,15 @@ def test_continuation_uses_the_previous_project_even_when_the_model_resolves_els
         "previous_interaction_id": _RAW,
     }
     assert result.json()["id"] not in ("next", opaque)
+    respx_mock.get(f"{_UPSTREAM}/next").respond(json={"id": "next", "previous_interaction_id": _RAW})
+    current: Final = proxy.get(f"{_SHORT}/{result.json()['id']}")
+    assert current.status_code == 200, current.text
+    previous: Final = current.json()["previous_interaction_id"]
+    assert previous == opaque
+    respx_mock.get(f"{_UPSTREAM}/{_RAW}").respond(json={"id": _RAW})
+    original: Final = proxy.get(f"{_SHORT}/{previous}")
+    assert original.status_code == 200, original.text
+    assert original.json()["id"] == opaque
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
