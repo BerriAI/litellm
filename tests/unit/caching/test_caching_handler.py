@@ -4576,3 +4576,33 @@ def test_sync_cached_stream_keeps_response_text_out_of_original_response(monkeyp
     assert from_cache == from_provider == "the code word is ZEBRA"
     assert len(recorder.cache_hit_original_responses) == 1, recorder.cache_hit_original_responses
     assert "ZEBRA" not in str(recorder.cache_hit_original_responses[0]), recorder.cache_hit_original_responses
+
+
+@pytest.mark.asyncio
+async def test_cached_async_text_completion_stream_replays_text_completion_chunks(monkeypatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type="local"))
+    request: Final = {
+        "model": "gpt-3.5-turbo-instruct",
+        "prompt": f"count upward {uuid.uuid4()}",
+        "mock_response": "four, five, six",
+        "stream": True,
+        "caching": True,
+    }
+
+    async def streamed_text() -> tuple[list[str], str]:
+        chunks: Final = [chunk async for chunk in await litellm.atext_completion(**request)]
+        return (
+            sorted({chunk.object for chunk in chunks}),
+            "".join(choice.text or "" for chunk in chunks for choice in chunk.choices),
+        )
+
+    async def stream_is_cached() -> None:
+        while not litellm.cache.cache.cache_dict:
+            await asyncio.sleep(0)
+
+    miss: Final = await streamed_text()
+    await asyncio.wait_for(stream_is_cached(), timeout=5)
+    hit: Final = await streamed_text()
+
+    assert miss == (["text_completion"], "four, five, six")
+    assert hit == miss
