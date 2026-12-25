@@ -20269,7 +20269,11 @@ class _ModelSeenByPreCallHooks(CustomLogger):
 
 
 def _alias_caller(
-    monkeypatch: pytest.MonkeyPatch, mapping: str | None, target: str, models: tuple[str, ...]
+    monkeypatch: pytest.MonkeyPatch,
+    mapping: str | None,
+    target: str,
+    models: tuple[str, ...],
+    router_settings: dict[str, object] | None = None,
 ) -> ProxyUserAPIKeyAuth:
     if mapping == "global model_alias_map":
         monkeypatch.setattr(litellm, "model_alias_map", {"my-chain": target})
@@ -20279,6 +20283,7 @@ def _alias_caller(
         models=list(models),
         team_model_aliases={"my-chain": target} if mapping == "team model_aliases" else None,
         aliases={"my-chain": target} if mapping == "key aliases" else {},
+        router_settings=router_settings,
     )
 
 
@@ -20289,6 +20294,7 @@ async def _authorized_then_served(
     config_models: tuple[tuple[str, str], ...],
     google_action: str | None = None,
     team_models: tuple[dict[str, object], ...] = (),
+    through_auth: bool = True,
 ) -> tuple[object, object, list[object]]:
     from litellm.proxy import proxy_server
 
@@ -20329,7 +20335,8 @@ async def _authorized_then_served(
         },
         receive,
     )
-    await normalize_model_for_auth(body, key, request, path)
+    if through_auth:
+        await normalize_model_for_auth(body, key, request, path)
     path_model: Final = request.path_params.get("model_name")
     authorized: Final = path_model if google_action else body["model"]
     data, _ = await ProxyBaseLLMRequestProcessing(
@@ -20434,6 +20441,29 @@ async def test_an_alias_to_a_latest_name_is_authorized_on_the_alias_then_served_
 ) -> None:
     key: Final = _alias_caller(monkeypatch, mapping, target, models)
     assert await _authorized_then_served(monkeypatch, key, requested, config_models) == (authorized, served, [served])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapping", ["key aliases", "team model_aliases", "global model_alias_map"])
+@pytest.mark.parametrize(
+    ("router_alias", "authorized"),
+    [({_LATEST_NAME: "other"}, "other"), ({_LATEST_NAME_VERSION: "other"}, "my-chain")],
+    ids=["router alias on the latest name", "router alias on its versioned model"],
+)
+async def test_an_alias_to_a_latest_name_follows_the_callers_router_alias_for_it(
+    monkeypatch: pytest.MonkeyPatch, mapping: str, router_alias: dict[str, object], authorized: str
+) -> None:
+    key: Final = _alias_caller(monkeypatch, mapping, _LATEST_NAME, (), {"model_group_alias": router_alias})
+    config_models: Final = (*_VERSIONED_CONFIG_MODELS, ("other", "openai/gpt-x"))
+    assert await _authorized_then_served(monkeypatch, key, "my-chain", config_models) == (
+        authorized,
+        "other",
+        ["other"],
+    )
+    assert (await _authorized_then_served(monkeypatch, key, "my-chain", config_models, through_auth=False))[1:] == (
+        "other",
+        ["other"],
+    )
 
 
 @pytest.mark.asyncio

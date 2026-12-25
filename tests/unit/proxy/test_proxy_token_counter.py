@@ -314,6 +314,34 @@ async def test_count_for_an_alias_to_a_latest_name_runs_on_its_versioned_config_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("alias_field", ["aliases", "team_model_aliases"])
+async def test_count_for_an_alias_to_a_latest_name_follows_the_callers_router_alias_for_it(
+    monkeypatch: pytest.MonkeyPatch, alias_field: str
+):
+    latest: Final = "anthropic/claude-opus-latest"
+    versioned: Final = expand_model_latest_alias(latest)[1]
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        Router(
+            model_list=[
+                {"model_name": "pinned", "litellm_params": {"model": versioned, "api_key": "k"}},
+                {"model_name": "other", "litellm_params": {"model": "groq/other-backend", "api_key": "k"}},
+            ]
+        ),
+    )
+    caller: Final = UserAPIKeyAuth(
+        **{alias_field: {"my-chain": latest}}, router_settings={"model_group_alias": {latest: "other"}}
+    )
+
+    response: Final = await count_request_tokens(
+        request=TokenCountRequest(model="my-chain", messages=[{"role": "user", "content": "hello"}]), caller=caller
+    )
+
+    assert response.model_used == "other-backend"
+
+
+@pytest.mark.asyncio
 async def test_count_refuses_a_saved_alias_target_the_key_may_not_call(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", _team_scoped_router())
 

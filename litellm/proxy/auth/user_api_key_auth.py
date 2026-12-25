@@ -464,6 +464,15 @@ async def _persistent_chat_budget_model(
     return request_served_model(selected, valid_token, alias, llm_router)
 
 
+def _latest_alias_chain_target(
+    aliases: object, requested: str, valid_token: UserAPIKeyAuth, llm_router: litellm.Router
+) -> str | None:
+    staged: Final = request_served_model(requested, valid_token, None, llm_router)
+    if staged == requested or not is_model_latest_alias(staged):
+        return None
+    return resolve_model_group_alias(aliases, staged)
+
+
 async def _resolve_router_settings_model_group_alias(
     request_data: dict[str, object],  # mutable-ok: the request body is rewritten in place for every downstream reader
     valid_token: UserAPIKeyAuth,
@@ -496,7 +505,12 @@ async def _resolve_router_settings_model_group_alias(
     if not isinstance(settings, Mapping):
         return
     aliases: Final = settings.get("model_group_alias")
-    target: Final = resolve_model_group_alias(aliases, rewritable) if rewritable is not None else None
+    target: Final = (
+        resolve_model_group_alias(aliases, rewritable)
+        or _latest_alias_chain_target(aliases, rewritable, valid_token, llm_router)
+        if rewritable is not None
+        else None
+    )
     url_model: Final = dispatched_url_model(request, target or requested)
     url_staged: Final = (
         apply_model_name_aliases(url_model.name, valid_token)

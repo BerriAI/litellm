@@ -17527,6 +17527,9 @@ async def _caller_served_count_model(model: str, caller: UserAPIKeyAuth | None, 
     prepared: Final = request_served_model(model, caller, None, llm_router)
     if llm_router is None:
         return prepared
+    routed: Final = await resolve_per_request_model_group_alias(prepared, settings, caller, llm_router)
+    if routed is not None:
+        return routed
     served: Final = prepared if prepared == model else alias_target_model(prepared, llm_router, caller.team_id)
     return await resolve_per_request_model_group_alias(served, settings, caller, llm_router) or served
 

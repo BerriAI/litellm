@@ -1556,13 +1556,45 @@ def saved_router_weights(router_settings: Mapping[str, object]) -> RouterWeights
         return None
 
 
+def _alias_staged_model(prepared: object, user_api_key_dict: UserAPIKeyAuth) -> object:
+    return global_then_key_alias_target(prepared, user_api_key_dict) if isinstance(prepared, str) else prepared
+
+
 def _alias_served_model(
     unaliased: object, prepared: object, user_api_key_dict: UserAPIKeyAuth, llm_router: Router | None
 ) -> object:
-    if not isinstance(prepared, str):
-        return prepared
-    target: Final = global_then_key_alias_target(prepared, user_api_key_dict)
-    return target if target == unaliased else alias_target_model(target, llm_router, user_api_key_dict.team_id)
+    target: Final = _alias_staged_model(prepared, user_api_key_dict)
+    if not isinstance(target, str) or target == unaliased:
+        return target
+    return alias_target_model(target, llm_router, user_api_key_dict.team_id)
+
+
+async def _served_router_settings_updates(
+    staged: object,
+    served: object,
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: Router,
+    proxy_config: ProxyConfig,
+    proxy_logging_obj: ProxyLogging,
+) -> Mapping[str, object]:
+    staged_updates: Final = await hierarchical_router_settings_updates(
+        requested_model=staged,
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        proxy_config=proxy_config,
+        proxy_logging_obj=proxy_logging_obj,
+        apply_model_group_alias=True,
+    )
+    if served == staged or "model" in staged_updates:
+        return staged_updates
+    return await hierarchical_router_settings_updates(
+        requested_model=served,
+        user_api_key_dict=user_api_key_dict,
+        llm_router=llm_router,
+        proxy_config=proxy_config,
+        proxy_logging_obj=proxy_logging_obj,
+        apply_model_group_alias=True,
+    )
 
 
 async def hierarchical_router_settings_updates(
@@ -4118,13 +4150,13 @@ class ProxyBaseLLMRequestProcessing:
 
         if llm_router is not None and proxy_config is not None:
             self.data.update(
-                await hierarchical_router_settings_updates(
-                    requested_model=self.data.get("model"),
-                    user_api_key_dict=user_api_key_dict,
-                    llm_router=llm_router,
-                    proxy_config=proxy_config,
-                    proxy_logging_obj=proxy_logging_obj,
-                    apply_model_group_alias=True,
+                await _served_router_settings_updates(
+                    _alias_staged_model(prepared_model, user_api_key_dict),
+                    self.data.get("model"),
+                    user_api_key_dict,
+                    llm_router,
+                    proxy_config,
+                    proxy_logging_obj,
                 )
             )
 
