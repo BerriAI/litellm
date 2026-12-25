@@ -942,17 +942,24 @@ class CustomStreamWrapper:
             verbose_logger.debug("could not restore correlation context: %s", restore_error)
 
     def __del__(self) -> None:
-        """Best-effort correlation-context cleanup for an abandoned async stream.
+        """Closes an abandoned sync stream, and does best-effort correlation-context cleanup for an abandoned async one.
 
-        Only meaningfully applies to streams created by wrapper_async(): it
+        A sync caller that drops the stream unfinished gets its provider
+        connection released here, at drop time. Python frees the wrapper by
+        reference count then, since the logging object no longer keeps it.
+        Waiting for the cyclic collector instead can close the connection
+        inside httpcore's pool lock while a later sync call holds it, which
+        deadlocks that call.
+
+        The correlation-context cleanup only meaningfully applies to streams created by wrapper_async(): it
         leaves contextvars "open" across the caller's iteration, so if the
         caller never fully consumes the stream - stops early, drops the
         reference, cancels it - none of the exit points
         _restore_consumer_correlation_context() is called from ever run. For a
-        sync stream (wrapper()), this is a no-op in practice: wrapper() never
+        sync stream (wrapper()), that part is a no-op in practice: wrapper() never
         stamps trace_id/session_id for sync calls in the first place (see
         Logging.__init__'s supports_correlation_logging), so there is nothing
-        for this to clean up.
+        for it to clean up.
 
         This is a best-effort fallback, not a guarantee: __del__ timing is
         unpredictable (delayed by cyclic GC, not guaranteed at interpreter
@@ -966,7 +973,25 @@ class CustomStreamWrapper:
         guarded=True additionally ensures it never clobbers a different,
         still-active call's context within that same Task if this fires late.
         """
+        if self._is_open_for_a_sync_caller():
+            try:
+                self.close()
+            except Exception as e:  # noqa: BLE001  # best-effort cleanup; a finalizer must not raise
+                verbose_logger.debug("CustomStreamWrapper.__del__: error closing an abandoned sync stream: %s", e)
         self._restore_consumer_correlation_context(guarded=True)
+
+    def _is_open_for_a_sync_caller(self) -> bool:
+        if getattr(self, "_closed", True) or getattr(self, "completion_stream", None) is None:
+            return False
+        logging_obj: Final[LiteLLMLoggingObject | None] = getattr(self, "logging_obj", None)
+        if logging_obj is None:
+            return False
+        litellm_params: Final = require_attributes(
+            _DECODED_JSON.validate_python(logging_obj.model_call_details.get("litellm_params", {})),
+            _ParamsLookupLike,
+            "get",
+        )
+        return logging_obj.is_sync_litellm_request(litellm_params)
 
     def close(self) -> None:
         stream_to_close: Final = cast(object, self.completion_stream)  # cast-ok: completion_stream is untyped

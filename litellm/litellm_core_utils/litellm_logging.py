@@ -545,6 +545,7 @@ last_fetched_at_keys: Final = None
 in_memory_dynamic_logger_cache: Final = DynamicLoggingCache()
 
 _ORIGINAL_RESPONSE_NOT_RETAINED: Final = '{"litellm_note":"raw response not retained"}'
+_STREAM_STARTED_ORIGINAL_RESPONSE: Final = "first stream response received"
 _ORIGINAL_RESPONSE_READER_CALLBACK_NAMES: Final = frozenset({"athina", "sentry", "wandb"})
 _FIRST_PARTY_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
 
@@ -2938,13 +2939,7 @@ class Logging(LiteLLMLoggingBaseClass):
         }
 
     def post_call(self, original_response, input=None, api_key=None, additional_args={}) -> None:
-        # Log the exact result from the LLM API, for streaming - log the type of response received
-        if isinstance(original_response, dict):
-            original_response = (
-                json.dumps(original_response, default=str)
-                if self._original_response_may_be_read()
-                else _ORIGINAL_RESPONSE_NOT_RETAINED
-            )
+        retained_response: Final = self._retained_original_response(original_response)
         try:
             preserve_original: Final = (
                 self.replaying_recovered_request
@@ -2987,7 +2982,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     }
                 else:
                     self.model_call_details["additional_args"] = additional_args
-            self.model_call_details["original_response"] = original_response
+            self.model_call_details["original_response"] = retained_response
             self.model_call_details["log_event_type"] = "post_api_call"
 
             attr: Literal["warning", "debug"]
@@ -3012,7 +3007,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     )
             redact_message_input_output_from_logging(
                 model_call_details=(self.model_call_details if hasattr(self, "model_call_details") else {}),
-                result=original_response,
+                result=retained_response,
             )
             # Input Integration Logging -> If you want to log the fact that an attempt to call the model was made
 
@@ -3024,6 +3019,17 @@ class Logging(LiteLLMLoggingBaseClass):
             )
         except Exception as e:
             verbose_logger.exception("LiteLLM.LoggingError: [Non-Blocking] Exception occurred while logging %s", e)
+
+    def _retained_original_response(self, original_response: object) -> object:
+        if isinstance(original_response, Iterator):
+            return _STREAM_STARTED_ORIGINAL_RESPONSE
+        if isinstance(original_response, dict):
+            return (
+                json.dumps(original_response, default=str)
+                if self._original_response_may_be_read()
+                else _ORIGINAL_RESPONSE_NOT_RETAINED
+            )
+        return original_response
 
     def _original_response_may_be_read(self) -> bool:
         return (

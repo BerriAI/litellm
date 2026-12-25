@@ -1,5 +1,6 @@
 import asyncio
 import datetime
+import gc
 import itertools
 import json
 import logging
@@ -12266,6 +12267,70 @@ async def test_leaving_an_async_with_block_closes_the_provider_stream():
     async with _wrapper_over(stream):
         pass
     assert stream.close_calls == 1
+
+
+class _RecordingSseBody(httpx.SyncByteStream):
+    def __init__(self) -> None:
+        self.closed: Final = threading.Event()
+
+    def __iter__(self) -> Iterator[bytes]:
+        for index in range(20):
+            chunk: Final = {
+                "id": "chatcmpl-dropped",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "dropped-stream-model",
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": f"word{index} "}}],
+            }
+            yield f"data: {json.dumps(chunk)}\n\n".encode()
+        yield b"data: [DONE]\n\n"
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+def _sse_client(body: _RecordingSseBody) -> httpx.Client:
+    return httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
+        )
+    )
+
+
+def _sync_stream_on(route: str, body: _RecordingSseBody) -> CustomStreamWrapper:
+    messages: Final = [{"role": "user", "content": "hi"}]
+    if route == "openai":
+        return completion(
+            model="openai/gpt-5.4-mini",
+            messages=messages,
+            stream=True,
+            client=OpenAI(api_key="test-key", base_url="http://openai.test/v1", http_client=_sse_client(body)),
+        )
+    return completion(
+        model=f"{route}/dropped-stream-model",
+        messages=messages,
+        stream=True,
+        api_key="test-key",
+        api_base=f"http://{route}.test/v1",
+        client=HTTPHandler(client=_sse_client(body)),
+    )
+
+
+def _read_then_drop(route: str, body: _RecordingSseBody, chunks_read: int) -> None:
+    stream: Final = _sync_stream_on(route, body)
+    _ = list(islice(stream, chunks_read))
+
+
+@pytest.mark.parametrize("route", ["openai", "hosted_vllm", "databricks"])
+@pytest.mark.parametrize("chunks_read", [0, 1])
+def test_a_dropped_sync_stream_closes_its_response_without_garbage_collection(route: str, chunks_read: int):
+    body: Final = _RecordingSseBody()
+    gc.disable()
+    try:
+        _read_then_drop(route, body, chunks_read)
+        assert body.closed.wait(timeout=10)
+    finally:
+        gc.enable()
 
 
 def _final_chunk_with_dict_usage(choices) -> ModelResponseStream:
