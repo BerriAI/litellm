@@ -2674,6 +2674,29 @@ def test_the_partial_response_billed_on_disconnect_carries_the_logging_objects_b
     ), "the bill is priced on the partial's own usage"
 
 
+@pytest.mark.parametrize(
+    ("finish_reason", "status"),
+    [("length", "incomplete"), ("content_filter", "incomplete"), ("stop", "completed")],
+)
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_streamed_message_item_done_status_agrees_with_the_terminal_response(
+    finish_reason: str, status: str, sync_mode: bool
+) -> None:
+    iterator: Final = _build_iterator([_chunk("Hello"), _chunk(" wor", finish_reason=finish_reason)])
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    message_item_done: Final = next(
+        event
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and _is_message_item(event)
+    )
+    terminal_message_statuses: Final = [item.status for item in events[-1].response.output if item.type == "message"]
+    assert terminal_message_statuses == [status]
+    assert message_item_done.item.status == status
+
+
 def _serialized_sequence_numbers(events: Iterable[BaseLiteLLMOpenAIResponseObject]) -> list[int]:
     payloads: Final = tuple(json.loads(event.model_dump_json()) for event in events)
     assert all("sequence_number" in payload for payload in payloads), [
@@ -2960,3 +2983,78 @@ async def test_a_refusal_right_after_thinking_written_after_text_completes_as_it
         ["output_text"],
         ["refusal"],
     ]
+
+
+_PLAN: Final = "I will check Linz first. "
+
+
+@pytest.mark.parametrize(
+    ("chunks_after_the_plan", "message_statuses"),
+    [
+        pytest.param(
+            (
+                _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(_PLAN)),
+                _chunk("Checking Linz", finish_reason="length"),
+            ),
+            ["completed", "incomplete"],
+            id="cut_on_the_text_after_the_thinking",
+        ),
+        pytest.param(
+            (_thinking_chunk("Linz or Graz? Li", "sig-cut", len(_PLAN)), _chunk("", finish_reason="length")),
+            ["completed"],
+            id="cut_on_the_thinking",
+        ),
+        pytest.param(
+            (
+                _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(_PLAN)),
+                _tool_call_chunk(finish_reason="length"),
+            ),
+            ["completed"],
+            id="cut_on_a_tool_call_after_the_thinking",
+        ),
+        pytest.param(
+            (
+                _thinking_chunk("Linz or Graz? Linz.", "sig-over-the-plan", len(_PLAN)),
+                _refusal_chunk("I can't help."),
+                _chunk("", finish_reason="content_filter"),
+            ),
+            ["completed", "incomplete"],
+            id="refused_after_the_thinking",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_cut_turn_that_wrote_thinking_after_text_marks_only_its_last_written_message_incomplete(
+    chunks_after_the_plan: tuple[ModelResponseStream, ...], message_statuses: list[str]
+) -> None:
+    iterator: Final = _build_iterator(
+        [_thinking_chunk("Which warehouse first?", "sig-over-nothing", None), _chunk(_PLAN), *chunks_after_the_plan]
+    )
+
+    events: Final = [event async for event in iterator]
+
+    done_messages: Final = [
+        (event.item.id, event.item.status)
+        for event in events
+        if event.type == "response.output_item.done" and event.item.type == "message"
+    ]
+    finished: Final = next(event.response.output for event in events if event.type == "response.incomplete")
+    assert done_messages == [(item.id, item.status) for item in finished if item.type == "message"]
+    assert [status for _, status in done_messages] == message_statuses
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
+async def test_a_message_written_before_a_cut_tool_call_says_incomplete_in_both_events(sync_mode: bool) -> None:
+    iterator: Final = _build_iterator([_chunk("I will run it. "), _tool_call_chunk(finish_reason="length")])
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    done_statuses: Final = [
+        event.item.status
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE and _is_message_item(event)
+    ]
+    assert events[-1].type == ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE
+    assert done_statuses == ["incomplete"]
+    assert [item.status for item in events[-1].response.output if item.type == "message"] == ["incomplete"]
