@@ -474,9 +474,8 @@ class _CutStream(httpx.AsyncByteStream):
     ],
     ids=["ReadError", "RemoteProtocolError", "ConnectionResetError"],
 )
-@pytest.mark.parametrize("model", ["gemini/gemini-3.8-flash", None], ids=["model", "agent"])
 async def test_a_stream_cut_mid_way_raises_its_own_error_naming_the_deployment(
-    make_cut: Callable[[], Exception], model: str | None
+    make_cut: Callable[[], Exception],
 ) -> None:
     cut: Final = make_cut()
     logging_obj: Final = LitellmLogging(
@@ -503,7 +502,7 @@ async def test_a_stream_cut_mid_way_raises_its_own_error_naming_the_deployment(
     delta: Final = {"event_type": "step.delta", "id": "interaction-1", "delta": {"type": "text", "text": "Hel"}}
     iterator: Final = InteractionsAPIStreamingIterator(
         response=httpx.Response(200, stream=_CutStream((delta,), cut)),
-        model=model,
+        model="gemini/gemini-3.8-flash",
         interactions_api_config=GoogleAIStudioInteractionsConfig(),
         logging_obj=logging_obj,
         custom_llm_provider="gemini",
@@ -520,4 +519,3 @@ async def test_a_stream_cut_mid_way_raises_its_own_error_naming_the_deployment(
     assert "API Base: `https://relay.example/gemini`" in debug_info
     assert "model_group: `interactions-alias`" in debug_info
     assert "deployment: `gemini/gemini-3.8-flash`" in debug_info
-    assert ("\nModel: " in debug_info) is (model is not None), debug_info

@@ -274,7 +274,10 @@ class InteractionsAPIStreamingIterator(BaseInteractionsAPIStreamingIterator):
     def _with_deployment_debug_info(self, error: Exception) -> Exception:
         details: Final[Mapping[str, object]] = self.logging_obj.model_call_details
         return with_deployment_debug_info(
-            error, self.model or "", self.custom_llm_provider or "", details.get("litellm_params")
+            error,
+            self.model or self.logging_obj.model or "",
+            self.custom_llm_provider or "",
+            details.get("litellm_params"),
         )
 
     def _handle_logging_completed_response(self):
