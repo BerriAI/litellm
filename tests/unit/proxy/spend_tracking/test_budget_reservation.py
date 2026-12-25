@@ -1099,6 +1099,7 @@ def test_a_gemini_media_body_reserves_its_counted_media_not_the_context_window(r
 def test_an_inline_gemini_video_is_held_at_the_audio_rate_when_its_soundtrack_bills_more_than_text() -> None:
     video_body: Final = _gemini_media_body(_gemini_media_part("inline-video"))
     image_body: Final = _gemini_media_body(_gemini_media_part("inline-image"))
+    webm_body: Final = _gemini_media_body({"inlineData": {"mimeType": "video/webm", "data": "GkXfow=="}})
     model_info: Final = {"input_cost_per_token": 5e-07, "input_cost_per_audio_token": 1e-06, "output_cost_per_token": 3e-06}
 
     def reserved(body: dict[str, object]) -> float | None:
@@ -1112,7 +1113,7 @@ def test_an_inline_gemini_video_is_held_at_the_audio_rate_when_its_soundtrack_bi
         )
 
     assert reserved(video_body) == pytest.approx(2_000 * 1e-06 + 64 * 3e-06)
-    assert reserved(image_body) == pytest.approx(2_000 * 5e-07 + 64 * 3e-06)
+    assert reserved(image_body) == reserved(webm_body) == pytest.approx(2_000 * 5e-07 + 64 * 3e-06)
 
 
 @pytest.mark.asyncio

@@ -653,12 +653,17 @@ def test_media_nested_in_a_gemini_function_response_counts_like_a_top_level_part
 _GEMINI_MEDIA_PREAMBLE_TOKENS: Final = 35
 
 
-def _gemini_media_tokens(media: dict[str, object], **fields: object) -> int:
+def _gemini_media_tokens(media: dict[str, object], served: str = GEMINI_MODEL, **fields: object) -> int:
     question: Final = {"text": "Describe it."}
-    with_media: Final = _gemini_tokens(_user(question, media), **fields)
-    text_only: Final = _gemini_tokens(_user(question), **fields)
-    assert with_media is not None and text_only is not None
-    return with_media - text_only
+
+    def counted(*parts: object) -> int:
+        tokens: Final = count_input_tokens_for_model(
+            request_body={"contents": [_user(*parts)], **fields}, model=served, served_models=(served,)
+        )
+        assert tokens is not None
+        return tokens
+
+    return counted(question, media) - counted(question)
 
 
 _IMAGE_FIELDS: Final = MappingProxyType(
@@ -713,6 +718,20 @@ def test_a_gemini_part_media_resolution_wins_over_the_config_one(config_field: s
     assert _gemini_media_tokens(_image(resolution="MEDIA_RESOLUTION_HIGH"), **low_config) == (
         _gemini_media_tokens(_image(resolution="MEDIA_RESOLUTION_HIGH"))
     )
+
+
+@pytest.mark.parametrize(
+    "part_resolution",
+    [{"level": "MEDIA_RESOLUTION_UNSPECIFIED"}, {"level": None}, {}, "MEDIA_RESOLUTION_UNSPECIFIED"],
+    ids=["unspecified-level", "null-level", "empty", "unspecified-string"],
+)
+def test_a_gemini_part_resolution_that_sets_no_level_keeps_the_config_one(part_resolution: object) -> None:
+    high_config: Final = {"generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}}
+
+    for media in (_image(), _pdf_part(_REPORT_PAGES), _video(20)):
+        assert _gemini_media_tokens(media | {"mediaResolution": part_resolution}, **high_config) == (
+            _gemini_media_tokens(media, **high_config)
+        )
 
 
 def test_a_gemini_body_setting_media_resolution_under_two_config_names_counts_the_larger() -> None:
@@ -786,6 +805,29 @@ def test_an_inline_gemini_pdf_counts_each_page_image_and_its_text(
     )
 
 
+def test_an_inline_gemini_pdf_holds_a_token_for_every_digit_of_its_text_because_gemini_bills_each_digit() -> None:
+    # gemini-4-neon on AI Studio billed 4,726 TEXT tokens for the native text of a 2-page ledger PDF on 2026-12-25,
+    # text LiteLLM's tokenizer counts at 2,867 because Gemini's tokenizer splits every digit
+    ledger: Final = tuple(f"{page} " + " ".join(f"{page}{row:06d}{row * 7919 % 10**9:09d}" for row in range(60)) for page in (1, 2))
+
+    assert _gemini_media_tokens(_pdf_part(ledger)) >= (
+        len(ledger) * 520 + sum(map(len, ledger)) + _GEMINI_MEDIA_PREAMBLE_TOKENS
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_gemini_body_with_an_inline_pdf_is_counted_without_blocking_the_event_loop() -> None:
+    request_body: Final = {"contents": [_user({"text": "Summarize it."}, _pdf_part(_REPORT_PAGES))]}
+
+    counting: Final = asyncio.create_task(
+        count_input_tokens(request_body=request_body, raw_body=None, models=(GEMINI_MODEL,))
+    )
+    await asyncio.sleep(0)
+
+    assert not counting.done()
+    assert (await counting)[GEMINI_MODEL] == count_input_tokens_for_model(request_body=request_body, model=GEMINI_MODEL)
+
+
 def test_each_page_of_an_inline_gemini_pdf_adds_its_page_image_and_its_text() -> None:
     two_pages: Final = _gemini_media_tokens(_pdf_part(_REPORT_PAGES[:2]))
     three_pages: Final = _gemini_media_tokens(_pdf_part(_REPORT_PAGES))
@@ -818,21 +860,34 @@ def _video(seconds: int, **fields: object) -> dict[str, object]:
 
 
 @pytest.mark.parametrize(
-    ("fields", "billed"),
+    ("served", "seconds", "fields", "billed"),
     [
-        # Input tokens a 20 s 640x360 MP4 with a soundtrack added on 2026-12-25: gemini-3.8-flash billed 1,320 VIDEO and
-        # 500 AUDIO on Vertex AI, and gemini-4-neon on AI Studio 2,020 VIDEO and 113 timestamp TEXT tokens at the
-        # default, 3,680 and 153 at 2 fps, and 5,980 and 113 at HIGH
-        pytest.param({}, 2133, id="defaults"),
-        pytest.param({"videoMetadata": {"fps": 2}}, 3833, id="two-fps"),
-        pytest.param({"video_metadata": {"fps": "2"}}, 3833, id="two-fps-as-a-string"),
-        pytest.param({"mediaResolution": {"level": "MEDIA_RESOLUTION_HIGH"}}, 6093, id="high"),
+        # Input tokens an MP4 with a soundtrack added on 2026-12-25. On Vertex AI gemini-3.8-flash billed a 20 s clip
+        # 1,320 VIDEO and 500 AUDIO tokens, 2,640 and 500 at 2 fps, 5,280 and 500 at HIGH, and a 60 s clip at 0.25 fps
+        # 990 and 1,500. On AI Studio gemini-4-neon billed 2,020 VIDEO and 113 timestamp TEXT tokens, 3,680 and 153,
+        # 5,980 and 113, and 2,865 and 183
+        pytest.param("vertex_ai/gemini-3.8-flash", 20, {}, 1820, id="flash-defaults"),
+        pytest.param("vertex_ai/gemini-3.8-flash", 20, {"videoMetadata": {"fps": 2}}, 3140, id="flash-two-fps"),
+        pytest.param(
+            "vertex_ai/gemini-3.8-flash",
+            20,
+            {"mediaResolution": {"level": "MEDIA_RESOLUTION_HIGH"}},
+            5780,
+            id="flash-high",
+        ),
+        pytest.param("vertex_ai/gemini-3.8-flash", 60, {"videoMetadata": {"fps": 0.25}}, 2490, id="flash-quarter-fps"),
+        pytest.param("gemini/gemini-4-neon", 20, {}, 2133, id="neon-defaults"),
+        pytest.param("gemini/gemini-4-neon", 20, {"video_metadata": {"fps": "2"}}, 3833, id="neon-two-fps-as-a-string"),
+        pytest.param(
+            "gemini/gemini-4-neon", 20, {"mediaResolution": {"level": "MEDIA_RESOLUTION_HIGH"}}, 6093, id="neon-high"
+        ),
+        pytest.param("gemini/gemini-4-neon", 60, {"videoMetadata": {"fps": 0.25}}, 3048, id="neon-quarter-fps"),
     ],
 )
 def test_an_inline_gemini_video_counts_at_least_what_gemini_bills_for_its_frames_and_soundtrack(
-    fields: dict[str, object], billed: int
+    served: str, seconds: int, fields: dict[str, object], billed: int
 ) -> None:
-    assert _gemini_media_tokens(_video(20, **fields)) >= billed
+    assert _gemini_media_tokens(_video(seconds, **fields), served=served) >= billed
 
 
 def test_a_longer_gemini_video_counts_more() -> None:
@@ -844,6 +899,16 @@ def test_a_gemini_video_frame_rate_gemini_rejects_leaves_the_body_unsized(fps: o
     assert _gemini_tokens(_user({"text": "Describe it."}, _video(20, videoMetadata={"fps": fps}))) is None
 
 
+def test_media_for_a_name_no_provider_serves_is_unsized() -> None:
+    counted: Final = count_input_tokens_for_model(
+        request_body={"contents": [_user({"text": "Describe it."}, _image())]},
+        model="vision-notes",
+        served_models=("vision-notes",),
+    )
+
+    assert counted is None
+
+
 @pytest.mark.parametrize(
     "media",
     [
@@ -852,15 +917,20 @@ def test_a_gemini_video_frame_rate_gemini_rejects_leaves_the_body_unsized(fps: o
         pytest.param(_video(3), id="video"),
     ],
 )
-def test_media_for_a_gemini_model_that_takes_no_part_media_resolution_is_unsized(
-    monkeypatch: pytest.MonkeyPatch, media: dict[str, object]
+@pytest.mark.parametrize(
+    "served",
+    [("gemini/gemini-tiled-vision",), ("gemini/gemini-3.8-flash", "gemini/gemini-tiled-vision")],
+    ids=["alone", "beside-a-gemini-3-deployment"],
+)
+def test_media_routing_may_send_to_a_gemini_model_that_takes_no_part_media_resolution_is_unsized(
+    monkeypatch: pytest.MonkeyPatch, media: dict[str, object], served: tuple[str, ...]
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "gemini/gemini-tiled-vision", {"supports_part_media_resolution": False})
 
     counted: Final = count_input_tokens_for_model(
         request_body={"contents": [_user({"text": "Describe it."}, media)]},
-        model="gemini-tiled-vision",
-        served_models=("gemini/gemini-tiled-vision",),
+        model="vision-group",
+        served_models=served,
     )
 
     assert counted is None
@@ -886,6 +956,7 @@ def test_media_for_a_gemini_model_that_takes_no_part_media_resolution_is_unsized
         pytest.param({"file_data": {"mime_type": "video/mp4", "file_uri": "gs://b/clip.mp4"}}, {}, id="file-video"),
         pytest.param({"fileData": {"mimeType": "application/pdf", "fileUri": "gs://b/r.pdf"}}, {}, id="file-pdf"),
         pytest.param({"inlineData": {"mimeType": "video/webm", "data": "GkXfow=="}}, {}, id="video-without-a-duration"),
+        pytest.param({"inlineData": {"mimeType": "video/mp4", "data": "not base64!"}}, {}, id="video-not-base64"),
         pytest.param({"fileData": {"fileUri": "gs://b/report.pdf"}}, {}, id="file-without-mime"),
         pytest.param(
             {"functionResponse": {"name": "snap", "response": {}, "parts": [{"fileData": {"mimeType": "video/mp4", "fileUri": "gs://b/a.mp4"}}]}},

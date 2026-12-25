@@ -42,7 +42,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
-    inline_pdf_page_text_tokens,
+    inline_pdf_page_text_bytes,
     messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
@@ -73,6 +73,8 @@ TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS: Final = 30_000
 
 _OPENAI_PREFIX: Final = "openai/"
 
+_PDF_MIME_TYPE: Final = "application/pdf"
+
 REQUEST_BODY_FIELDS: Final = TypeAdapter(Mapping[str, object])
 
 _INPUT_SIZE_FIELDS: Final = (
@@ -99,6 +101,14 @@ def _approximate_input_size(request_body: Mapping[str, object]) -> int:
     and rendering rather than walking keeps mapping keys in the total, which a
     tool schema's property names are."""
     return sum(len(str(request_body.get(field, ""))) for field in _INPUT_SIZE_FIELDS)
+
+
+def _counts_on_event_loop(request_body: Mapping[str, object]) -> bool:
+    """Whether counting is cheap enough for the event loop: short input and no PDF, whose page parsing time its
+    compressed size does not bound."""
+    return _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS and not any(
+        _PDF_MIME_TYPE in str(request_body.get(field, "")).lower() for field in _INPUT_SIZE_FIELDS
+    )
 
 
 async def count_input_tokens(
@@ -138,7 +148,7 @@ async def _count_group(
     served_models: Sequence[str],
 ) -> Mapping[str, int]:
     async def python() -> Mapping[str, int]:
-        if _approximate_input_size(request_body) < TOKENIZE_OFF_EVENT_LOOP_MIN_CHARS:
+        if _counts_on_event_loop(request_body):
             return _count_input_tokens_for_models(request_body=request_body, models=models, served_models=served_models)
         return await asyncio.to_thread(
             _count_input_tokens_for_models,
@@ -455,7 +465,7 @@ _GEMINI_DEFAULT_VIDEO_FPS: Final = 1.0
 _GEMINI_IMAGE_MIME_TYPES: Final = frozenset(
     {"image/png", "image/jpeg", "image/jpg", "image/webp", "image/heic", "image/heif"}
 )
-_GEMINI_PDF_MIME_TYPE: Final = "application/pdf"
+_MP4_LEADING_BOX_TYPES: Final = frozenset({b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide"})
 
 
 def _count_gemini_tokens(request_body: Mapping[str, object], counter: _GeminiCounter) -> int | None:
@@ -484,11 +494,21 @@ def _holds_inline_audio(part: object) -> bool:
     if fields is None:
         return False
     inline: Final = _first_mapping(fields, _GEMINI_INLINE_DATA_FIELDS)
-    mime: Final = inline.get("mimeType") or inline.get("mime_type")
+    mime: Final = _first_str(inline, _GEMINI_MIME_TYPE_FIELDS).lower()
     nested_parts: Final = _gemini_items(_first_mapping(fields, _GEMINI_FUNCTION_RESPONSE_FIELDS).get("parts"))
-    return (isinstance(mime, str) and mime.lower().startswith(("audio/", "video/"))) or any(
-        map(_holds_inline_audio, nested_parts)
-    )
+    sized_video: Final = mime.startswith("video/") and _is_mp4_family(inline.get("data"))
+    return mime.startswith("audio/") or sized_video or any(map(_holds_inline_audio, nested_parts))
+
+
+def _is_mp4_family(data: object) -> bool:
+    """Whether base64 media opens with an MP4, MOV or 3GP box, the containers a video's length is read from."""
+    if not isinstance(data, str):
+        return False
+    try:
+        head: Final = base64.b64decode(data[:12], validate=True)
+    except (ValueError, binascii.Error):
+        return False
+    return head[4:8] in _MP4_LEADING_BOX_TYPES
 
 
 def _first_mapping(part: Mapping[str, object], fields: Sequence[str]) -> Mapping[str, object]:
@@ -582,8 +602,8 @@ def _gemini_media_tokens(part: Mapping[str, object], counter: _GeminiCounter) ->
         return _GEMINI_MEDIA_PART_MARGIN_TOKENS + max(map(_GEMINI_IMAGE_TOKENS.at, level))
     if not isinstance(data, str):
         return None
-    if mime == _GEMINI_PDF_MIME_TYPE:
-        return _gemini_pdf_tokens(data, max(map(_GEMINI_PDF_PAGE_TOKENS.at, level)), counter.model)
+    if mime == _PDF_MIME_TYPE:
+        return _gemini_pdf_tokens(data, max(map(_GEMINI_PDF_PAGE_TOKENS.at, level)))
     if mime.startswith("video/"):
         return _gemini_video_tokens(data, part, max(map(_GEMINI_VIDEO_FRAME_TOKENS.at, level)), counter)
     return None
@@ -606,9 +626,9 @@ def _gemini_config_media_resolutions(request_body: Mapping[str, object]) -> tupl
 
 def _part_media_resolution(part: Mapping[str, object], counter: _GeminiCounter) -> tuple[str | None, ...]:
     """The levels a part may be read at: its own, else those of the body's configs, else Google's default."""
-    own: Final = _first_value(part, _GEMINI_MEDIA_RESOLUTION_FIELDS)
+    own: Final = _media_resolution_level(_first_value(part, _GEMINI_MEDIA_RESOLUTION_FIELDS))
     if own is not None:
-        return (_media_resolution_level(own),)
+        return (own,)
     return counter.media_resolutions or (None,)
 
 
@@ -619,12 +639,13 @@ def _media_resolution_level(value: object) -> str | None:
     return None if level is None or name == "UNSPECIFIED" else name
 
 
-def _gemini_pdf_tokens(data: str, page_tokens: int, model: str) -> int | None:
-    """Every page's image at `page_tokens` plus its extracted text, which some Gemini models also bill."""
-    pages: Final = inline_pdf_page_text_tokens(f"{PDF_DATA_URL_PREFIX}{data}", model)
+def _gemini_pdf_tokens(data: str, page_tokens: int) -> int | None:
+    """Every page's image at `page_tokens` plus a token per UTF-8 byte of its extracted text, which Gemini 4 models
+    bill as text with a tokenizer that splits digits, so no local tokenizer count bounds it."""
+    pages: Final = inline_pdf_page_text_bytes(f"{PDF_DATA_URL_PREFIX}{data}")
     if pages is None:
         return None
-    return _GEMINI_MEDIA_PART_MARGIN_TOKENS + sum(page_tokens + text_tokens for text_tokens in pages)
+    return _GEMINI_MEDIA_PART_MARGIN_TOKENS + sum(page_tokens + text_bytes for text_bytes in pages)
 
 
 def _gemini_video_tokens(
@@ -636,7 +657,7 @@ def _gemini_video_tokens(
     fps: Final = _video_fps(_first_value(part, _GEMINI_VIDEO_METADATA_FIELDS))
     if seconds is None or fps is None:
         return None
-    frames: Final = math.floor(seconds * fps) + 1
+    frames: Final = max(1, math.ceil(seconds * fps))
     soundtrack: Final = math.ceil(seconds * audio_token_rate(counter.served_models, counter.model))
     return _GEMINI_MEDIA_PART_MARGIN_TOKENS + frames * (frame_tokens + _GEMINI_VIDEO_FRAME_MARGIN_TOKENS) + soundtrack
 

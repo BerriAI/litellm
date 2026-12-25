@@ -2218,11 +2218,15 @@ def _read_pdf_pages(data_url: str, count_function: TokenCounterFunction) -> tupl
     return _pdf_or_none(lambda: tuple(_read_pdf_page(page, count_function) for page in reader.pages))
 
 
-def inline_pdf_page_text_tokens(data_url: str, model: str) -> tuple[int, ...] | None:
-    """Each page's extracted text in an inline PDF data URL, counted with `model`'s tokenizer, or None when the PDF
-    cannot be read."""
-    pages: Final = _read_pdf_pages(data_url, _get_count_function(model))
+def inline_pdf_page_text_bytes(data_url: str) -> tuple[int, ...] | None:
+    """The UTF-8 length of each page's extracted text in an inline PDF data URL, or None when the PDF cannot be
+    read."""
+    pages: Final = _read_pdf_pages(data_url, _utf8_length)
     return None if pages is None else tuple(page.text_tokens for page in pages)
+
+
+def _utf8_length(text: str) -> int:
+    return len(text.encode("utf-8"))
 
 
 def _read_claude_page_tokens(page: _ReadPdfPage) -> int:
