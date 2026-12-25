@@ -218,11 +218,9 @@ def test_a_nebius_api_base_keeps_the_callers_key_over_the_server_key(monkeypatch
 
 def test_a_plain_http_nebius_api_base_gets_no_server_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NEBIUS_API_KEY", "nebius-env-key")
-    _, provider, api_key, _ = litellm.get_llm_provider(
-        model="moonshotai/Kimi-K3", api_base="http://api.tokenfactory.nebius.com/v1"
-    )
 
-    assert (provider, api_key) == (None, None)
+    with pytest.raises(litellm.BadRequestError, match="another scheme or port"):
+        litellm.get_llm_provider(model="moonshotai/Kimi-K3", api_base="http://api.tokenfactory.nebius.com/v1")
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
