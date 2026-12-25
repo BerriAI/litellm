@@ -6,6 +6,7 @@ from typing import Final, Generic, NoReturn, TypeAlias, TypeVar
 
 from typing_extensions import assert_never
 
+from litellm._logging import redact_aws_sigv4_echoes
 from litellm.exceptions import APIError
 from litellm.rust_bridge import _rust
 from litellm.rust_bridge.bindings import NativeBinding
@@ -208,7 +209,7 @@ def _raise_upstream(error: BaseException, context: BridgeErrorContext) -> NoRetu
     message: Final = message_value if isinstance(message_value, str) else str(message_value)
     raise APIError(
         status_code=status or 500,
-        message=f"litellm rust {context.route}: {message}",
+        message=f"litellm rust {context.route}: {redact_aws_sigv4_echoes(message)}",
         llm_provider=context.provider,
         model=context.model,
     ) from error

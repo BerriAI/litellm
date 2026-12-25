@@ -77,7 +77,7 @@ def redact_aws_sigv4_echoes_in_body(body: bytes) -> bytes:
     return _AWS_SIGV4_ECHO_BYTES_RE.sub(REDACTED.encode(), body)
 
 
-def _build_secret_patterns() -> "re.Pattern[str]":
+def _build_secret_patterns(include_aws_sigv4_echoes: bool = True) -> "re.Pattern[str]":
     patterns: Final[list[str]] = [
         # PEM private key / certificate blocks
         _PEM_PRIVATE_KEY_BLOCK,
@@ -87,7 +87,7 @@ def _build_secret_patterns() -> "re.Pattern[str]":
         r"(?:client_secret|azure_password|azure_username)\s+[^\s,'\"})\]{}>]+",
         # AWS access key IDs
         r"(?:AKIA|ASIA)[0-9A-Z]{16}",
-        *_AWS_SIGV4_ECHOES,
+        *(_AWS_SIGV4_ECHOES if include_aws_sigv4_echoes else ()),
         # Bearer tokens (OAuth, JWT, etc.)
         r"Bearer\s+[A-Za-z0-9\-._~+/]{10,}=*",
         # Basic auth headers
@@ -153,6 +153,7 @@ def _build_secret_patterns() -> "re.Pattern[str]":
 
 
 _SECRET_RE: Final = _build_secret_patterns()
+_SECRET_RE_WITHOUT_AWS_SIGV4_ECHOES: Final = _build_secret_patterns(include_aws_sigv4_echoes=False)
 
 
 def python_redact_string(value: str) -> str:
@@ -254,6 +255,12 @@ def _python_redact_internal_details(value: str) -> str:
     """Drop an embedded traceback and scrub filesystem paths and internal hostnames,
     on top of redact_string(). For client-facing messages only: server logs keep this detail."""
     return _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(without_embedded_traceback(value)))
+
+
+def client_message_status_text(value: str) -> str:
+    return _INTERNAL_DETAIL_RE.sub(
+        REDACTED, _SECRET_RE_WITHOUT_AWS_SIGV4_ECHOES.sub(REDACTED, without_embedded_traceback(value))
+    )
 
 
 def redact_internal_details(value: str) -> str:

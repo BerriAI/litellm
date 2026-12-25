@@ -45,7 +45,9 @@ from litellm.litellm_core_utils.secret_redaction import (
     python_redact_structured_value,
     redact_internal_details,
     redact_structured_value,
-    without_embedded_traceback,
+)
+from litellm.litellm_core_utils.secret_redaction import (
+    client_message_status_text as _client_message_status_text,
 )
 from litellm.litellm_core_utils.secret_redaction import (
     redact_aws_sigv4_echoes as _redact_aws_sigv4_echoes,
@@ -202,7 +204,7 @@ def redact_internal_details_from_client_message(value: str) -> str:
 
 
 def client_message_status_text(value: str) -> str:
-    return without_embedded_traceback(value) if _ENABLE_SECRET_REDACTION else value
+    return _client_message_status_text(value) if _ENABLE_SECRET_REDACTION else value
 
 
 _CLIENT_FIELDS: Final = TypeAdapter(dict[str, object])

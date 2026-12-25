@@ -358,6 +358,27 @@ def test_upstream_error_maps_to_api_error_without_fallback() -> None:
     assert calls.calls == (RUST,)
 
 
+def test_an_upstream_aws_signing_error_reaches_the_caller_without_its_signing_details() -> None:
+    session_token: Final = "".join(("Fwo", "GZXIvYXdzEXAMPLE/session+token=="))
+    canonical_request: Final = (
+        "'POST\\n/model/m/invoke\\n\\nhost:bedrock-runtime.us-west-2.amazonaws.com\\nx-amz-date:20261225T000000Z"
+        f"\\nx-amz-security-token:{session_token}\\n\\nhost;x-amz-date;x-amz-security-token\\n{'a' * 64}'"
+    )
+    echoed: Final = (
+        '{"message":"The request signature we calculated does not match the signature you provided.'
+        f'\\n\\nThe Canonical String for this request should have been\\n{canonical_request}\\n"}}'
+    )
+    calls: Final = recorder(RustUpstreamError(403, echoed))
+
+    with pytest.raises(APIError) as caught:
+        run(Rollout.RUST_OPT_OUT, calls)
+
+    assert caught.value.status_code == 403
+    assert "The request signature we calculated does not match" in caught.value.message
+    assert session_token not in str(caught.value)
+    assert canonical_request not in str(caught.value)
+
+
 def test_other_native_errors_propagate_without_fallback() -> None:
     failure: Final = ValueError("admitted")
     calls: Final = recorder(failure)

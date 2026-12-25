@@ -20318,9 +20318,18 @@ def _traceback_then_failed_fallback() -> Exception:
     )
 
 
+def _secret_shaped_value_naming_no_deployments() -> Exception:
+    return litellm.BadRequestError(
+        message="bedrock does not support service_tier='password=No deployments available here'",
+        model="qa-primary",
+        llm_provider="bedrock",
+    )
+
+
 _FAILED_FALLBACK_STATUSES: Final = (
     pytest.param(_cut_short_echo_then_failed_fallback, "429", id="cut_short_aws_echo_first"),
     pytest.param(_traceback_then_failed_fallback, "500", id="traceback_first"),
+    pytest.param(_secret_shaped_value_naming_no_deployments, "400", id="secret_shaped_value"),
 )
 
 
