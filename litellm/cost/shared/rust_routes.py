@@ -309,6 +309,7 @@ def rust_token_kind_cost(
     generated_songs: int = 0,
     vertex_characters: tuple[float | None, float | None] | None = None,
     vertex_bills_any_model_by_character: bool = False,
+    model_router_fee_request_model: tuple[str | None] | None = None,
 ) -> tuple[float, float] | None:
     """A kind Rust prices from token usage: ``tokens``, ``generic_tokens``, ``decisions`` or ``batch_line``. ``reported_cost`` is the
     cost the provider stated on the usage, for the providers that bill it, and ``row`` the row the caller resolved
@@ -335,7 +336,11 @@ def rust_token_kind_cost(
                         "completion_tokens": _count(usage.completion_tokens),
                         "any_model": vertex_bills_any_model_by_character,
                     },
-                }
+                },
+                # the Azure AI Model Router fee, which only the public cost_per_token bills in the prompt cost
+                "model_router_fee": None
+                if model_router_fee_request_model is None
+                else {"request_model": model_router_fee_request_model[0]},
             },
             row,
         )

@@ -306,6 +306,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &ImageQuery) -> PriceOutcom
                     header: query.header.clone(),
                     usage: billed,
                     requested_model: None,
+                    model_router_fee: None,
                 },
                 Kind::Image,
             );

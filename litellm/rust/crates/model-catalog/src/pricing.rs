@@ -238,6 +238,7 @@ mod tests {
             },
             usage: usage(),
             requested_model: None,
+            model_router_fee: None,
         }))
     }
 

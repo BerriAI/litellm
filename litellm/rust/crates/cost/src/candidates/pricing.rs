@@ -212,6 +212,7 @@ pub fn price_token_call<T: PricingTable + ?Sized>(
         },
         usage: call.usage,
         requested_model: call.requested_model,
+        model_router_fee: None,
     }));
     match crate::price(&rows, &query) {
         PriceOutcome::Priced(receipt) => Some(*receipt),

@@ -6,7 +6,6 @@ import litellm
 from litellm import verbose_logger
 from litellm.cost.batch.calculator import batch_cost_calculator
 from litellm.cost.chat.providers import anthropic as anthropic_pricing
-from litellm.cost.chat.providers import azure_ai as azure_ai_pricing
 from litellm.cost.chat.providers import bedrock as bedrock_pricing
 from litellm.cost.chat.providers import dashscope as dashscope_pricing
 from litellm.cost.chat.providers import databricks as databricks_pricing
@@ -35,7 +34,7 @@ from litellm.cost.shared.duration import (
     per_second_pricing_cost_from_info as _per_second_pricing_cost_from_info,
 )
 from litellm.cost.shared.model_resolution import bedrock_pricing_info as _bedrock_pricing_info
-from litellm.cost.shared.model_resolution import is_azure_model_router, raw_cost_map_entry
+from litellm.cost.shared.model_resolution import raw_cost_map_entry
 from litellm.cost.shared.rust_routes import (
     rust_ocr_cost,
     rust_rerank_cost,
@@ -770,29 +769,12 @@ def _call_type_cost(call: _PricedCall) -> tuple[float, float] | None:
             return None
 
 
-def _reads_a_fact_rust_is_not_handed(call: _PricedCall) -> bool:
-    """A Bedrock call priced on a row its caller resolved, and an Azure AI call that owes the Model Router fee."""
-    match call.custom_llm_provider:
-        case "bedrock":
-            return call.bedrock_model_info is not None
-        case "azure_ai":
-            return (
-                is_azure_model_router(call.model)
-                or azure_ai_pricing.is_router_fee_entry(call.model)
-                or (call.request_model is not None and is_azure_model_router(call.request_model))
-            )
-        case _:
-            return False
-
-
 def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
     """The token rule Rust ports for the call's provider. None leaves the call to the provider's Python rule."""
     if (
-        _reads_a_fact_rust_is_not_handed(call)
         # the Vertex AI rule never read the completion window
-        or (call.completion_window is not None and call.custom_llm_provider != "vertex_ai")
-        or _reads_a_price_rust_has_no_meter_for(call)
-    ):
+        call.completion_window is not None and call.custom_llm_provider != "vertex_ai"
+    ) or _reads_a_price_rust_has_no_meter_for(call):
         return None
     return rust_token_kind_cost(
         "tokens",
@@ -803,11 +785,20 @@ def _rust_provider_cost(call: _PricedCall) -> tuple[float, float] | None:
         call.data_residency,
         call.vertex_location,
         _reported_cost(call),
+        row=dict(call.bedrock_model_info)
+        if call.custom_llm_provider == "bedrock" and call.bedrock_model_info
+        else None,
         generated_songs=gemini_pricing.generated_songs(call.response) if call.custom_llm_provider == "gemini" else 0,
         vertex_characters=_vertex_characters(call.call_type, call.prompt_characters, call.completion_characters)
         if call.custom_llm_provider == "vertex_ai"
         else None,
+        model_router_fee_request_model=_model_router_fee_request_model(call),
     )
+
+
+def _model_router_fee_request_model(call: _PricedCall) -> tuple[str | None] | None:
+    """The model the client asked for, on an Azure AI call, which bills the Model Router fee in its prompt cost."""
+    return (call.request_model,) if call.custom_llm_provider == "azure_ai" else None
 
 
 def _vertex_characters(
@@ -821,11 +812,7 @@ def _vertex_characters(
 
 def _rust_decisions_cost(call: _PricedCall) -> tuple[float, float] | None:
     """A decisions call on the row's decisions prices, or as the token call it otherwise is."""
-    if (
-        _reads_a_fact_rust_is_not_handed(call)
-        or call.completion_window is not None
-        or _reads_a_price_rust_has_no_meter_for(call)
-    ):
+    if call.completion_window is not None or _reads_a_price_rust_has_no_meter_for(call):
         return None
     return rust_token_kind_cost(
         "decisions",
@@ -836,6 +823,7 @@ def _rust_decisions_cost(call: _PricedCall) -> tuple[float, float] | None:
         call.data_residency,
         call.vertex_location,
         _reported_cost(call),
+        model_router_fee_request_model=_model_router_fee_request_model(call),
     )
 
 
@@ -885,9 +873,9 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
             return databricks_pricing.cost_per_token(model=model, usage=usage, service_tier=service_tier)
         case "fireworks_ai":
             return fireworks_ai_pricing.cost_per_token(model=model, usage=usage)
-        case "azure":
+        case "azure" | "azure_ai" as provider:
             return generic_cost_per_token(
-                model=model, usage=usage, custom_llm_provider="azure", service_tier=service_tier
+                model=model, usage=usage, custom_llm_provider=provider, service_tier=service_tier
             )
         case "gemini":
             return generic_cost_per_token(
@@ -905,14 +893,6 @@ def _provider_cost(call: _PricedCall) -> tuple[float, float]:
         case "dashscope" | "qwencloud" | "qwen_ai_platform":
             return dashscope_pricing.cost_per_token(
                 model=model, usage=usage, custom_llm_provider=call.custom_llm_provider
-            )
-        case "azure_ai":
-            return azure_ai_pricing.cost_per_token(
-                model=model,
-                usage=usage,
-                response_time_ms=call.response_time_ms,
-                request_model=call.request_model,
-                service_tier=service_tier,
             )
         case _:
             return _cost_map_row_cost(call)

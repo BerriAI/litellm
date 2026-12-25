@@ -42,6 +42,7 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TranscriptionQuery) -> Pri
                 header: query.header.clone(),
                 usage: query.usage.clone(),
                 requested_model: None,
+                model_router_fee: None,
             },
             Kind::Transcription,
         );

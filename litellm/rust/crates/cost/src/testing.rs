@@ -549,6 +549,7 @@ pub(crate) fn tokens_query(provider: Provider, model: &str, usage: TokenUsage) -
         },
         usage,
         requested_model: None,
+        model_router_fee: None,
     }
 }
 

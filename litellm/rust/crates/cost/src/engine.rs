@@ -302,6 +302,7 @@ mod parity {
                         ..Default::default()
                     },
                     requested_model: None,
+                    model_router_fee: None,
                 }))
             }
             "assistant_tools" => {
@@ -373,6 +374,7 @@ mod parity {
                     case["usage"]["completion_tokens"].as_u64().unwrap(),
                 ),
                 requested_model: None,
+                model_router_fee: None,
             })),
             "vector_store_search" => PriceQuery::VectorStoreSearch(Box::new(
                 crate::vector_store::VectorStoreSearchQuery { header },

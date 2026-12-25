@@ -16,7 +16,7 @@ use crate::price::{
 use crate::priced::Quantity;
 use crate::query::{Basis, Candidate, Kind, Modalities, Provider, TokenUsage, TokensQuery};
 use crate::quote::Quote;
-use crate::row::{LoweredRow, Provenance, ProviderEntry, RowRef};
+use crate::row::{LoweredRow, Provenance, ProviderEntry, RowRef, RowSource};
 
 /// How the row was reached: by the candidate's name, or handed in by the caller
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,11 +134,12 @@ impl Rule {
             }
             Provider::VertexAi => Ok(Self::Vertex),
             Provider::AzureAi
-                if is_model_router(model)
-                    || query
-                        .requested_model
-                        .as_deref()
-                        .is_some_and(is_model_router) =>
+                if query.model_router_fee.is_none()
+                    && (is_model_router(model)
+                        || query
+                            .requested_model
+                            .as_deref()
+                            .is_some_and(is_model_router)) =>
             {
                 Err(Kind::Tokens)
             }
@@ -387,8 +388,53 @@ pub(super) fn billed_geo(usage: &TokenUsage) -> Option<InferenceGeo> {
         .filter(|geo| !matches!(geo.as_str(), "global" | "not_available"))
 }
 
+const ROUTER_FEE_ENTRIES: [&str; 2] = ["model-router", "model_router"];
+
+fn router_fee_entry(model: &str) -> Option<&'static str> {
+    let model = model.to_lowercase();
+    let entry = model.strip_prefix("azure_ai/").unwrap_or(&model);
+    ROUTER_FEE_ENTRIES.into_iter().find(|name| *name == entry)
+}
+
+/// `chat/providers/azure_ai.py` `cost_per_token`: the routing fee on the reported prompt, once, when the priced
+/// or the requested name is a Model Router name. A call priced as the fee entry itself already carries it.
+/// `None` when the fee applies and no row lists it, where Python raises
+pub(super) fn model_router_fee<S: RowSource>(
+    source: &S,
+    candidate: &Candidate,
+    query: &TokensQuery,
+) -> Option<Usd> {
+    let Some(asked) = &query.model_router_fee else {
+        return Some(Usd::ZERO);
+    };
+    let model = &*candidate.model;
+    if candidate.provider != Provider::AzureAi || router_fee_entry(model).is_some() {
+        return Some(Usd::ZERO);
+    }
+    let routed = if is_model_router(model) {
+        model
+    } else {
+        match asked.request_model.as_deref() {
+            Some(requested) if is_model_router(requested) => requested,
+            _ => return Some(Usd::ZERO),
+        }
+    };
+    let entry = Candidate {
+        model: router_fee_entry(routed).unwrap_or("model_router").into(),
+        provider: Provider::AzureAi,
+    };
+    let row = source.row(&source.resolve(&entry)?)?;
+    let rate = row
+        .prices()
+        .flat()
+        .get(&Price::online(Meter::TEXT_INPUT, When::default()));
+    Some(rate.map_or(Usd::ZERO, |rate| {
+        rate * Quantity::Count(query.usage.prompt_tokens)
+    }))
+}
+
 /// `is_azure_model_router`
-fn is_model_router(model: &str) -> bool {
+pub(super) fn is_model_router(model: &str) -> bool {
     let model = model.to_lowercase();
     model.contains("model-router")
         || model.contains("model_router")
@@ -794,6 +840,7 @@ mod tests {
         let row = text_row(1.0, 1.0);
         let query = TokensQuery {
             requested_model: Some("azure_ai/model-router".into()),
+            model_router_fee: None,
             ..tokens_query(Provider::AzureAi, "gpt-5", TokenUsage::default())
         };
         let rule = Rule::new(

@@ -13,7 +13,7 @@ use crate::calculate;
 use crate::call::CallContext;
 use crate::money::Usd;
 use crate::priced::Outcome;
-use crate::query::{AdjustmentPolicy, Candidate, Kind, PriceSource, TokensQuery};
+use crate::query::{AdjustmentPolicy, Candidate, Kind, PriceSource, Provider, TokensQuery};
 use crate::quote::Quote;
 use crate::receipt::{PriceOutcome, Receipt, Unpriced};
 use crate::row::{LoweredRow, RowRef, RowSource};
@@ -31,6 +31,17 @@ pub(crate) fn price<S: RowSource>(source: &S, query: &TokensQuery) -> PriceOutco
             && let Some(completion) = Usd::new(reported.usd)
         {
             return reported_alone(query, completion).into();
+        }
+        // an Azure AI Model Router deployment no row names bills the routing fee alone
+        if let (Some(candidate), PriceSource::Catalog) = (header.candidates.first(), &header.source)
+            && query.model_router_fee.is_some()
+            && candidate.provider == Provider::AzureAi
+            && rule::is_model_router(&candidate.model)
+        {
+            return match rule::model_router_fee(source, candidate, query) {
+                Some(fee) => fee_alone(query, fee).into(),
+                None => Unpriced::NotPorted(Kind::Tokens).into(),
+            };
         }
         Unpriced::NoRow {
             tried: header.candidates.clone(),
@@ -209,6 +220,10 @@ fn attempt<S: RowSource>(
         (prompt, completion)
     };
     let completion = completion + rule::song_fee(candidate, row, &query.usage);
+    let Some(router_fee) = rule::model_router_fee(source, candidate, query) else {
+        return Some(Unpriced::NotPorted(Kind::Tokens).into());
+    };
+    let prompt = prompt + router_fee;
     let breakdown_row = match lookup {
         Lookup::Given {
             breakdown_by_name: true,
@@ -252,6 +267,15 @@ fn attempt<S: RowSource>(
         total: 0.0,
     };
     Some(apply_adjustments(source, query, candidate, receipt).into())
+}
+
+fn fee_alone(query: &TokensQuery, prompt: Usd) -> Receipt {
+    Receipt {
+        prompt,
+        completion: Usd::ZERO,
+        total: prompt.get(),
+        ..reported_alone(query, Usd::ZERO)
+    }
 }
 
 fn reported_alone(query: &TokensQuery, completion: Usd) -> Receipt {
@@ -472,6 +496,7 @@ mod parity {
             },
             usage: usage(&case["usage"]),
             requested_model: None,
+            model_router_fee: None,
         };
         match price(&source, &query) {
             PriceOutcome::Priced(receipt) => *receipt,
@@ -892,6 +917,33 @@ mod tests {
         ));
 
         assert_eq!(receipt.total, expected);
+    }
+
+    #[rstest]
+    #[case::a_router_named_model_owes_the_fee("model-router/gpt", None, 1_000.0 * 1e-6 + 1_000.0 * 1e-7)]
+    #[case::a_routed_request_owes_the_fee("gpt", Some("my-model_router"), 1_000.0 * 1e-6 + 1_000.0 * 1e-7)]
+    #[case::the_fee_entry_already_carries_it("model_router", Some("model-router"), 1_000.0 * 1e-7)]
+    #[case::a_request_past_the_router_owes_nothing("gpt", Some("gpt"), 1_000.0 * 1e-6)]
+    #[case::a_router_deployment_no_row_names_bills_the_fee_alone("model-router-prod", None, 1_000.0 * 1e-7)]
+    fn azure_ai_adds_the_model_router_fee_to_the_prompt_cost_once(
+        #[case] model: &str,
+        #[case] request_model: Option<&str>,
+        #[case] expected_prompt: f64,
+    ) {
+        let priced_row = crate::testing::unit_row(&[(Meter::TEXT_INPUT, 1e-6)]);
+        let fee_row = crate::testing::unit_row(&[(Meter::TEXT_INPUT, 1e-7)]);
+        let source = TestSource::with_row("gpt", priced_row.clone())
+            .and_row("model-router/gpt", priced_row)
+            .and_row("model_router", fee_row);
+        let query = TokensQuery {
+            model_router_fee: Some(crate::query::ModelRouterFee {
+                request_model: request_model.map(Into::into),
+            }),
+            ..tokens_query(Provider::AzureAi, model, usage(1_000, 0))
+        };
+        let receipt = priced(price(&source, &query));
+
+        assert_eq!(receipt.prompt.get(), expected_prompt);
     }
 
     #[rstest]

@@ -251,6 +251,17 @@ pub struct TokensQuery {
     /// The model the client asked for, which decides the Azure AI Model Router fee
     #[cfg_attr(feature = "serde", serde(default))]
     pub requested_model: Option<Box<str>>,
+    /// Asks for the Azure AI Model Router fee in the prompt cost, as the public `cost_per_token` returns it.
+    /// `completion_cost` leaves it out, since it adds the fee as an additional cost
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub model_router_fee: Option<ModelRouterFee>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize), serde(default))]
+pub struct ModelRouterFee {
+    /// The model the client asked for, a Model Router name when the call was routed
+    pub request_model: Option<Box<str>>,
 }
 
 /// Billed quantities of a token call, with the overlap between cached and per-modality counts already removed
