@@ -128,7 +128,11 @@ def _routing_tags_after_hooks(
             for tag in _TAGS.validate_python(tags)
             if isinstance(tag, str)
             and tag not in kept
-            and (_is_constraint(tag, tag_routing_prefix) or tag.removeprefix(tag_routing_prefix) in deployment_tags)
+            and (
+                _is_constraint(tag, tag_routing_prefix)
+                or (bool(tag_routing_prefix) and tag.startswith(tag_routing_prefix))
+                or tag in deployment_tags
+            )
         )
         if isinstance(tags, list)
         else ()

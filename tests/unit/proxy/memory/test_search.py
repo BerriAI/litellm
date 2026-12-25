@@ -214,6 +214,39 @@ async def test_a_hook_tag_picks_the_deployment_when_the_embedding_model_is_an_al
     assert served == {(1.0, 0.0)}, "the hook's tag must route the embedding through an alias too"
 
 
+class _AddPrefixedTag(CustomLogger):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return {**data, "metadata": {**data["metadata"], "tags": [*data["metadata"]["tags"], "route:tenant-private"]}}
+
+
+@pytest.mark.asyncio
+async def test_a_hook_tag_with_the_routing_prefix_still_refuses_when_no_deployment_carries_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_AddPrefixedTag()])
+    caller: Final = UserAPIKeyAuth(metadata={"tags": ["release"]})
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "embed",
+                "litellm_params": {
+                    "model": "openai/text-embedding-3-small",
+                    "api_key": "<API_KEY>",
+                    "mock_response": [1.0, 0.0],
+                    "tags": ["default"],
+                },
+            }
+        ],
+        enable_tag_filtering=True,
+        tag_routing_prefix="route:",
+        num_retries=0,
+    )
+    embedder: Final = router_embedder(router, "embed", caller, ProxyLogging(UserApiKeyCache()))
+
+    with pytest.raises(ValueError, match="Not allowed to access model due to tags configuration"):
+        await embedder(("note",))
+
+
 class _RenameKeyTag(CustomLogger):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):  # noqa: ANN001, ANN201  # mirrors the untyped CustomLogger hook signature
         return {**data, "metadata": {**data["metadata"], "tags": ["renamed"]}}
