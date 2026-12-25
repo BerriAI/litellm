@@ -39,6 +39,7 @@ class _ResolvedDeprecation:
     copied_from_another_row: bool = False
     successor_model: str | None = None
     deprecation_source: str | None = None
+    listed_under_deployment_model: bool = False
 
 
 def _parse_deprecation_date(raw_value: object) -> date | None:
@@ -157,7 +158,11 @@ def _billed_under_the_deployment_model(
     """
     if regional is None or regional.litellm_model is None:
         return regional
-    return replace(regional, litellm_model=model_name or regional.litellm_model.rsplit("/", 1)[-1])
+    return replace(
+        regional,
+        litellm_model=model_name or regional.litellm_model.rsplit("/", 1)[-1],
+        listed_under_deployment_model=True,
+    )
 
 
 def _resolve_deployment_deprecation(
@@ -277,6 +282,7 @@ def _build_info(
             deprecation_source=resolved.deprecation_source,
         ),
         configured_successor=configured is not None,
+        own_usage_model=resolved.litellm_model if resolved.listed_under_deployment_model else None,
     )
 
 
@@ -284,6 +290,7 @@ def _build_info(
 class _DeploymentInfo:
     info: ModelDeprecationInfo
     configured_successor: bool
+    own_usage_model: str | None = None
 
 
 def _merge_group(group: Sequence[_DeploymentInfo], successor_log_level: int) -> ModelDeprecationInfo:
@@ -324,11 +331,17 @@ def _dedupe(
     models: Sequence[_DeploymentInfo],
     successor_log_level: int,
 ) -> tuple[ModelDeprecationInfo, ...]:
-    """Report a model group carrying the same date on several deployments once"""
-    ordered: Final = sorted(models, key=lambda model: (model.info.model_name, model.info.deprecation_date))
+    """Report a model group carrying the same date on several deployments once
+
+    Regional Bedrock deployments whose spend is recorded under different models stay apart, so each one's usage is found.
+    """
+
+    def reported_once(model: _DeploymentInfo) -> tuple[str, date, str]:
+        return (model.info.model_name, model.info.deprecation_date, model.own_usage_model or "")
+
     return tuple(
         _merge_group(tuple(group), successor_log_level)
-        for _, group in groupby(ordered, key=lambda model: (model.info.model_name, model.info.deprecation_date))
+        for _, group in groupby(sorted(models, key=reported_once), key=reported_once)
     )
 
 
