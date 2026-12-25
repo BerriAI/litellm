@@ -843,6 +843,31 @@ async def test_a_litellm_proxy_decisions_call_bills_its_per_call_prices_like_the
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("price", ["abc", "", [0.0001]], ids=["text", "empty", "list"])
+@pytest.mark.parametrize("route", ["decisions", "systemone"])
+async def test_a_per_call_price_that_is_not_a_number_is_a_bad_request_sent_nowhere(
+    respx_mock: respx.MockRouter, price: object, route: str
+) -> None:
+    upstream: Final = respx_mock.post(f"https://proxy.example/v1/{route}").respond(json=_UNCACHED_PREDICATE_RESPONSE)
+    shape: Final = (
+        {"input": "The package arrived broken.", "questions": _PROXY_COST_REQUEST["questions"]}
+        if route == "decisions"
+        else {"state": "The package arrived broken.", "questions": _QUESTIONS}
+    )
+    call: Final = litellm.adecisions if route == "decisions" else litellm.asystemone
+
+    with pytest.raises(litellm.BadRequestError, match="input_cost_per_token"):
+        await call(
+            model="litellm_proxy/openai/gpt-6-luna",
+            api_base="https://proxy.example/v1",
+            api_key="proxy-key",
+            input_cost_per_token=price,
+            **shape,
+        )
+
+    assert not upstream.called
+
+@pytest.mark.asyncio
 async def test_a_per_call_input_price_bills_every_input_token_past_the_long_context_threshold(
     respx_mock: respx.MockRouter,
 ) -> None:

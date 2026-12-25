@@ -1144,7 +1144,7 @@ def prepare_call(
     logging_obj: Final = kwargs.get("litellm_logging_obj")
     served_location: Final = provider_config.served_location(canonical_model, kwargs)
     if isinstance(logging_obj, LiteLLMLoggingObj):
-        per_call_pricing: Final = per_call_model_info(canonical_model, provider, kwargs, "decisions")
+        per_call_pricing: Final = _per_call_pricing(canonical_model, model, provider, kwargs)
         logging_obj.update_from_kwargs(
             kwargs=dict(kwargs),
             model=canonical_model,
@@ -1174,6 +1174,19 @@ def prepare_call(
         litellm_params=kwargs,
         caller_questions=caller_ir_request.questions,
     )
+
+
+def _per_call_pricing(
+    canonical_model: str, requested_model: str, provider: str, kwargs: Mapping[str, object]
+) -> ModelInfo | None:
+    try:
+        return per_call_model_info(canonical_model, provider, kwargs, "decisions")
+    except ValidationError as error:
+        raise litellm.BadRequestError(
+            message=f"Invalid Decisions request: {error}",
+            model=requested_model,
+            llm_provider=provider,
+        ) from error
 
 
 def _bills_per_query(provider: str, per_call_pricing: ModelInfo | None) -> bool:
