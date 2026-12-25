@@ -30,7 +30,10 @@ from litellm.constants import (
     HEALTH_CHECK_TIMEOUT_SECONDS,
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
-from litellm.litellm_core_utils.health_check_helpers import native_health_check_mode
+from litellm.litellm_core_utils.health_check_helpers import (
+    interactions_health_check_mode,
+    provider_family_health_check_mode,
+)
 from litellm.litellm_core_utils.routing_common_utils import deployment_model_id_pin, is_model_capability_field
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     StrategyRouterDependency,
@@ -84,14 +87,25 @@ HEALTH_DISPLAY_PARAMS: Final = (
 _MAX_TOKEN_SUPPORT_MODES: Final[frozenset[str]] = frozenset({"chat", "completion", "responses", "anthropic_messages"})
 
 
-def _native_health_check_mode(model: str, provider_param: object) -> str | None:
+def _resolved_model_and_provider(model: str, provider_param: object) -> tuple[str, str] | None:
     try:
         resolved_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
             model=model, custom_llm_provider=provider_param if isinstance(provider_param, str) else None
         )
     except Exception:
         return None
-    return native_health_check_mode(model=resolved_model, custom_llm_provider=custom_llm_provider)
+    return resolved_model, custom_llm_provider
+
+
+def _native_health_check_mode(model: str, health_check_model: str | None, provider_param: object) -> str | None:
+    deployment: Final = _resolved_model_and_provider(model, provider_param)
+    family_mode: Final = provider_family_health_check_mode(*deployment) if deployment is not None else None
+    if family_mode is not None:
+        return family_mode
+    probe: Final = (
+        deployment if health_check_model is None else _resolved_model_and_provider(health_check_model, provider_param)
+    )
+    return interactions_health_check_mode(*probe) if probe is not None else None
 
 
 def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: Mapping[str, object]) -> str | None:
@@ -99,8 +113,9 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
     Effective mode for a deployment's health-check probe.
 
     Prefers operator-set `model_info.mode`; then the mode the provider requires for
-    the model the probe calls (`model_info.health_check_model` when set), e.g. Bedrock
-    Mantle serves Claude ids on the Messages API only and Gemini Omni serves only Interactions;
+    that model family (Bedrock Mantle serves Claude ids on the Messages API only), or
+    Interactions when the model the probe calls (`model_info.health_check_model` when set)
+    serves only Interactions, as Gemini Omni does;
     otherwise resolves it from the model cost map, which understands `bedrock/` and
     cross-region inference-profile prefixes (`us.`, `eu.`, `apac.`). Without this,
     non-chat Bedrock deployments (e.g. embeddings) are probed as chat, so
@@ -114,7 +129,8 @@ def resolve_health_check_mode(model_info: Mapping[str, object], litellm_params: 
         return None
     health_check_model: Final = model_info.get("health_check_model")
     native_mode: Final = _native_health_check_mode(
-        health_check_model if isinstance(health_check_model, str) else model,
+        model,
+        health_check_model if isinstance(health_check_model, str) else None,
         litellm_params.get("custom_llm_provider"),
     )
     if native_mode is not None:

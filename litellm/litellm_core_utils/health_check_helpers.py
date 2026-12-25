@@ -62,8 +62,9 @@ def _cost_map_list(model: str, custom_llm_provider: str, field: str) -> Sequence
 
 
 def interactions_health_check_params(model_params: Mapping[str, object]) -> Mapping[str, object]:
-    defaults: Final = {"store": False, "input": INTERACTIONS_HEALTH_CHECK_PROMPT}
-    return {k: v for k, v in {**defaults, **model_params}.items() if k not in ("messages", "stream", "background")}
+    params: Final = {"input": INTERACTIONS_HEALTH_CHECK_PROMPT, **model_params}
+    sent: Final = {k: v for k, v in params.items() if k not in ("messages", "stream", "background", "store")}
+    return {**sent, "store": False}
 
 
 def interactions_health_check_mode(model: str, custom_llm_provider: str) -> Literal["interactions"] | None:
@@ -82,12 +83,12 @@ def native_health_check_mode(
 ) -> Literal["anthropic_messages", "realtime", "interactions"] | None:
     if custom_llm_provider is None:
         return None
-    return _provider_family_health_check_mode(model, custom_llm_provider) or interactions_health_check_mode(
+    return provider_family_health_check_mode(model, custom_llm_provider) or interactions_health_check_mode(
         model, custom_llm_provider
     )
 
 
-def _provider_family_health_check_mode(
+def provider_family_health_check_mode(
     model: str, custom_llm_provider: str
 ) -> Literal["anthropic_messages", "realtime"] | None:
     if custom_llm_provider == "soniox":

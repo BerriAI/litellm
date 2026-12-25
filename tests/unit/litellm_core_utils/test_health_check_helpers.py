@@ -1029,8 +1029,15 @@ def test_health_check_mode_probes_interactions_only_models_through_interactions(
     (
         ("gemini/gemini-omni-1.2-flash", "gemini/gemma-4-31b-it", "chat"),
         ("gemini/*", "gemini/gemini-omni-1.2-flash", "interactions"),
+        ("bedrock_mantle/anthropic.claude-haiku-4-5", "bedrock_mantle/openai.gpt-oss-120b", "anthropic_messages"),
+        ("soniox/stt-rt-v5", "soniox/stt-async-v5", "realtime"),
     ),
-    ids=("omni-deployment-probed-through-a-chat-model", "wildcard-probed-through-an-omni-model"),
+    ids=(
+        "omni-deployment-probed-through-a-chat-model",
+        "wildcard-probed-through-an-omni-model",
+        "mantle-claude-deployment-keeps-messages-with-a-gpt-oss-health-check-model",
+        "soniox-realtime-deployment-keeps-realtime-with-an-async-health-check-model",
+    ),
 )
 def test_health_check_mode_follows_the_health_check_model(
     deployment_model: str, health_check_model: str, expected: str, monkeypatch: pytest.MonkeyPatch
@@ -1073,6 +1080,7 @@ def _interactions_reply(model: str) -> dict[str, object]:
         ),
         ({"stream": True}, INTERACTIONS_HEALTH_CHECK_PROMPT, None),
         ({"background": True}, INTERACTIONS_HEALTH_CHECK_PROMPT, None),
+        ({"store": True}, INTERACTIONS_HEALTH_CHECK_PROMPT, None),
     ),
     ids=(
         "video-model-gets-a-text-prompt",
@@ -1080,6 +1088,7 @@ def _interactions_reply(model: str) -> dict[str, object]:
         "operator-format-wins",
         "stream-is-never-sent",
         "background-is-never-sent",
+        "a-stored-deployment-is-never-stored",
     ),
 )
 async def test_ahealth_check_sends_interactions_only_models_a_cheap_interaction(
