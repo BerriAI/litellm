@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from functools import partial, reduce
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast
 
 from pydantic import TypeAdapter
 
@@ -119,7 +119,6 @@ _SPEND_TRANSACTION_FIELDS: Final[tuple[_SpendTransactionField, ...]] = (
     "customer_member_list_transactions",
 )
 
-_ValueT = TypeVar("_ValueT")
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
@@ -857,24 +856,6 @@ class RedisUpdateBuffer:
         decoded_rows: Final = (_decode_spend_log_row(encoded) for encoded in popped)
         return tuple(row for row in decoded_rows if row is not None)
 
-    @staticmethod
-    def _number_of_transactions_to_store_in_redis(
-        db_spend_update_transactions: DBSpendUpdateTransactions,
-    ) -> int:
-        """
-        Gets the number of transactions to store in Redis
-        """
-        return sum(
-            len(_entity_transactions(db_spend_update_transactions, field)) for field in _SPEND_TRANSACTION_FIELDS
-        )
-
-    @staticmethod
-    def _remove_prefix_from_keys(data: Mapping[str, _ValueT], prefix: str) -> dict[str, _ValueT]:
-        """
-        Removes the specified prefix from the keys of a dictionary.
-        """
-        return {key.replace(prefix, "", 1): value for key, value in data.items()}
-
     @with_service_target(SPEND_QUEUE_TARGET)
     async def get_all_update_transactions_from_redis_buffer(
         self,
@@ -1099,106 +1080,6 @@ class RedisUpdateBuffer:
                 service=service_type,
             )
         return parsed
-
-    async def get_all_daily_spend_update_transactions_from_redis_buffer(
-        self,
-    ) -> dict[str, DailyUserSpendTransaction] | None:
-        """
-        Gets all the daily spend update transactions from Redis
-        """
-        if self.buffer is None:
-            return None
-        list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
-            REDIS_DAILY_SPEND_UPDATE_BUFFER_KEY
-        )
-        if list_of_daily_spend_update_transactions is None:
-            return None
-        return cast(
-            dict[str, DailyUserSpendTransaction],
-            DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
-                list_of_daily_spend_update_transactions
-            ),
-        )
-
-    async def get_all_daily_team_spend_update_transactions_from_redis_buffer(
-        self,
-    ) -> dict[str, DailyTeamSpendTransaction] | None:
-        """
-        Gets all the daily team spend update transactions from Redis
-        """
-        if self.buffer is None:
-            return None
-        list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
-            REDIS_DAILY_TEAM_SPEND_UPDATE_BUFFER_KEY
-        )
-        if list_of_daily_spend_update_transactions is None:
-            return None
-        return cast(
-            dict[str, DailyTeamSpendTransaction],
-            DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
-                list_of_daily_spend_update_transactions
-            ),
-        )
-
-    async def get_all_daily_org_spend_update_transactions_from_redis_buffer(
-        self,
-    ) -> dict[str, DailyOrganizationSpendTransaction] | None:
-        """
-        Gets all the daily organization spend update transactions from Redis
-        """
-        if self.buffer is None:
-            return None
-        list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
-            REDIS_DAILY_ORG_SPEND_UPDATE_BUFFER_KEY
-        )
-        if list_of_daily_spend_update_transactions is None:
-            return None
-        return cast(
-            dict[str, DailyOrganizationSpendTransaction],
-            DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
-                list_of_daily_spend_update_transactions
-            ),
-        )
-
-    async def get_all_daily_end_user_spend_update_transactions_from_redis_buffer(
-        self,
-    ) -> dict[str, DailyEndUserSpendTransaction] | None:
-        """
-        Gets all the daily end-user spend update transactions from Redis
-        """
-        if self.buffer is None:
-            return None
-        list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
-            REDIS_DAILY_END_USER_SPEND_UPDATE_BUFFER_KEY
-        )
-        if list_of_daily_spend_update_transactions is None:
-            return None
-        return cast(
-            dict[str, DailyEndUserSpendTransaction],
-            DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
-                list_of_daily_spend_update_transactions
-            ),
-        )
-
-    async def get_all_daily_agent_spend_update_transactions_from_redis_buffer(
-        self,
-    ) -> dict[str, DailyAgentSpendTransaction] | None:
-        """
-        Gets all the daily agent spend update transactions from Redis
-        """
-        if self.buffer is None:
-            return None
-        list_of_daily_spend_update_transactions: Final = await self._lpop_daily_spend_transactions(
-            REDIS_DAILY_AGENT_SPEND_UPDATE_BUFFER_KEY
-        )
-        if list_of_daily_spend_update_transactions is None:
-            return None
-        return cast(
-            dict[str, DailyAgentSpendTransaction],
-            DailySpendUpdateQueue.get_aggregated_daily_spend_update_transactions(
-                list_of_daily_spend_update_transactions
-            ),
-        )
 
     async def get_all_daily_tag_spend_update_transactions_from_redis_buffer(
         self,

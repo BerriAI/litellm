@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
     set_fallback_generalizations,
 )
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     convert_to_model_response_object,
@@ -54,6 +55,7 @@ from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.fireworks_ai.common_utils import resolve_fireworks_resource_name
 from litellm.llms.xai.common_utils import USD_TICKS_PER_DOLLAR
 from litellm.proxy.common_request_processing import cost_headers, stream_response_cost_header_value
 from litellm.types.agents import LiteLLMSendMessageResponse
@@ -861,6 +863,40 @@ def test_completion_cost_keeps_the_served_fireworks_row_unless_a_priced_router_w
     cost: Final = _fireworks_router_cost(monkeypatch, requested, requested_row)
 
     assert cost == pytest.approx(1000 * 3e-7 + 100 * 1.2e-6)
+
+
+def _served_fireworks_cost(model: str) -> float:
+    response: Final = ModelResponse(
+        model=f"fireworks_ai/{_FIREWORKS_SERVED_MODEL}",
+        usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100),
+    )
+    return completion_cost(completion_response=response, model=model)
+
+
+def test_completion_cost_bills_a_fireworks_short_name_like_the_router_it_resolves_to(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"fireworks_ai/{_FIREWORKS_SERVED_MODEL}",
+        {"litellm_provider": "fireworks_ai", "mode": "chat", **_FIREWORKS_SERVED_RATES},
+    )
+    router_prefix: Final = "accounts/fireworks/routers/"
+    router_names: Final = tuple(
+        key.removeprefix(f"fireworks_ai/{router_prefix}")
+        for key in GetModelCostMap.loaded_model_cost_map()
+        if key.startswith(f"fireworks_ai/{router_prefix}")
+    )
+    short_names: Final = tuple(
+        name
+        for name in router_names
+        if resolve_fireworks_resource_name(f"fireworks_ai/{name}") == f"{router_prefix}{name}"
+    )
+
+    assert short_names
+    assert {name: _served_fireworks_cost(f"fireworks_ai/{name}") for name in short_names} == {
+        name: pytest.approx(_served_fireworks_cost(f"fireworks_ai/{router_prefix}{name}")) for name in short_names
+    }
 
 
 @pytest.mark.parametrize(
@@ -9096,6 +9132,203 @@ def test_base_model_keeps_deployment_provider_row_that_declares_rates(monkeypatc
     assert cost == pytest.approx(
         1000 * deployment_row["input_cost_per_token"] + 100 * deployment_row["output_cost_per_token"]
     )
+
+
+def test_base_model_prices_an_image_on_a_deployment_whose_provider_has_no_row_for_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/gpt-image-base-model-sol",
+        {
+            "input_cost_per_token": 5e-6,
+            "output_cost_per_image_token": 3e-5,
+            "litellm_provider": "azure",
+            "mode": "image_generation",
+        },
+    )
+    response: Final = ImageResponse(
+        created=1000,
+        data=[ImageObject(b64_json="aW1hZ2U=")],
+        usage=ImageUsage(
+            input_tokens=25,
+            input_tokens_details=ImageUsageInputTokensDetails(image_tokens=0, text_tokens=25),
+            output_tokens=1_000,
+            total_tokens=1_025,
+        ),
+    )
+    base_model_cost: Final = completion_cost(
+        completion_response=response,
+        model="azure/gpt-image-base-model-sol",
+        custom_llm_provider="azure",
+        call_type="aimage_generation",
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="openai/image-alias-sol",
+        custom_llm_provider="openai",
+        call_type="aimage_generation",
+        base_model="azure/gpt-image-base-model-sol",
+    )
+
+    assert base_model_cost > 0
+    assert cost == pytest.approx(base_model_cost)
+
+
+def test_base_model_keeps_the_deployment_providers_image_price_when_its_own_provider_prices_it_at_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-image-usage-priced-sol",
+        {
+            "input_cost_per_token": 5e-6,
+            "output_cost_per_image_token": 4e-5,
+            "litellm_provider": "openai",
+            "mode": "image_generation",
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "low/1024-x-1024/gpt-image-usage-priced-sol",
+        {"input_cost_per_image": 0.02, "litellm_provider": "openai", "mode": "image_generation"},
+    )
+    response_without_usage: Final = ImageResponse(created=1000, data=[ImageObject(b64_json="aW1hZ2U=")])
+
+    cost: Final = completion_cost(
+        completion_response=response_without_usage,
+        model="hosted_vllm/image-alias-sol",
+        custom_llm_provider="hosted_vllm",
+        call_type="aimage_generation",
+        base_model="gpt-image-usage-priced-sol",
+        quality="low",
+        size="1024-x-1024",
+    )
+
+    assert cost == pytest.approx(litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"])
+
+
+@pytest.mark.parametrize(
+    "config_name, config, expected_multiplier",
+    [
+        ("cost_margin_config", {"openai": 0.5}, 1.5),
+        ("cost_margin_config", {"azure": 0.5}, 1.0),
+        ("cost_discount_config", {"openai": 0.5}, 0.5),
+        ("cost_discount_config", {"azure": 0.5}, 1.0),
+    ],
+)
+def test_an_image_on_a_cross_provider_base_model_takes_the_deployment_providers_discount_and_margin(
+    monkeypatch: pytest.MonkeyPatch,
+    config_name: str,
+    config: dict[str, float],
+    expected_multiplier: float,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "azure/gpt-image-base-model-sol",
+        {
+            "input_cost_per_token": 5e-6,
+            "output_cost_per_image_token": 3e-5,
+            "litellm_provider": "azure",
+            "mode": "image_generation",
+        },
+    )
+    response: Final = ImageResponse(
+        created=1000,
+        data=[ImageObject(b64_json="aW1hZ2U=")],
+        usage=ImageUsage(
+            input_tokens=25,
+            input_tokens_details=ImageUsageInputTokensDetails(image_tokens=0, text_tokens=25),
+            output_tokens=1_000,
+            total_tokens=1_025,
+        ),
+    )
+
+    def deployment_cost() -> float:
+        return completion_cost(
+            completion_response=response,
+            model="openai/image-alias-sol",
+            custom_llm_provider="openai",
+            call_type="aimage_generation",
+            base_model="azure/gpt-image-base-model-sol",
+        )
+
+    unadjusted: Final = deployment_cost()
+    monkeypatch.setattr(litellm, config_name, config)
+
+    assert unadjusted > 0
+    assert deployment_cost() == pytest.approx(unadjusted * expected_multiplier)
+
+
+@pytest.mark.parametrize(
+    "margin_provider, expected_margin",
+    [("hosted_vllm", 0.001), ("openai", 0.0)],
+)
+def test_a_fixed_margin_keeps_the_deployment_providers_image_price_when_the_base_models_provider_prices_it_at_zero(
+    monkeypatch: pytest.MonkeyPatch, margin_provider: str, expected_margin: float
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-image-usage-priced-sol",
+        {
+            "input_cost_per_token": 5e-6,
+            "output_cost_per_image_token": 4e-5,
+            "litellm_provider": "openai",
+            "mode": "image_generation",
+        },
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "low/1024-x-1024/gpt-image-usage-priced-sol",
+        {"input_cost_per_image": 0.02, "litellm_provider": "openai", "mode": "image_generation"},
+    )
+    monkeypatch.setattr(litellm, "cost_margin_config", {margin_provider: {"fixed_amount": 0.001}})
+
+    cost: Final = completion_cost(
+        completion_response=ImageResponse(created=1000, data=[ImageObject(b64_json="aW1hZ2U=")]),
+        model="hosted_vllm/image-alias-sol",
+        custom_llm_provider="hosted_vllm",
+        call_type="aimage_generation",
+        base_model="gpt-image-usage-priced-sol",
+        quality="low",
+        size="1024-x-1024",
+    )
+
+    assert cost == pytest.approx(
+        litellm.model_cost["low/1024-x-1024/gpt-image-usage-priced-sol"]["input_cost_per_image"] + expected_margin
+    )
+
+
+def test_base_model_from_another_provider_prices_a_together_ai_call_under_its_own_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "meta.llama-sol-70b-instruct-v1:0",
+        {
+            "input_cost_per_token": 2.65e-6,
+            "output_cost_per_token": 3.5e-6,
+            "litellm_provider": "bedrock",
+            "mode": "chat",
+        },
+    )
+    response: Final = ModelResponse(
+        model="my-finetune-sol", choices=[], usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100)
+    )
+    base_model_cost: Final = completion_cost(
+        completion_response=response, model="meta.llama-sol-70b-instruct-v1:0", custom_llm_provider="bedrock"
+    )
+
+    cost: Final = completion_cost(
+        completion_response=response,
+        model="together_ai/my-finetune-sol",
+        custom_llm_provider="together_ai",
+        base_model="meta.llama-sol-70b-instruct-v1:0",
+    )
+
+    assert base_model_cost > 0
+    assert cost == pytest.approx(base_model_cost)
 
 
 def test_select_model_name_unresolvable_alias_unchanged(_local_model_cost_map):

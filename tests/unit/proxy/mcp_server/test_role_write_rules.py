@@ -58,6 +58,9 @@ class _SavedServer:
     async def find_unique(self, **_: object) -> LiteLLM_MCPServerTable:
         return self.row
 
+    async def query_raw(self, query: str, *args: object) -> list[object]:
+        return []  # it has no accounts
+
 
 async def _edit_refusal(field: str, held: frozenset[Permission]) -> int | None:
     """The status an edit naming ``field`` is refused with, for someone holding ``held``."""
