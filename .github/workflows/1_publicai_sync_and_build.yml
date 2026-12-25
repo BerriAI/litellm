@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       upstream_tag:
-        description: "Upstream tag to build from (leave empty to use latest stable upstream tag, e.g. v1.104.2)"
+        description: "Upstream tag to build from (leave empty to use latest stable upstream tag, e.g. v1.108.35)"
         required: false
         default: ""
 
@@ -13,8 +13,8 @@ env:
   IMAGE_NAME: litellm-v2
 
 jobs:
-  # Step 1: Discover upstream stable tag, create fresh release branch pai_release/pai-vX.X.X,
-  # and merge customized branches (multiple-request-ids and mistral-fix).
+  # Step 1: Discover upstream stable tag, apply Public AI customizations cleanly from main
+  # (without merging stale upstream release-branch history), and publish pai_release/pai-vX.X.X.
   sync-and-release:
     runs-on: ubuntu-latest
     permissions:
@@ -82,35 +82,50 @@ jobs:
             echo "changes=true" >> $GITHUB_OUTPUT
           fi
 
-      - name: Fetch branches and tags
+      - name: Fetch upstream release tag
         if: steps.check-sync.outputs.changes == 'true' || github.event_name == 'workflow_dispatch'
         run: |
           UPSTREAM_TAG="${{ steps.get-upstream-tag.outputs.upstream_tag }}"
           git fetch upstream tag "$UPSTREAM_TAG" --no-tags
-          git fetch origin pai/multiple-request-ids pai/mistral-fix pai/fix-llm-execptions-slack-alerting
 
-      # Re-create a clean release branch from upstream tag, merge our two branches,
-      # and align .github/workflows with origin/main so standard GITHUB_TOKEN can push without workflow-scope errors.
-      - name: Create release branch and merge customizations
+      # Build a clean release snapshot from the upstream tag with Public AI customizations applied
+      # and .github/workflows kept byte-for-byte identical to the dispatching branch so GITHUB_TOKEN
+      # can push without hitting GitHub's workflows-scope pre-receive hook rejection.
+      - name: Create release branch and apply customizations
         if: steps.check-sync.outputs.changes == 'true' || github.event_name == 'workflow_dispatch'
         run: |
+          set -euo pipefail
           UPSTREAM_TAG="${{ steps.get-upstream-tag.outputs.upstream_tag }}"
           RELEASE_TAG="${{ steps.get-upstream-tag.outputs.release_tag }}"
           RELEASE_BRANCH="${{ steps.get-upstream-tag.outputs.release_branch }}"
+          BASE_SHA=$(git rev-parse HEAD)
+          UPSTREAM_SHA=$(git rev-parse "${UPSTREAM_TAG}^{commit}")
 
-          git checkout -B "$RELEASE_BRANCH" "$UPSTREAM_TAG"
-          git merge --no-edit origin/pai/multiple-request-ids
-          git merge --no-edit origin/pai/mistral-fix
-          git merge --no-edit origin/pai/fix-llm-execptions-slack-alerting
+          python3 -m unittest publicai/test_apply_customizations.py
 
-          # Keep workflow files aligned with main to avoid GitHub pre-receive hook rejecting pushes that alter workflows without 'workflow' token scope
-          git checkout origin/main -- .github/workflows
-          if ! git diff --quiet --cached -- .github/workflows || ! git diff --quiet -- .github/workflows; then
-            git add .github/workflows
-            git commit -m "chore: align workflows with main for release build"
+          WORK_DIR=$(mktemp -d)
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          cp -R publicai "$WORK_DIR/publicai"
+
+          git checkout --detach "$UPSTREAM_SHA"
+          python3 "$WORK_DIR/publicai/apply_customizations.py" --repo-root .
+
+          git rm -rf --ignore-unmatch --quiet .github/workflows
+          git checkout "$BASE_SHA" -- .github/workflows
+
+          git add -A
+          TREE_SHA=$(git write-tree)
+          RELEASE_COMMIT=$(git commit-tree "$TREE_SHA" -p "$BASE_SHA" \
+            -m "release: Public AI ${RELEASE_TAG} (upstream ${UPSTREAM_TAG} @ ${UPSTREAM_SHA})" \
+            -m "Applied Public AI customizations from ${BASE_SHA}: multiple-request-ids, mistral-fix, fix-llm-exceptions-slack-alerting.")
+
+          git checkout -B "$RELEASE_BRANCH" "$RELEASE_COMMIT"
+          if [ -n "$(git diff --name-status "$BASE_SHA" "$RELEASE_COMMIT" -- .github/workflows)" ]; then
+            echo "Release commit unexpectedly modifies .github/workflows relative to base commit" >&2
+            exit 1
           fi
 
-          git tag -f "$RELEASE_TAG"
+          git tag -f "$RELEASE_TAG" "$RELEASE_COMMIT"
 
       # Push branch and tag to remote origin so tests and Docker builds checkout this exact release state
       - name: Push release branch and tag
@@ -122,16 +137,17 @@ jobs:
           git push origin "$RELEASE_BRANCH" --force
           git push origin "$RELEASE_TAG" --force
 
-  # Step 2: Run targeted unit tests directly for the changes introduced by the two merged branches:
-  # - pai/mistral-fix: streaming handler & Mistral chat transformation tests
-  # - pai/multiple-request-ids: spend management comma-separated request ID filter tests
-  # This provides fast (<2 min), high-signal regression testing on the release branch before container build.
+  # Step 2: Run targeted unit tests for all Public AI customizations and the touched upstream modules:
+  # - tests/unit/publicai: multiple-request-ids, mistral list content streaming, Slack alerting filter
+  # - upstream tests: streaming handler, Mistral chat transformation, spend management endpoints
   test-targeted-unit:
     needs: sync-and-release
     if: needs.sync-and-release.outputs.changes == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
     steps:
       - name: Checkout release branch
         uses: actions/checkout@v4
@@ -143,6 +159,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Configure Rust toolchain (when required by release)
+        run: |
+          if [ -f .github/scripts/setup_rust_environment.sh ]; then
+            bash .github/scripts/setup_rust_environment.sh
+          elif [ -f rust-toolchain.toml ]; then
+            toolchain=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+            if [ -n "$toolchain" ]; then
+              rustup toolchain install "$toolchain" --profile minimal --no-self-update
+              {
+                echo "RUSTUP_TOOLCHAIN=$toolchain"
+                echo "CARGO_NET_RETRY=5"
+                echo "CARGO_HTTP_MULTIPLEXING=false"
+              } >> "$GITHUB_ENV"
+            fi
+          fi
+
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
         with:
@@ -150,25 +182,39 @@ jobs:
 
       - name: Install test dependencies
         run: |
-          uv sync --frozen --group ci --group proxy-dev --extra proxy --extra extra_proxy --extra google
+          SYNC_ARGS=(--frozen --group ci --group proxy-dev --extra proxy --extra extra_proxy --extra google)
+          if grep -qE '^proxy-runtime\s*=' pyproject.toml; then
+            SYNC_ARGS+=(--extra proxy-runtime)
+          fi
+          if [ -x .github/scripts/uv_sync_with_retries.sh ]; then
+            .github/scripts/uv_sync_with_retries.sh "${SYNC_ARGS[@]}"
+          else
+            uv sync "${SYNC_ARGS[@]}"
+          fi
 
       - name: Cache Prisma binaries
         uses: ./.github/actions/cache-prisma-binaries
 
       - name: Generate Prisma client
         run: |
-          uv run --no-sync prisma generate --schema litellm/proxy/schema.prisma
+          SCHEMA="litellm/proxy/schema.prisma"
+          if [ ! -f "$SCHEMA" ] && [ -f "litellm/schema.prisma" ]; then
+            SCHEMA="litellm/schema.prisma"
+          elif [ ! -f "$SCHEMA" ] && [ -f "schema.prisma" ]; then
+            SCHEMA="schema.prisma"
+          fi
+          uv run --no-sync prisma generate --schema "$SCHEMA"
 
       - name: Run targeted tests for merged changes
         run: |
-          # Resolve spend management test file (location differs across LiteLLM releases)
           SPEND_TEST="tests/unit/proxy/spend_tracking/test_spend_management_endpoints.py"
           if [ ! -f "$SPEND_TEST" ]; then
             SPEND_TEST="tests/test_litellm/proxy/spend_tracking/test_spend_management_endpoints.py"
           fi
 
           echo "Running targeted test suite on release branch..."
-          uv run pytest \
+          uv run --no-sync pytest \
+            tests/unit/publicai \
             tests/unit/litellm_core_utils/test_streaming_handler.py \
             tests/unit/llms/mistral/test_mistral_chat_transformation.py \
             "$SPEND_TEST"
@@ -187,6 +233,18 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.sync-and-release.outputs.release_branch }}
+
+      - name: Resolve Dockerfile path
+        id: dockerfile
+        run: |
+          if [ -f ./docker/Dockerfile.database ]; then
+            echo "path=./docker/Dockerfile.database" >> "$GITHUB_OUTPUT"
+          elif [ -f ./litellm/deploy/docker/Dockerfile ]; then
+            echo "path=./litellm/deploy/docker/Dockerfile" >> "$GITHUB_OUTPUT"
+          else
+            echo "Could not find a supported LiteLLM Dockerfile in this release" >&2
+            exit 1
+          fi
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -212,7 +270,7 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
-          file: ./docker/Dockerfile.database
+          file: ${{ steps.dockerfile.outputs.path }}
           pull: true
           push: true
           build-args: |
