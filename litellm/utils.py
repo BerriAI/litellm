@@ -8438,6 +8438,7 @@ def _look_up_model_info(
                 input_cost_per_token_priority=_model_info.get("input_cost_per_token_priority", None),
                 input_cost_per_token_balanced=_model_info.get("input_cost_per_token_balanced", None),
                 input_cost_per_token_ultrafast=_model_info.get("input_cost_per_token_ultrafast", None),
+                input_cost_per_token_latency_optimized=_model_info.get("input_cost_per_token_latency_optimized", None),
                 cache_creation_input_token_cost=_model_info.get("cache_creation_input_token_cost", None),
                 cache_creation_input_token_cost_above_200k_tokens=_model_info.get(
                     "cache_creation_input_token_cost_above_200k_tokens", None
@@ -8622,6 +8623,9 @@ def _look_up_model_info(
                 output_cost_per_token_priority=_model_info.get("output_cost_per_token_priority", None),
                 output_cost_per_token_balanced=_model_info.get("output_cost_per_token_balanced", None),
                 output_cost_per_token_ultrafast=_model_info.get("output_cost_per_token_ultrafast", None),
+                output_cost_per_token_latency_optimized=_model_info.get(
+                    "output_cost_per_token_latency_optimized", None
+                ),
                 regional_processing_uplift_multiplier_eu=_model_info.get(
                     "regional_processing_uplift_multiplier_eu", None
                 ),

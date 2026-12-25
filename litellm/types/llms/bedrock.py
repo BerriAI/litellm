@@ -266,6 +266,10 @@ class ServiceTierBlock(TypedDict):
     type: ReadOnly[Literal["priority", "default", "flex", "reserved"]]
 
 
+class PerformanceConfigBlock(TypedDict):
+    latency: Literal["standard", "optimized"]
+
+
 class ConverseResponseBlock(TypedDict, total=False):
     additionalModelResponseFields: dict
     metrics: ConverseMetricsBlock
@@ -273,6 +277,7 @@ class ConverseResponseBlock(TypedDict, total=False):
     stopReason: Required[str]  # end_turn | tool_use | max_tokens | stop_sequence | content_filtered
     usage: Required[ConverseTokenUsageBlock]
     serviceTier: ServiceTierBlock  # Optional - only present when serviceTier was sent in request
+    performanceConfig: ReadOnly[PerformanceConfigBlock]
 
 
 ToolJsonSchemaBlock: Final = TypedDict(
@@ -412,10 +417,6 @@ class ContentBlockDeltaEvent(TypedDict, total=False):
     reasoningContent: BedrockConverseReasoningContentBlockDelta
     citationsContent: CitationsContentBlock
     citation: ReadOnly[CitationReferenceBlock]
-
-
-class PerformanceConfigBlock(TypedDict):
-    latency: Literal["standard", "optimized"]
 
 
 class JsonSchemaDefinition(TypedDict, total=False):

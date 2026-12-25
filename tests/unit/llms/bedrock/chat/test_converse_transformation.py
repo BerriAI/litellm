@@ -16373,3 +16373,129 @@ def test_india_claude_profile_not_listed_as_converse_stays_on_invoke_model(model
 )
 def test_profile_listed_as_converse_or_outside_india_keeps_the_converse_route(model: str) -> None:
     assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"
+
+
+LATENCY_PRICED_PROFILE: Final = "us.amazon.nova-pro-v1:0"
+
+
+def _latency_billed_converse_reply(
+    model: str, reply_fields: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> tuple[ModelResponse, list[object]]:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATEST")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    sent: Final[list[object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content).get("performanceConfig"))
+        return httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 9, "outputTokens": 12, "totalTokens": 21},
+                **reply_fields,
+            },
+        )
+
+    response: Final = completion(
+        model=f"bedrock/{model}",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_region_name="us-east-1",
+        performanceConfig={"latency": "optimized"},
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))),
+    )
+    assert isinstance(response, ModelResponse)
+    return response, sent
+
+
+@pytest.mark.parametrize(
+    ("model", "reply_fields", "served_latency", "rate_suffix"),
+    [
+        pytest.param(
+            LATENCY_PRICED_PROFILE,
+            {"performanceConfig": {"latency": "optimized"}},
+            "optimized",
+            "_latency_optimized",
+            id="optimized",
+        ),
+        pytest.param(
+            LATENCY_PRICED_PROFILE, {"performanceConfig": {"latency": "standard"}}, "standard", "", id="standard"
+        ),
+        pytest.param(LATENCY_PRICED_PROFILE, {}, None, "", id="not-reported"),
+        pytest.param(
+            LATENCY_PRICED_PROFILE,
+            {"performanceConfig": {"latency": "optimized"}, "serviceTier": {"type": "priority"}},
+            "optimized",
+            "_priority",
+            id="served-priority",
+        ),
+        pytest.param(
+            "us.amazon.nova-lite-v1:0",
+            {"performanceConfig": {"latency": "optimized"}},
+            "optimized",
+            "",
+            id="row-without-latency-prices",
+        ),
+    ],
+)
+def test_converse_reply_is_billed_at_the_latency_bedrock_served(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    reply_fields: Mapping[str, object],
+    served_latency: str | None,
+    rate_suffix: str,
+) -> None:
+    response, sent = _latency_billed_converse_reply(model, reply_fields, monkeypatch)
+    row: Final = litellm.model_cost[model]
+    provider_fields: Final = response._hidden_params.get("provider_specific_fields") or {}
+
+    assert sent == [{"latency": "optimized"}]
+    assert provider_fields.get("performance_config_latency") == served_latency
+    assert "performance_config_latency" not in response.model_dump_json()
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        9 * row[f"input_cost_per_token{rate_suffix}"] + 12 * row[f"output_cost_per_token{rate_suffix}"]
+    )
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+async def test_a_fake_streamed_converse_reply_is_billed_at_the_latency_bedrock_served(
+    monkeypatch: pytest.MonkeyPatch, async_mode: bool
+) -> None:
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIATEST")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret")
+    reply: Final = httpx.Response(
+        200,
+        json={
+            "output": {"message": {"role": "assistant", "content": [{"text": '{"answer": "hi"}'}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 9, "outputTokens": 12, "totalTokens": 21},
+            "performanceConfig": {"latency": "optimized"},
+        },
+    )
+    transport: Final = httpx.MockTransport(lambda request: reply)
+    request: Final = {
+        "model": f"bedrock/{LATENCY_PRICED_PROFILE}",
+        "messages": [{"role": "user", "content": "hi"}],
+        "aws_region_name": "us-east-1",
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "performanceConfig": {"latency": "optimized"},
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]},
+            },
+        },
+    }
+    chunks: Final = (
+        [chunk async for chunk in await litellm.acompletion(**request, client=AsyncHTTPHandler(transport=transport))]
+        if async_mode
+        else list(completion(**request, client=HTTPHandler(client=httpx.Client(transport=transport))))
+    )
+    row: Final = litellm.model_cost[LATENCY_PRICED_PROFILE]
+
+    assert chunks[-1].usage.cost == pytest.approx(
+        9 * row["input_cost_per_token_latency_optimized"] + 12 * row["output_cost_per_token_latency_optimized"]
+    )

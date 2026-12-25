@@ -75,7 +75,7 @@ from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
 from litellm.litellm_core_utils.redact_messages import LiteLLMLoggingObject, drop_token_ids
-from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
+from litellm.litellm_core_utils.service_tier_utils import PERFORMANCE_CONFIG_LATENCY_FIELD, usage_with_service_tier
 from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
@@ -160,7 +160,7 @@ async def _read_upstream_chunk(iterator: AsyncIterator[object]) -> object:
 
 _STREAMING_CHOICE_KEYS: Final = frozenset({"finish_reason", "index", "delta", "logprobs", "message"})
 
-_GCHUNK_FIELDS: Final[frozenset[str]] = frozenset(GChunk.__annotations__)
+_GCHUNK_FIELDS: Final[frozenset[str]] = frozenset((*GChunk.__annotations__, HIDDEN_PARAMS_ATTR))
 _GCHUNK_REQUIRED_FIELDS: Final[frozenset[str]] = GChunk.__required_keys__
 _GCHUNK_VALUE_FIELDS: Final[tuple[str, ...]] = (
     *sorted(_GCHUNK_REQUIRED_FIELDS),
@@ -214,6 +214,23 @@ def _stamp_served_service_tier(response: ModelResponseStream, complete_streaming
     served_tier: Final = complete_streaming_response.model_dump().get("service_tier")
     if isinstance(served_tier, str) and served_tier:
         setattr(response, "service_tier", served_tier)  # noqa: B010  # pydantic extra, not a declared field
+
+
+def _provider_specific_hidden_fields(response: object) -> Mapping[str, object]:
+    return as_str_mapping((get_hidden_params(response) or {}).get("provider_specific_fields")) or {}
+
+
+def _stamp_served_latency(response: ModelResponseStream, complete_streaming_response: object) -> None:
+    served_latency: Final = _provider_specific_hidden_fields(complete_streaming_response).get(
+        PERFORMANCE_CONFIG_LATENCY_FIELD
+    )
+    if served_latency is None:
+        return
+    set_hidden_param(
+        response,
+        "provider_specific_fields",
+        {**_provider_specific_hidden_fields(response), PERFORMANCE_CONFIG_LATENCY_FIELD: served_latency},
+    )
 
 
 _USAGE_CHUNK_FIELDS: Final = frozenset({"usage", STREAM_USAGE_METRICS_FIELD})
@@ -3152,6 +3169,7 @@ class CustomStreamWrapper:
                         getattr(complete_streaming_response, "usage"),
                     )
                     _stamp_served_service_tier(response, complete_streaming_response)
+                    _stamp_served_latency(response, complete_streaming_response)
                     _stamp_streamed_metrics(response, complete_streaming_response)
                     _stamp_usage_cost(response, complete_streaming_response)
                     self._record_final_response_cost(complete_streaming_response)
@@ -3392,6 +3410,7 @@ class CustomStreamWrapper:
                     getattr(complete_streaming_response, "usage"),
                 )
                 _stamp_served_service_tier(response, complete_streaming_response)
+                _stamp_served_latency(response, complete_streaming_response)
                 _stamp_streamed_metrics(response, complete_streaming_response)
                 _stamp_usage_cost(response, complete_streaming_response)
                 await self._async_record_final_response_cost(complete_streaming_response)

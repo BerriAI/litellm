@@ -5,6 +5,7 @@ from types import MappingProxyType
 from typing import Final, Literal
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.service_tier_utils import LATENCY_OPTIMIZED_SERVICE_TIER
 from litellm.types.utils import (
     ABOVE_THRESHOLD_COST_KEY_PATTERN,
     CustomPricingLiteLLMParams,
@@ -71,6 +72,7 @@ _SERVICE_TIER_TO_COST_KEY_SUFFIX: Final[Mapping[str, str]] = MappingProxyType(
         ServiceTier.PRIORITY.value: ServiceTier.PRIORITY.value,
         ServiceTier.FAST.value: ServiceTier.PRIORITY.value,
         ServiceTier.ULTRAFAST.value: ServiceTier.ULTRAFAST.value,
+        LATENCY_OPTIMIZED_SERVICE_TIER: LATENCY_OPTIMIZED_SERVICE_TIER,
     }
 )
 
@@ -140,7 +142,8 @@ def get_service_tier_cost_key(base_key: str, service_tier: str | None) -> str:
 
     Args:
         base_key: The base cost key (e.g., "input_cost_per_token")
-        service_tier: The service tier ("flex", "balanced", "priority", "fast", "ultrafast", or None for standard)
+        service_tier: The service tier ("flex", "balanced", "priority", "fast", "ultrafast", "latency_optimized",
+            or None for standard)
 
     Returns:
         str: The cost key to use (e.g., "input_cost_per_token_flex" or "input_cost_per_token")
@@ -156,6 +159,10 @@ def get_service_tier_cost_key(base_key: str, service_tier: str | None) -> str:
 
 
 _get_service_tier_cost_key = get_service_tier_cost_key
+
+
+def prices_a_service_tier(service_tier: str | None) -> bool:
+    return service_tier is not None and service_tier.lower() in _SERVICE_TIER_TO_COST_KEY_SUFFIX
 
 
 def _parse_token_threshold(threshold: str) -> float:

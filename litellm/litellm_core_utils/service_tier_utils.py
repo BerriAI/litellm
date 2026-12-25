@@ -21,6 +21,10 @@ GEMINI_TRAFFIC_TYPE_SERVICE_TIERS: Final[Mapping[str, str]] = MappingProxyType(
     {"ON_DEMAND_PRIORITY": "priority", "ON_DEMAND_FLEX": "flex", "FLEX": "flex", "BATCH": "flex"}
 )
 
+PERFORMANCE_CONFIG_LATENCY_FIELD: Final = "performance_config_latency"
+OPTIMIZED_LATENCY: Final = "optimized"
+LATENCY_OPTIMIZED_SERVICE_TIER: Final = "latency_optimized"
+
 
 def _json_object(value: object) -> Mapping[str, object] | None:
     return value if isinstance(value, dict) else None

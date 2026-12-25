@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import chain, repeat
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, TypeVar
 
 from typing_extensions import (
     ReadOnly,
@@ -54,12 +54,14 @@ from litellm.litellm_core_utils.core_helpers import (
 )
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_values
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_params
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
     schema_property_count,
 )
 from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_ORDER
+from litellm.litellm_core_utils.service_tier_utils import PERFORMANCE_CONFIG_LATENCY_FIELD
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.base_llm.anthropic_messages.transformation import (
@@ -71,6 +73,7 @@ from litellm.llms.bedrock.request_metadata import bedrock_request_metadata_is_ow
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
+from litellm.types.utils import ModelResponse, ModelResponseStream
 
 if TYPE_CHECKING:
     from litellm.caching.in_memory_cache import InMemoryCache
@@ -79,6 +82,7 @@ if TYPE_CHECKING:
 
 BEDROCK_INVOKE_TRACE_FIELD: Final = "amazon-bedrock-trace"
 BEDROCK_SERVICE_TIER_HEADER: Final = "X-Amzn-Bedrock-Service-Tier"
+BEDROCK_PERFORMANCE_CONFIG_LATENCY_HEADER: Final = "X-Amzn-Bedrock-PerformanceConfig-Latency"
 BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "compact_20260112": ANTHROPIC_BETA_HEADER_VALUES.COMPACT_2026_01_12.value,
@@ -119,11 +123,44 @@ def strip_bedrock_runtime_route_suffix(url: str, suffixes: Sequence[str]) -> str
     return next((trimmed[: -len(suffix)] for suffix in suffixes if trimmed.endswith(suffix)), trimmed)
 
 
+def _response_header_value(response_headers: Mapping[str, str] | None, header: str) -> str | None:
+    wanted: Final = header.lower()
+    return next((value for name, value in (response_headers or {}).items() if name.lower() == wanted and value), None)
+
+
 def served_service_tier(response_headers: Mapping[str, str] | None) -> str | None:
-    tier_header: Final = BEDROCK_SERVICE_TIER_HEADER.lower()
-    return next(
-        (value for name, value in (response_headers or {}).items() if name.lower() == tier_header and value), None
-    )
+    return _response_header_value(response_headers, BEDROCK_SERVICE_TIER_HEADER)
+
+
+def served_performance_latency(response_headers: Mapping[str, str] | None) -> str | None:
+    return _response_header_value(response_headers, BEDROCK_PERFORMANCE_CONFIG_LATENCY_HEADER)
+
+
+def served_body_latency(body: object) -> str | None:
+    match body:
+        case {"performanceConfig": {"latency": str(latency)}} if latency:
+            return latency
+        case _:
+            return None
+
+
+def hidden_params_with_served_latency(hidden_params: Mapping[str, object], latency: str) -> Mapping[str, object]:
+    provider_fields: Final = as_str_mapping(hidden_params.get("provider_specific_fields")) or {}
+    return {
+        **hidden_params,
+        "provider_specific_fields": {PERFORMANCE_CONFIG_LATENCY_FIELD: latency, **provider_fields},
+    }
+
+
+_ServedResponse = TypeVar("_ServedResponse", ModelResponse, ModelResponseStream)
+
+
+def with_served_latency(response: _ServedResponse, latency: str | None) -> _ServedResponse:
+    if latency is None:
+        return response
+    served: Final = response.model_copy()
+    set_hidden_params(served, dict(hidden_params_with_served_latency(get_hidden_params(response) or {}, latency)))
+    return served
 
 
 def error_response_text(response: httpx.Response) -> str:

@@ -786,3 +786,46 @@ def test_transform_response_without_token_count_headers_leaves_out_the_audio_it_
         )
 
     assert prompt_tokens(_SPOKEN_QUESTION) == prompt_tokens(_TEXT_ONLY)
+
+
+LATENCY_PRICED_LLAMA: Final = "us.meta.llama3-1-70b-instruct-v1:0"
+
+
+@pytest.mark.parametrize(
+    ("served_latency", "rate_suffix"),
+    [
+        pytest.param("optimized", "_latency_optimized", id="optimized"),
+        pytest.param("standard", "", id="standard"),
+        pytest.param(None, "", id="not-reported"),
+    ],
+)
+def test_a_llama_invoke_reply_is_billed_at_the_latency_bedrock_served(
+    served_latency: str | None, rate_suffix: str
+) -> None:
+    reply: Final = httpx.Response(
+        200,
+        json={"generation": "hi", "stop_reason": "stop"},
+        headers={
+            "x-amzn-bedrock-input-token-count": "9",
+            "x-amzn-bedrock-output-token-count": "12",
+            **({} if served_latency is None else {"X-Amzn-Bedrock-PerformanceConfig-Latency": served_latency}),
+        },
+    )
+
+    response: Final = litellm.completion(
+        model=f"bedrock/invoke/{LATENCY_PRICED_LLAMA}",
+        messages=[{"role": "user", "content": "hi"}],
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(lambda _request: reply))),
+        aws_access_key_id="fake",
+        aws_secret_access_key="fake",
+        aws_region_name="us-east-1",
+    )
+    row: Final = litellm.model_cost[LATENCY_PRICED_LLAMA]
+
+    assert isinstance(response, litellm.ModelResponse)
+    assert (response._hidden_params.get("provider_specific_fields") or {}).get(
+        "performance_config_latency"
+    ) == served_latency
+    assert response._hidden_params["response_cost"] == pytest.approx(
+        9 * row[f"input_cost_per_token{rate_suffix}"] + 12 * row[f"output_cost_per_token{rate_suffix}"]
+    )

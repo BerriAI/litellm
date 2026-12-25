@@ -364,6 +364,20 @@ def test_a_rebuilt_stream_keeps_the_vllm_prompt_fields_of_the_response_it_replay
     )
 
 
+def test_a_fake_stream_chunk_keeps_the_hidden_provider_fields_the_stream_builder_reads():
+    """The served facts a provider keeps out of the body, such as Bedrock's served latency, price the rebuilt stream
+    the way they price the response it replays"""
+    response: Final = ModelResponse(choices=[Choices(message=Message(content="Hi"), finish_reason="stop")])
+    response.hidden_params = {"provider_specific_fields": {"performance_config_latency": "optimized"}}
+
+    chunk: Final = convert_model_response_to_streaming(response)
+    rebuilt: Final = litellm.stream_chunk_builder(chunks=[chunk])
+
+    assert rebuilt is not None
+    assert rebuilt._hidden_params["provider_specific_fields"] == {"performance_config_latency": "optimized"}
+    assert "performance_config_latency" not in chunk.model_dump_json()
+
+
 def _sse_chunk(delta: Mapping[str, object], finish_reason: str | None = None) -> str:
     return "data: " + json.dumps(
         {

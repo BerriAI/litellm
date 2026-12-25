@@ -41510,6 +41510,8 @@ export interface components {
             input_cost_per_token_cache_hit?: number | null;
             /** Input Cost Per Token Flex */
             input_cost_per_token_flex?: number | null;
+            /** Input Cost Per Token Latency Optimized */
+            input_cost_per_token_latency_optimized?: number | null;
             /** Input Cost Per Token Priority */
             input_cost_per_token_priority?: number | null;
             /** Input Cost Per Token Ultrafast */
@@ -41673,6 +41675,8 @@ export interface components {
             output_cost_per_token_batches?: number | null;
             /** Output Cost Per Token Flex */
             output_cost_per_token_flex?: number | null;
+            /** Output Cost Per Token Latency Optimized */
+            output_cost_per_token_latency_optimized?: number | null;
             /** Output Cost Per Token Priority */
             output_cost_per_token_priority?: number | null;
             /** Output Cost Per Token Ultrafast */
@@ -59955,6 +59959,8 @@ export interface components {
             input_cost_per_token_cache_hit?: number | null;
             /** Input Cost Per Token Flex */
             input_cost_per_token_flex?: number | null;
+            /** Input Cost Per Token Latency Optimized */
+            input_cost_per_token_latency_optimized?: number | null;
             /** Input Cost Per Token Priority */
             input_cost_per_token_priority?: number | null;
             /** Input Cost Per Token Ultrafast */
@@ -60118,6 +60124,8 @@ export interface components {
             output_cost_per_token_batches?: number | null;
             /** Output Cost Per Token Flex */
             output_cost_per_token_flex?: number | null;
+            /** Output Cost Per Token Latency Optimized */
+            output_cost_per_token_latency_optimized?: number | null;
             /** Output Cost Per Token Priority */
             output_cost_per_token_priority?: number | null;
             /** Output Cost Per Token Ultrafast */

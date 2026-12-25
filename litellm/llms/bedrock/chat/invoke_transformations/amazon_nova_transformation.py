@@ -25,7 +25,7 @@ from litellm.types.llms.bedrock import (
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
-from ...common_utils import served_service_tier
+from ...common_utils import served_performance_latency, served_service_tier, with_served_latency
 from ..converse_transformation import (
     AmazonConverseConfig,
     messages_with_guard_content_as_text,
@@ -165,9 +165,8 @@ class AmazonInvokeNovaConfig(AmazonInvokeConfig, AmazonConverseConfig):
             json_mode,
         )
         served_tier: Final = served_service_tier(raw_response.headers)
-        if served_tier is None:
-            return response
-        return response.model_copy(update={"service_tier": served_tier})
+        tiered: Final = response if served_tier is None else response.model_copy(update={"service_tier": served_tier})
+        return with_served_latency(tiered, served_performance_latency(raw_response.headers))
 
     @staticmethod
     def _inline_cache_points(request: BedrockInvokeNovaRequest) -> BedrockInvokeNovaRequest:

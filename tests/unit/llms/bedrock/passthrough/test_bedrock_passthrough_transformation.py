@@ -2806,3 +2806,169 @@ async def test_a_bedrock_passthrough_call_is_priced_for_the_aws_host_that_served
     assert logged["response_cost"] == pytest.approx(
         prompt_tokens * price["input_cost_per_token"] + completion_tokens * price["output_cost_per_token"]
     )
+
+
+LATENCY_PRICED_NOVA: Final = "us.amazon.nova-pro-v1:0"
+LATENCY_PRICED_LLAMA: Final = "us.meta.llama3-1-70b-instruct-v1:0"
+SERVED_LATENCY_PRICES: Final = (
+    pytest.param("optimized", "_latency_optimized", id="optimized"),
+    pytest.param("standard", "", id="standard"),
+    pytest.param(None, "", id="not-reported"),
+)
+TIERED_USAGE: Final = {
+    "inputTokens": TIERED_PROMPT_TOKENS,
+    "outputTokens": TIERED_COMPLETION_TOKENS,
+    "totalTokens": TIERED_PROMPT_TOKENS + TIERED_COMPLETION_TOKENS,
+}
+LLAMA_RELAY_EVENTS: Final = (
+    {"generation": "", "prompt_token_count": TIERED_PROMPT_TOKENS, "generation_token_count": 0, "stop_reason": None},
+    {"generation": "Hi", "prompt_token_count": None, "generation_token_count": 1, "stop_reason": None},
+    {
+        "generation": "",
+        "prompt_token_count": None,
+        "generation_token_count": TIERED_COMPLETION_TOKENS,
+        "stop_reason": "stop",
+    },
+)
+
+
+def _latency_priced_cost(model: str, rate_suffix: str) -> float:
+    row: Final = litellm.model_cost[model]
+    return (
+        TIERED_PROMPT_TOKENS * row[f"input_cost_per_token{rate_suffix}"]
+        + TIERED_COMPLETION_TOKENS * row[f"output_cost_per_token{rate_suffix}"]
+    )
+
+
+def _latency_header(served_latency: str | None) -> Mapping[str, str]:
+    return {} if served_latency is None else {"x-amzn-bedrock-performanceconfig-latency": served_latency}
+
+
+def _served_latency(response: object) -> object:
+    hidden: Final = getattr(response, "_hidden_params", None) or {}
+    return (hidden.get("provider_specific_fields") or {}).get("performance_config_latency")
+
+
+def _relayed_reply(model: str, action: str, served_latency: str | None) -> httpx.Response:
+    converse_body: Final = {
+        "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+        "stopReason": "end_turn",
+        "usage": TIERED_USAGE,
+    }
+    match action, model:
+        case "converse", _:
+            return httpx.Response(
+                200,
+                json={
+                    **converse_body,
+                    **({} if served_latency is None else {"performanceConfig": {"latency": served_latency}}),
+                },
+            )
+        case _, str() if model == LATENCY_PRICED_LLAMA:
+            return httpx.Response(
+                200,
+                json={"generation": "hi", "stop_reason": "stop"},
+                headers={
+                    "x-amzn-bedrock-input-token-count": str(TIERED_PROMPT_TOKENS),
+                    "x-amzn-bedrock-output-token-count": str(TIERED_COMPLETION_TOKENS),
+                    **_latency_header(served_latency),
+                },
+            )
+        case _:
+            return httpx.Response(200, json=converse_body, headers=_latency_header(served_latency))
+
+
+@pytest.mark.parametrize(("served_latency", "rate_suffix"), SERVED_LATENCY_PRICES)
+@pytest.mark.parametrize(
+    ("model", "action"),
+    [
+        pytest.param(LATENCY_PRICED_NOVA, "converse", id="nova-converse"),
+        pytest.param(LATENCY_PRICED_NOVA, "invoke", id="nova-invoke"),
+        pytest.param(LATENCY_PRICED_LLAMA, "invoke", id="llama-invoke"),
+    ],
+)
+def test_a_relayed_reply_is_priced_at_the_latency_bedrock_served(
+    model: str, action: str, served_latency: str | None, rate_suffix: str
+) -> None:
+    endpoint: Final = f"/model/{model}/{action}"
+    logging_obj: Final = _stream_logging_obj(endpoint, model=model)
+
+    logged: Final = BedrockPassthroughConfig().logging_non_streaming_response(
+        model=model,
+        custom_llm_provider="bedrock",
+        httpx_response=_relayed_reply(model, action, served_latency),
+        request_data={},
+        logging_obj=logging_obj,
+        endpoint=endpoint,
+    )
+
+    assert _served_latency(logged) == served_latency
+    assert logging_obj.response_cost_calculator(result=logged) == pytest.approx(
+        _latency_priced_cost(model, rate_suffix)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("served_latency", "rate_suffix"), SERVED_LATENCY_PRICES)
+async def test_a_relayed_converse_stream_is_priced_at_the_latency_in_its_metadata(
+    served_latency: str | None, rate_suffix: str
+) -> None:
+    endpoint: Final = f"/model/{LATENCY_PRICED_NOVA}/converse-stream"
+    callback: Final = _CaptureAsyncSuccessCallback()
+    logging_obj: Final = _stream_logging_obj(endpoint, [callback], model=LATENCY_PRICED_NOVA)
+    collector: Final = BedrockPassthroughConfig().create_stream_collector(
+        model=LATENCY_PRICED_NOVA, custom_llm_provider="bedrock", endpoint=endpoint
+    )
+    _feed(
+        collector,
+        _event_frame("messageStart", {"role": "assistant"})
+        + _text_block(0, ["Converse response"])
+        + _event_frame("messageStop", {"stopReason": "end_turn"})
+        + _event_frame(
+            "metadata",
+            {
+                "usage": TIERED_USAGE,
+                "metrics": {"latencyMs": 1},
+                **({} if served_latency is None else {"performanceConfig": {"latency": served_latency}}),
+            },
+        ),
+    )
+
+    assert _served_latency(collector.build_logged_response(logging_obj)) == served_latency
+    assert await logging_obj.async_flush_passthrough_collected_chunks(collector=collector) is True
+    assert callback.kwargs is not None
+    assert callback.kwargs["response_cost"] == pytest.approx(_latency_priced_cost(LATENCY_PRICED_NOVA, rate_suffix))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("served_latency", "rate_suffix"), SERVED_LATENCY_PRICES)
+@pytest.mark.parametrize(
+    ("model", "stream"),
+    [
+        pytest.param(LATENCY_PRICED_NOVA, _nova_invoke_text_stream(["Invoke ", "response"]), id="nova"),
+        pytest.param(
+            LATENCY_PRICED_LLAMA, b"".join(_invoke_chunk(dict(event)) for event in LLAMA_RELAY_EVENTS), id="llama"
+        ),
+    ],
+)
+async def test_a_relayed_invoke_stream_is_priced_at_the_latency_bedrock_served(
+    model: str, stream: bytes, served_latency: str | None, rate_suffix: str
+) -> None:
+    endpoint: Final = f"/model/{model}/invoke-with-response-stream"
+    callback: Final = _CaptureAsyncSuccessCallback()
+    reply: Final = _provider_stream_reply(_latency_header(served_latency), stream)
+
+    async def provider_reply() -> httpx.Response:
+        return reply
+
+    relay: Final = AsyncPassthroughStreamingResponse(
+        response=provider_reply(),
+        litellm_logging_obj=_stream_logging_obj(endpoint, [callback], model=model),
+        provider_config=BedrockPassthroughConfig(),
+    )
+    relayed: Final = b"".join([chunk async for chunk in relay])
+
+    assert relayed == stream
+    assert await relay.wait_for_spend_flush() is True
+    assert callback.kwargs is not None
+    assert callback.kwargs["response_cost"] == pytest.approx(_latency_priced_cost(model, rate_suffix))

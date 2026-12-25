@@ -363,6 +363,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     input_cost_per_token_priority: float | None  # OpenAI priority service tier pricing
     input_cost_per_token_balanced: ReadOnly[float | None]
     input_cost_per_token_ultrafast: ReadOnly[float | None]  # OpenAI ultrafast service tier pricing
+    input_cost_per_token_latency_optimized: ReadOnly[float | None]
     cache_creation_input_token_cost: float | None
     cache_creation_input_token_cost_above_200k_tokens: float | None
     cache_creation_input_token_cost_above_100k_tokens: ReadOnly[float | None]
@@ -464,6 +465,7 @@ class ModelInfoBase(ProviderSpecificModelInfo, total=False):
     output_cost_per_token_priority: float | None  # OpenAI priority service tier pricing
     output_cost_per_token_balanced: ReadOnly[float | None]
     output_cost_per_token_ultrafast: ReadOnly[float | None]  # OpenAI ultrafast service tier pricing
+    output_cost_per_token_latency_optimized: ReadOnly[float | None]
     regional_processing_uplift_multiplier_eu: (
         float | None
     )  # OpenAI EU data-residency uplift multiplier applied to all token costs (e.g. 1.10 = +10%)
@@ -4325,6 +4327,7 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     input_cost_per_token_priority: float | None = None
     input_cost_per_token_balanced: float | None = None
     input_cost_per_token_ultrafast: float | None = None
+    input_cost_per_token_latency_optimized: float | None = None
     cache_creation_input_token_cost_above_100k_tokens: float | None = None
     cache_creation_input_token_cost_above_1hr_above_100k_tokens: float | None = None
     cache_creation_input_token_cost_above_200k_tokens: float | None = None
@@ -4399,6 +4402,7 @@ class CustomPricingLiteLLMParams(MirroredPricingParams):
     output_cost_per_token_priority: float | None = None
     output_cost_per_token_balanced: float | None = None
     output_cost_per_token_ultrafast: float | None = None
+    output_cost_per_token_latency_optimized: float | None = None
     output_cost_per_audio_token: float | None = None
     output_cost_per_token_above_128k_tokens: float | None = None
     output_cost_per_token_above_100k_tokens: float | None = None

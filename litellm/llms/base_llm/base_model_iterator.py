@@ -7,7 +7,12 @@ from typing_extensions import TypedDict
 import litellm
 from litellm.constants import STREAM_SSE_DONE_STRING, VLLM_STREAM_PROMPT_FIELDS
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, loads_json_object
-from litellm.litellm_core_utils.hidden_params import set_extra_attribute, stored_attribute
+from litellm.litellm_core_utils.hidden_params import (
+    get_hidden_params,
+    set_extra_attribute,
+    set_hidden_param,
+    stored_attribute,
+)
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.sse_lines import is_sse_payload_line
 
@@ -99,6 +104,9 @@ def convert_model_response_to_streaming(
         service_tier: Final = stored_attribute(model_response, "service_tier")
         if service_tier is not None:
             set_extra_attribute(processed_chunk, "service_tier", service_tier)
+        provider_specific_fields: Final = (get_hidden_params(model_response) or {}).get("provider_specific_fields")
+        if provider_specific_fields is not None:
+            set_hidden_param(processed_chunk, "provider_specific_fields", provider_specific_fields)
         # Carry usage onto the streaming chunk so fake-streamed responses
         # (e.g. Vertex AI Gemma :predict) still report token counts.
         usage: Final = getattr(model_response, "usage", None)

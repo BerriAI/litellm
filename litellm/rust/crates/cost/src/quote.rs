@@ -272,7 +272,7 @@ mod tests {
         prices_with, quote_rate, tier_call,
     };
 
-    use ServiceTier::{Flex, Priority, Standard};
+    use ServiceTier::{Flex, LatencyOptimized, Priority, Standard};
 
     const INPUT: Meter = Meter::TEXT_INPUT;
     const OUTPUT: Meter = Meter::TEXT_OUTPUT;
@@ -333,6 +333,48 @@ mod tests {
         ]);
         assert_eq!(
             quote_rate(&prices, &tier_call(tier), prompt_tokens, &meter),
+            Some((expected, None))
+        );
+    }
+
+    #[rstest]
+    #[case::own_input(INPUT, 1.25)]
+    #[case::own_output(OUTPUT, 5.0)]
+    #[case::standard_cache_read(CACHE_READ, 0.25)]
+    #[case::standard_cache_write(CACHE_WRITE, 0.5)]
+    fn a_latency_optimized_call_reads_its_own_token_rates_and_the_standard_cache_rates(
+        #[case] meter: Meter,
+        #[case] expected: f64,
+    ) {
+        let prices = prices(&[
+            (INPUT, Standard, BASE, 1.0),
+            (INPUT, LatencyOptimized, BASE, 1.25),
+            (OUTPUT, Standard, BASE, 4.0),
+            (OUTPUT, LatencyOptimized, BASE, 5.0),
+            (CACHE_READ, Standard, BASE, 0.25),
+            (CACHE_WRITE, Standard, BASE, 0.5),
+        ]);
+        assert_eq!(
+            quote_rate(&prices, &tier_call(LatencyOptimized), 1_000, &meter),
+            Some((expected, None))
+        );
+    }
+
+    #[rstest]
+    #[case::input(INPUT, 1.0)]
+    #[case::output(OUTPUT, 4.0)]
+    fn a_latency_optimized_call_on_a_row_without_its_prices_reads_the_standard_rates(
+        #[case] meter: Meter,
+        #[case] expected: f64,
+    ) {
+        let prices = prices(&[
+            (INPUT, Standard, BASE, 1.0),
+            (INPUT, Priority, BASE, 2.0),
+            (OUTPUT, Standard, BASE, 4.0),
+            (OUTPUT, Priority, BASE, 8.0),
+        ]);
+        assert_eq!(
+            quote_rate(&prices, &tier_call(LatencyOptimized), 1_000, &meter),
             Some((expected, None))
         );
     }

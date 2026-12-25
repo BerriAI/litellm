@@ -114,6 +114,8 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_supports_tool_search,
     deployment_model_info,
     resolve_bedrock_service_tier,
+    served_body_latency,
+    with_served_latency,
 )
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
@@ -4204,7 +4206,7 @@ class AmazonConverseConfig(BaseConfig):
             if isinstance(service_tier_block, dict) and "type" in service_tier_block:
                 setattr(model_response, "service_tier", service_tier_block["type"])
 
-        return model_response
+        return with_served_latency(model_response, served_body_latency(completion_response))
 
     def get_error_class(
         self, error_message: str, status_code: int, headers: dict[str, object] | httpx.Headers

@@ -14,7 +14,8 @@ from litellm.caching.caching import InMemoryCache
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.cost.shared.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
-from litellm.litellm_core_utils.core_helpers import decoded_json_object, map_finish_reason
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, map_finish_reason
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.llm_response_utils.get_headers import provider_request_id_headers
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
@@ -76,9 +77,12 @@ from ..common_utils import (
     get_bedrock_response_stream_shape,
     get_bedrock_stream_event_statuses,
     get_bedrock_tool_name,
+    hidden_params_with_served_latency,
     invoke_takes_openai_chat_body,
     parse_bedrock_event_stream,
+    served_performance_latency,
     served_service_tier,
+    with_served_latency,
 )
 
 bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
@@ -421,6 +425,26 @@ def _with_served_service_tier(chunk: _StreamChunk, served_tier: str | None) -> _
     if served_tier is None or not isinstance(chunk, ModelResponseStream):
         return chunk
     return chunk.model_copy(update={"service_tier": served_tier})
+
+
+def _with_served_latency(
+    chunk: GChunk | ModelResponseStream | dict[str, object],  # mutable-ok: mirrors chunk_parser's override contract
+    served_latency: str | None,
+) -> GChunk | ModelResponseStream | dict[str, object]:  # mutable-ok: mirrors chunk_parser's override contract
+    match chunk:
+        case ModelResponseStream():
+            return with_served_latency(chunk, served_latency)
+        case _ if served_latency is None:
+            return chunk
+        case _:
+            return {
+                **chunk,
+                HIDDEN_PARAMS_ATTR: dict(
+                    hidden_params_with_served_latency(
+                        as_str_mapping(chunk.get(HIDDEN_PARAMS_ATTR)) or {}, served_latency
+                    )
+                ),
+            }
 
 
 async def make_call(
@@ -987,8 +1011,12 @@ class AWSEventStreamDecoder:
             )
 
             match chunk_data:
+                case {"serviceTier": {"type": str(tier)}, "performanceConfig": {"latency": str(latency)}} if tier:
+                    return with_served_latency(_with_served_service_tier(response, tier), latency or None)
                 case {"serviceTier": {"type": str(tier)}} if tier:
                     return _with_served_service_tier(response, tier)
+                case {"performanceConfig": {"latency": str(latency)}}:
+                    return with_served_latency(response, latency or None)
                 case dict():
                     return response
         except Exception as e:
@@ -1092,13 +1120,16 @@ class AWSEventStreamDecoder:
         tally: Final = EventStreamTally("Bedrock", get_bedrock_stream_event_statuses())
         request_id_headers: Final = provider_request_id_headers(response_headers)
         served_tier: Final = served_service_tier(response_headers)
+        served_latency: Final = served_performance_latency(response_headers)
         try:
             for event in tally.decode(iterator):
                 message = self._decode_event(event, tally, request_id_headers)
                 if message:
                     # sse_event = ServerSentEvent(data=message, event="completion")
                     _data = json.loads(message)
-                    yield _with_served_service_tier(self.chunk_parser(chunk_data=_data), served_tier)
+                    yield _with_served_latency(
+                        _with_served_service_tier(self.chunk_parser(chunk_data=_data), served_tier), served_latency
+                    )
         finally:
             close_if_supported(iterator)
         undecoded: Final = tally.undecoded_stream(response_headers)
@@ -1115,12 +1146,15 @@ class AWSEventStreamDecoder:
         tally: Final = EventStreamTally("Bedrock", get_bedrock_stream_event_statuses())
         request_id_headers: Final = provider_request_id_headers(response_headers)
         served_tier: Final = served_service_tier(response_headers)
+        served_latency: Final = served_performance_latency(response_headers)
         try:
             async for event in tally.adecode(iterator):
                 message = self._decode_event(event, tally, request_id_headers)
                 if message:
                     _data = json.loads(message)
-                    yield _with_served_service_tier(self.chunk_parser(chunk_data=_data), served_tier)
+                    yield _with_served_latency(
+                        _with_served_service_tier(self.chunk_parser(chunk_data=_data), served_tier), served_latency
+                    )
         finally:
             await aclose_if_supported(iterator)
         undecoded: Final = tally.undecoded_stream(response_headers)
