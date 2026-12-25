@@ -12378,6 +12378,8 @@ export interface paths {
          *     Query parameters mirror `/v1/models` so the same caller context (team
          *     scoping, health filtering, paused deployments) drives both endpoints; the
          *     listing's public id must resolve to the same internal deployment here.
+         *     A request with an `anthropic-version` header gets the Anthropic Models API
+         *     shape, the same entry `/v1/models` lists for the model under that header.
          */
         get: operations["model_info_models__model_id__get"];
         put?: never;
@@ -24410,6 +24412,8 @@ export interface paths {
          *     Query parameters mirror `/v1/models` so the same caller context (team
          *     scoping, health filtering, paused deployments) drives both endpoints; the
          *     listing's public id must resolve to the same internal deployment here.
+         *     A request with an `anthropic-version` header gets the Anthropic Models API
+         *     shape, the same entry `/v1/models` lists for the model under that header.
          */
         get: operations["model_info_v1_models__model_id__get"];
         put?: never;
