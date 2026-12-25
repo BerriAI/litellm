@@ -7,7 +7,9 @@ from litellm.cost.image.calculator import ImageGenerationCost
 from litellm.cost.image.response import billed_image_cost, image_generation_cost
 from litellm.cost.shared.cost_request import CostRequest, ResolvedCandidate
 from litellm.cost.shared.model_resolution import deployment_model_info, pricing_provider_for_cost_candidate
+from litellm.cost.shared.reported_cost import adjusted_provider_billed_cost
 from litellm.cost.shared.response_usage import served_image_service_tier
+from litellm.litellm_core_utils.core_helpers import stated_upstream_usage_cost
 from litellm.types.utils import ImageResponse
 
 
@@ -20,6 +22,20 @@ def image_cost(request: CostRequest, resolved: ResolvedCandidate) -> float:
         current_provider=resolved.custom_llm_provider,
     )
     service_tier: Final = served_image_service_tier(request.completion_response, request.usage)
+    stated_cost: Final = None if request.caller_set_prices else stated_upstream_usage_cost(request.completion_response)
+    if stated_cost is not None:
+        return adjusted_provider_billed_cost(
+            reported_cost=stated_cost,
+            custom_llm_provider=resolved.custom_llm_provider,
+            pricing_provider=pricing_provider,
+            model=request.custom_priced_request_model or resolved.model,
+            region_name=resolved.region_name,
+            litellm_logging_obj=request.litellm_logging_obj,
+            usage=request.usage,
+            call_type=request.call_type,
+            service_tier=service_tier,
+            data_residency=request.data_residency,
+        )
     priced: Final = _image_cost_under(request, resolved, request.completion_response, pricing_provider, service_tier)
     cost: Final = (
         priced

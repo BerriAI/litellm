@@ -45,7 +45,11 @@ from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     bill_first_round_on_failure,
     run_chat_completion_agentic_hooks,
 )
-from litellm.litellm_core_utils.core_helpers import set_provider_response_headers_in_hidden_params
+from litellm.litellm_core_utils.core_helpers import (
+    provider_reported_body_cost,
+    set_provider_response_headers_in_hidden_params,
+    set_upstream_usage_cost_in_hidden_params,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import decoded_json
 from litellm.litellm_core_utils.logging_utils import (
@@ -457,6 +461,7 @@ _EXTRA_HEADERS_ADAPTER: Final = TypeAdapter[dict[str, str | InstanceOf[Omit]] | 
     dict[str, str | InstanceOf[Omit]] | None
 )
 _EXTRA_QUERY_ADAPTER: Final = TypeAdapter[dict[str, object] | None](dict[str, object] | None)
+_IMAGE_BODY_ADAPTER: Final = TypeAdapter(object)
 _NO_EXTRA_HEADERS: Final[Mapping[str, str | Omit]] = types.MappingProxyType({})
 _SDK_OPTION_KEYS: Final = frozenset(("extra_headers", "extra_query", "extra_body"))
 
@@ -1869,6 +1874,13 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 response_type="image_generation",
             )
             set_provider_response_headers_in_hidden_params(image_response, raw_response.headers)
+            set_upstream_usage_cost_in_hidden_params(
+                image_response,
+                provider_reported_body_cost(
+                    _IMAGE_BODY_ADAPTER.validate_python(stringified_response),
+                    logging_obj.model_call_details.get("custom_llm_provider"),
+                ),
+            )
             return image_response
         except Exception as e:
             ## LOGGING
@@ -1969,6 +1981,13 @@ class OpenAIChatCompletion(BaseLLM, BaseOpenAILLM):
                 response_type="image_generation",
             )
             set_provider_response_headers_in_hidden_params(image_response, raw_response.headers)
+            set_upstream_usage_cost_in_hidden_params(
+                image_response,
+                provider_reported_body_cost(
+                    _IMAGE_BODY_ADAPTER.validate_python(response),
+                    logging_obj.model_call_details.get("custom_llm_provider"),
+                ),
+            )
             return image_response
         except OpenAIError as e:
             ## LOGGING

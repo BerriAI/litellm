@@ -461,6 +461,36 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "0g": {
+    "base_url": "https://router-api.0g.ai/v1",
+    "api_key_env": "ZG_API_KEY",
+    "api_base_env": "ZG_API_BASE",
+    "user_agent": "litellm/{version} Python/{python}",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"],
+    "constraints": {
+      "context_management": false,
+      "thinking_display_updates": false
+    },
+    "model_supported_endpoints": {
+      "0gm-1.0": ["/v1/messages"],
+      "0gm-2.0": ["/v1/messages"],
+      "claude-*": ["/v1/messages"],
+      "deepseek-v4-flash": ["/v1/messages"],
+      "deepseek-v4-pro": ["/v1/messages"],
+      "deepseek-v4.1-flash-1017-abliterated": ["/v1/messages"],
+      "glm-5.3": ["/v1/messages"],
+      "glm-5.3-flash": ["/v1/messages"],
+      "glm-5.3-flashx": ["/v1/messages"],
+      "hy4-preview": ["/v1/messages"],
+      "mimo-v2.6-flash": ["/v1/messages"],
+      "mimo-v2.6-pro": ["/v1/messages"],
+      "step-5-preview": ["/v1/messages"]
+    }
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",

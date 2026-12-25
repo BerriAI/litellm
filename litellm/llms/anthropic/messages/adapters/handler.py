@@ -129,6 +129,11 @@ class _CompletionKwargs(TypedDict, total=False, extra_items=object):
 
 
 _ANTHROPIC_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
+_ANTHROPIC_TOOLS: Final = TypeAdapter[list[dict[str, object]] | None](list[dict[str, object]] | None)
+_ANTHROPIC_SYSTEM: Final = TypeAdapter[str | list[dict[str, object]] | None](str | list[dict[str, object]] | None)
+_CONTEXT_MANAGEMENT_SPEC: Final = TypeAdapter[dict[str, object] | list[dict[str, object]] | None](
+    dict[str, object] | list[dict[str, object]] | None
+)
 _PrepareReplay: TypeAlias = "Callable[[_AnthropicMessages], _CompletionKwargs]"
 
 
@@ -370,6 +375,30 @@ def request_safeguards_evaluator(
         llm_router=_router_or_proxy_fallback(_requested_router(kwargs)),
         logging_kwargs=proxy_sub_call_logging_kwargs(kwargs),
         parent_trace_id=proxy_sub_call_trace_id(kwargs),
+    )
+
+
+async def gateway_context_managed_request(
+    kwargs: Mapping[str, object], model: str, messages: Sequence[object], request_params: Mapping[str, object]
+) -> PolyfillResult | None:
+    context_management: Final = _CONTEXT_MANAGEMENT_SPEC.validate_python(request_params.get("context_management"))
+    anthropic_messages: Final = _ANTHROPIC_MESSAGES.validate_python(messages)
+    if context_management is None and not _messages_have_compaction_block(anthropic_messages):
+        return None
+    proxy_litellm_metadata, user_api_key_auth = _extract_proxy_litellm_metadata(kwargs)
+    return await prepare_context_managed_request(
+        model=model,
+        messages=anthropic_messages,
+        tools=_ANTHROPIC_TOOLS.validate_python(request_params.get("tools")),
+        system=_ANTHROPIC_SYSTEM.validate_python(request_params.get("system")),
+        context_management_spec=context_management,
+        litellm_metadata=proxy_litellm_metadata,
+        additional_drop_params=kwargs.get("additional_drop_params"),
+        llm_router=_router_or_proxy_fallback(_requested_router(kwargs)),
+        user_api_key_auth=user_api_key_auth,
+        sub_call_logging_kwargs=proxy_sub_call_logging_kwargs(kwargs),
+        parent_trace_id=proxy_sub_call_trace_id(kwargs),
+        drop_invalid_edits=drops_unsupported_params(kwargs.get("drop_params")),
     )
 
 

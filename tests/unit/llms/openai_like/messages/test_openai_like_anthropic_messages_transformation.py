@@ -485,6 +485,98 @@ def test_json_provider_constraint_opts_into_cache_control_ttl():
     assert transform(lenient)["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
 
+_REJECTED_BETAS: Final = "context-management-2025-06-27,other-beta-2026-01-01,thinking-display-updates-2026-08-18"
+
+
+_UPDATES_THINKING: Final = {"type": "enabled", "budget_tokens": 1024, "display": "updates"}
+_REJECTING_CONSTRAINTS: Final = {"context_management": False, "thinking_display_updates": False}
+
+
+@pytest.mark.parametrize(
+    "constraints, drop_params, expected_betas, expected_thinking",
+    [
+        ({}, None, _REJECTED_BETAS, _UPDATES_THINKING),
+        ({}, True, _REJECTED_BETAS, _UPDATES_THINKING),
+        (_REJECTING_CONSTRAINTS, None, "other-beta-2026-01-01", _UPDATES_THINKING),
+        (_REJECTING_CONSTRAINTS, True, "other-beta-2026-01-01", {"type": "enabled", "budget_tokens": 1024}),
+    ],
+    ids=[
+        "provider-accepts-them",
+        "provider-accepts-them-under-drop-params",
+        "provider-rejects-them",
+        "provider-rejects-them-under-drop-params",
+    ],
+)
+def test_json_provider_constraints_withhold_rejected_betas_and_drop_display_updates_only_under_drop_params(
+    constraints: dict[str, bool], drop_params: bool | None, expected_betas: str, expected_thinking: dict[str, object]
+):
+    from litellm.llms.openai_like.json_loader import SimpleProviderConfig
+    from litellm.llms.openai_like.messages.transformation import (
+        JSONProviderAnthropicMessagesConfig,
+    )
+
+    provider_config: Final = JSONProviderAnthropicMessagesConfig(
+        SimpleProviderConfig(
+            slug="exampleprov",
+            data={
+                "base_url": "https://api.example.com/v1",
+                "api_key_env": "EXAMPLE_API_KEY",
+                "constraints": constraints,
+            },
+        )
+    )
+    optional_params: Final = {
+        "max_tokens": 2048,
+        "context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]},
+        "thinking": {"type": "enabled", "budget_tokens": 1024, "display": "updates"},
+    }
+
+    headers, _ = provider_config.validate_anthropic_messages_environment(
+        headers={"anthropic-beta": "other-beta-2026-01-01"},
+        model="some-model",
+        messages=[],
+        optional_params=dict(optional_params),
+        litellm_params={},
+        api_key="example-key",
+    )
+    request: Final = provider_config.transform_anthropic_messages_request(
+        model="some-model",
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params=dict(optional_params),
+        litellm_params=GenericLiteLLMParams(drop_params=drop_params),
+        headers=headers,
+    )
+
+    assert headers["anthropic-beta"] == expected_betas
+    assert request["thinking"] == expected_thinking
+
+
+def test_json_provider_without_constraints_sends_beta_gated_fields_untouched_under_drop_params():
+    from litellm.llms.openai_like.json_loader import SimpleProviderConfig
+    from litellm.llms.openai_like.messages.transformation import (
+        JSONProviderAnthropicMessagesConfig,
+    )
+
+    provider_config: Final = JSONProviderAnthropicMessagesConfig(
+        SimpleProviderConfig(
+            slug="exampleprov", data={"base_url": "https://api.example.com/v1", "api_key_env": "EXAMPLE_API_KEY"}
+        )
+    )
+    system_turn: Final = {"role": "system", "clear_at": "end_turn", "content": "stay terse"}
+    fallbacks: Final = [{"model": "some-other-model"}]
+
+    request: Final = provider_config.transform_anthropic_messages_request(
+        model="some-model",
+        messages=[{"role": "user", "content": "hi"}, system_turn],
+        anthropic_messages_optional_request_params={"max_tokens": 16, "fallbacks": fallbacks},
+        litellm_params=GenericLiteLLMParams(drop_params=True),
+        headers={},
+    )
+
+    assert request["messages"][1] == system_turn
+    assert request["fallbacks"] == fallbacks
+
+
 def test_request_strips_ttl_only_where_the_messages_api_defines_cache_control(config):
     """Regression: the sanitizer must only touch ``cache_control`` where the
     Messages API defines it (request, system, tools, content blocks, tool_result

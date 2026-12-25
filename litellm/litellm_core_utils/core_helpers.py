@@ -11,6 +11,7 @@ from http import HTTPStatus
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Final,
     Literal,
@@ -22,13 +23,13 @@ from typing import (
 )
 
 import httpx
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS, KUBERNETES_POD_ROUTING_KEY
 from litellm.litellm_core_utils.attribute_shapes import has_attributes, require_attributes
-from litellm.litellm_core_utils.hidden_params import set_extra_attribute
+from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_extra_attribute
 from litellm.litellm_core_utils.llm_response_utils.get_headers import get_provider_request_id
 from litellm.types.litellm_params import MCP_HANDLER_KWARG_NAMES
 from litellm.types.llms.openai import AllMessageValues, OpenAIChatCompletionFinishReason
@@ -1413,26 +1414,71 @@ def stamp_litellm_bill_on_usage(
     setattr(usage, "cost", bill)
 
 
+def set_upstream_usage_cost_in_hidden_params(response: _CarriesHiddenParams, cost: float | None) -> None:
+    """Record a charge the upstream stated outside ``usage.cost`` where ``billed_usage_cost`` reads it, so the
+    operator's discount and margin apply to it as they do to a ``usage.cost``. A cost an earlier builder stamped is
+    dropped so the charge is priced again."""
+    if cost is None:
+        return
+    hidden_params: Final = response.hidden_params
+    _ = hidden_params.pop("response_cost", None)
+    hidden_params[UPSTREAM_USAGE_COST] = cost
+
+
+def _billable_cost(cost: float | None) -> float | None:
+    return cost if cost is not None and math.isfinite(cost) and cost >= 0 else None
+
+
+def stated_upstream_usage_cost(response: object) -> float | None:
+    hidden: Final = get_hidden_params(response)
+    return _billable_cost(_numeric(hidden.get(UPSTREAM_USAGE_COST)) if hidden is not None else None)
+
+
 def billed_usage_cost(response: object, custom_llm_provider: str | None) -> float | None:
     """The charge an OpenAI-compatible upstream reports in ``usage.cost``, skipped for providers billed from their own
     usage fields. Once litellm wrote its own bill into ``usage.cost`` (the stream builder and the Responses terminal
     event do), the upstream's figure is read from ``upstream_usage_cost`` instead."""
     if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
         return None
-    hidden: Final = as_str_mapping(getattr(response, "_hidden_params", None))
-    cost: Final = (
+    hidden: Final = get_hidden_params(response)
+    return _billable_cost(
         _numeric(hidden[UPSTREAM_USAGE_COST])
         if hidden is not None and UPSTREAM_USAGE_COST in hidden
-        else provider_reported_usage_cost(_billed_usage_block(response), custom_llm_provider)
+        else provider_reported_response_cost(response, custom_llm_provider)
     )
-    return cost if cost is not None and math.isfinite(cost) and cost >= 0 else None
 
 
 def _billed_usage_block(response: object) -> object:
     return response.provider_usage if isinstance(response, RerankResponse) else _usage_field(response, "usage")
 
 
-_MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode_go"})
+_MICRO_USD_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(Annotated[float, Field(ge=0, allow_inf_nan=False)])
+_MICRO_USD_PER_USD: Final = 1_000_000
+
+
+def provider_reported_body_cost(payload: object, custom_llm_provider: object) -> float | None:
+    """0G bills the provider that served the request, not the cheapest one its cost map row lists, and states that
+    charge in micro-dollars outside the usage block, on every body, final chat chunk, and ``message_delta`` event."""
+    if custom_llm_provider != "0g":
+        return None
+    billing: Final = _usage_field(_usage_field(payload, "x_0g_trace"), "billing")
+    micro_usd: Final = _usage_field(billing, "total_cost_usd_micro")
+    if isinstance(micro_usd, bool):
+        return None
+    try:
+        return _MICRO_USD_ADAPTER.validate_python(micro_usd) / _MICRO_USD_PER_USD
+    except ValidationError:
+        return None
+
+
+def provider_reported_response_cost(response: object, custom_llm_provider: str | None) -> float | None:
+    stated: Final = provider_reported_body_cost(response, custom_llm_provider)
+    if stated is not None:
+        return stated
+    return provider_reported_usage_cost(_billed_usage_block(response), custom_llm_provider)
+
+
+_MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode_go", "0g"})
 
 
 def reports_native_messages_cost(custom_llm_provider: object) -> bool:
@@ -1440,11 +1486,23 @@ def reports_native_messages_cost(custom_llm_provider: object) -> bool:
     return isinstance(custom_llm_provider, str) and custom_llm_provider in _MESSAGES_REPORTED_COST_PROVIDERS
 
 
-def native_messages_reported_cost(usage: object, custom_llm_provider: object) -> float | None:
-    """Only a Messages upstream known to price its own responses is trusted, every other one keeps the price map."""
+def native_messages_reported_cost(payload: object, custom_llm_provider: object) -> float | None:
+    """The cost stated on a Messages body or ``message_delta`` event. Only a Messages upstream known to price its own
+    responses is trusted, every other one keeps the price map."""
     if not isinstance(custom_llm_provider, str) or not reports_native_messages_cost(custom_llm_provider):
         return None
-    return provider_reported_usage_cost(usage, custom_llm_provider)
+    return provider_reported_response_cost(payload, custom_llm_provider)
+
+
+def stamp_native_messages_reported_cost(
+    response: _CarriesHiddenParams, cost: float | None, custom_llm_provider: object
+) -> None:
+    """OpenCode Go's Messages charge stays in the reported-cost header, billed as is like its chat charge. Any other
+    upstream's goes where its chat charge does, so the operator's discount and margin apply to both alike."""
+    if custom_llm_provider in PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS:
+        set_response_cost_in_hidden_params(response, cost)
+        return
+    set_upstream_usage_cost_in_hidden_params(response, cost)
 
 
 def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None) -> float | None:

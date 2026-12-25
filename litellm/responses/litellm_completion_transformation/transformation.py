@@ -60,6 +60,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     drops_unsupported_params,
     normalize_drop_params,
+    provider_reported_body_cost,
     require_attributes,
 )
 from litellm.litellm_core_utils.get_supported_openai_params import (
@@ -5016,9 +5017,14 @@ class LiteLLMCompletionResponsesConfig:
             }
         )
 
-        # Preserve cost field if it exists (for streaming usage with cost calculation)
-        if hasattr(usage, "cost") and usage.cost is not None:
-            setattr(response_usage, "cost", usage.cost)
+        chat_hidden_params: Final = get_hidden_params(chat_completion_response)
+        body_cost: Final = provider_reported_body_cost(
+            chat_completion_response,
+            chat_hidden_params.get("custom_llm_provider") if chat_hidden_params is not None else None,
+        )
+        reported_cost: Final = body_cost if body_cost is not None else usage.cost if hasattr(usage, "cost") else None
+        if reported_cost is not None:
+            setattr(response_usage, "cost", reported_cost)
 
         # Translate prompt_tokens_details to input_tokens_details
         if hasattr(usage, "prompt_tokens_details") and usage.prompt_tokens_details is not None:

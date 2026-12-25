@@ -6,6 +6,7 @@ Test to verify the Google GenAI generate_content handler functionality
 import asyncio
 import json
 import time
+from datetime import datetime, timezone
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -627,6 +628,58 @@ def test_sync_generate_content_adapter_failure_is_logged_once(_httpx_transport: 
     time.sleep(0.5)
 
     assert failures.call_types == ["completion"]
+
+
+_REPORTED_CHARGE: Final = 777 / 1_000_000
+
+
+@pytest.mark.parametrize(
+    ("model", "api_base", "charged_body"),
+    [
+        (
+            "0g/glm-5.3-flash",
+            "https://router-api.0g.ai/v1",
+            {**_CHAT_BODY, "x_0g_trace": {"billing": {"currency": "usd", "total_cost_usd_micro": "777"}}},
+        ),
+        (
+            "openrouter/google/gemini-4-hydrogen",
+            "http://upstream.test/v1",
+            {**_CHAT_BODY, "usage": {**_CHAT_BODY["usage"], "cost": _REPORTED_CHARGE}},
+        ),
+    ],
+    ids=["0g", "openrouter"],
+)
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "sync"])
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.asyncio
+async def test_generate_content_adapter_cost_header_is_the_charge_the_upstream_reports(
+    _httpx_transport: None, model: str, api_base: str, charged_body: dict[str, object], is_async: bool
+):
+    from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+
+    request_body: Final = {
+        "model": model,
+        "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+        "api_base": api_base,
+        "api_key": "k",
+        "litellm_call_id": "call-generate-content-charge",
+    }
+    outer_logging_obj, _ = litellm.utils.function_setup(
+        original_function="agenerate_content" if is_async else "generate_content",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        **request_body,
+    )
+    request: Final = {**request_body, "litellm_logging_obj": outer_logging_obj}
+    with respx.mock() as upstream:
+        upstream.post(f"{api_base}/chat/completions").mock(return_value=httpx.Response(200, json=charged_body))
+        response: Final = (
+            await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
+        )
+
+    assert ProxyBaseLLMRequestProcessing._response_cost_from_logging_obj(
+        response=response, logging_obj=outer_logging_obj
+    ) == pytest.approx(_REPORTED_CHARGE)
 
 
 def _stream_chunk(content: str | None, finish_reason: str | None, usage: Usage | None = None) -> ModelResponseStream:

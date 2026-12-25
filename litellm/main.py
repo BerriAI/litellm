@@ -6576,6 +6576,7 @@ def embedding(
                 client=client,
                 aembedding=aembedding,
                 drop_params=drop_unsupported_params,
+                custom_llm_provider=custom_llm_provider,
             )
         elif custom_llm_provider == "oci":
             response = base_llm_http_handler.embedding(

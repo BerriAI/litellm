@@ -1,7 +1,10 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Final
 
+from pydantic import TypeAdapter
+
 import litellm
+from litellm.anthropic_beta_gated_fields import strip_beta_gated_request_body
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.common_utils import normalize_cache_control_in_anthropic_payload
 from litellm.llms.anthropic.messages.native.transformation import (
@@ -9,10 +12,25 @@ from litellm.llms.anthropic.messages.native.transformation import (
 )
 from litellm.llms.openai_like.json_loader import SimpleProviderConfig
 from litellm.secret_managers.main import get_secret_str
+from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES, ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
 
 DEFAULT_ANTHROPIC_API_VERSION: Final = "2023-06-01"
+_PROVIDER_CONSTRAINTS: Final = TypeAdapter(Mapping[str, object])
+_GATEWAY_CONTEXT_MANAGEMENT_BETAS: Final = (
+    ANTHROPIC_BETA_HEADER_VALUES.CONTEXT_MANAGEMENT_2025_06_27.value,
+    ANTHROPIC_BETA_HEADER_VALUES.COMPACT_2026_01_12.value,
+)
+
+
+def _without_betas(headers: Mapping[str, str], unsent: frozenset[str]) -> Mapping[str, str]:
+    betas: Final = headers.get("anthropic-beta")
+    if not unsent or betas is None:
+        return headers
+    kept: Final = ",".join(beta for beta in (part.strip() for part in betas.split(",")) if beta and beta not in unsent)
+    rest: Final = {name: value for name, value in headers.items() if name != "anthropic-beta"}
+    return {**rest, "anthropic-beta": kept} if kept else rest
 
 
 class OpenAILikeAnthropicMessagesConfig(AnthropicMessagesConfig):
@@ -142,8 +160,11 @@ class JSONProviderAnthropicMessagesConfig(OpenAILikeAnthropicMessagesConfig):
     """
 
     def __init__(self, provider: SimpleProviderConfig):
-        super().__init__(cache_control_ttl=bool(provider.constraints.get("cache_control_ttl")))
+        constraints: Final = _PROVIDER_CONSTRAINTS.validate_python(provider.constraints)
+        super().__init__(cache_control_ttl=bool(constraints.get("cache_control_ttl")))
         self._provider = provider
+        self._context_management_in_gateway: Final = constraints.get("context_management") is False
+        self._accepts_thinking_display_updates: Final = constraints.get("thinking_display_updates") is not False
 
     @property
     def custom_llm_provider(self) -> str | None:
@@ -154,6 +175,17 @@ class JSONProviderAnthropicMessagesConfig(OpenAILikeAnthropicMessagesConfig):
 
     def supports_safeguards(self) -> bool:
         return False
+
+    def runs_context_management_in_gateway(self) -> bool:
+        return self._context_management_in_gateway
+
+    def _unsent_betas(self) -> frozenset[str]:
+        return frozenset(
+            {
+                *(_GATEWAY_CONTEXT_MANAGEMENT_BETAS if self.runs_context_management_in_gateway() else ()),
+                *(() if self._accepts_thinking_display_updates else (ANTHROPIC_THINKING_DISPLAY_UPDATES_BETA_HEADER,)),
+            }
+        )
 
     def _resolve_api_key(self, api_key: str | None) -> str | None:
         return api_key or self._provider.api_key_from(get_secret_str) or litellm.api_key
@@ -172,7 +204,7 @@ class JSONProviderAnthropicMessagesConfig(OpenAILikeAnthropicMessagesConfig):
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> tuple[dict[str, str], str | None]:
-        return super().validate_anthropic_messages_environment(
+        validated_headers, validated_api_base = super().validate_anthropic_messages_environment(
             headers=headers,
             model=model,
             messages=messages,
@@ -180,6 +212,34 @@ class JSONProviderAnthropicMessagesConfig(OpenAILikeAnthropicMessagesConfig):
             litellm_params=litellm_params,
             api_key=self._resolve_api_key(api_key),
             api_base=api_base,
+        )
+        return dict(_without_betas(validated_headers, self._unsent_betas())), validated_api_base
+
+    def transform_anthropic_messages_request(
+        self,
+        model: str,
+        messages: list[dict[str, object]],  # mutable-ok: matches dict-typed base signature
+        anthropic_messages_optional_request_params: dict[str, object],  # mutable-ok: matches dict-typed base signature
+        litellm_params: GenericLiteLLMParams,
+        headers: dict[str, str],  # mutable-ok: matches dict-typed base signature
+    ) -> dict[str, object]:  # mutable-ok: matches dict-typed base signature
+        request: Final = super().transform_anthropic_messages_request(
+            model=model,
+            messages=messages,
+            anthropic_messages_optional_request_params=anthropic_messages_optional_request_params,
+            litellm_params=litellm_params,
+            headers=headers,
+        )
+        if not self._unsent_betas():
+            return request
+        return dict(
+            strip_beta_gated_request_body(
+                request,
+                headers,
+                drop_params=getattr(litellm_params, "drop_params", None),
+                model=model,
+                provider=self._provider.slug,
+            )
         )
 
     def get_complete_url(

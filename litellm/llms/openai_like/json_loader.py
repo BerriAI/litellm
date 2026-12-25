@@ -40,7 +40,9 @@ _PYTHON_PLACEHOLDER: Final = "{python}"
 def _matching_model_key(keys: Collection[str], name: str) -> str | None:
     if name in keys:
         return name
-    return next((key for key in keys if key.endswith("/*") and name.startswith(key.removesuffix("*"))), None)
+    return max(
+        (key for key in keys if key.endswith("*") and name.startswith(key.removesuffix("*"))), key=len, default=None
+    )
 
 
 class _ProviderEntries(Protocol):
@@ -118,6 +120,13 @@ class SimpleProviderConfig:
         if key is None:
             return self.special_handling
         return MappingProxyType({**self.special_handling, **self.model_special_handling[key]})
+
+    def serves_endpoint(self, model: str | None, endpoint: str) -> bool:
+        key: Final = (
+            _matching_model_key(self.model_supported_endpoints, model.removeprefix(f"{self.slug}/")) if model else None
+        )
+        model_endpoints: Final = self.model_supported_endpoints[key] if key is not None else ()
+        return endpoint in self.supported_endpoints or endpoint in model_endpoints
 
     def accepted_values_for(self, model: str) -> Mapping[str, tuple[AcceptedValue, ...]]:
         key: Final = _matching_model_key(self.model_unrestricted_params, model.removeprefix(f"{self.slug}/"))
@@ -205,12 +214,7 @@ class JSONProviderRegistry:
     @classmethod
     def serves_endpoint(cls, slug: str, model: str | None, endpoint: str) -> bool:
         provider: Final = cls._providers.get(slug)
-        if provider is None:
-            return False
-        model_endpoints: Final = (
-            provider.model_supported_endpoints.get(model.removeprefix(f"{slug}/"), ()) if model else ()
-        )
-        return endpoint in provider.supported_endpoints or endpoint in model_endpoints
+        return provider is not None and provider.serves_endpoint(model, endpoint)
 
     @classmethod
     def list_providers(cls) -> list[str]:

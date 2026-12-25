@@ -973,6 +973,16 @@ def test_billed_usage_cost_bills_any_chat_upstream_without_its_own_reader() -> N
     assert billed_usage_cost(SimpleNamespace(usage=usage), "openai") == 0.037
 
 
+def test_billed_usage_cost_reads_an_x_0g_trace_only_on_a_0g_response() -> None:
+    from litellm.litellm_core_utils.core_helpers import billed_usage_cost
+    from litellm.types.utils import ModelResponse, Usage
+
+    usage = Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120)
+    traced = ModelResponse(usage=usage, x_0g_trace={"billing": {"total_cost_usd_micro": "1500"}})
+    assert billed_usage_cost(traced, "0g") == 0.0015
+    assert billed_usage_cost(traced, "openai") is None
+
+
 def test_billed_usage_cost_keeps_the_upstream_charge_after_litellm_wrote_its_bill_into_usage_cost() -> None:
     from litellm.litellm_core_utils.core_helpers import billed_usage_cost, stamp_litellm_bill_on_usage
     from litellm.types.utils import ModelResponse, Usage

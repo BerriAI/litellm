@@ -73,6 +73,7 @@ from litellm.utils import client
 
 from ..adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
+    gateway_context_managed_request,
     model_info_with_request_base_model,
     request_safeguards_evaluator,
 )
@@ -97,6 +98,7 @@ from ..utils import (
     current_messages_key_hash_stamp,
     messages_with_valid_roles,
 )
+from .gateway_context_management import with_gateway_context_management
 from .interceptors import get_messages_interceptors
 from .utils import (
     AnthropicMessagesRequestUtils,
@@ -295,6 +297,41 @@ async def _with_native_safeguard_results(
     if isinstance(response, dict):
         return await with_safeguard_results(response, evaluator)
     return SafeguardedAnthropicSSEStream(response, evaluator)
+
+
+def _send_native_request(
+    messages: Sequence[object],
+    request_params: Mapping[str, object],
+    *,
+    model: str,
+    config: BaseAnthropicMessagesConfig,
+    is_async: bool,
+    client: AsyncHTTPHandler | None,
+    custom_llm_provider: str,
+    litellm_params: GenericLiteLLMParams,
+    logging_obj: LiteLLMLoggingObj,
+    api_key: str | None,
+    api_base: str | None,
+    stream: bool | None,
+    kwargs: dict[str, object],  # mutable-ok: the base handler takes the caller's own kwargs dict
+) -> AnthropicMessagesResponse | Coroutine[object, object, AnthropicMessagesResponse | AsyncIterator[bytes]]:
+    return base_llm_http_handler.anthropic_messages_handler(
+        model=model,
+        messages=cast(  # cast-ok: anthropic messages are dicts at runtime
+            "list[dict[str, object]]", strip_provider_specific_fields_from_anthropic_messages(messages)
+        ),
+        anthropic_messages_provider_config=config,
+        anthropic_messages_optional_request_params=dict(request_params),
+        _is_async=is_async,
+        client=client,
+        custom_llm_provider=custom_llm_provider,
+        litellm_params=litellm_params,
+        logging_obj=logging_obj,
+        api_key=api_key,
+        api_base=api_base,
+        stream=stream,
+        kwargs=kwargs,
+    )
 
 
 def _native_safeguards_evaluator(kwargs: Mapping[str, object], messages: object) -> SafeguardsEvaluator | None:
@@ -1092,25 +1129,18 @@ def anthropic_messages_handler(
     safeguard_kwargs: Final = (
         _SAFEGUARD_KWARGS.validate_python(kwargs) if is_async is True and "safeguards" in kwargs else None
     )
-    native_response: Final = base_llm_http_handler.anthropic_messages_handler(
+    request_params: Final = _with_deployment_output_effort(
+        anthropic_messages_optional_request_params,
         model=model,
-        messages=cast(  # cast-ok: anthropic messages are dicts at runtime
-            "list[dict[str, object]]",
-            strip_provider_specific_fields_from_anthropic_messages(
-                cast(Sequence[object], messages)  # cast-ok: anthropic payloads arrive as untyped dicts
-            ),
-        ),
-        anthropic_messages_provider_config=anthropic_messages_provider_config,
-        anthropic_messages_optional_request_params=dict(
-            _with_deployment_output_effort(
-                anthropic_messages_optional_request_params,
-                model=model,
-                custom_llm_provider=custom_llm_provider,
-                kwargs=cast(Mapping[str, object], kwargs),  # cast-ok: router kwargs arrive untyped
-                drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
-            )
-        ),
-        _is_async=is_async,
+        custom_llm_provider=custom_llm_provider,
+        kwargs=cast(Mapping[str, object], kwargs),  # cast-ok: router kwargs arrive untyped
+        drop_params=litellm.drop_params is True or litellm_params.get("drop_params") is True,
+    )
+    send_native: Final = partial(
+        _send_native_request,
+        model=model,
+        config=anthropic_messages_provider_config,
+        is_async=is_async,
         client=client,
         custom_llm_provider=custom_llm_provider,
         litellm_params=litellm_params,
@@ -1119,6 +1149,17 @@ def anthropic_messages_handler(
         api_base=resolved_api_base,
         stream=stream,
         kwargs=kwargs,
+    )
+    native_messages: Final = cast(Sequence[object], messages)  # cast-ok: anthropic payloads arrive as untyped dicts
+    native_response: Final = (
+        with_gateway_context_management(
+            gateway_context_managed_request(request_kwargs, bridge.model, native_messages, request_params),
+            native_messages,
+            request_params,
+            send_native,
+        )
+        if is_async and anthropic_messages_provider_config.runs_context_management_in_gateway()
+        else send_native(native_messages, request_params)
     )
     if safeguard_kwargs is None or not isinstance(native_response, Coroutine):
         return native_response

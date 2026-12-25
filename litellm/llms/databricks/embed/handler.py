@@ -28,6 +28,7 @@ class DatabricksEmbeddingHandler(OpenAILikeEmbeddingHandler, DatabricksBase):
         custom_endpoint: bool | None = None,
         headers: dict[str, str] | None = None,
         drop_params: bool = False,
+        custom_llm_provider: str | None = None,
     ) -> EmbeddingResponse:
         # Check for custom user agent in optional_params or environment
         # This allows partners building on LiteLLM to set their own telemetry
@@ -61,4 +62,5 @@ class DatabricksEmbeddingHandler(OpenAILikeEmbeddingHandler, DatabricksBase):
             custom_endpoint=True,
             headers=headers,
             drop_params=drop_params,
+            custom_llm_provider=custom_llm_provider,
         )
