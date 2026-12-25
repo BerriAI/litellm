@@ -91,6 +91,7 @@ class SonioxPassthroughSession:
         self._model: Final = model
         self._started: float | None = None
         self._ended: float | None = None
+        self._processed_ms: int = 0
         self._provider_error: int | None = None
         self._finished = False
 
@@ -117,6 +118,9 @@ class SonioxPassthroughSession:
             message: Final = _JSON_OBJECT.validate_json(frame)
         except (ValueError, RecursionError):
             return
+        processed_ms: Final = message.get("total_audio_proc_ms")
+        if type(processed_ms) is int and processed_ms > self._processed_ms:
+            self._processed_ms = processed_ms
         error_code: Final = message.get("error_code")
         if type(error_code) is int and error_code != 0:
             self._provider_error = error_code if 400 <= error_code < 600 else 502
@@ -128,7 +132,8 @@ class SonioxPassthroughSession:
     def usage(self) -> WebSocketSessionUsage:
         started: Final = self._started
         ended: Final = self._ended
-        seconds: Final = 0.0 if started is None else (ended if ended is not None else self._clock()) - started
+        elapsed: Final = 0.0 if started is None else (ended if ended is not None else self._clock()) - started
+        seconds: Final = max(elapsed, self._processed_ms / 1000)
         return WebSocketSessionUsage(
             model=self._model,
             custom_llm_provider="soniox",

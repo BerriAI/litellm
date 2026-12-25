@@ -69,24 +69,37 @@ def test_soniox_stream_rate_prefers_deployment_then_registered_price() -> None:
     assert soniox_realtime_second_rate("soniox/stt-async-v5", 0.0003) is None
 
 
-@pytest.mark.parametrize("frame", ["{}", '{"total_audio_proc_ms":0}', '{"total_audio_proc_ms":2500}'])
-def test_soniox_session_prices_stream_time_when_transport_closes(frame: str) -> None:
+@pytest.mark.parametrize(
+    ("frames", "billed_seconds"),
+    [
+        (("{}",), 2.0),
+        (('{"total_audio_proc_ms":0}',), 2.0),
+        (('{"total_audio_proc_ms":1500}',), 2.0),
+        (('{"total_audio_proc_ms":true}', '{"total_audio_proc_ms":"6750"}'), 2.0),
+        (('{"total_audio_proc_ms":6750}',), 6.75),
+        (('{"total_audio_proc_ms":6750}', '{"total_audio_proc_ms":3000}'), 6.75),
+    ],
+)
+def test_soniox_session_bills_the_longer_of_stream_time_and_processed_audio(
+    frames: tuple[str, ...], billed_seconds: float
+) -> None:
     ticks: Final = iter((5.0, 7.0))
     session: Final = SonioxPassthroughSession(
         '{"model":"stt-rt-v5"}', "<Soniox API key>", 0.001, clock=lambda: next(ticks)
     )
     assert session.usage().response_cost == 0
     session.started()
-    session.received(frame)
+    for frame in frames:
+        session.received(frame)
     session.stopped()
     session.stopped()
-    assert session.usage().response_cost == pytest.approx(0.002)
+    assert session.usage().response_cost == pytest.approx(billed_seconds * 0.001)
 
 
 @pytest.mark.parametrize(
     ("frame", "error"),
     [
-        ('{"finished":true,"total_audio_proc_ms":2500}', None),
+        ('{"finished":true,"total_audio_proc_ms":1500}', None),
         ('{"error_code":503,"error_message":"Service unavailable"}', 503),
     ],
 )
