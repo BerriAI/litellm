@@ -6,7 +6,7 @@ import copy
 import json
 import logging
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from itertools import chain
 from typing import Final, Literal
 from unittest.mock import patch
@@ -6836,3 +6836,100 @@ async def test_a_rule_naming_a_claude_toolset_by_type_keeps_allowing_it_under_de
 
     assert result is not None
     assert result.get("tools") == [{"type": "computer_toolset_20260801"}]
+
+
+def _returns_a_computer_toolset_click() -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                finish_reason="tool_calls",
+                message={
+                    "tool_calls": [
+                        {
+                            "id": "toolu_click",
+                            "type": "function",
+                            "function": Function(name="left_click", arguments='{"coordinate": [10, 20]}'),
+                            "provider_specific_fields": {"toolset_name": "computer"},
+                        }
+                    ]
+                },
+            )
+        ]
+    )
+
+
+_TOOLSET_REQUEST: Final = {
+    "model": "claude-sonnet-5-5",
+    "messages": [{"role": "user", "content": "Click the search box."}],
+    "tools": [{"type": "computer_toolset_20260801"}],
+}
+
+
+def _anthropic_computer_toolset_click() -> dict[str, object]:
+    return {
+        "id": "msg_click",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-5-5",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "toolu_click",
+                "name": "left_click",
+                "input": {"coordinate": [10, 20]},
+                "toolset_name": "computer",
+            }
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"id": "deny_computer_toolset", "tool_name": r"computer_toolset_.*", "decision": "deny"},
+        {"id": "deny_computer_toolset", "tool_type": r"computer_toolset_.*", "decision": "deny"},
+    ],
+    ids=["by_name", "by_type"],
+)
+@pytest.mark.parametrize(
+    "response",
+    [_returns_a_computer_toolset_click, _anthropic_computer_toolset_click],
+    ids=["chat_completions", "anthropic_messages"],
+)
+async def test_a_deny_rule_naming_a_claude_toolset_by_type_stops_its_calls_after_the_call(
+    rule: dict[str, str], response: Callable[[], object]
+) -> None:
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="toolset-deny", rules=[rule], default_action="allow", on_disallowed_action="block"
+    )
+
+    with patch.object(guardrail, "should_run_guardrail", return_value=True):
+        with pytest.raises(GuardrailRaisedException, match="computer_toolset_20260801"):
+            await guardrail.async_post_call_success_hook(
+                data={**_TOOLSET_REQUEST, "guardrails": ["toolset-deny"]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response(),
+            )
+
+
+@pytest.mark.asyncio
+async def test_a_toolset_call_allowed_by_its_own_name_stays_allowed_under_default_deny_after_the_call() -> None:
+    guardrail: Final = ToolPermissionGuardrail(
+        guardrail_name="toolset-member",
+        rules=[{"id": "allow_click", "tool_name": r"^left_click$", "decision": "allow"}],
+        default_action="deny",
+        on_disallowed_action="block",
+    )
+    response: Final = _returns_a_computer_toolset_click()
+
+    with patch.object(guardrail, "should_run_guardrail", return_value=True):
+        await guardrail.async_post_call_success_hook(
+            data={**_TOOLSET_REQUEST, "guardrails": ["toolset-member"]},
+            user_api_key_dict=UserAPIKeyAuth(),
+            response=response,
+        )
+
+    assert [call.function.name for call in response.choices[0].message.tool_calls or ()] == ["left_click"]

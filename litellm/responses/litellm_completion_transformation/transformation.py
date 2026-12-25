@@ -3092,12 +3092,19 @@ class LiteLLMCompletionResponsesConfig:
                 return blocks
             return blocks[-1:]
 
+        def _opens_after_text(
+            blocks: tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
+        ) -> bool:
+            return bool(blocks) and _written_after_text(blocks[0])
+
         def _kept_without_answer(
             blocks: tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...],
             previous: object | None,
         ) -> tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...]:
             if previous is not None and _answers_in_plain_text(previous):
-                return blocks if blocks and _written_after_text(blocks[0]) else ()
+                return blocks if _opens_after_text(blocks) else ()
+            if previous is not None and carries_anthropic_server_state(previous) and _opens_after_text(blocks):
+                return blocks
             if previous is not None and _role(previous) == "assistant":
                 return blocks[-1:]
             if any(map(_written_after_text, blocks)):

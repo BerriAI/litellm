@@ -2019,8 +2019,8 @@ def _stop_reason_after(last_block: Mapping[str, object]) -> str:
             return "pause_turn"
 
 
-def _anthropic_turn(stream: bool, *content: Mapping[str, object]) -> httpx.Response:
-    stop_reason: Final = _stop_reason_after(content[-1])
+def _anthropic_turn(stream: bool, *content: Mapping[str, object], stop_reason: str | None = None) -> httpx.Response:
+    ended_by: Final = stop_reason or _stop_reason_after(content[-1])
     if not stream:
         return httpx.Response(
             200,
@@ -2031,7 +2031,7 @@ def _anthropic_turn(stream: bool, *content: Mapping[str, object]) -> httpx.Respo
                 "model": "claude-sonnet-5-5",
                 "content": list(content),
                 "container": _CODE_EXECUTION_CONTAINER,
-                "stop_reason": stop_reason,
+                "stop_reason": ended_by,
                 "stop_sequence": None,
                 "usage": {"input_tokens": 9, "output_tokens": 30},
             },
@@ -2055,7 +2055,7 @@ def _anthropic_turn(stream: bool, *content: Mapping[str, object]) -> httpx.Respo
             *blocks,
             {
                 "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "container": _CODE_EXECUTION_CONTAINER},
+                "delta": {"stop_reason": ended_by, "container": _CODE_EXECUTION_CONTAINER},
                 "usage": {"output_tokens": 30},
             },
             {"type": "message_stop"},
@@ -4729,6 +4729,50 @@ def test_a_claude_reply_cut_off_after_a_code_step_marks_only_its_last_message_in
     ], "only the text the cut stopped is incomplete"
 
 
+@pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
+def test_a_resent_claude_reply_cut_off_while_thinking_after_a_code_step_keeps_every_thinking_block(
+    respx_mock: respx.MockRouter, stream: bool
+) -> None:
+    written: Final = (
+        _thinking("sig-1"),
+        {"type": "text", "text": "Running it. "},
+        _CODE_EXECUTION_USE,
+        _CODE_EXECUTION_RESULT,
+        _thinking("sig-2"),
+        _thinking("sig-3"),
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        side_effect=[
+            _anthropic_turn(stream, *written, stop_reason="max_tokens"),
+            _anthropic_message({"type": "text", "text": "Done."}),
+        ]
+    )
+    asked: Final = {"role": "user", "content": "Compute 2**100 and check it."}
+    request: Final = {
+        "model": _MODEL,
+        "tools": [_CODE_INTERPRETER],
+        "reasoning": {"effort": "high"},
+        "include": ["reasoning.encrypted_content"],
+        "api_key": "mock_api_key",
+    }
+
+    first: Final = litellm.responses(input=[asked], stream=stream, **request)
+    first_output: Final = list(first)[-1].response.output if stream else first.output
+    litellm.responses(
+        input=[
+            asked,
+            *(item.model_dump(exclude_none=True) for item in first_output),
+            {"role": "user", "content": "Go on."},
+        ],
+        **request,
+    )
+
+    resent: Final = json.loads(route.calls[1].request.content)["messages"][1]["content"]
+    assert [(block["type"], block.get("signature")) for block in resent] == [
+        (block["type"], block.get("signature")) for block in written
+    ]
+
+
 def _stored_streamed_claude_turn(
     respx_mock: respx.MockRouter, tools: Sequence[Mapping[str, object]], content: Sequence[Mapping[str, object]]
 ) -> Mapping[str, object]:
@@ -4853,6 +4897,42 @@ def _server_tool_use_count(messages: Sequence[Mapping[str, object]]) -> int:
         message["content"] if isinstance(message["content"], list) else () for message in messages
     )
     return sum(1 for block in blocks if block.get("type") == "server_tool_use")
+
+
+@pytest.mark.asyncio
+async def test_a_previous_response_id_turn_with_no_code_steps_answers_a_thinking_signature_400_after_one_call(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    stored_turn: Final = _stored_claude_turn(
+        respx_mock, [_CODE_INTERPRETER], (_thinking("sig-2"), {"type": "text", "text": "2**100 is large."})
+    )
+    route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
+        return_value=httpx.Response(
+            400,
+            json={
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "messages.1.content.0: Invalid `signature` in `thinking` block",
+                },
+            },
+        )
+    )
+    calls_before: Final = route.call_count
+
+    with patch("litellm.proxy.proxy_server.prisma_client", _FakePrismaClient([stored_turn])):
+        with pytest.raises(litellm.BadRequestError):
+            await litellm.aresponses(
+                model=_MODEL,
+                previous_response_id="chatcmpl-search-turn",
+                input=[{"role": "user", "content": "Is that right?"}],
+                tools=[_CODE_INTERPRETER],
+                reasoning={"effort": "high"},
+                api_key="mock_api_key",
+            )
+
+    assert route.call_count - calls_before == 1, "a resend with no code step to leave out sends Claude the same request"
 
 
 @pytest.mark.asyncio

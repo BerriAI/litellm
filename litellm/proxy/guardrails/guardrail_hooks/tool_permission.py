@@ -36,7 +36,7 @@ from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_calls,
     without_anthropic_server_tool_calls,
 )
-from litellm.llms.base_llm.guardrail_translation.utils import anthropic_tool_names
+from litellm.llms.base_llm.guardrail_translation.utils import anthropic_tool_names, client_toolset_name
 from litellm.llms.gemini.google_genai.guardrail_translation.handler import (
     generate_content_sse_function_calls,
     generate_content_sse_with_parts_replaced,
@@ -212,6 +212,20 @@ def _as_the_caller_named_it(target: _ToolTarget, bridged: Mapping[str, BridgedTo
 class _ReturnedCalls:
     named: _JudgedCalls
     code_execution: _JudgedCalls
+    toolset_types: Mapping[str, tuple[str, ...]]
+
+
+def _toolset_name_of(tool_call: ChatCompletionMessageToolCall) -> str | None:
+    tags: Final = as_str_mapping(attribute_or_none(tool_call, "provider_specific_fields"))
+    return _non_empty_string(tags.get("toolset_name")) if tags is not None else None
+
+
+def _declared_toolset_types(sent_tools: Sequence[object]) -> Mapping[str, tuple[str, ...]]:
+    return _grouped_values(
+        (toolset_name, str(fields.get("type")))
+        for fields, toolset_name in ((_object_mapping(tool) or {}, client_toolset_name(tool)) for tool in sent_tools)
+        if toolset_name is not None
+    )
 
 
 def _is_server_tool_call(tool_call: ChatCompletionMessageToolCall) -> bool:
@@ -1205,10 +1219,12 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if not isinstance(name, str) or not name:
             return None
         tool_input: Final[object] = block.get("input")
+        toolset_name: Final = _non_empty_string(block.get("toolset_name"))
         return ChatCompletionMessageToolCall(
             id=str(block.get("id") or ""),
             function=Function(name=name, arguments=json.dumps(tool_input) if isinstance(tool_input, dict) else "{}"),
             type="function",
+            **({"provider_specific_fields": {"toolset_name": toolset_name}} if toolset_name is not None else {}),
         )
 
     @staticmethod
@@ -1231,9 +1247,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
         )
         sent_tools: Final = _sent_tools(_REQUEST_DATA.validate_python(data))
         code_execution_calls: Final = _code_execution_judged_calls(_with_implied_code_execution(sent_tools))
+        toolset_types: Final = _declared_toolset_types(sent_tools)
         member_names: Final = tuple(chain.from_iterable(map(self._bare_member_names, sent_tools)))
         if not member_names:
-            return _ReturnedCalls(named=bridged_calls, code_execution=code_execution_calls)
+            return _ReturnedCalls(named=bridged_calls, code_execution=code_execution_calls, toolset_types=toolset_types)
         top_level_tools: Final = (tool for tool in sent_tools if not _is_namespace(tool))
         top_level_names: Final = frozenset(name for name in map(declared_function_name, top_level_tools) if name)
         listed: Final = frozenset(name for name, _ in self._collect_request_tools(data) if name is not None)
@@ -1255,12 +1272,25 @@ class ToolPermissionGuardrail(CustomGuardrail):
                 }
             ),
             code_execution=code_execution_calls,
+            toolset_types=toolset_types,
         )
 
     def _judged_name(self, tool_call: ChatCompletionMessageToolCall, qualified: str, bare: str) -> str:
         return qualified if qualified == bare else self._deciding_member_name(qualified, bare, "function", tool_call)
 
     def _judge_tool_call(
+        self, tool_call: ChatCompletionMessageToolCall, returned_calls: _ReturnedCalls
+    ) -> tuple[bool, str | None, str | None]:
+        own_result: Final = self._judge_tool_call_by_name(tool_call, returned_calls)
+        toolset_types: Final = returned_calls.toolset_types.get(_toolset_name_of(tool_call) or "", ())
+        type_denials: Final = (
+            result
+            for result in (self._check_tool_permission(None, toolset_type) for toolset_type in toolset_types)
+            if not result[0] and result[1] is not None
+        )
+        return next(type_denials, own_result) if own_result[0] else own_result
+
+    def _judge_tool_call_by_name(
         self, tool_call: ChatCompletionMessageToolCall, returned_calls: _ReturnedCalls
     ) -> tuple[bool, str | None, str | None]:
         returned_name: Final = tool_call.function.name if tool_call.function else None

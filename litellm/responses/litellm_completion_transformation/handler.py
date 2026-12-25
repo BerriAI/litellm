@@ -118,9 +118,10 @@ def _completion_resent_without_code_steps(
     except litellm.BadRequestError as error:
         if without_code_steps is None or not _rejects_a_thinking_signature(error):
             raise
-        return _sync_chat_result(
-            litellm.completion(**{**completion_kwargs, **with_computer_calls_as_declared(without_code_steps())})
-        )
+        resent: Final = {**completion_kwargs, **with_computer_calls_as_declared(without_code_steps())}
+        if resent.get("messages") == completion_kwargs.get("messages"):
+            raise
+        return _sync_chat_result(litellm.completion(**resent))
 
 
 def _sync_chat_result(result: object) -> ModelResponse | litellm.CustomStreamWrapper:
@@ -138,7 +139,10 @@ async def _acompletion_resent_without_code_steps(
     except litellm.BadRequestError as error:
         if kwargs_without_code_steps is None or not _rejects_a_thinking_signature(error):
             raise
-        return await litellm.acompletion(**(await kwargs_without_code_steps()))
+        resent: Final = await kwargs_without_code_steps()
+        if resent.get("messages") == completion_kwargs.get("messages"):
+            raise
+        return await litellm.acompletion(**resent)
 
 
 async def _kwargs_without_code_steps(
