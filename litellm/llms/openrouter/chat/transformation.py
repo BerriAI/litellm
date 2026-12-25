@@ -15,7 +15,7 @@ import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
-from litellm.litellm_core_utils.core_helpers import finite_cost
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
 from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR, get_hidden_params, set_hidden_params
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget, with_class_defaults
@@ -57,6 +57,22 @@ def _non_streaming_error(response: Mapping[str, object], headers: httpx.Headers)
         ),
         headers=headers,
         body=dict(response),
+    )
+
+
+def _replayed_reasoning_details(message: Mapping[str, object]) -> object:
+    if message.get("role") != "assistant" or message.get("reasoning_details") is not None:
+        return None
+    nested: Final = as_str_mapping(message.get("provider_specific_fields"))
+    return None if nested is None else nested.get("reasoning_details")
+
+
+def _with_reasoning_details_on_the_wire(message: AllMessageValues) -> AllMessageValues:
+    details: Final = _replayed_reasoning_details(message)
+    if details is None:
+        return message
+    return cast(  # cast-ok: the same assistant message plus the reasoning OpenRouter reads back
+        AllMessageValues, {**message, "reasoning_details": details}
     )
 
 
@@ -186,11 +202,15 @@ class OpenrouterConfig(OpenAIGPTConfig):
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
-        if self._supports_cache_control_in_content(model):
-            messages = self._move_cache_control_to_content(messages)
+        replayed_messages: Final = [_with_reasoning_details_on_the_wire(message) for message in messages]
+        sent_messages: Final = (
+            self._move_cache_control_to_content(replayed_messages)
+            if self._supports_cache_control_in_content(model)
+            else replayed_messages
+        )
 
         extra_body: Final = optional_params.pop("extra_body", {})
-        response: Final = super().transform_request(model, messages, optional_params, litellm_params, headers)
+        response: Final = super().transform_request(model, sent_messages, optional_params, litellm_params, headers)
         response.update(extra_body)
 
         # ALWAYS add usage parameter to get cost data from OpenRouter

@@ -24,6 +24,7 @@ from litellm.llms.openrouter.chat.transformation import (
     OpenrouterConfig,
     OpenRouterException,
 )
+from litellm.types.utils import Message, ModelResponse
 
 
 class TestOpenRouterChatCompletionStreamingHandler:
@@ -1345,3 +1346,179 @@ def test_mid_stream_error_chunk_keeps_the_provider_fields() -> None:
     relayed: Final = relayed_provider_specific_fields(mapped.value)
     assert relayed is not None
     assert relayed["metadata"] == {"provider_name": "kept"}
+
+
+_STREAMED_REASONING_DETAILS: Final = (
+    {"type": "reasoning.text", "text": "Check the ", "format": "anthropic-claude-v1", "index": 0},
+    {"type": "reasoning.text", "text": "weather tool.", "format": "anthropic-claude-v1", "index": 0},
+    {"type": "reasoning.text", "signature": "sig-from-claude", "format": "anthropic-claude-v1", "index": 0},
+)
+_WEATHER_CALL: Final = {
+    "id": "call_weather",
+    "type": "function",
+    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+}
+
+
+def test_openrouter_request_sends_replayed_reasoning_details_on_assistant_messages() -> None:
+    own_details: Final = [{"type": "reasoning.encrypted", "data": "caller-blob", "format": "anthropic-claude-v1"}]
+    nested_details: Final = {"reasoning_details": list(_STREAMED_REASONING_DETAILS)}
+    messages: Final = [
+        {"role": "user", "content": "What is the weather in Lyon?", "provider_specific_fields": nested_details},
+        {"role": "assistant", "content": "It is 15C in Lyon."},
+        {"role": "user", "content": "And in Nice?"},
+        {
+            "role": "assistant",
+            "content": "It is 20C in Nice.",
+            "reasoning_details": own_details,
+            "provider_specific_fields": nested_details,
+        },
+        {"role": "user", "content": "And in Paris?"},
+        {"role": "assistant", "content": "", "tool_calls": [_WEATHER_CALL], "provider_specific_fields": nested_details},
+        {"role": "tool", "tool_call_id": "call_weather", "content": "18C and sunny"},
+    ]
+    sent_history: Final = copy.deepcopy(messages)
+
+    transformed: Final = OpenrouterConfig().transform_request(
+        model="anthropic/claude-sonnet-5.6", messages=messages, optional_params={}, litellm_params={}, headers={}
+    )
+
+    assert transformed["messages"] == [
+        {"role": "user", "content": "What is the weather in Lyon?"},
+        {"role": "assistant", "content": "It is 15C in Lyon."},
+        {"role": "user", "content": "And in Nice?"},
+        {"role": "assistant", "content": "It is 20C in Nice.", "reasoning_details": own_details},
+        {"role": "user", "content": "And in Paris?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [_WEATHER_CALL],
+            "reasoning_details": list(_STREAMED_REASONING_DETAILS),
+        },
+        {"role": "tool", "tool_call_id": "call_weather", "content": "18C and sunny"},
+    ]
+    assert messages == sent_history, "the caller's history must not change"
+
+
+def _streamed_tool_turn() -> str:
+    deltas: Final = (
+        {"role": "assistant", "content": "", "reasoning": "Check the ", "reasoning_details": [_STREAMED_REASONING_DETAILS[0]]},
+        {"reasoning": "weather tool.", "reasoning_details": [_STREAMED_REASONING_DETAILS[1]]},
+        {"reasoning_details": [_STREAMED_REASONING_DETAILS[2]]},
+        {"tool_calls": [{"index": 0, **_WEATHER_CALL}]},
+    )
+    chunks: Final = (
+        *(
+            {
+                "id": "gen-tool-turn",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "anthropic/claude-sonnet-5.6",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            }
+            for delta in deltas
+        ),
+        {
+            "id": "gen-tool-turn",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "anthropic/claude-sonnet-5.6",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+        },
+    )
+    return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+
+
+_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    },
+}
+
+
+_TOOL_TURN_REQUEST: Final = {
+    "model": "openrouter/anthropic/claude-sonnet-5.6",
+    "tools": [_WEATHER_TOOL],
+    "reasoning_effort": "medium",
+    "api_key": "test-openrouter-key",
+}
+_PARIS_QUESTION: Final = ({"role": "user", "content": "What is the weather in Paris?"},)
+_WEATHER_RESULT: Final = {"role": "tool", "tool_call_id": "call_weather", "content": "18C and sunny"}
+
+
+def _replay_streamed_tool_turn(transport: httpx.MockTransport) -> Message:
+    with httpx.Client(transport=transport) as client:
+        stream: Final = litellm.completion(
+            **_TOOL_TURN_REQUEST, messages=list(_PARIS_QUESTION), stream=True, client=HTTPHandler(client=client)
+        )
+        rebuilt: Final = litellm.stream_chunk_builder(chunks=list(stream), messages=list(_PARIS_QUESTION))
+        assert isinstance(rebuilt, ModelResponse)
+        assistant: Final = rebuilt.choices[0].message
+        litellm.completion(
+            **_TOOL_TURN_REQUEST,
+            messages=[*_PARIS_QUESTION, assistant, _WEATHER_RESULT],
+            client=HTTPHandler(client=client),
+        )
+        return assistant
+
+
+async def _areplay_streamed_tool_turn(transport: httpx.MockTransport) -> Message:
+    client: Final = AsyncHTTPHandler(transport=transport)
+    try:
+        stream: Final = await litellm.acompletion(
+            **_TOOL_TURN_REQUEST, messages=list(_PARIS_QUESTION), stream=True, client=client
+        )
+        chunks: Final = [chunk async for chunk in stream]
+        rebuilt: Final = litellm.stream_chunk_builder(chunks=chunks, messages=list(_PARIS_QUESTION))
+        assert isinstance(rebuilt, ModelResponse)
+        assistant: Final = rebuilt.choices[0].message
+        await litellm.acompletion(
+            **_TOOL_TURN_REQUEST, messages=[*_PARIS_QUESTION, assistant, _WEATHER_RESULT], client=client
+        )
+        return assistant
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("async_call", [False, True], ids=["completion", "acompletion"])
+async def test_openrouter_streamed_tool_turn_replays_its_signed_reasoning(async_call: bool) -> None:
+    replayed_request: Final[Future[dict[str, object]]] = Future()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body: Final = _REQUEST_BODY.validate_json(request.content)
+        if body.get("stream"):
+            return httpx.Response(200, text=_streamed_tool_turn(), headers={"content-type": "text/event-stream"})
+        replayed_request.set_result(body)
+        return httpx.Response(
+            200,
+            json={
+                "id": "gen-answer",
+                "object": "chat.completion",
+                "created": 2,
+                "model": "anthropic/claude-sonnet-5.6",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "18C."}}],
+                "usage": {"prompt_tokens": 70, "completion_tokens": 5, "total_tokens": 75},
+            },
+        )
+
+    transport: Final = httpx.MockTransport(respond)
+    assistant: Final = (
+        await _areplay_streamed_tool_turn(transport) if async_call else _replay_streamed_tool_turn(transport)
+    )
+
+    assert assistant.provider_specific_fields == {"reasoning_details": list(_STREAMED_REASONING_DETAILS)}
+    assert replayed_request.result(timeout=0)["messages"] == [
+        *_PARIS_QUESTION,
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [_WEATHER_CALL],
+            "reasoning_content": "Check the weather tool.",
+            "reasoning_details": list(_STREAMED_REASONING_DETAILS),
+        },
+        _WEATHER_RESULT,
+    ]
