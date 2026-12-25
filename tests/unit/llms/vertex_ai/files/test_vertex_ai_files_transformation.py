@@ -3433,7 +3433,7 @@ def test_a_json_schema_row_one_level_deeper_than_bigquery_takes_answers_400_nami
         r"request\.generation_config\.response_json_schema\.properties\.grid\.items\.items",
         str(exc_info.value),
     )
-    assert "line 1" not in str(exc_info.value)
+    assert not re.search(r"^Batch input file line 1 ", exc_info.value.message, re.MULTILINE)
     assert exc_info.value.status_code == 400
 
 
@@ -4310,6 +4310,64 @@ def test_a_responses_row_json_schema_the_batch_merge_breaks_answers_400(config: 
     with pytest.raises(VertexAIError, match=r"line 2 .* line 1, .* set properties\.city to null") as exc_info:
         _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(_ANSWER_SCHEMA), responses_entry])
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("schemas", "path", "kinds"),
+    [
+        (
+            (_object_schema({"notes": {"type": "string"}}), _object_schema({"notes": {"type": ["string", "null"]}})),
+            "properties.notes.type",
+            ("a single value", "a list"),
+        ),
+        (
+            (
+                {**_ANSWER_SCHEMA, "additionalProperties": False},
+                {**_ANSWER_SCHEMA, "additionalProperties": {"type": "string"}},
+            ),
+            "additionalProperties",
+            ("a single value", "an object"),
+        ),
+        (
+            (
+                _object_schema({"tags": {"type": "array", "items": {"type": "string"}}}),
+                _object_schema({"tags": {"type": "array", "items": True}}),
+            ),
+            "properties.tags.items",
+            ("an object", "a single value"),
+        ),
+    ],
+    ids=["type_list_beside_type_name", "schema_beside_boolean_additional_properties", "boolean_beside_schema_items"],
+)
+def test_json_schemas_giving_one_key_different_kinds_of_value_answer_400(
+    config: VertexAIFilesConfig, schemas: Sequence[Mapping[str, object]], path: str, kinds: tuple[str, str]
+) -> None:
+    """BigQuery cannot load one column as a list or object on one row and a single value on another, so Vertex
+    failed the whole batch at import with 'Repeated field must be imported as a JSON array' or 'Flat value specified
+    for record field'"""
+    earlier_kind, kind = kinds
+
+    with pytest.raises(
+        VertexAIError,
+        match=rf"^Batch input file line 2 .* json_schema on line 1, .* where {re.escape(path)} is {earlier_kind} on "
+        rf"that line and {kind} on this one, and BigQuery then fails the whole batch",
+    ) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, [_schema_entry(schema) for schema in schemas])
+    assert exc_info.value.status_code == 400
+
+
+def test_a_line_refused_for_another_reason_still_has_its_json_schema_clash_listed(config: VertexAIFilesConfig) -> None:
+    entries: Final = [_schema_entry(_string_properties_schema("a.b")), _schema_entry(_ANSWER_SCHEMA)]
+
+    with pytest.raises(VertexAIError) as exc_info:
+        _uploaded_rows(config, _GEMINI_DEPLOYMENT, entries)
+
+    first, second = exc_info.value.message.splitlines()[:2]
+    assert first.startswith("Batch input file line 1 could not be converted to a Vertex AI request: keys ['a.b']")
+    assert second.startswith(
+        "Batch input file line 2 could not be converted to a Vertex AI request: its json_schema cannot share a "
+        "Vertex AI batch with the json_schema on line 1,"
+    )
 
 
 def test_every_line_whose_json_schema_the_batch_merge_breaks_is_listed_in_one_400(

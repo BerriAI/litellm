@@ -1191,6 +1191,7 @@ class _VertexBatchLine:
 class _UnloadableVertexBatchLine:
     problem: str
     columns: tuple[_Columns, ...]
+    json_schema: _RowJsonSchema | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1417,14 +1418,13 @@ def _bigquery_loadable_gemini_line(
         _bigquery_nesting_message(columns, loadable),
     )
     message: Final = ". ".join(part for part in messages if part)
-    if message:
-        return _UnloadableVertexBatchLine(problem=message, columns=columns)
-    request: Final = _with_json_schema(vertex_request_body, None if json_schema is None else loadable.schema)
-    return _VertexBatchLine(
-        rows=({"request": request},),
-        columns=columns,
-        json_schema=None if json_schema is None else _RowJsonSchema(loadable.schema, json_schema.column_path),
+    uploaded_json_schema: Final = (
+        None if json_schema is None else _RowJsonSchema(loadable.schema, json_schema.column_path)
     )
+    if message:
+        return _UnloadableVertexBatchLine(problem=message, columns=columns, json_schema=uploaded_json_schema)
+    request: Final = _with_json_schema(vertex_request_body, None if json_schema is None else loadable.schema)
+    return _VertexBatchLine(rows=({"request": request},), columns=columns, json_schema=uploaded_json_schema)
 
 
 def _openai_batch_jsonl_entry_to_vertex_line(
@@ -1635,6 +1635,7 @@ class _RefusedBatchLine:
     lineno: int
     problem: str
     columns: tuple[_Columns, ...] = ()
+    json_schema: _RowJsonSchema | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1774,15 +1775,17 @@ def _cross_line_case_clash_problem(clashes: frozenset[_CaseClash]) -> str:
     )
 
 
-def _with_cross_line_case_clashes(
-    line: _VertexBatchLine | _RefusedBatchLine, lineno: int, clashes: frozenset[_CaseClash]
-) -> _RefusedBatchLine:
-    clash: Final = _cross_line_case_clash_problem(clashes)
+def _with_cross_line_problems(
+    line: _VertexBatchLine | _RefusedBatchLine, lineno: int, problems: tuple[str, ...]
+) -> _VertexBatchLine | _RefusedBatchLine:
+    if not problems:
+        return line
+    added: Final = ". ".join(problems)
     match line:
         case _VertexBatchLine():
-            return _RefusedBatchLine(lineno, clash)
+            return _RefusedBatchLine(lineno, added)
         case _RefusedBatchLine(problem=problem):
-            return _RefusedBatchLine(lineno, f"{problem}. {clash}")
+            return _RefusedBatchLine(lineno, f"{problem}. {added}")
         case _:
             assert_never(line)
 
@@ -1829,8 +1832,8 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
         match line:
             case _VertexBatchLine():
                 return line
-            case _UnloadableVertexBatchLine(problem=problem, columns=columns):
-                return _RefusedBatchLine(lineno, problem, columns)
+            case _UnloadableVertexBatchLine(problem=problem, columns=columns, json_schema=json_schema):
+                return _RefusedBatchLine(lineno, problem, columns, json_schema)
             case _UnconvertedMediaBatchLine():
                 return _StoppedBatchCheck(
                     f"Batch input file line {lineno} and the lines after it were not checked, "
@@ -1845,15 +1848,17 @@ class _OpenAIToVertexBatchUploadStream(BaseFileUploadStream):
         line: Final = self._vertex_batch_line(lineno, entry, fetch_media)
         if isinstance(line, _StoppedBatchCheck):
             return line
-        clashes: Final = across_lines.spellings.clashes(line.columns, lineno)
-        if clashes:
-            return _with_cross_line_case_clashes(line, lineno, clashes)
-        if not isinstance(line, _VertexBatchLine) or line.json_schema is None:
-            return line
-        merge_clash: Final = across_lines.json_schemas.clash_problem(
-            line.json_schema.column_path, line.json_schema.schema, lineno
+        case_clashes: Final = across_lines.spellings.clashes(line.columns, lineno)
+        merge_clash: Final = (
+            None
+            if line.json_schema is None
+            else across_lines.json_schemas.clash_problem(line.json_schema.column_path, line.json_schema.schema, lineno)
         )
-        return line if merge_clash is None else _RefusedBatchLine(lineno, merge_clash, line.columns)
+        problems: Final = (
+            *((_cross_line_case_clash_problem(case_clashes),) if case_clashes else ()),
+            *((merge_clash,) if merge_clash is not None else ()),
+        )
+        return _with_cross_line_problems(line, lineno, problems)
 
     def _iter_lines_after_a_refused_line(
         self, across_lines: _AcrossBatchLines, entries: Iterator[tuple[int, Mapping[str, object]]]

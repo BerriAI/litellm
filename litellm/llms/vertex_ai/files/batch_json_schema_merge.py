@@ -2,11 +2,11 @@ import itertools
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Final, Literal, TypeAlias
 
-from pydantic import TypeAdapter
+from typing_extensions import assert_never
 
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 
 from .batch_json_schema_branches import (
     KEYWORDS_VERTEX_REFUSES_AS_NULL,
@@ -15,72 +15,75 @@ from .batch_json_schema_branches import (
 )
 
 _SchemaPath: TypeAlias = tuple[str, ...]
-_JSON_ARRAY: Final = TypeAdapter(tuple[object, ...])
+_FieldKind: TypeAlias = Literal["an object", "a list", "a single value"]
 _ARRAY_ELEMENT: Final = "[]"
+_OBJECT_SUBSCHEMA_KEYWORDS: Final = SUBSCHEMA_KEYWORDS | {"properties"}
 _RECENT_SCHEMAS_KEPT: Final = 16
-
-
-@dataclass(frozen=True, slots=True)
-class _SchemaNode:
-    path: _SchemaPath
-    fields: Mapping[str, object]
-    names_properties: bool
 
 
 @dataclass(frozen=True, slots=True)
 class _SchemaShape:
     fields_by_node: Mapping[_SchemaPath, frozenset[str]]
+    fields: frozenset[_SchemaPath]
     null_refusing_fields: frozenset[_SchemaPath]
+    kinds: Mapping[_SchemaPath, _FieldKind]
 
 
 @dataclass(frozen=True, slots=True)
-class _MergeClash:
+class _NullClash:
     earlier_lineno: int
     nulls_this_line: bool
     path: _SchemaPath
 
 
-def _schema_nodes(value: object, path: _SchemaPath, names_properties: bool) -> Iterator[_SchemaNode]:
-    fields: Final = as_str_mapping(value)
-    if fields is None:
-        return
-    yield _SchemaNode(path=path, fields=fields, names_properties=names_properties)
-    for key, child in fields.items():
-        yield from _child_schema_nodes(key, child, (*path, key), names_properties)
+@dataclass(frozen=True, slots=True)
+class _KindClash:
+    earlier_lineno: int
+    path: _SchemaPath
+    earlier_kind: _FieldKind
+    kind: _FieldKind
 
 
-def _child_schema_nodes(
-    key: str, child: object, path: _SchemaPath, parent_names_properties: bool
-) -> Iterator[_SchemaNode]:
-    if parent_names_properties or key in SUBSCHEMA_KEYWORDS:
-        yield from _schema_nodes(child, path, names_properties=False)
-    elif key == "properties":
-        yield from _schema_nodes(child, path, names_properties=True)
-    elif key in SUBSCHEMA_LIST_KEYWORDS and isinstance(child, list):
-        for element in _JSON_ARRAY.validate_python(child):
-            yield from _schema_nodes(element, (*path, _ARRAY_ELEMENT), names_properties=False)
+_MergeClash: TypeAlias = _NullClash | _KindClash
 
 
-def _null_refusing_fields(node: _SchemaNode) -> Iterator[_SchemaPath]:
-    return (
-        (*node.path, key)
-        for key, value in node.fields.items()
-        if not isinstance(value, list) and (node.names_properties or key in KEYWORDS_VERTEX_REFUSES_AS_NULL)
-    )
-
-
-def _node_path(node: _SchemaNode) -> _SchemaPath:
-    return node.path
+def _field_kind(value: object) -> _FieldKind | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, int, float)):
+        return "a single value"
+    if type(value) is dict or isinstance(value, Mapping):
+        return "an object"
+    return "a list" if type(value) is list else "a single value"
 
 
 def _schema_shape(schema: object) -> _SchemaShape:
-    nodes: Final = sorted(_schema_nodes(schema, (), names_properties=False), key=_node_path)
-    by_path: Final = itertools.groupby(nodes, key=_node_path)
+    fields_by_node: Final[dict[_SchemaPath, set[str]]] = {}  # mutable-ok: one pass, frozen on return, 2x faster
+    null_refusing: Final[set[_SchemaPath]] = set()  # mutable-ok: same
+    kinds: Final[dict[_SchemaPath, _FieldKind | None]] = {}  # mutable-ok: same
+    pending: Final[list[tuple[_SchemaPath, object, bool]]] = [((), schema, False)]  # mutable-ok: same
+    while pending:
+        path, value, names_properties = pending.pop()
+        fields = as_str_mapping(value)
+        if fields is None:
+            continue
+        fields_by_node.setdefault(path, set()).update(fields)
+        for key, child in fields.items():
+            field = (*path, key)
+            kind = _field_kind(child)
+            kinds[field] = kind if kinds.get(field, kind) == kind else None
+            if kind != "a list" and (names_properties or key in KEYWORDS_VERTEX_REFUSES_AS_NULL):
+                null_refusing.add(field)
+            elements = as_object_list(child) if key in SUBSCHEMA_LIST_KEYWORDS and not names_properties else None
+            if elements is not None:
+                pending.extend(((*field, _ARRAY_ELEMENT), element, False) for element in elements)
+            elif kind == "an object" and (names_properties or key in _OBJECT_SUBSCHEMA_KEYWORDS):
+                pending.append((field, child, key == "properties" and not names_properties))
     return _SchemaShape(
-        fields_by_node=MappingProxyType(
-            {path: frozenset(itertools.chain.from_iterable(node.fields for node in group)) for path, group in by_path}
-        ),
-        null_refusing_fields=frozenset(itertools.chain.from_iterable(map(_null_refusing_fields, nodes))),
+        fields_by_node=MappingProxyType({node: frozenset(keys) for node, keys in fields_by_node.items()}),
+        fields=frozenset(kinds),
+        null_refusing_fields=frozenset(null_refusing),
+        kinds=MappingProxyType({field: kind for field, kind in kinds.items() if kind is not None}),
     )
 
 
@@ -88,18 +91,42 @@ def _shown_path(path: _SchemaPath) -> str:
     return ".".join(path).replace(f".{_ARRAY_ELEMENT}", _ARRAY_ELEMENT)
 
 
-def _clash_order(clash: _MergeClash) -> tuple[int, bool, _SchemaPath]:
-    return (clash.earlier_lineno, clash.nulls_this_line, clash.path)
+def _clash_order(clash: _MergeClash) -> tuple[int, int, _SchemaPath]:
+    match clash:
+        case _KindClash(earlier_lineno=earlier_lineno, path=path):
+            return (earlier_lineno, 0, path)
+        case _NullClash(earlier_lineno=earlier_lineno, nulls_this_line=nulls_this_line, path=path):
+            return (earlier_lineno, 1 + nulls_this_line, path)
+        case _:
+            assert_never(clash)
+
+
+def _clash_reason(clash: _MergeClash) -> str:
+    match clash:
+        case _KindClash(path=path, earlier_kind=earlier_kind, kind=kind):
+            return (
+                f"where {_shown_path(path)} is {earlier_kind} on that line and {kind} on this one, and BigQuery then "
+                "fails the whole batch"
+            )
+        case _NullClash(nulls_this_line=nulls_this_line, path=path):
+            nulled: Final = "this line's json_schema" if nulls_this_line else "that json_schema"
+            return f"which would set {_shown_path(path)} to null in {nulled}, and Vertex AI refuses that null"
+        case _:
+            assert_never(clash)
 
 
 def _clash_problem(clash: _MergeClash) -> str:
-    nulled: Final = "this line's json_schema" if clash.nulls_this_line else "that json_schema"
     return (
         f"its json_schema cannot share a Vertex AI batch with the json_schema on line {clash.earlier_lineno}, "
-        "because Vertex AI loads every row of a batch file into one BigQuery table, which would set "
-        f"{_shown_path(clash.path)} to null in {nulled}, and Vertex AI refuses that null. Put rows with these "
-        "json_schemas in separate batch files"
+        f"because Vertex AI loads every row of a batch file into one BigQuery table, {_clash_reason(clash)}. Put "
+        "rows with these json_schemas in separate batch files"
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordedKind:
+    kind: _FieldKind
+    lineno: int
 
 
 class _ColumnJsonSchemas:
@@ -113,34 +140,47 @@ class _ColumnJsonSchemas:
         self._max_tracked_fields = max_tracked_fields
         self._node_linenos: dict[_SchemaPath, int] = {}  # mutable-ok: one entry per new node, copies are quadratic
         self._fields: set[_SchemaPath] = set()  # mutable-ok: same
+        self._kinds: dict[_SchemaPath, _RecordedKind] = {}  # mutable-ok: same
         self._null_refusing_linenos: dict[_SchemaPath, dict[str, int]] = {}  # mutable-ok: same
         self._recent_recorded: tuple[Mapping[str, object], ...] = ()
+
+    def _kind_clash(self, field: _SchemaPath, kind: _FieldKind) -> _MergeClash | None:
+        earlier: Final = self._kinds.get(field)
+        if earlier is None or earlier.kind == kind:
+            return None
+        return _KindClash(earlier.lineno, path=field, earlier_kind=earlier.kind, kind=kind)
+
+    def _kind_clashes(self, shape: _SchemaShape) -> Iterator[_MergeClash]:
+        return (clash for clash in itertools.starmap(self._kind_clash, shape.kinds.items()) if clash is not None)
 
     def _clashes_nulling_earlier_lines(self, shape: _SchemaShape) -> Iterator[_MergeClash]:
         new_fields: Final = (path for path in shape.null_refusing_fields if path not in self._fields)
         return (
-            _MergeClash(self._node_linenos[path[:-1]], nulls_this_line=False, path=path)
+            _NullClash(self._node_linenos[path[:-1]], nulls_this_line=False, path=path)
             for path in new_fields
             if path[:-1] in self._node_linenos
         )
 
     def _clashes_nulling_this_line_at(self, node: _SchemaPath, keys: frozenset[str]) -> Iterator[_MergeClash]:
         earlier: Final = self._null_refusing_linenos.get(node, {})
-        return (_MergeClash(earlier[key], nulls_this_line=True, path=(*node, key)) for key in earlier.keys() - keys)
+        return (_NullClash(earlier[key], nulls_this_line=True, path=(*node, key)) for key in earlier.keys() - keys)
 
     def _record(self, shape: _SchemaShape, lineno: int) -> bool:
-        fields: Final = frozenset(
-            itertools.chain.from_iterable(((*node, key) for key in keys) for node, keys in shape.fields_by_node.items())
-        )
-        new_fields: Final = fields - self._fields
+        new_fields: Final = shape.fields - self._fields
         if len(self._fields) + len(new_fields) > self._max_tracked_fields:
             return False
         self._fields.update(new_fields)
-        for node in shape.fields_by_node:
-            self._node_linenos.setdefault(node, lineno)
-        for path in shape.null_refusing_fields:
-            self._null_refusing_linenos.setdefault(path[:-1], {}).setdefault(path[-1], lineno)
+        self._node_linenos.update(dict.fromkeys(shape.fields_by_node.keys() - self._node_linenos.keys(), lineno))
+        for field in new_fields:
+            self._record_new_field(shape, field, lineno)
         return True
+
+    def _record_new_field(self, shape: _SchemaShape, field: _SchemaPath, lineno: int) -> None:
+        kind: Final = shape.kinds.get(field)
+        if kind is not None:
+            self._kinds[field] = _RecordedKind(kind, lineno)
+        if field in shape.null_refusing_fields:
+            self._null_refusing_linenos.setdefault(field[:-1], {})[field[-1]] = lineno
 
     def clash(self, schema: Mapping[str, object], lineno: int) -> _MergeClash | None:
         if any(schema is recorded for recorded in self._recent_recorded):
@@ -150,7 +190,7 @@ class _ColumnJsonSchemas:
             itertools.starmap(self._clashes_nulling_this_line_at, shape.fields_by_node.items())
         )
         clash: Final = min(
-            itertools.chain(self._clashes_nulling_earlier_lines(shape), nulling_this_line),
+            itertools.chain(self._kind_clashes(shape), self._clashes_nulling_earlier_lines(shape), nulling_this_line),
             key=_clash_order,
             default=None,
         )
