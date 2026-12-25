@@ -2499,6 +2499,7 @@ def _responses_ws_frame_guard(
     refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_vector_stores_the_key_may_not_use
     ),
+    sent_model: str | None = None,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
@@ -2604,10 +2605,14 @@ def _responses_ws_frame_guard(
             )
             await _bill_rejected_frame(rejected_frame_auth, rerouted, failure_row(frame_data, started_at))
             raise rerouted
-        rewritten: Final = (
-            {**_forwarded_frame_fields(frame_obj), "response": {**_forwarded_frame_fields(body), **guarded_fields}}
-            if isinstance(nested, dict)
-            else {**_forwarded_frame_fields(body), **guarded_fields}
+        rewritten: Final = _frame_on_the_routed_model(
+            (
+                {**_forwarded_frame_fields(frame_obj), "response": {**_forwarded_frame_fields(body), **guarded_fields}}
+                if isinstance(nested, dict)
+                else {**_forwarded_frame_fields(body), **guarded_fields}
+            ),
+            sent_model,
+            model,
         )
         guardrail_information: Final = _recorded_guardrail_information(guarded_data.get(metadata_key))
         return GuardedResponsesWsFrame(
@@ -2618,6 +2623,21 @@ def _responses_ws_frame_guard(
         )
 
     return guard
+
+
+def _frame_on_the_routed_model(
+    frame: Mapping[str, object], sent_model: str | None, model: object
+) -> Mapping[str, object]:
+    """`frame` naming the model the socket routes where it names `sent_model`, the name the client opened the socket
+    under and auth read back to that model."""
+    if sent_model is None or not isinstance(model, str) or sent_model == model:
+        return frame
+    nested: Final = frame.get("response")
+    response: Final = _WS_FRAME.validate_python(nested) if isinstance(nested, dict) else None
+    top: Final = {**frame, "model": model} if frame.get("model") == sent_model else frame
+    if response is None or response.get("model") != sent_model:
+        return top
+    return {**top, "response": {**response, "model": model}}
 
 
 def _socket_trace_id(socket: Mapping[str, object]) -> Mapping[str, str]:
@@ -3044,7 +3064,7 @@ async def _responses_websocket_session(
         **_socket_trace_id(data),
         user_api_key_dict=user_api_key_dict,
         responses_ws_frame_guard=_responses_ws_frame_guard(
-            data, user_api_key_dict, proxy_logging_obj, refused_turns.add
+            data, user_api_key_dict, proxy_logging_obj, refused_turns.add, sent_model=sent_model
         ),
         responses_ws_on_unfinished_turn=unfinished_turn.set,
         **_routing_hints_from_first_ws_frame(first_message),

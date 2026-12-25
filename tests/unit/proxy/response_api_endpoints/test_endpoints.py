@@ -3487,6 +3487,42 @@ class TestResponsesWSFirstFrameModelAuth:
         ws.close.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("frame", "forwarded_model"),
+        [
+            ({"type": "response.create", "model": "claude-sonnet-5-6-eu", "input": "hi"}, "Claude Sonnet 5.6 – EU"),
+            (
+                {"type": "response.create", "response": {"model": "claude-sonnet-5-6-eu", "input": "hi"}},
+                "Claude Sonnet 5.6 – EU",
+            ),
+            ({"type": "response.create", "model": "openai/gpt-6.1-sol", "input": "hi"}, "openai/gpt-6.1-sol"),
+            ({"type": "response.create", "input": "hi"}, None),
+        ],
+        ids=["flat", "nested", "another-model", "no-model"],
+    )
+    async def test_frame_guard_forwards_the_routed_model_for_the_name_the_socket_opened_under(
+        self, frame: dict[str, object], forwarded_model: str | None
+    ) -> None:
+        from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
+
+        async def pre_call_hook(user_api_key_dict, data, call_type, guardrails_only):
+            return data
+
+        proxy_logging_obj = MagicMock(during_call_hook=AsyncMock())
+        proxy_logging_obj.pre_call_hook = AsyncMock(side_effect=pre_call_hook)
+        guard = _responses_ws_frame_guard(
+            {"model": "Claude Sonnet 5.6 – EU", "litellm_metadata": {}},
+            MagicMock(),
+            proxy_logging_obj,
+            MagicMock(),
+            sent_model="claude-sonnet-5-6-eu",
+        )
+
+        forwarded = json.loads((await guard(json.dumps(frame))).frame)
+
+        assert (forwarded.get("response") or forwarded).get("model") == forwarded_model
+
+    @pytest.mark.asyncio
     async def test_frame_guard_runs_the_guardrail_walk_on_the_frame_body_and_returns_its_records(self):
         from litellm.proxy.response_api_endpoints.endpoints import _responses_ws_frame_guard
 
