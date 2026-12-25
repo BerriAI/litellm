@@ -217,7 +217,9 @@ class CompressionInterceptionLogger(CustomLogger):
         binds_thinking: Final = (
             thinking_block_binding
             if isinstance(thinking_block_binding, bool)
-            else any(binds_thinking_to_history(name, optional_str(custom_llm_provider)) for name in (model, catalog_model))
+            else any(
+                binds_thinking_to_history(name, optional_str(custom_llm_provider)) for name in (model, catalog_model)
+            )
         )
         retrieval_available: Final = self._route_answers_retrieval(model, kwargs) and not _read_back_breaks_thinking(
             catalog_model, kwargs, binds_thinking
