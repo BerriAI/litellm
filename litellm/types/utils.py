@@ -3821,6 +3821,7 @@ AUDIT_GUARDRAIL_FIELDS: Final[frozenset[str]] = frozenset(
         "guardrail_cost",
         "guardrail_cost_by_unit",
         "guardrail_cost_in_spend",
+        "guardrail_scope",
     }
 )
 
@@ -3910,6 +3911,10 @@ class StandardLoggingGuardrailInformation(TypedDict, total=False):
     the spend/budget aggregates built from it. Absent, None, or True keeps the default
     (cost counts against spend, the Bedrock behavior); False reports the cost on
     logs, OTEL spans, and the UI while every spend and budget total ignores it."""
+
+    guardrail_scope: ReadOnly[str | None]
+    """The part of the request this entry scanned when it is not the request as a whole, e.g.
+    ``replayed_reasoning`` for the scan of reasoning a client replays in earlier assistant turns."""
 
 
 class EvalVerdict(TypedDict, total=False):

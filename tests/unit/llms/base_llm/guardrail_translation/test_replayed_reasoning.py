@@ -1,4 +1,5 @@
 import json
+import logging
 from copy import deepcopy
 from collections.abc import Callable, Mapping
 from typing import Final, Literal
@@ -10,7 +11,7 @@ from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
-from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import UNMASKED_SIGNED_THINKING_NOTE
+from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import REPLAYED_REASONING_SCOPE
 from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
@@ -54,6 +55,8 @@ DEPLOYMENTS: Final = {
     "claude": {"model": "anthropic/claude-sonnet-4-5"},
     "mistral-7b": {"model": "mistral/open-mistral-7b"},
     "voyage-embeddings": {"model": "voyage/voyage-3.5"},
+    "lemonade": {"model": "lemonade/qwen3", "api_base": "http://lemonade.internal:8000/api/v1"},
+    "github-copilot": {"model": "github_copilot/gpt-5.5"},
 }
 
 
@@ -138,10 +141,6 @@ def _messages_handler(router: litellm.Router) -> AnthropicMessagesHandler:
 
 def _responses_handler(router: litellm.Router) -> OpenAIResponsesHandler:
     return OpenAIResponsesHandler(deployment_lookup=router.registry, router_settings=router.settings)
-
-
-def _notes_unmasked_signed_thinking(data: dict[str, object]) -> bool:
-    return any(entry.get("guardrail_action") == UNMASKED_SIGNED_THINKING_NOTE for entry in guardrail_log_entries(data))
 
 
 def _with_canary_masked(value: dict[str, object]) -> dict[str, object]:
@@ -248,8 +247,6 @@ async def test_chat_masks_replayed_reasoning_in_the_field_the_target_sends(
     [
         ("claude", EVERY_SHAPE),
         ("mistral-7b", EVERY_SHAPE),
-        ("voyage-embeddings", EVERY_SHAPE),
-        ("no-such-model", EVERY_SHAPE),
         ("", EVERY_SHAPE),
         ("openai", UNSIGNED_BLOCK),
         ("openai", STORED_REASONING),
@@ -481,7 +478,7 @@ async def test_a_masking_guardrail_rewrites_signed_thinking_no_target_verifies(t
         ("claude", {"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {}),
     ],
 )
-async def test_chat_leaves_signed_thinking_a_target_verifies_as_sent_and_notes_the_skipped_mask(
+async def test_chat_never_scans_signed_thinking_when_the_requested_group_verifies_it(
     model_group: str, router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
 ) -> None:
     signed_turn: Final = {
@@ -496,8 +493,7 @@ async def test_chat_leaves_signed_thinking_a_target_verifies_as_sent_and_notes_t
     )
 
     assert data["messages"][1] == signed_turn
-    assert guardrail.saw_canary()
-    assert _notes_unmasked_signed_thinking(data)
+    assert not guardrail.saw_canary()
 
 
 @pytest.mark.asyncio
@@ -505,15 +501,17 @@ async def test_chat_leaves_signed_thinking_a_target_verifies_as_sent_and_notes_t
     ("router_settings", "request_params"),
     [({}, {"fallbacks": ["kimi-anthropic"]}), ({"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {})],
 )
-async def test_a_blocking_guardrail_still_blocks_claude_signed_thinking_a_fallback_would_forward(
+async def test_a_blocking_guardrail_lets_claude_continue_with_its_signed_thinking_despite_a_fallback(
     router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
 ) -> None:
     signed_turn: Final = _turn(thinking_blocks=[{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}])
+    data: Final = _chat_request("claude", deepcopy(signed_turn), **request_params)
 
-    with pytest.raises(GuardrailRaisedException):
-        await _chat_handler(_router(**router_settings) if router_settings else targets).process_input_messages(
-            data=_chat_request("claude", signed_turn, **request_params), guardrail_to_apply=CanaryBlockingGuardrail()
-        )
+    await _chat_handler(_router(**router_settings) if router_settings else targets).process_input_messages(
+        data=data, guardrail_to_apply=CanaryBlockingGuardrail()
+    )
+
+    assert data["messages"][1] == signed_turn
 
 
 REPLAYED_REASONING_FIELDS: Final = _turn(
@@ -580,7 +578,7 @@ async def test_messages_masks_a_replayed_thinking_block_the_target_sends(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_group", ["claude", "mistral-7b", "no-such-model"])
+@pytest.mark.parametrize("model_group", ["claude", "mistral-7b"])
 @pytest.mark.parametrize("signature", [None, SIGNATURE])
 async def test_messages_leaves_a_thinking_block_the_target_drops_or_verifies_unscanned(
     model_group: str, signature: str | None, targets: litellm.Router
@@ -649,19 +647,21 @@ async def test_messages_masks_signed_thinking_for_a_target_that_never_checks_the
         ("claude", {"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {}),
     ],
 )
-async def test_messages_leaves_signed_thinking_a_target_verifies_as_sent_and_notes_the_skipped_mask(
+async def test_messages_never_scans_signed_thinking_when_the_requested_group_verifies_it(
     model_group: str, router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
 ) -> None:
     signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
     data: Final = {**_messages_request(model_group, dict(signed_block)), **request_params}
     router: Final = _router(**router_settings) if router_settings else targets
 
+    guardrail: Final = CanaryMaskingGuardrail()
+
     await AnthropicMessagesHandler(
         deployment_lookup=router.registry, router_settings=router.settings
-    ).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+    ).process_input_messages(data=data, guardrail_to_apply=guardrail)
 
     assert data["messages"][1]["content"][0] == signed_block
-    assert _notes_unmasked_signed_thinking(data)
+    assert not guardrail.saw_canary()
 
 
 @pytest.mark.asyncio
@@ -669,19 +669,18 @@ async def test_messages_leaves_signed_thinking_a_target_verifies_as_sent_and_not
     ("router_settings", "request_params"),
     [({}, {"fallbacks": ["kimi-anthropic"]}), ({"fallbacks": [{"claude": ["kimi-anthropic"]}]}, {})],
 )
-async def test_messages_still_blocks_claude_signed_thinking_a_fallback_would_forward(
+async def test_messages_lets_claude_continue_with_its_signed_thinking_despite_a_fallback(
     router_settings: dict[str, object], request_params: dict[str, object], targets: litellm.Router
 ) -> None:
     signed_block: Final = {"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}
     router: Final = _router(**router_settings) if router_settings else targets
+    data: Final = {**_messages_request("claude", dict(signed_block)), **request_params}
 
-    with pytest.raises(GuardrailRaisedException):
-        await AnthropicMessagesHandler(
-            deployment_lookup=router.registry, router_settings=router.settings
-        ).process_input_messages(
-            data={**_messages_request("claude", dict(signed_block)), **request_params},
-            guardrail_to_apply=CanaryBlockingGuardrail(),
-        )
+    await AnthropicMessagesHandler(
+        deployment_lookup=router.registry, router_settings=router.settings
+    ).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    assert data["messages"][1]["content"][0] == signed_block
 
 
 @pytest.mark.asyncio
@@ -789,15 +788,16 @@ async def test_responses_masks_minted_thinking_for_a_target_that_never_checks_th
 
 
 @pytest.mark.asyncio
-async def test_responses_leaves_minted_thinking_a_target_verifies_as_sent_and_notes_the_skipped_mask(
+async def test_responses_never_scans_minted_thinking_when_the_requested_group_verifies_it(
     targets: litellm.Router,
 ) -> None:
+    guardrail: Final = CanaryMaskingGuardrail()
     data: Final = _responses_request("claude-or-kimi", _minted_item(f"Plan {CANARY}"))
 
-    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+    await _responses_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
 
     assert data["input"][1] == _minted_item(f"Plan {CANARY}")
-    assert _notes_unmasked_signed_thinking(data)
+    assert not guardrail.saw_canary()
 
 
 @pytest.mark.asyncio
@@ -834,18 +834,12 @@ class CountingMaskingGuardrail(CanaryMaskingGuardrail):
 
 
 @pytest.mark.asyncio
-async def test_a_skipped_mask_logs_a_readable_note_and_no_masked_entity_count(targets: litellm.Router) -> None:
-    signed_turn: Final = _turn(thinking_blocks=[{"type": "thinking", "thinking": CANARY, "signature": SIGNATURE}])
-    data: Final = _chat_request("claude", deepcopy(signed_turn), fallbacks=["kimi-anthropic"])
+async def test_the_replayed_reasoning_scan_is_labelled_in_the_guardrail_log(targets: litellm.Router) -> None:
+    data: Final = _chat_request("deepseek", deepcopy(REASONING_CONTENT))
 
     await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CountingMaskingGuardrail())
 
-    entries: Final = guardrail_log_entries(data)
-    assert data["messages"][1] == signed_turn
-    assert [entry.get("masked_entity_count") for entry in entries if entry.get("masked_entity_count")] == []
-    assert [entry.get("guardrail_action") for entry in entries if entry.get("guardrail_action")] == [
-        UNMASKED_SIGNED_THINKING_NOTE
-    ]
+    assert [entry.get("guardrail_scope") for entry in guardrail_log_entries(data)] == [None, REPLAYED_REASONING_SCOPE]
 
 
 @pytest.mark.asyncio
@@ -988,7 +982,7 @@ async def test_a_guardrail_that_returns_fewer_reasoning_texts_is_rejected(target
 
 
 @pytest.mark.asyncio
-async def test_signed_thinking_a_target_verifies_and_the_guardrail_leaves_alone_logs_no_note(
+async def test_signed_thinking_the_requested_group_verifies_is_never_sent_to_the_guardrail(
     targets: litellm.Router,
 ) -> None:
     signed_turn: Final = _turn(
@@ -1000,8 +994,7 @@ async def test_signed_thinking_a_target_verifies_and_the_guardrail_leaves_alone_
     await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
 
     assert data["messages"][1] == signed_turn
-    assert "Check the logs" in guardrail.seen_texts
-    assert not _notes_unmasked_signed_thinking(data)
+    assert "Check the logs" not in guardrail.seen_texts
 
 
 @pytest.mark.asyncio
@@ -1203,3 +1196,96 @@ async def test_a_guardrail_that_returns_both_texts_and_rows_masks_reasoning_once
     await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=TextsAndRowsMaskingGuardrail())
 
     assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
+
+
+class OverlapRecordingGuardrail(CanaryMaskingGuardrail):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_flight = 0
+        self.most_in_flight = 0
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        import asyncio
+
+        self.in_flight += 1
+        self.most_in_flight = max(self.most_in_flight, self.in_flight)
+        await asyncio.sleep(0.05)
+        self.in_flight -= 1
+        return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
+@pytest.mark.asyncio
+async def test_the_replayed_reasoning_scan_runs_alongside_the_main_scan(targets: litellm.Router) -> None:
+    guardrail: Final = OverlapRecordingGuardrail()
+    data: Final = _chat_request("deepseek", deepcopy(REASONING_CONTENT))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert guardrail.most_in_flight == 2
+    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback_fields",
+    [
+        {"context_window_fallbacks": [{"claude": ["deepseek"]}]},
+        {"content_policy_fallbacks": [{"claude": ["deepseek"]}]},
+        {"router_settings_override": {"fallbacks": [{"claude": ["deepseek"]}]}},
+        {"router_settings_override": {"context_window_fallbacks": [{"claude": ["deepseek"]}]}},
+    ],
+)
+async def test_chat_scans_reasoning_for_fallbacks_named_by_the_request_key_or_team(
+    fallback_fields: dict[str, object], targets: litellm.Router
+) -> None:
+    data: Final = _chat_request("claude", deepcopy(REASONING_CONTENT), **fallback_fields)
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_group", ["lemonade", "github-copilot", "no-such-model", "voyage-embeddings"])
+async def test_chat_scans_everything_for_a_target_the_probe_cannot_build(
+    model_group: str, targets: litellm.Router
+) -> None:
+    data: Final = _chat_request(model_group, deepcopy(EVERY_SHAPE))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert data["messages"][1] == _with_canary_masked(EVERY_SHAPE)
+
+
+class _RecordedWarnings(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+@pytest.mark.asyncio
+async def test_the_probe_logs_no_warnings_for_requests_litellm_never_sends(targets: litellm.Router) -> None:
+    from litellm._logging import verbose_logger
+
+    recorded: Final = _RecordedWarnings()
+    verbose_logger.addHandler(recorded)
+    try:
+        await _chat_handler(targets).process_input_messages(
+            data=_chat_request(
+                "deepseek", deepcopy(REASONING_CONTENT), thinking={"type": "enabled", "budget_tokens": 1024}
+            ),
+            guardrail_to_apply=CanaryMaskingGuardrail(),
+        )
+    finally:
+        verbose_logger.removeHandler(recorded)
+
+    assert [message for message in recorded.messages if "budget_tokens" in message] == []

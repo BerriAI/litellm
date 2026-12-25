@@ -113,6 +113,9 @@ DEFAULT_ADVISORY_MESSAGE: Final = (
 _guardrail_self_recorded: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
     "litellm_guardrail_self_recorded", default=False
 )
+guardrail_scope: Final[contextvars.ContextVar[str | None]] = contextvars.ContextVar(
+    "litellm_guardrail_scope", default=None
+)
 
 
 def _infer_event_type_from_function_name(
@@ -1957,6 +1960,7 @@ class CustomGuardrail(CustomLogger):
             duration=duration,
             masked_entity_count=masked_entity_count,
             **(tracing_detail or {}),
+            **({"guardrail_scope": scope} if (scope := guardrail_scope.get()) else {}),
         )
         slg: Final = proxy_recorded(recorded_entry)
 

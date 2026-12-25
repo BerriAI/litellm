@@ -51,8 +51,8 @@ from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
     ReasoningLookups,
     proxy_deployments,
     proxy_router_settings,
-    scan_replayed_reasoning,
     sent_chat_reasoning,
+    start_reasoning_scan,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
@@ -200,6 +200,13 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
             )
             else ()
         )
+        reasoning_scan: Final = start_reasoning_scan(
+            guardrail_to_apply,
+            reasoning_texts,
+            cast("dict[str, object]", data),  # cast-ok: the hook's request dict arrives untyped
+            litellm_logging_obj,
+            model=request_fields.get("model"),
+        )
 
         structured_messages: Final = self.get_structured_messages(data)
         server_tool_call_tasks: Final = tuple(
@@ -333,14 +340,7 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
                 guardrail_status="not_run",
             )
 
-        await scan_replayed_reasoning(
-            guardrail_to_apply,
-            reasoning_texts,
-            as_object_list(request_fields.get("messages")) or (),
-            cast("dict[str, object]", data),  # cast-ok: the hook's request dict arrives untyped
-            litellm_logging_obj,
-            model=request_fields.get("model"),
-        )
+        await reasoning_scan.write_back(as_object_list(request_fields.get("messages")) or (), guardrail_to_apply)
         verbose_proxy_logger.debug(
             "OpenAI Chat Completions: Processed input messages: %s",
             data.get("messages"),

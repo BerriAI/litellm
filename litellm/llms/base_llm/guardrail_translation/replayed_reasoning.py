@@ -1,7 +1,10 @@
+import asyncio
+import contextvars
 import json
+import logging
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import reduce
 from itertools import chain
@@ -18,20 +21,18 @@ from typing import (
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.integrations.custom_guardrail import (
-    clear_masked_entity_counts,
-    guardrail_log_entries,
-    guardrail_log_entries_since,
-)
+from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_router_logger
+from litellm.integrations.custom_guardrail import guardrail_scope
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.llms.anthropic.common_utils import verifies_claude_thinking_signatures
 from litellm.llms.base_llm.guardrail_translation.utils import message_slot_texts, unappliable_request_rewrite
 from litellm.responses.litellm_completion_transformation.reasoning_items import thinking_block_texts, with_thinking_text
-from litellm.router_api import fallback_chain, fallback_target_name, fallbacks_disabled
+from litellm.router_api import fallback_target_name, fallbacks_disabled
+from litellm.router_utils.fallback_event_handlers import continuation_fallback_targets
 from litellm.types.llms.openai import ChatCompletionAssistantMessage
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import GenericGuardrailAPIInputs, LlmProviders
+from litellm.types.utils import GenericGuardrailAPIInputs, LlmProviders, LlmProvidersSet
 from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
@@ -51,7 +52,21 @@ _ROUTING_KEYS: Final = ("model", "custom_llm_provider", "api_base", "base_model"
 _BODY_NEUTRAL_PARAMS: Final = frozenset(
     {"api_key", "rpm", "tpm", "max_parallel_requests", "timeout", "stream_timeout", "num_retries", "max_retries"}
 )
-UNMASKED_SIGNED_THINKING_NOTE: Final = "mask not applied to signed thinking whose signature a target verifies"
+_FALLBACK_KINDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+REPLAYED_REASONING_SCOPE: Final = "replayed_reasoning"
+_probing: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "litellm_replayed_reasoning_probe", default=False
+)
+
+
+class _QuietDuringProbe(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _probing.get()
+
+
+_QUIET_DURING_PROBE: Final = _QuietDuringProbe()
+for _logger in (verbose_logger, verbose_proxy_logger, verbose_router_logger):
+    _logger.addFilter(_QUIET_DURING_PROBE)
 
 
 class DeploymentLookup(Protocol):
@@ -100,7 +115,6 @@ class ReplayedReasoningText:
     field: str
     text: str
     signed: bool = False
-    signature_checked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +126,7 @@ class _Target:
     litellm_params: Mapping[str, object]
     model_info: Mapping[str, object]
     primary: bool = True
+    resolved: bool = True
 
     @property
     def probe_key(self) -> str:
@@ -122,14 +137,11 @@ class _Target:
 
     @property
     def verifies_signatures(self) -> bool:
-        return any(
+        return self.resolved and any(
             verifies_claude_thinking_signatures(self.provider, name, self.api_base)
             for name in (self.model, self.base_model)
             if name
         )
-
-    def keeps_signed(self, item: ReplayedReasoningText) -> bool:
-        return item.signed and self.verifies_signatures
 
 
 def _optional_str(value: object) -> str | None:
@@ -140,25 +152,34 @@ def _marker(index: int) -> str:
     return f"[litellm-replayed-reasoning-{index}]"
 
 
-def _configured_chain(entries: object, group: str) -> Sequence[object]:
-    if not isinstance(entries, list) or not entries:
-        return ()
-    config: Final = cast("Sequence[Mapping[str, list[str]]]", entries)  # cast-ok: the router's own fallback shapes
-    return fallback_chain(config, group)[0] or ()
+def _fallback_lists(request: Mapping[str, object], settings: FallbackSettings | None) -> tuple[Sequence[object], ...]:
+    override: Final = as_str_mapping(request.get("router_settings_override")) or _NO_FIELDS
+    configured: Final = (
+        ()
+        if settings is None
+        else (settings.fallbacks, settings.context_window_fallbacks, settings.content_policy_fallbacks)
+    )
+    sources: Final = (
+        *(request.get(kind) for kind in _FALLBACK_KINDS),
+        *(override.get(kind) for kind in _FALLBACK_KINDS),
+        *configured,
+    )
+    return tuple(entries for entries in map(as_object_list, sources) if entries)
 
 
-def _fallback_groups(group: str, settings: FallbackSettings) -> tuple[str, ...]:
-    configured: Final = (settings.fallbacks, settings.context_window_fallbacks, settings.content_policy_fallbacks)
-    chains: Final = (_configured_chain(entries, group) for entries in configured)
+def _fallback_groups(group: str, fallback_lists: Sequence[Sequence[object]]) -> tuple[str, ...]:
+    chains: Final = (continuation_fallback_targets(list(entries), (group,)) for entries in fallback_lists)
     return tuple(name for name in map(fallback_target_name, chain.from_iterable(chains)) if name)
 
 
-def _closure(pending: tuple[str, ...], seen: tuple[str, ...], settings: FallbackSettings) -> tuple[str, ...]:
+def _closure(
+    pending: tuple[str, ...], seen: tuple[str, ...], fallback_lists: Sequence[Sequence[object]]
+) -> tuple[str, ...]:
     if not pending:
         return seen
     if pending[0] in seen:
-        return _closure(pending[1:], seen, settings)
-    return _closure((*pending[1:], *_fallback_groups(pending[0], settings)), (*seen, pending[0]), settings)
+        return _closure(pending[1:], seen, fallback_lists)
+    return _closure((*pending[1:], *_fallback_groups(pending[0], fallback_lists)), (*seen, pending[0]), fallback_lists)
 
 
 def _model_groups(request: Mapping[str, object], settings: FallbackSettings | None) -> tuple[str, ...]:
@@ -167,25 +188,27 @@ def _model_groups(request: Mapping[str, object], settings: FallbackSettings | No
         return ()
     if fallbacks_disabled(request):
         return (model,)
-    client_side: Final = tuple(
-        name for name in map(fallback_target_name, as_object_list(request.get("fallbacks")) or ()) if name
-    )
-    requested: Final = (model, *client_side)
-    return requested if settings is None else _closure(requested, (), settings)
+    return _closure((model,), (), _fallback_lists(request, settings))
 
 
-def _target(litellm_params: Mapping[str, object], model_info: Mapping[str, object], primary: bool) -> _Target | None:
-    model: Final = _optional_str(litellm_params.get("model"))
-    if model is None:
-        return None
-    try:
-        target_model, provider, _, api_base = litellm.get_llm_provider(
-            model=model,
-            custom_llm_provider=_optional_str(litellm_params.get("custom_llm_provider")),
-            api_base=_optional_str(litellm_params.get("api_base")),
-        )
-    except litellm.BadRequestError:
-        return None
+def _provider_and_model(model: str, provider_hint: str | None) -> tuple[str, str] | None:
+    if provider_hint is not None and provider_hint in LlmProvidersSet:
+        return provider_hint, model.removeprefix(f"{provider_hint}/")
+    prefix, separator, rest = model.partition("/")
+    return (prefix, rest) if separator and prefix in LlmProvidersSet else None
+
+
+def _unresolved(model: str, model_info: Mapping[str, object], primary: bool) -> _Target:
+    return _Target(model, "", None, None, _NO_FIELDS, model_info, primary=primary, resolved=False)
+
+
+def _target(litellm_params: Mapping[str, object], model_info: Mapping[str, object], primary: bool) -> _Target:
+    model: Final = _optional_str(litellm_params.get("model")) or ""
+    api_base: Final = _optional_str(litellm_params.get("api_base"))
+    resolved: Final = _provider_and_model(model, _optional_str(litellm_params.get("custom_llm_provider")))
+    if resolved is None:
+        return _unresolved(model, model_info, primary)
+    provider, target_model = resolved
     base_model: Final = _optional_str(litellm_params.get("base_model")) or _optional_str(model_info.get("base_model"))
     return _Target(
         model=target_model,
@@ -205,9 +228,7 @@ def _target(litellm_params: Mapping[str, object], model_info: Mapping[str, objec
     )
 
 
-def _group_targets(
-    group: str, request: Mapping[str, object], registry: DeploymentLookup | None
-) -> Iterator[_Target | None]:
+def _group_targets(group: str, request: Mapping[str, object], registry: DeploymentLookup | None) -> Iterator[_Target]:
     deployments: Final = registry.deployments(group, team_id=get_request_team_id(request)) if registry else None
     primary: Final = group == request.get("model")
     if not deployments:
@@ -225,8 +246,7 @@ def _group_targets(
 def _targets(request: Mapping[str, object], lookups: ReasoningLookups) -> tuple[_Target, ...]:
     registry: Final = lookups.deployments()
     groups: Final = _model_groups(request, lookups.settings())
-    found: Final = chain.from_iterable(_group_targets(group, request, registry) for group in groups)
-    return tuple(target for target in found if target is not None)
+    return tuple(chain.from_iterable(_group_targets(group, request, registry) for group in groups))
 
 
 def _thinking_text(block: object) -> tuple[str, bool] | None:
@@ -420,7 +440,7 @@ async def _chat_body(
         base_model=target.base_model,
     )
     if config is None:
-        return None
+        raise LookupError(f"no chat config for {target.provider}")
     return await config.request_body(
         model=target.model,
         messages=_chat_messages(messages),
@@ -432,18 +452,25 @@ async def _chat_body(
 _Body: TypeAlias = Callable[[_Target, Sequence[Mapping[str, object]], Mapping[str, object]], Awaitable[object]]
 
 
-def _scannable(target: _Target, texts: Sequence[ReplayedReasoningText]) -> frozenset[int]:
-    return frozenset(index for index, item in enumerate(texts) if not target.keeps_signed(item))
+def _scannable(target: _Target, texts: Sequence[ReplayedReasoningText], primary_verifies: bool) -> frozenset[int]:
+    skips_signed: Final = primary_verifies or target.verifies_signatures
+    return frozenset(index for index, item in enumerate(texts) if not (item.signed and skips_signed))
 
 
 async def _probe(
-    target: _Target, texts: Sequence[ReplayedReasoningText], build: Callable[[_Target], Awaitable[object]]
+    target: _Target,
+    scannable: frozenset[int],
+    build: Callable[[_Target], Awaitable[object]],
 ) -> frozenset[int]:
-    scannable: Final = _scannable(target, texts)
+    if not target.resolved:
+        return scannable
+    probing: Final = _probing.set(True)
     try:
         wire: Final = json.dumps(await build(target), default=str)
     except Exception:  # noqa: BLE001  # a transform that cannot build this shape fails the real call too, so scan everything
         return scannable
+    finally:
+        _probing.reset(probing)
     return frozenset(index for index in scannable if _marker(index) in wire)
 
 
@@ -461,16 +488,20 @@ async def _sent_texts(
     if not texts:
         return ()
     targets: Final = _targets(request, lookups)
-    probed: Final = tuple(target for target in _distinct(targets) if _scannable(target, texts))
+    primary_verifies: Final = any(target.verifies_signatures for target in targets if target.primary)
+    probed: Final = tuple(
+        (target, scannable)
+        for target in _distinct(targets)
+        if (scannable := _scannable(target, texts, primary_verifies))
+    )
     if not probed:
         return ()
     skeleton: Final = tuple(map(_skeleton_entry, _marked(entries, texts)))
-    probes: Final = [await _probe(target, texts, lambda t: body(t, skeleton, request)) for target in probed]
+    probes: Final = [
+        await _probe(target, scannable, lambda t: body(t, skeleton, request)) for target, scannable in probed
+    ]
     sent: Final = frozenset[int]().union(*probes)
-    checked: Final = any(target.verifies_signatures for target in targets if target.primary)
-    return tuple(
-        replace(item, signature_checked=item.signed and checked) for index, item in enumerate(texts) if index in sent
-    )
+    return tuple(item for index, item in enumerate(texts) if index in sent)
 
 
 async def sent_chat_reasoning(
@@ -647,13 +678,13 @@ def _write_back(
     messages: Sequence[object],
     scanned: Sequence[ReplayedReasoningText],
     responses: Sequence[str],
-    guardrail_name: str | None,
+    guardrail: "CustomGuardrail",
 ) -> None:
     for item, response in zip(scanned, responses, strict=True):
         if response == item.text:
             continue
         if (container := _located(messages, item)) is not None and not _write_text(container, item, response):
-            raise unappliable_request_rewrite(guardrail_name)
+            raise unappliable_request_rewrite(guardrail.guardrail_name)
 
 
 def _row_text(row: object) -> str:
@@ -685,6 +716,7 @@ async def _guardrailed(
     logging_obj: "LiteLLMLoggingObj | None",
     model: object,
 ) -> tuple[str, ...] | None:
+    guardrail_scope.set(REPLAYED_REASONING_SCOPE)
     assistant_turns: Final[list[AllMessageValues]] = [  # mutable-ok: guardrail inputs take a list
         ChatCompletionAssistantMessage(role="assistant", content=item.text) for item in texts
     ]
@@ -711,32 +743,35 @@ async def _guardrailed(
     )
 
 
-async def scan_replayed_reasoning(
+def _retrieve_exception(task: "asyncio.Task[tuple[str, ...] | None]") -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+@dataclass(frozen=True, slots=True)
+class ReasoningScan:
+    texts: tuple[ReplayedReasoningText, ...]
+    task: "asyncio.Task[tuple[str, ...] | None] | None"
+
+    async def write_back(self, messages: Sequence[object], guardrail: "CustomGuardrail") -> None:
+        if self.task is None:
+            return
+        rewrites: Final = await self.task
+        if rewrites is None:
+            raise unappliable_request_rewrite(guardrail.guardrail_name)
+        _write_back(messages, self.texts, rewrites, guardrail)
+
+
+def start_reasoning_scan(
     guardrail: "CustomGuardrail",
-    texts: Sequence[ReplayedReasoningText],
-    messages: Sequence[object],
+    texts: tuple[ReplayedReasoningText, ...],
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     logging_obj: "LiteLLMLoggingObj | None",
     *,
     model: object,
-) -> None:
-    rewritable: Final = tuple(item for item in texts if not item.signature_checked)
-    if rewritable:
-        rewrites: Final = await _guardrailed(guardrail, rewritable, request_data, logging_obj, model)
-        if rewrites is None:
-            raise unappliable_request_rewrite(guardrail.guardrail_name)
-        _write_back(messages, rewritable, rewrites, guardrail.guardrail_name)
-    pinned: Final = tuple(item for item in texts if item.signature_checked)
-    if not pinned:
-        return
-    logged_before: Final = guardrail_log_entries(request_data)
-    returned: Final = await _guardrailed(guardrail, pinned, request_data, logging_obj, model)
-    if returned == tuple(item.text for item in pinned):
-        return
-    clear_masked_entity_counts(guardrail_log_entries_since(request_data, logged_before, guardrail.guardrail_name))
-    guardrail.add_standard_logging_guardrail_information_to_request_data(  # pyright: ignore[reportUnknownMemberType]  # it takes the untyped request dict
-        guardrail_json_response=UNMASKED_SIGNED_THINKING_NOTE,
-        request_data=request_data,
-        guardrail_status="success",
-        tracing_detail={"guardrail_action": UNMASKED_SIGNED_THINKING_NOTE},
-    )
+) -> ReasoningScan:
+    if not texts:
+        return ReasoningScan(texts, None)
+    task: Final = asyncio.ensure_future(_guardrailed(guardrail, texts, request_data, logging_obj, model))
+    task.add_done_callback(_retrieve_exception)
+    return ReasoningScan(texts, task)

@@ -88,11 +88,10 @@ from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
     DeploymentLookup,
     FallbackSettings,
     ReasoningLookups,
-    ReplayedReasoningText,
     proxy_deployments,
     proxy_router_settings,
-    scan_replayed_reasoning,
     sent_responses_reasoning,
+    start_reasoning_scan,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     blocked_responses_stream_usage,
@@ -1767,10 +1766,14 @@ class OpenAIResponsesHandler(BaseTranslation):
             skip_tool=skip_tool,
             scan_only=scan_only,
         )
-        reasoning_texts: Final = (
+        reasoning_scan: Final = start_reasoning_scan(
+            guardrail_to_apply,
             ()
             if scan_only or isinstance(input_data, str)
-            else await sent_responses_reasoning(data, input_data, self._reasoning_lookups)
+            else await sent_responses_reasoning(data, input_data, self._reasoning_lookups),
+            data,
+            litellm_logging_obj,
+            model=data.get("model"),
         )
         history_tool_call_items: Final = (
             tuple((item_idx, item) for item_idx, item in enumerate(input_data) if _is_tool_call_input_item(item))
@@ -1786,9 +1789,7 @@ class OpenAIResponsesHandler(BaseTranslation):
         if history_tool_calls:
             extracted.inputs["tool_calls"] = copy.deepcopy(history_tool_calls)
         if not extracted.inputs.get("texts") and not extracted.inputs.get("tool_calls"):
-            await self._scan_replayed_reasoning(
-                data, input_data, reasoning_texts, guardrail_to_apply, litellm_logging_obj
-            )
+            await reasoning_scan.write_back(as_object_list(data.get("input")) or (), guardrail_to_apply)
             return data
         if scoped_structured_messages:
             extracted.inputs["structured_messages"] = scoped_structured_messages
@@ -1830,28 +1831,9 @@ class OpenAIResponsesHandler(BaseTranslation):
                 guardrail_to_apply.guardrail_name,
                 strict=effective_scan_tool_calls_as_text_for_guardrail(guardrail_to_apply),
             )
-        await self._scan_replayed_reasoning(data, input_data, reasoning_texts, guardrail_to_apply, litellm_logging_obj)
+        await reasoning_scan.write_back(as_object_list(data.get("input")) or (), guardrail_to_apply)
         verbose_proxy_logger.debug("OpenAI Responses API: Processed input messages: %s", data.get("input"))
         return data
-
-    @staticmethod
-    async def _scan_replayed_reasoning(
-        data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
-        input_data: "str | ResponseInputParam",
-        reasoning_texts: tuple[ReplayedReasoningText, ...],
-        guardrail_to_apply: "CustomGuardrail",
-        litellm_logging_obj: "LiteLLMLoggingObj | None",
-    ) -> None:
-        if isinstance(input_data, str):
-            return
-        await scan_replayed_reasoning(
-            guardrail_to_apply,
-            reasoning_texts,
-            as_object_list(data.get("input")) or (),
-            data,
-            litellm_logging_obj,
-            model=data.get("model"),
-        )
 
     async def _apply_guardrailed_texts(
         self,

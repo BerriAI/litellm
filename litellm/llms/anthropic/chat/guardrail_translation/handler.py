@@ -75,8 +75,8 @@ from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
     ReasoningLookups,
     proxy_deployments,
     proxy_router_settings,
-    scan_replayed_reasoning,
     sent_messages_thinking,
+    start_reasoning_scan,
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     anthropic_inline_tool_definitions,
@@ -1324,6 +1324,13 @@ class AnthropicMessagesHandler(BaseTranslation):
                 self._reasoning_lookups,
             )
         )
+        reasoning_scan: Final = start_reasoning_scan(
+            guardrail_to_apply,
+            reasoning_texts,
+            request_data or cast("dict[str, object]", data),  # cast-ok: the request dict arrives untyped
+            litellm_logging_obj,
+            model=model,
+        )
         texts_to_check: Final = [item.text for item in scanned]
         images_to_check: Final = [image for one_message in extracted for image in one_message.images]
         scanned_tool_calls: Final = tuple(item for one_message in extracted for item in one_message.tool_calls)
@@ -1414,14 +1421,7 @@ class AnthropicMessagesHandler(BaseTranslation):
                     scanned_system_blocks=scanned_system_blocks,
                 )
 
-        await scan_replayed_reasoning(
-            guardrail_to_apply,
-            reasoning_texts,
-            as_object_list(request_fields.get("messages")) or (),
-            request_data or cast("dict[str, object]", data),  # cast-ok: the request dict arrives untyped
-            litellm_logging_obj,
-            model=model,
-        )
+        await reasoning_scan.write_back(as_object_list(request_fields.get("messages")) or (), guardrail_to_apply)
         verbose_proxy_logger.debug("Anthropic Messages: Processed input messages: %s", messages)
 
         return data
