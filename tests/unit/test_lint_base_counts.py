@@ -452,3 +452,59 @@ def test_head_sha_is_the_checked_out_commit() -> None:
 
 def test_default_cache_dir_is_shared_by_every_worktree() -> None:
     assert counts.default_cache_dir(_git_over(_FEATURE_OFF_MAIN)) == Path("/repo/.git") / counts.CACHE_DIR_NAME
+
+
+def test_newest_measurable_base_never_walks_ancestors_when_the_base_measures(tmp_path: Path) -> None:
+    assert counts.newest_measurable_base(
+        _CHECKER,
+        "base",
+        lambda point: {"OA001": 3},
+        ancestors=_never("a measurable base must not deepen the clone or walk history"),
+        cache_dir=tmp_path,
+        fetch=_no_fetch,
+    ) == counts.MeasuredBase("base", {"OA001": 3})
+
+
+def test_newest_measurable_base_takes_the_first_ancestor_that_measures(tmp_path: Path) -> None:
+    tried: Final[list[str]] = []
+    measurable: Final = {"older": {"OA001": 2}, "oldest": {"OA001": 1}}
+
+    def compute(point: str) -> counts.Counts | None:
+        tried.append(point)
+        return measurable.get(point)
+
+    assert counts.newest_measurable_base(
+        _CHECKER,
+        "base",
+        compute,
+        ancestors=lambda point: ("newer-broken", "older", "oldest"),
+        cache_dir=tmp_path,
+        fetch=_no_fetch,
+    ) == counts.MeasuredBase("older", {"OA001": 2})
+    assert tried == ["base", "newer-broken", "older"]
+
+
+def test_newest_measurable_base_uses_an_ancestors_published_counts_without_computing(tmp_path: Path) -> None:
+    published: Final = {"older": {"OA001": 5}}
+    assert counts.newest_measurable_base(
+        _CHECKER,
+        "base",
+        lambda point: None if point == "base" else _never("published counts must skip the local pass")(point),
+        ancestors=lambda point: ("older",),
+        cache_dir=tmp_path,
+        fetch=lambda checker, point: published.get(point),
+    ) == counts.MeasuredBase("older", {"OA001": 5})
+
+
+def test_newest_measurable_base_is_none_when_nothing_measures(tmp_path: Path) -> None:
+    assert (
+        counts.newest_measurable_base(
+            _CHECKER,
+            "base",
+            lambda point: None,
+            ancestors=lambda point: ("a", "b"),
+            cache_dir=tmp_path,
+            fetch=_no_fetch,
+        )
+        is None
+    )

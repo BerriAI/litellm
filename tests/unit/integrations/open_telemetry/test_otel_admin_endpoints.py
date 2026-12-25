@@ -6,7 +6,6 @@ from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
 
-import httpx
 import pytest
 from fastapi import Request
 
@@ -15,6 +14,7 @@ from litellm.proxy._types import (
     ManagementEndpointLoggingPayload,
     UserAPIKeyAuth,
 )
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 
 from ._helpers import (
     HttpStatusException,
@@ -447,7 +447,7 @@ def test_span_wrapper_omits_request_body_on_failure(
     ("raised", "status_code"),
     [
         (RuntimeError("router settings lookup failed"), 500),
-        (httpx.ConnectError("All connection attempts failed"), 503),
+        (DBLookupDeadlineExceeded("user", 5.0), 503),
         (make_fastapi_http_exception(400, "Invalid scope parameter"), 400),
     ],
 )

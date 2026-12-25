@@ -1,5 +1,6 @@
 import json
 import os
+import shlex
 import signal
 import sys
 from collections.abc import Generator
@@ -84,7 +85,9 @@ def unset_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DATABASE_URL")
 
 
-FAKE_PRISMA_CLI = """#!{python}
+FAKE_PRISMA_CLI = """#!/bin/sh
+'''exec' {python} "$0" "$@"
+' '''
 import json
 import os
 import pathlib
@@ -96,6 +99,9 @@ calls_file = pathlib.Path(os.environ["FAKE_PRISMA_CALLS"])
 earlier_calls = calls_file.read_text().splitlines() if calls_file.exists() else []
 with calls_file.open("a") as log:
     print(json.dumps(sys.argv[1:]), file=log)
+fail_match = os.environ.get("FAKE_PRISMA_FAIL_MATCH")
+if fail_match and fail_match in " ".join(sys.argv[1:]):
+    sys.exit(1)
 if not earlier_calls and os.environ.get("FAKE_PRISMA_HANG_FIRST"):
     grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
     pathlib.Path(os.environ["FAKE_PRISMA_GRANDCHILD_PIDFILE"]).write_text(str(grandchild.pid))
@@ -131,7 +137,7 @@ def fake_prisma_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generato
     bin_dir = tmp_path / "fakebin"
     bin_dir.mkdir()
     script = bin_dir / "prisma"
-    script.write_text(FAKE_PRISMA_CLI.format(python=sys.executable))
+    script.write_text(FAKE_PRISMA_CLI.format(python=shlex.quote(sys.executable).replace("\\", "'\\\\'")))
     script.chmod(0o755)
     cli = FakePrismaCli(
         calls_file=tmp_path / "calls.jsonl",
@@ -142,6 +148,7 @@ def fake_prisma_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generato
     monkeypatch.setenv("FAKE_PRISMA_GRANDCHILD_PIDFILE", str(cli.grandchild_pidfile))
     monkeypatch.setenv("LITELLM_PRISMA_COMMAND_TIMEOUT", "1")
     monkeypatch.delenv("FAKE_PRISMA_HANG_FIRST", raising=False)
+    monkeypatch.delenv("FAKE_PRISMA_FAIL_MATCH", raising=False)
     yield cli
     if cli.grandchild_pidfile.exists():
         try:

@@ -1,24 +1,39 @@
 import asyncio
 import base64
+import contextlib
 import json
+import logging
 from collections.abc import Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
+from types import MappingProxyType
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from typing_extensions import ReadOnly, TypedDict
-from websockets.exceptions import ConnectionClosed
+from pydantic import TypeAdapter
+from starlette.websockets import WebSocketDisconnect
+from typing_extensions import NotRequired, ReadOnly, TypedDict
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
 from websockets.frames import Close
 
 import litellm
+from litellm._logging import verbose_logger
+from litellm.caching.caching import DualCache
+from litellm.cost.realtime.calculator import RealtimeAPITokenUsageProcessor
 from litellm.constants import (
     BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
+    REALTIME_GUARDRAIL_EVENT_ID_PREFIX,
     REALTIME_LAZY_SETUP_DEADLINE_SECONDS,
     REALTIME_METERED_USAGE_KEY,
+    REALTIME_SESSION_ENDED_ABNORMALLY_KEY,
     REALTIME_SESSION_FAILURE_LOGGED_KEY,
+    REALTIME_SESSION_REFUSAL_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
     REALTIME_SESSION_SUCCESS_LOGGED_KEY,
+    REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
 )
+from litellm.exceptions import RateLimitError, ServiceUnavailableError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.realtime_streaming import (
     RealTimeStreaming,
@@ -26,16 +41,27 @@ from litellm.litellm_core_utils.realtime_streaming import (
     client_sent_openai_beta_realtime_header,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.realtime_turn_limits import TURN_LIMIT_CHECK_FAILED_MESSAGE
+from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
-from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig
+from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
+from litellm.llms.elevenlabs.common_utils import ElevenLabsException
+from litellm.llms.elevenlabs.realtime.dialogue import ElevenLabsDialogueConfig
+from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
+from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
 from litellm.llms.xai.realtime.usage_meter import XAIRealtimeUsageMeter
 
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.hooks.parallel_request_limiter import PROXY_MaxParallelRequestsHandler
+from litellm.proxy.hooks.parallel_request_limiter_v3 import TagRateLimit
+from litellm.proxy.utils import InternalUsageCache, hash_token
+from litellm.redis.stores.rate_limits import RateLimitScope
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.xai import RealtimeMeteredUsage
 from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
-from litellm.types.utils import GenericGuardrailAPIInputs
+from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs, Usage
+from tests._support.rust_parallel_request_limiter import PROXY_MaxParallelRequestsHandler_v3
 
 
 def _mock_logging() -> MagicMock:
@@ -185,6 +211,27 @@ async def test_backend_to_client_send_text_receives_str_not_bytes():
     assert client_ws.send_text.called
     sent = client_ws.send_text.call_args_list[0].args[0]
     assert isinstance(sent, str)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider_config", "logged_as_error"),
+    [(None, True), (ElevenLabsDialogueConfig(), False)],
+    ids=["provider_without_normal_session_close", "elevenlabs_dialogue"],
+)
+async def test_normal_provider_websocket_close_is_logged_as_an_error_only_for_providers_that_never_close_normally(
+    caplog: pytest.LogCaptureFixture, provider_config: BaseRealtimeConfig | None, logged_as_error: bool
+):
+    client_ws = MagicMock()
+    client_ws.send_text = AsyncMock()
+    backend_ws = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=ConnectionClosedOK(Close(1000, ""), None))
+    streaming = RealTimeStreaming(client_ws, backend_ws, _mock_logging(), provider_config=provider_config)
+
+    with caplog.at_level(logging.ERROR, logger=verbose_logger.name):
+        await streaming.backend_to_client_send_messages()
+
+    assert bool([record for record in caplog.records if record.levelno >= logging.ERROR]) is logged_as_error
 
 
 @pytest.mark.asyncio
@@ -1089,6 +1136,7 @@ async def test_a_non_string_transcript_fails_the_session_when_a_transcript_guard
     monkeypatch.setattr(litellm, "callbacks", [_transcription_guardrail()])
     client_ws: Final = MagicMock()
     client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
     transcript_event: Final = json.dumps(
         {"type": "conversation.item.input_audio_transcription.completed", "transcript": transcript, "item_id": "i"}
     )
@@ -1106,8 +1154,121 @@ async def test_a_non_string_transcript_fails_the_session_when_a_transcript_guard
 
     assert close.code == 1011
     sent_types: Final = [json.loads(call.args[0])["type"] for call in client_ws.send_text.call_args_list]
-    assert sent_types == ["conversation.item.input_audio_transcription.completed"]
+    assert sent_types == ["conversation.item.input_audio_transcription.completed", "error"]
+    assert client_ws.close.await_args.kwargs["code"] == 1011
     backend_ws.send.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_provider_that_cannot_serve_the_session_as_asked_ends_it_with_its_reason_and_close_1008() -> None:
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
+    client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(
+        side_effect=RealtimeTranscriptionProtocolError("The provider kept answering on its own")
+    )
+    backend_ws.send = AsyncMock()
+    backend_ws.close = AsyncMock()
+    logging_obj: Final = _mock_logging()
+    logging_obj.model_call_details = {}
+
+    await asyncio.wait_for(RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert sent == [
+        {
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": "The provider kept answering on its own"},
+        }
+    ]
+    assert client_ws.close.await_args.kwargs["code"] == 1008
+
+
+def _blocking_transcription_guardrail() -> CustomGuardrail:
+    class _BlockingTranscriptionGuardrail(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            if any("zebrafruit" in text for text in inputs.get("texts", [])):
+                raise ValueError("Content blocked")
+            return inputs
+
+    return _BlockingTranscriptionGuardrail(
+        guardrail_name="test_blocking_transcription_guard",
+        event_hook=GuardrailEventHooks.realtime_input_transcription,
+        default_on=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_spoken_turn_still_reaches_the_client_and_the_log_when_the_provider_refuses_its_cancel(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_blocking_transcription_guardrail()])
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
+    client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
+    events: Final = (
+        {"type": "session.created", "session": {"id": "sess_1"}},
+        {"type": "conversation.item.input_audio_transcription.completed", "transcript": "zebrafruit", "item_id": "i"},
+    )
+
+    async def refuse_the_cancel(message: str) -> None:
+        if json.loads(message)["type"] == "response.cancel":
+            raise RealtimeTranscriptionProtocolError("The provider is not taking more input")
+
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps(event).encode() for event in events])
+    backend_ws.send = AsyncMock(side_effect=refuse_the_cancel)
+    backend_ws.close = AsyncMock()
+    logging_obj: Final = _mock_logging()
+    logging_obj.model_call_details = {}
+    logging_obj.dispatch_success_handlers = AsyncMock()
+
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        await asyncio.wait_for(RealTimeStreaming(client_ws, backend_ws, logging_obj).bidirectional_forward(), timeout=5)
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == [
+        "guardrail_violation",
+        "invalid_request_error",
+    ]
+    assert client_ws.close.await_args.kwargs["code"] == 1008
+    assert "[realtime guardrail] BLOCKED transcript (violation 1): 'zebrafruit'" in caplog.messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listens_only", "sent_into_the_call"), [(True, []), (False, ["session.update", "response.create"])]
+)
+async def test_a_session_that_only_listens_to_a_call_sends_nothing_into_it_when_a_transcript_guardrail_applies(
+    listens_only: bool, sent_into_the_call: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_transcription_guardrail()])
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    events: Final = (
+        {"type": "session.created", "session": {"id": "sess_1"}},
+        {"type": "conversation.item.input_audio_transcription.completed", "transcript": "hello", "item_id": "i"},
+    )
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(
+        side_effect=[*(json.dumps(event).encode() for event in events), ConnectionClosed(None, None)]
+    )
+    backend_ws.send = AsyncMock()
+    logging_obj: Final = _mock_logging()
+    logging_obj.model_call_details = {}
+    logging_obj.dispatch_success_handlers = AsyncMock()
+
+    await RealTimeStreaming(
+        client_ws, backend_ws, logging_obj, listens_only=listens_only
+    ).backend_to_client_send_messages()
+
+    assert [json.loads(call.args[0])["type"] for call in backend_ws.send.call_args_list] == sent_into_the_call
 
 
 def _native_lifecycle_transcription_guardrail() -> CustomGuardrail:
@@ -2095,7 +2256,11 @@ async def test_the_next_clean_turn_is_answered_after_a_blocked_item_with_no_resp
     monkeypatch.setattr(
         litellm,
         "callbacks",
-        [SecretBlockingGuardrail(guardrail_name="no-secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+        [
+            SecretBlockingGuardrail(
+                guardrail_name="no-secrets", event_hook=GuardrailEventHooks.pre_call, default_on=True
+            )
+        ],
     )
     client_ws: Final = MagicMock()
     client_ws.send_text = AsyncMock()
@@ -2603,6 +2768,7 @@ async def test_provider_path_suppresses_duplicate_session_created_after_syntheti
     backend_ws.send = AsyncMock()
 
     provider_config = MagicMock()
+    provider_config.unbilled_response_on_session_close.return_value = None
     provider_config.transform_realtime_response = MagicMock(
         return_value={
             "response": [
@@ -2655,6 +2821,7 @@ async def test_duplicate_session_created_still_triggers_guardrail_turn_detection
     backend_ws.send = AsyncMock()
 
     provider_config = MagicMock()
+    provider_config.unbilled_response_on_session_close.return_value = None
     provider_config.transform_realtime_response = MagicMock(
         return_value={
             "response": [
@@ -3058,7 +3225,9 @@ async def test_default_mode_merges_every_session_update_sent_before_the_first_co
     instructions_update = json.dumps({"type": "session.update", "session": {"instructions": "Be brief."}})
     modalities_update = json.dumps({"type": "session.update", "session": {"modalities": ["text"]}})
     streaming, backend_ws = _gemini_default_mode_streaming(
-        monkeypatch, [instructions_update, modalities_update, _TEXT_ITEM_CREATE, _RESPONSE_CREATE], model="gemini-live-2.5-flash"
+        monkeypatch,
+        [instructions_update, modalities_update, _TEXT_ITEM_CREATE, _RESPONSE_CREATE],
+        model="gemini-live-2.5-flash",
     )
 
     await streaming.client_ack_messages()
@@ -3123,6 +3292,87 @@ async def test_default_mode_acknowledges_each_held_session_update_before_any_bac
     backend_ws.send.assert_not_awaited()
 
 
+def _input_rate_update(rate: int, **session_fields: object) -> str:
+    return json.dumps(
+        {
+            "type": "session.update",
+            "session": {**session_fields, "audio": {"input": {"format": {"type": "audio/pcm", "rate": rate}}}},
+        }
+    )
+
+
+_AUDIO_APPEND: Final = json.dumps(
+    {"type": "input_audio_buffer.append", "audio": base64.b64encode(b"\x00" * 320).decode()}
+)
+
+
+_AUDIO_COMMIT: Final = json.dumps({"type": "input_audio_buffer.commit"})
+
+
+def _audio_mime_types_sent_to_backend(backend_ws: MagicMock) -> list[str]:
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    return [
+        frame["realtimeInput"]["audio"]["mimeType"] for frame in frames if "audio" in frame.get("realtimeInput", {})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_default_mode_applies_an_input_rate_declared_after_the_setup_but_before_the_first_audio(monkeypatch):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _input_rate_update(16000),
+            _TEXT_ITEM_CREATE,
+            _RESPONSE_CREATE,
+            _input_rate_update(8000),
+            _AUDIO_APPEND,
+            _AUDIO_COMMIT,
+        ],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    assert [event["type"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=8000"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_rate", [8000, 16000])
+async def test_default_mode_keeps_the_input_rate_once_audio_was_sent(monkeypatch, late_rate):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_input_rate_update(16000), _AUDIO_APPEND, _AUDIO_COMMIT, _input_rate_update(late_rate), _AUDIO_APPEND],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    assert [event["type"] for event in _events_sent_to_client(streaming) if event["type"] == "error"] == []
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=16000", "audio/pcm;rate=16000"]
+
+
+@pytest.mark.asyncio
+async def test_default_mode_keeps_the_input_rate_when_a_late_session_update_is_rejected(monkeypatch):
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [
+            _input_rate_update(16000),
+            _AUDIO_APPEND,
+            _AUDIO_COMMIT,
+            _input_rate_update(8000, instructions="Be brief."),
+            _AUDIO_APPEND,
+        ],
+        model="gemini-live-2.5-flash",
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [event["error"]["code"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert errors == ["session_update_not_applied"]
+    assert _audio_mime_types_sent_to_backend(backend_ws) == ["audio/pcm;rate=16000", "audio/pcm;rate=16000"]
+
+
 _LATE_INSTRUCTIONS_UPDATE = json.dumps(
     {"type": "session.update", "event_id": "evt_late", "session": {"instructions": "Be brief."}}
 )
@@ -3161,9 +3411,7 @@ async def test_default_mode_drops_a_late_session_update_quietly_under_drop_param
     ],
 )
 async def test_default_mode_rejects_an_output_modality_the_model_cannot_produce(monkeypatch, model, requested_output):
-    update: Final = json.dumps(
-        {"type": "session.update", "session": {**requested_output, "instructions": "Be brief."}}
-    )
+    update: Final = json.dumps({"type": "session.update", "session": {**requested_output, "instructions": "Be brief."}})
     streaming, backend_ws = _gemini_default_mode_streaming(monkeypatch, [update, _TEXT_ITEM_CREATE], model=model)
 
     await streaming.client_ack_messages()
@@ -3238,7 +3486,9 @@ async def test_default_mode_folds_transcription_guardrail_vad_disable_into_the_m
         {"type": "session.update", "session": {"turn_detection": {"type": "server_vad", "silence_duration_ms": 900}}}
     )
     streaming, backend_ws = _gemini_default_mode_streaming(
-        monkeypatch, [instructions_update, vad_update, _TEXT_ITEM_CREATE, _RESPONSE_CREATE], model="gemini-live-2.5-flash"
+        monkeypatch,
+        [instructions_update, vad_update, _TEXT_ITEM_CREATE, _RESPONSE_CREATE],
+        model="gemini-live-2.5-flash",
     )
 
     await streaming.client_ack_messages()
@@ -3337,7 +3587,9 @@ async def test_default_mode_sends_the_held_setup_when_no_content_arrives_before_
     backend_ws: Final = MagicMock()
     backend_ws.send = AsyncMock(side_effect=lambda frame: setup_sent.set())
     streaming: Final = RealTimeStreaming(
-        _client_ws_receiving(instructions_update_then_the_deadline_passes, late_update_once_the_setup_is_out, disconnect),
+        _client_ws_receiving(
+            instructions_update_then_the_deadline_passes, late_update_once_the_setup_is_out, disconnect
+        ),
         backend_ws,
         MagicMock(),
         provider_config=GeminiRealtimeConfig(),
@@ -3357,6 +3609,63 @@ async def test_default_mode_sends_the_held_setup_when_no_content_arrives_before_
     ]
 
 
+_TRANSLATE_SESSION_UPDATE: Final = json.dumps(
+    {
+        "type": "session.update",
+        "session": {"modalities": ["audio"], "translation_config": {"target_language_code": "ko"}},
+    }
+)
+
+
+def _sent_text_turn_refusal_then_closed_with(streaming: RealTimeStreaming, backend_ws: MagicMock) -> tuple[bool, list]:
+    errors: Final = [event["error"] for event in _events_sent_to_client(streaming) if event["type"] == "error"]
+    assert [error["type"] for error in errors] == ["invalid_request_error"]
+    assert "audio input only" in errors[0]["message"]
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    close_codes: Final = [call.kwargs.get("code") for call in streaming.websocket.close.await_args_list]
+    return any("realtimeInput" in frame for frame in frames), close_codes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer_setup", (False, True), ids=["default_mode", "deferred_setup"])
+async def test_a_text_turn_held_until_the_setup_on_a_live_translate_model_gets_the_refusal_and_the_session_goes_on(
+    monkeypatch: pytest.MonkeyPatch, defer_setup: bool
+) -> None:
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_TRANSLATE_SESSION_UPDATE, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _AUDIO_APPEND],
+        model="gemini-4-live-translate",
+        defer_setup=defer_setup,
+    )
+    streaming.websocket.close = AsyncMock()
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps({"setupComplete": {}}).encode(), ConnectionClosed(None, None)])
+
+    await asyncio.wait_for(streaming.client_ack_messages(), timeout=5)
+    await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    assert _sent_text_turn_refusal_then_closed_with(streaming, backend_ws) == (True, [])
+
+
+@pytest.mark.asyncio
+async def test_a_text_turn_buffered_behind_audio_until_a_deferred_setup_completes_is_refused_and_audio_goes_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    streaming, backend_ws = _gemini_default_mode_streaming(
+        monkeypatch,
+        [_TRANSLATE_SESSION_UPDATE, _AUDIO_APPEND, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _AUDIO_APPEND],
+        model="gemini-4-live-translate",
+        defer_setup=True,
+    )
+    streaming.websocket.close = AsyncMock()
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps({"setupComplete": {}}).encode(), ConnectionClosed(None, None)])
+
+    await asyncio.wait_for(streaming.client_ack_messages(), timeout=5)
+    await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    assert _sent_text_turn_refusal_then_closed_with(streaming, backend_ws) == (True, [])
+    assert sum("realtimeInput" in json.loads(call.args[0]) for call in backend_ws.send.await_args_list) == 2
+
+
 @pytest.mark.asyncio
 async def test_default_mode_refuses_held_session_updates_past_the_size_cap(monkeypatch):
     def instructions_update(text: str) -> str:
@@ -3365,7 +3674,12 @@ async def test_default_mode_refuses_held_session_updates_past_the_size_cap(monke
     half_the_cap: Final = RealTimeStreaming._MAX_BUFFERED_BYTES // 2
     streaming, backend_ws = _gemini_default_mode_streaming(
         monkeypatch,
-        [instructions_update("a" * half_the_cap), instructions_update("b" * half_the_cap), _TEXT_ITEM_CREATE, _RESPONSE_CREATE],
+        [
+            instructions_update("a" * half_the_cap),
+            instructions_update("b" * half_the_cap),
+            _TEXT_ITEM_CREATE,
+            _RESPONSE_CREATE,
+        ],
         model="gemini-live-2.5-flash",
     )
 
@@ -3468,7 +3782,9 @@ async def test_default_mode_acknowledges_an_unchanged_session_update_after_conte
         {"type": "session.update", "session": {"modalities": ["text"], "instructions": "Be brief."}}
     )
     streaming, backend_ws = _gemini_default_mode_streaming(
-        monkeypatch, [session_update, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, session_update], model="gemini-live-2.5-flash"
+        monkeypatch,
+        [session_update, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, session_update],
+        model="gemini-live-2.5-flash",
     )
 
     await streaming.client_ack_messages()
@@ -3682,6 +3998,29 @@ async def test_deferred_setup_sends_the_held_session_update_when_more_audio_arri
 
 
 @pytest.mark.asyncio
+async def test_deferred_transcription_update_configures_backend_after_early_audio():
+    client_ws: Final = MagicMock()
+    audio: Final = json.dumps({"type": "input_audio_buffer.append", "audio": "AAAA"})
+    update: Final = json.dumps({"type": "transcription_session.update", "session": {"type": "transcription"}})
+    client_ws.receive_text = AsyncMock(side_effect=[audio, update, ConnectionClosed(None, None)])
+    backend_ws: Final = MagicMock(spec=RealtimeBackend)
+    backend_ws.send = AsyncMock()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=ElevenLabsRealtimeConfig(),
+        model="scribe_v2_realtime",
+    )
+
+    await streaming.client_ack_messages()
+
+    sent: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert len(sent) == 1
+    assert sent[0]["kind"] == "configure"
+
+
+@pytest.mark.asyncio
 async def test_deferred_setup_flush_buffers_audio_received_during_flush():
     import asyncio
 
@@ -3863,6 +4202,7 @@ async def test_deferred_setup_caps_non_audio_buffered_bytes(monkeypatch):
 
     client_ws = MagicMock()
     client_ws.receive_text = AsyncMock(side_effect=[audio_msg, big_non_audio, ConnectionClosed(None, None)])
+    client_ws.send_text = AsyncMock()
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
     logging_obj: Final = _mock_logging()
@@ -3893,6 +4233,34 @@ def _ga_client_ws():
     ws.scope = {"headers": []}
     ws.send_text = AsyncMock()
     return ws
+
+
+@pytest.mark.asyncio
+async def test_guardrail_events_from_a_litellm_proxy_in_front_reach_the_provider_unchanged():
+    outer_gate: Final = {
+        "type": "session.update",
+        "event_id": f"{REALTIME_GUARDRAIL_EVENT_ID_PREFIX}outer",
+        "session": {
+            "type": "realtime",
+            "audio": {"input": {"turn_detection": {"type": "server_vad", "create_response": False}}},
+        },
+    }
+    client_ws: Final = MagicMock()
+    client_ws.receive_text = AsyncMock(
+        side_effect=[json.dumps(outer_gate), _RESPONSE_CREATE, ConnectionClosed(None, None)]
+    )
+    client_ws.send_text = AsyncMock()
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    streaming: Final = RealTimeStreaming(client_ws, backend_ws, _mock_logging())
+
+    await streaming.client_ack_messages()
+
+    assert _events_sent_to_client(streaming) == []
+    assert [json.loads(call.args[0]) for call in backend_ws.send.await_args_list] == [
+        outer_gate,
+        {"type": "response.create"},
+    ]
 
 
 def _streaming_with(client_ws):
@@ -4113,6 +4481,56 @@ async def test_translation_disconnect_bills_sent_input_audio(
             "usage": {"type": "duration", "input_seconds": 2.0, "output_seconds": output_bytes / 48000},
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("closed_event_at", "billed_seconds"),
+    [(None, 30.0), (12.0, 12.0)],
+    ids=["until-the-sideband-ends", "until-the-provider-closes-the-session"],
+)
+def test_translation_call_the_proxy_listens_to_bills_the_time_it_ran(
+    closed_event_at: float | None, billed_seconds: float
+) -> None:
+    clock: Final = _SteppedClock(1000.0)
+    streaming: Final = RealTimeStreaming(
+        websocket=_ga_client_ws(),
+        backend_ws=MagicMock(),
+        logging_obj=_mock_logging(),
+        model="gpt-realtime-translate",
+        translation_session=True,
+        listens_only=True,
+        clock=clock,
+    )
+    if closed_event_at is not None:
+        clock.now = 1000.0 + closed_event_at
+        streaming._capture_translation_output_audio({"type": "session.closed"})
+    clock.now = 1030.0
+    streaming._finalize_translation_usage()
+    clock.now = 1090.0
+    streaming._finalize_translation_usage()
+
+    assert streaming.messages == [
+        {
+            "type": "session.closed",
+            "usage": {"type": "duration", "input_seconds": billed_seconds, "output_seconds": 0.0},
+        }
+    ]
+
+
+def test_translation_session_the_proxy_relays_is_not_billed_by_the_clock() -> None:
+    clock: Final = _SteppedClock(1000.0)
+    streaming: Final = RealTimeStreaming(
+        websocket=_ga_client_ws(),
+        backend_ws=MagicMock(),
+        logging_obj=_mock_logging(),
+        model="gpt-realtime-translate",
+        translation_session=True,
+        clock=clock,
+    )
+    clock.now = 1030.0
+    streaming._finalize_translation_usage()
+
+    assert streaming.messages == []
 
 
 @pytest.mark.asyncio
@@ -4742,6 +5160,7 @@ async def test_session_close_flushes_unbilled_transcription_usage():
     provider_config: Final = MagicMock()
     provider_config.transform_realtime_response = MagicMock(return_value=transcript_frame)
     provider_config.unbilled_usage_on_session_close = MagicMock(return_value=usage)
+    provider_config.unbilled_response_on_session_close = MagicMock(return_value=None)
     provider_config.session_refusal = MagicMock(return_value=None)
 
     streaming: Final = RealTimeStreaming(
@@ -4779,6 +5198,53 @@ async def test_session_close_flushes_unbilled_transcription_usage():
 
 
 @pytest.mark.asyncio
+async def test_session_closed_after_gemini_barge_in_still_bills_the_interrupted_response():
+    from typing import Final
+
+    from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
+
+    audio_turn: Final = {
+        "serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "QUJD"}}]}}
+    }
+    interrupted_with_usage: Final = {
+        "serverContent": {"interrupted": True},
+        "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
+    }
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock()
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(
+        side_effect=[json.dumps(audio_turn), json.dumps(interrupted_with_usage), ConnectionClosed(None, None)]
+    )
+    logging_obj: Final = _mock_logging()
+    logging_obj.async_success_handler = AsyncMock()
+    logging_obj.success_handler = MagicMock()
+    logging_obj.dispatch_success_handlers = AsyncMock()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        logging_obj,
+        provider_config=GeminiRealtimeConfig(),
+        model="gemini-2.5-flash-native-audio",
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    forwarded: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    created_id: Final = next(event["response"]["id"] for event in forwarded if event["type"] == "response.created")
+    assert [event["type"] for event in forwarded if event["type"] == "response.done"] == [], forwarded
+    logging_obj.dispatch_success_handlers.assert_called_once()
+    logged_messages: Final = logging_obj.dispatch_success_handlers.call_args.args[0]
+    logged_done: Final = [
+        message for message in logged_messages if isinstance(message, dict) and message.get("type") == "response.done"
+    ]
+    assert [
+        (done["response"]["id"], done["response"]["status"], done["response"]["usage"]["total_tokens"])
+        for done in logged_done
+    ] == [(created_id, "cancelled", 42)], logged_done
+
+
+@pytest.mark.asyncio
 async def test_session_close_flush_noop_without_unbilled_usage():
     """Everything already billed mid-stream: the session-close flush must not append
     a duplicate transcription event."""
@@ -4795,6 +5261,7 @@ async def test_session_close_flush_noop_without_unbilled_usage():
 
     provider_config: Final = MagicMock()
     provider_config.unbilled_usage_on_session_close = MagicMock(return_value=None)
+    provider_config.unbilled_response_on_session_close = MagicMock(return_value=None)
 
     streaming: Final = RealTimeStreaming(
         client_ws,
@@ -4877,7 +5344,7 @@ def _backend_ws_closing_with(*frames: bytes | Exception) -> MagicMock:
 
 
 def _relay_session(
-    client_ws: MagicMock, backend_ws: MagicMock, provider_config: BaseRealtimeConfig | None = None
+    client_ws: MagicMock, backend_ws: RealtimeBackend, provider_config: BaseRealtimeConfig | None = None
 ) -> _RelaySession:
     logging: Final = _RecordingLogging()
     worker: Final = _InlineLoggingWorker()
@@ -4968,6 +5435,151 @@ async def test_upstream_refusal_before_any_frame_logs_a_failure_not_a_success():
     assert session.logging.logged_sessions == ()
 
 
+_REJECTED_KEY_ERROR: Final = json.dumps(
+    {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "code": "invalid_api_key",
+            "message": "Incorrect API key provided: sk-proj-****0000.",
+        },
+    }
+).encode()
+_SESSION_CREATED: Final = json.dumps({"type": "session.created", "session": {"id": "sess_held_open"}}).encode()
+
+
+def _backend_ws_sending_then_held_open(*frames: bytes) -> MagicMock:
+    remaining: Final = iter(frames)
+
+    async def recv(decode: bool = True) -> bytes:
+        frame: Final = next(remaining, None)
+        return frame if frame is not None else (await _wait_forever()).encode()
+
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = recv
+    return backend_ws
+
+
+def _client_ws_leaving_once_it_gets(event_type: str) -> MagicMock:
+    got_event: Final = asyncio.Event()
+
+    def deliver(text: str) -> None:
+        if json.loads(text).get("type") == event_type:
+            got_event.set()
+
+    async def leave() -> str:
+        await got_event.wait()
+        raise ConnectionClosed(None, None)
+
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.send_text = AsyncMock(side_effect=deliver)
+    client_ws.receive_text = AsyncMock(side_effect=leave)
+    return client_ws
+
+
+def _client_ws_already_gone() -> MagicMock:
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.send_text = AsyncMock(side_effect=RuntimeError('Cannot call "send" once a close message has been sent.'))
+    return client_ws
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_ws", "backend_ws"),
+    (
+        pytest.param(
+            _client_ws_that_never_sends,
+            lambda: _backend_ws_closing_with(
+                _REJECTED_KEY_ERROR, ConnectionClosed(Close(3000, "invalid_request_error.invalid_api_key"), None)
+            ),
+            id="provider-closes-first",
+        ),
+        pytest.param(
+            lambda: _client_ws_leaving_once_it_gets("error"),
+            lambda: _backend_ws_sending_then_held_open(_REJECTED_KEY_ERROR),
+            id="client-leaves-before-the-provider-closes",
+        ),
+        pytest.param(
+            _client_ws_already_gone,
+            lambda: _backend_ws_sending_then_held_open(_REJECTED_KEY_ERROR),
+            id="client-gone-before-the-error-arrives",
+        ),
+    ),
+)
+async def test_a_session_upstream_refused_for_a_rejected_key_logs_an_authentication_failure_the_router_can_read(
+    client_ws: Callable[[], MagicMock], backend_ws: Callable[[], MagicMock]
+):
+    session: Final = _relay_session(client_ws(), backend_ws())
+
+    await session.run()
+
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, litellm.AuthenticationError)
+    assert failure.status_code == 401
+    assert session.logging.model_call_details[REALTIME_SESSION_REFUSAL_KEY] is failure
+    assert session.logging.logged_sessions == ()
+
+
+@pytest.mark.asyncio
+async def test_a_client_leaving_after_the_session_started_logs_the_session_and_no_refusal():
+    session: Final = _relay_session(
+        _client_ws_leaving_once_it_gets("session.created"),
+        _backend_ws_sending_then_held_open(_REJECTED_KEY_ERROR, _SESSION_CREATED),
+    )
+
+    await session.run()
+
+    assert session.logging.logged_failures == ()
+    assert REALTIME_SESSION_REFUSAL_KEY not in session.logging.model_call_details
+    assert len(session.logging.logged_sessions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("upstream_close", "billed"),
+    [
+        (ConnectionClosed(None, None), True),
+        (ConnectionClosed(Close(1000, "observer_writer_exit"), None), True),
+        (ConnectionClosed(Close(1008, _UPSTREAM_REFUSAL), None), False),
+    ],
+    ids=["dropped", "closed-normally", "refused"],
+)
+async def test_translation_call_nobody_spoke_on_is_billed_for_the_time_the_proxy_listened(
+    upstream_close: ConnectionClosed, billed: bool
+) -> None:
+    clock: Final = _SteppedClock(1000.0)
+    logging: Final = _RecordingLogging()
+    worker: Final = _InlineLoggingWorker()
+
+    async def recv(**_kwargs: object) -> str:
+        clock.now = 1040.0
+        raise upstream_close
+
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = recv
+    streaming: Final = RealTimeStreaming(
+        _client_ws_that_never_sends(),
+        backend_ws,
+        logging,
+        model="gpt-realtime-translate",
+        logging_worker=worker,
+        translation_session=True,
+        listens_only=True,
+        clock=clock,
+    )
+
+    await streaming.backend_to_client_send_messages()
+    await worker.drain()
+
+    expected_sessions: Final = (
+        (({"type": "session.closed", "usage": {"type": "duration", "input_seconds": 40.0, "output_seconds": 0.0}},),)
+        if billed
+        else ()
+    )
+    assert logging.logged_sessions == expected_sessions
+    assert logging.logged_failures == (() if billed else (upstream_close,))
+
+
 class _RefusingRealtimeConfig(_PassthroughRealtimeConfig):
     def __init__(self, refusal: Exception | None) -> None:
         self._refusal: Final = refusal
@@ -4995,6 +5607,318 @@ async def test_a_session_the_provider_refused_in_band_logs_a_failure_even_after_
 
     assert session.logging.logged_failures == (refusal,)
     assert session.logging.logged_sessions == ()
+
+
+@pytest.mark.parametrize("in_band", (False, True))
+async def test_dialogue_rejection_after_registration_reports_one_error_and_no_spend(in_band: bool) -> None:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    class Refused(FakeUpstream):
+        async def recv(self, decode: bool | None = None) -> str | bytes:
+            if not self.incoming.empty():
+                return self.incoming.get_nowait()
+            raise ConnectionClosed(Close(1008, "private reason"), None)
+
+    upstream: Final = Refused()
+    if in_band:
+        upstream.incoming.put_nowait('{"error":"quota_exceeded","code":1008,"message":"private details"}')
+    client: Final = _client_ws_that_never_sends()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    item: Final = {"role": "user", "content": [{"type": "input_text", "text": "Rejected"}]}
+    request: Final = json.dumps({"type": "conversation.item.create", "item": item})
+    async with backend:
+        for frame in config.transform_realtime_request(request, "eleven_v4_turbo"):
+            await backend.send(frame)
+        session: Final = _relay_session(client, backend, config)
+        await session.run()
+
+    assert session.logging.logged_sessions == ()
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, ElevenLabsException)
+    assert failure.status_code == (429 if in_band else 403)
+    (error,) = _error_events_sent_to(client)
+    assert "private" not in str(error)
+    assert client.close.await_args.kwargs["code"] == 1008
+    assert "private" not in client.close.await_args.kwargs["reason"]
+
+
+async def test_an_elevenlabs_failure_after_a_spoken_turn_still_bills_every_turn_the_client_was_told_about() -> None:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    class FailsMidTurn(FakeUpstream):
+        async def recv(self, decode: bool | None = None) -> str | bytes:
+            if not self.incoming.empty():
+                return self.incoming.get_nowait()
+            raise ConnectionClosed(Close(1011, ""), None)
+
+    upstream: Final = FailsMidTurn()
+    for frame in (
+        '{"audio":"AQI=","is_final_audio_for_turn":true}',
+        '{"audio":"AQI="}',
+        '{"error":"something_went_wrong","code":1011}',
+    ):
+        upstream.incoming.put_nowait(frame)
+    client: Final = _client_ws_that_never_sends()
+    config: Final = ElevenLabsDialogueConfig(connect=RecordingConnect(upstream))
+    backend: Final = await config.open_backend("wss://example.test", {})
+    async with backend:
+        for request in (_dialogue_line("First a short turn. "), '{"type":"response.create"}', _dialogue_line("Next")):
+            for frame in config.transform_realtime_request(request, "eleven_v4_turbo"):
+                await backend.send(frame)
+        session: Final = _relay_session(client, backend, config)
+        await session.run()
+
+    sent: Final = [json.loads(call.args[0]) for call in client.send_text.await_args_list]
+    told: Final = [event["response"]["usage"]["input_characters"] for event in sent if event["type"] == "response.done"]
+    (logged,) = session.logging.logged_sessions
+    billed: Final = [
+        event["response"]["usage"]["input_characters"] for event in logged if event["type"] == "response.done"
+    ]
+    assert told == [len("First a short turn. "), len("Next")]
+    assert billed == told
+    assert session.logging.logged_failures == ()
+
+
+class _PhraseGuardrail(CustomGuardrail):
+    async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+        from fastapi import HTTPException
+
+        texts: Final = inputs.get("texts", [])
+        if any("light breeze" in text for text in texts):
+            raise HTTPException(status_code=403, detail={"error": "blocked phrase"})
+        return {**inputs, "texts": [text.replace("test@example.com", "[EMAIL]") for text in texts]}
+
+
+def _dialogue_line(text: str) -> str:
+    item: Final = {"role": "user", "content": [{"type": "input_text", "text": text}]}
+    return json.dumps({"type": "conversation.item.create", "item": item})
+
+
+async def _relay_dialogue(
+    client_frames: Sequence[str],
+    *,
+    typing_pause_seconds: float = 0.0,
+    keepalive_seconds: float = 5.0,
+    max_idle_seconds: float = 300.0,
+    drop_params: bool = False,
+) -> tuple[list[str], MagicMock]:
+    from tests.unit.llms.elevenlabs.realtime.test_elevenlabs_realtime_backend import FakeUpstream, RecordingConnect
+
+    upstream: Final = FakeUpstream()
+    config: Final = ElevenLabsDialogueConfig(
+        connect=RecordingConnect(upstream),
+        keepalive_seconds=keepalive_seconds,
+        max_idle_seconds=max_idle_seconds,
+        drop_params=drop_params,
+    )
+    backend: Final = await config.open_backend("wss://example.test", {})
+    client: Final = _client_ws_that_never_sends()
+    remaining: Final = iter((*client_frames, WebSocketDisconnect(code=1000)))
+
+    async def type_next_frame() -> str:
+        await asyncio.sleep(typing_pause_seconds)
+        frame: Final = next(remaining)
+        if isinstance(frame, WebSocketDisconnect):
+            raise frame
+        return frame
+
+    client.receive_text = AsyncMock(side_effect=type_next_frame)
+    logging_obj: Final = _mock_logging()
+    logging_obj.pre_call = MagicMock()
+    async with backend:
+        streaming: Final = RealTimeStreaming(
+            client, backend, logging_obj, provider_config=config, model="eleven_v4_turbo"
+        )
+        await streaming.client_ack_messages()
+    return [frame for frame in upstream.sent if isinstance(frame, str)], client
+
+
+def _spoken_texts(upstream_frames: Sequence[str]) -> list[str]:
+    return [part["text"] for frame in upstream_frames for part in json.loads(frame).get("inputs", ())]
+
+
+@pytest.fixture
+def phrase_guardrail(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [_PhraseGuardrail(guardrail_name="phrase", event_hook=GuardrailEventHooks.pre_call, default_on=True)],
+    )
+
+
+@pytest.mark.parametrize(
+    "blocked_turn",
+    (("Say a light breeze is coming",), ("Expect a light ", "breeze this afternoon. ")),
+)
+async def test_a_guardrail_blocked_dialogue_turn_is_refused_and_the_next_turn_is_spoken(
+    phrase_guardrail: None, blocked_turn: tuple[str, ...]
+) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            *(_dialogue_line(text) for text in blocked_turn),
+            '{"type":"response.create"}',
+            _dialogue_line("Hello there"),
+            '{"type":"response.create"}',
+        )
+    )
+
+    (error,) = _error_events_sent_to(client)
+    assert error["error"]["type"] == "guardrail_violation"
+    assert _spoken_texts(upstream_frames) == ["Hello there"]
+    assert upstream_frames.count('{"flush":true}') == 1
+
+
+@pytest.mark.parametrize(
+    ("between_lines", "refused_events"),
+    (
+        ((), 0),
+        (('{"keep_alive":true}',), 0),
+        (('{"type":"response.create","response":{"instructions":"Speak slowly"}}',), 1),
+        (('{"type":"response.create","response":"now"}',), 1),
+    ),
+    ids=("adjacent", "around_a_keep_alive", "around_a_refused_response_create", "around_a_malformed_response_create"),
+)
+async def test_a_masking_guardrail_masks_text_split_across_dialogue_lines(
+    phrase_guardrail: None, between_lines: tuple[str, ...], refused_events: int
+) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line("Write to test@"),
+            *between_lines,
+            _dialogue_line("example.com today"),
+            '{"type":"session.close"}',
+        )
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Write to [EMAIL] today"]
+    assert upstream_frames[-1] == '{"close_socket":true}'
+    assert len(_error_events_sent_to(client)) == refused_events
+
+
+async def test_a_response_create_applied_under_drop_params_speaks_the_held_text(phrase_guardrail: None) -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line("Write to test@"),
+            '{"type":"response.create","response":{"instructions":"Speak slowly"}}',
+            _dialogue_line("example.com today"),
+            '{"type":"session.close"}',
+        ),
+        drop_params=True,
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Write to test@", "example.com today"]
+    assert upstream_frames.count('{"flush":true}') == 1
+    assert _error_events_sent_to(client) == []
+
+
+async def test_a_guardrail_holding_a_slowly_typed_dialogue_turn_keeps_the_session_open(phrase_guardrail: None) -> None:
+    words: Final = tuple(f"word{index} " for index in range(30))
+    upstream_frames, client = await _relay_dialogue(
+        (
+            '{"type":"session.update","session":{"voice":"one"}}',
+            *(_dialogue_line(word) for word in words),
+            '{"type":"response.create"}',
+        ),
+        typing_pause_seconds=0.1,
+        keepalive_seconds=0.5,
+        max_idle_seconds=2.0,
+    )
+
+    spoken_until_flush: Final = upstream_frames[: upstream_frames.index('{"flush":true}')]
+    assert '{"close_socket":true}' not in spoken_until_flush
+    assert '{"keep_alive":true}' in spoken_until_flush
+    assert _spoken_texts(upstream_frames) == ["".join(words)]
+    assert _error_events_sent_to(client) == []
+
+
+async def test_guarded_dialogue_text_held_past_ten_megabytes_is_refused_and_the_rest_is_spoken(
+    phrase_guardrail: None,
+) -> None:
+    near_the_cap: Final = "word " * (RealTimeStreaming._MAX_BUFFERED_BYTES // 5 - 1)
+    upstream_frames, client = await _relay_dialogue(
+        (
+            _dialogue_line(near_the_cap),
+            _dialogue_line("overflowing"),
+            _dialogue_line("end."),
+            '{"type":"response.create"}',
+        )
+    )
+
+    (error,) = _error_events_sent_to(client)
+    assert error["error"]["code"] == "held_text_too_large"
+    assert "".join(_spoken_texts(upstream_frames)) == near_the_cap + "end."
+
+
+async def test_a_dialogue_client_sending_only_session_updates_keeps_the_session_open() -> None:
+    upstream_frames, client = await _relay_dialogue(
+        (
+            *('{"type":"session.update","session":{"voice":"one"}}' for _ in range(30)),
+            _dialogue_line("Still here"),
+            '{"type":"response.create"}',
+        ),
+        typing_pause_seconds=0.1,
+        keepalive_seconds=0.5,
+        max_idle_seconds=2.0,
+    )
+
+    assert _spoken_texts(upstream_frames) == ["Still here"]
+    assert '{"close_socket":true}' not in upstream_frames[: upstream_frames.index('{"flush":true}')]
+    assert _error_events_sent_to(client) == []
+
+
+async def test_without_a_guardrail_dialogue_text_reaches_elevenlabs_before_the_turn_ends() -> None:
+    upstream_frames, _ = await _relay_dialogue((_dialogue_line("Expect a light "),))
+
+    assert _spoken_texts(upstream_frames) == ["Expect a light "]
+
+
+@pytest.mark.asyncio
+async def test_an_elevenlabs_error_before_session_started_logs_a_failure_and_no_success():
+    provider_config: Final = ElevenLabsRealtimeConfig()
+    provider_config.transform_realtime_request(
+        json.dumps({"type": "transcription_session.update", "session": {"type": "transcription"}}),
+        "scribe_v2_realtime",
+    )
+    session: Final = _relay_session(
+        _client_ws_that_never_sends(),
+        _backend_ws_closing_with(
+            json.dumps({"message_type": "auth_error", "error": "Invalid API key"}).encode(),
+            ConnectionClosed(Close(1000, ""), None),
+        ),
+        provider_config,
+    )
+
+    await session.run()
+
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, ElevenLabsException)
+    assert (failure.status_code, failure.message) == (401, "ElevenLabs realtime transcription failed: auth_error")
+    assert session.logging.logged_sessions == ()
+
+
+@pytest.mark.asyncio
+async def test_an_elevenlabs_keyterm_session_records_its_priced_addon_for_cost_tracking():
+    provider_config: Final = ElevenLabsRealtimeConfig(options=ElevenLabsRealtimeOptions(keyterms=("LiteLLM",)))
+    provider_config.transform_realtime_request(
+        json.dumps({"type": "transcription_session.update", "session": {"type": "transcription"}}),
+        "scribe_v2_realtime",
+    )
+    session: Final = _relay_session(
+        _client_ws_that_never_sends(),
+        _backend_ws_closing_with(
+            json.dumps({"message_type": "session_started", "session_id": "el_sess_1"}).encode(),
+            ConnectionClosed(Close(1000, ""), None),
+        ),
+        provider_config,
+    )
+
+    await session.run()
+
+    addons: Final = session.logging.model_call_details[REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY]
+    assert len(session.logging.logged_sessions) == 1
+    assert isinstance(addons, tuple) and len(addons) == 1
+    assert (litellm.get_model_info(addons[0])["input_cost_per_second"] or 0) > 0
 
 
 @pytest.mark.asyncio
@@ -5063,6 +5987,88 @@ async def test_a_rejected_transcription_session_update_sends_an_error_and_ends_o
     ]
     assert client_ws.receive_text.await_count == client_frames_read
     assert (append in [call.args[0] for call in backend_ws.send.await_args_list]) is audio_reaches_backend
+
+
+def _silent_backend_ws(send_error: Exception | None = None) -> MagicMock:
+    backend_ws: Final = MagicMock()
+    backend_ws.recv = AsyncMock(side_effect=_wait_forever)
+    backend_ws.send = AsyncMock(side_effect=send_error)
+    return backend_ws
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_deferred_setup_reaches_the_client_as_one_error_then_a_1011_close():
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.receive_text = AsyncMock(
+        side_effect=[json.dumps({"type": "session.update", "session": {"type": "transcription"}})]
+    )
+    session: Final = _relay_session(
+        client_ws, _silent_backend_ws(), _TranscriptionConfigRejectingSessionUpdates(defers_setup=True)
+    )
+
+    await session.run()
+
+    assert _error_events_sent_to(client_ws) == [
+        {"type": "error", "error": {"type": "invalid_request_error", "message": "requires pcm16 input audio"}}
+    ]
+    assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
+
+
+class _TranscriptionConfigRefusingOneAudioFrame(_PassthroughRealtimeConfig):
+    def transform_realtime_request(
+        self, message: str, model: str, session_configuration_request: str | None = None
+    ) -> Sequence[str | bytes]:
+        if json.loads(message).get("audio") == "not-pcm16":
+            raise RealtimeTranscriptionProtocolError("requires pcm16 input audio")
+        return (message,)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_audio_frame_held_until_a_deferred_setup_ends_the_session_with_nothing_sent_after_the_close():
+    client_ws: Final = MagicMock()
+    client_ws.headers = {}
+    client_ws.receive_text = AsyncMock(
+        side_effect=[
+            json.dumps({"type": "input_audio_buffer.append", "audio": "not-pcm16"}),
+            json.dumps({"type": "input_audio_buffer.append", "audio": "AAE="}),
+            ConnectionClosed(None, None),
+        ]
+    )
+    client_ws.send_text = AsyncMock()
+    client_ws.close = AsyncMock()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        MagicMock(send=AsyncMock()),
+        _mock_logging(),
+        provider_config=_TranscriptionConfigRefusingOneAudioFrame(),
+        model="chirp_3",
+    )
+    await streaming.client_ack_messages()
+    streaming.backend_ws.recv = AsyncMock(
+        side_effect=[json.dumps({"type": "session.created", "session": {"id": "sess_1"}}), ConnectionClosed(None, None)]
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [
+        json.loads(args[0])["type"] if name == "send_text" else kwargs["code"]
+        for name, args, kwargs in client_ws.mock_calls
+        if name in ("send_text", "close")
+    ] == ["error", 1011]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_forwarding_a_client_message_tells_the_client_the_proxy_failed_not_the_upstream():
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.receive_text = AsyncMock(side_effect=[json.dumps({"type": "input_audio_buffer.commit"})])
+    session: Final = _relay_session(client_ws, _silent_backend_ws(RuntimeError("relay bug")))
+
+    await session.run()
+
+    assert _error_events_sent_to(client_ws) == [
+        {"type": "error", "error": {"type": "server_error", "message": "proxy failed while relaying a client message"}}
+    ]
+    assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
 
 
 @pytest.mark.asyncio
@@ -5135,7 +6141,9 @@ async def test_upstream_error_before_any_session_logs_a_failure_not_a_success(cl
 
     await session.run()
 
-    assert session.logging.logged_failures == (upstream_close,)
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, litellm.BadRequestError)
+    assert "gpt-realtime-translate-typo" in str(failure)
     assert session.logging.logged_sessions == ()
 
 
@@ -5316,6 +6324,49 @@ async def test_transformed_transcription_completion_never_sends_response_create(
 
 
 @pytest.mark.asyncio
+async def test_a_client_disconnect_before_the_completed_event_still_logs_its_usage():
+    usage: Final = {"type": "duration", "seconds": 90.0}
+    batch: Final = [
+        {"type": "conversation.item.input_audio_transcription.delta", "item_id": "turn_1", "delta": "Hello"},
+        {"type": "input_audio_buffer.speech_stopped", "item_id": "turn_1"},
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "turn_1",
+            "transcript": "Hello.",
+            "usage": usage,
+        },
+    ]
+    provider_config: Final = MagicMock()
+    provider_config.requires_session_configuration.return_value = True
+    provider_config.transform_realtime_response.return_value = {
+        "response": batch,
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_delta_chunks": None,
+        "current_conversation_id": None,
+        "current_item_chunks": None,
+        "current_delta_type": None,
+        "session_configuration_request": None,
+    }
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock(side_effect=asyncio.CancelledError)
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        MagicMock(),
+        MagicMock(),
+        provider_config=provider_config,
+        model="scribe_v2_realtime",
+        force_transcription_model="scribe_v2_realtime",
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await streaming._handle_provider_config_message("{}")
+
+    logged: Final = [dict(message) for message in streaming.messages]
+    assert {"type": "conversation.item.input_audio_transcription.completed", "usage": usage} in logged
+
+
+@pytest.mark.asyncio
 async def test_transcription_session_still_runs_transcription_guardrail(monkeypatch: pytest.MonkeyPatch):
     class BlockingGuardrail(CustomGuardrail):
         async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
@@ -5475,6 +6526,7 @@ async def test_transcription_guardrail_sends_no_session_update_after_transcripti
     provider_config: Final = MagicMock() if uses_provider_config else None
     if provider_config is not None:
         provider_config.requires_session_configuration.return_value = True
+        provider_config.unbilled_response_on_session_close.return_value = None
         provider_config.transform_realtime_response.return_value = {
             "response": session_created,
             "current_output_item_id": None,
@@ -5513,6 +6565,7 @@ async def test_provider_transcription_session_created_flags_session_without_inte
     monkeypatch.setattr(litellm, "callbacks", [_transcription_guardrail()])
     session_created: Final = {"type": "session.created", "session": {"id": "sess_1", "type": "transcription"}}
     provider_config: Final = MagicMock()
+    provider_config.unbilled_response_on_session_close.return_value = None
     provider_config.requires_session_configuration.return_value = False
     provider_config.transform_realtime_response.return_value = {
         "response": session_created,
@@ -5538,6 +6591,48 @@ async def test_provider_transcription_session_created_flags_session_without_inte
     sent_to_client: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
     assert [event["type"] for event in sent_to_client] == ["session.created"], sent_to_client
     backend_ws.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("synthetic_session_type", "forwarded_turn_detection"),
+    [
+        pytest.param("transcription", None, id="transcription-session-keeps-push-to-talk"),
+        pytest.param(
+            "realtime", {"type": "server_vad", "create_response": False}, id="voice-session-still-gets-the-gate"
+        ),
+    ],
+)
+async def test_synthetic_session_created_decides_whether_guardrail_gates_push_to_talk(
+    monkeypatch: pytest.MonkeyPatch,
+    synthetic_session_type: str,
+    forwarded_turn_detection: dict[str, object] | None,
+):
+    monkeypatch.setattr(litellm, "callbacks", [_transcription_guardrail()])
+    client_ws: Final = _ga_client_ws()
+    client_ws.receive_text = AsyncMock(
+        side_effect=[
+            json.dumps(
+                {
+                    "type": "session.update",
+                    "session": {"type": "transcription", "audio": {"input": {"turn_detection": None}}},
+                }
+            ),
+            ConnectionClosed(None, None),
+        ]
+    )
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    streaming: Final = RealTimeStreaming(client_ws, backend_ws, _mock_logging())
+
+    await streaming.send_synthetic_session_created(
+        {"type": "session.created", "session": {"id": "sess_1", "type": synthetic_session_type}}
+    )
+    await streaming.client_ack_messages()
+
+    assert json.loads(client_ws.send_text.await_args_list[0].args[0])["session"]["type"] == synthetic_session_type
+    forwarded: Final = json.loads(backend_ws.send.await_args.args[0])
+    assert forwarded["session"]["audio"]["input"]["turn_detection"] == forwarded_turn_detection, forwarded
 
 
 @pytest.mark.asyncio
@@ -5592,6 +6687,7 @@ def _passthrough_transcription_config() -> MagicMock:
     provider_config.requires_session_configuration.return_value = False
     provider_config.transform_realtime_response.side_effect = transform_response
     provider_config.transform_realtime_request.side_effect = transform_request
+    provider_config.unbilled_response_on_session_close.return_value = None
     return provider_config
 
 
@@ -5811,11 +6907,8 @@ async def test_xai_session_created_gate_leaves_out_the_vad_type(monkeypatch: pyt
     await streaming.backend_to_client_send_messages()
 
     sent: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
-    assert sent == [
-        {
-            "type": "session.update",
-            "session": {"type": "realtime", "audio": {"input": {"turn_detection": {"create_response": False}}}},
-        }
+    assert [(frame["type"], frame["session"]) for frame in sent] == [
+        ("session.update", {"type": "realtime", "audio": {"input": {"turn_detection": {"create_response": False}}}})
     ]
 
 
@@ -6244,3 +7337,2590 @@ async def test_unbridged_backend_receives_session_update_and_response_create_as_
     await streaming.client_ack_messages()
 
     assert tuple(json.loads(call.args[0]) for call in backend_ws.send.call_args_list) == client_events
+
+
+_TURN_LIMITED_MODEL: Final = "gpt-realtime"
+_TURN_TPM_LIMIT: Final = 1000
+_TURN_TAG: Final = "realtime-turn-tag"
+_CLIENT_RESPONSE_CREATE: Final = json.dumps({"type": "response.create"})
+_CLIENT_ITEM_CREATE: Final = json.dumps(
+    {
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    }
+)
+
+
+def _response_done(total_tokens: int, response_id: str = "resp_1") -> str:
+    return json.dumps(
+        {
+            "type": "response.done",
+            "response": {
+                "id": response_id,
+                "status": "completed",
+                "usage": {"input_tokens": total_tokens - 10, "output_tokens": 10, "total_tokens": total_tokens},
+            },
+        }
+    )
+
+
+def _response_created(response_id: str) -> str:
+    return json.dumps({"type": "response.created", "response": {"id": response_id, "status": "in_progress"}})
+
+
+class _SentError(TypedDict):
+    type: ReadOnly[str]
+
+
+class _SentFrame(TypedDict):
+    type: ReadOnly[str]
+    error: ReadOnly[NotRequired[_SentError]]
+    response_id: ReadOnly[NotRequired[str]]
+
+
+_SENT_FRAME: Final = TypeAdapter(_SentFrame)
+
+
+@dataclass(frozen=True, slots=True)
+class _TurnLimitedSession:
+    limiter: PROXY_MaxParallelRequestsHandler_v3
+    auth: UserAPIKeyAuth
+    client_ws: MagicMock
+    backend_ws: MagicMock
+    streaming: RealTimeStreaming
+
+    def tokens_counted(self, scope: str, value: str) -> int:
+        counter: Final = RateLimitScope(scope, value).counter("tokens")
+        return int(self.limiter.rate_limits.local((counter,))[0] or 0)
+
+    def sent_upstream(self) -> list[_SentFrame]:
+        return [_SENT_FRAME.validate_json(call.args[0]) for call in self.backend_ws.send.await_args_list]
+
+    def sent_to_client(self) -> list[_SentFrame]:
+        return [_SENT_FRAME.validate_json(call.args[0]) for call in self.client_ws.send_text.await_args_list]
+
+    def error_types_sent_to_client(self) -> list[str]:
+        return [error["type"] for frame in self.sent_to_client() if (error := frame.get("error")) is not None]
+
+
+async def _turn_limited_session(
+    *,
+    client_frames: Sequence[str] = (),
+    backend_frames: Sequence[str] = (),
+    auth_limits: Mapping[str, object] = MappingProxyType({}),
+    tag_tpm_limit: int | None = None,
+    logging_obj: object | None = None,
+    listens_only: bool = False,
+) -> _TurnLimitedSession:
+    tag_limits: Final = MappingProxyType(
+        {} if tag_tpm_limit is None else {_TURN_TAG: TagRateLimit(rpm_limit=None, tpm_limit=tag_tpm_limit)}
+    )
+
+    async def resolve_tag_limits(tag_names: Sequence[str]) -> Mapping[str, TagRateLimit]:
+        return {name: tag_limits[name] for name in tag_names if name in tag_limits}
+
+    local_cache: Final = DualCache()
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(
+        internal_usage_cache=InternalUsageCache(local_cache), tag_rate_limit_resolver=resolve_tag_limits
+    )
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-realtime-turn-limits"), **auth_limits)
+    await limiter.async_pre_call_hook(
+        user_api_key_dict=auth,
+        cache=local_cache,
+        data={"model": _TURN_LIMITED_MODEL, "litellm_call_id": "realtime-session", "metadata": {"tags": [_TURN_TAG]}},
+        call_type=CallTypes.arealtime.value,
+    )
+    client_ws: Final = _ga_client_ws()
+    client_ws.receive_text = AsyncMock(side_effect=[*client_frames, Exception("connection closed")])
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(side_effect=[*backend_frames, ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        logging_obj or _mock_logging(),
+        model=_TURN_LIMITED_MODEL,
+        user_api_key_dict=auth,
+        turn_limiters=lambda: (limiter,),
+        listens_only=listens_only,
+    )
+    return _TurnLimitedSession(limiter, auth, client_ws, backend_ws, streaming)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_limits", "tag_tpm_limit"),
+    [({"tpm_limit": _TURN_TPM_LIMIT}, None), ({}, _TURN_TPM_LIMIT)],
+    ids=["key", "tag"],
+)
+async def test_a_response_create_over_a_tpm_limit_after_earlier_turns_is_refused_and_the_session_stays_open(
+    auth_limits: Mapping[str, object], tag_tpm_limit: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
+    session: Final = await _turn_limited_session(
+        client_frames=(_CLIENT_RESPONSE_CREATE, _CLIENT_ITEM_CREATE),
+        backend_frames=(_response_done(600, "resp_1"), _response_done(600, "resp_2")),
+        auth_limits=auth_limits,
+        tag_tpm_limit=tag_tpm_limit,
+    )
+
+    await session.streaming.backend_to_client_send_messages()
+    await session.streaming.client_ack_messages()
+
+    refusals: Final = [event for event in session.sent_to_client() if event["type"] == "error"]
+    assert [refusal["error"]["type"] for refusal in refusals] == ["rate_limit_exceeded"]
+    assert [event["type"] for event in session.sent_upstream()] == ["conversation.item.create"]
+    session.client_ws.close.assert_not_awaited()
+    session.backend_ws.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_response_create_under_the_tpm_limit_reaches_the_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
+    session: Final = await _turn_limited_session(
+        client_frames=(_CLIENT_RESPONSE_CREATE,),
+        backend_frames=(_response_done(400),),
+        auth_limits={"tpm_limit": _TURN_TPM_LIMIT},
+    )
+
+    await session.streaming.backend_to_client_send_messages()
+    await session.streaming.client_ack_messages()
+
+    assert [event["type"] for event in session.sent_upstream()] == ["response.create"]
+    assert not [event for event in session.sent_to_client() if event["type"] == "error"]
+
+
+@pytest.mark.asyncio
+async def test_each_response_done_is_charged_to_the_session_windows_before_the_client_sees_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
+    session: Final = await _turn_limited_session(
+        backend_frames=(_response_done(300, "resp_1"), _response_done(450, "resp_2")),
+        auth_limits={"tpm_limit": 10**9, "metadata": {"model_tpm_limit": {_TURN_LIMITED_MODEL: 10**9}}},
+        tag_tpm_limit=10**9,
+    )
+    recorder: Final = _WindowsWhenClientReceives(session)
+    session.client_ws.send_text = recorder
+
+    await session.streaming.backend_to_client_send_messages()
+
+    assert recorder.seen == (("resp_1", (300, 300, 300)), ("resp_2", (750, 750, 750)))
+
+
+class _WindowsWhenClientReceives:
+    def __init__(self, session: _TurnLimitedSession) -> None:
+        self.session: Final = session
+        self.at_open: Final = self.windows()
+        self.seen: tuple[tuple[str, tuple[int, ...]], ...] = ()
+
+    def windows(self) -> tuple[int, ...]:
+        key: Final = self.session.auth.api_key or ""
+        return (
+            self.session.tokens_counted("api_key", key),
+            self.session.tokens_counted("model_per_key", f"{key}:{_TURN_LIMITED_MODEL}"),
+            self.session.tokens_counted("tag", _TURN_TAG),
+        )
+
+    async def __call__(self, text: str) -> None:
+        charged_since_open: Final = tuple(now - opened for now, opened in zip(self.windows(), self.at_open))
+        self.seen = (*self.seen, (json.loads(text)["response"]["id"], charged_since_open))
+
+
+@pytest.mark.asyncio
+async def test_a_backend_started_response_over_the_tpm_limit_is_cancelled_upstream_and_the_client_told(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
+    session: Final = await _turn_limited_session(
+        backend_frames=(_response_done(1200, "resp_1"), _response_created("resp_vad")),
+        auth_limits={"tpm_limit": _TURN_TPM_LIMIT},
+    )
+
+    await session.streaming.backend_to_client_send_messages()
+
+    assert [(event["type"], event.get("response_id")) for event in session.sent_upstream()] == [
+        ("response.cancel", "resp_vad")
+    ]
+    assert session.error_types_sent_to_client() == ["rate_limit_exceeded"]
+    session.backend_ws.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_response_the_provider_reports_done_twice_counts_once_toward_the_tpm_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
+    session: Final = await _turn_limited_session(
+        backend_frames=(
+            _response_done(300, "resp_1"),
+            _response_done(300, "resp_1"),
+            _response_done(200, "resp_2"),
+        ),
+        auth_limits={"tpm_limit": _TURN_TPM_LIMIT},
+    )
+    key: Final = session.auth.api_key or ""
+    counted_at_open: Final = session.tokens_counted("api_key", key)
+
+    await session.streaming.backend_to_client_send_messages()
+
+    assert session.tokens_counted("api_key", key) - counted_at_open == 500
+    assert [event["type"] for event in session.sent_to_client()].count("response.done") == 3
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_only_listens_to_a_call_counts_its_turns_and_sends_no_cancel_into_it_over_the_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
+    session: Final = await _turn_limited_session(
+        backend_frames=(_response_done(1200, "resp_1"), _response_created("resp_vad")),
+        auth_limits={"tpm_limit": _TURN_TPM_LIMIT},
+        listens_only=True,
+    )
+    key: Final = session.auth.api_key or ""
+    counted_at_open: Final = session.tokens_counted("api_key", key)
+
+    await session.streaming.backend_to_client_send_messages()
+
+    assert session.sent_upstream() == []
+    assert [event for event in session.sent_to_client() if event["type"] == "error"] == []
+    assert session.tokens_counted("api_key", key) - counted_at_open == 1200
+
+
+@pytest.mark.asyncio
+async def test_a_response_create_the_provider_rejected_does_not_exempt_the_next_response_from_the_tpm_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
+    rejected_create: Final = json.dumps(
+        {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "code": "conversation_already_has_active_response",
+                "message": "Conversation already has an active response",
+            },
+        }
+    )
+    session: Final = await _turn_limited_session(
+        client_frames=(_CLIENT_RESPONSE_CREATE,),
+        backend_frames=(rejected_create, _response_created("resp_vad")),
+        auth_limits={"tpm_limit": _TURN_TPM_LIMIT},
+    )
+    await session.streaming.client_ack_messages()
+    await session.limiter.charge_realtime_turn_usage(
+        session.auth, _TURN_LIMITED_MODEL, Usage(prompt_tokens=1190, completion_tokens=10, total_tokens=1200)
+    )
+
+    await session.streaming.backend_to_client_send_messages()
+
+    assert [event["type"] for event in session.sent_upstream()] == ["response.create", "response.cancel"]
+    assert session.error_types_sent_to_client() == ["invalid_request_error", "rate_limit_exceeded"]
+
+
+@pytest.mark.asyncio
+async def test_a_proxy_started_response_over_the_tpm_limit_is_not_sent_upstream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LITELLM_TPM_TOKEN_RESERVATION_ENABLED", "false")
+    session: Final = await _turn_limited_session(auth_limits={"tpm_limit": _TURN_TPM_LIMIT})
+    await session.limiter.charge_realtime_turn_usage(
+        session.auth, _TURN_LIMITED_MODEL, Usage(prompt_tokens=1190, completion_tokens=10, total_tokens=1200)
+    )
+
+    await session.streaming._send_proxy_response_create((_CLIENT_ITEM_CREATE, _CLIENT_RESPONSE_CREATE))
+
+    assert session.sent_upstream() == []
+    assert [event["type"] for event in session.sent_to_client()] == ["error"]
+    assert session.error_types_sent_to_client() == ["rate_limit_exceeded"]
+
+
+@dataclass(slots=True)
+class _ScriptedTurnLimiter:
+    check_error: Exception | None = None
+    charge_error: Exception | None = None
+    checks: tuple[tuple[str | None, str], ...] = ()
+    charges: tuple[tuple[str | None, int], ...] = ()
+
+    async def enforce_token_limits_for_frame(
+        self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, call_type: str = ""
+    ) -> None:
+        self.checks = (*self.checks, (requested_model, call_type))
+        if self.check_error is not None:
+            raise self.check_error
+
+    async def charge_realtime_turn_usage(
+        self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, usage: Usage
+    ) -> None:
+        self.charges = (*self.charges, (requested_model, usage.total_tokens))
+        if self.charge_error is not None:
+            raise self.charge_error
+
+
+def _scripted_session(
+    limiter: object,
+    *,
+    client_frames: Sequence[str] = (),
+    backend_frames: Sequence[str] = (),
+    user_api_key_dict: UserAPIKeyAuth | None = None,
+    logging_obj: object | None = None,
+    model: str = _TURN_LIMITED_MODEL,
+    provider_config: BaseRealtimeConfig | MagicMock | None = None,
+    beta_client: bool = False,
+) -> tuple[RealTimeStreaming, MagicMock, MagicMock]:
+    client_ws: Final = _beta_client_ws() if beta_client else _ga_client_ws()
+    client_ws.receive_text = AsyncMock(side_effect=[*client_frames, Exception("connection closed")])
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(side_effect=[*backend_frames, ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        logging_obj or _mock_logging(),
+        provider_config=provider_config,
+        model=model,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key") if user_api_key_dict is None else user_api_key_dict,
+        turn_limiters=lambda: (limiter,),
+    )
+    return streaming, client_ws, backend_ws
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("check_error", "expected_error_type", "expected_message"),
+    [
+        (
+            ServiceUnavailableError(message="limits unreachable", llm_provider="litellm_proxy", model="m"),
+            "server_error",
+            "limits unreachable",
+        ),
+        (RuntimeError("redis exploded with internal detail"), "server_error", TURN_LIMIT_CHECK_FAILED_MESSAGE),
+    ],
+    ids=["unverifiable", "unexpected"],
+)
+async def test_a_response_create_whose_limits_cannot_be_checked_is_refused_and_not_forwarded(
+    check_error: Exception, expected_error_type: str, expected_message: str
+) -> None:
+    streaming, client_ws, backend_ws = _scripted_session(
+        _ScriptedTurnLimiter(check_error=check_error), client_frames=(_CLIENT_RESPONSE_CREATE, _CLIENT_ITEM_CREATE)
+    )
+
+    await streaming.client_ack_messages()
+
+    errors: Final = [json.loads(call.args[0])["error"] for call in client_ws.send_text.await_args_list]
+    assert [error["type"] for error in errors] == [expected_error_type]
+    assert expected_message in errors[0]["message"]
+    assert [json.loads(call.args[0])["type"] for call in backend_ws.send.await_args_list] == [
+        "conversation.item.create"
+    ]
+    client_ws.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_charge_still_delivers_the_response_done_to_the_client() -> None:
+    limiter: Final = _ScriptedTurnLimiter(charge_error=RuntimeError("store down"))
+    streaming, client_ws, _ = _scripted_session(limiter, backend_frames=(_response_done(300),))
+
+    await streaming.backend_to_client_send_messages()
+
+    assert limiter.charges == ((_TURN_LIMITED_MODEL, 300),)
+    assert [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list] == ["response.done"]
+
+
+_CLOSE_TOKEN_USAGE: Final = MappingProxyType(
+    {"type": "tokens", "input_tokens": 140, "output_tokens": 10, "total_tokens": 150}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "close_error",
+    [ConnectionClosed(None, None), asyncio.CancelledError(), RuntimeError("relay failed")],
+    ids=["provider_closed", "cancelled", "relay_failed"],
+)
+@pytest.mark.parametrize(
+    ("unbilled_response", "unbilled_usage", "expected_tokens"),
+    [
+        (_response_done(300, "resp_interrupted"), None, (300,)),
+        (None, _CLOSE_TOKEN_USAGE, (150,)),
+        (_response_done(300, "resp_interrupted"), _CLOSE_TOKEN_USAGE, (300, 150)),
+        (None, MappingProxyType({"type": "duration", "seconds": 3}), ()),
+    ],
+    ids=["interrupted_response", "transcription_tokens", "both", "transcription_duration"],
+)
+async def test_tokens_a_provider_reports_only_at_session_close_count_toward_the_tpm_limit(
+    close_error: BaseException,
+    unbilled_response: str | None,
+    unbilled_usage: Mapping[str, object] | None,
+    expected_tokens: tuple[int, ...],
+) -> None:
+    limiter: Final = _ScriptedTurnLimiter()
+    provider_config: Final = MagicMock()
+    provider_config.unbilled_response_on_session_close.return_value = (
+        None if unbilled_response is None else json.loads(unbilled_response)
+    )
+    provider_config.unbilled_usage_on_session_close.return_value = (
+        None if unbilled_usage is None else dict(unbilled_usage)
+    )
+    provider_config.session_refusal.return_value = None
+    charged_when_logged: Final = MagicMock()
+
+    def log_session_end(*args: object, **kwargs: object) -> Coroutine[object, object, None]:
+        charged_when_logged(limiter.charges)
+        return asyncio.sleep(0)
+
+    logging_obj: Final = MagicMock(dispatch_success_handlers=log_session_end, dispatch_failure_handlers=log_session_end)
+    streaming, _, backend_ws = _scripted_session(limiter, provider_config=provider_config, logging_obj=logging_obj)
+    backend_ws.recv = AsyncMock(side_effect=close_error)
+
+    with contextlib.suppress(asyncio.CancelledError):
+        await streaming.backend_to_client_send_messages()
+
+    expected_charges: Final = tuple((_TURN_LIMITED_MODEL, tokens) for tokens in expected_tokens)
+    assert limiter.charges == expected_charges
+    charged_when_logged.assert_called_once_with(expected_charges)
+
+
+@dataclass(slots=True)
+class _RecoveringTurnLimiter(_ScriptedTurnLimiter):
+    failed_charges_left: int = 2
+
+    async def charge_realtime_turn_usage(
+        self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, usage: Usage
+    ) -> None:
+        self.charges = (*self.charges, (requested_model, usage.total_tokens))
+        if self.failed_charges_left > 0:
+            self.failed_charges_left -= 1
+            raise RuntimeError("store down")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_turn_charge_is_retried_before_the_next_turns_without_refusing_them() -> None:
+    limiter: Final = _RecoveringTurnLimiter()
+    streaming, client_ws, backend_ws = _scripted_session(
+        limiter,
+        client_frames=(_CLIENT_RESPONSE_CREATE, _CLIENT_RESPONSE_CREATE),
+        backend_frames=(_response_done(300),),
+    )
+
+    await streaming.backend_to_client_send_messages()
+    await streaming.client_ack_messages()
+
+    assert limiter.charges == ((_TURN_LIMITED_MODEL, 300),) * 3
+    assert [json.loads(call.args[0])["type"] for call in backend_ws.send.await_args_list] == [
+        "response.create",
+        "response.create",
+    ]
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert not [event for event in sent if event["type"] == "error"]
+
+
+@dataclass(slots=True)
+class _CapacityOnlyCheck:
+    error: Exception
+
+    async def enforce_token_limits_for_frame(
+        self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None
+    ) -> None:
+        raise self.error
+
+
+@pytest.mark.asyncio
+async def test_a_turn_over_deployment_capacity_is_refused_and_not_sent_upstream() -> None:
+    capacity: Final = _CapacityOnlyCheck(
+        RateLimitError(message="deployment capacity reached", llm_provider="litellm_proxy", model="m")
+    )
+    streaming, client_ws, backend_ws = _scripted_session(capacity, client_frames=(_CLIENT_RESPONSE_CREATE,))
+
+    await streaming.client_ack_messages()
+
+    backend_ws.send.assert_not_awaited()
+    assert [json.loads(call.args[0])["error"]["type"] for call in client_ws.send_text.await_args_list] == [
+        "rate_limit_exceeded"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_realtime_turn_is_refused_once_the_legacy_limiter_sees_the_key_minute_at_its_tpm_limit() -> None:
+    opened_at: Final = datetime(2026, 1, 1, 12, 34, 56)
+    legacy_limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: opened_at
+    )
+    bucket: Final = f"hashed-key::{opened_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+    minute_usage: Final = {"current_requests": 1, "current_tpm": 1000, "current_rpm": 1}
+    await legacy_limiter.internal_usage_cache.async_set_cache(
+        key=bucket, value=dict(minute_usage), litellm_parent_otel_span=None
+    )
+    streaming, client_ws, backend_ws = _scripted_session(
+        legacy_limiter,
+        client_frames=(_CLIENT_RESPONSE_CREATE,),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+    )
+
+    await streaming.client_ack_messages()
+
+    backend_ws.send.assert_not_awaited()
+    assert [json.loads(call.args[0])["error"]["type"] for call in client_ws.send_text.await_args_list] == [
+        "rate_limit_exceeded"
+    ]
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == (
+        minute_usage
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_finished_realtime_turn_counts_toward_the_legacy_limiter_so_the_next_turn_over_tpm_is_refused() -> None:
+    opened_at: Final = datetime(2026, 1, 1, 12, 34, 56)
+    legacy_limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: opened_at
+    )
+    streaming, client_ws, backend_ws = _scripted_session(
+        legacy_limiter,
+        client_frames=(_CLIENT_RESPONSE_CREATE,),
+        backend_frames=(_response_done(1000),),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+    )
+
+    await streaming.backend_to_client_send_messages()
+    await streaming.client_ack_messages()
+
+    backend_ws.send.assert_not_awaited()
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == ["rate_limit_exceeded"]
+    bucket: Final = f"hashed-key::{opened_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == {
+        "current_requests": 0,
+        "current_tpm": 1000,
+        "current_rpm": 0,
+    }
+
+
+def _legacy_limiter_minute(clock_at: datetime) -> tuple[PROXY_MaxParallelRequestsHandler, str]:
+    limiter: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=lambda: clock_at
+    )
+    return limiter, f"hashed-key::{clock_at.strftime('%Y-%m-%d-%H-%M')}::request_count"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_the_provider_started_over_the_legacy_limiters_tpm_limit_is_cancelled_upstream() -> None:
+    legacy_limiter, bucket = _legacy_limiter_minute(datetime(2026, 1, 1, 12, 34, 56))
+    streaming, client_ws, backend_ws = _scripted_session(
+        legacy_limiter,
+        backend_frames=(_response_done(1000, "resp_1"), _response_created("resp_vad")),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=1000),
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [(frame["type"], frame.get("response_id")) for frame in _frames_sent(backend_ws.send)] == [
+        ("response.cancel", "resp_vad")
+    ]
+    assert [
+        error["type"] for frame in _frames_sent(client_ws.send_text) if (error := frame.get("error")) is not None
+    ] == ["rate_limit_exceeded"]
+    backend_ws.close.assert_not_awaited()
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == {
+        "current_requests": 0,
+        "current_tpm": 1000,
+        "current_rpm": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_turn_over_the_legacy_limiters_tpm_limit_is_counted_and_ends_the_session() -> None:
+    legacy_limiter, bucket = _legacy_limiter_minute(datetime(2026, 1, 1, 12, 34, 56))
+    client_ws: Final = _ga_client_ws()
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(
+        side_effect=[_transcription_completed(_TRANSCRIPTION_TOKEN_USAGE), ConnectionClosed(None, None)]
+    )
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        model="gpt-4o-transcribe",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", tpm_limit=100),
+        turn_limiters=lambda: (legacy_limiter,),
+        force_transcription_model="gpt-4o-transcribe",
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [frame["type"] for frame in _frames_sent(client_ws.send_text)] == [
+        "conversation.item.input_audio_transcription.completed",
+        "error",
+    ]
+    backend_ws.close.assert_awaited_once()
+    assert await legacy_limiter.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None) == {
+        "current_requests": 0,
+        "current_tpm": 120,
+        "current_rpm": 0,
+    }
+
+
+def _frames_sent(send: AsyncMock) -> list[_SentFrame]:
+    return [_SENT_FRAME.validate_json(call.args[0]) for call in send.await_args_list]
+
+
+@pytest.mark.asyncio
+async def test_a_response_the_provider_cannot_cancel_over_the_limit_ends_the_session_before_its_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
+
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    limiter: Final = _ScriptedTurnLimiter(
+        check_error=RateLimitError(message="tpm limit reached", llm_provider="litellm_proxy", model="m")
+    )
+    client_ws: Final = _ga_client_ws()
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(
+        side_effect=[
+            json.dumps({"setupComplete": {}}),
+            json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "Hello"}]}}}),
+            json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": " again"}]}}}),
+            json.dumps(
+                {
+                    "serverContent": {"turnComplete": True},
+                    "usageMetadata": {"promptTokenCount": 10, "responseTokenCount": 20, "totalTokenCount": 30},
+                }
+            ),
+            ConnectionClosed(None, None),
+        ]
+    )
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=GeminiRealtimeConfig(),
+        model="gemini-live-2.5-flash",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (limiter,),
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == ["rate_limit_exceeded"]
+    assert not [event for event in sent if event["type"].endswith(".delta") or event["type"] == "response.done"]
+    assert [charge[1] for charge in limiter.charges] == [30]
+    backend_ws.close.assert_awaited_once()
+
+
+_GEMINI_TURN_STARTED: Final = json.dumps({"serverContent": {"modelTurn": {"parts": [{"text": "Hello"}]}}})
+_GEMINI_TURN_USAGE: Final = json.dumps(
+    {
+        "serverContent": {"turnComplete": True},
+        "usageMetadata": {"promptTokenCount": 10, "responseTokenCount": 20, "totalTokenCount": 30},
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _ClosableBackend:
+    ws: MagicMock
+    closed: asyncio.Event
+    drained: asyncio.Event
+
+
+def _closable_backend(frames: Sequence[str], *, stays_open_after_frames: bool) -> _ClosableBackend:
+    closed: Final = asyncio.Event()
+    drained: Final = asyncio.Event()
+    remaining: Final = iter(frames)
+
+    async def recv(*_args: object, **_kwargs: object) -> str:
+        if closed.is_set():
+            raise ConnectionClosed(None, None)
+        frame: Final = next(remaining, None)
+        if frame is not None:
+            return frame
+        drained.set()
+        if stays_open_after_frames:
+            await closed.wait()
+        raise ConnectionClosed(None, None)
+
+    async def close(*_args: object, **_kwargs: object) -> None:
+        closed.set()
+
+    return _ClosableBackend(
+        MagicMock(send=AsyncMock(), close=AsyncMock(side_effect=close), recv=AsyncMock(side_effect=recv)),
+        closed,
+        drained,
+    )
+
+
+def _gemini_turn_limited_session(
+    limiter: object, backend: _ClosableBackend, client_frames: Sequence[str] = ()
+) -> tuple[RealTimeStreaming, MagicMock]:
+    from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
+
+    client_ws: Final = _ga_client_ws()
+    client_ws.receive_text = AsyncMock(side_effect=[*client_frames, Exception("connection closed")])
+    client_ws.close = AsyncMock()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend.ws,
+        _mock_logging(),
+        provider_config=GeminiRealtimeConfig(),
+        model="gemini-live-2.5-flash",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (limiter,),
+    )
+    return streaming, client_ws
+
+
+def _over_limit_turn_limiter() -> _ScriptedTurnLimiter:
+    return _ScriptedTurnLimiter(
+        check_error=RateLimitError(message="tpm limit reached", llm_provider="litellm_proxy", model="m")
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_refused_response_the_provider_cannot_cancel_still_counts_the_tokens_it_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    limiter: Final = _over_limit_turn_limiter()
+    backend: Final = _closable_backend(
+        (json.dumps({"setupComplete": {}}), _GEMINI_TURN_STARTED, _GEMINI_TURN_USAGE), stays_open_after_frames=True
+    )
+    streaming, _ = _gemini_turn_limited_session(limiter, backend)
+
+    close: Final = await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    assert [charge[1] for charge in limiter.charges] == [30]
+    assert close.code == 1013
+    backend.ws.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_refused_over_the_limit_tells_the_client_when_the_provider_rejects_the_cancel() -> None:
+    dialogue: Final = ElevenLabsDialogueConfig()
+    user_text: Final = {"role": "user", "content": [{"type": "input_text", "text": "Over the limit"}]}
+    dialogue.transform_realtime_request(json.dumps({"type": "conversation.item.create", "item": user_text}), "m")
+    client_ws: Final = _ga_client_ws()
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps({"audio": "AQI="}), ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=dialogue,
+        model="eleven_v4_turbo",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (_over_limit_turn_limiter(),),
+    )
+
+    close: Final = await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == ["rate_limit_exceeded"]
+    assert not [event for event in sent if event["type"].endswith(".delta")]
+    assert client_ws.close.await_args.kwargs["code"] == 1013
+    assert close.code == 1013
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_over_its_limit_is_not_reported_as_a_provider_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    backend: Final = _closable_backend(
+        (json.dumps({"setupComplete": {}}), _GEMINI_TURN_STARTED, _GEMINI_TURN_USAGE), stays_open_after_frames=True
+    )
+    streaming, client_ws = _gemini_turn_limited_session(_over_limit_turn_limiter(), backend)
+    client_ws.receive_text = AsyncMock(side_effect=asyncio.Event().wait)
+    streaming.logging_obj.model_call_details = {}
+
+    await asyncio.wait_for(streaming.bidirectional_forward(), timeout=5)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == ["rate_limit_exceeded"]
+    assert client_ws.close.await_args.kwargs["code"] == 1013
+    assert REALTIME_SESSION_ENDED_ABNORMALLY_KEY not in streaming.logging_obj.model_call_details
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_leaves_when_its_session_ends_over_the_limit_still_has_the_refused_turn_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    limiter: Final = _over_limit_turn_limiter()
+    client_closed: Final = asyncio.Event()
+    client_left: Final = asyncio.Event()
+    usage_reported: Final = asyncio.Event()
+    frames: Final = iter((json.dumps({"setupComplete": {}}), _GEMINI_TURN_STARTED))
+
+    async def recv(*_args: object, **_kwargs: object) -> str:
+        frame: Final = next(frames, None)
+        if frame is not None:
+            return frame
+        if usage_reported.is_set():
+            raise ConnectionClosed(None, None)
+        await client_left.wait()
+        await asyncio.sleep(0.05)
+        usage_reported.set()
+        return _GEMINI_TURN_USAGE
+
+    async def receive_text() -> str:
+        await client_closed.wait()
+        client_left.set()
+        raise RuntimeError("connection closed")
+
+    backend: Final = _ClosableBackend(
+        MagicMock(send=AsyncMock(), close=AsyncMock(), recv=AsyncMock(side_effect=recv)),
+        asyncio.Event(),
+        asyncio.Event(),
+    )
+    streaming, client_ws = _gemini_turn_limited_session(limiter, backend)
+    client_ws.receive_text = AsyncMock(side_effect=receive_text)
+    client_ws.close = AsyncMock(side_effect=lambda *_args, **_kwargs: client_closed.set())
+
+    await asyncio.wait_for(streaming.bidirectional_forward(), timeout=5)
+
+    assert [charge[1] for charge in limiter.charges] == [30]
+    assert client_ws.close.await_args.kwargs["code"] == 1013
+
+
+@pytest.mark.asyncio
+async def test_a_turn_the_provider_started_while_limits_cannot_be_checked_runs_and_keeps_the_session_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    limiter: Final = _ScriptedTurnLimiter(check_error=RuntimeError("redis exploded with internal detail"))
+    backend: Final = _closable_backend(
+        (json.dumps({"setupComplete": {}}), _GEMINI_TURN_STARTED, _GEMINI_TURN_USAGE), stays_open_after_frames=False
+    )
+    streaming, client_ws = _gemini_turn_limited_session(limiter, backend)
+
+    close: Final = await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    sent: Final = [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list]
+    assert "response.done" in sent
+    assert close.code != 1013
+    assert [charge[1] for charge in limiter.charges] == [30]
+
+
+@pytest.mark.asyncio
+async def test_an_openai_turn_the_provider_started_while_limits_cannot_be_checked_is_not_cancelled() -> None:
+    limiter: Final = _ScriptedTurnLimiter(check_error=RuntimeError("redis exploded with internal detail"))
+    streaming, client_ws, backend_ws = _scripted_session(
+        limiter, backend_frames=(_response_created("resp_vad"), _response_done(300, "resp_vad"))
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    backend_ws.send.assert_not_awaited()
+    sent: Final = [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list]
+    assert sent == ["response.created", "response.done"]
+    assert [charge[1] for charge in limiter.charges] == [300]
+
+
+@pytest.mark.asyncio
+async def test_an_openai_turn_the_provider_started_while_fail_closed_limits_cannot_be_verified_is_cancelled() -> None:
+    limiter: Final = _ScriptedTurnLimiter(
+        check_error=ServiceUnavailableError(message="limits unverifiable", llm_provider="litellm_proxy", model="m")
+    )
+    streaming, client_ws, backend_ws = _scripted_session(
+        limiter, backend_frames=(_response_created("resp_vad"), _response_done(300, "resp_vad"))
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    cancels: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert [(event["type"], event.get("response_id")) for event in cancels] == [("response.cancel", "resp_vad")]
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [(event["type"], event.get("error", {}).get("type")) for event in sent] == [
+        ("error", "server_error"),
+        ("response.created", None),
+        ("response.done", None),
+    ]
+    assert [charge[1] for charge in limiter.charges] == [300]
+
+
+def _response_text_delta(response_id: str) -> str:
+    return json.dumps(
+        {"type": "response.output_text.delta", "response_id": response_id, "item_id": "item_1", "delta": "partial"}
+    )
+
+
+def _answer_item(item_id: str) -> Mapping[str, object]:
+    return {"id": item_id, "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "x"}]}
+
+
+def _response_done_with_answer(total_tokens: int, response_id: str, item_id: str) -> str:
+    usage: Final = {"input_tokens": total_tokens - 10, "output_tokens": 10, "total_tokens": total_tokens}
+    response: Final = {"id": response_id, "status": "completed", "usage": usage, "output": [_answer_item(item_id)]}
+    return json.dumps({"type": "response.done", "response": response})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("through_provider_config", "beta_client", "later_output"),
+    [
+        (False, False, ["conversation.item.added", "response.output_text.delta"]),
+        (True, False, ["conversation.item.added", "response.output_text.delta"]),
+        (False, True, ["conversation.item.created", "response.text.delta"]),
+    ],
+    ids=["raw", "provider_config", "raw_beta_client"],
+)
+async def test_a_refused_turn_the_provider_started_sends_none_of_its_output_but_still_counts_its_tokens(
+    through_provider_config: bool, beta_client: bool, later_output: list[str]
+) -> None:
+    limiter: Final = _over_limit_turn_limiter()
+    streaming, client_ws, _backend_ws = _scripted_session(
+        limiter,
+        provider_config=_PassthroughRealtimeConfig() if through_provider_config else None,
+        beta_client=beta_client,
+        backend_frames=(
+            _response_created("resp_vad"),
+            json.dumps({"type": "response.output_item.added", "response_id": "resp_vad", "item": _answer_item("it_a")}),
+            json.dumps({"type": "conversation.item.added", "item": _answer_item("it_a")}),
+            _response_text_delta("resp_vad"),
+            json.dumps({"type": "conversation.item.done", "item": _answer_item("it_a")}),
+            _response_done_with_answer(300, "resp_vad", "it_a"),
+            json.dumps({"type": "conversation.item.added", "item": _answer_item("it_b")}),
+            _response_text_delta("resp_next"),
+        ),
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["type"] for event in sent] == ["error", "response.created", "response.done", *later_output]
+    assert sent[2]["response"]["output"] == []
+    assert sent[2]["response"]["usage"]["total_tokens"] == 300
+    assert [charge[1] for charge in limiter.charges] == [300]
+
+
+@dataclass(slots=True)
+class _ChargeThatNeverSettles(_ScriptedTurnLimiter):
+    charge_started: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def charge_realtime_turn_usage(
+        self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, usage: Usage
+    ) -> None:
+        self.charge_started.set()
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_still_being_counted_when_the_client_leaves_stays_in_the_session_spend_log() -> None:
+    limiter: Final = _ChargeThatNeverSettles()
+    streaming, _client_ws, _backend_ws = _scripted_session(limiter, backend_frames=(_response_done(300, "resp_1"),))
+    relay: Final = asyncio.create_task(streaming.backend_to_client_send_messages())
+    await asyncio.wait_for(limiter.charge_started.wait(), timeout=5)
+
+    relay.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await relay
+
+    assert [message["type"] for message in streaming.messages] == ["response.done"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limiter", "reaches_the_provider", "client_errors"),
+    [(_ScriptedTurnLimiter(), True, []), (_over_limit_turn_limiter(), False, ["rate_limit_exceeded"])],
+    ids=["under_the_limit", "over_the_limit"],
+)
+async def test_a_gemini_text_turn_is_checked_before_it_reaches_the_provider_and_a_plain_response_create_is_not(
+    monkeypatch: pytest.MonkeyPatch,
+    limiter: _ScriptedTurnLimiter,
+    reaches_the_provider: bool,
+    client_errors: list[str],
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    backend: Final = _closable_backend((), stays_open_after_frames=False)
+    streaming, client_ws = _gemini_turn_limited_session(
+        limiter, backend, client_frames=(_CLIENT_ITEM_CREATE, _CLIENT_RESPONSE_CREATE)
+    )
+
+    await streaming.client_ack_messages()
+
+    sent_to_provider: Final = [str(call.args[0]) for call in backend.ws.send.await_args_list]
+    assert any("clientContent" in frame for frame in sent_to_provider) is reaches_the_provider
+    assert len(limiter.checks) == 1
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == client_errors
+
+
+@pytest.mark.asyncio
+async def test_a_refused_response_that_never_reports_usage_ends_the_session_after_the_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    monkeypatch.setattr("litellm.litellm_core_utils.realtime_streaming.REALTIME_OVER_LIMIT_USAGE_WAIT_SECONDS", 0.01)
+    limiter: Final = _over_limit_turn_limiter()
+    backend: Final = _closable_backend(
+        (json.dumps({"setupComplete": {}}), _GEMINI_TURN_STARTED), stays_open_after_frames=True
+    )
+    streaming, _ = _gemini_turn_limited_session(limiter, backend)
+
+    close: Final = await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    assert close.code == 1013
+    backend.ws.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_client_frames_after_a_session_ended_over_its_limit_never_reach_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    backend: Final = _closable_backend(
+        (json.dumps({"setupComplete": {}}), _GEMINI_TURN_STARTED), stays_open_after_frames=True
+    )
+    streaming, _ = _gemini_turn_limited_session(
+        _over_limit_turn_limiter(), backend, client_frames=(_CLIENT_ITEM_CREATE,)
+    )
+    relay: Final = asyncio.create_task(streaming.backend_to_client_send_messages())
+    await asyncio.wait_for(backend.drained.wait(), timeout=5)
+
+    await streaming.client_ack_messages()
+    await backend.ws.close()
+    await asyncio.wait_for(relay, timeout=5)
+
+    assert not [call for call in backend.ws.send.await_args_list if "clientContent" in str(call.args[0])]
+
+
+@pytest.mark.asyncio
+async def test_a_turn_refused_at_response_create_sends_one_error_when_the_provider_starts_it_anyway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    backend: Final = _closable_backend(
+        (json.dumps({"setupComplete": {}}), _GEMINI_TURN_STARTED, _GEMINI_TURN_USAGE), stays_open_after_frames=True
+    )
+    streaming, client_ws = _gemini_turn_limited_session(
+        _over_limit_turn_limiter(), backend, client_frames=(_CLIENT_RESPONSE_CREATE,)
+    )
+
+    await streaming.client_ack_messages()
+    await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["error"]["type"] for event in sent if event["type"] == "error"] == ["rate_limit_exceeded"]
+
+
+@dataclass(slots=True)
+class _ChargedCapacity:
+    charges: tuple[int, ...] = ()
+
+    async def enforce_token_limits_for_frame(
+        self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None
+    ) -> None:
+        return None
+
+    async def charge_realtime_capacity_turn(
+        self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None, usage: Usage
+    ) -> None:
+        self.charges = (*self.charges, usage.total_tokens)
+
+
+@pytest.mark.asyncio
+async def test_each_finished_turn_is_charged_to_deployment_capacity_as_it_arrives() -> None:
+    capacity: Final = _ChargedCapacity()
+    streaming, _, _ = _scripted_session(
+        capacity, backend_frames=(_response_done(300, "resp_1"), _response_done(200, "resp_2"))
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert capacity.charges == (300, 200)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unusable_usage",
+    [
+        {"input_tokens": None, "output_tokens": None, "total_tokens": None},
+        {"input_tokens": 1.5, "output_tokens": 2.5, "total_tokens": 4.5},
+    ],
+    ids=["null_counts", "fractional_counts"],
+)
+async def test_usage_in_an_unusable_shape_is_not_charged_and_keeps_the_session_open(
+    unusable_usage: Mapping[str, object],
+) -> None:
+    limiter: Final = _ScriptedTurnLimiter()
+    unusable_turn: Final = json.dumps(
+        {
+            "type": "response.done",
+            "response": {"id": "resp_unusable", "status": "completed", "usage": dict(unusable_usage)},
+        }
+    )
+    streaming, client_ws, _ = _scripted_session(
+        limiter, backend_frames=(unusable_turn, _response_done(100, "resp_next"))
+    )
+
+    close: Final = await streaming.backend_to_client_send_messages()
+
+    assert close.code != 1011
+    assert limiter.charges == ((_TURN_LIMITED_MODEL, 100),)
+    assert [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list] == [
+        "response.done",
+        "response.done",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_idle_realtime_sessions_leave_a_small_tpm_limit_free_and_a_spent_key_is_still_refused() -> None:
+    local_cache: Final = DualCache()
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(local_cache))
+    auth: Final = UserAPIKeyAuth(api_key=hash_token("sk-idle-realtime"), tpm_limit=1000)
+
+    async def open_session(call_id: str) -> None:
+        await limiter.async_pre_call_hook(
+            user_api_key_dict=auth,
+            cache=local_cache,
+            data={"model": _TURN_LIMITED_MODEL, "litellm_call_id": call_id},
+            call_type=CallTypes.arealtime.value,
+        )
+
+    async def first_turn_of_a_new_session(call_id: str) -> None:
+        await open_session(call_id)
+        await limiter.enforce_token_limits_for_frame(
+            user_api_key_dict=auth, requested_model=_TURN_LIMITED_MODEL, call_type=CallTypes.arealtime.value
+        )
+
+    await asyncio.gather(*(asyncio.create_task(first_turn_of_a_new_session(f"idle-{index}")) for index in range(4)))
+    await limiter.charge_realtime_turn_usage(
+        auth, _TURN_LIMITED_MODEL, Usage(prompt_tokens=990, completion_tokens=10, total_tokens=1000)
+    )
+
+    with pytest.raises(ProxyRateLimitError):
+        await asyncio.create_task(open_session("after-the-limit"))
+
+
+def _transcription_completed(usage: Mapping[str, object]) -> str:
+    return json.dumps(
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "item_1",
+            "content_index": 0,
+            "transcript": "hello",
+            "usage": dict(usage),
+        }
+    )
+
+
+_TRANSCRIPTION_TOKEN_USAGE: Final = MappingProxyType(
+    {"type": "tokens", "input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+)
+
+
+def _transcription_session(
+    limiter: _ScriptedTurnLimiter,
+    usage: Mapping[str, object],
+    *,
+    through_provider_config: bool,
+    listens_only: bool,
+    buffered_frames: Sequence[str] = (),
+) -> tuple[RealTimeStreaming, MagicMock, MagicMock]:
+    client_ws: Final = _ga_client_ws()
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(
+        side_effect=[_transcription_completed(usage), *buffered_frames, ConnectionClosed(None, None)]
+    )
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=_PassthroughRealtimeConfig() if through_provider_config else None,
+        model="gpt-4o-transcribe",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (limiter,),
+        force_transcription_model="gpt-4o-transcribe",
+        listens_only=listens_only,
+    )
+    return streaming, client_ws, backend_ws
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_provider_config", [False, True], ids=["raw", "provider_config"])
+async def test_a_transcription_turn_counts_its_tokens_and_ends_the_session_over_the_limit(
+    through_provider_config: bool,
+) -> None:
+    limiter: Final = _ScriptedTurnLimiter(
+        check_error=RateLimitError(message="tpm limit reached", llm_provider="litellm_proxy", model="m")
+    )
+    streaming, client_ws, backend_ws = _transcription_session(
+        limiter, _TRANSCRIPTION_TOKEN_USAGE, through_provider_config=through_provider_config, listens_only=False
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [charge[1] for charge in limiter.charges] == [120]
+    sent: Final = [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list]
+    assert [event["type"] for event in sent] == ["conversation.item.input_audio_transcription.completed", "error"]
+    assert sent[1]["error"]["type"] == "rate_limit_exceeded"
+    backend_ws.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_provider_config", [False, True], ids=["raw", "provider_config"])
+async def test_frames_buffered_when_the_session_ends_are_counted_and_never_reach_the_client(
+    through_provider_config: bool,
+) -> None:
+    limiter: Final = _ScriptedTurnLimiter(
+        check_error=RateLimitError(message="tpm limit reached", llm_provider="litellm_proxy", model="m")
+    )
+    streaming, client_ws, _ = _transcription_session(
+        limiter,
+        _TRANSCRIPTION_TOKEN_USAGE,
+        through_provider_config=through_provider_config,
+        listens_only=False,
+        buffered_frames=(_transcription_completed(_TRANSCRIPTION_TOKEN_USAGE), "not json"),
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert ([charge[1] for charge in limiter.charges], len(limiter.checks)) == ([120, 120], 1)
+    assert [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list] == [
+        "conversation.item.input_audio_transcription.completed",
+        "error",
+    ]
+
+
+class _BatchRealtimeConfig(_PassthroughRealtimeConfig):
+    def transform_realtime_response(
+        self,
+        message: str | bytes,
+        model: str,
+        logging_obj: LiteLLMLoggingObj,
+        realtime_response_transform_input: RealtimeResponseTransformInput,
+    ) -> RealtimeResponseTypedDict:
+        passthrough: Final = super().transform_realtime_response(
+            message, model, logging_obj, realtime_response_transform_input
+        )
+        return {**passthrough, "response": json.loads(message)}
+
+
+@pytest.mark.parametrize("disconnect", (False, True))
+@pytest.mark.parametrize("filtered", (False, True))
+async def test_speech_usage_is_logged_once_even_if_the_client_leaves_during_audio_done(
+    disconnect: bool, filtered: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if filtered:
+        monkeypatch.setattr(litellm, "logged_real_time_event_types", [])
+    done: Final = {"type": "response.done", "response": {"id": "turn", "usage": {"input_characters": 19}}}
+    batch: Final = json.dumps([{"type": "response.output_audio.done", "response_id": "turn"}, done]).encode()
+    client: Final = _client_ws_that_never_sends()
+    if disconnect:
+        client.send_text = AsyncMock(side_effect=WebSocketDisconnect(code=1006))
+    backend: Final = _backend_ws_closing_with(batch, ConnectionClosed(Close(1000, ""), None))
+    session: Final = _relay_session(client, backend, _BatchRealtimeConfig())
+
+    await session.run()
+
+    expected: Final = {"type": "response.done", "response": {"usage": {"input_characters": 19}}} if filtered else done
+    assert session.logging.logged_sessions == ((expected,),)
+
+
+def _billed_transcriptions(streaming: RealTimeStreaming) -> tuple[object, ...]:
+    return tuple(
+        message
+        for message in streaming.messages
+        if isinstance(message, dict)
+        and message.get("type") == "conversation.item.input_audio_transcription.completed"
+        and "usage" in message
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_drops_mid_batch_still_has_the_batch_transcription_billed() -> None:
+    usage: Final = {"type": "duration", "seconds": 90.0}
+    batch: Final = json.dumps(
+        [
+            {"type": "input_audio_buffer.speech_stopped", "item_id": "item_1", "audio_end_ms": 0},
+            json.loads(_transcription_completed(usage)),
+        ]
+    )
+    client_ws: Final = _ga_client_ws()
+    client_ws.send_text = AsyncMock(side_effect=RuntimeError("client went away"))
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(side_effect=[batch, ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws, backend_ws, _mock_logging(), provider_config=_BatchRealtimeConfig(), model="scribe_v2_realtime"
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [message["usage"] for message in _billed_transcriptions(streaming)] == [usage]
+
+
+@pytest.mark.asyncio
+async def test_a_batch_that_crosses_the_limit_bills_each_transcription_once() -> None:
+    limiter: Final = _ScriptedTurnLimiter(
+        check_error=RateLimitError(message="tpm limit reached", llm_provider="litellm_proxy", model="m")
+    )
+    batch: Final = json.dumps([json.loads(_transcription_completed(_TRANSCRIPTION_TOKEN_USAGE)) for _ in range(2)])
+    client_ws: Final = _ga_client_ws()
+    client_ws.close = AsyncMock()
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(side_effect=[batch, ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=_BatchRealtimeConfig(),
+        model="gpt-4o-transcribe",
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (limiter,),
+        force_transcription_model="gpt-4o-transcribe",
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [charge[1] for charge in limiter.charges] == [120, 120]
+    assert len(_billed_transcriptions(streaming)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_turn_under_the_limit_keeps_the_session_open() -> None:
+    limiter: Final = _ScriptedTurnLimiter()
+    streaming, client_ws, backend_ws = _transcription_session(
+        limiter, _TRANSCRIPTION_TOKEN_USAGE, through_provider_config=False, listens_only=False
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert ([charge[1] for charge in limiter.charges], len(limiter.checks)) == ([120], 1)
+    assert [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list] == [
+        "conversation.item.input_audio_transcription.completed"
+    ]
+    backend_ws.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_response_under_the_tpm_limit_streams_to_the_client_without_a_cancel() -> None:
+    limiter: Final = _ScriptedTurnLimiter()
+    streaming, client_ws, backend_ws = _scripted_session(
+        limiter, backend_frames=(_response_created("resp_vad"), _response_done(300))
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert len(limiter.checks) == 1
+    assert [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list] == [
+        "response.created",
+        "response.done",
+    ]
+    backend_ws.send.assert_not_awaited()
+    backend_ws.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_turn_billed_by_duration_is_neither_counted_nor_refused() -> None:
+    limiter: Final = _ScriptedTurnLimiter(
+        check_error=RateLimitError(message="tpm limit reached", llm_provider="litellm_proxy", model="m")
+    )
+    streaming, client_ws, backend_ws = _transcription_session(
+        limiter, {"type": "duration", "seconds": 4.2}, through_provider_config=False, listens_only=False
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert (limiter.checks, limiter.charges) == ((), ())
+    assert [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list] == [
+        "conversation.item.input_audio_transcription.completed"
+    ]
+    backend_ws.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_session_that_only_listens_is_counted_and_never_ended() -> None:
+    limiter: Final = _ScriptedTurnLimiter(
+        check_error=RateLimitError(message="tpm limit reached", llm_provider="litellm_proxy", model="m")
+    )
+    streaming, client_ws, backend_ws = _transcription_session(
+        limiter, _TRANSCRIPTION_TOKEN_USAGE, through_provider_config=False, listens_only=True
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert ([charge[1] for charge in limiter.charges], limiter.checks) == ([120], ())
+    assert not [
+        event
+        for event in (json.loads(call.args[0]) for call in client_ws.send_text.await_args_list)
+        if event["type"] == "error"
+    ]
+    backend_ws.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_turns_are_checked_and_charged_against_the_sessions_model_group() -> None:
+    limiter: Final = _ScriptedTurnLimiter()
+    logging_obj: Final = _RecordingLogging()
+    logging_obj.model_call_details = {
+        "litellm_params": {
+            "metadata": {"model_group": "caller-supplied"},
+            "litellm_metadata": {"model_group": "realtime-group"},
+        }
+    }
+    streaming, _, _ = _scripted_session(
+        limiter,
+        client_frames=(_CLIENT_RESPONSE_CREATE,),
+        backend_frames=(_response_done(300),),
+        logging_obj=logging_obj,
+        model="gpt-realtime-deployment",
+    )
+
+    await streaming.client_ack_messages()
+    await streaming.backend_to_client_send_messages()
+
+    assert limiter.checks == (("realtime-group", CallTypes.arealtime.value),)
+    assert limiter.charges == (("realtime-group", 300),)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response_done",
+    [
+        json.dumps({"type": "response.done", "response": {"id": "resp_1"}}),
+        json.dumps({"type": "response.done", "response": {"id": "resp_1", "usage": None}}),
+        json.dumps(
+            {
+                "type": "response.done",
+                "response": {"id": "resp_1", "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}},
+            }
+        ),
+    ],
+    ids=["no-usage", "null-usage", "zero-usage"],
+)
+async def test_a_response_done_without_tokens_charges_nothing(response_done: str) -> None:
+    limiter: Final = _ScriptedTurnLimiter()
+    streaming, client_ws, _ = _scripted_session(limiter, backend_frames=(response_done,))
+
+    await streaming.backend_to_client_send_messages()
+
+    assert limiter.charges == ()
+    assert [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list] == ["response.done"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_response_done_with_usage_is_charged() -> None:
+    limiter: Final = _ScriptedTurnLimiter()
+    cancelled: Final = json.dumps(
+        {
+            "type": "response.done",
+            "response": {
+                "id": "resp_1",
+                "status": "cancelled",
+                "usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 40,
+                    "total_tokens": 240,
+                    "input_token_details": {"cached_tokens": 0, "audio_tokens": 150, "text_tokens": 50},
+                },
+            },
+        }
+    )
+    streaming, _, _ = _scripted_session(limiter, backend_frames=(cancelled,))
+
+    await streaming.backend_to_client_send_messages()
+
+    assert limiter.charges == ((_TURN_LIMITED_MODEL, 240),)
+
+
+@pytest.mark.asyncio
+async def test_backend_events_that_neither_start_nor_finish_a_response_pass_through_a_session_over_its_limit() -> None:
+    limiter: Final = _ScriptedTurnLimiter(check_error=RuntimeError("over the limit"))
+    passthrough_events: Final = (
+        json.dumps({"type": "session.updated", "session": {}}),
+        json.dumps({"type": "response.output_audio.delta", "response_id": "resp_1", "delta": "AAAA"}),
+    )
+    streaming, client_ws, backend_ws = _scripted_session(limiter, backend_frames=passthrough_events)
+
+    await streaming.backend_to_client_send_messages()
+
+    assert limiter.checks == ()
+    backend_ws.send.assert_not_awaited()
+    assert [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list] == [
+        "session.updated",
+        "response.output_audio.delta",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limiter", "user_api_key_dict"),
+    [(_ScriptedTurnLimiter(), None), (object(), UserAPIKeyAuth(api_key="hashed-key"))],
+    ids=["no-proxy-auth", "no-token-limiter"],
+)
+async def test_sessions_without_proxy_auth_or_a_token_limiter_relay_turns_unchanged(
+    limiter: object, user_api_key_dict: UserAPIKeyAuth | None
+) -> None:
+    client_ws: Final = _ga_client_ws()
+    client_ws.receive_text = AsyncMock(side_effect=[_CLIENT_RESPONSE_CREATE, Exception("connection closed")])
+    backend_ws: Final = MagicMock(send=AsyncMock())
+    backend_ws.recv = AsyncMock(
+        side_effect=[_response_created("resp_vad"), _response_done(5000), ConnectionClosed(None, None)]
+    )
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        model=_TURN_LIMITED_MODEL,
+        user_api_key_dict=user_api_key_dict,
+        turn_limiters=lambda: (limiter,),
+    )
+
+    await streaming.client_ack_messages()
+    await streaming.backend_to_client_send_messages()
+
+    assert [json.loads(call.args[0])["type"] for call in backend_ws.send.await_args_list] == ["response.create"]
+    assert [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list] == [
+        "response.created",
+        "response.done",
+    ]
+    if isinstance(limiter, _ScriptedTurnLimiter):
+        assert (limiter.checks, limiter.charges) == ((), ())
+
+
+_AVATAR_UPDATE: Final = json.dumps(
+    {"type": "session.update", "session": {"output_modalities": ["video"], "avatar": "Ben", "turn_detection": None}}
+)
+
+
+def _avatar_streaming(
+    client_messages: Sequence[str], model: str = "gemini-3.8-live"
+) -> tuple[RealTimeStreaming, MagicMock]:
+    from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
+
+    client_ws: Final = MagicMock()
+    client_ws.receive_text = AsyncMock(side_effect=[*client_messages, ConnectionClosed(None, None)])
+    client_ws.send_text = AsyncMock()
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    backend_ws.recv = AsyncMock(side_effect=[json.dumps({"setupComplete": {}}).encode(), ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=VertexAIRealtimeConfig(access_token="tok", project="my-proj", location="us-central1"),
+        model=model,
+    )
+    return streaming, backend_ws
+
+
+def _backend_frame_kinds(backend_ws: MagicMock) -> list[str]:
+    return [next(iter(json.loads(call.args[0]))) for call in backend_ws.send.await_args_list]
+
+
+def _audio_append(audio: str) -> str:
+    return json.dumps({"type": "input_audio_buffer.append", "audio": audio})
+
+
+@pytest.mark.asyncio
+async def test_avatar_setup_holds_client_content_until_setup_complete(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Vertex answers content sent before an avatar setupComplete with
+    "Session is not set up yet" and never replies to it."""
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    streaming, backend_ws = _avatar_streaming([_AVATAR_UPDATE, _TEXT_ITEM_CREATE, _RESPONSE_CREATE])
+
+    await streaming.client_ack_messages()
+    sent_before_setup_complete: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    await streaming.backend_to_client_send_messages()
+
+    assert [next(iter(frame)) for frame in sent_before_setup_complete] == ["setup"]
+    assert sent_before_setup_complete[0]["setup"]["avatarConfig"] == {"avatarName": "Ben"}
+    assert _backend_frame_kinds(backend_ws) == ["setup", "clientContent"]
+
+
+@pytest.mark.asyncio
+async def test_avatar_setup_holds_the_commit_that_triggered_it_behind_its_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    commit: Final = json.dumps({"type": "input_audio_buffer.commit"})
+    streaming, backend_ws = _avatar_streaming([_AVATAR_UPDATE, _audio_append("AAAA"), commit])
+
+    await streaming.client_ack_messages()
+    kinds_before_setup_complete: Final = _backend_frame_kinds(backend_ws)
+    await streaming.backend_to_client_send_messages()
+
+    assert kinds_before_setup_complete == ["setup"]
+    frames: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    audio_position: Final = next(
+        index for index, frame in enumerate(frames) if "audio" in frame.get("realtimeInput", {})
+    )
+    end_position: Final = next(
+        index for index, frame in enumerate(frames) if "activityEnd" in frame.get("realtimeInput", {})
+    )
+    assert 0 < audio_position < end_position
+
+
+@pytest.mark.asyncio
+async def test_avatar_setup_drops_audio_the_client_cleared_while_waiting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    clear: Final = json.dumps({"type": "input_audio_buffer.clear"})
+    streaming, backend_ws = _avatar_streaming(
+        [_AVATAR_UPDATE, _TEXT_ITEM_CREATE, _audio_append("DISCARDED"), clear, _audio_append("KEPT")]
+    )
+
+    await streaming.client_ack_messages()
+    await streaming.backend_to_client_send_messages()
+
+    sent_audio: Final = [
+        frame["realtimeInput"]["audio"]["data"]
+        for frame in (json.loads(call.args[0]) for call in backend_ws.send.await_args_list)
+        if "audio" in frame.get("realtimeInput", {})
+    ]
+    assert sent_audio == ["KEPT"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer_setup", (False, True), ids=["default_mode", "deferred_setup"])
+async def test_a_text_turn_held_for_an_avatar_setup_on_a_live_translate_model_gets_the_refusal_and_audio_goes_on(
+    monkeypatch: pytest.MonkeyPatch, defer_setup: bool
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", defer_setup, raising=False)
+    avatar_translation: Final = json.dumps(
+        {
+            "type": "session.update",
+            "session": {"avatar": "Ben", "translation_config": {"target_language_code": "ko"}},
+        }
+    )
+    streaming, backend_ws = _avatar_streaming(
+        [avatar_translation, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _audio_append("AAAA")],
+        model="gemini-4-live-translate",
+    )
+    streaming.websocket.close = AsyncMock()
+
+    await asyncio.wait_for(streaming.client_ack_messages(), timeout=5)
+    await asyncio.wait_for(streaming.backend_to_client_send_messages(), timeout=5)
+
+    assert _sent_text_turn_refusal_then_closed_with(streaming, backend_ws) == (True, [])
+
+
+@pytest.mark.asyncio
+async def test_frame_arriving_while_held_content_is_released_stays_behind_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "gemini_live_defer_setup", False, raising=False)
+    streaming, backend_ws = _avatar_streaming(
+        [_AVATAR_UPDATE, _TEXT_ITEM_CREATE, _RESPONSE_CREATE, _audio_append("FIRST"), _audio_append("SECOND")]
+    )
+    await streaming.client_ack_messages()
+    arrived: Final = asyncio.Event()
+
+    async def client_frame_arrives_mid_release(frame: str) -> None:
+        if "FIRST" in frame and not arrived.is_set():
+            arrived.set()
+            await streaming._send_to_backend(_audio_append("LATE"))
+
+    backend_ws.send = AsyncMock(side_effect=client_frame_arrives_mid_release)
+
+    await streaming.backend_to_client_send_messages()
+
+    sent_audio: Final = [
+        frame["realtimeInput"]["audio"]["data"]
+        for frame in (json.loads(call.args[0]) for call in backend_ws.send.await_args_list)
+        if "audio" in frame.get("realtimeInput", {})
+    ]
+    assert sent_audio == ["FIRST", "SECOND", "LATE"]
+
+
+_GEMINI_AUDIO_FRAME: Final = json.dumps(
+    {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "QUJD"}}]}}}
+)
+
+
+async def _relay_gemini_frames(streaming: RealTimeStreaming, *frames: str) -> None:
+    streaming.backend_ws.recv = AsyncMock(side_effect=[*frames, ConnectionClosed(None, None)])
+    await streaming.backend_to_client_send_messages()
+
+
+async def _relay_client_events(streaming: RealTimeStreaming, *events: Mapping[str, object]) -> None:
+    streaming.websocket.receive_text = AsyncMock(
+        side_effect=[*(json.dumps(event) for event in events), ConnectionClosed(None, None)]
+    )
+    await streaming.client_ack_messages()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_live_translation_is_done_before_the_next_translated_audio_opens_a_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [], model="gemini-4-live-translate")
+    streaming.logging_obj = _mock_logging()
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    cancel_sending: Final = asyncio.Event()
+
+    async def slow_client_socket(text: str) -> None:
+        cancel_sending.set()
+        await asyncio.sleep(0)
+
+    async def next_translation_while_the_cancel_is_sent() -> str:
+        if cancel_sending.is_set():
+            raise ConnectionClosed(None, None)
+        await cancel_sending.wait()
+        return _GEMINI_AUDIO_FRAME
+
+    streaming.websocket.send_text = AsyncMock(side_effect=slow_client_socket)
+    streaming.backend_ws.recv = AsyncMock(side_effect=next_translation_while_the_cancel_is_sent)
+    await asyncio.wait_for(
+        asyncio.gather(
+            _relay_client_events(streaming, {"type": "response.cancel"}),
+            streaming.backend_to_client_send_messages(),
+        ),
+        timeout=5,
+    )
+
+    after_cancel: Final = [json.loads(call.args[0]) for call in streaming.websocket.send_text.await_args_list]
+    assert [event["type"] for event in after_cancel[:5]] == [
+        "response.output_audio.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.done",
+        "response.created",
+    ], [event["type"] for event in after_cancel]
+    assert after_cancel[3]["response"]["status"] == "cancelled", after_cancel[3]
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_reaches_a_provider_that_cancels_upstream_while_a_transcript_guardrail_is_still_checking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail_checking: Final = asyncio.Event()
+    cancel_reached_the_provider: Final = asyncio.Event()
+
+    class _GuardrailStillChecking(CustomGuardrail):
+        async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
+            guardrail_checking.set()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(cancel_reached_the_provider.wait(), timeout=1)
+            return inputs
+
+    monkeypatch.setattr(
+        litellm,
+        "callbacks",
+        [
+            _GuardrailStillChecking(
+                guardrail_name="still_checking",
+                event_hook=GuardrailEventHooks.realtime_input_transcription,
+                default_on=True,
+            )
+        ],
+    )
+
+    async def provider_receives(message: str) -> None:
+        if json.loads(message)["type"] == "response.cancel":
+            cancel_reached_the_provider.set()
+
+    async def cancel_while_the_guardrail_checks() -> str:
+        await guardrail_checking.wait()
+        return json.dumps({"type": "response.cancel"})
+
+    async def hang_up() -> str:
+        raise ConnectionClosed(None, None)
+
+    backend_ws: Final = MagicMock(
+        recv=AsyncMock(
+            side_effect=[_make_transcript_event("what are the opening hours tomorrow"), ConnectionClosed(None, None)]
+        ),
+        send=AsyncMock(side_effect=provider_receives),
+    )
+    streaming: Final = RealTimeStreaming(
+        _client_ws_receiving(cancel_while_the_guardrail_checks, hang_up),
+        backend_ws,
+        _mock_logging(),
+        provider_config=_RefusingRealtimeConfig(None),
+    )
+
+    await asyncio.wait_for(
+        asyncio.gather(streaming.client_ack_messages(), streaming.backend_to_client_send_messages()), timeout=5
+    )
+
+    assert [json.loads(call.args[0])["type"] for call in backend_ws.send.await_args_list] == [
+        "response.cancel",
+        "response.create",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["gemini", "vertex_ai"])
+async def test_response_cancel_ends_the_gemini_live_response_and_stops_its_audio(monkeypatch, provider):
+    """Gemini Live has no cancel message and keeps generating, so the cancelled turn's
+    remaining audio must not reach the client and its tokens are billed on the next response."""
+    from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
+
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    if provider == "vertex_ai":
+        streaming.provider_config = VertexAIRealtimeConfig(access_token="", project="project", location="global")
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    before_cancel: Final = _events_sent_to_client(streaming)
+    response_id: Final = next(event for event in before_cancel if event["type"] == "response.created")["response"]["id"]
+
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    cancel_events: Final = _events_sent_to_client(streaming)[len(before_cancel) :]
+    assert [event["type"] for event in cancel_events] == [
+        "response.output_audio.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.done",
+    ], cancel_events
+    assert cancel_events[2]["item"]["status"] == "incomplete", cancel_events[2]
+    cancelled: Final = cancel_events[3]["response"]
+    assert (cancelled["id"], cancelled["status"], cancelled["status_details"]) == (
+        response_id,
+        "cancelled",
+        {"type": "cancelled", "reason": "client_cancelled"},
+    ), cancelled
+
+    generation_complete: Final = json.dumps({"serverContent": {"generationComplete": True}})
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        generation_complete,
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
+            }
+        ),
+        _GEMINI_AUDIO_FRAME,
+        generation_complete,
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {"promptTokenCount": 50, "responseTokenCount": 8, "totalTokenCount": 58},
+            }
+        ),
+    )
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+
+    next_turn: Final = _events_sent_to_client(streaming)[len(before_cancel) + len(cancel_events) :]
+    assert [event["type"] for event in next_turn] == [
+        "response.created",
+        "response.output_item.added",
+        "conversation.item.added",
+        "response.content_part.added",
+        "response.output_audio.delta",
+        "response.output_audio.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.done",
+    ], next_turn
+    next_done: Final = next_turn[-1]["response"]
+    assert (next_done["id"] != response_id, next_done["status"], next_done["usage"]["total_tokens"]) == (
+        True,
+        "completed",
+        100,
+    ), next_done
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_tool_call_after_response_cancel_still_reaches_the_client(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    cancelled_events: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {"toolCall": {"functionCalls": [{"id": "call_1", "name": "get_weather", "args": {"city": "Chennai"}}]}}
+        ),
+    )
+
+    after_cancel: Final = _events_sent_to_client(streaming)[len(cancelled_events) :]
+    assert "response.output_audio.delta" not in [event["type"] for event in after_cancel], after_cancel
+    tool_call_done: Final = after_cancel[-1]
+    assert tool_call_done["type"] == "response.done", after_cancel
+    assert [(item["type"], item["name"]) for item in tool_call_done["response"]["output"]] == [
+        ("function_call", "get_weather")
+    ], tool_call_done
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+
+    resumed: Final = _events_sent_to_client(streaming)[len(cancelled_events) + len(after_cancel) :]
+    assert "response.output_audio.delta" in [event["type"] for event in resumed], resumed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_that_starts_the_answer",
+    [
+        json.loads(_TEXT_ITEM_CREATE),
+        {
+            "type": "conversation.item.create",
+            "item": {"type": "function_call_output", "call_id": "call_weather", "output": '{"weather": "sunny"}'},
+        },
+    ],
+    ids=["user_text", "function_call_output"],
+)
+async def test_response_cancel_before_the_first_gemini_live_output_drops_the_whole_answer(
+    monkeypatch, event_that_starts_the_answer
+):
+    """A cancel sent while Gemini is still preparing the answer must drop it through the pause
+    between a holding line and the answer, and the dropped answer's tokens and searches are still billed."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_client_events(streaming, event_that_starts_the_answer, {"type": "response.cancel"})
+    before_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {
+                "serverContent": {
+                    "turnComplete": True,
+                    "interactionStatus": "IN_PROGRESS",
+                    "groundingMetadata": {"webSearchQueries": ["weather in Chennai"]},
+                },
+                "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
+            }
+        ),
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {"promptTokenCount": 50, "responseTokenCount": 8, "totalTokenCount": 58},
+            }
+        ),
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {
+                "serverContent": {"turnComplete": True},
+                "usageMetadata": {"promptTokenCount": 20, "responseTokenCount": 5, "totalTokenCount": 25},
+            }
+        ),
+    )
+    next_turn: Final = _events_sent_to_client(streaming)[len(before_answer) :]
+    next_turn_types: Final = [event["type"] for event in next_turn]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types.count("response.done")) == (
+        1,
+        1,
+    ), next_turn
+    next_done: Final = next_turn[-1]["response"]
+    assert (
+        next_done["status"],
+        next_done["usage"]["total_tokens"],
+        next_done["usage"]["input_tokens_details"].get("web_search_requests"),
+    ) == ("completed", 125, 1), next_done
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_with_no_gemini_live_answer_on_the_way_leaves_the_next_answer_alone(monkeypatch):
+    """Gemini can transcribe speech without answering it, so a transcript alone must not make a
+    cancel drop whatever answer comes next."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_gemini_frames(
+        streaming, json.dumps({"serverContent": {"inputTranscription": {"text": "talking to someone else"}}})
+    )
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, json.dumps({"serverContent": {"turnComplete": True}}))
+    next_turn_types: Final = [event["type"] for event in _events_sent_to_client(streaming)[len(before_answer) :]]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types[-1]) == (
+        1,
+        "response.done",
+    ), next_turn_types
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_drops_a_gemini_live_answer_asked_for_while_the_previous_one_was_playing(monkeypatch):
+    """A question typed while an older answer is still playing stays cancellable after that older
+    answer ends, until its own answer starts."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    assert _events_sent_to_client(streaming) == before_answer
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_tool_call_after_response_cancel_bills_the_cancelled_turns_searches(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+
+    await _relay_gemini_frames(
+        streaming,
+        json.dumps({"serverContent": {"groundingMetadata": {"webSearchQueries": ["weather in Chennai"]}}}),
+        json.dumps(
+            {
+                "toolCall": {"functionCalls": [{"id": "call_1", "name": "get_weather", "args": {"city": "Chennai"}}]},
+                "usageMetadata": {"promptTokenCount": 30, "responseTokenCount": 12, "totalTokenCount": 42},
+            }
+        ),
+    )
+
+    tool_call_done: Final = _events_sent_to_client(streaming)[-1]["response"]
+    assert (
+        [item["name"] for item in tool_call_done["output"]],
+        tool_call_done["usage"]["total_tokens"],
+        tool_call_done["usage"]["input_tokens_details"].get("web_search_requests"),
+    ) == (["get_weather"], 42, 1), tool_call_done
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_after_a_gemini_live_answer_finished_leaves_the_next_answer_alone(monkeypatch):
+    """A question typed during Gemini's pause before an answer gets its own response, and once that
+    answer has played a cancel with nothing in progress must not drop the answer after it."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        json.dumps({"serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"}}),
+    )
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_next_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    next_turn_types: Final = [event["type"] for event in _events_sent_to_client(streaming)[len(before_next_answer) :]]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types[-1]) == (
+        1,
+        "response.done",
+    ), next_turn_types
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_after_gemini_live_answered_a_question_with_nothing_leaves_the_next_answer_alone(
+    monkeypatch,
+):
+    """Gemini can end a turn without saying anything, and a cancel sent after that has nothing
+    to cancel, so it must not drop the answer to the next question."""
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    turn_complete: Final = json.dumps({"serverContent": {"turnComplete": True}})
+    await _relay_client_events(streaming, json.loads(_TEXT_ITEM_CREATE))
+    await _relay_gemini_frames(streaming, turn_complete)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_next_answer: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME, turn_complete)
+    next_turn_types: Final = [event["type"] for event in _events_sent_to_client(streaming)[len(before_next_answer) :]]
+    assert (next_turn_types.count("response.output_audio.delta"), next_turn_types[-1]) == (
+        1,
+        "response.done",
+    ), next_turn_types
+
+
+@pytest.mark.asyncio
+async def test_response_cancel_naming_an_older_gemini_live_response_leaves_the_current_one_playing(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel", "response_id": "resp_already_finished"})
+    before_more_audio: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    assert [event["type"] for event in _events_sent_to_client(streaming)[len(before_more_audio) :]] == [
+        "response.output_audio.delta"
+    ]
+    assert "response.done" not in [event["type"] for event in before_more_audio]
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_avatar_video_keeps_flowing_after_response_cancel(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    before_video: Final = _events_sent_to_client(streaming)
+
+    await _relay_gemini_frames(
+        streaming,
+        _GEMINI_AUDIO_FRAME,
+        json.dumps(
+            {"serverContent": {"modelTurn": {"parts": [{"inlineData": {"mimeType": "video/mp4", "data": "QUJD"}}]}}}
+        ),
+    )
+    assert [event["type"] for event in _events_sent_to_client(streaming)[len(before_video) :]] == [
+        "response.output_video.delta"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_live_session_closing_mid_cancelled_turn_still_bills_its_tokens(monkeypatch):
+    streaming, _ = _gemini_default_mode_streaming(monkeypatch, [])
+    streaming.logging_obj = _mock_logging()
+    await _relay_gemini_frames(streaming, _GEMINI_AUDIO_FRAME)
+    await _relay_client_events(streaming, {"type": "response.cancel"})
+    await _relay_gemini_frames(
+        streaming,
+        json.dumps(
+            {
+                "serverContent": {"interrupted": True},
+                "usageMetadata": {"promptTokenCount": 10, "responseTokenCount": 20, "totalTokenCount": 30},
+            }
+        ),
+    )
+
+    billed_responses: Final = [
+        message["response"] for message in streaming.messages if message.get("type") == "response.done"
+    ]
+    assert [(response["status"], response["usage"]["total_tokens"]) for response in billed_responses] == [
+        ("cancelled", 0),
+        ("cancelled", 30),
+    ], billed_responses
+
+
+def _text_delta(response_id: str) -> str:
+    return json.dumps({"type": "response.output_text.delta", "response_id": response_id, "delta": "The"})
+
+
+def _finished_response(response_id: str, status: str, input_tokens: int, output_tokens: int) -> str:
+    usage: Final = {
+        "total_tokens": input_tokens + output_tokens,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "input_token_details": {"text_tokens": input_tokens, "audio_tokens": 0, "cached_tokens": 0},
+        "output_token_details": {"text_tokens": output_tokens, "audio_tokens": 0},
+    }
+    return json.dumps({"type": "response.done", "response": {"id": response_id, "status": status, "usage": usage}})
+
+
+class _OpenAIRealtimeBackend:
+    def __init__(self, frames: Sequence[str], answers_to_cancel: Mapping[str, Sequence[str | Exception]]) -> None:
+        self._frames: Final[asyncio.Queue[str | Exception]] = asyncio.Queue()
+        self._answers_to_cancel: Final = answers_to_cancel
+        self.cancelled: tuple[str, ...] = ()
+        for frame in frames:
+            self._frames.put_nowait(frame)
+
+    def deliver(self, frame: str) -> None:
+        self._frames.put_nowait(frame)
+
+    async def recv(self, decode: bool | None = None) -> str:
+        frame: Final = await self._frames.get()
+        if isinstance(frame, Exception):
+            raise frame
+        return frame
+
+    async def send(self, message: str) -> None:
+        event: Final = json.loads(message)
+        if event["type"] != "response.cancel":
+            return
+        self.cancelled = (*self.cancelled, event["response_id"])
+        asyncio.get_running_loop().call_later(0.05, self._answer_cancel, event["response_id"])
+
+    def _answer_cancel(self, response_id: str) -> None:
+        for frame in self._answers_to_cancel.get(response_id, ()):
+            self._frames.put_nowait(frame)
+
+
+class _ClientHangingUp:
+    def __init__(self, after_event_type: str, after_count: int, relay_notices_first: bool) -> None:
+        self.headers: Final = {}
+        self.scope: Final = {"headers": []}
+        self._after_event_type: Final = after_event_type
+        self._after_count: Final = after_count
+        self._relay_notices_first: Final = relay_notices_first
+        self._hung_up: Final = asyncio.Event()
+        self._client_loop_notices: Final = asyncio.Event()
+        self.received: tuple[str, ...] = ()
+
+    async def send_text(self, text: str) -> None:
+        if self._hung_up.is_set() and self._relay_notices_first:
+            self._client_loop_notices.set()
+            raise WebSocketDisconnect(code=1006)
+        self.received = (*self.received, json.loads(text)["type"])
+        if self.received.count(self._after_event_type) == self._after_count:
+            self._hung_up.set()
+            if not self._relay_notices_first:
+                self._client_loop_notices.set()
+
+    async def receive_text(self) -> str:
+        await self._client_loop_notices.wait()
+        raise WebSocketDisconnect(code=1000)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        return None
+
+
+class _ClientHangingUpBeforeItsReadLoopNotices(_ClientHangingUp):
+    async def receive_text(self) -> str:
+        return await _wait_forever()
+
+
+class _BackendFailingOnClientMessages(_OpenAIRealtimeBackend):
+    async def send(self, message: str) -> None:
+        if json.loads(message)["type"] != "response.cancel":
+            raise RuntimeError("relay bug")
+        await super().send(message)
+
+
+class _ClientSendingMidResponse:
+    def __init__(self, message: str) -> None:
+        self.headers: Final = {}
+        self.scope: Final = {"headers": []}
+        self._message: Final = message
+        self._response_streaming: Final = asyncio.Event()
+        self._sent: Final = asyncio.Event()
+        self.closed: Final = asyncio.Event()
+        self.close_codes: tuple[int, ...] = ()
+
+    async def send_text(self, text: str) -> None:
+        if json.loads(text)["type"] == "response.output_text.delta":
+            self._response_streaming.set()
+
+    async def receive_text(self) -> str:
+        if self._sent.is_set():
+            return await _wait_forever()
+        await self._response_streaming.wait()
+        self._sent.set()
+        return self._message
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.close_codes = (*self.close_codes, code)
+        self.closed.set()
+
+
+@dataclass(slots=True)
+class _ParallelSlotTurnLimiter(_ScriptedTurnLimiter):
+    release_error: Exception | None = None
+    charges_when_released: tuple[int, ...] = ()
+
+    async def release_realtime_session_slot(self, user_api_key_dict: UserAPIKeyAuth) -> None:
+        self.charges_when_released = (*self.charges_when_released, len(self.charges))
+        if self.release_error is not None:
+            raise self.release_error
+
+
+@dataclass(frozen=True, slots=True)
+class _HungUpSession:
+    relay: _RelaySession
+    limiter: _ScriptedTurnLimiter
+
+    def billed_usage(self) -> Usage:
+        (logged_session,) = self.relay.logging.logged_sessions
+        return RealtimeAPITokenUsageProcessor.collect_and_combine_usage_from_realtime_stream_results(
+            list(logged_session)
+        )
+
+
+def _hung_up_session(
+    backend: _OpenAIRealtimeBackend,
+    client: _ClientHangingUp | _ClientSendingMidResponse | MagicMock,
+    *,
+    listens_only: bool = False,
+    open_response_usage_wait_seconds: float = 5.0,
+    usage_meter: XAIRealtimeUsageMeter | None = None,
+    limiter: _ScriptedTurnLimiter | None = None,
+) -> _HungUpSession:
+    logging: Final = _RecordingLogging()
+    logging.model_call_details["litellm_call_id"] = "call-hung-up"
+    worker: Final = _InlineLoggingWorker()
+    session_limiter: Final = _ScriptedTurnLimiter() if limiter is None else limiter
+    streaming: Final = RealTimeStreaming(
+        client,
+        backend,
+        logging,
+        model="gpt-realtime",
+        logging_worker=worker,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        turn_limiters=lambda: (session_limiter,),
+        listens_only=listens_only,
+        open_response_usage_wait_seconds=open_response_usage_wait_seconds,
+        event_normalizer=None if usage_meter is None else XAIRealtimeNormalizer(),
+        usage_meter=usage_meter,
+    )
+    return _HungUpSession(
+        relay=_RelaySession(streaming=streaming, logging=logging, worker=worker), limiter=session_limiter
+    )
+
+
+_STREAMING_RESPONSE: Final = (_response_created("resp_1"), *(_text_delta("resp_1") for _ in range(3)))
+
+
+async def _client_closed_while_waiting_on_usage(
+    session: _HungUpSession, backend: _OpenAIRealtimeBackend, client_closed: asyncio.Event, usage_frame: str
+) -> bool:
+    relay_run: Final = asyncio.ensure_future(session.relay.run())
+    await asyncio.wait_for(client_closed.wait(), timeout=1)
+    still_waiting: Final = not relay_run.done()
+    backend.deliver(usage_frame)
+    await relay_run
+    return still_waiting
+
+
+async def _warnings_while_running(session: _HungUpSession, caplog: pytest.LogCaptureFixture) -> tuple[str, ...]:
+    verbose_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=verbose_logger.name):
+            await session.relay.run()
+    finally:
+        verbose_logger.removeHandler(caplog.handler)
+    return tuple(dict.fromkeys(record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relay_notices_first", [False, True], ids=["client_loop_notices", "relay_send_fails"])
+async def test_a_client_hanging_up_mid_response_is_billed_for_the_cancelled_response(relay_notices_first: bool):
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE,
+        {
+            "resp_1": (
+                json.dumps({"type": "rate_limits.updated"}),
+                "not json",
+                _finished_response("resp_1", "cancelled", 133, 49),
+            )
+        },
+    )
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=relay_notices_first)
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ("resp_1",)
+    usage: Final = session.billed_usage()
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (133, 49, 182)
+    assert [charge[1] for charge in session.limiter.charges] == [182]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frames, answers_to_cancel, hang_up_after, billed_tokens",
+    [
+        (
+            _STREAMING_RESPONSE,
+            {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)},
+            "response.output_text.delta",
+            182,
+        ),
+        (
+            (
+                _response_created("resp_1"),
+                _finished_response("resp_1", "completed", 133, 583),
+                json.dumps({"type": "rate_limits.updated"}),
+            ),
+            {},
+            "response.done",
+            716,
+        ),
+    ],
+    ids=["mid_response", "between_responses"],
+)
+async def test_a_hang_up_only_a_failed_send_reveals_ends_the_session_cleanly(
+    frames: Sequence[str],
+    answers_to_cancel: Mapping[str, Sequence[str]],
+    hang_up_after: str,
+    billed_tokens: int,
+):
+    client: Final = _ClientHangingUpBeforeItsReadLoopNotices(hang_up_after, 1, relay_notices_first=True)
+    session: Final = _hung_up_session(_OpenAIRealtimeBackend(frames, answers_to_cancel), client)
+
+    await asyncio.wait_for(session.relay.run(), timeout=5)
+
+    assert session.billed_usage().total_tokens == billed_tokens
+    assert REALTIME_SESSION_ENDED_ABNORMALLY_KEY not in session.relay.logging.model_call_details
+    assert session.relay.logging.logged_failures == ()
+
+
+@pytest.mark.asyncio
+async def test_a_response_started_while_the_hung_up_session_drains_is_cancelled_and_billed_too():
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE,
+        {
+            "resp_1": (_response_created("resp_2"), _finished_response("resp_1", "cancelled", 133, 49)),
+            "resp_2": (_finished_response("resp_2", "cancelled", 140, 0),),
+        },
+    )
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False)
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ("resp_1", "resp_2")
+    assert session.billed_usage().total_tokens == 182 + 140
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("release_error", [None, RuntimeError("redis down")], ids=["released", "release_failed"])
+async def test_a_hung_up_session_frees_its_parallel_slot_before_waiting_on_the_cut_off_usage(
+    release_error: Exception | None,
+):
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE, {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)}
+    )
+    limiter: Final = _ParallelSlotTurnLimiter(release_error=release_error)
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False), limiter=limiter
+    )
+
+    await session.relay.run()
+
+    assert limiter.charges_when_released == (0,)
+    assert session.billed_usage().total_tokens == 182
+    assert (REALTIME_SESSION_SLOT_RELEASED_KEY in session.relay.logging.model_call_details) is (release_error is None)
+
+
+@pytest.mark.asyncio
+async def test_a_client_hanging_up_between_responses_ends_the_session_without_a_cancel():
+    backend: Final = _OpenAIRealtimeBackend(
+        (_response_created("resp_1"), _text_delta("resp_1"), _finished_response("resp_1", "completed", 133, 583)), {}
+    )
+    limiter: Final = _ParallelSlotTurnLimiter()
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.done", 1, relay_notices_first=False), limiter=limiter
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ()
+    assert limiter.charges_when_released == ()
+    assert session.billed_usage().total_tokens == 716
+
+
+@pytest.mark.asyncio
+async def test_a_hung_up_session_is_logged_once_the_usage_wait_passes_when_the_backend_never_answers_the_cancel(
+    caplog: pytest.LogCaptureFixture,
+):
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
+    session: Final = _hung_up_session(
+        backend,
+        _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False),
+        open_response_usage_wait_seconds=0.1,
+    )
+
+    warnings: Final = await _warnings_while_running(session, caplog)
+
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 0
+    assert [warning for warning in warnings if "call-hung-up (gpt-realtime)" in warning] == [
+        "Realtime session call-hung-up (gpt-realtime): the provider did not report usage for 1 cut-off response(s)"
+        " within 0.1 s, so the session is logged without it"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_provider_closing_before_it_reports_the_cut_off_usage_logs_the_session_at_once_with_a_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {"resp_1": (ConnectionClosed(None, None),)})
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False)
+    )
+
+    warnings: Final = await _warnings_while_running(session, caplog)
+
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 0
+    assert [warning.split(":")[0] for warning in warnings if "closed the connection before reporting" in warning] == [
+        "Realtime session call-hung-up (gpt-realtime)"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_zero_usage_wait_ends_a_hung_up_session_without_a_cancel_or_a_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
+    session: Final = _hung_up_session(
+        backend,
+        _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False),
+        open_response_usage_wait_seconds=0,
+    )
+
+    warnings: Final = await _warnings_while_running(session, caplog)
+
+    assert backend.cancelled == ()
+    assert session.billed_usage().total_tokens == 0
+    assert warnings == ()
+
+
+@pytest.mark.asyncio
+async def test_a_listener_hanging_up_never_cancels_the_response_of_the_call_it_listens_to():
+    backend: Final = _OpenAIRealtimeBackend(
+        _STREAMING_RESPONSE, {"resp_1": (_finished_response("resp_1", "cancelled", 133, 49),)}
+    )
+    session: Final = _hung_up_session(
+        backend, _ClientHangingUp("response.output_text.delta", 2, relay_notices_first=False), listens_only=True
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ()
+    assert len(session.relay.logging.logged_sessions) == 1
+
+
+def _audio_delta(response_id: str, seconds: float) -> str:
+    pcm16_24khz: Final = base64.b64encode(b"x" * int(seconds * 48000)).decode()
+    return json.dumps({"type": "response.output_audio.delta", "response_id": response_id, "delta": pcm16_24khz})
+
+
+@pytest.mark.asyncio
+async def test_an_xai_session_hung_up_mid_response_ends_at_once_without_cancelling_the_metered_response():
+    backend: Final = _OpenAIRealtimeBackend(
+        (_response_created("resp_1"), _audio_delta("resp_1", 0.5), _audio_delta("resp_1", 0.5)),
+        {"resp_1": (_audio_delta("resp_1", 0.5), _finished_response("resp_1", "cancelled", 0, 0))},
+    )
+    session: Final = _hung_up_session(
+        backend,
+        _ClientHangingUp("response.output_audio.delta", 2, relay_notices_first=False),
+        usage_meter=XAIRealtimeUsageMeter(),
+    )
+
+    await session.relay.run()
+
+    assert backend.cancelled == ()
+    metered: Final = session.relay.logging.model_call_details[REALTIME_METERED_USAGE_KEY]
+    assert isinstance(metered, RealtimeMeteredUsage)
+    assert metered.audio_seconds_received == 1.0
+
+
+@pytest.mark.asyncio
+async def test_an_internal_error_forwarding_a_client_message_mid_response_closes_the_client_then_bills_the_response():
+    backend: Final = _BackendFailingOnClientMessages(_STREAMING_RESPONSE, {})
+    client: Final = _ClientSendingMidResponse(json.dumps({"type": "input_audio_buffer.commit"}))
+    session: Final = _hung_up_session(backend, client)
+
+    closed_while_waiting: Final = await _client_closed_while_waiting_on_usage(
+        session, backend, client.closed, _finished_response("resp_1", "cancelled", 133, 49)
+    )
+
+    assert closed_while_waiting
+    assert client.close_codes == (1011,)
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 182
+
+
+@pytest.mark.asyncio
+async def test_an_internal_relay_error_mid_response_closes_the_client_at_once_then_bills_the_response():
+    backend: Final = _OpenAIRealtimeBackend(_STREAMING_RESPONSE, {})
+    client_ws: Final = _client_ws_that_never_sends()
+    client_ws.send_text = AsyncMock(side_effect=[None, RuntimeError("relay bug"), None])
+    client_closed: Final = asyncio.Event()
+    client_ws.close = AsyncMock(side_effect=lambda **_: client_closed.set())
+    session: Final = _hung_up_session(backend, client_ws)
+
+    closed_while_waiting: Final = await _client_closed_while_waiting_on_usage(
+        session, backend, client_closed, _finished_response("resp_1", "cancelled", 133, 49)
+    )
+
+    assert closed_while_waiting
+    assert [call.kwargs["code"] for call in client_ws.close.await_args_list] == [1011]
+    assert backend.cancelled == ("resp_1",)
+    assert session.billed_usage().total_tokens == 182

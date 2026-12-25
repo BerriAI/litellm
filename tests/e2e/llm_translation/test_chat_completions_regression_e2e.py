@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 
@@ -27,7 +28,8 @@ from pydantic import BaseModel
 from e2e_config import unique_marker
 from e2e_http import StreamingResponse, unwrap
 from e2e_metadata import Capability, Domain, Mode, Provider, Route, Subject, meta
-from lifecycle import ResourceManager
+from exact_billing import assert_default_billed, billed_family_key
+from lifecycle import ResourceManager, owned_resources
 from models import (
     ChatBody,
     ChatMessage,
@@ -39,20 +41,23 @@ from models import (
     LiteLLMParamsBody,
     TextContentPart,
     ThinkingParam,
+    served_snapshot_key,
 )
 from passthrough_client import PassthroughClient
+from proxy_client import ObservedChat
 
 pytestmark = pytest.mark.e2e
 
 COHERE_BACKEND = "cohere/command-r-08-2024"
 GEMINI_BACKEND = "gemini/gemini-3.8-flash"
-VERTEX_BACKEND: Final = "vertex_ai/gemini-2.5-flash"
+VERTEX_BACKEND: Final = "vertex_ai/gemini-3.8-flash"
 AZURE_OPENAI_BACKEND: Final = "azure/gpt-5.4-nano"
 AZURE_OPENAI_API_VERSION: Final = "v1"
 AZURE_FOUNDRY_BACKEND: Final = "azure_ai/claude-haiku-4-5"
 OPENAI_BACKEND = "openai/gpt-5.6"
 ANTHROPIC_BACKEND = "anthropic/claude-haiku-4-5-20251001"
 BEDROCK_CONVERSE_BACKEND = "bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0"
+BEDROCK_CONVERSE_CATALOG_KEY: Final = BEDROCK_CONVERSE_BACKEND.removeprefix("bedrock/")
 BEDROCK_NOVA_BACKEND: Final = "bedrock/us.amazon.nova-2-lite-v1:0"
 VERTEX_MISTRAL_BACKEND: Final = "vertex_ai/mistral-small-2503"
 VERTEX_GPT_OSS_BACKEND: Final = "vertex_ai/openai/gpt-oss-120b-maas"
@@ -448,11 +453,34 @@ class TestVertexChatCompletions:
             LiteLLMParamsBody(
                 model=VERTEX_BACKEND,
                 vertex_project="os.environ/VERTEXAI_PROJECT",
-                vertex_location="us-central1",
+                vertex_location="global",
             ),
         )
         resources.defer(lambda: client.proxy.delete_model(model_id))
         return model
+
+    @pytest.fixture(scope="class")
+    def basic_chat(self, client: PassthroughClient) -> Iterator[ObservedChat]:
+        with owned_resources(client.proxy) as resources:
+            model: Final = self._register(client, resources, "e2e-vertex-chat")
+            key: Final = resources.key()
+            yield client.proxy.observe_chat(
+                key,
+                lambda name: name == VERTEX_BACKEND,
+                lambda: client.proxy.chat(
+                    key,
+                    ChatBody(
+                        model=model,
+                        messages=[
+                            ChatMessage(
+                                role="user",
+                                content=f"Reply with the single word pong. {unique_marker()}",
+                            )
+                        ],
+                        max_tokens=1024,
+                    ),
+                ),
+            )
 
     @pytest.mark.covers(
         "llm.chat_completions.vertex.basic.nonstream.works",
@@ -467,30 +495,25 @@ class TestVertexChatCompletions:
             mode=Mode.NONSTREAM,
         )
     )
-    def test_vertex_chat_returns_content(
-        self, client: PassthroughClient, resources: ResourceManager
-    ) -> None:
-        model = self._register(client, resources, "e2e-vertex-chat")
-        key = resources.key()
-
-        response = unwrap(
-            client.proxy.chat(
-                key,
-                ChatBody(
-                    model=model,
-                    messages=[
-                        ChatMessage(
-                            role="user",
-                            content=f"Reply with the single word pong. {unique_marker()}",
-                        )
-                    ],
-                    max_tokens=32,
-                ),
-            )
-        )
+    def test_vertex_chat_returns_content(self, basic_chat: ObservedChat) -> None:
+        response = unwrap(basic_chat.response)
         assert response.choices, f"vertex chat returned no choices: {response}"
         content = response.choices[0].message.content if response.choices[0].message else None
         assert content and content.strip(), f"vertex chat returned empty content: {response}"
+
+    @meta(
+        Subject(
+            domain=Domain.COST_MAP,
+            route=Route.SPEND_REPORTING,
+            providers=(Provider.VERTEX_AI,),
+            models=(VERTEX_BACKEND,),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_vertex_chat_bills_at_loaded_default_price(
+        self, client: PassthroughClient, basic_chat: ObservedChat
+    ) -> None:
+        assert_default_billed(client.proxy, basic_chat, lambda _: VERTEX_BACKEND)
 
     @pytest.mark.covers(
         "llm.chat_completions.vertex.tool_use.nonstream.works",
@@ -525,7 +548,7 @@ class TestVertexChatCompletions:
                     ],
                     tools=[_WEATHER_TOOL],
                     tool_choice="required",
-                    max_tokens=128,
+                    max_tokens=1024,
                 ),
             )
         )
@@ -553,7 +576,7 @@ class TestVertexChatCompletions:
 
         response = unwrap(
             client.proxy.chat(
-                key, ChatBody(model=model, messages=_vision_messages(), max_tokens=32, reasoning_effort="none")
+                key, ChatBody(model=model, messages=_vision_messages(), max_tokens=256, reasoning_effort="none")
             )
         )
         _assert_describes_cat(response)
@@ -587,7 +610,7 @@ class TestVertexChatCompletions:
                         content=f"Count from 1 to 5, one number per line. {unique_marker()}",
                     )
                 ],
-                max_tokens=64,
+                max_tokens=1024,
                 stream=True,
             ),
         )
@@ -609,6 +632,29 @@ class TestAzureOpenAIChatCompletions:
         resources.defer(lambda: client.proxy.delete_model(model_id))
         return model
 
+    @pytest.fixture(scope="class")
+    def basic_chat(self, client: PassthroughClient) -> Iterator[ObservedChat]:
+        with owned_resources(client.proxy) as resources:
+            model: Final = self._register(client, resources, "e2e-azure-openai-chat")
+            key: Final = resources.key()
+            yield client.proxy.observe_chat(
+                key,
+                lambda name: served_snapshot_key(name, AZURE_OPENAI_BACKEND) == name,
+                lambda: client.proxy.chat(
+                    key,
+                    ChatBody(
+                        model=model,
+                        messages=[
+                            ChatMessage(
+                                role="user",
+                                content=f"Reply with the single word pong. {unique_marker()}",
+                            )
+                        ],
+                        max_tokens=32,
+                    ),
+                ),
+            )
+
     @pytest.mark.covers(
         "llm.chat_completions.azure_openai.basic.nonstream.works",
         exercised_on=["chat_completions"],
@@ -622,30 +668,27 @@ class TestAzureOpenAIChatCompletions:
             mode=Mode.NONSTREAM,
         )
     )
-    def test_azure_openai_chat_returns_content(
-        self, client: PassthroughClient, resources: ResourceManager
-    ) -> None:
-        model = self._register(client, resources, "e2e-azure-openai-chat")
-        key = resources.key()
-
-        response = unwrap(
-            client.proxy.chat(
-                key,
-                ChatBody(
-                    model=model,
-                    messages=[
-                        ChatMessage(
-                            role="user",
-                            content=f"Reply with the single word pong. {unique_marker()}",
-                        )
-                    ],
-                    max_tokens=32,
-                ),
-            )
-        )
+    def test_azure_openai_chat_returns_content(self, basic_chat: ObservedChat) -> None:
+        response = unwrap(basic_chat.response)
         assert response.choices, f"azure openai chat returned no choices: {response}"
         content = response.choices[0].message.content if response.choices[0].message else None
         assert content and content.strip(), f"azure openai chat returned empty content: {response}"
+
+    @meta(
+        Subject(
+            domain=Domain.COST_MAP,
+            route=Route.SPEND_REPORTING,
+            providers=(Provider.AZURE,),
+            models=(AZURE_OPENAI_BACKEND,),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_azure_openai_chat_bills_at_loaded_default_price(
+        self, client: PassthroughClient, basic_chat: ObservedChat
+    ) -> None:
+        assert_default_billed(
+            client.proxy, basic_chat, lambda row: billed_family_key(row, AZURE_OPENAI_BACKEND)
+        )
 
     @pytest.mark.covers(
         "llm.chat_completions.azure_openai.tool_use.nonstream.works",
@@ -1108,6 +1151,26 @@ class TestBedrockConverseChatCompletions:
         resources.defer(lambda: client.proxy.delete_model(model_id))
         return model
 
+    @pytest.fixture(scope="class")
+    def basic_chat(self, client: PassthroughClient) -> Iterator[ObservedChat]:
+        with owned_resources(client.proxy) as resources:
+            model: Final = self._register(client, resources, "e2e-bedrock-chat")
+            key: Final = resources.key()
+            yield client.proxy.observe_chat(
+                key,
+                lambda name: name == BEDROCK_CONVERSE_CATALOG_KEY,
+                lambda: client.proxy.chat(
+                    key,
+                    ChatBody(
+                        model=model,
+                        messages=[
+                            ChatMessage(role="user", content=f"Reply with the single word pong. {unique_marker()}")
+                        ],
+                        max_tokens=32,
+                    ),
+                ),
+            )
+
     @pytest.mark.covers(
         "llm.chat_completions.bedrock_converse.basic.nonstream.works",
         exercised_on=["chat_completions"],
@@ -1121,25 +1184,25 @@ class TestBedrockConverseChatCompletions:
             mode=Mode.NONSTREAM,
         )
     )
-    def test_bedrock_converse_chat_returns_content(
-        self, client: PassthroughClient, resources: ResourceManager
-    ) -> None:
-        model = self._register(client, resources, "e2e-bedrock-chat")
-        key = resources.key()
-
-        response = unwrap(
-            client.proxy.chat(
-                key,
-                ChatBody(
-                    model=model,
-                    messages=[ChatMessage(role="user", content=f"Reply with the single word pong. {unique_marker()}")],
-                    max_tokens=32,
-                ),
-            )
-        )
+    def test_bedrock_converse_chat_returns_content(self, basic_chat: ObservedChat) -> None:
+        response = unwrap(basic_chat.response)
         assert response.choices, f"bedrock converse chat returned no choices: {response}"
         content = response.choices[0].message.content if response.choices[0].message else None
         assert content and content.strip(), f"bedrock converse returned empty content: {response}"
+
+    @meta(
+        Subject(
+            domain=Domain.COST_MAP,
+            route=Route.SPEND_REPORTING,
+            providers=(Provider.BEDROCK,),
+            models=(BEDROCK_CONVERSE_BACKEND,),
+            mode=Mode.NONSTREAM,
+        )
+    )
+    def test_bedrock_converse_chat_bills_at_loaded_default_price(
+        self, client: PassthroughClient, basic_chat: ObservedChat
+    ) -> None:
+        assert_default_billed(client.proxy, basic_chat, lambda _: BEDROCK_CONVERSE_CATALOG_KEY)
 
     @pytest.mark.covers(
         "llm.chat_completions.bedrock_converse.basic.stream.works",

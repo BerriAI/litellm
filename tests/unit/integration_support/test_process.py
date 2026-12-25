@@ -130,10 +130,30 @@ def test_pool_limit_for_prisma_leaves_prisma_its_connections_after_the_rust_shar
     assert pool_limit_for_prisma(prisma) == limit
 
 
+@pytest.mark.parametrize(("prisma", "limit"), ((1, 2), (2, 6), (4, 8)))
+def test_pool_limit_for_prisma_adds_the_spend_log_writer_reserve_when_the_ledger_is_on(
+    prisma: int, limit: int
+) -> None:
+    assert pool_limit_for_prisma(prisma, rust_spend_log_writer=True) == limit
+
+
 @pytest.mark.parametrize("prisma", (0, -1))
 def test_pool_limit_for_prisma_refuses_fewer_than_one_prisma_connection(prisma: int) -> None:
     with pytest.raises(ValueError, match="at least one connection"):
         pool_limit_for_prisma(prisma)
+
+
+@pytest.mark.parametrize(("ledger", "limit"), ((True, 6), (False, 4)))
+def test_worker_configuration_budgets_two_prisma_connections_whether_or_not_the_ledger_is_on(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ledger: bool, limit: int
+) -> None:
+    monkeypatch.setenv("INTEGRATION_WORKER_ISOLATION", "1")
+    source: Final = tmp_path / "source.yaml"
+    source.write_text(yaml.safe_dump({"general_settings": {"use_spend_logs_ledger": ledger}}))
+    configured: Final = worker_configuration(source, tmp_path / "worker")
+    assert yaml.safe_load(configured.read_text()) == {
+        "general_settings": {"database_connection_pool_limit": limit, "use_spend_logs_ledger": ledger}
+    }
 
 
 @pytest.mark.parametrize("limit", (1, 5, 0, None, "", "bad"))

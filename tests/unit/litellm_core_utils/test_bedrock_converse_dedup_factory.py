@@ -1,10 +1,10 @@
+import litellm
 import pytest
 
 
 from litellm.litellm_core_utils.prompt_templates.factory import (
     _bedrock_converse_messages_pt,
     _deduplicate_bedrock_content_blocks,
-    _deduplicate_bedrock_tool_content,
     _sort_bedrock_assistant_content_blocks,
     BedrockConverseMessagesProcessor,
 )
@@ -89,13 +89,7 @@ def _make_duplicate_tool_use_messages():
 
 def _extract_blocks(result, role, key):
     """Extract all content blocks containing ``key`` from messages with ``role``."""
-    return [
-        block
-        for msg in result
-        if msg["role"] == role
-        for block in msg["content"]
-        if key in block
-    ]
+    return [block for msg in result if msg["role"] == role for block in msg["content"] if key in block]
 
 
 # ---------------------------------------------------------------------------
@@ -119,9 +113,7 @@ async def test_bedrock_converse_deduplicates_tool_results_async():
     """Verify the async path also deduplicates toolResult blocks with the
     same toolUseId when merging consecutive tool messages."""
     messages = _make_duplicate_tool_result_messages()
-    result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
-        messages, MODEL, PROVIDER
-    )
+    result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, PROVIDER)
 
     tool_results = _extract_blocks(result, "user", "toolResult")
     ids = [tr["toolResult"]["toolUseId"] for tr in tool_results]
@@ -223,9 +215,7 @@ async def test_bedrock_converse_deduplicates_tool_use_async():
     """Verify the async path deduplicates toolUse blocks with the same
     toolUseId when merging consecutive assistant messages."""
     messages = _make_duplicate_tool_use_messages()
-    result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
-        messages, MODEL, PROVIDER
-    )
+    result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, PROVIDER)
 
     tool_uses = _extract_blocks(result, "assistant", "toolUse")
     ids = [tu["toolUse"]["toolUseId"] for tu in tool_uses]
@@ -238,11 +228,7 @@ async def test_bedrock_converse_tool_use_sync_async_parity():
     toolUse blocks."""
     messages = _make_duplicate_tool_use_messages()
     sync_result = _bedrock_converse_messages_pt(messages, MODEL, PROVIDER)
-    async_result = (
-        await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
-            messages, MODEL, PROVIDER
-        )
-    )
+    async_result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, PROVIDER)
     assert sync_result == async_result
 
 
@@ -301,17 +287,162 @@ def test_deduplicate_preserves_blocks_with_missing_id():
     assert len(result) == 3
 
 
-def test_deduplicate_bedrock_tool_content_convenience_wrapper():
-    """The convenience wrapper should behave identically to calling the
-    generalized helper with block_key='toolResult'."""
-    blocks = [
-        {"toolResult": {"toolUseId": "id_1", "content": [{"text": "a"}]}},
-        {"toolResult": {"toolUseId": "id_1", "content": [{"text": "b"}]}},
+def _one_call_two_outputs(*between: dict, second_output: str | list[dict] = "B") -> list[dict]:
+    return [
+        {"role": "user", "content": "Run foo"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "a", "type": "function", "function": {"name": "foo", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "a", "content": "A"},
+        *between,
+        {"role": "tool", "tool_call_id": "a", "content": second_output},
     ]
 
-    assert _deduplicate_bedrock_tool_content(
-        blocks
-    ) == _deduplicate_bedrock_content_blocks(blocks, "toolResult")
+
+async def _converse_messages(messages: list[dict], use_async: bool) -> list[dict]:
+    if use_async:
+        return await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, PROVIDER)
+    return _bedrock_converse_messages_pt(messages, MODEL, PROVIDER)
+
+
+USER_CONTINUE = {"role": "user", "content": "Continue"}
+BOTH_OUTPUTS_UNDER_ONE_ID = {"toolResult": {"toolUseId": "a", "content": [{"text": "A"}, {"text": "\nB"}]}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_keeps_distinct_adjacent_outputs_of_one_tool_call(use_async):
+    result = await _converse_messages(_one_call_two_outputs(), use_async)
+
+    assert result[-1] == {"role": "user", "content": [BOTH_OUTPUTS_UNDER_ONE_ID]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_folds_tool_output_repeated_after_user_text(use_async):
+    result = await _converse_messages(_one_call_two_outputs(USER_CONTINUE), use_async)
+
+    assert result[-1] == {"role": "user", "content": [BOTH_OUTPUTS_UNDER_ONE_ID, {"text": "Continue"}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_folds_repeated_tool_output_with_modify_params(use_async, monkeypatch):
+    monkeypatch.setattr(litellm, "modify_params", True)
+    result = await _converse_messages(_one_call_two_outputs(USER_CONTINUE), use_async)
+
+    assert [msg["role"] for msg in result] == ["user", "assistant", "user", "assistant", "user"]
+    assert result[2]["content"] == [BOTH_OUTPUTS_UNDER_ONE_ID]
+    assert result[4]["content"] == [{"text": "Continue"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_keeps_every_part_of_a_repeated_tool_output(use_async: bool):
+    second_output = [{"type": "text", "text": text} for text in ("A", "B", "A")]
+    result = await _converse_messages(_one_call_two_outputs(USER_CONTINUE, second_output=second_output), use_async)
+
+    assert result[-1]["content"] == [
+        {"toolResult": {"toolUseId": "a", "content": [{"text": text} for text in ("A", "\nA", "B", "A")]}},
+        {"text": "Continue"},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_starts_a_later_text_on_a_new_line_when_an_image_sits_between_the_texts(use_async: bool):
+    pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + pixel}}
+    second_output = [image, {"type": "text", "text": "B"}]
+
+    result = await _converse_messages(_one_call_two_outputs(second_output=second_output), use_async)
+
+    tool_result_content = result[-1]["content"][0]["toolResult"]["content"]
+    assert ["image" if "image" in part else part["text"] for part in tool_result_content] == ["A", "image", "\nB"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_folds_later_search_results_of_one_tool_call_under_one_tool_result(use_async: bool):
+    searches = [
+        {"source": f"https://example.com/{title}", "title": title, "content": [{"text": title}]}
+        for title in ("foo", "bar")
+    ]
+    history = _one_call_two_outputs()
+    search_outputs = [{**history[3], "content": "", "search_results": [search]} for search in searches]
+
+    result = await _converse_messages([*history[:3], USER_CONTINUE, *search_outputs], use_async)
+
+    assert [block["toolResult"]["content"] for block in result[-1]["content"] if "toolResult" in block] == [
+        [{"text": "A"}],
+        [{"searchResult": search} for search in searches],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("between", [(), (USER_CONTINUE,)])
+async def test_bedrock_converse_sends_an_unchanged_resend_of_a_tool_output_once(use_async: bool, between: tuple):
+    messages = _one_call_two_outputs(*between)
+    result = await _converse_messages([*messages, messages[2], messages[-1]], use_async)
+
+    assert result[-1]["content"][0] == BOTH_OUTPUTS_UNDER_ONE_ID
+    assert [block for block in result[-1]["content"] if "toolResult" in block] == [BOTH_OUTPUTS_UNDER_ONE_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_gives_the_same_file_in_two_outputs_of_one_call_distinct_names(use_async: bool):
+    pdf = {"type": "file", "file": {"file_data": "data:application/pdf;base64,dGVzdA=="}}
+    messages = _one_call_two_outputs(second_output=[pdf, {"type": "text", "text": "B"}])
+    messages[2]["content"] = [pdf, {"type": "text", "text": "A"}]
+    result = await _converse_messages(messages, use_async)
+
+    (tool_result,) = result[-1]["content"]
+    names = [part["document"]["name"] for part in tool_result["toolResult"]["content"] if "document" in part]
+    assert len(names) == 2
+    assert names[1] == f"{names[0]}_2"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_sends_each_output_once_to_every_tool_use_split_from_one_call(use_async: bool):
+    messages = _one_call_two_outputs()
+    messages[1]["tool_calls"][0]["function"]["arguments"] = '{"path": "/a"}{"path": "/b"}'
+    result = await _converse_messages(messages, use_async)
+
+    tool_use_ids = [block["toolUse"]["toolUseId"] for block in result[1]["content"]]
+    assert len(set(tool_use_ids)) == 2
+    assert result[-1]["content"] == [
+        {"toolResult": {"toolUseId": tool_use_id, "content": [{"text": "A"}, {"text": "\nB"}]}}
+        for tool_use_id in tool_use_ids
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_keeps_results_separate_when_a_later_turn_reuses_the_id(use_async):
+    first_turn = _one_call_two_outputs()[:3]
+    result = await _converse_messages([*first_turn, *first_turn[1:2], {**first_turn[2], "content": "B"}], use_async)
+
+    assert [msg["content"] for msg in result if msg["role"] == "user"][1:] == [
+        [{"toolResult": {"toolUseId": "a", "content": [{"text": "A"}]}}],
+        [{"toolResult": {"toolUseId": "a", "content": [{"text": "B"}]}}],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_bedrock_converse_keeps_cache_point_of_folded_result_in_a_non_empty_turn(use_async, monkeypatch):
+    monkeypatch.setattr(litellm, "modify_params", True)
+    messages = _one_call_two_outputs(USER_CONTINUE)
+    messages[-1]["cache_control"] = {"type": "ephemeral"}
+    result = await _converse_messages(messages, use_async)
+
+    assert result[2]["content"] == [BOTH_OUTPUTS_UNDER_ONE_ID]
+    assert result[-1] == {"role": "user", "content": [{"text": "Continue"}, {"cachePoint": {"type": "default"}}]}
 
 
 # ---------------------------------------------------------------------------
@@ -326,11 +457,7 @@ async def test_bedrock_converse_sync_async_parity_with_duplicates():
     messages = _make_duplicate_tool_result_messages()
 
     sync_result = _bedrock_converse_messages_pt(messages, MODEL, PROVIDER)
-    async_result = (
-        await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
-            messages, MODEL, PROVIDER
-        )
-    )
+    async_result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, PROVIDER)
 
     assert sync_result == async_result
 
@@ -383,9 +510,7 @@ async def test_bedrock_converse_filters_empty_assistant_content_async():
         {"role": "user", "content": "How are you?"},
     ]
 
-    result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
-        messages, MODEL, PROVIDER
-    )
+    result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, PROVIDER)
 
     # Should have 3 messages: user, assistant (with merged non-empty content), user
     assert len(result) == 3
@@ -553,9 +678,7 @@ async def test_bedrock_converse_sorts_text_before_tooluse_async():
     """Verify the async path sorts text blocks before toolUse blocks in
     assistant messages."""
     messages = _make_tooluse_before_text_messages()
-    result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
-        messages, MODEL, PROVIDER
-    )
+    result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, PROVIDER)
 
     assistant_msgs = [msg for msg in result if msg["role"] == "assistant"]
     assert len(assistant_msgs) == 1
@@ -574,7 +697,27 @@ async def test_bedrock_converse_content_ordering_sync_async_parity():
     """Sync and async paths should produce identical content block ordering."""
     messages = _make_tooluse_before_text_messages()
     sync_result = _bedrock_converse_messages_pt(messages, MODEL, PROVIDER)
-    async_result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(
-        messages, MODEL, PROVIDER
-    )
+    async_result = await BedrockConverseMessagesProcessor._bedrock_converse_messages_pt_async(messages, MODEL, PROVIDER)
     assert sync_result == async_result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True])
+@pytest.mark.parametrize("search_first", [False, True])
+@pytest.mark.parametrize("split_by_user_text", [False, True])
+async def test_bedrock_converse_never_mixes_search_results_with_other_content_in_one_tool_result(
+    use_async: bool, search_first: bool, split_by_user_text: bool
+):
+    search_result = {"source": "https://example.com/foo", "title": "foo", "content": [{"text": "B"}]}
+    history = _one_call_two_outputs()
+    text_output, search_output = history[2], {**history[3], "content": "", "search_results": [search_result]}
+    first, later = (search_output, text_output) if search_first else (text_output, search_output)
+    user_text = [{"role": "user", "content": "Continue"}] if split_by_user_text else []
+
+    result = await _converse_messages([*history[:2], first, *user_text, later], use_async)
+
+    text, search = [{"text": "A"}], [{"searchResult": search_result}]
+    sent_first, sent_later = (search, text) if search_first else (text, search)
+    assert [block["toolResult"]["content"] for block in result[-1]["content"] if "toolResult" in block] == (
+        [sent_first, sent_later] if split_by_user_text else [sent_first]
+    )

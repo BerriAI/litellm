@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from pydantic import ConfigDict
-from typing_extensions import ReadOnly, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -30,6 +30,7 @@ class RealtimeResponseTransformInput(TypedDict):
 
 
 class RealtimeResponseTypedDict(TypedDict):
+    terminal_error: NotRequired[ReadOnly[bool]]
     response: OpenAIRealtimeEvents | list[OpenAIRealtimeEvents]
     current_output_item_id: str | None
     current_response_id: str | None
@@ -52,7 +53,7 @@ class RealtimeModalityResponseTransformOutput(TypedDict):
 class RealtimeQueryParams(TypedDict, total=False):
     model: str
     intent: str | None
-    # Add more fields as needed
+    call_id: ReadOnly[str]
 
 
 # ---------------------------------------------------------------------------

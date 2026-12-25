@@ -3,12 +3,17 @@ from typing import Final
 
 import pytest
 
+import litellm
+from litellm.router_api import RoutingContext
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
+    StrategyRouterDependency,
+    StrategyRouterDependencyFailure,
     capability_limit_violation,
     carries_complexity_router_settings,
     claimed_capabilities,
     classify_strategy_router_model,
+    complexity_router_default_model_violation,
     count_capability_routers,
     gated_capabilities_of,
     strategy_router_dependencies,
@@ -16,6 +21,7 @@ from litellm.router_strategy.auto_router.auto_router_model_naming import (
     validate_complexity_router_config_write,
     validate_strategy_router_model_write,
 )
+from litellm.router_strategy.complexity_router.complexity_router import ComplexityRouter
 from litellm.router_strategy.complexity_router.fuse_presets import get_fuse_presets
 from litellm.router_strategy.complexity_router.jev_classifier import DEFAULT_JEV_INSTRUCTIONS
 
@@ -171,6 +177,99 @@ def test_dual_classifier_blocks_return_a_write_validation_error(legacy_config: M
     assert "jev_classifier_config" in violation
 
 
+def _router_loads(config: Mapping[str, object]) -> bool:
+    try:
+        _ = ComplexityRouter("write-check", RoutingContext(litellm.Router()), config, derive_savings_baseline=False)
+    except ValueError:
+        return False
+    return True
+
+
+_JEV_KEY_REQUIRED: Final = "TYPESAFE_API_KEY is required"
+_LAYA: Final = {"provider": "laya", "model": "english"}
+_BESPOKE: Final = {"provider": "bespoke", "model": "nimble-latest"}
+_DATABRICKS: Final = {"provider": "databricks", "model": "ai_decide"}
+_CONNECTION_ENVIRONMENT: Final = (
+    "TYPESAFE_API_KEY",
+    "TYPESAFE_API_BASE",
+    "JEV_WRITE_KEY",
+    "JEV_WRITE_BASE",
+    "LAYA_API_BASE",
+    "LAYA_API_KEY",
+    "BESPOKE_API_BASE",
+    "BESPOKE_API_KEY",
+    "DATABRICKS_API_BASE",
+    "DATABRICKS_API_KEY",
+    "DATABRICKS_TOKEN",
+)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(
+    "classifier,environment,rejection",
+    [
+        ({}, {}, _JEV_KEY_REQUIRED),
+        ({"provider": "typesafe"}, {}, _JEV_KEY_REQUIRED),
+        ({}, {"TYPESAFE_API_KEY": "   "}, _JEV_KEY_REQUIRED),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"TYPESAFE_API_KEY": "default-key"}, _JEV_KEY_REQUIRED),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": ""}, _JEV_KEY_REQUIRED),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": "  "}, _JEV_KEY_REQUIRED),
+        ({"api_key": "os.environ/JEV_WRITE_KEY"}, {"JEV_WRITE_KEY": "referenced-key"}, None),
+        ({"api_key": "literal-key"}, {}, None),
+        ({}, {"TYPESAFE_API_KEY": "default-key"}, None),
+        (
+            {"api_key": "literal-key", "api_base": "os.environ/JEV_WRITE_BASE"},
+            {"TYPESAFE_API_BASE": "https://default-jev.test"},
+            "api_base must resolve",
+        ),
+        (
+            {"api_key": "literal-key", "api_base": "os.environ/JEV_WRITE_BASE"},
+            {"JEV_WRITE_BASE": "https://jev.test"},
+            None,
+        ),
+        ({"deployment_name": "decision-deployment"}, {}, None),
+        (_LAYA, {}, "laya requires api_base or LAYA_API_BASE"),
+        (_LAYA, {"LAYA_API_BASE": "https://laya.test"}, None),
+        ({**_LAYA, "api_base": "https://laya.test"}, {}, None),
+        (_BESPOKE, {}, "bespoke requires api_base or BESPOKE_API_BASE"),
+        (_BESPOKE, {"BESPOKE_API_BASE": "https://bespoke.test"}, None),
+        ({**_BESPOKE, "api_base": "https://bespoke.test"}, {}, None),
+        (_DATABRICKS, {}, "Databricks requires api_key"),
+        (
+            _DATABRICKS,
+            {"DATABRICKS_API_BASE": "https://workspace.test/serving-endpoints"},
+            "Databricks requires api_key",
+        ),
+        (_DATABRICKS, {"DATABRICKS_API_KEY": "workspace-key"}, "Databricks requires api_key"),
+        (
+            _DATABRICKS,
+            {"DATABRICKS_API_BASE": "https://workspace.test/serving-endpoints", "DATABRICKS_API_KEY": "workspace-key"},
+            None,
+        ),
+        ({**_DATABRICKS, "api_base": "https://workspace.test/serving-endpoints", "api_key": "workspace-key"}, {}, None),
+    ],
+)
+def test_classifier_connection_write_check_agrees_with_router_load(
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+    classifier: Mapping[str, object],
+    environment: Mapping[str, str],
+    rejection: str | None,
+) -> None:
+    for name in _CONNECTION_ENVIRONMENT:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    config: Final = {
+        "classifier_type": "jev" if legacy else "oss_classifier",
+        "jev_classifier_config" if legacy else "opensource_classifier_config": classifier,
+        "tiers": VALID_TIERS,
+    }
+    violation: Final = validate_complexity_router_config_write(config)
+    assert (violation is None, _router_loads(config)) == (rejection is None, rejection is None)
+    assert rejection is None or rejection in (violation or "")
+
+
 @pytest.mark.parametrize(
     "keyword_tier_rules,expected_fragment",
     [
@@ -300,6 +399,13 @@ def test_naming_check_ignores_the_config_entirely():
     assert "requires" in violation
 
 
+def test_default_model_check_leaves_an_unparseable_stored_config_to_the_config_check() -> None:
+    defaultless: Final = {"tiers": {"COMPLEX": "strong"}}
+    unparseable: Final = {**defaultless, "keyword_tier_rules": [{"keywords": [], "tier": "COMPLEX"}]}
+    assert complexity_router_default_model_violation(defaultless, None) is not None
+    assert complexity_router_default_model_violation(unparseable, None) is None
+
+
 def test_config_check_ignores_the_model_entirely():
     assert validate_complexity_router_config_write(complexity_router_config=None) is None
     assert (
@@ -426,6 +532,70 @@ def test_strategy_router_dependencies_never_raises_on_a_malformed_config(config)
         strategy_router_dependencies({"model": "auto_router/complexity_router", "complexity_router_config": config})
         == ()
     )
+
+
+@pytest.mark.parametrize(
+    ("include_inline_targets", "expected"),
+    [
+        (False, (" capable ", " efficient ", " judge ")),
+        (True, ("capable", "efficient", "judge")),
+    ],
+)
+def test_switchyard_write_dependencies_use_runtime_model_names(
+    include_inline_targets: bool, expected: tuple[str, str, str]
+) -> None:
+    assert strategy_router_dependencies(
+        {
+            "model": "auto_router/switchyard",
+            "switchyard_router_config": {
+                "models": {"capable": " capable ", "efficient": " efficient ", "judge": " judge "},
+                "classifier": {"kind": "llm"},
+            },
+        },
+        include_inline_targets=include_inline_targets,
+    ) == (
+        StrategyRouterDependency(expected[0], "tier"),
+        StrategyRouterDependency(expected[1], "tier"),
+        StrategyRouterDependency(expected[2], "classifier"),
+    )
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"model": "auto_router/semantic", "auto_router_config": "{"},
+        {"model": "auto_router/complexity_router", "complexity_router_config": {"tiers": {"SIMPLE": 7}}},
+        {
+            "model": "auto_router/switchyard",
+            "switchyard_router_config": {"models": {"capable": "same", "efficient": " same "}},
+        },
+    ],
+)
+def test_strategy_router_write_dependencies_return_invalid_config_failure(params: Mapping[str, object]) -> None:
+    assert strategy_router_dependencies(params, include_inline_targets=True) == StrategyRouterDependencyFailure(
+        "invalid_config"
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "config", "expected"),
+    [
+        ("adaptive_router", {"available_models": ["first"]}, (StrategyRouterDependency("first", "tier"),)),
+        ("quality_router", {"available_models": ["first"]}, (StrategyRouterDependency("first", "tier"),)),
+        ("complexity_router", {"tiers": {"SIMPLE": "first"}}, (StrategyRouterDependency("first", "tier"),)),
+        ("switchyard", {"models": {"capable": "first", "efficient": "second"}}, (
+            StrategyRouterDependency("first", "tier"), StrategyRouterDependency("second", "tier"),
+        )),
+    ],
+)
+def test_nonsemantic_write_dependencies_ignore_semantic_config_path(
+    kind: str, config: Mapping[str, object], expected: tuple[StrategyRouterDependency, ...]
+) -> None:
+    config_field: Final = "switchyard_router_config" if kind == "switchyard" else f"{kind}_config"
+    assert strategy_router_dependencies(
+        {"model": f"auto_router/{kind}", config_field: config, "auto_router_config_path": "/unused/routes.json"},
+        include_inline_targets=True,
+    ) == expected
 
 
 @pytest.mark.parametrize(

@@ -5,7 +5,7 @@ Azure AI Anthropic Token Counter implementation using the CountTokens API.
 import os
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Final
 
 from pydantic import JsonValue
 
@@ -64,7 +64,7 @@ class AzureAIAnthropicTokenCounter(BaseTokenCounter):
         model_to_use: str,
         messages: list[dict[str, JsonValue]] | None,
         contents: list[dict[str, object]] | None,
-        deployment: dict[str, Any] | None = None,
+        deployment: Mapping[str, object] | None = None,
         request_model: str = "",
         tools: list[dict[str, JsonValue]] | None = None,
         system: object | None = None,
@@ -149,8 +149,12 @@ class AzureAIAnthropicTokenCounter(BaseTokenCounter):
         context_management: CountContextManagement | None,
     ) -> TokenCountResponse | None:
         from litellm.llms.anthropic.common_utils import AnthropicError
+        from litellm.llms.azure.common_utils import has_explicit_azure_entra_credentials
 
-        api_key: Final = optional_str(litellm_params.get("api_key")) or os.getenv("AZURE_AI_API_KEY")
+        explicit_api_key: Final = optional_str(litellm_params.get("api_key"))
+        api_key: Final = explicit_api_key or (
+            None if has_explicit_azure_entra_credentials(litellm_params) else os.getenv("AZURE_AI_API_KEY")
+        )
         api_base: Final = (
             optional_str(litellm_params.get("api_base"))
             or os.getenv("AZURE_AI_API_BASE")

@@ -5,23 +5,13 @@ use litellm_secret_value::SecretValue;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use litellm_python_compat::{BigInt, json::from_json, pydantic, repr};
-
-fn python(value: &Value) -> litellm_python_compat::Value {
-    from_json(value.clone())
-}
-
-fn py_repr(value: &Value) -> String {
-    repr::repr(&python(value))
-}
-
-pub fn py_str(value: &Value) -> String {
-    repr::to_str(&python(value))
-}
-
-pub fn truthy(value: &Value) -> bool {
-    litellm_python_compat::truthy::truthy(&python(value))
-}
+use litellm_python_compat::{
+    BigInt,
+    flags::lax_bool,
+    json::{from_json, loaded_repr, loaded_str, type_name},
+    pydantic,
+    truthy::json_truthy,
+};
 
 fn py_optional(value: Option<u64>) -> String {
     value.map_or_else(|| "None".to_owned(), |value| value.to_string())
@@ -106,7 +96,10 @@ pub struct Settings {
 pub type Environment = dyn Fn(&str) -> Option<String> + Send + Sync;
 
 fn text(params: &Map<String, Value>, name: &str) -> Option<String> {
-    params.get(name).filter(|value| truthy(value)).map(py_str)
+    params
+        .get(name)
+        .filter(|value| json_truthy(value))
+        .map(loaded_str)
 }
 
 fn secret(params: &Map<String, Value>, name: &str) -> Option<SecretValue> {
@@ -121,12 +114,8 @@ fn is_blank(value: &Value) -> bool {
     matches!(value, Value::String(text) if text.is_empty())
 }
 
-pub fn lax_bool(value: &Value) -> Option<bool> {
-    pydantic::lax_bool(&python(value))
-}
-
-pub fn lax_int(value: &Value) -> Option<i128> {
-    pydantic::lax_int(&python(value)).map(|number| {
+pub fn validated_int(value: &Value) -> Option<i128> {
+    pydantic::validate_int(&from_json(value.clone())).map(|number| {
         i128::try_from(&number).unwrap_or(if number < BigInt::from(0) {
             i128::MIN
         } else {
@@ -154,22 +143,22 @@ fn positive_int(
     if reject_bool && configured.is_boolean() {
         tracing::warn!(
             "s3 logging: {setting}={} is a boolean, not an integer, using {fallback}",
-            py_repr(configured)
+            loaded_repr(configured)
         );
         return fallback;
     }
-    match lax_int(&strip_text(configured)) {
+    match validated_int(&strip_text(configured)) {
         None => {
             tracing::warn!(
                 "s3 logging: {setting}={} is not an integer, using {fallback}",
-                py_repr(configured)
+                loaded_repr(configured)
             );
             fallback
         }
         Some(bound) if bound < 1 => {
             tracing::warn!(
                 "s3 logging: {setting}={} must be at least 1, using {fallback}",
-                py_repr(configured)
+                loaded_repr(configured)
             );
             fallback
         }
@@ -184,16 +173,16 @@ fn retry_age(configured: &Value, fallback: Option<u64>) -> Option<u64> {
     if configured.is_boolean() {
         tracing::warn!(
             "s3 logging: s3_max_retry_age_seconds={} is a boolean, not an integer, falling back to {}",
-            py_repr(configured),
+            loaded_repr(configured),
             py_optional(fallback)
         );
         return fallback;
     }
-    match lax_int(&strip_text(configured)) {
+    match validated_int(&strip_text(configured)) {
         None => {
             tracing::warn!(
                 "s3 logging: s3_max_retry_age_seconds={} is not an integer, falling back to {}",
-                py_repr(configured),
+                loaded_repr(configured),
                 py_optional(fallback)
             );
             fallback
@@ -201,7 +190,7 @@ fn retry_age(configured: &Value, fallback: Option<u64>) -> Option<u64> {
         Some(bound) if bound < 0 => {
             tracing::warn!(
                 "s3 logging: s3_max_retry_age_seconds={} must be at least 0, falling back to {}",
-                py_repr(configured),
+                loaded_repr(configured),
                 py_optional(fallback)
             );
             fallback
@@ -221,10 +210,10 @@ fn flag(
     let Some(configured) = configured.filter(|value| !value.is_null() && !is_blank(value)) else {
         return unset;
     };
-    lax_bool(&strip_text(configured)).unwrap_or_else(|| {
+    lax_bool(&from_json(configured.clone())).unwrap_or_else(|| {
         tracing::warn!(
             "s3 logging: {setting}={} is not a boolean, {consequence}",
-            py_repr(configured)
+            loaded_repr(configured)
         );
         invalid
     })
@@ -237,7 +226,7 @@ fn sse_value(name: &str, value: Option<&Value>) -> Option<String> {
         Some(other) => {
             tracing::warn!(
                 "s3 logging: ignoring {name} because it has invalid type {}; expected a string",
-                python(other).type_name()
+                type_name(other)
             );
             None
         }
@@ -273,7 +262,7 @@ pub fn resolve_partition_granularity(raw: Option<&Value>) -> Granularity {
         Some(other) => {
             tracing::warn!(
                 "s3 logging: s3_partition_granularity={} is not one of day, hour, using day",
-                py_repr(other)
+                loaded_repr(other)
             );
             Granularity::Day
         }
@@ -282,14 +271,14 @@ pub fn resolve_partition_granularity(raw: Option<&Value>) -> Granularity {
 
 impl Settings {
     pub fn from_params(params: &Map<String, Value>, constants: &Constants) -> Self {
-        let truthy_param = |name: &str| params.get(name).is_some_and(truthy);
+        let truthy_param = |name: &str| params.get(name).is_some_and(json_truthy);
         let (server_side_encryption, sse_kms_key_id) = resolve_sse(
             params
                 .get("s3_server_side_encryption")
-                .filter(|value| truthy(value)),
+                .filter(|value| json_truthy(value)),
             params
                 .get("s3_sse_kms_key_id")
-                .filter(|value| truthy(value)),
+                .filter(|value| json_truthy(value)),
         );
         let max_concurrent_uploads = positive_int(
             "s3_max_concurrent_uploads",
@@ -320,7 +309,7 @@ impl Settings {
             bucket_name: text(params, "s3_bucket_name"),
             region_name: params
                 .get("s3_region_name")
-                .filter(|value| truthy(value))
+                .filter(|value| json_truthy(value))
                 .cloned(),
             endpoint_url: text(params, "s3_endpoint_url"),
             path: text(params, "s3_path"),
@@ -338,6 +327,7 @@ impl Settings {
                 external_id: None,
                 session_tags: None,
                 session_policy: None,
+                require_session_attribution: false,
             },
             use_team_prefix: truthy_param("s3_use_team_prefix"),
             use_key_prefix: truthy_param("s3_use_key_prefix"),
@@ -407,10 +397,10 @@ impl Settings {
         let Some(raw) = raw.filter(|value| !is_blank(value)) else {
             return false;
         };
-        lax_bool(&strip_text(&raw)).unwrap_or_else(|| {
+        lax_bool(&from_json(raw.clone())).unwrap_or_else(|| {
             tracing::warn!(
                 "s3 logging: s3_log_prompts_only={} is not a boolean, logging prompts only",
-                py_repr(&raw)
+                loaded_repr(&raw)
             );
             true
         })
@@ -422,7 +412,7 @@ impl Settings {
     ) -> Result<String, String> {
         let region = match &self.region_name {
             Some(Value::String(region)) => region.clone(),
-            Some(other) => return Err(invalid_region(&py_str(other))),
+            Some(other) => return Err(invalid_region(&loaded_str(other))),
             None => from_environment()?.unwrap_or_else(|| DEFAULT_REGION.to_owned()),
         };
         if valid_region(&region) {
@@ -435,7 +425,7 @@ impl Settings {
     pub fn url_region(&self) -> String {
         self.region_name
             .as_ref()
-            .map_or_else(|| "None".to_owned(), py_str)
+            .map_or_else(|| "None".to_owned(), loaded_str)
     }
 }
 
@@ -484,34 +474,7 @@ mod tests {
         #[case] value: Value,
         #[case] expected: Option<i128>,
     ) {
-        assert_eq!(lax_int(&strip_text(&value)), expected);
-    }
-
-    #[rstest]
-    #[case(json!(0), Some(false))]
-    #[case(json!(2), None)]
-    #[case(json!(1.0), Some(true))]
-    #[case(json!(0.5), None)]
-    #[case(json!(" yes "), Some(true))]
-    #[case(json!("TRUE"), Some(true))]
-    #[case(json!("off"), Some(false))]
-    #[case(json!("1.0"), None)]
-    #[case(json!("2"), None)]
-    fn booleans_parse_as_pydantic_parses_them(
-        #[case] value: Value,
-        #[case] expected: Option<bool>,
-    ) {
-        assert_eq!(lax_bool(&strip_text(&value)), expected);
-    }
-
-    #[rstest]
-    #[case(json!(["us-east-1"]), "['us-east-1']")]
-    #[case(json!({"a": true}), "{'a': True}")]
-    #[case(json!(null), "None")]
-    #[case(json!(1.5), "1.5")]
-    #[case(json!("us-east-1"), "us-east-1")]
-    fn values_print_as_python_str_prints_them(#[case] value: Value, #[case] expected: &str) {
-        assert_eq!(py_str(&value), expected);
+        assert_eq!(validated_int(&strip_text(&value)), expected);
     }
 
     #[rstest]

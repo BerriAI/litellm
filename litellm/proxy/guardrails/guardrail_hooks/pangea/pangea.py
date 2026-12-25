@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Final
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
+from typing_extensions import TypedDict, Unpack
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.dual_cache import DualCache
@@ -35,7 +36,7 @@ from litellm.types.utils import (
 )
 
 if TYPE_CHECKING:
-    from litellm.types.proxy.guardrails.guardrail_hooks.base import GuardrailConfigModel
+    from litellm.types.proxy.guardrails.guardrail_hooks.pangea import PangeaGuardrailConfigModel
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -53,6 +54,10 @@ def _choice_with_message(choice: object, rewrite: Callable[[object], object]) ->
     return {**mapping, "message": rewrite(mapping["message"])}
 
 
+class _CustomGuardrailOptions(TypedDict, total=False, extra_items=object):
+    """Base-class constructor options this guardrail forwards untouched to CustomGuardrail."""
+
+
 class PangeaGuardrailMissingSecrets(Exception):
     """Custom exception for missing Pangea secrets."""
 
@@ -61,12 +66,13 @@ class _TextCompletionRequest:
     def __init__(self, body: dict[str, object]) -> None:
         self.body = body
 
-    def get_messages(self) -> list[dict]:
+    def get_messages(self) -> list[dict[str, object]]:
         return [{"role": "user", "content": self.body["prompt"]}]
 
     # This mutates the original dict, but we'll still return it anyways
     def update_original_body(self, prompt_messages: object) -> dict[str, object]:
-        assert _json_len(prompt_messages) == 1
+        if (message_count := _json_len(prompt_messages)) != 1:
+            raise ValueError(f"Pangea returned {message_count} prompt messages, expected exactly one")
         self.body["prompt"] = subscript(subscript(prompt_messages, 0), "content")
         return self.body
 
@@ -86,7 +92,7 @@ class PangeaHandler(CustomGuardrail):
         pangea_output_recipe: str | None = None,
         api_key: str | None = None,
         api_base: str | None = None,
-        **kwargs,
+        **kwargs: Unpack[_CustomGuardrailOptions],
     ):
         """
         Initializes the PangeaHandler.
@@ -123,7 +129,7 @@ class PangeaHandler(CustomGuardrail):
             self.api_base,
         )
 
-    async def _call_pangea_ai_guard(self, api: str, payload: dict, hook_name: str) -> Mapping[str, object]:
+    async def _call_pangea_ai_guard(self, api: str, payload: dict[str, object], hook_name: str) -> Mapping[str, object]:
         """
         Makes the API call to the Pangea AI Guard endpoint.
         The function itself will raise an error in the case that a response
@@ -183,9 +189,9 @@ class PangeaHandler(CustomGuardrail):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: dict[str, object],
         call_type: str,
-    ):
+    ) -> dict[str, object] | None:
         transformer = None
         messages: object = None
         if call_type == "text_completion" or call_type == "atext_completion":
@@ -194,7 +200,7 @@ class PangeaHandler(CustomGuardrail):
         else:
             messages = data.get("messages")
 
-        ai_guard_payload: Final = {
+        ai_guard_payload: Final[dict[str, object]] = {
             "debug": False,
             "input": {"messages": messages, "tools": data.get("tools")},
             "event_type": "input",
@@ -221,7 +227,7 @@ class PangeaHandler(CustomGuardrail):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: dict[str, object],
         call_type: str,
     ):
         event_type: Final = GuardrailEventHooks.pre_call
@@ -247,7 +253,7 @@ class PangeaHandler(CustomGuardrail):
 
     async def _async_post_call_success_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         # This union isn't actually correct -- it can get other response types depending on the API called
         response: LLMResponseTypes,
@@ -265,7 +271,7 @@ class PangeaHandler(CustomGuardrail):
 
         if choices := response.get("choices"):
             if isinstance(choices, list):
-                serialized_choices: Final = []
+                serialized_choices: Final[list[object]] = []
                 for c in choices:
                     if isinstance(c, Choices):
                         try:
@@ -280,7 +286,7 @@ class PangeaHandler(CustomGuardrail):
                         serialized_choices.append(c)
                 choices = serialized_choices
 
-        ai_guard_payload: Final = {
+        ai_guard_payload: Final[dict[str, object]] = {
             "debug": False,
             "input": {
                 "messages": input_messages,
@@ -310,7 +316,7 @@ class PangeaHandler(CustomGuardrail):
     @log_guardrail_information
     async def async_post_call_success_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         # This union isn't actually correct -- it can get other response types depending on the API called
         response: LLMResponseTypes,
@@ -344,7 +350,7 @@ class PangeaHandler(CustomGuardrail):
             ) from e
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> "type[PangeaGuardrailConfigModel]":
         from litellm.types.proxy.guardrails.guardrail_hooks.pangea import (
             PangeaGuardrailConfigModel,
         )

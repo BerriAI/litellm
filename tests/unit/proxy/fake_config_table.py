@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections import ChainMap
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType, SimpleNamespace
@@ -13,7 +14,6 @@ class StoredConfigRow:
 
 
 class ConfigRows:
-
     def __init__(self, rows: Mapping[str, Mapping[str, object]]) -> None:
         self.serialized_rows: dict[str, str] = {name: json.dumps(dict(value)) for name, value in rows.items()}
 
@@ -43,8 +43,15 @@ def _any_status_matches(status: str | None, conditions: object) -> bool:
     return any(_status_matches(status, condition["approval_status"]) for condition in conditions)
 
 
-class RowsWithIds:
+def _flattened(where: Mapping[str, object]) -> Mapping[str, object]:
+    clauses: Final = where.get("AND")
+    if not isinstance(clauses, Sequence):
+        return where
+    mappings: Final = tuple(_flattened(clause) for clause in clauses if isinstance(clause, Mapping))
+    return dict(ChainMap(*mappings))
 
+
+class RowsWithIds:
     def __init__(
         self, id_field: str, ids: Iterable[str], *, approval_statuses: Mapping[str, str] = MappingProxyType({})
     ) -> None:
@@ -61,16 +68,18 @@ class RowsWithIds:
         )
 
     async def find_many(self, *, where: Mapping[str, object]) -> list[SimpleNamespace]:
-        id_filter: Final = where[self._id_field]
+        flat_where: Final = _flattened(where)
+        id_filter: Final = flat_where[self._id_field]
         assert isinstance(id_filter, Mapping)
         requested: Final = id_filter["in"]
         if not all(isinstance(row_id, str) for row_id in requested):
             raise ValueError(f"Invalid argument type. `{self._id_field}.in` should be a list of String")
-        return [SimpleNamespace(**{self._id_field: row_id}) for row_id in requested if self._row_matches(row_id, where)]
+        return [
+            SimpleNamespace(**{self._id_field: row_id}) for row_id in requested if self._row_matches(row_id, flat_where)
+        ]
 
 
 class SectionLockedTransaction:
-
     def __init__(self, litellm_config: object, section_lock: asyncio.Lock) -> None:
         self.litellm_config: Final = litellm_config
         self._section_lock: Final = section_lock
@@ -95,7 +104,6 @@ def section_locked_transactions(litellm_config: object) -> Callable[[], SectionL
 
 
 class ReplicaPrisma:
-
     def __init__(
         self,
         rows: ConfigRows,

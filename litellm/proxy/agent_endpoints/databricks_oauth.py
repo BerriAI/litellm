@@ -213,12 +213,12 @@ class DatabricksAppOAuthTokenCache(InMemoryCache):
 
     def __init__(self) -> None:
         super().__init__(default_ttl=_DEFAULT_TTL_SECONDS)
-        self._locks: dict[str, asyncio.Lock] = {}
+        self._locks: dict[object, asyncio.Lock] = {}
 
     def _get_lock(self, cache_key: str) -> asyncio.Lock:
         return self._locks.setdefault(cache_key, asyncio.Lock())
 
-    def _remove_key(self, key: str) -> None:
+    def _remove_key(self, key: object) -> None:
         # Drop the per-key lock alongside the cached token so ``_locks`` stays
         # bounded by the live key set rather than growing for every key ever seen.
         super()._remove_key(key)
@@ -297,24 +297,6 @@ class DatabricksAppOAuthTokenCache(InMemoryCache):
 
 
 databricks_app_oauth_token_cache: Final = DatabricksAppOAuthTokenCache()
-
-
-async def _resolve_token(litellm_params: Mapping[str, object] | None) -> str | None:
-    config: Final = parse_databricks_oauth_config(litellm_params)
-    if config is None:
-        return None
-    return await databricks_app_oauth_token_cache.async_get_token(config)
-
-
-async def resolve_databricks_app_auth_header(
-    litellm_params: Mapping[str, object] | None,
-) -> dict[str, str] | None:
-    """Return ``{"Authorization": "Bearer <token>"}`` for a Databricks App agent.
-
-    Returns ``None`` when the agent is not configured for Databricks App OAuth.
-    """
-    token: Final = await _resolve_token(litellm_params)
-    return None if token is None else {"Authorization": f"Bearer {token}"}
 
 
 @dataclass(frozen=True, slots=True)
