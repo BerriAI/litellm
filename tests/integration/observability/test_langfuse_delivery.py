@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import threading
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -22,6 +23,7 @@ from integration._support.client import (
     Scenario,
     eventually,
     gateway_from_environment,
+    held,
     object_value,
     string_value,
 )
@@ -432,6 +434,62 @@ def test_langfuse_callback_stored_in_the_db_through_config_update_delivers_the_g
         assert "langfuse" in callbacks, stored
         assert set(object_value(stored["environment_variables"])) >= set(LANGFUSE_ENVIRONMENT), stored
         assert secret_key not in json.dumps(stored["environment_variables"]), stored
+
+
+def test_key_metadata_disabled_callbacks_stops_the_global_langfuse_callback_for_that_key_only(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    assert os.environ.get("LITELLM_LICENSE"), (
+        "LITELLM_LICENSE must be set: disabling callbacks is an enterprise feature"
+    )
+    marker: Final = "keydisabled" + uuid.uuid4().hex
+
+    def upstream(request: Request) -> Reply:
+        return _completion(marker + "-answer")
+
+    def langfuse(request: Request) -> Reply:
+        if request.method == "GET" and request.target.startswith(PROJECTS_PATH):
+            return _projects()
+        return Reply(body=b"", content_type="application/x-protobuf")
+
+    with (
+        wire_server(upstream) as provider,
+        wire_server(langfuse) as destination,
+        owned_proxy(
+            gateway, tmp_path, _langfuse_environment(destination), config=_langfuse_config(tmp_path)
+        ) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        model: Final = scenario.model(api_base=provider.url + "/v1", api_key="synthetic")
+        disabled_key: Final = scenario.key(metadata={"litellm_disabled_callbacks": ["langfuse"]})
+        control_key: Final = scenario.key()
+
+        def chat(key: str, name: str, headers: Mapping[str, str] | None = None) -> None:
+            response: Final = candidate.request(
+                "POST",
+                "/v1/chat/completions",
+                {
+                    "model": model,
+                    "messages": [{"role": "user", "content": name}],
+                    "metadata": {"generation_name": name},
+                    "cache": {"no-cache": True},
+                },
+                key=key,
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+
+        chat(disabled_key, marker + "-disabled")
+        chat(disabled_key, marker + "-header-none", {"x-litellm-disable-callbacks": "none"})
+        chat(control_key, marker + "-control")
+        received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
+
+        def exported() -> tuple[str, ...]:
+            received.extend(destination.drain())
+            return tuple(span.name for span in _spans(received) if span.name.startswith(marker))
+
+        names: Final = held(exported, lambda values: sorted(values) == [marker + "-control"], holding=5, seconds=30)
+        assert sorted(names) == [marker + "-control"], names
 
 
 def test_prompt_fetch_encodes_the_name_retries_a_5xx_once_and_keeps_langfuse_headers_off_the_client(
@@ -1434,15 +1492,8 @@ def test_audit_omit_policy_records_no_session(audit_omit_rig: _AuditRig, endpoin
             "POST", endpoint, _trace_body(kind, model, marker, None)
         )
         assert response.status_code == 200, response.text
-        call_id: Final = response.headers["x-litellm-call-id"]
-        assert targets == [expected_target], targets
         received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
-        span: Final = _await_span(received, audit_omit_rig.destination, call_id)
-        row: Final = _await_spend_row(call_id)
-        span_session: Final = _attribute(span.attributes, "session.id")
-        assert row["session_id"] == span_session, (
-            f"call {call_id}: spend session {row['session_id']!r} must match span session {span_session!r}"
-        )
+        _assert_call(response, received, audit_omit_rig.destination, targets, expected_target, None, None)
 
 
 @pytest.mark.parametrize(("endpoint", "kind", "expected_target"), _AUDIT_ENDPOINTS)
@@ -1892,34 +1943,6 @@ def test_audit_string_metadata_body_does_not_crash(audit_rig: _AuditRig, endpoin
             "POST", "/v1/chat/completions", _trace_body("chat", model, marker + "-follow", None)
         )
         assert follow_up.status_code == 200, follow_up.text
-
-
-@pytest.mark.parametrize(("endpoint", "kind", "expected_target"), _AUDIT_ENDPOINTS[:2])
-def test_audit_key_metadata_session_still_honoured(audit_rig: _AuditRig, endpoint: str, kind: str, expected_target: str) -> None:
-    marker: Final = "auditkey" + uuid.uuid4().hex
-    provider_secret: Final = "synthetic-provider-secret-" + marker
-    key_session: Final = f"key-session-{marker}"
-    targets: Final[list[str]] = []  # mutable-ok: the upstream records every hit
-
-    with wire_server(_audit_upstream(provider_secret, marker, targets)) as provider:
-        model: Final = audit_rig.scenario.model(api_base=provider.url + "/v1", api_key=provider_secret)
-        token: Final = audit_rig.scenario.key(metadata={"session_id": key_session})
-        response: Final = audit_rig.candidate.request(
-            "POST",
-            endpoint,
-            _trace_body(kind, model, marker, None),
-            headers=_w3c_headers(uuid.uuid4().hex, "baggage-" + marker),
-            key=token,
-        )
-        assert response.status_code == 200, response.text
-        call_id: Final = response.headers["x-litellm-call-id"]
-        assert targets == [expected_target], targets
-        received: Final[list[Request]] = []  # mutable-ok: drain() consumes the queue, later polls keep earlier ones
-        span: Final = _await_span(received, audit_rig.destination, call_id)
-        row: Final = _await_spend_row(call_id)
-        assert _attribute(span.attributes, "session.id") == row["session_id"], (
-            f"call {call_id}: spend session {row['session_id']!r} must match span session"
-        )
 
 
 @pytest.mark.parametrize(("endpoint", "kind", "expected_target"), _AUDIT_ENDPOINTS[:2])

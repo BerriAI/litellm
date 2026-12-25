@@ -22,6 +22,7 @@ import litellm
 from litellm.exceptions import MidStreamFallbackError
 from litellm.llms.bedrock.chat.agentcore.transformation import AmazonAgentCoreConfig
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.types.llms.openai import AllMessageValues
 
 
 class TestAgentCoreAcceptHeader:
@@ -1337,3 +1338,45 @@ def test_get_complete_url_sends_a_non_string_runtime_endpoint_to_that_endpoint()
     )
 
     assert url.startswith(f"{vpc_endpoint}/runtimes/")
+
+
+_SPOKEN_QUESTION: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What does the audio say?"},
+            {
+                "type": "input_audio",
+                "input_audio": {"data": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=", "format": "wav"},
+            },
+        ],
+    }
+]
+_TEXT_ONLY: Final = [{"role": "user", "content": [_SPOKEN_QUESTION[0]["content"][0]]}]
+
+
+def test_estimated_usage_counts_audio_only_when_agentcore_forwards_it() -> None:
+    from litellm.types.utils import ModelResponse
+
+    def prompt_tokens(messages: list[AllMessageValues], optional_params: dict[str, object]) -> int:
+        return (
+            AmazonAgentCoreConfig()
+            .transform_response(
+                model="bedrock/agentcore/arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/test",
+                raw_response=httpx.Response(
+                    200, json={"result": {"role": "assistant", "content": [{"text": "It asks for Friday."}]}}
+                ),
+                model_response=ModelResponse(),
+                logging_obj=MagicMock(),
+                request_data={},
+                messages=messages,
+                optional_params=optional_params,
+                litellm_params={},
+                encoding=None,
+            )
+            .usage.prompt_tokens
+        )
+
+    text_only: Final = prompt_tokens(_TEXT_ONLY, {})
+    assert prompt_tokens(_SPOKEN_QUESTION, {}) == text_only
+    assert prompt_tokens(_SPOKEN_QUESTION, {"forward_multimodal_content": True}) > text_only

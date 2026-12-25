@@ -2,10 +2,10 @@ import json
 import types
 from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, TypeVar
+from typing import TYPE_CHECKING, Annotated, Final, TypeVar
 
 import httpx
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
@@ -45,16 +45,21 @@ from litellm.llms.custom_httpx.stream_close import (
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
     AllMessageValues,
+    ChatCompletionAnnotation,
     ChatCompletionRedactedThinkingBlock,
     ChatCompletionThinkingBlock,
     ChatCompletionToolCallChunk,
 )
 from litellm.types.utils import (
+    ChatCompletionDeltaToolCall,
     ChatCompletionUsageBlock,
     Delta,
+    Function,
     ModelResponse,
     ModelResponseStream,
+    ServerToolUse,
     StreamingChoices,
+    UnreportedUsage,
     Usage,
 )
 from litellm.types.utils import GenericStreamingChunk as GChunk
@@ -72,16 +77,19 @@ from ..common_utils import (
     get_bedrock_response_stream_shape,
     get_bedrock_stream_event_statuses,
     get_bedrock_tool_name,
+    invoke_takes_openai_chat_body,
     parse_bedrock_event_stream,
     served_service_tier,
 )
 
 bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
-from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
+from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig, is_nova_grounding_tool_use
 
 if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
     from botocore.model import Shape
+
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 
 converse_config: Final = AmazonConverseConfig()
 NOVA_INVOKE_STREAM_EVENT_TYPES: Final = (
@@ -93,6 +101,163 @@ NOVA_INVOKE_STREAM_EVENT_TYPES: Final = (
     "metadata",
 )
 NOVA_INVOKE_STREAM_EVENT_PAYLOAD: Final = TypeAdapter(dict[str, object])
+
+
+class _MistralInvokeChatFunction(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    arguments: str
+
+
+class _MistralInvokeChatToolCall(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    function: _MistralInvokeChatFunction
+
+
+class _MistralInvokeChatToolCalls(RootModel[tuple[_MistralInvokeChatToolCall, ...]]):
+    model_config = ConfigDict(frozen=True)
+
+
+class _MistralInvokeChatMessage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    content: Annotated[str | object, Field(union_mode="left_to_right")] = None
+    tool_calls: Annotated[_MistralInvokeChatToolCalls | object, Field(union_mode="left_to_right")] = None
+
+
+class _MistralInvokeChatChoice(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    message: _MistralInvokeChatMessage
+    finish_reason: str | None = None
+    stop_reason: str | None = None
+
+
+class _MistralInvokeChatUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+
+
+class _MistralInvokeChatEvent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    choices: Annotated[tuple[_MistralInvokeChatChoice, ...], Field(min_length=1)]
+    usage: Annotated[_MistralInvokeChatUsage | object, Field(union_mode="left_to_right")] = None
+
+
+class _OpenAIDeltaChoice(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    delta: Mapping[str, object]
+
+
+class _OpenAIDeltaEvent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    choices: Annotated[tuple[_OpenAIDeltaChoice, ...], Field(min_length=1)]
+
+
+_MISTRAL_INVOKE_EVENT: Final[TypeAdapter[_MistralInvokeChatEvent | _OpenAIDeltaEvent | Mapping[str, object]]] = (
+    TypeAdapter(
+        Annotated[_MistralInvokeChatEvent | _OpenAIDeltaEvent | Mapping[str, object], Field(union_mode="left_to_right")]
+    )
+)
+
+
+class _InvocationTokenCounts(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int = Field(alias="inputTokenCount")
+    output_tokens: int = Field(alias="outputTokenCount")
+
+
+_INVOCATION_TOKEN_COUNTS_OR_OTHER: Final[TypeAdapter[_InvocationTokenCounts | object]] = TypeAdapter(
+    Annotated[_InvocationTokenCounts | object, Field(union_mode="left_to_right")]
+)
+
+
+def _with_invocation_metrics_usage(
+    event: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: OpenAIChatCompletionStreamingHandler.chunk_parser takes a dict
+    counts: Final = _INVOCATION_TOKEN_COUNTS_OR_OTHER.validate_python(event.get("amazon-bedrock-invocationMetrics"))
+    if not isinstance(counts, _InvocationTokenCounts):
+        return dict(event)
+    return {
+        **event,
+        "usage": Usage(
+            prompt_tokens=counts.input_tokens,
+            completion_tokens=counts.output_tokens,
+            total_tokens=counts.input_tokens + counts.output_tokens,
+        ),
+    }
+
+
+def _mistral_invoke_tool_call_chunk(
+    text: str,
+    tool_calls: _MistralInvokeChatToolCalls,
+    finish_reason: str | None,
+    usage: _MistralInvokeChatUsage | None,
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(
+                    content=text or None,
+                    tool_calls=[
+                        ChatCompletionDeltaToolCall(
+                            index=index,
+                            id=call.id,
+                            type="function",
+                            function=Function(name=call.function.name, arguments=call.function.arguments),
+                        )
+                        for index, call in enumerate(tool_calls.root)
+                    ],
+                ),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage=(
+            Usage(
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                total_tokens=usage.total_tokens,
+            )
+            if usage is not None
+            else None
+        ),
+    )
+
+
+def _mistral_invoke_chat_chunk(event: _MistralInvokeChatEvent) -> GChunk | ModelResponseStream:
+    choice: Final = event.choices[0]
+    finish_reason: Final = choice.finish_reason or choice.stop_reason
+    text: Final = choice.message.content if isinstance(choice.message.content, str) else ""
+    usage: Final = event.usage if isinstance(event.usage, _MistralInvokeChatUsage) else None
+    if isinstance(choice.message.tool_calls, _MistralInvokeChatToolCalls) and choice.message.tool_calls.root:
+        return _mistral_invoke_tool_call_chunk(text, choice.message.tool_calls, finish_reason, usage)
+    return GChunk(
+        text=text,
+        is_finished=finish_reason is not None,
+        finish_reason=finish_reason or "",
+        usage=(
+            ChatCompletionUsageBlock(
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                total_tokens=usage.total_tokens,
+            )
+            if usage is not None
+            else None
+        ),
+        index=0,
+        tool_use=None,
+    )
 
 
 class AmazonCohereChatConfig:
@@ -227,7 +392,27 @@ def _stream_decoder(
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
     if bedrock_invoke_provider in ("moonshot", "openai"):
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
+    if bedrock_invoke_provider is not None and invoke_takes_openai_chat_body(model):
+        from litellm.llms.bedrock.chat.chat_completions.transformation import (
+            BedrockRuntimeChatCompletionsStreamingHandler,
+        )
+
+        return AmazonOpenAICompatibleStreamDecoder(
+            model=model,
+            sync_stream=sync_stream,
+            chunk_handler=BedrockRuntimeChatCompletionsStreamingHandler(
+                streaming_response=None, sync_stream=sync_stream
+            ),
+        )
+    if bedrock_invoke_provider == "mistral":
+        return AmazonMistralStreamDecoder(model=model, sync_stream=sync_stream, json_mode=json_mode)
     return AWSEventStreamDecoder(model=model, json_mode=json_mode)
+
+
+def get_bedrock_event_stream_decoder(
+    invoke_provider: litellm.BEDROCK_INVOKE_PROVIDERS_LITERAL | None, model: str, sync_stream: bool, json_mode: bool
+) -> "AWSEventStreamDecoder":
+    return _stream_decoder(invoke_provider, model=model, json_mode=json_mode, sync_stream=sync_stream)
 
 
 _StreamChunk = TypeVar("_StreamChunk")
@@ -478,11 +663,18 @@ class AWSEventStreamDecoder:
         self.response_id: str | None = None
         self.json_mode = json_mode
         self._current_tool_name: str | None = None
+        self._used_nova_grounding = False
+        self._blocked_by_filter = False
         self._thinking_ran = False
         self._thinking_block_index = -1
         self._thinking_content_block_index: int | None = None
         self._provider_reasoning_tokens: int | None = None
         self._llama_prompt_tokens: int | None = None
+        self._streamed_content_length = 0
+        self._content_block_index: int | None = None
+        self._content_block_start = 0
+        self._content_block_citations: tuple[CitationReferenceBlock, ...] = ()
+        self._last_text_span = (0, 0)
 
     def check_empty_tool_call_args(self) -> bool:
         """
@@ -528,6 +720,7 @@ class AWSEventStreamDecoder:
 
         thinking_blocks_list: Final[list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]] = []
         _thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock | None = None
+        starts_block: Final = self._thinking_content_block_index != content_block_index
         index: Final = self._thinking_block_index_for(content_block_index)
 
         if "text" in thinking_block:
@@ -544,7 +737,14 @@ class AWSEventStreamDecoder:
                 index=index,
             )
         if _thinking_block is not None:
-            thinking_blocks_list.append(_thinking_block)
+            # A thinking block is signed over the text written before it, so a block
+            # that follows text carries the length of that text on its first fragment.
+            if not (starts_block and self._streamed_content_length):
+                thinking_blocks_list.append(_thinking_block)
+            elif _thinking_block["type"] == "thinking":
+                thinking_blocks_list.append({**_thinking_block, "text_offset": self._streamed_content_length})
+            else:
+                thinking_blocks_list.append({**_thinking_block, "text_offset": self._streamed_content_length})
         return thinking_blocks_list
 
     def _initialize_converse_response_id(self, chunk_data: dict):
@@ -579,6 +779,9 @@ class AWSEventStreamDecoder:
                 _response_tool_name: Final = start_obj["toolUse"]["name"]
                 response_tool_name: Final = get_bedrock_tool_name(response_tool_name=_response_tool_name)
                 self._current_tool_name = response_tool_name
+                self._used_nova_grounding = self._used_nova_grounding or is_nova_grounding_tool_use(
+                    start_obj["toolUse"]
+                )
 
                 # When json_mode is True, suppress the internal json_tool_call
                 # and convert its content to text in delta events instead
@@ -648,6 +851,8 @@ class AWSEventStreamDecoder:
             thinking_blocks = self.translate_thinking_blocks(delta_obj["reasoningContent"], index)
             if thinking_blocks and len(thinking_blocks) > 0 and reasoning_content is None:
                 reasoning_content = ""  # set to non-empty string to ensure consistency with Anthropic
+        elif "citation" in delta_obj:
+            self._content_block_citations += (delta_obj["citation"],)
         elif "citationsContent" in delta_obj:
             # Handle Nova grounding citations in streaming responses
             provider_specific_fields = {
@@ -685,6 +890,35 @@ class AWSEventStreamDecoder:
             }
         return tool_use
 
+    def _flush_content_block_annotations(self) -> tuple[ChatCompletionAnnotation, ...]:
+        citations: Final = self._content_block_citations
+        self._content_block_citations = ()
+        if self._streamed_content_length > self._content_block_start:
+            self._last_text_span = (self._content_block_start, self._streamed_content_length)
+        return tuple(
+            AmazonConverseConfig.citation_to_annotation(
+                citation, start_index=self._last_text_span[0], end_index=self._last_text_span[1]
+            )
+            for citation in citations
+        )
+
+    def _converse_stream_usage(self, usage_block: ConverseTokenUsageBlock) -> Usage:
+        server_tool_use: Final = ServerToolUse(web_search_requests=1) if self._used_nova_grounding else None
+        usage: Final = converse_config.transform_usage(
+            usage_block,
+            thinking_ran=self._thinking_ran,
+            provider_reasoning_tokens=self._provider_reasoning_tokens,
+        )
+        # Bedrock ends a few streams per 1000 with all-zero usage that AWS still meters, so treat it as unreported,
+        # while a stream a guardrail or content filter blocked keeps its 0/0
+        if not usage.prompt_tokens and not usage.completion_tokens and not self._blocked_by_filter:
+            return UnreportedUsage(
+                prompt_tokens=0, completion_tokens=0, total_tokens=0, server_tool_use=server_tool_use
+            )
+        if server_tool_use is not None:
+            usage.server_tool_use = server_tool_use
+        return usage
+
     def converse_chunk_parser(self, chunk_data: dict) -> ModelResponseStream:
         try:
             # Capture the conversationId from the first messageStart event
@@ -699,6 +933,7 @@ class AWSEventStreamDecoder:
             provider_specific_fields: dict[str, object] = {}
             reasoning_content: str | None = None
             thinking_blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None = None
+            annotations: tuple[ChatCompletionAnnotation, ...] = ()
 
             content_block_index: Final = int(chunk_data.get("contentBlockIndex", 0))
             if "start" in chunk_data:
@@ -709,7 +944,12 @@ class AWSEventStreamDecoder:
                     thinking_blocks,
                 ) = self._handle_converse_start_event(start_obj, content_block_index)
             elif "delta" in chunk_data:
-                delta_obj: Final = ContentBlockDeltaEvent(**chunk_data["delta"])
+                if content_block_index != self._content_block_index:
+                    self._content_block_index = content_block_index
+                    self._content_block_start = self._streamed_content_length
+                delta_obj: Final = ContentBlockDeltaEvent(
+                    **chunk_data["delta"]  # pyright: ignore[reportUnknownArgumentType]  # untyped Bedrock stream JSON
+                )
                 (
                     text,
                     tool_use,
@@ -719,19 +959,22 @@ class AWSEventStreamDecoder:
                 ) = self._handle_converse_delta_event(delta_obj, content_block_index)
             elif "contentBlockIndex" in chunk_data:  # stop block, no 'start' or 'delta' object
                 tool_use = self._handle_converse_stop_event(content_block_index)
+                annotations = self._flush_content_block_annotations()
             elif "stopReason" in chunk_data:
                 finish_reason = map_finish_reason(chunk_data.get("stopReason", "stop"))
+                match chunk_data:
+                    case {"stopReason": "guardrail_intervened" | "content_filtered"}:
+                        self._blocked_by_filter = True
+                    case dict():
+                        self._blocked_by_filter = False
                 self._provider_reasoning_tokens = AmazonConverseConfig.thinking_tokens_from_additional_fields(
                     chunk_data.get("additionalModelResponseFields")
                 )
             elif "usage" in chunk_data:
-                usage = converse_config.transform_usage(
-                    chunk_data.get("usage", {}),
-                    thinking_ran=self._thinking_ran,
-                    provider_reasoning_tokens=self._provider_reasoning_tokens,
-                )
+                usage = self._converse_stream_usage(chunk_data.get("usage", {}))
             if thinking_blocks:
                 self._thinking_ran = True
+            self._streamed_content_length += len(text)
 
             trace: Final = chunk_data.get("trace")
             carries_message_content: Final = bool(trace) or any(
@@ -751,20 +994,24 @@ class AWSEventStreamDecoder:
                             provider_specific_fields=(provider_specific_fields if provider_specific_fields else None),
                             thinking_blocks=thinking_blocks,
                             reasoning_content=reasoning_content,
+                            annotations=list(annotations) or None,
                         ),
                     )
                 ],
                 id=self.response_id,
                 model=self.model,
-                usage=usage,
+                usage=None if isinstance(usage, UnreportedUsage) else usage,
                 provider_specific_fields=model_response_provider_specific_fields,
+            )
+            parsed: Final = (
+                response.model_copy(update={"usage": usage}) if isinstance(usage, UnreportedUsage) else response
             )
 
             match chunk_data:
                 case {"serviceTier": {"type": str(tier)}} if tier:
-                    return _with_served_service_tier(response, tier)
+                    return _with_served_service_tier(parsed, tier)
                 case dict():
-                    return response
+                    return parsed
         except Exception as e:
             raise Exception(f"Received streaming error - {e}")
 
@@ -1025,14 +1272,37 @@ class AmazonOpenAICompatibleStreamDecoder(AWSEventStreamDecoder):
         self,
         model: str,
         sync_stream: bool,
+        chunk_handler: "OpenAIChatCompletionStreamingHandler | None" = None,
     ) -> None:
         super().__init__(model=model)
         from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 
-        self.openai_model_response_iterator = OpenAIChatCompletionStreamingHandler(
+        self.openai_model_response_iterator = chunk_handler or OpenAIChatCompletionStreamingHandler(
             streaming_response=None,
             sync_stream=sync_stream,
         )
 
     def _chunk_parser(self, chunk_data: dict[str, object]) -> ModelResponseStream:
         return self.openai_model_response_iterator.chunk_parser(chunk=chunk_data)
+
+
+class AmazonMistralStreamDecoder(AWSEventStreamDecoder):
+    def __init__(self, model: str, sync_stream: bool, json_mode: bool | None = False) -> None:
+        super().__init__(model=model, json_mode=json_mode)
+        from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+
+        self._openai_chunks: Final = OpenAIChatCompletionStreamingHandler(
+            streaming_response=None, sync_stream=sync_stream
+        )
+
+    def _chunk_parser(
+        self,
+        chunk_data: dict[str, object],  # mutable-ok: mirrors override contract
+    ) -> GChunk | ModelResponseStream | dict[str, object]:  # mutable-ok: mirrors override contract
+        match _MISTRAL_INVOKE_EVENT.validate_python(chunk_data):
+            case _MistralInvokeChatEvent() as event:
+                return _mistral_invoke_chat_chunk(event)
+            case _OpenAIDeltaEvent():
+                return self._openai_chunks.chunk_parser(chunk=_with_invocation_metrics_usage(chunk_data))
+            case _:
+                return super()._chunk_parser(chunk_data)

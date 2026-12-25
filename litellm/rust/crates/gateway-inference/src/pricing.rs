@@ -31,18 +31,20 @@ use std::sync::{Arc, LazyLock};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use litellm_auth::VertexParams;
 use litellm_cost::adjust::CostConfig;
+use litellm_cost::candidates::{CallIdentity, Named, PricingTable, TokenCall, price_token_call};
 use litellm_cost::receipt::Receipt;
 use litellm_inference::Error as InferenceError;
-use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity, price_call};
+use litellm_inference_messages::{OutputCount, PricedCall, Pricing, PricingIdentity};
 use litellm_llms::{bedrock_mantle::messages::transformation as mantle, vertex_ai::common_utils};
 use litellm_model_catalog::wire::EntryWire;
-use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, PricingContext};
+use litellm_model_catalog::{Catalog, CostLookup, CostMap, KnownNames, LoweredRow, PricingContext};
 use litellm_router_core::Deployment;
 use litellm_secrets::source::SecretSource;
 use litellm_token_counter::TokenCounter;
 use serde_json::{Map, Value};
 
 use crate::Error;
+use crate::base_model_billing::{BilledUnder, billed_under};
 
 const RENAMED_MODELS: [&str; 6] = [
     "gpt-35-turbo",
@@ -100,6 +102,17 @@ impl CostMapPricing {
     }
 }
 
+/// The model `deployment` names the prices of, its `model_info`'s before its params'.
+pub fn base_model(deployment: &Deployment) -> Option<&str> {
+    [
+        deployment.model_info.raw.get("base_model"),
+        deployment.params.extra.get("base_model"),
+    ]
+    .into_iter()
+    .filter_map(|named| named?.as_str())
+    .find(|name| !name.is_empty())
+}
+
 /// How `catalog` is read: its own providers are the names a model path may start with.
 fn context(catalog: &Catalog, config: Arc<CostConfig>) -> PricingContext {
     let providers = catalog
@@ -124,11 +137,43 @@ impl Pricing for CostMapPricing {
     fn price(&self, call: &PricedCall) -> Option<Receipt> {
         let read = self.read();
         let lookup = CostLookup::new(read.cost_map.catalog(), &read.context);
-        price_call(&lookup, call, jiff::Timestamp::now())
+        let token_call = call.token_call(jiff::Timestamp::now());
+        let named = match token_call.named {
+            Named::Call(identity) => Named::Call(billed_as_its_base_model(identity, &lookup)?),
+            named @ Named::Model { .. } => named,
+        };
+        price_token_call(
+            &lookup,
+            TokenCall {
+                named,
+                ..token_call
+            },
+            None::<fn(&str) -> LoweredRow>,
+        )
     }
 
     fn output_count(&self) -> Option<&dyn OutputCount> {
         Some(self)
+    }
+}
+
+/// `identity` with the provider its `base_model` is billed under, or `None` for one left to Python.
+/// Only the walk's identity changes provider, so a discount stays on the provider the call was sent
+/// to.
+fn billed_as_its_base_model(
+    identity: CallIdentity,
+    table: &impl PricingTable,
+) -> Option<CallIdentity> {
+    let Some(named) = identity.base_model.as_deref() else {
+        return Some(identity);
+    };
+    match billed_under(table, &identity.provider, named) {
+        BilledUnder::CallsProvider => Some(identity),
+        BilledUnder::RowsProvider(provider) => Some(CallIdentity {
+            provider: <&str>::from(provider).to_owned(),
+            ..identity
+        }),
+        BilledUnder::Python => None,
     }
 }
 
@@ -250,6 +295,8 @@ fn sets_prices(fields: &Map<String, Value>, wire: &EntryWire) -> bool {
         || wire.residency_uplift_eu.is_some()
         || wire.residency_uplift_us.is_some()
         || wire.fedramp_uplift.is_some()
+        || wire.completion_window_discount_2h.is_some()
+        || wire.completion_window_discount_8h.is_some()
         || CUSTOM_PRICING_KEYS_OUTSIDE_PRICES
             .iter()
             .any(|key| fields.get(*key).is_some_and(|value| !value.is_null()))
@@ -281,8 +328,7 @@ pub(crate) fn identity(
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
     Some(PricingIdentity {
         deployment_id: Some(deployment.id.clone()),
-        base_model: text(params.extra.get("base_model"))
-            .or_else(|| text(model_info.get("base_model"))),
+        base_model: base_model(deployment).map(str::to_owned),
         region: match regional {
             Some(Regional::Mantle) => {
                 mantle::cost_region(deployment.provider(), &params.model, params, env_lookup)
@@ -383,6 +429,141 @@ mod tests {
         assert!((receipt.total - listed).abs() < 1e-12);
     }
 
+    /// A deployment's `base_model` prices its call as Python's `completion_cost` prices it, or leaves it
+    /// unpriced for Python. The call counts 1000 input and 100 output tokens, and each row's output rate
+    /// is ten times its input rate.
+    #[rstest]
+    #[case::one_priced_by_the_calls_provider(
+        "anthropic",
+        "claude-served-9",
+        "claude-own-9",
+        Some(4.0)
+    )]
+    #[case::anthropics_own_row_on_bedrock(
+        "bedrock",
+        "anthropic.claude-served-9",
+        "claude-own-9",
+        Some(4.0)
+    )]
+    #[case::anthropics_own_row_named_with_its_provider(
+        "bedrock",
+        "anthropic.claude-served-9",
+        "anthropic/claude-own-9",
+        Some(4.0)
+    )]
+    #[case::vertex_ais_own_row_on_anthropic(
+        "anthropic",
+        "claude-served-9",
+        "vertex_ai/claude-vertex-9",
+        Some(10.0)
+    )]
+    #[case::bedrocks_own_row_on_anthropic(
+        "anthropic",
+        "claude-served-9",
+        "anthropic.claude-served-9",
+        Some(6.0)
+    )]
+    #[case::one_no_row_names_is_left_to_python(
+        "anthropic",
+        "claude-served-9",
+        "claude-unlisted-9",
+        None
+    )]
+    #[case::one_only_another_spelling_names_is_left_to_python(
+        "bedrock",
+        "anthropic.claude-served-9",
+        "claude-vertex-9",
+        None
+    )]
+    #[case::another_providers_row_is_left_to_python(
+        "anthropic",
+        "claude-served-9",
+        "gemini/other-9",
+        None
+    )]
+    #[case::a_row_listed_under_a_provider_the_route_does_not_price_is_left_to_python(
+        "anthropic",
+        "claude-served-9",
+        "gpt-other-9",
+        None
+    )]
+    fn a_call_is_priced_under_its_deployments_base_model(
+        #[case] provider: &str,
+        #[case] model: &str,
+        #[case] base_model: &str,
+        #[case] total: Option<f64>,
+    ) {
+        let pricing = CostMapPricing::new(
+            Arc::new(ArcSwap::from_pointee(rows_of_several_providers())),
+            CostConfig::default(),
+        );
+
+        let receipt = pricing.price(&call_with_base_model(provider, model, base_model));
+
+        assert_eq!(receipt.map(|receipt| rounded(receipt.total)), total);
+    }
+
+    /// A call billed under its `base_model`'s provider keeps the discount of the provider it was sent to.
+    #[rstest]
+    #[case::of_the_provider_the_call_was_sent_to("bedrock", 3.0)]
+    #[case::of_the_base_models_provider("anthropic", 4.0)]
+    fn a_discount_stays_on_the_calls_provider_under_a_base_model(
+        #[case] discounted: &str,
+        #[case] total: f64,
+    ) {
+        let pricing = CostMapPricing::new(
+            Arc::new(ArcSwap::from_pointee(rows_of_several_providers())),
+            CostConfig {
+                discounts: Discounts::new([(discounted.to_owned(), 0.25)]),
+                ..CostConfig::default()
+            },
+        );
+
+        let receipt = pricing
+            .price(&call_with_base_model(
+                "bedrock",
+                "anthropic.claude-served-9",
+                "claude-own-9",
+            ))
+            .unwrap();
+
+        assert_eq!(rounded(receipt.total), total);
+    }
+
+    fn rounded(total: f64) -> f64 {
+        (total * 1e9).round() / 1e9
+    }
+
+    fn call_with_base_model(provider: &str, model: &str, base_model: &str) -> PricedCall {
+        PricedCall {
+            provider: provider.to_owned(),
+            identity: PricingIdentity {
+                base_model: Some(base_model.to_owned()),
+                ..call(model).identity
+            },
+            ..call(model)
+        }
+    }
+
+    fn rows_of_several_providers() -> CostMap {
+        let row = |provider: &str, input: f64| json!({"litellm_provider": provider, "mode": "chat", "input_cost_per_token": input, "output_cost_per_token": input * 10.0});
+        CostMap::read(
+            json!({
+                "claude-served-9": row("anthropic", 0.001),
+                "claude-own-9": row("anthropic", 0.002),
+                "anthropic.claude-served-9": row("bedrock", 0.003),
+                "gemini/other-9": row("gemini", 0.004),
+                "vertex_ai/claude-vertex-9": row("vertex_ai-anthropic_models", 0.005),
+                "gpt-other-9": row("openai", 0.006),
+            })
+            .to_string()
+            .as_bytes(),
+            None,
+            IntegrityLimits::UNCHECKED,
+        )
+        .unwrap()
+    }
+
     fn mantle_call(model: &str, region: &str, usage: TokenUsage) -> PricedCall {
         PricedCall {
             provider: "bedrock_mantle".to_owned(),
@@ -438,11 +619,10 @@ mod tests {
         );
     }
 
-    /// Python bills a Mantle web search per call at the row's medium context price, one call when the response
-    /// reports none.
+    /// Python bills a Mantle web search per reported call at the row's medium context price.
     #[rstest]
     #[case::the_reported_requests(2, 2.0)]
-    #[case::one_call_for_none_reported(0, 1.0)]
+    #[case::no_fee_for_zero_reported(0, 0.0)]
     fn a_bedrock_mantle_web_search_is_billed_per_call(#[case] requests: u64, #[case] calls: f64) {
         let cost_map = CostMap::from_bundled();
         let model = "anthropic.claude-opus-5-5";
@@ -526,6 +706,7 @@ mod tests {
     #[case::a_cost_map_priced_deployment(json!({}), json!({}), Some(None))]
     #[case::a_base_model_in_its_params(json!({"base_model": "claude-opus-5-5"}), json!({}), Some(Some("claude-opus-5-5")))]
     #[case::a_base_model_in_its_model_info(json!({}), json!({"base_model": "claude-opus-5-5"}), Some(Some("claude-opus-5-5")))]
+    #[case::a_base_model_in_both_takes_its_model_infos(json!({"base_model": "claude-haiku-5-5"}), json!({"base_model": "claude-opus-5-5"}), Some(Some("claude-opus-5-5")))]
     #[case::custom_pricing_in_its_params(json!({"input_cost_per_token": 0.000001}), json!({}), None)]
     #[case::custom_pricing_in_its_model_info(json!({}), json!({"output_cost_per_token": 0.000002}), None)]
     #[case::off_peak_pricing_in_its_model_info(json!({}), json!({"off_peak_pricing": {}}), None)]
@@ -534,6 +715,7 @@ mod tests {
     #[case::a_band_and_tier_combination(json!({}), json!({"input_cost_per_token_above_512k_tokens_priority": 0.000001}), None)]
     #[case::tiered_pricing(json!({"tiered_pricing": [{"range": [0, 1000], "input_cost_per_token": 0.000001}]}), json!({}), None)]
     #[case::an_uplift_multiplier(json!({}), json!({"fedramp_uplift_multiplier": 1.2}), None)]
+    #[case::a_completion_window_discount(json!({}), json!({"background_completion_window_discount_multiplier_2h": 0.7}), None)]
     #[case::a_cache_hit_rate(json!({"input_cost_per_token_cache_hit": 0.000001}), json!({}), None)]
     #[case::a_rate_the_cost_map_has_no_meter_for(json!({}), json!({"search_queries_cost_per_query": 0.01}), None)]
     #[case::a_custom_pricing_key_left_unset(json!({"input_cost_per_token": null}), json!({}), Some(None))]

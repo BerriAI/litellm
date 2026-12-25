@@ -5,7 +5,6 @@ from litellm.cost.entry import (
     completion_cost,
     get_response_cost_from_hidden_params,
     response_cost_calculator,
-    split_reported_cost_by_cost_map_ratio,
 )
 from litellm.cost.ocr.calculator import OCRPricing, OCRPricingField, ocr_batch_cost, ocr_cost
 from litellm.cost.realtime.calculator import (
@@ -78,7 +77,6 @@ __all__ = (
     "response_cost_calculator",
     "rust_priced_cost",
     "select_model_name_for_cost_calc",
-    "split_reported_cost_by_cost_map_ratio",
     "store_receipt_breakdown",
     "transcription_cost",
     "unpriced_bedrock_arn",

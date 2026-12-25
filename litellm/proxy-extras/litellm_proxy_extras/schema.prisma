@@ -268,6 +268,7 @@ model LiteLLM_ProxyModelTable {
 // Agents on proxy
 model LiteLLM_AgentsTable {
   agent_id String @id @default(uuid())
+  version Int @default(0) @ignore
   agent_name String @unique
   litellm_params Json?
   agent_card_params Json
@@ -292,6 +293,32 @@ model LiteLLM_AgentsTable {
   created_by String
   updated_at    DateTime               @default(now()) @updatedAt @map("updated_at")
   updated_by String
+}
+
+model LiteLLM_AgentRevision {
+  id              String    @id @default(uuid())
+  resource_type   String    @default("agent")
+  resource_id     String
+  team_id         String?
+  team_created_at DateTime? @client.Timestamptz(3)
+  kind            String
+  made_from       Int?
+  version         Int?
+  restored_from   Int?
+  status          String
+  created_by      String
+  created_at      DateTime  @default(now()) @client.Timestamptz(3)
+  decided_by      String?
+  decided_at      DateTime? @client.Timestamptz(3)
+  note            String?   @client.VarChar(2000)
+  config          String?
+
+  @@unique([resource_type, resource_id, version])
+  @@index([kind, created_at, id])
+  @@index([kind, status, created_at, id])
+  @@index([kind, created_by, created_at, id])
+  @@index([kind, created_by, status, created_at, id])
+  @@index([kind, resource_id, created_at, id])
 }
 
 model LiteLLM_AgentIdentity {
@@ -347,6 +374,7 @@ model LiteLLM_VerifiedSubject {
 
 
 model LiteLLM_OrganizationTable {
+    threshold_emails LiteLLM_OrganizationBudgetEmail[]
 		organization_id String @id @default(uuid())
     organization_alias  String
     budget_id String
@@ -416,7 +444,7 @@ model LiteLLM_TeamTable {
     litellm_model_table LiteLLM_ModelTable? @relation(fields: [model_id], references: [id])
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
     projects LiteLLM_ProjectTable[]
-    ai_tool_spend LiteLLM_TeamAIToolSpend[]
+    artifacts LiteLLM_ArtifactTable[]
 
     @@index([organization_id])
     @@index([team_alias])
@@ -500,6 +528,8 @@ model LiteLLM_DeletedTeamTable {
 
 // Track spend, rate limit, budget Users
 model LiteLLM_UserTable {
+    lens_self_opted_out Boolean @default(false) @ignore
+    lens_admin_excluded Boolean @default(false) @ignore
     rollover_max_budget Float?
     rollover_credit Float?
     budget_limits Json?
@@ -538,7 +568,36 @@ model LiteLLM_UserTable {
     invitations_created LiteLLM_InvitationLink[] @relation("CreatedBy")
     invitations_updated LiteLLM_InvitationLink[] @relation("UpdatedBy")
     invitations_user    LiteLLM_InvitationLink[] @relation("UserId")
+    artifacts LiteLLM_ArtifactTable[]
+    artifact_shares LiteLLM_ArtifactShareTable[]
+    artifact_comments LiteLLM_ArtifactCommentTable[]
     object_permission LiteLLM_ObjectPermissionTable?   @relation(fields: [object_permission_id], references: [object_permission_id])
+    role_assignments LiteLLM_RoleAssignment[] @ignore
+}
+
+// Roles an admin defines. The built-in roles live in code and have no row here.
+model LiteLLM_Role {
+  role_id     String   @id @default(uuid())
+  name        String   @unique
+  description String   @default("")
+  permissions String[] @default([])
+  version     Int      @default(1)
+  created_at  DateTime @default(now())
+  created_by  String
+  updated_at  DateTime @default(now())
+  updated_by  String
+}
+
+// role_id may name a built-in role, so it has no foreign key to LiteLLM_Role.
+model LiteLLM_RoleAssignment {
+  user_id     String
+  role_id     String
+  assigned_by String
+  created_at  DateTime          @default(now())
+  user        LiteLLM_UserTable @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@id([user_id, role_id])
+  @@index([role_id])
 }
 
 model LiteLLM_ObjectPermissionTable {
@@ -554,6 +613,8 @@ model LiteLLM_ObjectPermissionTable {
   mcp_toolsets          String[]       @default([]) // Toolset IDs granted to this key/team/user
   search_tools          String[]       @default([]) // search_tool_name values this key/team/user may call
   mcp_tool_search_enabled Boolean?
+  mcp_tool_search_ranking String?
+  mcp_tool_search_embedding_model String?
   mcp_auth_profiles     Json?          @ignore
   skills                String[]       @default([]) // Claude Code plugin names granted to this key/team beyond the public (enabled) set
   apps                  String[]       @default([])
@@ -608,6 +669,7 @@ model LiteLLM_MCPServerTable {
   token_url          String?
   registration_url   String?
   oauth2_flow        String?
+  oauth_identity_binding Json?
   token_exchange_endpoint String?
   // Named for the RFC 8693 "audience" token-exchange request parameter (that flow only).
   // RFC 8707 resource indicators are a separate concept, named "resource" in the v2 egress types.
@@ -620,6 +682,7 @@ model LiteLLM_MCPServerTable {
   oauth_passthrough Boolean @default(false)
   dcr_bridge Boolean?
   per_server_oauth_discovery Boolean @default(false)
+  forward_client_meta Boolean @default(false)
   is_byok               Boolean  @default(false)
   byok_description      String[] @default([])
   byok_api_key_help_url String?
@@ -738,6 +801,7 @@ model LiteLLM_VerificationToken {
     budget_reset_at DateTime?
     allowed_cache_controls String[] @default([])
     allowed_routes   String[] @default([])
+    allowed_ips      String[] @default([])
     key_type         String?
     policies         String[] @default([])
     access_group_ids String[] @default([])
@@ -774,6 +838,8 @@ model LiteLLM_VerificationToken {
 
     // SELECT ... FROM "public"."LiteLLM_VerificationToken" WHERE (("public"."LiteLLM_VerificationToken"."expires" IS NULL OR "public"."LiteLLM_VerificationToken"."expires" > $1) AND "public"."LiteLLM_VerificationToken"."budget_reset_at" < $2) OFFSET $3
     @@index([budget_reset_at, expires])
+    @@index([key_alias])
+    @@index([project_id])
 }
 
 model LiteLLM_JWTKeyMapping {
@@ -841,6 +907,7 @@ model LiteLLM_DeletedVerificationToken {
     budget_reset_at         DateTime?
     allowed_cache_controls  String[] @default([])
     allowed_routes          String[] @default([])
+    allowed_ips             String[] @default([])
     key_type                String?
     policies                String[] @default([])
     access_group_ids String[] @default([])
@@ -876,6 +943,7 @@ model LiteLLM_DeletedVerificationToken {
     @@index([organization_id])
     @@index([key_alias])
     @@index([created_at])
+    @@index([project_id])
 }
 
 model LiteLLM_EndUserTable {
@@ -1020,34 +1088,7 @@ model LiteLLM_TeamMembership {
   total_spend Float @default(0.0)
   budget_id String?
   litellm_budget_table LiteLLM_BudgetTable?   @relation(fields: [budget_id], references: [budget_id])
-  ai_tool_spend LiteLLM_TeamMemberAIToolSpend[]
   @@id([user_id, team_id])
-}
-
-model LiteLLM_TeamAIToolSpend {
-  team_id    String
-  tool_id    String
-  spend      Float @default(0)
-  max_budget Float?
-  default_member_max_budget Float?
-  budget_duration String?
-  window_spend Float @default(0)
-  window_end DateTime?
-  team       LiteLLM_TeamTable @relation(fields: [team_id], references: [team_id], onDelete: Cascade)
-  @@id([team_id, tool_id])
-}
-
-model LiteLLM_TeamMemberAIToolSpend {
-  team_id    String
-  user_id    String
-  tool_id    String
-  spend      Float @default(0)
-  max_budget Float?
-  budget_duration String?
-  window_spend Float @default(0)
-  window_end DateTime?
-  membership LiteLLM_TeamMembership @relation(fields: [user_id, team_id], references: [user_id, team_id], onDelete: Cascade)
-  @@id([team_id, user_id, tool_id])
 }
 
 model LiteLLM_OrganizationMembership {
@@ -1441,6 +1482,15 @@ model LiteLLM_ProxyWorkerHeartbeat {
   hostname          String
   started_at        DateTime @default(now())
   last_heartbeat_at DateTime @default(now())
+  newest_migration              String?
+  newest_migration_stable_since DateTime?
+}
+
+// Destructive migrations that have run on this database. A destructive migration is a SQL file
+// the proxy applies after every live worker has shipped the same newest migration for an hour.
+model LiteLLM_DestructiveMigration {
+  migration_name String   @id
+  applied_at     DateTime @default(now())
 }
 
 // Track the status of cron jobs running. Only allow one pod to run the job at a time
@@ -1571,6 +1621,7 @@ model LiteLLM_ManagedVectorStoresTable {
 model LiteLLM_GuardrailsTable {
   guardrail_id String @id @default(uuid())
   guardrail_name String @unique
+  activated_mounted_class String?
   litellm_params Json
   guardrail_info Json?
   team_id String?
@@ -1595,6 +1646,8 @@ model LiteLLM_DailyGuardrailMetrics {
   flagged_count       BigInt   @default(0)
   avg_score           Float?
   avg_latency_ms      Float?
+  total_latency_ms    Float    @default(0)
+  latency_count       BigInt   @default(0)
   created_at          DateTime @default(now())
   updated_at          DateTime @updatedAt
 
@@ -2034,6 +2087,11 @@ model LiteLLM_ClaudeCodePluginUpload {
 // `user_id` / `team_id` stamp ownership for visibility filtering, but do NOT
 // participate in the unique constraint.
 model LiteLLM_MemoryTable {
+  vector_key      String?
+  embedding_model String?
+  embedding       Float[] @default([])
+  scope       String?
+  scope_id    String?
   memory_id   String   @id @default(uuid())
   key         String   @unique
   value       String
@@ -2045,8 +2103,77 @@ model LiteLLM_MemoryTable {
   updated_at  DateTime @default(now()) @updatedAt
   updated_by  String?
 
+  @@index([scope, scope_id, updated_at])
   @@index([user_id])
   @@index([team_id])
+}
+
+// Pages that agents publish through the gateway's MCP tools. A page stored in Postgres is the artifact's
+// LiteLLM_ArtifactPageTable row, and one stored in S3 or Azure Blob is named by `storage_url`. Deleting the
+// owner deletes the artifact.
+model LiteLLM_ArtifactTable {
+  artifact_id String   @id @default(uuid())
+  user_id     String
+  team_id     String?
+  title       String
+  visibility  String   @default("private")
+  format      String   @default("html")
+  storage_url String?
+  created_at  DateTime @default(now())
+  updated_at  DateTime @default(now()) @updatedAt
+
+  owner  LiteLLM_UserTable            @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+  team   LiteLLM_TeamTable?           @relation(fields: [team_id], references: [team_id], onDelete: SetNull)
+  shares LiteLLM_ArtifactShareTable[]
+  pages  LiteLLM_ArtifactPageTable[]
+  comments LiteLLM_ArtifactCommentTable[]
+
+  @@index([user_id])
+  @@index([team_id])
+}
+
+// The contents of an artifact stored in Postgres, at most one row per artifact. It is its own table so that listing
+// artifacts or changing their sharing never reads the page. Deleting the artifact deletes it.
+model LiteLLM_ArtifactPageTable {
+  artifact_id String @id
+  content     String @map("html")
+
+  artifact LiteLLM_ArtifactTable @relation(fields: [artifact_id], references: [artifact_id], onDelete: Cascade)
+}
+
+// One row per user an artifact's owner invited. Deleting the user or the artifact deletes the invite.
+model LiteLLM_ArtifactShareTable {
+  artifact_id String
+  user_id     String
+
+  artifact LiteLLM_ArtifactTable @relation(fields: [artifact_id], references: [artifact_id], onDelete: Cascade)
+  user     LiteLLM_UserTable     @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@id([artifact_id, user_id])
+  @@index([user_id])
+}
+
+model LiteLLM_ArtifactCommentTable {
+  artifact_id String
+  comment_id  String   @default(uuid())
+  user_id     String?
+  parent_id   String?
+  body        String?
+  content_hash String?
+  quote_start Int?
+  quote_end   Int?
+  quote       String?
+  resolved    Boolean  @default(false)
+  created_at  DateTime @default(now())
+
+  artifact LiteLLM_ArtifactTable @relation(fields: [artifact_id], references: [artifact_id], onDelete: Cascade)
+  author   LiteLLM_UserTable? @relation(fields: [user_id], references: [user_id], onDelete: SetNull)
+  parent   LiteLLM_ArtifactCommentTable? @relation("Replies", fields: [artifact_id, parent_id], references: [artifact_id, comment_id], onDelete: NoAction, onUpdate: NoAction)
+  replies  LiteLLM_ArtifactCommentTable[] @relation("Replies")
+
+  @@id([artifact_id, comment_id])
+  @@index([artifact_id, parent_id, created_at], map: "artifact_comment_thread_idx")
+  @@index([user_id])
 }
 
 // Per-(router, request_type, model) Beta posterior for the adaptive router.
@@ -2514,6 +2641,22 @@ model LiteLLM_SpendLogDelivery {
   @@index([request_id])
 }
 
+model LiteLLM_OrganizationBudgetEmail {
+  organization_id String
+  period          String
+  percentage      String
+  budget_reset_at DateTime?
+  spend           Float
+  max_budget      Float
+  pending         String[]
+  next_attempt_at DateTime? @default(now())
+  attempt         Int       @default(0)
+  organization    LiteLLM_OrganizationTable @relation(fields: [organization_id], references: [organization_id], onDelete: Cascade)
+
+  @@id([organization_id, period, percentage])
+  @@index([next_attempt_at, budget_reset_at], map: "organization_budget_email_due_idx")
+}
+
 model LiteLLM_SubscriptionAccountTable {
   subscription_account_id String @id @default(uuid())
   custom_llm_provider String
@@ -2563,4 +2706,81 @@ model LiteLLM_PerformanceAlertState {
   start_after  String    @default("") @client.VarChar(1024)
   completed_at DateTime?
   updated_at   DateTime  @default(now()) @updatedAt
+}
+
+model LiteLLM_ChatUIConversation {
+  id             String                @id
+  owner          String
+  title          String
+  default_model  String?
+  a2a_agent_id   String?
+  pinned         Boolean               @default(false)
+  archived       Boolean               @default(false)
+  revision       Int                   @default(0)
+  a2a_context_id String?
+  a2a_task_id    String?
+  active         Json?
+  created_at     DateTime              @default(now())
+  updated_at     DateTime              @default(now()) @updatedAt
+  messages       LiteLLM_ChatUIMessage[]
+
+  @@index([owner, id])
+}
+
+model LiteLLM_ChatUIMessage {
+  conversation_id String
+  seq             Int
+  id              String
+  role            String
+  parts           Json
+  model           Json?
+  a2a_agent_id    String?
+  status          String
+  created_at      DateTime                 @default(now())
+  conversation    LiteLLM_ChatUIConversation @relation(fields: [conversation_id], references: [id], onDelete: Cascade)
+
+  @@id([conversation_id, seq])
+}
+
+model LiteLLM_ResourceDiscoverySource {
+  source_id             String @id @client.Uuid
+  name                  String
+  credential_name       String
+  scope                 String
+  provider              String
+  resource_type         String
+  account               String?
+  project               String?
+  region                String?
+  project_number        String?
+  revision              BigInt @default(1)
+  inventory_revision    BigInt @default(0)
+  interval_seconds      Int
+  crashes               Int @default(0)
+  failures              Int @default(0)
+  state                 String @default("active")
+  due                   DateTime @client.Timestamptz(6)
+  retry_after           DateTime? @client.Timestamptz(6)
+  scan_id               String? @client.Uuid
+  expires               DateTime? @client.Timestamptz(6)
+  attempted             DateTime? @client.Timestamptz(6)
+  successful_finish     DateTime? @client.Timestamptz(6)
+  result                String?
+  error                 String?
+  inventory             LiteLLM_ResourceDiscoveryInventory[]
+}
+
+model LiteLLM_ResourceDiscoveryInventory {
+  source_id             String @client.Uuid
+  source                LiteLLM_ResourceDiscoverySource @relation(fields: [source_id], references: [source_id], onDelete: Restrict)
+  resource_type         String
+  external_id           String
+  name                  String
+  version               String?
+  first_seen            DateTime @client.Timestamptz(6)
+  last_seen             DateTime @client.Timestamptz(6)
+  missing_since         DateTime? @client.Timestamptz(6)
+
+  @@id([source_id, resource_type, external_id], map: "discovery_inventory_pk")
+  @@index([source_id, resource_type, missing_since], map: "discovery_missing")
 }

@@ -12,7 +12,8 @@ than the stdout cap. The model list keeps a model name the secret patterns would
 --enforce_prisma_migration_check notice is one JSON record under a config-only json_logs, and a boot whose
 config cannot be loaded still prints it before failing. A success callback that raises in a destructor, raises in a
 thread and drops an open aiohttp session leaves one JSON record per traceback, whether JSON logs came from the
-environment or the config.
+environment or the config. Every JSON record LiteLLM writes carries a `severity` equal to its `level`, the field
+Cloud Run promotes to the log entry's severity.
 """
 
 from __future__ import annotations
@@ -260,6 +261,10 @@ def _assert_every_line_is_json(
 ) -> None:
     plaintext: Final = _non_json_lines(log)
     assert plaintext == (), "plaintext lines with JSON logs on:\n" + "\n".join(plaintext)
+    without_severity: Final = tuple(
+        record for record in _records(log) if "component" in record and record.get("severity") != record.get("level")
+    )
+    assert without_severity == (), without_severity
     messages: Final = _messages(log)
     assert sum(STARTED_WORKER in message for message in messages) == workers, messages
     assert any(MODEL_LIST_HEADER in message for message in messages), messages
@@ -528,3 +533,4 @@ def test_json_logs_turn_every_callback_traceback_into_one_record(
     assert "_FailsInDestructor.__del__" in str(destructor[0]["message"])
     assert [str(record["stacktrace"]).rstrip().endswith(THREAD_TRACEBACK_TAIL) for record in thread] == [True]
     assert [record["level"] for record in (*destructor, *thread, *session)] == ["ERROR", "ERROR", "ERROR"]
+    assert [record["severity"] for record in (*destructor, *thread, *session)] == ["ERROR", "ERROR", "ERROR"]

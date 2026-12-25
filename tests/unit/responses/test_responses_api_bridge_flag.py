@@ -872,6 +872,57 @@ def test_function_tools_bridge_only_when_chat_rejects_the_effective_effort(
     assert info.get("mode") == expected
 
 
+@pytest.mark.parametrize(
+    ("provider", "model", "effort", "api_base", "expected"),
+    (
+        ("openai", "gpt-6.2-sol", "max", None, "responses"),
+        ("openai", "gpt-6.2-sol", {"effort": "max"}, "https://api.openai.com/v1", "responses"),
+        ("azure", "gpt-6-luna", "max", "https://example.openai.azure.com", "responses"),
+        ("azure", "eu/gpt-6.1-sol", "max", "https://example.openai.azure.com", "responses"),
+        ("openai", "gpt-6.2-sol", "xhigh", None, "chat"),
+        ("azure", "gpt-6-luna", "xhigh", "https://example.openai.azure.com", "chat"),
+        ("openai", "gpt-6.2-sol", "max", "https://gateway.example.com/v1", "chat"),
+        ("azure", "gpt-6-astra", "max", "https://example.openai.azure.com", "chat"),
+        ("openai", "gpt-5.5", "max", None, "chat"),
+    ),
+)
+def test_max_effort_without_tools_bridges_only_where_the_row_says_responses_serves_it(
+    provider: str, model: str, effort: str | Mapping[str, object], api_base: str | None, expected: str
+) -> None:
+    info, routed_model = responses_api_bridge_check(
+        model=model, custom_llm_provider=provider, reasoning_effort=effort, api_base=api_base
+    )
+    assert (info.get("mode"), routed_model) == (expected, model)
+
+
+@pytest.mark.parametrize(
+    ("base_model", "expected"),
+    (("gpt-6-luna", "responses"), ("azure_ai/gpt-6-luna", "responses"), ("gpt-6-astra", None), (None, None)),
+)
+def test_max_effort_on_a_custom_named_foundry_deployment_follows_its_base_model_row(
+    base_model: str | None, expected: str | None
+) -> None:
+    info, routed_model = responses_api_bridge_check(
+        model="my-deployment",
+        custom_llm_provider="azure_ai",
+        reasoning_effort="max",
+        api_base="https://example.services.ai.azure.com",
+        base_model=base_model,
+    )
+    assert (info.get("mode"), routed_model) == (expected, "my-deployment")
+
+
+def test_max_effort_stays_on_chat_when_the_row_lists_no_responses_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    model: Final = "gpt-6-test-chat-only"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {**litellm.model_cost["gpt-6-sol"], "supported_endpoints": ["/v1/chat/completions"]},
+    )
+    info, _ = responses_api_bridge_check(model=model, custom_llm_provider="openai", reasoning_effort="max")
+    assert info.get("mode") == "chat"
+
+
 @pytest.mark.parametrize("region", ("us", "eu"))
 @pytest.mark.parametrize("model", ("gpt-5.4-mini", "gpt-5.4-nano"))
 def test_regional_azure_default_none_function_tools_stay_on_chat(region: str, model: str) -> None:
