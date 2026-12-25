@@ -3,6 +3,7 @@ import re
 from collections.abc import Collection, Iterable, Mapping
 from itertools import accumulate, chain
 from typing import Final, cast
+from urllib.parse import unquote
 
 import httpx
 from fastapi import HTTPException, Request, status
@@ -163,17 +164,26 @@ def _url_path(path: str) -> str:
         return path
 
 
+def _percent_decodings(path: str) -> tuple[str, ...]:
+    """``path`` and each further percent-decoding of it. An upstream decodes a path it already split from the query,
+    so a decoded ``?`` or ``#`` stays in the path."""
+    return tuple(
+        accumulate(range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), lambda decoded, _: unquote(decoded), initial=path)
+    )
+
+
+def _resolved_path(path: str) -> str:
+    resolved: Final = posixpath.normpath(path)
+    return resolved + "/" if path.endswith("/") and resolved != "/" else resolved
+
+
 def _upstream_routes(route: str) -> tuple[str, ...]:
     """
     ``route`` as an upstream may serve it: as is and after each further percent-decoding, each also with its dot
     segments resolved, since the forwarder leaves an escaped ``..`` in place for the upstream to decode.
     """
-    decodings: Final = (
-        tuple(accumulate(range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS), lambda path, _: _url_path(path), initial=route))
-        if "%" in route
-        else (route,)
-    )
-    return (*decodings, *(posixpath.normpath(path) for path in decodings))
+    decodings: Final = _percent_decodings(route) if "%" in route else (route,)
+    return (*decodings, *(_resolved_path(path) for path in decodings))
 
 
 def is_proxy_credential_pass_through_route(route: str) -> bool:
@@ -950,13 +960,7 @@ class RouteChecks:
         )
         if prefix is None:
             return (route,)
-        decodings: Final = tuple(
-            accumulate(
-                range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
-                lambda subpath, _: _url_path(subpath),
-                initial=_url_path(route[len(prefix) :]),
-            )
-        )
+        decodings: Final = _percent_decodings(_url_path(route[len(prefix) :]))
         resolved: Final = tuple(
             f"{prefix}/{HttpPassThroughEndpointHelpers.resolve_subpath(subpath)}" for subpath in decodings
         )

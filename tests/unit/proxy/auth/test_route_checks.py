@@ -5389,6 +5389,26 @@ def test_denied_passthrough_routes_leave_other_routes_untouched(route: str) -> N
             {"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
             id="registered-endpoint-deny-encoded-dot-segments",
         ),
+        pytest.param(
+            "/svc/public/%3F/%252e%252e/%252e%252e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-encoded-question-mark-before-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/public/%23/%252e%252e/%252e%252e/admin/users",
+            {"allowed_passthrough_routes": ["/svc/public"]},
+            id="registered-endpoint-grant-encoded-hash-before-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/svc/x/%3F/%252e%252e/%252e%252e/admin/users",
+            {"allowed_passthrough_routes": ["/svc"], "denied_passthrough_routes": ["/svc/admin"]},
+            id="registered-endpoint-deny-encoded-question-mark-before-twice-encoded-dot-segments",
+        ),
+        pytest.param(
+            "/fal_ai/fal-ai/flux/schnell/%3F/%252e%252e/%252e%252e/%252e%252e/flux-pro/v1.1",
+            {"allowed_passthrough_routes": ["/fal_ai/fal-ai/flux/schnell"]},
+            id="fal-ai-grant-encoded-question-mark-before-twice-encoded-dot-segments",
+        ),
     ],
 )
 def test_dot_segments_cannot_leave_a_pass_through_grant_or_skip_a_deny_entry(
@@ -5436,6 +5456,32 @@ def test_jwt_team_routes_grant_the_route_the_request_is_forwarded_as(route: str,
         RouteChecks.jwt_team_routes_grant_pass_through(route=route, team_allowed_routes=["/fal_ai/fal-ai/flux/*"])
         is expected
     )
+
+
+@pytest.mark.parametrize(
+    ("route", "allowed_route"),
+    [("/svc/public/", "/svc/public/"), ("/svc/public/items/", "/svc/public")],
+    ids=["grant-with-trailing-slash", "route-with-trailing-slash"],
+)
+def test_a_trailing_slash_route_keeps_matching_its_pass_through_grant(  # test-quality-ok: allowed path returns None, not raising is the observable
+    route: str, allowed_route: str
+) -> None:
+    valid_token: Final = UserAPIKeyAuth(
+        user_id="test_user",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"allowed_passthrough_routes": [allowed_route]},
+    )
+
+    _check_route_with_registered_routes(route=route, valid_token=valid_token)
+
+
+@pytest.mark.parametrize(
+    ("route", "team_allowed_route"),
+    [("/svc/", "/svc/*"), ("/svc/public/items/", "/svc/public/items/")],
+    ids=["wildcard", "exact-path-with-trailing-slash"],
+)
+def test_jwt_team_routes_grant_a_trailing_slash_route(route: str, team_allowed_route: str) -> None:
+    assert RouteChecks.jwt_team_routes_grant_pass_through(route=route, team_allowed_routes=[team_allowed_route])
 
 
 def test_denied_passthrough_routes_do_not_restrict_proxy_admins() -> None:
