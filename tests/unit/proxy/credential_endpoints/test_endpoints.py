@@ -4028,3 +4028,44 @@ def test_personal_claude_link_is_purged_on_switch_to_copilot(drop_old_mode):
 
     assert response.status_code == 200, response.text
     table.delete_many.assert_awaited_once_with(where={"credential_name": "personal"})
+
+
+def test_update_credential_keeps_connections_when_a_copilot_credential_becomes_per_user_on_the_same_host(
+    restore_credential_list,
+):
+    stored: Final = CredentialItem(
+        credential_name="copilot",
+        credential_values={"github_copilot_host": encrypt_value_helper("github.com")},
+        credential_info={"custom_llm_provider": "github_copilot"},
+    )
+    with _repository_holding(stored):
+        from litellm.proxy import proxy_server
+
+        table: Final = MagicMock()
+        table.find_many = AsyncMock(return_value=[_connection_row(credential_name="copilot")])
+        table.delete_many = AsyncMock(return_value=None)
+        proxy_server.prisma_client.db.litellm_userprovidercredentials = table
+        proxy_server.prisma_client.writer_db = proxy_server.prisma_client.db
+        response: Final = _patch_credential(
+            "copilot",
+            {"credential_values": {"github_copilot_auth_type": "per_user_oauth"}, "credential_info": {}},
+        )
+
+    assert response.status_code == 200, response.text
+    table.delete_many.assert_not_awaited()
+
+
+def test_a_credential_with_its_own_key_beside_the_personal_claude_marker_still_serves_shared_requests(monkeypatch):
+    from litellm.utils import with_named_credential
+
+    own_values: Final = {"api_key": "own-key", "api_base": "https://upstream.invalid/v1"}
+    mixed: Final = CredentialItem(
+        credential_name="mixed",
+        credential_info={"custom_llm_provider": "openai"},
+        credential_values={"anthropic_auth_type": "claude_code_per_user", **own_values},
+    )
+    _patch_user_connection_env(monkeypatch, [mixed])
+
+    resolved: Final = with_named_credential({"litellm_credential_name": "mixed", "model": "openai/tts-1"})
+
+    assert {key: resolved[key] for key in own_values} == own_values

@@ -1217,18 +1217,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         return tool_call
 
     @staticmethod
-    def _is_opus_4_6_model(model: str) -> bool:
-        """Check if the model is specifically Claude Opus 4.6."""
-        model_lower: Final = model.lower()
-        return any(v in model_lower for v in ("opus-4-6", "opus_4_6", "opus-4.6", "opus_4.6"))
-
-    @staticmethod
-    def _is_opus_4_7_model(model: str) -> bool:
-        """Check if the model is specifically Claude Opus 4.7."""
-        model_lower: Final = model.lower()
-        return any(v in model_lower for v in ("opus-4-7", "opus_4_7", "opus-4.7", "opus_4.7"))
-
-    @staticmethod
     def _supports_effort_level(model: str, level: str, custom_llm_provider: str) -> bool:
         """Check ``supports_{level}_reasoning_effort`` in the model map."""
         return AnthropicConfig._supports_model_capability(
@@ -2165,51 +2153,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
                 non_deferred.append(tool)
 
         return non_deferred, deferred
-
-    def _expand_tool_references(
-        self,
-        content: Sequence[object],
-        deferred_tools: list,
-    ) -> Sequence[object]:
-        """
-        Expand tool_reference blocks to full tool definitions.
-
-        When Anthropic's tool search returns results, it includes tool_reference blocks
-        that reference tools by name. This method expands those references to full
-        tool definitions from the deferred_tools catalog.
-
-        Args:
-            content: Response content that may contain tool_reference blocks
-            deferred_tools: List of deferred tools that can be referenced
-
-        Returns:
-            Content with tool_reference blocks expanded to full tool definitions
-        """
-        if not deferred_tools:
-            return content
-
-        # Create a mapping of tool names to tool definitions
-        tool_map: Final = {}
-        for tool in deferred_tools:
-            tool_name = tool.get("name") or tool.get("function", {}).get("name")
-            if tool_name:
-                tool_map[tool_name] = tool
-
-        # Expand tool references in content
-        expanded_content: Final[list[object]] = []
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "tool_reference":
-                tool_name = item.get("tool_name")
-                if tool_name and tool_name in tool_map:
-                    # Replace reference with full tool definition
-                    expanded_content.append(tool_map[tool_name])
-                else:
-                    # Keep the reference if we can't find the tool
-                    expanded_content.append(item)
-            else:
-                expanded_content.append(item)
-
-        return expanded_content
 
     def _map_stop_sequences(self, stop: str | list[str] | None) -> list[str] | None:
         new_stop: list[str] | None = None

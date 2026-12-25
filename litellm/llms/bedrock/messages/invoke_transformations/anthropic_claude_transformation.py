@@ -407,25 +407,6 @@ class AmazonAnthropicClaudeMessagesConfig(
             model,
         )
 
-    def _is_claude_opus_4_5(self, model: str) -> bool:
-        """
-        Check if the model is Claude Opus 4.5.
-
-        Args:
-            model: The model name
-
-        Returns:
-            True if the model is Claude Opus 4.5
-        """
-        model_lower: Final = model.lower()
-        opus_4_5_patterns: Final = [
-            "opus-4.5",
-            "opus_4.5",
-            "opus-4-5",
-            "opus_4_5",
-        ]
-        return any(pattern in model_lower for pattern in opus_4_5_patterns)
-
     def _supports_prompt_cache_ttl(self, model: str) -> bool:
         """Whether Bedrock accepts a ``ttl`` on prompt ``cache_control`` for ``model``."""
         return supports_bedrock_prompt_cache_ttl(model)

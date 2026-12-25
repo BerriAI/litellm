@@ -8,6 +8,7 @@ from typing import Final
 
 import psycopg
 import pytest
+from integration._support.auth_profiles import bearer_profile, stored_profiles
 from integration._support.client import Gateway, Scenario, eventually, object_value
 from integration._support.database import read_rows, write_rows
 from integration._support.process import OwnedState, owned_proxy
@@ -22,6 +23,8 @@ LIMITS: Final = "mcp.server.limits.update"
 METADATA: Final = "mcp.server.metadata.update"
 READ: Final = "mcp.server.read"
 CONNECTION: Final = "mcp.server.connection.update"
+CONFIG: Final = "mcp.server.config.read"
+ACCOUNT_SECRET: Final = "zq-account"
 ADMIN_ONLY: Final = {"detail": {"error": "Only a proxy admin can do this. No role includes it."}}
 CHANGED_MEANWHILE: Final = {
     "detail": {"error": "This server changed while you were editing it. Reload it and try again."}
@@ -450,3 +453,64 @@ def test_only_an_admin_changes_the_tools_or_settings_of_a_server_with_the_gatewa
     assert (refused.status_code, refused.json()) == (403, ADMIN_ONLY), refused.text
     assert unchanged == before
     assert limited.status_code == 202, limited.text
+
+
+@pytest.mark.parametrize(
+    "accounts",
+    [
+        [bearer_profile("build", ACCOUNT_SECRET), bearer_profile("added", ACCOUNT_SECRET)],
+        [bearer_profile("build", "zq-changed")],
+        [],
+        None,
+    ],
+    ids=["add", "change", "remove", "null"],
+)
+def test_a_role_cannot_change_accounts(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...], accounts: list[object] | None
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario, additional_auth=[bearer_profile("build", ACCOUNT_SECRET)])
+    key: Final = _holder(scenario, LIMITS, METADATA, CONNECTION, READ, CONFIG)
+    before: Final = (_row(server_id), stored_profiles(server_id))
+
+    response: Final = second.request(
+        "PUT", "/v1/mcp/server", {"server_id": server_id, "rpm": 7, "additional_auth": accounts}, key=key
+    )
+
+    refusal: Final = "Only a proxy admin can change additional_auth. No role includes it."
+    assert (response.status_code, response.json()) == (403, {"detail": {"error": refusal}}), response.text
+    assert (_row(server_id), stored_profiles(server_id)) == before
+
+
+def test_a_role_is_never_shown_accounts(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario, additional_auth=[bearer_profile("build", ACCOUNT_SECRET)])
+    key: Final = _holder(scenario, LIMITS, READ, CONFIG)
+
+    edited: Final = second.request("PUT", "/v1/mcp/server", {"server_id": server_id, "rpm": 7}, key=key)
+    one: Final = second.request("GET", f"/v1/mcp/server/{server_id}", key=key)
+    every: Final = second.request("GET", "/v1/mcp/server", key=key)
+
+    assert (edited.status_code, one.status_code, every.status_code) == (202, 200, 200), edited.text + one.text
+    (listed,) = [entry for entry in every.json() if entry["server_id"] == server_id]
+    assert [view.get("additional_auth") for view in (edited.json(), one.json(), listed)] == [None, None, None]
+    assert ACCOUNT_SECRET not in edited.text + one.text + every.text
+
+
+def test_a_saved_account_keeps_a_servers_tools_for_an_admin(
+    scenario: Scenario, two_proxies: tuple[Gateway, ...]
+) -> None:
+    first, second = two_proxies
+    server_id: Final = _server(first, scenario)
+    key: Final = _holder(scenario, CONNECTION)
+    sent: Final = {"server_id": server_id, "allowed_tools": ["search"]}
+
+    before: Final = second.request("PUT", "/v1/mcp/server", {**sent, "allowed_tools": []}, key=key)
+    saved: Final = first.request(
+        "PUT", "/v1/mcp/server", {"server_id": server_id, "additional_auth": [bearer_profile("build", ACCOUNT_SECRET)]}
+    )
+    after: Final = second.request("PUT", "/v1/mcp/server", sent, key=key)
+
+    assert (before.status_code, saved.status_code) == (202, 202), before.text + saved.text
+    assert (after.status_code, after.json()) == (403, ADMIN_ONLY), after.text
+    assert _row(server_id)["allowed_tools"] == []

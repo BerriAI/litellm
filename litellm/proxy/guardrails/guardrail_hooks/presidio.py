@@ -870,12 +870,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
     def __del__(self):
         """Cleanup: we try to close, but doing async cleanup in __del__ is risky."""
 
-    def _has_block_action(self) -> bool:
-        """Return True if pii_entities_config has any BLOCK action (fail-closed on analyzer errors)."""
-        if not self.pii_entities_config:
-            return False
-        return any(action == PiiAction.BLOCK for action in self.pii_entities_config.values())
-
     def _get_presidio_analyze_request_payload(
         self,
         text: str,

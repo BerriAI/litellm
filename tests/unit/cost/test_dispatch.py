@@ -42,6 +42,7 @@ from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
     set_fallback_generalizations,
 )
+from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     convert_to_model_response_object,
@@ -54,6 +55,7 @@ from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
 from litellm.llms.base_llm.ocr.transformation import OCRPage, OCRResponse, OCRUsageInfo
 from litellm.llms.base_llm.search.transformation import SearchResponse, SearchResult
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.fireworks_ai.common_utils import resolve_fireworks_resource_name
 from litellm.llms.xai.common_utils import USD_TICKS_PER_DOLLAR
 from litellm.proxy.common_request_processing import cost_headers, stream_response_cost_header_value
 from litellm.types.agents import LiteLLMSendMessageResponse
@@ -861,6 +863,40 @@ def test_completion_cost_keeps_the_served_fireworks_row_unless_a_priced_router_w
     cost: Final = _fireworks_router_cost(monkeypatch, requested, requested_row)
 
     assert cost == pytest.approx(1000 * 3e-7 + 100 * 1.2e-6)
+
+
+def _served_fireworks_cost(model: str) -> float:
+    response: Final = ModelResponse(
+        model=f"fireworks_ai/{_FIREWORKS_SERVED_MODEL}",
+        usage=Usage(prompt_tokens=1000, completion_tokens=100, total_tokens=1100),
+    )
+    return completion_cost(completion_response=response, model=model)
+
+
+def test_completion_cost_bills_a_fireworks_short_name_like_the_router_it_resolves_to(
+    _local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"fireworks_ai/{_FIREWORKS_SERVED_MODEL}",
+        {"litellm_provider": "fireworks_ai", "mode": "chat", **_FIREWORKS_SERVED_RATES},
+    )
+    router_prefix: Final = "accounts/fireworks/routers/"
+    router_names: Final = tuple(
+        key.removeprefix(f"fireworks_ai/{router_prefix}")
+        for key in GetModelCostMap.loaded_model_cost_map()
+        if key.startswith(f"fireworks_ai/{router_prefix}")
+    )
+    short_names: Final = tuple(
+        name
+        for name in router_names
+        if resolve_fireworks_resource_name(f"fireworks_ai/{name}") == f"{router_prefix}{name}"
+    )
+
+    assert short_names
+    assert {name: _served_fireworks_cost(f"fireworks_ai/{name}") for name in short_names} == {
+        name: pytest.approx(_served_fireworks_cost(f"fireworks_ai/{router_prefix}{name}")) for name in short_names
+    }
 
 
 @pytest.mark.parametrize(
@@ -17136,6 +17172,59 @@ def test_completion_cost_leaves_to_python_a_claude_call_main_prices_another_way(
     reported_cost_applies: bool,
 ) -> None:
     assert _rust_priced(response, tools_params, reported_cost_applies) is None
+
+
+_ROW_INPUT_RATE: Final = 1e-06
+_ROW_WRITE_RATE: Final = 1.25e-06
+_ROW_OUTPUT_RATE: Final = 5e-06
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["anthropic", "bedrock"])
+@pytest.mark.parametrize(
+    ("input_rate", "listed_one_hour_rate", "billed_one_hour_rate"),
+    [
+        pytest.param(_ROW_INPUT_RATE, None, 2 * _ROW_INPUT_RATE, id="unlisted-bills-twice-the-input"),
+        pytest.param(_ROW_INPUT_RATE, 3e-06, 3e-06, id="listed-keeps-its-own-price"),
+        pytest.param(0.0, None, 1.6 * _ROW_WRITE_RATE, id="free-input-bills-the-one-hour-premium-over-the-write-rate"),
+    ],
+)
+def test_completion_cost_bills_a_one_hour_write_the_row_has_no_price_for_at_the_published_premium(
+    custom_llm_provider: str, input_rate: float, listed_one_hour_rate: float | None, billed_one_hour_rate: float
+) -> None:
+    model: Final = "litellm-test-claude-one-hour-write"
+    row: Final = ModelInfo(
+        key=model,
+        litellm_provider=custom_llm_provider,
+        mode="chat",
+        input_cost_per_token=input_rate,
+        output_cost_per_token=_ROW_OUTPUT_RATE,
+        cache_creation_input_token_cost=_ROW_WRITE_RATE,
+        cache_creation_input_token_cost_above_1hr=listed_one_hour_rate,
+    )
+    usage: Final = Usage(
+        prompt_tokens=1000,
+        completion_tokens=100,
+        total_tokens=1100,
+        prompt_tokens_details=PromptTokensDetailsWrapper(
+            cached_tokens=0,
+            cache_creation_tokens=600,
+            cache_creation_token_details=CacheCreationTokenDetails(
+                ephemeral_5m_input_tokens=200, ephemeral_1h_input_tokens=400
+            ),
+        ),
+    )
+
+    cost: Final = completion_cost(
+        completion_response=ModelResponse(model=model, usage=usage),
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        custom_pricing=True,
+        requested_model_info_override=row,
+    )
+
+    assert cost == pytest.approx(
+        400 * input_rate + 200 * _ROW_WRITE_RATE + 400 * billed_one_hour_rate + 100 * _ROW_OUTPUT_RATE
+    )
 
 
 def _anthropic_refusal_usage(output_tokens: int) -> Usage:
